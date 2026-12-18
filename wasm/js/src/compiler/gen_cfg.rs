@@ -286,6 +286,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         n,
                         VarStorage::Local {
                             slot,
+                            wasm_local: None,
                             is_const: *kind == VarKind::Const,
                             tdz: true,
                         },
@@ -447,6 +448,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         n,
                         VarStorage::Local {
                             slot,
+                            wasm_local: None,
                             is_const: *kind == VarKind::Const,
                             tdz: true,
                         },
@@ -573,6 +575,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         n,
                         VarStorage::Local {
                             slot,
+                            wasm_local: None,
                             is_const: *kind == VarKind::Const,
                             tdz: true,
                         },
@@ -759,6 +762,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         n,
                         VarStorage::Local {
                             slot,
+                            wasm_local: None,
                             is_const: *kind == VarKind::Const,
                             tdz: true,
                         },
@@ -968,6 +972,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     n.clone(),
                     VarStorage::Local {
                         slot,
+                        wasm_local: None,
                         is_const: *is_const,
                         tdz: !*is_fn,
                     },
@@ -1124,6 +1129,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             n,
                             VarStorage::Local {
                                 slot,
+                                wasm_local: None,
                                 is_const: false,
                                 tdz: false,
                             },

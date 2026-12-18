@@ -14,6 +14,7 @@
 mod aot_meta;
 mod capture;
 mod expr;
+mod fast_val;
 mod gen_cfg;
 mod pattern;
 mod stmt;
@@ -1378,9 +1379,12 @@ struct EnvVarInfo {
 
 #[derive(Clone, Debug)]
 enum VarStorage {
-    /// Local slot on `ShadowStack` (`frame_base + slot`).
+    /// Local slot on `ShadowStack` (`frame_base + slot`), optionally shadowed
+    /// in a WASM `i64` local register (`wasm_local`) for zero-load reads and
+    /// Cranelift SSA promotion on synchronous non-eval functions.
     Local {
         slot: u32,
+        wasm_local: Option<u32>,
         is_const: bool,
         tdz: bool,
     },
@@ -1514,6 +1518,8 @@ struct FuncCompiler<'a, 'b> {
     l_gen_num_slots: u32,
     l_ic_base: u32,
     used_prop_ic: bool,
+    /// Pool of reusable scratch WASM `i64` locals for register-based value lowering.
+    free_i64_locals: Vec<u32>,
 
     // Shadow-stack slot allocator (linear bump within function frame; peak size patched in prologue)
     next_slot: u32,
@@ -1607,6 +1613,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_gen_num_slots,
             l_ic_base,
             used_prop_ic: false,
+            free_i64_locals: Vec::new(),
             next_slot: 0,
             max_slots: 0,
             ret_tmp_slot: 0,
@@ -1784,6 +1791,116 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     fn add_i32_local(&mut self) -> u32 {
         self.body.add_local(JS_PARAM_COUNT, WasmType::I32)
+    }
+
+    pub(super) fn alloc_i64_temp(&mut self) -> u32 {
+        if let Some(loc) = self.free_i64_locals.pop() {
+            loc
+        } else {
+            self.body.add_local(JS_PARAM_COUNT, WasmType::I64)
+        }
+    }
+
+    pub(super) fn free_i64_temp(&mut self, loc: u32) {
+        self.free_i64_locals.push(loc);
+    }
+
+    /// Allocates a local variable backed by a GC-rooted `ShadowStack` slot and,
+    /// for synchronous functions without direct `eval`, a shadow WASM `i64`
+    /// local register initialized to the same value (`V_EMPTY` or `V_UNDEFINED`).
+    pub(super) fn alloc_local_var(&mut self, is_const: bool, tdz: bool) -> VarStorage {
+        let slot = self.alloc_slot();
+        if tdz {
+            self.emit_store_empty(slot);
+        } else {
+            self.emit_store_undefined(slot);
+        }
+        let wasm_local = if !self.is_suspendable() && !self.has_direct_eval && !self.is_direct_eval
+        {
+            let loc = self.body.add_local(JS_PARAM_COUNT, WasmType::I64);
+            self.body
+                .i64_const(if tdz { V_EMPTY } else { V_UNDEFINED } as i64);
+            self.body.local_set(loc);
+            Some(loc)
+        } else {
+            None
+        };
+        VarStorage::Local {
+            slot,
+            wasm_local,
+            is_const,
+            tdz,
+        }
+    }
+
+    /// Pops an `i64` NaN-boxed value from the WASM stack and writes it to both
+    /// `wasm_local` (if present) and its GC-rooted `ShadowStack` `slot`.
+    pub(super) fn emit_write_local_from_stack(&mut self, slot: u32, wasm_local: Option<u32>) {
+        if let Some(loc) = wasm_local {
+            self.body.local_set(loc);
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(loc);
+            self.body.i64_store(3, slot * 8);
+        } else {
+            self.body.local_set(self.l_tmp_i64_a);
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(self.l_tmp_i64_a);
+            self.body.i64_store(3, slot * 8);
+        }
+    }
+
+    /// Emits a TDZ check directly against WASM register `loc == V_EMPTY` so
+    /// Cranelift's dominator-tree analysis eliminates post-init checks.
+    pub(super) fn emit_tdz_check_local(&mut self, name: &str, loc: u32) {
+        self.body.local_get(loc);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        let sym = self.mc.intern_sym(name);
+        let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
+        self.body.local_get(P_RT);
+        self.emit_sym_ref(sym);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    /// Reads a local variable onto the WASM stack (checking TDZ if needed),
+    /// using its WASM `i64` local register with zero memory loads when present.
+    pub(super) fn emit_read_local_to_stack(
+        &mut self,
+        name: &str,
+        slot: u32,
+        wasm_local: Option<u32>,
+        tdz: bool,
+    ) {
+        if let Some(loc) = wasm_local {
+            if tdz {
+                self.emit_tdz_check_local(name, loc);
+            }
+            self.body.local_get(loc);
+        } else {
+            if tdz {
+                self.body.local_get(self.l_faddr);
+                self.body.i32_load(2, slot * 8 + 4);
+                self.body.i32_const(TAG_EMPTY as i32);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                let sym = self.mc.intern_sym(name);
+                let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
+                self.body.local_get(P_RT);
+                self.emit_sym_ref(sym);
+                self.body.call(f);
+                self.emit_check_throw();
+                self.body.end();
+                self.wasm_depth -= 1;
+            }
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, slot * 8);
+        }
     }
 
     fn fresh_jump_id(&mut self) -> i32 {
@@ -2660,8 +2777,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             return Ok(());
         };
         match storage {
-            VarStorage::Local { slot, .. } => {
-                self.emit_copy_rel_to_rel(src_rel, slot);
+            VarStorage::Local {
+                slot, wasm_local, ..
+            } => {
+                if let Some(loc) = wasm_local {
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_load(3, src_rel * 8);
+                    self.emit_write_local_from_stack(slot, Some(loc));
+                } else {
+                    self.emit_copy_rel_to_rel(src_rel, slot);
+                }
             }
             VarStorage::Env { env_idx, slot, .. } => {
                 let hops = self.env_hops(env_idx);
@@ -2723,24 +2848,38 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_var_get(&mut self, name: &str, dst_rel: u32) -> Result<(), String> {
         if let Some(storage) = self.resolve_var(name) {
             match storage {
-                VarStorage::Local { slot, tdz, .. } => {
-                    if tdz {
+                VarStorage::Local {
+                    slot,
+                    wasm_local,
+                    tdz,
+                    ..
+                } => {
+                    if let Some(loc) = wasm_local {
+                        if tdz {
+                            self.emit_tdz_check_local(name, loc);
+                        }
                         self.body.local_get(self.l_faddr);
-                        self.body.i32_load(2, slot * 8 + 4);
-                        self.body.i32_const(TAG_EMPTY as i32);
-                        self.body.i32_eq();
-                        self.body.if_void();
-                        self.wasm_depth += 1;
-                        let sym = self.mc.intern_sym(name);
-                        let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
-                        self.body.local_get(P_RT);
-                        self.emit_sym_ref(sym);
-                        self.body.call(f);
-                        self.emit_check_throw();
-                        self.body.end();
-                        self.wasm_depth -= 1;
+                        self.body.local_get(loc);
+                        self.body.i64_store(3, dst_rel * 8);
+                    } else {
+                        if tdz {
+                            self.body.local_get(self.l_faddr);
+                            self.body.i32_load(2, slot * 8 + 4);
+                            self.body.i32_const(TAG_EMPTY as i32);
+                            self.body.i32_eq();
+                            self.body.if_void();
+                            self.wasm_depth += 1;
+                            let sym = self.mc.intern_sym(name);
+                            let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
+                            self.body.local_get(P_RT);
+                            self.emit_sym_ref(sym);
+                            self.body.call(f);
+                            self.emit_check_throw();
+                            self.body.end();
+                            self.wasm_depth -= 1;
+                        }
+                        self.emit_copy_rel_to_rel(slot, dst_rel);
                     }
-                    self.emit_copy_rel_to_rel(slot, dst_rel);
                 }
                 VarStorage::Env { env_idx, slot, .. } => {
                     let hops = self.env_hops(env_idx);
@@ -2806,30 +2945,39 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             match storage {
                 VarStorage::Local {
                     slot,
+                    wasm_local,
                     is_const,
                     tdz,
                 } => {
                     if tdz {
-                        self.body.local_get(self.l_faddr);
-                        self.body.i32_load(2, slot * 8 + 4);
-                        self.body.i32_const(TAG_EMPTY as i32);
-                        self.body.i32_eq();
-                        self.body.if_void();
-                        self.wasm_depth += 1;
-                        let sym = self.mc.intern_sym(name);
-                        let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
-                        self.body.local_get(P_RT);
-                        self.emit_sym_ref(sym);
-                        self.body.call(f);
-                        self.emit_check_throw();
-                        self.body.end();
-                        self.wasm_depth -= 1;
+                        if let Some(loc) = wasm_local {
+                            self.emit_tdz_check_local(name, loc);
+                        } else {
+                            self.body.local_get(self.l_faddr);
+                            self.body.i32_load(2, slot * 8 + 4);
+                            self.body.i32_const(TAG_EMPTY as i32);
+                            self.body.i32_eq();
+                            self.body.if_void();
+                            self.wasm_depth += 1;
+                            let sym = self.mc.intern_sym(name);
+                            let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
+                            self.body.local_get(P_RT);
+                            self.emit_sym_ref(sym);
+                            self.body.call(f);
+                            self.emit_check_throw();
+                            self.body.end();
+                            self.wasm_depth -= 1;
+                        }
                     }
                     if is_const {
                         let f = self.mc.import_fn("js_rt_throw_const", 1, true);
                         self.body.local_get(P_RT);
                         self.body.call(f);
                         self.emit_check_throw();
+                    } else if let Some(loc) = wasm_local {
+                        self.body.local_get(self.l_faddr);
+                        self.body.i64_load(3, src_rel * 8);
+                        self.emit_write_local_from_stack(slot, Some(loc));
                     } else {
                         self.emit_copy_rel_to_rel(src_rel, slot);
                     }
@@ -3115,12 +3263,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.call(f);
                 self.declare_in_current_scope(n.clone(), VarStorage::GlobalVar { sym });
             } else {
-                let slot = self.alloc_slot();
-                if is_tdz_param {
-                    self.emit_store_empty(slot);
-                } else {
-                    self.emit_store_undefined(slot);
-                }
                 let shadowed_by_param = params.iter().any(|p| {
                     let mut pn = Vec::new();
                     collect_pattern_names(p, &mut pn);
@@ -3128,14 +3270,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 });
                 let is_const =
                     self_expr_name == Some(n.as_str()) && !shadowed_by_param && self.is_strict;
-                self.declare_in_current_scope(
-                    n.clone(),
-                    VarStorage::Local {
-                        slot,
-                        is_const,
-                        tdz: is_tdz_param,
-                    },
-                );
+                let storage = self.alloc_local_var(is_const, is_tdz_param);
+                self.declare_in_current_scope(n.clone(), storage);
             }
         }
 
@@ -3166,16 +3302,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     },
                 );
             } else if !self.scopes.last().unwrap().vars.contains_key(n) {
-                let slot = self.alloc_slot();
-                self.emit_store_empty(slot);
-                self.declare_in_current_scope(
-                    n.clone(),
-                    VarStorage::Local {
-                        slot,
-                        is_const: *is_const,
-                        tdz: true,
-                    },
-                );
+                let storage = self.alloc_local_var(*is_const, true);
+                self.declare_in_current_scope(n.clone(), storage);
             }
         }
 

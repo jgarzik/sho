@@ -34,19 +34,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Stmt::Expr(expr) => {
-                let dst = self.alloc_slot();
-                self.compile_expr(expr, dst)?;
                 if self.is_script || self.is_direct_eval {
+                    let dst = self.alloc_slot();
+                    self.compile_expr(expr, dst)?;
                     self.emit_copy_rel_to_ret(dst);
+                } else {
+                    self.compile_expr_discard(expr)?;
                 }
                 Ok(())
             }
             Stmt::Block(stmts) => self.compile_block_stmts(stmts),
             Stmt::VarDecl { kind, decls } => self.compile_var_decl(*kind, decls),
             Stmt::If { test, cons, alt } => {
-                let cond = self.alloc_slot();
-                self.compile_expr(test, cond)?;
-                self.emit_to_bool_i32(cond);
+                self.compile_cond_i32(test)?;
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.compile_stmt(cons)?;
@@ -74,9 +74,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.wasm_depth += 1;
                 let loop_depth = self.wasm_depth;
 
-                let cond = self.alloc_slot();
-                self.compile_expr(test, cond)?;
-                self.emit_to_bool_i32(cond);
+                self.compile_cond_i32(test)?;
                 self.body.i32_eqz();
                 self.body.br_if(self.wasm_depth - break_depth);
 
@@ -146,9 +144,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(saved_env);
                 self.body.local_set(self.l_cur_env);
 
-                let cond = self.alloc_slot();
-                self.compile_expr(test, cond)?;
-                self.emit_to_bool_i32(cond);
+                self.compile_cond_i32(test)?;
                 self.body.br_if(self.wasm_depth - loop_depth);
 
                 self.body.end();
@@ -317,20 +313,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if self.scopes.last().unwrap().vars.contains_key(n) {
                 continue;
             }
-            let slot = self.alloc_slot();
-            if *is_fn {
-                self.emit_store_undefined(slot);
-            } else {
-                self.emit_store_empty(slot);
-            }
-            self.declare_in_current_scope(
-                n.clone(),
-                VarStorage::Local {
-                    slot,
-                    is_const: *is_const,
-                    tdz: !*is_fn,
-                },
-            );
+            let storage = self.alloc_local_var(*is_const, !*is_fn);
+            self.declare_in_current_scope(n.clone(), storage);
         }
 
         // Hoist block-level function declarations inside the block scope.
@@ -364,18 +348,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         kind: VarKind,
         decls: &[VarDeclarator],
     ) -> Result<(), String> {
-        let tmp = self.alloc_slot();
         for d in decls {
             if let Some(init) = &d.init {
+                if let Pattern::Ident(name) = &d.pat
+                    && !super::capture::is_anonymous_fn_def(init)
+                    && let Some(VarStorage::Local {
+                        slot,
+                        wasm_local: Some(loc),
+                        ..
+                    }) = self.resolve_var(name)
+                {
+                    self.compile_expr_i64(init)?;
+                    self.emit_write_local_from_stack(slot, Some(loc));
+                    continue;
+                }
+                let mark = self.save_temps();
+                let tmp = self.alloc_slot();
                 if let Pattern::Ident(name) = &d.pat {
                     self.compile_expr_named(init, tmp, name)?;
                 } else {
                     self.compile_expr(init, tmp)?;
                 }
                 self.compile_pattern_bind(&d.pat, tmp, true)?;
+                self.restore_temps(mark);
             } else if kind == VarKind::Let {
+                let mark = self.save_temps();
+                let tmp = self.alloc_slot();
                 self.emit_store_undefined(tmp);
                 self.compile_pattern_bind(&d.pat, tmp, true)?;
+                self.restore_temps(mark);
             }
         }
         Ok(())
@@ -410,24 +411,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             for n in names {
                 if !self.scopes.last().unwrap().vars.contains_key(&n) {
-                    let slot = self.alloc_slot();
-                    self.emit_store_empty(slot);
-                    self.declare_in_current_scope(
-                        n,
-                        VarStorage::Local {
-                            slot,
-                            is_const: *kind == VarKind::Const,
-                            tdz: true,
-                        },
-                    );
+                    let storage = self.alloc_local_var(*kind == VarKind::Const, true);
+                    self.declare_in_current_scope(n, storage);
                 }
             }
             self.compile_var_decl(*kind, decls)?;
         } else if let Some(ForInit::Var(VarKind::Var, decls)) = init {
             self.compile_var_decl(VarKind::Var, decls)?;
         } else if let Some(ForInit::Expr(e)) = init {
-            let tmp = self.alloc_slot();
-            self.compile_expr(e, tmp)?;
+            self.compile_expr_discard(e)?;
         }
 
         let saved_loop_env = self.add_i32_local();
@@ -449,9 +441,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_set(iter_env);
 
         if let Some(t) = test {
-            let cond = self.alloc_slot();
-            self.compile_expr(t, cond)?;
-            self.emit_to_bool_i32(cond);
+            self.compile_cond_i32(t)?;
             self.body.i32_eqz();
             self.body.br_if(self.wasm_depth - break_depth);
         }
@@ -488,8 +478,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         if let Some(u) = update {
-            let tmp = self.alloc_slot();
-            self.compile_expr(u, tmp)?;
+            self.compile_expr_discard(u)?;
         }
 
         self.body.br(self.wasm_depth - loop_depth);
@@ -579,16 +568,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.push_scope(env_vars);
             for n in names {
                 if !self.scopes.last().unwrap().vars.contains_key(&n) {
-                    let slot = self.alloc_slot();
-                    self.emit_store_empty(slot);
-                    self.declare_in_current_scope(
-                        n,
-                        VarStorage::Local {
-                            slot,
-                            is_const: *kind == VarKind::Const,
-                            tdz: true,
-                        },
-                    );
+                    let storage = self.alloc_local_var(*kind == VarKind::Const, true);
+                    self.declare_in_current_scope(n, storage);
                 }
             }
             self.compile_pattern_bind(pat, item_slot, true)?;
@@ -732,16 +713,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.push_scope(env_vars);
             for n in names {
                 if !self.scopes.last().unwrap().vars.contains_key(&n) {
-                    let slot = self.alloc_slot();
-                    self.emit_store_empty(slot);
-                    self.declare_in_current_scope(
-                        n,
-                        VarStorage::Local {
-                            slot,
-                            is_const: *kind == VarKind::Const,
-                            tdz: true,
-                        },
-                    );
+                    let storage = self.alloc_local_var(*kind == VarKind::Const, true);
+                    self.declare_in_current_scope(n, storage);
                 }
             }
             self.compile_pattern_bind(pat, item_slot, true)?;
@@ -935,20 +908,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if self.scopes.last().unwrap().vars.contains_key(n) {
                 continue;
             }
-            let slot = self.alloc_slot();
-            if *is_fn {
-                self.emit_store_undefined(slot);
-            } else {
-                self.emit_store_empty(slot);
-            }
-            self.declare_in_current_scope(
-                n.clone(),
-                VarStorage::Local {
-                    slot,
-                    is_const: *is_const,
-                    tdz: !*is_fn,
-                },
-            );
+            let storage = self.alloc_local_var(*is_const, !*is_fn);
+            self.declare_in_current_scope(n.clone(), storage);
         }
         for s in all_case_stmts {
             if let Stmt::FuncDecl(f) = s
@@ -1172,16 +1133,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.push_scope(env_vars);
                 for n in names {
                     if !self.scopes.last().unwrap().vars.contains_key(&n) {
-                        let slot = self.alloc_slot();
-                        self.emit_store_undefined(slot);
-                        self.declare_in_current_scope(
-                            n,
-                            VarStorage::Local {
-                                slot,
-                                is_const: false,
-                                tdz: false,
-                            },
-                        );
+                        let storage = self.alloc_local_var(false, false);
+                        self.declare_in_current_scope(n, storage);
                     }
                 }
                 self.compile_pattern_bind(p, exc_slot, true)?;

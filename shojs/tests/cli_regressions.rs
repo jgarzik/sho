@@ -2213,3 +2213,139 @@ console.log('T5B_ARRAY_MATH_OK');
         "T5B_ARRAY_MATH_OK\n"
     );
 }
+
+#[test]
+fn track5c_register_locals_and_fast_val_invariants() {
+    let tmp = TempDir::new("track5c-fast-val");
+    let script = tmp.path().join("t5c_fast_val.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+
+// 1. TDZ must still throw across switch cases and before let/const init.
+function switchTdz(v) {
+  switch (v) {
+    case 1:
+      let x = 10;
+      return x;
+    case 2:
+      return x;
+  }
+}
+assert.strictEqual(switchTdz(1), 10);
+assert.throws(() => switchTdz(2), ReferenceError);
+
+function assignToConst() {
+  const c = 5;
+  c = 6;
+}
+assert.throws(assignToConst, TypeError);
+
+// 2. ECMA-262 left-to-right operand capture: `a + (a = 10)` uses old `a`.
+function lhsCapture() {
+  let a = 1;
+  const r = a + (a = 10);
+  return [r, a];
+}
+assert.deepStrictEqual(lhsCapture(), [11, 10]);
+
+// 3. GC rooting when non-const local receiver/lhs is overwritten during rhs GC churn.
+function churnGc() {
+  let last = null;
+  for (let i = 0; i < 4000; i++) {
+    last = { k: i, s: 'str_' + i };
+  }
+  return last;
+}
+function nonConstObjRooting() {
+  let holder = { tag: 'alive', x: 1 };
+  const ref = holder;
+  holder.x = (holder = null, churnGc(), 42);
+  return ref.x;
+}
+assert.strictEqual(nonConstObjRooting(), 42);
+
+function nonConstStringLhsRooting() {
+  let s = 'prefix_' + String(12345);
+  const out = s + (s = null, churnGc(), '_suffix');
+  return out;
+}
+assert.strictEqual(nonConstStringLhsRooting(), 'prefix_12345_suffix');
+
+// 4. Fused branch conditionals across Int50, f64, NaN, -0.0, BigInt, strings, logicals.
+function condMatrix(a, b) {
+  let mask = 0;
+  if (a < b) mask |= 1;
+  if (a <= b) mask |= 2;
+  if (a > b) mask |= 4;
+  if (a >= b) mask |= 8;
+  if (a === b) mask |= 16;
+  if (a !== b) mask |= 32;
+  if (!(a === b) && (a < b || a > b)) mask |= 64;
+  return mask;
+}
+assert.strictEqual(condMatrix(1, 2), 1 | 2 | 32 | 64);
+assert.strictEqual(condMatrix(2.5, 2.5), 2 | 8 | 16);
+assert.strictEqual(condMatrix(NaN, 1), 32);
+assert.strictEqual(condMatrix(-0.0, 0), 2 | 8 | 16);
+assert.strictEqual(condMatrix(10n, 20n), 1 | 2 | 32 | 64);
+
+let truthyChecks = 0;
+if (0n) truthyChecks |= 1;
+if (1n) truthyChecks |= 2;
+if ('') truthyChecks |= 4;
+if ('x') truthyChecks |= 8;
+if (-0.0) truthyChecks |= 16;
+if (NaN) truthyChecks |= 32;
+if ({}) truthyChecks |= 64;
+assert.strictEqual(truthyChecks, 2 | 8 | 64);
+
+// 5. Pure f64, mixed Int50/f64, Int50 boundary, unary negation, BigInt arithmetic.
+function fpAndEdge(n) {
+  let x = 1.5;
+  let y = 2.25;
+  for (let i = 0; i < n; i++) {
+    x = x + y;
+    y = y * 1.0 + 0.5;
+  }
+  const zero = 0;
+  return [x, Object.is(-zero, -0.0), -(-5), -(1.5), (10n + 20n) * 3n];
+}
+const [fx, isNegZero, pos5, neg15, big90] = fpAndEdge(4);
+assert.strictEqual(fx, 13.5);
+assert.strictEqual(isNegZero, true);
+assert.strictEqual(pos5, 5);
+assert.strictEqual(neg15, -1.5);
+assert.strictEqual(big90, 90n);
+
+// 6. Post/pre increment & compound assignment on register locals and object fields.
+function loopUpdates() {
+  let i = 0;
+  let sum = 0;
+  do {
+    sum += i;
+    i++;
+  } while (i < 10);
+  const obj = { v: 1.5 };
+  obj.v += 2.5;
+  obj.v *= 3;
+  return [sum, i, obj.v];
+}
+assert.deepStrictEqual(loopUpdates(), [45, 10, 12]);
+
+console.log('T5C_FAST_VAL_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5c_register_locals_and_fast_val_invariants failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5C_FAST_VAL_OK\n");
+}

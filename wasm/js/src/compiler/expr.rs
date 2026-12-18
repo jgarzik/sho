@@ -24,7 +24,7 @@ enum InvokeKind {
     SuperCall,
 }
 
-fn binop_code(op: BinOp) -> u32 {
+pub(super) fn binop_code(op: BinOp) -> u32 {
     match op {
         BinOp::Add => BINOP_ADD,
         BinOp::Sub => BINOP_SUB,
@@ -529,6 +529,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::Unary(op, arg) => self.compile_unary(*op, arg, dst),
             Expr::Update { op, prefix, target } => self.compile_update(*op, *prefix, target, dst),
             Expr::Binary(op, lhs, rhs) => {
+                if !self.is_suspendable() && super::fast_val::is_fast_binop(*op) {
+                    self.compile_expr_i64(expr)?;
+                    self.body.local_set(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_store(3, dst * 8);
+                    return Ok(());
+                }
                 let l = self.alloc_slot();
                 let r = self.alloc_slot();
                 self.compile_expr(lhs, l)?;
@@ -614,9 +622,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Assign { op, left, right } => self.compile_assign(*op, left, right, dst),
             Expr::Conditional { test, cons, alt } => {
-                let c = self.alloc_slot();
-                self.compile_expr(test, c)?;
                 if self.is_suspendable() {
+                    let c = self.alloc_slot();
+                    self.compile_expr(test, c)?;
                     let then_bb = self.new_gen_block();
                     let else_bb = self.new_gen_block();
                     let join_bb = self.new_gen_block();
@@ -640,7 +648,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.switch_gen_block(join_bb);
                     return Ok(());
                 }
-                self.emit_to_bool_i32(c);
+                self.compile_cond_i32(test)?;
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.compile_expr(cons, dst)?;
@@ -661,6 +669,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 prop,
                 optional,
             } => {
+                if !*optional
+                    && !self.is_suspendable()
+                    && matches!(prop, MemberProp::Named(_) | MemberProp::Computed(_))
+                {
+                    self.compile_expr_i64(expr)?;
+                    self.body.local_set(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_store(3, dst * 8);
+                    return Ok(());
+                }
                 let obj_slot = self.alloc_slot();
                 self.compile_expr(obj, obj_slot)?;
                 if *optional {
@@ -2924,7 +2943,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 }
 
-fn emit_math_unary_f64_op(body: &mut crate::wasm_emit::FuncBody, op: u32) {
+pub(super) fn emit_math_unary_f64_op(body: &mut crate::wasm_emit::FuncBody, op: u32) {
     match op {
         crate::abi::MATH_UNOP_SQRT => body.f64_sqrt(),
         crate::abi::MATH_UNOP_ABS => body.f64_abs(),
