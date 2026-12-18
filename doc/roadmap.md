@@ -19,12 +19,14 @@ architecture lives in [DESIGN.md](../DESIGN.md).
   binary Core 3.0 spec compliance) and >90% full standard ECMA-262 JavaScript
   (CI-gated on upstream Test262) are achieved.
 
-## 1. Steady-state JS throughput and disk code cache
+## 1. Steady-state JS throughput
 
 `shojs` beats Node.js on cold CLI and end-to-end Node workloads via build-time
 Cranelift AOT (`shomado_{unicode,regexp,js}` plus all 13 Node/Web JS runtime
-bundles) and dynamic Tier-1 -> Cranelift Tier-2 promotion. Remaining work
-targets the steady-state gap against V8 TurboFan (see
+bundles), dynamic Tier-1 -> Cranelift Tier-2 promotion, per-table direct
+`call_indirect` dispatch, hand-emitted PIC import stubs, a strict single-mapping
+2 MiB `WxArena` slab pool, and an authenticated disk code cache. Remaining work
+targets the steady-state JS gap against V8 TurboFan (see
 [perf-ideas.md](perf-ideas.md)):
 
 - **JavaScript engine steady-state optimizations:**
@@ -35,17 +37,17 @@ targets the steady-state gap against V8 TurboFan (see
   - **Guest Wasm arena allocator:** Replace `dlmalloc` for short-lived AST,
     IR, Wasm-emit, and compiler scratch allocations in `shomado_js.wasm` with
     a custom arena/bump allocator.
-- **Native Cranelift & dynamic JIT improvements:** Fast `call_indirect`
-  dispatch, hand-emitted PIC import dispatch stubs for dynamic tier-up, and
-  ping-pong dynamic `WxArena` allocation.
-- **Authenticated disk code cache:** Key cached native artifacts for dynamic
-  `.wasm` by module hash, compiler build, CPU feature level, and
-  `AOT_ABI_VERSION`.
+- **Background/OSR tier-up:** Compile hot dynamic modules on a worker thread
+  or at hot loop back-edges so single-call long loops promote mid-loop without
+  blocking execution.
 
-## 2. Product packaging (`shoken`, `shomado`, `shojs`) and WASI adapters
+## 2. Product packaging (`shoken`, `shomado`, `shojs`), Windows I/O, and WASI
 
-Formalize the multi-product catalog and standards adapters:
+Formalize the multi-product catalog, native OS backends, and standards adapters:
 
+- **Native Windows async I/O backend:** Add a native Windows `IOCP + RIO`
+  proactor backend for `shoken` (`>= x86-64-v3`) without lowest-common-
+  denominator portability wrappers.
 - **Packaging and schemas:** Publish versioned `shoken` engine releases, a
   versioned `shomado` `.wasm` module catalog with `interfaces/` schemas, and
   `shojs` distribution builds while keeping `shoken::aot` build-time embedding

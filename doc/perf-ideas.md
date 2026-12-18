@@ -7,16 +7,7 @@ correctness, W^X, or SFI isolation.
 
 ## Native x86-64-v3 JIT and Cranelift backend (`src/compile/`, `src/cranelift/`)
 
-1. **Fast `call_indirect` dispatch.** Inline or streamline the table bounds and
-   type check in `call_indirect` (`wasm_call_indirect_100k` is `0.04x` of V8)
-   and avoid redundant `clif_delta` indirection when caller and callee share
-   Tier-2 ABI.
-2. **Hand-emitted Cranelift import stubs.** Emit fixed PIC x86-64 import
-   dispatch stubs directly instead of running Cranelift's full egraph/regalloc
-   pipeline per imported `js_rt_*` helper during dynamic `WASM_CTL_OPTIMIZE_MODULE`.
-3. **Ping-pong dynamic `WxArena`.** Bump-allocate small dynamic WASM modules
-   from a shared arena to avoid per-`eval` `mmap`/`mprotect` syscalls.
-4. **Background/OSR tier-up.** Compile hot dynamic modules on a worker thread
+1. **Background/OSR tier-up.** Compile hot dynamic modules on a worker thread
    or at hot loop back-edges so single-call long loops promote mid-loop without
    blocking execution.
 
