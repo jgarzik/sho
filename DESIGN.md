@@ -222,33 +222,42 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
   `OP_CLOCK_NOW`, `OP_MODULE_CALL`, `OP_WASM_CTL`, `OP_RANDOM_BYTES`,
   `OP_IO_CLOSE`, `OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`).
-  Pending SQEs persist across calls with kernel-owned pinned buffers (guest
-  memory pointers are never handed to Linux `io_uring`), and unreaped CQEs are
-  bounded (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages
-  queued atomically, returning `RING_EBUFFER_TOO_SMALL` (`-5`) with exact
-  required byte length in `GuestCqe.aux`; OS syscall failures map to `RING_*`
-  / `RING_EIO` (`-10`) with the exact positive Linux `errno` in
-  `GuestCqe.aux`.
-- **Capability-gated async host I/O (`OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`,
+  Pending SQEs persist across calls (up to `MAX_PENDING_GUEST_SQES`), and
+  unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`). Security-checked
+  metadata (paths, `OpenHow`, `sockaddr`, descriptors) is always copied to
+  host memory before capability validation; opaque byte payloads for
+  `OP_FS_READ`, `OP_FS_WRITE`, `OP_NET_SEND`, and non-`NET_MSG_ADDR`
+  `OP_NET_RECV` perform zero-copy DMA directly against bounds-validated guest
+  linear memory pinned via `Arc<MmapRegion>` until the final CQE (with
+  per-domain in-flight byte quotas `MAX_DOMAIN_INFLIGHT_IO_BYTES` and raw
+  pointer host access avoiding whole-memory `&mut [u8]` aliasing).
+  `OP_IPC_RECV` keeps oversized messages queued atomically, returning
+  `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required byte length in
+  `GuestCqe.aux`; OS syscall failures map to `RING_*` / `RING_EIO` (`-10`)
+  with the exact positive Linux `errno` in `GuestCqe.aux`.
+- **Capability-gated host I/O (`OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`,
   `OP_PROC_*`).** Native Linux 6.1+ filesystem (`OPENAT2` with
   `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, `READ`, `WRITE`, `STATX`,
-  `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `FSYNC`, `CLOSE`), TCP/UDP/Unix sockets
-  (`SOCKET`, `BIND`, `LISTEN`, single-shot and `IORING_ACCEPT_MULTISHOT`
-  `ACCEPT`, `CONNECT`, `SEND`/`SENDMSG`, `RECV`/`RECVMSG`, `SHUTDOWN`,
-  `SOCKOPT`), and async `pidfd` child waits (`POLL_ADD`) execute directly on
-  each worker's single-issuer `io_uring` ring, with cross-worker cancellation
-  routed via `IORING_OP_MSG_RING` + `IORING_OP_ASYNC_CANCEL` and per-domain
-  in-flight host I/O buffer quotas (`MAX_DOMAIN_INFLIGHT_IO_BYTES`). For
-  multishot `OP_NET_ACCEPT`, `RING_MORE` (`1`) signals a continuing accept
-  (new socket handle in `aux`) while any negative status is strictly terminal;
-  byte-transfer opcodes report non-negative byte counts in `status`.
-  Non-`io_uring` blocking libc/NSS calls run on separate lazy bounded helper
-  pools (`getdents64` readdir with kernel `d_off` cookie pagination, and
-  `getaddrinfo` DNS detached on shutdown) with per-domain concurrency caps.
-  `OP_RANDOM_BYTES` (up to 64 KiB via `getrandom(2)`), `OP_PROC_INFO`
-  (`argv`/`env`/`cwd`/`stdio`), and `OP_PROC_SPAWN` (absolute paths only,
-  filtered guest env, default signal dispositions restored) are strictly
-  default-deny on `CapTable::new()`.
+  `READDIR`, `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `FSYNC`, `CLOSE`),
+  TCP/UDP/Unix sockets (`SOCKET`, `BIND`, `LISTEN`, single-shot and
+  `IORING_ACCEPT_MULTISHOT` `ACCEPT`, `CONNECT`, `SEND`/`SENDMSG`,
+  `RECV`/`RECVMSG`, `SHUTDOWN`, `SOCKOPT`), and async `pidfd` child waits
+  (`POLL_ADD`) execute on each worker's single-issuer `io_uring` ring, with
+  solo-worker direct `io_uring_enter(to_submit, 1, GETEVENTS)` avoiding fiber
+  switches when eligible, cross-worker cancellation routed via
+  `IORING_OP_MSG_RING` + `IORING_OP_ASYNC_CANCEL`, and synchronous direct
+  syscalls for single-SQE blocking regular-file ops (`openat2`, `pread`/
+  `pwrite`, `unlinkat`, exclusive `close`), stack-buffered `statx`, and
+  stack-buffered `getdents64` pagination (pipes, sockets, and all batched/
+  async ops remain strictly asynchronous on `io_uring`). For multishot
+  `OP_NET_ACCEPT`, `RING_MORE` (`1`) signals a continuing accept (new socket
+  handle in `aux`) while any negative status is strictly terminal;
+  byte-transfer opcodes report non-negative byte counts in `status`. Blocking
+  NSS `getaddrinfo` DNS lookups run on a lazy bounded helper pool (detached
+  on shutdown) with per-domain concurrency caps. `OP_RANDOM_BYTES` (up to
+  64 KiB via `getrandom(2)`), `OP_PROC_INFO` (`argv`/`env`/`cwd`/`stdio`),
+  and `OP_PROC_SPAWN` (absolute paths only, filtered guest env, default
+  signal dispositions restored) are strictly default-deny on `CapTable::new()`.
 - **Capability-gated dynamic WASM loading and JS API control plane.** Domains
   granted `Rights::CODE_LOAD` (default-deny) compile validated `.wasm` binaries
   inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked against the

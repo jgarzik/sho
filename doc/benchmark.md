@@ -28,6 +28,9 @@ runtime overhead:
 `scripts/bench_vs_node.py` runs matched Node.js workloads (cold startup, JS
 compute + JSON, filesystem I/O, crypto + zlib, and HTTP/1.1 loopback server +
 `fetch`) on both `shojs` and `node` with byte-exact output checks.
+`scripts/bench_io_vs_node.py` isolates sustained in-process File I/O, TCP, and
+HTTP/1.1 throughput and latency (excluding process startup via warmup +
+`process.hrtime.bigint()`) with byte-exact checksum verification.
 
 Passing `--perf` collects Linux `perf stat` counters (`cycles`, `instructions`,
 IPC, `branches`, `branch-misses`, `cache-references`, `cache-misses`) and
@@ -39,6 +42,9 @@ IPC, `branches`, `branch-misses`, `cache-references`, `cache-misses`) and
 ```bash
 # Node.js workload A/B benchmark (startup, compute, FS, crypto/zlib, HTTP)
 python3 scripts/bench_vs_node.py --runs 5
+
+# Sustained in-process File I/O, TCP, and HTTP/1.1 A/B benchmark
+python3 scripts/bench_io_vs_node.py --runs 5
 
 # Full 4-mode A/B run with hardware perf counters
 tools/bench-js --runs 5 --perf --json-out bench-results.json
@@ -89,6 +95,26 @@ x86-64-v3 Linux host (`shojs` release vs `node v26.15.0`):
 | FS sync write/read/rm (100 files) | 10.99 | 20.33 | 1.85x |
 | Crypto SHA-256 + Zlib gzip (50x) | 9.01 | 25.00 | 2.77x |
 | HTTP/1.1 loopback server + `fetch` (50 reqs) | 31.31 | 70.09 | 2.24x |
+
+### Sustained File I/O, TCP, and HTTP/1.1 A/B snapshot
+
+Captured with `python3 scripts/bench_io_vs_node.py --runs 5` (in-process
+warmed steady-state timings excluding process startup, `shojs` release vs
+`node v26.15.0`, `node / shojs` where `>1.0x` means `shojs` is faster):
+
+| Benchmark | `shojs` (ms) | `node` (ms) | `node / shojs` |
+| :--- | ---: | ---: | ---: |
+| FS sync write+read 1000x4KiB | 18.00 | 16.66 | 0.93x |
+| FS sync stat(2000x) + readdir(200x100) | 7.00 | 9.10 | 1.30x |
+| FS sync 32MiB write+read (64KiB chunks) | 16.00 | 15.53 | 0.97x |
+| FS async promises.readFile 8x128x16KiB | 8.00 | 6.27 | 0.78x |
+| FS stream ReadStream->WriteStream 16MiB | 11.00 | 12.09 | 1.10x |
+| TCP echo ping-pong 2000x64B | 25.00 | 12.23 | 0.49x |
+| TCP loopback bulk 32MiB (64KiB chunks) | 9.00 | 15.36 | 1.71x |
+| TCP 100 concurrent sockets x 20 echoes | 49.00 | 46.32 | 0.94x |
+| HTTP/1.1 keep-alive 16 clients x 100 reqs | 103.00 | 50.49 | 0.49x |
+| HTTP/1.1 chunked 100 reqs x 16x8KiB (12.8MiB) | 21.00 | 15.02 | 0.71x |
+| **Geomean (10 cases)** | — | — | **0.88x** |
 
 ### Cold CLI and steady JS
 
