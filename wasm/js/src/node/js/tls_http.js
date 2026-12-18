@@ -209,16 +209,33 @@
   }
 
   class IncomingMessage extends Readable {
-    constructor(socket) {
+    constructor(socket, parsed, isResponse) {
       super();
       this.socket = socket;
-      this.httpVersion = '1.1';
-      this.headers = Object.create(null);
-      this.rawHeaders = [];
-      this.method = null;
-      this.url = '';
-      this.statusCode = null;
-      this.statusMessage = null;
+      if (parsed) {
+        this.httpVersion = parsed.httpVersion;
+        this.headers = parsed.headers;
+        this.rawHeaders = parsed.rawHeaders;
+        if (isResponse) {
+          this.method = null;
+          this.url = '';
+          this.statusCode = parsed.statusCode;
+          this.statusMessage = parsed.statusMessage || STATUS_CODES[parsed.statusCode] || '';
+        } else {
+          this.method = parsed.method;
+          this.url = parsed.url;
+          this.statusCode = null;
+          this.statusMessage = null;
+        }
+      } else {
+        this.httpVersion = '1.1';
+        this.headers = Object.create(null);
+        this.rawHeaders = [];
+        this.method = null;
+        this.url = '';
+        this.statusCode = null;
+        this.statusMessage = null;
+      }
       this.complete = false;
     }
   }
@@ -328,7 +345,7 @@
       if (autoTE) pairs.push('Transfer-Encoding', 'chunked');
       if (autoConn !== null) pairs.push('Connection', autoConn);
       const msg = this.statusMessage || STATUS_CODES[this.statusCode] || 'OK';
-      const headBuf = b.httpFormatHead(false, String(this.statusCode), msg, pairs, initialBody || null);
+      const headBuf = b.httpFormatHead(false, this.statusCode, msg, pairs, initialBody || null);
       // Commit header state ONLY after `httpFormatHead` succeeds so a failed
       // attempt (e.g. invalid statusMessage or non-Latin1 header) can be
       // retried cleanly without skipping the response head.
@@ -409,6 +426,23 @@
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8');
           this._sendHead(buf.length, buf.length > 0 ? buf : null);
         }
+        // Fast-path direct finish when head + entire body have been flushed without pending writes.
+        if (!this._writing && (this._pending === null || this._pendingHead >= this._pending.length) && this._corked === 0) {
+          this.writableEnded = true;
+          this._uncorkSocket();
+          if (this.socket._httpActiveCount > 0) this.socket._httpActiveCount--;
+          if (!this._keepAlive || (this.socket._closeAfterRes && this.socket._httpActiveCount === 0)) {
+            this.socket.end();
+          }
+          if (!this.writableFinished) {
+            this.writableFinished = true;
+            this.writable = false;
+            if (typeof cb === 'function') this.once('finish', cb);
+            this._emit0('finish');
+            this._emit0('close');
+          }
+          return this;
+        }
         chunk = undefined;
       }
       return super.end(chunk, encoding, cb);
@@ -476,12 +510,7 @@
             return;
           }
           bufOff = parsedHead.headEnd;
-          const req = new IncomingMessage(socket);
-          req.method = parsedHead.method;
-          req.url = parsedHead.url;
-          req.httpVersion = parsedHead.httpVersion;
-          req.headers = parsedHead.headers;
-          req.rawHeaders = parsedHead.rawHeaders;
+          const req = new IncomingMessage(socket, parsedHead, false);
           const keepAlive = !socket._closeAfterRes && parsedHead.keepAlive;
           socket._httpActiveCount++;
           const res = new ServerResponse(socket, keepAlive);
@@ -639,7 +668,7 @@
       list = [];
       httpKeepAlivePool.set(key, list);
     }
-    if (list.length >= 8) {
+    if (list.length >= 256) {
       sock.destroy();
       return;
     }
@@ -647,6 +676,195 @@
     sock._httpPoolKey = key;
     sock.unref();
     list.push(sock);
+  }
+
+  class HttpClientExchange {
+    constructor(req, payload, connectHost, poolKey) {
+      this.req = req;
+      this.payload = payload;
+      this.connectHost = connectHost;
+      this.poolKey = poolKey;
+      this.sock = null;
+      this.reused = false;
+      this.buf = EMPTY_BUF;
+      this.bufOff = 0;
+      this.res = null;
+      this.isChunked = false;
+      this.remaining = null;
+      this.resKeepAlive = false;
+      this.settled = false;
+    }
+    makeHangUpErr() {
+      const e = new Error('socket hang up');
+      e.code = 'ECONNRESET';
+      return e;
+    }
+    finishRes() {
+      const res = this.res;
+      if (res && !res.complete) {
+        res.complete = true;
+        res.push(null);
+      }
+    }
+    completeSocket(reusable) {
+      if (this.settled) return;
+      this.settled = true;
+      const sock = this.sock;
+      sock._httpActive = null;
+      if (reusable && this.poolKey && this.resKeepAlive && this.bufOff >= this.buf.length) {
+        releasePooledHttpSocket(this.poolKey, sock);
+      } else {
+        sock.destroy();
+      }
+    }
+    sendAttempt(allowPooled) {
+      this.reused = false;
+      this.buf = EMPTY_BUF;
+      this.bufOff = 0;
+      this.res = null;
+      this.isChunked = false;
+      this.remaining = null;
+      this.resKeepAlive = false;
+      this.settled = false;
+      const req = this.req;
+      let sock = (allowPooled && this.poolKey) ? acquirePooledHttpSocket(this.poolKey) : null;
+      if (sock) {
+        this.reused = true;
+      } else {
+        const opts = req._opts;
+        sock = req._isHttps
+          ? tlsModule.connect({
+              host: this.connectHost,
+              port: req.port,
+              servername: opts.servername || this.connectHost,
+              rejectUnauthorized: opts.rejectUnauthorized !== false,
+              ca: opts.ca,
+              family: opts.family,
+              autoSelectFamily: opts.autoSelectFamily,
+              lookup: opts.lookup,
+            })
+          : netModule.connect({
+              host: this.connectHost,
+              port: req.port,
+              family: opts.family,
+              autoSelectFamily: opts.autoSelectFamily,
+              lookup: opts.lookup,
+            });
+        if (!req._isHttps) {
+          sock.once('connect', () => sock.setNoDelay(true));
+        }
+      }
+      this.sock = sock;
+      req.socket = sock;
+      req._emit1('socket', sock);
+      ensureHttpClientDispatcher(sock);
+      sock._httpActive = this;
+      sock.write(this.payload);
+    }
+    onData(chunk) {
+      if (this.bufOff >= this.buf.length) {
+        this.buf = chunk;
+        this.bufOff = 0;
+      } else {
+        const rem = this.bufOff === 0 ? this.buf : this.buf.subarray(this.bufOff);
+        this.buf = b.bufConcat([rem, chunk]);
+        this.bufOff = 0;
+      }
+      try {
+        while (!this.res) {
+          const parsed = b.httpParseHead(this.buf, this.bufOff, true);
+          if (!parsed) return;
+          this.bufOff = parsed.headEnd;
+          const code = parsed.statusCode;
+          if (code >= 100 && code < 200 && code !== 101) {
+            continue;
+          }
+          const res = new IncomingMessage(this.sock, parsed, true);
+          this.res = res;
+          this.resKeepAlive = parsed.keepAlive;
+          this.isChunked = parsed.chunked;
+          if (!this.isChunked && parsed.contentLength >= 0) {
+            this.remaining = parsed.contentLength;
+          }
+          this.req._emit1('response', res);
+          if (this.req.method === 'HEAD' || code === 204 || code === 304) {
+            this.completeSocket(true);
+            this.finishRes();
+            return;
+          }
+        }
+        const res = this.res;
+        if (res && !res.complete) {
+          if (this.isChunked) {
+            const r = b.httpParseChunked(this.buf, this.bufOff);
+            if (r.consumed > 0) this.bufOff += r.consumed;
+            if (r.data !== null) res.push(r.data);
+            if (r.done) { this.completeSocket(true); this.finishRes(); return; }
+          } else if (this.remaining !== null) {
+            const avail = this.buf.length - this.bufOff;
+            const take = this.remaining < avail ? this.remaining : avail;
+            if (take > 0) {
+              if (this.bufOff === 0 && take === this.buf.length) {
+                const whole = this.buf;
+                this.buf = EMPTY_BUF;
+                this.bufOff = 0;
+                res.push(whole);
+              } else {
+                res.push(Buffer.from(this.buf.subarray(this.bufOff, this.bufOff + take)));
+                this.bufOff += take;
+              }
+              this.remaining -= take;
+            }
+            if (this.remaining <= 0) { this.completeSocket(true); this.finishRes(); return; }
+          } else if (this.bufOff < this.buf.length) {
+            const out = this.bufOff === 0 ? this.buf : this.buf.subarray(this.bufOff);
+            this.buf = EMPTY_BUF;
+            this.bufOff = 0;
+            res.push(out);
+          }
+        }
+        if (this.bufOff >= this.buf.length) {
+          this.buf = EMPTY_BUF;
+          this.bufOff = 0;
+        }
+      } catch (err) {
+        this.completeSocket(false);
+        this.req._emit1('error', err);
+      }
+    }
+    onEnd() {
+      if (this.settled) return;
+      const res = this.res;
+      if (!res) {
+        const wasReused = this.reused;
+        this.completeSocket(false);
+        if (wasReused) {
+          this.sendAttempt(false);
+          return;
+        }
+        this.req.emit('error', this.makeHangUpErr());
+        return;
+      }
+      if ((this.remaining !== null && this.remaining > 0) || (this.isChunked && !res.complete)) {
+        this.completeSocket(false);
+        const err = this.makeHangUpErr();
+        res.emit('error', err);
+        this.req.emit('error', err);
+        return;
+      }
+      this.finishRes();
+      this.completeSocket(false);
+    }
+    onError(err) {
+      if (this.settled) return;
+      if (!this.res && this.reused) {
+        this.completeSocket(false);
+        this.sendAttempt(false);
+        return;
+      }
+      this.completeSocket(false);
+      this.req.emit('error', err);
+    }
   }
 
   class ClientRequest extends Writable {
@@ -679,7 +897,7 @@
         this._hdrOrder.push('connection');
         this._hdrs.connection = ['Connection', this._isHttps ? 'close' : 'keep-alive'];
       }
-      this._bodyChunks = [];
+      this._bodyChunks = null;
       this._sent = false;
       this.socket = null;
       if (typeof cb === 'function') this.once('response', cb);
@@ -701,15 +919,20 @@
       }
     }
     _write(chunk, encoding, cb) {
-      this._bodyChunks.push(Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk, encoding || 'utf8'));
+      const buf = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk, encoding || 'utf8');
+      if (this._bodyChunks === null) this._bodyChunks = [buf];
+      else this._bodyChunks.push(buf);
       cb();
     }
-    _final(cb) {
-      if (this._sent) { cb(); return; }
+    _sendNow() {
+      if (this._sent) return null;
       this._sent = true;
       let body = null;
-      if (this._bodyChunks.length === 1) body = this._bodyChunks[0];
-      else if (this._bodyChunks.length > 1) body = b.bufConcat(this._bodyChunks);
+      const chunks = this._bodyChunks;
+      if (chunks !== null) {
+        if (chunks.length === 1) body = chunks[0];
+        else if (chunks.length > 1) body = b.bufConcat(chunks);
+      }
       if (body && body.length > 0 && this._hdrs['content-length'] === undefined) {
         this._hdrOrder.push('content-length');
         this._hdrs['content-length'] = ['Content-Length', String(body.length)];
@@ -723,8 +946,7 @@
       try {
         payload = b.httpFormatHead(true, this.method, this.path, pairs, body && body.length > 0 ? body : null);
       } catch (err) {
-        cb(err);
-        return;
+        return err;
       }
 
       const connectHost = this.host.startsWith('[') && this.host.endsWith(']')
@@ -737,191 +959,44 @@
         && !this._opts.family;
       const poolKey = canPool ? `${connectHost}:${this.port}` : null;
 
-      const sendAttempt = (allowPooled) => {
-        let reused = false;
-        let sock = (allowPooled && poolKey) ? acquirePooledHttpSocket(poolKey) : null;
-        if (sock) {
-          reused = true;
-        } else {
-          sock = this._isHttps
-            ? tlsModule.connect({
-                host: connectHost,
-                port: this.port,
-                servername: this._opts.servername || connectHost,
-                rejectUnauthorized: this._opts.rejectUnauthorized !== false,
-                ca: this._opts.ca,
-                family: this._opts.family,
-                autoSelectFamily: this._opts.autoSelectFamily,
-                lookup: this._opts.lookup,
-              })
-            : netModule.connect({
-                host: connectHost,
-                port: this.port,
-                family: this._opts.family,
-                autoSelectFamily: this._opts.autoSelectFamily,
-                lookup: this._opts.lookup,
-              });
-          if (!this._isHttps) {
-            sock.once('connect', () => sock.setNoDelay(true));
-          }
+      const ex = new HttpClientExchange(this, payload, connectHost, poolKey);
+      ex.sendAttempt(true);
+      return null;
+    }
+    end(chunk, encoding, cb) {
+      if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
+      else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if ((chunk === undefined || chunk === null) && !this._writing && (this._pending === null || this._pendingHead >= this._pending.length) && this._corked === 0) {
+        this.writableEnded = true;
+        const err = this._sendNow();
+        if (err) {
+          this._emit1('error', err);
+          return this;
         }
-        this.socket = sock;
-        this._emit1('socket', sock);
-
-        let buf = EMPTY_BUF;
-        let bufOff = 0;
-        let res = null;
-        let isChunked = false;
-        let remaining = null;
-        let resKeepAlive = false;
-        let settled = false;
-
-        const finishRes = () => {
-          if (res && !res.complete) {
-            res.complete = true;
-            res.push(null);
-          }
-        };
-
-        const completeSocket = (reusable) => {
-          if (settled) return;
-          settled = true;
-          sock._httpActive = null;
-          if (reusable && poolKey && resKeepAlive && bufOff >= buf.length) {
-            releasePooledHttpSocket(poolKey, sock);
-          } else {
-            sock.destroy();
-          }
-        };
-
-        const makeHangUpErr = () => {
-          const e = new Error('socket hang up');
-          e.code = 'ECONNRESET';
-          return e;
-        };
-
-        const onData = (chunk) => {
-          if (bufOff >= buf.length) {
-            buf = chunk;
-            bufOff = 0;
-          } else {
-            const rem = bufOff === 0 ? buf : buf.subarray(bufOff);
-            buf = b.bufConcat([rem, chunk]);
-            bufOff = 0;
-          }
-          try {
-            while (!res) {
-              const parsed = b.httpParseHead(buf, bufOff, true);
-              if (!parsed) return;
-              bufOff = parsed.headEnd;
-              const code = parsed.statusCode;
-              if (code >= 100 && code < 200 && code !== 101) {
-                continue;
-              }
-              res = new IncomingMessage(sock);
-              res.httpVersion = parsed.httpVersion;
-              res.statusCode = code;
-              res.statusMessage = parsed.statusMessage || STATUS_CODES[code] || '';
-              res.headers = parsed.headers;
-              res.rawHeaders = parsed.rawHeaders;
-              resKeepAlive = parsed.keepAlive;
-              isChunked = parsed.chunked;
-              if (!isChunked && parsed.contentLength >= 0) {
-                remaining = parsed.contentLength;
-              }
-              this._emit1('response', res);
-              if (this.method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304) {
-                completeSocket(true);
-                finishRes();
-                return;
-              }
-            }
-            if (res && !res.complete) {
-              if (isChunked) {
-                const r = b.httpParseChunked(buf, bufOff);
-                if (r.consumed > 0) bufOff += r.consumed;
-                if (r.data !== null) res.push(r.data);
-                if (r.done) { completeSocket(true); finishRes(); return; }
-              } else if (remaining !== null) {
-                const avail = buf.length - bufOff;
-                const take = remaining < avail ? remaining : avail;
-                if (take > 0) {
-                  if (bufOff === 0 && take === buf.length) {
-                    const whole = buf;
-                    buf = EMPTY_BUF;
-                    bufOff = 0;
-                    res.push(whole);
-                  } else {
-                    res.push(Buffer.from(buf.subarray(bufOff, bufOff + take)));
-                    bufOff += take;
-                  }
-                  remaining -= take;
-                }
-                if (remaining <= 0) { completeSocket(true); finishRes(); return; }
-              } else if (bufOff < buf.length) {
-                const out = bufOff === 0 ? buf : buf.subarray(bufOff);
-                buf = EMPTY_BUF;
-                bufOff = 0;
-                res.push(out);
-              }
-            }
-            if (bufOff >= buf.length) {
-              buf = EMPTY_BUF;
-              bufOff = 0;
-            }
-          } catch (err) {
-            completeSocket(false);
-            this._emit1('error', err);
-          }
-        };
-        const onEnd = () => {
-          if (settled) return;
-          if (!res) {
-            completeSocket(false);
-            if (reused) {
-              // Stale keep-alive socket closed concurrently by peer; retry once on a fresh socket.
-              sendAttempt(false);
-              return;
-            }
-            this.emit('error', makeHangUpErr());
-            return;
-          }
-          if ((remaining !== null && remaining > 0) || (isChunked && !res.complete)) {
-            completeSocket(false);
-            const err = makeHangUpErr();
-            res.emit('error', err);
-            this.emit('error', err);
-            return;
-          }
-          finishRes();
-          completeSocket(false);
-        };
-        const onError = (err) => {
-          if (settled) return;
-          if (!res && reused) {
-            completeSocket(false);
-            sendAttempt(false);
-            return;
-          }
-          completeSocket(false);
-          this.emit('error', err);
-        };
-        ensureHttpClientDispatcher(sock);
-        sock._httpActive = { onData, onEnd, onError };
-        sock.write(payload);
-      };
-
-      sendAttempt(true);
-      cb();
+        if (!this.writableFinished) {
+          this.writableFinished = true;
+          this.writable = false;
+          if (typeof cb === 'function') this.once('finish', cb);
+          this._emit0('finish');
+          this._emit0('close');
+        }
+        return this;
+      }
+      return super.end(chunk, encoding, cb);
+    }
+    _final(cb) {
+      const err = this._sendNow();
+      if (err) cb(err);
+      else cb();
     }
     abort() { if (this.socket) this.socket.destroy(); }
     destroy(err) { if (this.socket) this.socket.destroy(); return super.destroy(err); }
   }
 
-  function normalizeRequestArgs(urlOrOpts, optsOrCb, cbArg, defaultHttps) {
-    let opts = {};
-    let cb = cbArg;
+  function makeClientRequest(urlOrOpts, optsOrCb, cbArg, defaultHttps) {
     if (typeof urlOrOpts === 'string' || urlOrOpts instanceof g.URL) {
+      let opts = {};
+      let cb = cbArg;
       const u = urlOrOpts instanceof g.URL ? urlOrOpts : new g.URL(urlOrOpts);
       if (typeof optsOrCb === 'function') { cb = optsOrCb; }
       else if (optsOrCb && typeof optsOrCb === 'object') { opts = Object.assign({}, optsOrCb); }
@@ -929,29 +1004,28 @@
       opts.hostname = opts.hostname || u.hostname;
       opts.port = opts.port || (u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80));
       opts.path = opts.path || (u.pathname + u.search);
-    } else {
-      opts = Object.assign({}, urlOrOpts || {});
-      if (typeof optsOrCb === 'function') cb = optsOrCb;
+      const isHttps = opts.protocol ? opts.protocol === 'https:' : defaultHttps;
+      return new ClientRequest(opts, isHttps, cb);
     }
+    const opts = urlOrOpts || {};
+    const cb = typeof optsOrCb === 'function' ? optsOrCb : cbArg;
     const isHttps = opts.protocol ? opts.protocol === 'https:' : defaultHttps;
-    return { opts, isHttps, cb };
+    return new ClientRequest(opts, isHttps, cb);
   }
 
   function httpRequest(u, o, c) {
-    const { opts, isHttps, cb } = normalizeRequestArgs(u, o, c, false);
-    return new ClientRequest(opts, isHttps, cb);
+    return makeClientRequest(u, o, c, false);
   }
   function httpGet(u, o, c) {
-    const req = httpRequest(u, o, c);
+    const req = makeClientRequest(u, o, c, false);
     req.end();
     return req;
   }
   function httpsRequest(u, o, c) {
-    const { opts, isHttps, cb } = normalizeRequestArgs(u, o, c, true);
-    return new ClientRequest(opts, isHttps, cb);
+    return makeClientRequest(u, o, c, true);
   }
   function httpsGet(u, o, c) {
-    const req = httpsRequest(u, o, c);
+    const req = makeClientRequest(u, o, c, true);
     req.end();
     return req;
   }
