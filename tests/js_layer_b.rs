@@ -455,3 +455,29 @@ fn global_lex_cells_and_medium_shape_hash_index() {
         r#"{"tdzErr":"ReferenceError","sum":828,"miss":true,"afterReconf":999,"frozenK15":45,"frozenThrew":true,"afterDelete":[true,18,69]}"#
     );
 }
+
+#[test]
+fn constant_folding_preserves_ieee754_and_ecma262_edge_cases() {
+    let out = eval_one(
+        r#"
+        (function() {
+            const negZero = Object.is(-0, -0) && Object.is(-1 * 0, -0) && Object.is(0 / -1, -0);
+            const nanOps = [
+                Number.isNaN(0 / 0),
+                Number.isNaN(1 % 0),
+                (0 / 0) === (0 / 0),
+                (0 / 0) !== (0 / 0),
+                (0 / 0) < 1,
+            ];
+            const infOps = [1 / 0 === Infinity, -1 / 0 === -Infinity];
+            const bitOps = [~0, ~5, -1 >>> 0, 1 << 31, (-1) >> 1, 0xff & 0x0f, 0xf0 | 0x0a, 0xff ^ 0xaa];
+            const boolOps = [!0, !1, !null, !false, !true, void 0 === undefined, (2 + 3 * 4) === 14];
+            return JSON.stringify({ negZero, nanOps, infOps, bitOps, boolOps });
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"negZero":true,"nanOps":[true,true,false,true,false],"infOps":[true,true],"bitOps":[-1,-6,4294967295,-2147483648,-1,15,250,85],"boolOps":[true,false,true,true,false,true,true]}"#
+    );
+}

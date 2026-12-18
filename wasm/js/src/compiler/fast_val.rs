@@ -14,7 +14,7 @@ use crate::value::{
 };
 
 use super::capture::is_anonymous_fn_def;
-use super::expr::{binop_code, emit_math_unary_f64_op};
+use super::expr::{binop_code, const_eval_expr, emit_math_unary_f64_op};
 use super::{ABRUPT_THROW, FuncCompiler, P_FAST_THIS, P_RT, SymRef, VarStorage};
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
@@ -264,6 +264,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// Evaluates `expr` directly to a raw unboxed signed `i64` (used for
     /// `UnboxedInt` bindings, bounded integer loop bounds/steps, and array indices).
     pub(super) fn compile_expr_int64(&mut self, expr: &Expr) -> Result<(), String> {
+        if let Some(i) = const_eval_expr(expr).and_then(JsValue::as_int) {
+            self.body.i64_const(i);
+            return Ok(());
+        }
+
         match expr {
             Expr::Number(n) => {
                 if let Some(i) = super::num_analysis::as_safe_i64_lit(*n) {
@@ -330,6 +335,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// Evaluates `expr` directly to a raw IEEE-754 `f64` register without
     /// NaN-boxing intermediates, preserving exact ECMA-262 evaluation order.
     pub(super) fn compile_expr_f64(&mut self, expr: &Expr) -> Result<(), String> {
+        if let Some(n) = const_eval_expr(expr).and_then(JsValue::as_number) {
+            self.body.f64_const(n);
+            return Ok(());
+        }
+
         match expr {
             Expr::Number(n) => {
                 self.body.f64_const(*n);
@@ -464,6 +474,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.compile_expr(expr, tmp)?;
             self.body.local_get(self.l_faddr);
             self.body.i64_load(3, tmp * 8);
+            return Ok(());
+        }
+
+        if let Some(val) = const_eval_expr(expr) {
+            self.body.i64_const(val.to_bits() as i64);
             return Ok(());
         }
 
