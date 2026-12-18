@@ -374,6 +374,45 @@ impl CompiledModule {
         }
     }
 
+    /// Returns total number of exports declared by this module (dynamic or static).
+    #[inline]
+    pub(crate) fn export_count(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.validated.module().exports.len(),
+            CompiledBacking::Static(s) => s.exports.len(),
+        }
+    }
+
+    /// Returns the number of exported memories, tables, and globals (upper bound
+    /// on newly allocated dynamic resource IDs during instantiation).
+    #[inline]
+    pub(crate) fn resource_export_count(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d
+                .validated
+                .module()
+                .exports
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        ExportKind::Memory | ExportKind::Table | ExportKind::Global
+                    )
+                })
+                .count(),
+            CompiledBacking::Static(s) => s
+                .exports
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        ExportKind::Memory | ExportKind::Table | ExportKind::Global
+                    )
+                })
+                .count(),
+        }
+    }
+
     /// Returns borrowed `(params, results)` slices for `func_idx` if in range.
     #[inline]
     pub fn func_type_slices(&self, func_idx: u32) -> Option<(&[ValType], &[ValType])> {

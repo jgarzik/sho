@@ -17,8 +17,9 @@ use super::{BoundedWriter, HostServiceBroker, ServiceError, SliceReader};
 /// succeed while bounding host memory per session.
 const TLS_BUFFER_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum bytes accumulated per `plain_out` / `cipher_out` buffer in a single
-/// `handle_tls_feed` call (4 MiB each, strictly bounded well inside 16 MiB IPC).
-const MAX_TLS_FEED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// `handle_tls_feed` call: 4 MiB payload plus 128 KiB headroom for TLS record
+/// headers, AEAD tags, and handshake messages (still well inside 16 MiB IPC).
+const MAX_TLS_FEED_OUTPUT_BYTES: usize = TLS_BUFFER_LIMIT_BYTES + 128 * 1024;
 
 /// Cached process-wide WebPKI trust store built once on first TLS client use.
 fn default_root_certs() -> Arc<RootCertStore> {

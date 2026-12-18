@@ -1030,15 +1030,16 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
         return err(RING_EFAULT, 0);
     }
 
-    let (compiled, num_exports, footprint_bytes) = {
+    let (compiled, num_exports, res_exports, footprint_bytes) = {
         let dc = lock_unpoisoned(dynamic_code);
         let Some(entry) = dc.modules.get(&mod_id) else {
             return err(RING_ENOENT, 0);
         };
         let compiled = Arc::clone(&entry.compiled);
         let footprint = compiled.instantiation_footprint_bytes();
-        let n_exp = compiled.validated().map_or(0, |v| v.module().exports.len());
-        (compiled, n_exp, footprint)
+        let n_exp = compiled.export_count();
+        let n_res = compiled.resource_export_count();
+        (compiled, n_exp, n_res, footprint)
     };
 
     let out_needed = 4usize.saturating_add(num_exports.saturating_mul(8));
@@ -1290,8 +1291,12 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
     // validation succeed, and roll back if instantiation fails.
     let (mut free_slots, mut funcref_cache, start_epoch) = {
         let mut dc = lock_unpoisoned(dynamic_code);
+        let res_total = dc.memories.len() + dc.tables.len() + dc.globals.len();
+        let res_cap = dc.max_instances.saturating_mul(16).max(256);
         if dc.total_instances >= dc.max_instances
             || dc.total_instance_bytes.saturating_add(footprint_bytes) > dc.max_instance_bytes
+            || res_total.saturating_add(res_exports) > res_cap
+            || u32::MAX.saturating_sub(dc.next_res_id) < res_exports as u32
         {
             return err(RING_ELIMIT, 0);
         }
@@ -1452,7 +1457,10 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
                     dc.slot_owner.insert(pair, mod_id);
                 }
             } else {
-                // Roll back newly registered export handles and instance accounting.
+                // Roll back newly registered export handles. Do NOT refund
+                // `total_instances`/`total_instance_bytes` because `Store` has
+                // already committed the `InstanceState` (preventing quota bypass
+                // via repeated failing export registrations).
                 for id in added_mems {
                     dc.memories.remove(&id);
                 }
@@ -1462,8 +1470,6 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
                 for id in added_globals {
                     dc.globals.remove(&id);
                 }
-                dc.total_instances = dc.total_instances.saturating_sub(1);
-                dc.total_instance_bytes = dc.total_instance_bytes.saturating_sub(footprint_bytes);
             }
         }
     }

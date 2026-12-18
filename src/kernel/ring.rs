@@ -623,14 +623,34 @@ fn poll_pending_non_io(
     waiter: Option<(DomainId, WakeFn)>,
     active_slot_shared: Option<&(Arc<DomainSlot>, Arc<KernelShared>)>,
 ) -> (Vec<(u64, u32, Vec<u8>)>, bool) {
-    let pending = std::mem::take(&mut lock_unpoisoned(ring_state).pending);
-    let mut still_pending = Vec::with_capacity(pending.len());
+    // Extract ONLY non-I/O entries (`IpcSend`, `IpcRecv`, `Timeout`) while
+    // leaving `AsyncIo` and `BlockingIo` untouched inside `rs.pending` so
+    // concurrent `io_uring` workers and `sho-dns-helper` threads always find
+    // and remove their completing entries cleanly without racing.
+    let non_io_pending = {
+        let mut rs = lock_unpoisoned(ring_state);
+        let mut extracted = Vec::new();
+        let mut i = 0;
+        while i < rs.pending.len() {
+            let is_io = matches!(
+                rs.pending[i],
+                PendingGuestSqe::AsyncIo { .. } | PendingGuestSqe::BlockingIo { .. }
+            );
+            if is_io {
+                i += 1;
+            } else {
+                extracted.push(rs.pending.remove(i));
+            }
+        }
+        extracted
+    };
+    let mut still_pending = Vec::with_capacity(non_io_pending.len());
     let mut newly_ready = Vec::new();
     let mut completed_recvs: Vec<(u64, u32, Vec<u8>)> = Vec::new();
     let mut made_progress = false;
     let now = Instant::now();
 
-    for op in pending {
+    for op in non_io_pending {
         match op {
             PendingGuestSqe::IpcSend {
                 user_data,
@@ -744,12 +764,7 @@ fn poll_pending_non_io(
     }
 
     let mut rs = lock_unpoisoned(ring_state);
-    if rs.pending.is_empty() {
-        rs.pending = still_pending;
-    } else {
-        still_pending.append(&mut rs.pending);
-        rs.pending = still_pending;
-    }
+    rs.pending.extend(still_pending);
     rs.ready_cqes.extend(newly_ready);
     if !rs.completed_io.is_empty() {
         made_progress = true;

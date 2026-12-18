@@ -76,11 +76,33 @@ impl<'a> HostCaller<'a> {
         }
     }
 
-    /// Reads `len` raw bytes from linear memory `0` starting at `ptr`.
+    /// Reads `len` raw bytes from linear memory `0` starting at `ptr`,
+    /// validating bounds BEFORE allocating so out-of-bounds lengths cannot OOM.
     pub(crate) fn read_bytes(&self, ptr: u32, len: usize) -> Result<Vec<u8>, GuestMemoryError> {
-        let mut out = vec![0u8; len];
-        self.read_bytes_into(ptr, &mut out)?;
-        Ok(out)
+        let inst_id = self.caller_inst_id.ok_or(GuestMemoryError::MissingMemory)?;
+        let addr = *self
+            .store
+            .instances
+            .get(inst_id)
+            .and_then(|i| i.memory_ids.first())
+            .ok_or(GuestMemoryError::MissingMemory)? as usize;
+        let mem = &self.store.memories[addr].mem;
+        let start = ptr as usize;
+        let end = start
+            .checked_add(len)
+            .ok_or(GuestMemoryError::OutOfBounds)?;
+        if end > mem.byte_len() {
+            return Err(GuestMemoryError::OutOfBounds);
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| GuestMemoryError::OutOfBounds)?;
+        out.resize(len, 0);
+        if mem.read_raw(start, &mut out) {
+            Ok(out)
+        } else {
+            Err(GuestMemoryError::OutOfBounds)
+        }
     }
 
     /// Reads a UTF-8 slice from linear memory `0` over `[ptr, ptr + len)`
@@ -358,8 +380,15 @@ impl<'a> HostCaller<'a> {
         if ent.released {
             return None;
         }
-        let mut out = vec![0u8; len];
-        if ent.mem.read_raw(offset as usize, &mut out) {
+        let start = offset as usize;
+        let end = start.checked_add(len)?;
+        if end > ent.mem.byte_len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
+        out.resize(len, 0);
+        if ent.mem.read_raw(start, &mut out) {
             Some(out)
         } else {
             None
@@ -548,7 +577,13 @@ impl<'a> HostCaller<'a> {
         if ent.released {
             return None;
         }
-        let mut out = vec![0u8; len];
+        let end = offset.checked_add(len)?;
+        if end > ent.mem.byte_len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
+        out.resize(len, 0);
         if ent.mem.read_raw(offset, &mut out) {
             Some(out)
         } else {

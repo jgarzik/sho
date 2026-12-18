@@ -917,12 +917,22 @@ impl Drop for ChannelEndpoint {
 /// actually closed (either when the last `Arc<TrackedFd>` drops or when an
 /// async `IORING_OP_CLOSE` finishes).
 pub(crate) struct FdQuotaGuard {
-    open_fds: Arc<AtomicUsize>,
+    open_fds: Option<Arc<AtomicUsize>>,
+}
+
+impl FdQuotaGuard {
+    fn into_open_fds(mut self) -> Arc<AtomicUsize> {
+        self.open_fds
+            .take()
+            .expect("FdQuotaGuard still holds open_fds")
+    }
 }
 
 impl Drop for FdQuotaGuard {
     fn drop(&mut self) {
-        self.open_fds.fetch_sub(1, Ordering::Relaxed);
+        if let Some(open_fds) = self.open_fds.take() {
+            open_fds.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -936,13 +946,9 @@ pub(crate) struct TrackedFd {
 
 impl TrackedFd {
     fn from_reserved(fd: OwnedFd, guard: FdQuotaGuard) -> Self {
-        // SAFETY/RAII: Transfer the pre-reserved quota charge into `TrackedFd`
-        // without running `guard`'s `Drop` (which would decrement `open_fds`).
-        let open_fds = Arc::clone(&guard.open_fds);
-        std::mem::forget(guard);
         Self {
             fd: Some(fd),
-            open_fds,
+            open_fds: guard.into_open_fds(),
         }
     }
 
@@ -951,7 +957,7 @@ impl TrackedFd {
     pub(crate) fn into_raw_fd_with_guard(mut self) -> (RawFd, FdQuotaGuard) {
         let fd = self.fd.take().expect("TrackedFd owns fd");
         let guard = FdQuotaGuard {
-            open_fds: Arc::clone(&self.open_fds),
+            open_fds: Some(Arc::clone(&self.open_fds)),
         };
         (fd.into_raw_fd(), guard)
     }
@@ -1266,7 +1272,7 @@ impl CapTable {
             ) {
                 Ok(_) => {
                     return Ok(FdQuotaGuard {
-                        open_fds: Arc::clone(&self.open_fds),
+                        open_fds: Some(Arc::clone(&self.open_fds)),
                     });
                 }
                 Err(actual) => cur = actual,
@@ -2267,5 +2273,34 @@ mod tests {
         .join();
         assert!(mtx.lock().is_err());
         assert_eq!(*lock_unpoisoned(&mtx), 42);
+    }
+
+    #[test]
+    fn fd_quota_guard_transfer_does_not_leak_arc_refcount() {
+        let mut caps = CapTable::new();
+        assert_eq!(Arc::strong_count(&caps.open_fds), 1);
+        let mut fds = [-1i32; 2];
+        // SAFETY: Valid 2-element fd array for `pipe2`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: Fresh fds from `pipe2`.
+        let (r_fd, w_fd) = unsafe {
+            (
+                std::os::fd::FromRawFd::from_raw_fd(fds[0]),
+                std::os::fd::FromRawFd::from_raw_fd(fds[1]),
+            )
+        };
+        let guard = caps.reserve_fd_quota().unwrap();
+        assert_eq!(Arc::strong_count(&caps.open_fds), 2);
+        let h_r = caps
+            .insert_file_fd_reserved(r_fd, Rights::FS_READ, guard)
+            .unwrap();
+        // Transfer into TrackedFd must not retain a leaked Arc clone.
+        assert_eq!(Arc::strong_count(&caps.open_fds), 2);
+        let h_w = caps.insert_pipe_fd(w_fd, Rights::FS_WRITE).unwrap();
+        assert_eq!(Arc::strong_count(&caps.open_fds), 3);
+        caps.revoke(h_r).unwrap();
+        caps.revoke(h_w).unwrap();
+        assert_eq!(caps.open_fds.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&caps.open_fds), 1);
     }
 }

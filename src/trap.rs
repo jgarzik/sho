@@ -609,12 +609,11 @@ unsafe fn redirect_to_trap_frame(
             let live_r13 = uc.uc_mcontext.gregs[libc::REG_R13 as usize];
             (*frame_ptr).trapped_fuel = live_r13.max(0) as u64;
             (*frame_ptr).trapped_fuel_kind = TrappedFuelKind::ExactR13;
-        } else if code == TrapCode::MemoryOutOfBounds as u64
-            || code == TrapCode::InvalidConversionToInteger as u64
-        {
+        } else if code == TrapCode::MemoryOutOfBounds as u64 {
             // Cranelift leaf-loop functions cache the active fuel slice in an
             // SSA register; signal Store::call_func to forfeit the active slice
-            // on OOB SIGSEGV or trapping fcvt so leaf loops cannot bypass metering.
+            // on OOB SIGSEGV so leaf loops cannot bypass metering (explicit traps
+            // such as `unreachable`, `div`, and `fcvt` call `flush_fuel()` first).
             (*frame_ptr).trapped_fuel_kind = TrappedFuelKind::ForfeitSlice;
         } else {
             (*frame_ptr).trapped_fuel_kind = TrappedFuelKind::None;

@@ -50,6 +50,7 @@ impl Drop for ActiveWorkerLease {
 pub(super) struct SpawnedWorker {
     to_worker_queue: Option<mpsc::SyncSender<Vec<u8>>>,
     domain: Option<DomainHandle>,
+    domain_timed_out: bool,
     tx_thread: Option<JoinHandle<()>>,
     driver_thread: Option<JoinHandle<()>>,
     finished: Arc<AtomicBool>,
@@ -67,9 +68,13 @@ impl SpawnedWorker {
                 if cancel {
                     domain.cancel();
                 }
-                domain.join_timeout(domain_timeout).is_ok()
+                let ok = domain.join_timeout(domain_timeout).is_ok();
+                if !ok {
+                    self.domain_timed_out = true;
+                }
+                ok
             }
-            None => true,
+            None => !self.domain_timed_out,
         };
         // Only join `tx_thread` when the worker domain has exited (guaranteeing
         // `from_parent_rx` closed so `send_blocking` cannot block forever).
@@ -235,6 +240,7 @@ impl HostServiceBroker {
             SpawnedWorker {
                 to_worker_queue: Some(to_worker_queue),
                 domain: Some(launched.domain),
+                domain_timed_out: false,
                 tx_thread: Some(tx_thread),
                 driver_thread: Some(launched.driver_thread),
                 finished: launched.finished,

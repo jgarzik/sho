@@ -914,8 +914,8 @@ mod tests {
             crate::runtime::LinkError::Trap(Trap::InvalidConversionToInteger)
         );
         assert!(
-            fstore.fuel_consumed() >= 500,
-            "leaf loop trapping on fcvt must charge fuel, consumed={}",
+            (499..=505).contains(&fstore.fuel_consumed()),
+            "leaf loop trapping on fcvt must charge exact loop fuel (~499 back-edges) without forfeiting budget, consumed={}",
             fstore.fuel_consumed()
         );
     }
