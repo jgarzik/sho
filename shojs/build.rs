@@ -79,7 +79,8 @@ fn build_and_emit_builtin(
 }
 
 fn precompile_and_emit_node_bundles(manifest_dir: &Path, out_dir: &Path, cargo: &str) {
-    const NUM_NODE_BUNDLES: u32 = 13;
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let js_dir = manifest_dir
         .join("../wasm/js")
@@ -118,25 +119,77 @@ fn precompile_and_emit_node_bundles(manifest_dir: &Path, out_dir: &Path, cargo: 
         "precompile_node_bundles failed with status {status}"
     );
 
-    // AOT-compile all 13 Node/Web JS bundle WASM modules in parallel via Cranelift.
+    // Auto-discover emitted `node_bundle_<id>.wasm` modules so `build.rs` and
+    // `cli.rs` share a single source of truth whenever bundle count changes.
+    let mut bundle_ids: Vec<u32> = fs::read_dir(&bundles_dir)
+        .expect("read OUT_DIR/node_bundles")
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            let id_str = s.strip_prefix("node_bundle_")?.strip_suffix(".wasm")?;
+            id_str.parse::<u32>().ok()
+        })
+        .collect();
+    bundle_ids.sort_unstable();
+    assert!(
+        !bundle_ids.is_empty(),
+        "precompile_node_bundles emitted no node_bundle_*.wasm files in {}",
+        bundles_dir.display()
+    );
+
+    // AOT-compile discovered Node/Web JS bundle WASM modules in parallel via
+    // Cranelift, capped to host CPU parallelism.
+    let worker_count = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(bundle_ids.len());
+    let next_idx = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(NUM_NODE_BUNDLES as usize);
-        for id in 0..NUM_NODE_BUNDLES {
-            let wasm_path = bundles_dir.join(format!("node_bundle_{id}.wasm"));
-            handles.push(scope.spawn(move || {
-                let name = format!("node_bundle_{id}");
-                shoken::aot::emit_builtin(&name, &wasm_path, out_dir).unwrap_or_else(|e| {
-                    panic!(
-                        "failed to AOT-compile {name} from {}: {e}",
-                        wasm_path.display()
-                    )
-                });
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(&id) = bundle_ids.get(idx) else {
+                        break;
+                    };
+                    let name = format!("node_bundle_{id}");
+                    let wasm_path = bundles_dir.join(format!("{name}.wasm"));
+                    shoken::aot::emit_builtin(&name, &wasm_path, out_dir).unwrap_or_else(|e| {
+                        panic!(
+                            "failed to AOT-compile {name} from {}: {e}",
+                            wasm_path.display()
+                        )
+                    });
+                }
             }));
         }
         for h in handles {
             h.join().expect("AOT bundle compiler thread panicked");
         }
     });
+
+    // Generate `$OUT_DIR/node_bundles.rs` included by `shojs/src/cli.rs`.
+    let mut generated = String::new();
+    for &id in &bundle_ids {
+        writeln!(generated, "shoken::include_builtin!(node_bundle_{id});").unwrap();
+    }
+    writeln!(
+        generated,
+        "\nfn compiled_in_node_bundles() -> Vec<PrecompiledNodeBundle> {{"
+    )
+    .unwrap();
+    writeln!(generated, "    vec![").unwrap();
+    for &id in &bundle_ids {
+        writeln!(
+            generated,
+            "        ({id}, node_bundle_{id}::compiled_module as fn() -> Arc<Module>, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/node_bundles/node_bundle_{id}.meta\"))),"
+        )
+        .unwrap();
+    }
+    writeln!(generated, "    ]\n}}").unwrap();
+    fs::write(out_dir.join("node_bundles.rs"), generated).expect("write OUT_DIR/node_bundles.rs");
 }
 
 fn main() {

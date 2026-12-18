@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,31 @@ use crate::service::{
     WorkerSpawnCtx,
 };
 
+/// Shared execution options for CLI script, module, WASM, and REPL entrypoints.
+pub(crate) struct RunOptions<'a> {
+    pub(crate) fuel: u64,
+    pub(crate) workers: usize,
+    pub(crate) policy: &'a SandboxPolicy,
+    pub(crate) argv: Vec<String>,
+    pub(crate) conditions: &'a [String],
+    pub(crate) preloads: &'a [String],
+}
+
+/// Parameters for launching a child `node:worker_threads` guest domain.
+pub(crate) struct WorkerSpawnRequest {
+    pub(crate) ctx: WorkerSpawnCtx,
+    pub(crate) worker_id: u32,
+    pub(crate) is_eval: bool,
+    pub(crate) code_or_path: String,
+    pub(crate) worker_data_json: String,
+    pub(crate) worker_cwd: Option<String>,
+    pub(crate) from_parent_rx: ChannelEndpoint,
+    pub(crate) from_worker_tx: ChannelEndpoint,
+    pub(crate) from_worker_rx: ChannelEndpoint,
+    pub(crate) parent_evt_tx: ChannelEndpoint,
+    pub(crate) lease: ActiveWorkerLease,
+}
+
 /// Writes a single line to stdout, ignoring `EPIPE` so closing a downstream
 /// pipe (`shojs ... | head -n1`) terminates cleanly without panicking.
 pub(crate) fn write_stdout_line(line: &str) {
@@ -38,6 +63,56 @@ pub(crate) fn write_stdout_line(line: &str) {
 
 fn default_log_sink() -> Arc<dyn Fn(&str) + Send + Sync> {
     Arc::new(|line: &str| write_stdout_line(line))
+}
+
+/// Unified parsed guest reply over the `eval_ipc` output channel.
+enum GuestReply {
+    Exit { code: i32, body: String },
+    Error(String),
+    Value(String),
+}
+
+fn parse_guest_reply(reply: &[u8]) -> GuestReply {
+    let s = String::from_utf8_lossy(reply);
+    if let Some(rest) = s.strip_prefix("\0EXIT") {
+        let (code_str, body) = rest.split_once('\n').unwrap_or((rest, ""));
+        let code = code_str.trim().parse::<i32>().unwrap_or(0);
+        GuestReply::Exit {
+            code,
+            body: body.to_owned(),
+        }
+    } else if s.starts_with("Error: ") {
+        GuestReply::Error(s.into_owned())
+    } else {
+        GuestReply::Value(s.into_owned())
+    }
+}
+
+fn decode_guest_reply(reply: &[u8], print_result: bool) -> Result<u8, CliError> {
+    match parse_guest_reply(reply) {
+        GuestReply::Exit { code, body } => {
+            if print_result && !body.is_empty() {
+                write_stdout_line(&body);
+            }
+            Ok((code & 0xff) as u8)
+        }
+        GuestReply::Error(err) => Err(CliError::Guest(err)),
+        GuestReply::Value(val) => {
+            if print_result {
+                write_stdout_line(&val);
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn validate_module_spec(spec: &str) -> Result<(), CliError> {
+    if spec.contains(['\n', '\r', '\0']) {
+        return Err(CliError::Config(format!(
+            "module specifier contains disallowed control character: `{spec:?}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Configuration for launching a Node-compatible `shomado_js` guest domain.
@@ -60,16 +135,22 @@ struct NodeDomainConfig<'a> {
     worker_parent_channels: Option<(ChannelEndpoint, ChannelEndpoint)>,
 }
 
+enum BootOutcome {
+    Ready,
+    EarlyExit(Result<u8, CliError>),
+    ChannelClosed,
+}
+
 /// RAII wrapper around a running Node-compatible `shomado_js` guest domain and
 /// its paired [`HostServiceBroker`] thread.
 ///
 /// Dropping a `NodeDomain` without calling [`Self::finish`] (or
 /// [`Self::into_parts`]) closes its input channel, cancels and joins the guest
-/// domain, and joins the host service thread so early-return error paths never
-/// leak background threads or live domains.
+/// domain (bounded), and joins the host service thread when the domain exits so
+/// early-return error paths never leak background threads or live domains.
 struct NodeDomain {
     in_tx: Option<ChannelEndpoint>,
-    out_rx: ChannelEndpoint,
+    out_rx: Option<ChannelEndpoint>,
     domain: Option<DomainHandle>,
     svc_thread: Option<JoinHandle<()>>,
     h_svc_req: u32,
@@ -191,7 +272,7 @@ impl NodeDomain {
 
         Ok(Self {
             in_tx: Some(in_tx),
-            out_rx,
+            out_rx: Some(out_rx),
             domain: Some(domain),
             svc_thread: Some(svc_thread),
             h_svc_req: h_svc_req.raw(),
@@ -225,6 +306,8 @@ impl NodeDomain {
 
     fn recv(&self) -> Result<Vec<u8>, CliError> {
         self.out_rx
+            .as_ref()
+            .ok_or_else(|| CliError::Runtime("domain output channel already closed".to_owned()))?
             .recv_blocking()
             .map_err(|e| CliError::Runtime(format!("failed to receive from guest domain: {e:?}")))
     }
@@ -236,7 +319,7 @@ impl NodeDomain {
         entry_path: Option<&str>,
         mode: &str,
         print_result: bool,
-    ) -> Result<Option<Result<u8, CliError>>, CliError> {
+    ) -> Result<BootOutcome, CliError> {
         let env = self.boot_envelope(&BootParams {
             worker_id: 0,
             worker_data: None,
@@ -247,12 +330,16 @@ impl NodeDomain {
             print_result,
         });
         self.send(env)?;
-        if let Ok(boot_reply) = self.out_rx.recv_blocking()
-            && let Some(early) = check_boot_reply(&boot_reply)
-        {
-            return Ok(Some(early));
+        match self.recv() {
+            Ok(boot_reply) => match parse_guest_reply(&boot_reply) {
+                GuestReply::Exit { code, .. } => {
+                    Ok(BootOutcome::EarlyExit(Ok((code & 0xff) as u8)))
+                }
+                GuestReply::Error(err) => Ok(BootOutcome::EarlyExit(Err(CliError::Guest(err)))),
+                GuestReply::Value(_) => Ok(BootOutcome::Ready),
+            },
+            Err(_) => Ok(BootOutcome::ChannelClosed),
         }
-        Ok(None)
     }
 
     /// Gracefully shuts down the domain by closing its input channel, joining
@@ -263,10 +350,18 @@ impl NodeDomain {
         if let Some(th) = self.svc_thread.take() {
             let _ = th.join();
         }
-        // Replace `out_rx` via a clean extraction before `Drop` runs (Drop is a no-op
-        // once `in_tx`, `domain`, and `svc_thread` are all `None`).
-        let out_rx = self.out_rx.clone_placeholder_swap();
+        let out_rx = self.out_rx.take().expect("out_rx present");
         (outcome, out_rx)
+    }
+
+    /// Finishes the domain and maps any trap into `CliError::Runtime`, or
+    /// returns `on_ok` when the domain exited without trapping.
+    fn finish_with_trap_check(self, on_ok: Result<u8, CliError>) -> Result<u8, CliError> {
+        let (outcome, _) = self.finish();
+        match outcome.result {
+            Ok(_) => on_ok,
+            Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
+        }
     }
 
     /// Splits a freshly spawned `NodeDomain` into its owned pieces for
@@ -280,9 +375,9 @@ impl NodeDomain {
         JoinHandle<()>,
     ) {
         let in_tx = self.in_tx.take().expect("in_tx present");
+        let out_rx = self.out_rx.take().expect("out_rx present");
         let domain = self.domain.take().expect("domain present");
         let svc_thread = self.svc_thread.take().expect("svc_thread present");
-        let out_rx = self.out_rx.clone_placeholder_swap();
         (in_tx, out_rx, domain, svc_thread)
     }
 }
@@ -290,28 +385,20 @@ impl NodeDomain {
 impl Drop for NodeDomain {
     fn drop(&mut self) {
         self.in_tx.take();
-        if let Some(domain) = self.domain.take() {
-            domain.cancel();
-            let _ = domain.join_timeout(Duration::from_secs(2));
-        }
-        if let Some(th) = self.svc_thread.take() {
+        let exited = match self.domain.take() {
+            Some(domain) => {
+                domain.cancel();
+                domain.join_timeout(Duration::from_secs(2)).is_ok()
+            }
+            None => true,
+        };
+        // Only join `svc_thread` if the guest domain exited cleanly (so its
+        // `svc_req_tx` dropped and `run_loop` is guaranteed to unblock).
+        if let Some(th) = self.svc_thread.take()
+            && exited
+        {
             let _ = th.join();
         }
-    }
-}
-
-/// Extension trait to extract `out_rx` from `NodeDomain` without requiring
-/// `Option<ChannelEndpoint>` overhead on every receive call.
-trait EndpointSwap {
-    fn clone_placeholder_swap(&mut self) -> ChannelEndpoint;
-}
-
-impl EndpointSwap for ChannelEndpoint {
-    fn clone_placeholder_swap(&mut self) -> ChannelEndpoint {
-        // `try_clone` on an active `ChannelEndpoint` always succeeds, and the
-        // original `self` is immediately dropped by the caller's `Drop`.
-        self.try_clone()
-            .expect("live ChannelEndpoint clone succeeds")
     }
 }
 
@@ -385,6 +472,44 @@ impl Drop for WorkerDriverGuard {
     }
 }
 
+/// RAII cleanup guard used during `spawn_worker_domain` setup so spawning
+/// `fwd_thread` or `driver_thread` never leaks a live domain or helper thread.
+struct WorkerSpawnGuard {
+    domain: Option<DomainHandle>,
+    svc_thread: Option<JoinHandle<()>>,
+    fwd_thread: Option<JoinHandle<()>>,
+}
+
+impl WorkerSpawnGuard {
+    fn disarm(mut self) -> (DomainHandle, JoinHandle<()>, JoinHandle<()>) {
+        (
+            self.domain.take().expect("domain present"),
+            self.svc_thread.take().expect("svc_thread present"),
+            self.fwd_thread.take().expect("fwd_thread present"),
+        )
+    }
+}
+
+impl Drop for WorkerSpawnGuard {
+    fn drop(&mut self) {
+        let exited = match self.domain.take() {
+            Some(domain) => {
+                domain.cancel();
+                domain.join_timeout(Duration::from_secs(2)).is_ok()
+            }
+            None => true,
+        };
+        if exited {
+            if let Some(th) = self.svc_thread.take() {
+                let _ = th.join();
+            }
+            if let Some(th) = self.fwd_thread.take() {
+                let _ = th.join();
+            }
+        }
+    }
+}
+
 fn send_worker_exit(parent_evt: &ChannelEndpoint, worker_id: u32, code: i32) {
     let mut frame = Vec::with_capacity(9);
     frame.push(EVT_WORKER_EXIT);
@@ -402,21 +527,56 @@ fn send_worker_err(parent_evt: &ChannelEndpoint, worker_id: u32, err_msg: &str) 
 }
 
 fn parse_worker_reply(reply: &[u8]) -> (Option<String>, i32) {
-    let s = String::from_utf8_lossy(reply);
-    if let Some(rest) = s.strip_prefix("\0EXIT") {
-        let code: i32 = rest
-            .split('\n')
-            .next()
-            .unwrap_or("0")
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        (None, code)
-    } else if let Some(err_msg) = s.strip_prefix("Error: ") {
-        (Some(err_msg.to_owned()), 1)
-    } else {
-        (None, 0)
+    match parse_guest_reply(reply) {
+        GuestReply::Exit { code, .. } => (None, code),
+        GuestReply::Error(err) => (
+            Some(err.strip_prefix("Error: ").unwrap_or(&err).to_owned()),
+            1,
+        ),
+        GuestReply::Value(_) => (None, 0),
     }
+}
+
+fn resolve_worker_entrypoint(
+    policy: &SandboxPolicy,
+    is_eval: bool,
+    code_or_path: &str,
+    worker_cwd: Option<&str>,
+) -> Result<(String, Option<String>, bool), String> {
+    if is_eval {
+        return Ok((code_or_path.to_owned(), None, false));
+    }
+    if policy.deny_fs {
+        return Err("EACCES: filesystem access denied by sandbox policy".to_owned());
+    }
+    let raw_path = Path::new(code_or_path);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else if let Some(cwd) = worker_cwd {
+        Path::new(cwd).join(raw_path)
+    } else {
+        raw_path.to_path_buf()
+    };
+    let lex = normalize_lexical_path(&joined);
+    if !policy.allows_read_lexical(&lex) {
+        return Err("EACCES: worker script outside allowed read roots".to_owned());
+    }
+    let canon = fs::canonicalize(&lex)
+        .map_err(|e| format!("failed to resolve worker script `{code_or_path}`: {e}"))?;
+    if !policy.allows_read(&canon) {
+        return Err("EACCES: worker script outside allowed read roots".to_owned());
+    }
+    let body = fs::read_to_string(&canon)
+        .map_err(|e| format!("failed to read worker script `{code_or_path}`: {e}"))?;
+    let esm = matches!(
+        detect_input_type(None, Some(&canon), body.as_bytes()),
+        InputType::Module
+    );
+    let entry_str = canon.to_string_lossy().into_owned();
+    if esm {
+        validate_module_spec(&entry_str).map_err(|e| e.to_string())?;
+    }
+    Ok((body, Some(entry_str), esm))
 }
 
 /// Spawns a child `node:worker_threads` domain on the same `Kernel`.
@@ -426,54 +586,26 @@ fn parse_worker_reply(reply: &[u8]) -> (Option<String>, i32) {
 /// emitted directly onto `parent_evt_tx` by the host driver thread after
 /// `fwd_thread` has drained every queued guest message, making protocol
 /// spoofing via `parentPort.postMessage` impossible.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_worker_domain(
-    ctx: WorkerSpawnCtx,
-    worker_id: u32,
-    is_eval: bool,
-    code_or_path: String,
-    worker_data_json: String,
-    worker_cwd: Option<String>,
-    from_parent_rx: ChannelEndpoint,
-    from_worker_tx: ChannelEndpoint,
-    from_worker_rx: ChannelEndpoint,
-    parent_evt_tx: ChannelEndpoint,
-    lease: ActiveWorkerLease,
-) -> Result<WorkerLaunchHandles, String> {
+pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunchHandles, String> {
+    let WorkerSpawnRequest {
+        ctx,
+        worker_id,
+        is_eval,
+        code_or_path,
+        worker_data_json,
+        worker_cwd,
+        from_parent_rx,
+        from_worker_tx,
+        from_worker_rx,
+        parent_evt_tx,
+        lease,
+    } = req;
+
     // Validate & read file-backed worker entrypoints BEFORE spawning any
     // domain or threads, strictly honoring `ctx.policy` FS confinement and
     // the parent domain's `process.chdir()` working directory.
-    let (script_body, entry_path, is_esm) = if is_eval {
-        (code_or_path.clone(), None, false)
-    } else {
-        if ctx.policy.deny_fs {
-            return Err("EACCES: filesystem access denied by sandbox policy".to_owned());
-        }
-        let raw_path = Path::new(&code_or_path);
-        let joined = if raw_path.is_absolute() {
-            raw_path.to_path_buf()
-        } else if let Some(ref cwd) = worker_cwd {
-            Path::new(cwd).join(raw_path)
-        } else {
-            raw_path.to_path_buf()
-        };
-        let lex = normalize_lexical_path(&joined);
-        if !ctx.policy.allows_read_lexical(&lex) {
-            return Err("EACCES: worker script outside allowed read roots".to_owned());
-        }
-        let canon = fs::canonicalize(&lex)
-            .map_err(|e| format!("failed to resolve worker script `{code_or_path}`: {e}"))?;
-        if !ctx.policy.allows_read(&canon) {
-            return Err("EACCES: worker script outside allowed read roots".to_owned());
-        }
-        let body = fs::read_to_string(&canon)
-            .map_err(|e| format!("failed to read worker script `{code_or_path}`: {e}"))?;
-        let esm = matches!(
-            detect_input_type(None, Some(&canon), body.as_bytes()),
-            InputType::Module
-        );
-        (body, Some(canon.to_string_lossy().into_owned()), esm)
-    };
+    let (script_body, entry_path, is_esm) =
+        resolve_worker_entrypoint(&ctx.policy, is_eval, &code_or_path, worker_cwd.as_deref())?;
 
     // Clone parent event channel BEFORE spawning the domain so failure here
     // cannot leak a running domain or service thread.
@@ -526,9 +658,14 @@ pub(crate) fn spawn_worker_domain(
         print_result: false,
     });
     let (in_tx, out_rx, domain_handle, svc_thread) = node_domain.into_parts();
+    let mut setup_guard = WorkerSpawnGuard {
+        domain: Some(domain_handle),
+        svc_thread: Some(svc_thread),
+        fwd_thread: None,
+    };
 
     // Forward worker->parent user messages unconditionally as `EVT_WORKER_MSG`.
-    let fwd_thread = match std::thread::Builder::new()
+    let fwd_thread = std::thread::Builder::new()
         .name(format!("shojs-worker-fwd-{worker_id}"))
         .spawn(move || {
             while let Ok(msg) = from_worker_rx.recv_blocking() {
@@ -540,73 +677,36 @@ pub(crate) fn spawn_worker_domain(
                     break;
                 }
             }
-        }) {
-        Ok(th) => th,
-        Err(e) => {
-            drop(in_tx);
-            domain_handle.cancel();
-            let _ = domain_handle.join_timeout(Duration::from_secs(2));
-            let _ = svc_thread.join();
-            return Err(format!("failed to spawn worker forwarder: {e}"));
-        }
-    };
+        })
+        .map_err(|e| format!("failed to spawn worker forwarder: {e}"))?;
+    setup_guard.fwd_thread = Some(fwd_thread);
 
     let finished = Arc::new(AtomicBool::new(false));
     let finished_bg = Arc::clone(&finished);
     let worker_entry_spec = entry_path;
-    // Keep `svc_thread` and `fwd_thread` recoverable if spawning `driver_thread`
-    // itself fails so no OS thread is ever detached on error.
-    let helper_threads = Arc::new(Mutex::new(Some((svc_thread, fwd_thread))));
-    let helper_threads_bg = Arc::clone(&helper_threads);
+    // Hand off `(svc_thread, fwd_thread)` via a 1-slot channel only AFTER
+    // `driver_thread` spawns so `setup_guard` still owns & joins them on error.
+    let (handoff_tx, handoff_rx) = mpsc::sync_channel::<(JoinHandle<()>, JoinHandle<()>)>(1);
 
-    let driver_thread = match std::thread::Builder::new()
+    let driver_thread = std::thread::Builder::new()
         .name(format!("shojs-worker-run-{worker_id}"))
         .spawn(move || {
             let _guard = WorkerDriverGuard {
                 finished: finished_bg,
                 _lease: lease,
             };
-            let (err_opt, exit_code) = (|| -> (Option<String>, i32) {
-                if in_tx.send_blocking(boot).is_err() {
-                    return (None, 1);
-                }
-                if let Ok(boot_reply) = out_rx.recv_blocking() {
-                    let s = String::from_utf8_lossy(&boot_reply);
-                    if s.starts_with("\0EXIT") || s.starts_with("Error: ") {
-                        drop(in_tx);
-                        return parse_worker_reply(&boot_reply);
-                    }
-                } else {
-                    drop(in_tx);
-                    return (None, 1);
-                }
-
-                if is_esm && let Some(ref ep) = worker_entry_spec {
-                    let mut reg = Vec::with_capacity(6 + ep.len() + script_body.len());
-                    reg.extend_from_slice(b"\0MOD\n");
-                    reg.extend_from_slice(ep.as_bytes());
-                    reg.push(b'\n');
-                    reg.extend_from_slice(script_body.as_bytes());
-                    let _ = in_tx.send_blocking(reg);
-                    let _ = out_rx.recv_blocking();
-                    let _ = in_tx.send_blocking(format!("\0RUN_MOD\n{ep}").into_bytes());
-                } else {
-                    let _ = in_tx.send_blocking(script_body.into_bytes());
-                }
-                drop(in_tx);
-
-                match out_rx.recv_blocking() {
-                    Ok(reply) => parse_worker_reply(&reply),
-                    Err(_) => (None, 1),
-                }
-            })();
-
+            let (err_opt, exit_code) = run_worker_session(
+                in_tx,
+                out_rx,
+                boot,
+                is_esm,
+                worker_entry_spec.as_deref(),
+                script_body,
+            );
             // Wait for the guest's `from_worker_tx` and `svc_req_tx` to close
             // as the domain exits, ensuring every queued `EVT_WORKER_MSG` is
             // delivered to `parent_evt_tx` strictly before `EVT_WORKER_ERR`/`EXIT`.
-            if let Ok(mut slot) = helper_threads_bg.lock()
-                && let Some((svc_th, fwd_th)) = slot.take()
-            {
+            if let Ok((svc_th, fwd_th)) = handoff_rx.recv() {
                 let _ = svc_th.join();
                 let _ = fwd_th.join();
             }
@@ -614,62 +714,107 @@ pub(crate) fn spawn_worker_domain(
                 send_worker_err(&parent_evt_tx, worker_id, &err_msg);
             }
             send_worker_exit(&parent_evt_tx, worker_id, exit_code);
-        }) {
-        Ok(th) => th,
-        Err(e) => {
-            domain_handle.cancel();
-            let _ = domain_handle.join_timeout(Duration::from_secs(2));
-            if let Ok(mut slot) = helper_threads.lock()
-                && let Some((svc_th, fwd_th)) = slot.take()
-            {
-                let _ = svc_th.join();
-                let _ = fwd_th.join();
-            }
-            return Err(format!("failed to spawn worker driver: {e}"));
-        }
-    };
+        })
+        .map_err(|e| format!("failed to spawn worker driver: {e}"))?;
+
+    let (domain, svc_th, fwd_th) = setup_guard.disarm();
+    let _ = handoff_tx.send((svc_th, fwd_th));
 
     Ok(WorkerLaunchHandles {
-        domain: domain_handle,
+        domain,
         driver_thread,
         finished,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+fn run_worker_session(
+    in_tx: ChannelEndpoint,
+    out_rx: ChannelEndpoint,
+    boot: Vec<u8>,
+    is_esm: bool,
+    entry_spec: Option<&str>,
+    script_body: String,
+) -> (Option<String>, i32) {
+    if in_tx.send_blocking(boot).is_err() {
+        return (None, 1);
+    }
+    match out_rx.recv_blocking() {
+        Ok(boot_reply) => match parse_guest_reply(&boot_reply) {
+            GuestReply::Exit { code, .. } => return (None, code),
+            GuestReply::Error(err) => {
+                return (
+                    Some(err.strip_prefix("Error: ").unwrap_or(&err).to_owned()),
+                    1,
+                );
+            }
+            GuestReply::Value(_) => {}
+        },
+        Err(_) => return (None, 1),
+    }
+
+    if is_esm && let Some(ep) = entry_spec {
+        let mut reg = Vec::with_capacity(6 + ep.len() + script_body.len());
+        reg.extend_from_slice(b"\0MOD\n");
+        reg.extend_from_slice(ep.as_bytes());
+        reg.push(b'\n');
+        reg.extend_from_slice(script_body.as_bytes());
+        if in_tx.send_blocking(reg).is_err() {
+            return (None, 1);
+        }
+        match out_rx.recv_blocking() {
+            Ok(reg_reply) => match parse_guest_reply(&reg_reply) {
+                GuestReply::Exit { code, .. } => return (None, code),
+                GuestReply::Error(err) => {
+                    return (
+                        Some(err.strip_prefix("Error: ").unwrap_or(&err).to_owned()),
+                        1,
+                    );
+                }
+                GuestReply::Value(_) => {}
+            },
+            Err(_) => return (None, 1),
+        }
+        if in_tx
+            .send_blocking(format!("\0RUN_MOD\n{ep}").into_bytes())
+            .is_err()
+        {
+            return (None, 1);
+        }
+    } else if in_tx.send_blocking(script_body.into_bytes()).is_err() {
+        return (None, 1);
+    }
+    drop(in_tx);
+
+    match out_rx.recv_blocking() {
+        Ok(reply) => parse_worker_reply(&reply),
+        Err(_) => (None, 1),
+    }
+}
+
 pub(crate) fn run_bytes(
     builtins: &BuiltinRegistry,
     explicit_type: Option<InputType>,
     path: Option<&Path>,
     bytes: &[u8],
     wasm_func: &str,
-    fuel: u64,
-    workers: usize,
-    policy: &SandboxPolicy,
-    argv: Vec<String>,
-    conditions: &[String],
-    preloads: &[String],
+    opts: RunOptions<'_>,
 ) -> Result<u8, CliError> {
     match detect_input_type(explicit_type, path, bytes) {
         InputType::Wasm => {
-            run_wasm_bytes(bytes, wasm_func, fuel, workers)?;
+            run_wasm_bytes(bytes, wasm_func, opts.fuel, opts.workers)?;
             Ok(0)
         }
         InputType::Js | InputType::Commonjs => {
             let script = std::str::from_utf8(bytes)
                 .map_err(|e| CliError::Io(format!("script is not valid UTF-8: {e}")))?;
             let modules = builtins.resolve_js_modules()?;
-            run_js_script(
-                modules, path, script, false, fuel, workers, policy, argv, conditions, preloads,
-            )
+            run_js_script(modules, path, script, false, opts)
         }
         InputType::Module => {
             let script = std::str::from_utf8(bytes)
                 .map_err(|e| CliError::Io(format!("module is not valid UTF-8: {e}")))?;
             let modules = builtins.resolve_js_modules()?;
-            run_js_module(
-                modules, path, script, fuel, workers, policy, argv, conditions, preloads,
-            )
+            run_js_module(modules, path, script, opts)
         }
     }
 }
@@ -707,60 +852,20 @@ pub(crate) fn run_wasm_bytes(
     }
 }
 
-fn decode_guest_reply(reply: &[u8], print_result: bool) -> Result<u8, CliError> {
-    let s = String::from_utf8_lossy(reply);
-    if let Some(rest) = s.strip_prefix("\0EXIT") {
-        let (code_str, body) = rest.split_once('\n').unwrap_or((rest, ""));
-        let code_i32: i32 = code_str.trim().parse().unwrap_or(0);
-        if print_result && !body.is_empty() {
-            write_stdout_line(body);
-        }
-        return Ok((code_i32 & 0xff) as u8);
-    }
-    if s.starts_with("Error: ") {
-        return Err(CliError::Guest(s.into_owned()));
-    }
-    if print_result {
-        write_stdout_line(&s);
-    }
-    Ok(0)
-}
-
-/// Inspects the guest reply to `\0NODE_HOST\n` bootstrap + `-r` preloads.
-/// Returns `Some(Result)` when bootstrap exited early (`process.exit`) or threw.
-fn check_boot_reply(reply: &[u8]) -> Option<Result<u8, CliError>> {
-    let s = String::from_utf8_lossy(reply);
-    if let Some(rest) = s.strip_prefix("\0EXIT") {
-        let code_str = rest.split('\n').next().unwrap_or("0").trim();
-        let code = code_str.parse::<i32>().unwrap_or(0);
-        return Some(Ok((code & 0xff) as u8));
-    }
-    if s.starts_with("Error: ") {
-        return Some(Err(CliError::Guest(s.into_owned())));
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_js_script(
     modules: JsModules,
     entry_path: Option<&Path>,
     script: &str,
     print_result: bool,
-    fuel: u64,
-    workers: usize,
-    policy: &SandboxPolicy,
-    argv: Vec<String>,
-    conditions: &[String],
-    preloads: &[String],
+    opts: RunOptions<'_>,
 ) -> Result<u8, CliError> {
-    let kernel = Arc::new(Kernel::new(workers));
+    let kernel = Arc::new(Kernel::new(opts.workers));
     let domain = NodeDomain::spawn(NodeDomainConfig {
         kernel,
         modules,
-        policy,
-        fuel,
-        argv,
+        policy: opts.policy,
+        fuel: opts.fuel,
+        argv: opts.argv,
         cwd_override: None,
         attach_stdio: true,
         in_slots: 8,
@@ -769,7 +874,7 @@ pub(crate) fn run_js_script(
         svc_thread_name: "shojs-host-svc".to_owned(),
         log_sink: default_log_sink(),
         unlimited_logs: false,
-        conditions: conditions.to_vec(),
+        conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
     })?;
@@ -780,15 +885,20 @@ pub(crate) fn run_js_script(
     } else {
         "script"
     };
-    if let Some(early) = domain.boot(
-        conditions,
-        preloads,
+    match domain.boot(
+        opts.conditions,
+        opts.preloads,
         entry_str.as_deref(),
         mode,
         print_result,
     )? {
-        let _ = domain.finish();
-        return early;
+        BootOutcome::Ready => {}
+        BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
+        BootOutcome::ChannelClosed => {
+            return domain.finish_with_trap_check(Err(CliError::Runtime(
+                "guest domain exited unexpectedly during bootstrap".to_owned(),
+            )));
+        }
     }
 
     domain.send(script.as_bytes().to_vec())?;
@@ -802,6 +912,93 @@ pub(crate) fn run_js_script(
             }
         }
         Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
+    }
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn is_js_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn read_js_quoted_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    let q = *bytes.get(*pos)?;
+    if q != b'\'' && q != b'"' {
+        return None;
+    }
+    *pos += 1;
+    let start = *pos;
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if b == b'\\' {
+            *pos = (*pos + 2).min(bytes.len());
+            continue;
+        }
+        if b == q {
+            let s = std::str::from_utf8(&bytes[start..*pos]).ok()?.to_owned();
+            *pos += 1;
+            return Some(s);
+        }
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        *pos += 1;
+    }
+    None
+}
+
+fn skip_js_template_chunk(
+    bytes: &[u8],
+    pos: &mut usize,
+    stack: &mut Vec<usize>,
+    regex_allowed: &mut bool,
+) {
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if b == b'\\' {
+            *pos = (*pos + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'`' {
+            *pos += 1;
+            *regex_allowed = false;
+            return;
+        }
+        if b == b'$' && bytes.get(*pos + 1) == Some(&b'{') {
+            *pos += 2;
+            stack.push(0);
+            *regex_allowed = true;
+            return;
+        }
+        *pos += 1;
+    }
+}
+
+fn skip_js_regex_literal(bytes: &[u8], pos: &mut usize) {
+    *pos += 1;
+    let mut in_class = false;
+    while *pos < bytes.len() {
+        let c = bytes[*pos];
+        if c == b'\\' {
+            *pos = (*pos + 2).min(bytes.len());
+            continue;
+        }
+        if c == b'[' {
+            in_class = true;
+        } else if c == b']' {
+            in_class = false;
+        } else if c == b'/' && !in_class {
+            *pos += 1;
+            while *pos < bytes.len() && bytes[*pos].is_ascii_alphabetic() {
+                *pos += 1;
+            }
+            break;
+        } else if c == b'\n' || c == b'\r' {
+            break;
+        }
+        *pos += 1;
     }
 }
 
@@ -834,58 +1031,6 @@ pub(crate) fn extract_relative_esm_specifiers(src: &str) -> Vec<String> {
     // Tracks active `${ ... }` interpolation brace depths inside template literals.
     let mut template_brace_stack: Vec<usize> = Vec::new();
 
-    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80;
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
-
-    let read_quoted = |bytes: &[u8], pos: &mut usize| -> Option<String> {
-        let q = *bytes.get(*pos)?;
-        if q != b'\'' && q != b'"' {
-            return None;
-        }
-        *pos += 1;
-        let start = *pos;
-        while *pos < bytes.len() {
-            let b = bytes[*pos];
-            if b == b'\\' {
-                *pos = (*pos + 2).min(bytes.len());
-                continue;
-            }
-            if b == q {
-                let s = std::str::from_utf8(&bytes[start..*pos]).ok()?.to_owned();
-                *pos += 1;
-                return Some(s);
-            }
-            if b == b'\n' || b == b'\r' {
-                return None;
-            }
-            *pos += 1;
-        }
-        None
-    };
-
-    let skip_template_chunk =
-        |bytes: &[u8], pos: &mut usize, stack: &mut Vec<usize>, regex_allowed: &mut bool| {
-            while *pos < bytes.len() {
-                let b = bytes[*pos];
-                if b == b'\\' {
-                    *pos = (*pos + 2).min(bytes.len());
-                    continue;
-                }
-                if b == b'`' {
-                    *pos += 1;
-                    *regex_allowed = false;
-                    return;
-                }
-                if b == b'$' && bytes.get(*pos + 1) == Some(&b'{') {
-                    *pos += 2;
-                    stack.push(0);
-                    *regex_allowed = true;
-                    return;
-                }
-                *pos += 1;
-            }
-        };
-
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
@@ -911,42 +1056,20 @@ pub(crate) fn extract_relative_esm_specifiers(src: &str) -> Vec<String> {
         }
         // RegExp literal (only where a primary expression can start).
         if b == b'/' && regex_allowed {
-            i += 1;
-            let mut in_class = false;
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if c == b'[' {
-                    in_class = true;
-                } else if c == b']' {
-                    in_class = false;
-                } else if c == b'/' && !in_class {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                        i += 1;
-                    }
-                    break;
-                } else if c == b'\n' || c == b'\r' {
-                    break;
-                }
-                i += 1;
-            }
+            skip_js_regex_literal(bytes, &mut i);
             regex_allowed = false;
             continue;
         }
         // String literal.
         if b == b'\'' || b == b'"' {
-            let _ = read_quoted(bytes, &mut i);
+            let _ = read_js_quoted_string(bytes, &mut i);
             regex_allowed = false;
             continue;
         }
         // Template literal start.
         if b == b'`' {
             i += 1;
-            skip_template_chunk(bytes, &mut i, &mut template_brace_stack, &mut regex_allowed);
+            skip_js_template_chunk(bytes, &mut i, &mut template_brace_stack, &mut regex_allowed);
             continue;
         }
         // Track `{` / `}` for nested template literal `${ ... }` expressions.
@@ -963,7 +1086,7 @@ pub(crate) fn extract_relative_esm_specifiers(src: &str) -> Vec<String> {
                 if *depth == 0 {
                     template_brace_stack.pop();
                     i += 1;
-                    skip_template_chunk(
+                    skip_js_template_chunk(
                         bytes,
                         &mut i,
                         &mut template_brace_stack,
@@ -978,10 +1101,10 @@ pub(crate) fn extract_relative_esm_specifiers(src: &str) -> Vec<String> {
             continue;
         }
         // Identifiers & keywords (`from`, `import`, regex-allowing keywords).
-        if is_ident_start(b) {
+        if is_js_ident_start(b) {
             let start = i;
             i += 1;
-            while i < bytes.len() && is_ident(bytes[i]) {
+            while i < bytes.len() && is_js_ident(bytes[i]) {
                 i += 1;
             }
             let ident = &bytes[start..i];
@@ -992,7 +1115,7 @@ pub(crate) fn extract_relative_esm_specifiers(src: &str) -> Vec<String> {
                     j += 1;
                 }
                 if matches!(bytes.get(j), Some(b'\'' | b'"'))
-                    && let Some(spec) = read_quoted(bytes, &mut j)
+                    && let Some(spec) = read_js_quoted_string(bytes, &mut j)
                 {
                     if spec.starts_with("./") || spec.starts_with("../") {
                         specs.push(spec);
@@ -1096,7 +1219,7 @@ pub(crate) fn collect_relative_esm_graph(
                 continue;
             }
             let key = found.to_string_lossy().into_owned();
-            if !visited.insert(key.clone()) {
+            if validate_module_spec(&key).is_err() || !visited.insert(key.clone()) {
                 continue;
             }
             if let Ok(src) = fs::read_to_string(&found_canon) {
@@ -1107,28 +1230,24 @@ pub(crate) fn collect_relative_esm_graph(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_js_module(
     modules: JsModules,
     entry_path: Option<&Path>,
     entry_source: &str,
-    fuel: u64,
-    workers: usize,
-    policy: &SandboxPolicy,
-    argv: Vec<String>,
-    conditions: &[String],
-    preloads: &[String],
+    opts: RunOptions<'_>,
 ) -> Result<u8, CliError> {
     let entry_spec = if let Some(path) = entry_path {
         normalize_lexical_path(path).to_string_lossy().into_owned()
     } else {
         "/stdin.mjs".to_owned()
     };
+    validate_module_spec(&entry_spec)?;
+
     let mut bundle = vec![(entry_spec.clone(), entry_source.to_owned())];
     if let Some(path) = entry_path
-        && (policy.deny_fs || !policy.allow_read.is_empty())
+        && (opts.policy.deny_fs || !opts.policy.allow_read.is_empty())
     {
-        collect_relative_esm_graph(path, entry_source, policy, &mut bundle);
+        collect_relative_esm_graph(path, entry_source, opts.policy, &mut bundle);
     }
 
     let max_msg = bundle
@@ -1137,13 +1256,13 @@ pub(crate) fn run_js_module(
         .max()
         .unwrap_or(128 * 1024)
         .max(128 * 1024);
-    let kernel = Arc::new(Kernel::new(workers));
+    let kernel = Arc::new(Kernel::new(opts.workers));
     let domain = NodeDomain::spawn(NodeDomainConfig {
         kernel,
         modules,
-        policy,
-        fuel,
-        argv,
+        policy: opts.policy,
+        fuel: opts.fuel,
+        argv: opts.argv,
         cwd_override: None,
         attach_stdio: true,
         in_slots: bundle.len() + 8,
@@ -1152,20 +1271,50 @@ pub(crate) fn run_js_module(
         svc_thread_name: "shojs-host-svc".to_owned(),
         log_sink: default_log_sink(),
         unlimited_logs: false,
-        conditions: conditions.to_vec(),
+        conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
     })?;
 
-    if let Some(early) = domain.boot(conditions, preloads, Some(&entry_spec), "module", false)? {
-        let _ = domain.finish();
-        return early;
+    match domain.boot(
+        opts.conditions,
+        opts.preloads,
+        Some(&entry_spec),
+        "module",
+        false,
+    )? {
+        BootOutcome::Ready => {}
+        BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
+        BootOutcome::ChannelClosed => {
+            return domain.finish_with_trap_check(Err(CliError::Runtime(
+                "guest domain exited unexpectedly during bootstrap".to_owned(),
+            )));
+        }
     }
 
     for (mod_spec, mod_src) in &bundle {
         let msg = format!("\0MOD\n{mod_spec}\n{mod_src}");
-        domain.send(msg.into_bytes())?;
-        let _ = domain.recv();
+        if domain.send(msg.into_bytes()).is_err() {
+            return domain.finish_with_trap_check(Err(CliError::Runtime(
+                "guest domain closed while registering ES module".to_owned(),
+            )));
+        }
+        match domain.recv() {
+            Ok(reply) => match parse_guest_reply(&reply) {
+                GuestReply::Exit { code, .. } => {
+                    return domain.finish_with_trap_check(Ok((code & 0xff) as u8));
+                }
+                GuestReply::Error(err) => {
+                    return domain.finish_with_trap_check(Err(CliError::Guest(err)));
+                }
+                GuestReply::Value(_) => {}
+            },
+            Err(_) => {
+                return domain.finish_with_trap_check(Err(CliError::Runtime(
+                    "guest domain exited while registering ES module".to_owned(),
+                )));
+            }
+        }
     }
     domain.send(format!("\0RUN_MOD\n{entry_spec}").into_bytes())?;
 
@@ -1182,45 +1331,21 @@ pub(crate) fn run_js_module(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_repl(
-    modules: JsModules,
-    fuel: u64,
-    workers: usize,
-    policy: &SandboxPolicy,
-    conditions: &[String],
-    preloads: &[String],
-) -> Result<(), CliError> {
+pub(crate) fn run_repl(modules: JsModules, opts: RunOptions<'_>) -> Result<u8, CliError> {
     let stdin = io::stdin();
     let out = Arc::new(Mutex::new(io::stdout()));
     let stderr = io::stderr();
-    run_repl_io(
-        modules,
-        fuel,
-        workers,
-        stdin.lock(),
-        out,
-        stderr,
-        true,
-        policy,
-        conditions,
-        preloads,
-    )
+    run_repl_io(modules, stdin.lock(), out, stderr, true, opts)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
     modules: JsModules,
-    fuel: u64,
-    workers: usize,
     mut reader: R,
     out: Arc<Mutex<W>>,
     mut err: E,
     show_banner: bool,
-    policy: &SandboxPolicy,
-    conditions: &[String],
-    preloads: &[String],
-) -> Result<(), CliError> {
+    opts: RunOptions<'_>,
+) -> Result<u8, CliError> {
     let log_out = Arc::clone(&out);
     let log_sink: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
         if let Ok(mut w) = log_out.lock() {
@@ -1229,12 +1354,12 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         }
     });
 
-    let kernel = Arc::new(Kernel::new(workers));
+    let kernel = Arc::new(Kernel::new(opts.workers));
     let domain = NodeDomain::spawn(NodeDomainConfig {
         kernel,
         modules,
-        policy,
-        fuel,
+        policy: opts.policy,
+        fuel: opts.fuel,
         argv: build_node_argv("", &[]),
         cwd_override: None,
         attach_stdio: false,
@@ -1244,14 +1369,19 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         svc_thread_name: "shojs-repl-svc".to_owned(),
         log_sink,
         unlimited_logs: true,
-        conditions: conditions.to_vec(),
+        conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
     })?;
 
-    if let Some(early) = domain.boot(conditions, preloads, None, "repl", false)? {
-        let _ = domain.finish();
-        return early.map(|_| ());
+    match domain.boot(opts.conditions, opts.preloads, None, "repl", false)? {
+        BootOutcome::Ready => {}
+        BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
+        BootOutcome::ChannelClosed => {
+            return domain.finish_with_trap_check(Err(CliError::Runtime(
+                "guest domain exited unexpectedly during REPL bootstrap".to_owned(),
+            )));
+        }
     }
 
     if show_banner && let Ok(mut w) = out.lock() {
@@ -1262,6 +1392,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         );
     }
 
+    let mut exit_code = 0u8;
     let mut line = String::new();
     loop {
         if show_banner && let Ok(mut w) = out.lock() {
@@ -1289,30 +1420,32 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
             break;
         }
         match domain.recv() {
-            Ok(reply) => {
-                let s = String::from_utf8_lossy(&reply);
-                if let Some(rest) = s.strip_prefix("\0EXIT") {
-                    if let Some((_, body)) = rest.split_once('\n')
-                        && !body.is_empty()
+            Ok(reply) => match parse_guest_reply(&reply) {
+                GuestReply::Exit { code, body } => {
+                    if !body.is_empty()
                         && let Ok(mut w) = out.lock()
                     {
                         let _ = writeln!(w, "{body}");
                     }
+                    exit_code = (code & 0xff) as u8;
                     break;
                 }
-                if s.starts_with("Error: ") {
-                    let _ = writeln!(err, "{s}");
-                } else if let Ok(mut w) = out.lock() {
-                    let _ = writeln!(w, "{s}");
+                GuestReply::Error(msg) => {
+                    let _ = writeln!(err, "{msg}");
                 }
-            }
+                GuestReply::Value(val) => {
+                    if let Ok(mut w) = out.lock() {
+                        let _ = writeln!(w, "{val}");
+                    }
+                }
+            },
             Err(_) => break,
         }
     }
 
     let (outcome, _out_rx) = domain.finish();
     match outcome.result {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(exit_code),
         Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
     }
 }

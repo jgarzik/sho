@@ -615,7 +615,10 @@ where
             .decrypt_in_place_detached(&nonce.into(), &aad, msg, tag)
             .map_err(|_| rustls::Error::DecryptError)?;
 
-        m.payload.rotate_left(TLS12_GCM_EXPLICIT_NONCE_LEN);
+        m.payload.copy_within(
+            TLS12_GCM_EXPLICIT_NONCE_LEN..TLS12_GCM_EXPLICIT_NONCE_LEN + plaintext_len,
+            0,
+        );
         m.payload.truncate(plaintext_len);
         Ok(m.into_plain_message())
     }
@@ -1037,21 +1040,25 @@ const VERIFY_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
 // =========================================================================
 
 fn load_any_private_key(der: &PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>, rustls::Error> {
-    if let Ok(key) = RsaSigningKey::try_from(der) {
-        return Ok(Arc::new(key));
-    }
-    if let Ok(key) = EcdsaSigningKeyP256::try_from(der) {
-        return Ok(Arc::new(key));
-    }
-    if let Ok(key) = EcdsaSigningKeyP384::try_from(der) {
-        return Ok(Arc::new(key));
-    }
-    if let Ok(key) = Ed25519SigningKey::try_from(der) {
-        return Ok(Arc::new(key));
-    }
-    Err(rustls::Error::General(
-        "unsupported or invalid TLS private key".into(),
-    ))
+    let rsa_err = match RsaSigningKey::try_from(der) {
+        Ok(key) => return Ok(Arc::new(key)),
+        Err(e) => e,
+    };
+    let p256_err = match EcdsaSigningKeyP256::try_from(der) {
+        Ok(key) => return Ok(Arc::new(key)),
+        Err(e) => e,
+    };
+    let p384_err = match EcdsaSigningKeyP384::try_from(der) {
+        Ok(key) => return Ok(Arc::new(key)),
+        Err(e) => e,
+    };
+    let ed_err = match Ed25519SigningKey::try_from(der) {
+        Ok(key) => return Ok(Arc::new(key)),
+        Err(e) => e,
+    };
+    Err(rustls::Error::General(format!(
+        "unsupported or invalid TLS private key (rsa: {rsa_err}; p256: {p256_err}; p384: {p384_err}; ed25519: {ed_err})"
+    )))
 }
 
 const ALL_RSA_SCHEMES: &[SignatureScheme] = &[
@@ -1387,20 +1394,100 @@ AENxkNaPhGvbk5dIkZqU5y0IjcGhRANCAASISi0nQMEu4aHyeXxj6cV8qAsVpF8z\n\
 Wiecv+ZO/AaboHgcouwBeSpjO6yCSPkpjT7ci3YMmlejnnBF6wjMOXOU\n\
 -----END PRIVATE KEY-----\n";
 
+    const TEST_RSA_CA_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIDHzCCAgegAwIBAgIUC87b3Gad0mlW+O6BZtbe18ye+cswDQYJKoZIhvcNAQEL\n\
+BQAwFzEVMBMGA1UEAwwMU2hvUnNhVGVzdENBMB4XDTI2MTIxODE4MDYwNFoXDTM2\n\
+MTIxNTE4MDYwNFowFzEVMBMGA1UEAwwMU2hvUnNhVGVzdENBMIIBIjANBgkqhkiG\n\
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkdCf0WkpI1Uy/aP1apcEpoMUl/5o2bV4a+CZ\n\
+hztZbr64yYfCG7iR2Xvxw5RziE1Lpx0pE0niLwopDuoZ2zUrMs0PVubuu9NkommS\n\
+hhb+mxyPBg9KKPP6v3LrqzA7f2yIfLdPC9zMFJ9RQDWDw/JlC4N/m7POXPHhytxO\n\
+hQeVUe5BOsRI0PZ2wucL1nPLaZcu1mJCz/dcGLuIuPVyzFvy6m7bUcbcI37Z/4Jk\n\
+ICHI0T++uyA143uAMnq5V/I9krfBe5U7jIb/NL70Y8XPqxddm+484Oqrla6VlZ4T\n\
+HNrRlVhvNxL1Q59blcbJDzxzN2KP8Dj/QxXlZQf+9BKh22mNSwIDAQABo2MwYTAd\n\
+BgNVHQ4EFgQURN1HEY1KNBjmYy4yxg31NMNF6WowHwYDVR0jBBgwFoAURN1HEY1K\n\
+NBjmYy4yxg31NMNF6WowDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYw\n\
+DQYJKoZIhvcNAQELBQADggEBAEdY1iBap11o0p5Eh7UfZrtCqeA1BzoGAR9voRU0\n\
+Fx2XPnnTEWWb4Bhwhy8h3aKZzMeItWbCb6YUeKKBhJ5JKDnNpMSE375D0gcpvevN\n\
+47EiemAbJnDX0KaOKgUDjZnRmVXCdcGSJ/YhVzLHJIH2jxFYxud87b9ZsTHPWx6h\n\
+7FKgFoDV5rwbBTKUpeFHnldeC30uGgQ9QJPTdKPKVx/6wUbnlh9sk9hUDeB0Tmm4\n\
+uTs5YvVzPYBJbXa2cFngzKa/EJF15aqiF16au9Kh6ICz6z6UZVGHY7BX2fQuoOGx\n\
+a5PW2glYfwVw+Ehi/lJZ3/zd7mN5z3Uh4SZAhfxb0OqpjTs=\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_RSA_CERT_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIDRjCCAi6gAwIBAgIUFSigChebq0ZcPmwNIZnKW1ixuJ4wDQYJKoZIhvcNAQEL\n\
+BQAwFzEVMBMGA1UEAwwMU2hvUnNhVGVzdENBMB4XDTI2MTIxODE4MDYwNFoXDTM2\n\
+MTIxNTE4MDYwNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0B\n\
+AQEFAAOCAQ8AMIIBCgKCAQEA3nnZFHbypcrHbJ3WfVt+hJulaFoTm98aaDjXPq7x\n\
+NW8LPPe8jNSAiAVKXGJE/oxY+kBVE5KI3OU9zueaDHxDfuWZy14u1lMRPxcifHtt\n\
+3L98WFaUkhY9GZUzAzk6VriK7QAbHcFL7FnDhfEV0Cd6jvnlY4CgrI1mZhl2AMHH\n\
+bn0dTZEOSPYbgBQ/uNxxlc9zfcImc6AlpN9K1xR31nPsO7B8YyBKGEx9OReXTyOY\n\
+4LgCoALBVqA3AUpi4Le5myL+m51b5RpAt+JXtmf/jN/0007ajxokTb4H63Sm/EoO\n\
+tgrHplmrjvLKaQgcY4KNdrni/MvmNVcXDqfpeGAOHMel0wIDAQABo4GMMIGJMBQG\n\
+A1UdEQQNMAuCCWxvY2FsaG9zdDAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIH\n\
+gDATBgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQU6hBO2F64zWOWe0FOr1+J\n\
+2d1MgqAwHwYDVR0jBBgwFoAURN1HEY1KNBjmYy4yxg31NMNF6WowDQYJKoZIhvcN\n\
+AQELBQADggEBAGmqRLZ0lBxOXqwNDcomC935ZAOrtOxSNJ7HERtIrrjkbCE7Wkua\n\
+CboRRgI3ohThIjjqJ2EUircJCvxsOGKyT7qjMyqxyth7wC1k3JZ2AYu5o3TVTvNU\n\
+ViYqEXSwMk1Vd9XBT6EiIVgi0r7iilzcIKCkPo+zU0jY8iiOVwd772FVKn5rh7QI\n\
+0JU9VTOub3WMVNRh97epjs6xGbnQ0r8711kZqIZz3I+WlcYHjAa/bTxbf0NjglN2\n\
+GOwMF5fXe4VB7EnOu22Sgne77WY+oC3JwlKL0bhJxh09q7qaou301lOO7hQ7YLFK\n\
+uWxMtpTegyyHQdF57wEkLJEgYxbrz5lCEAE=\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_RSA_KEY_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDeedkUdvKlysds\n\
+ndZ9W36Em6VoWhOb3xpoONc+rvE1bws897yM1ICIBUpcYkT+jFj6QFUTkojc5T3O\n\
+55oMfEN+5ZnLXi7WUxE/FyJ8e23cv3xYVpSSFj0ZlTMDOTpWuIrtABsdwUvsWcOF\n\
+8RXQJ3qO+eVjgKCsjWZmGXYAwcdufR1NkQ5I9huAFD+43HGVz3N9wiZzoCWk30rX\n\
+FHfWc+w7sHxjIEoYTH05F5dPI5jguAKgAsFWoDcBSmLgt7mbIv6bnVvlGkC34le2\n\
+Z/+M3/TTTtqPGiRNvgfrdKb8Sg62CsemWauO8sppCBxjgo12ueL8y+Y1VxcOp+l4\n\
+YA4cx6XTAgMBAAECggEAX2kOKfKhOWzvfatrMzOr3J8LnucShcR2hL/rv5wzIeFP\n\
+hoQQPq1bufna3CfgwvHZruksE0rCm0lM6pD0xen84E0DWe44U/4n5VC8n3onsYYF\n\
+g7UN3mDfLzuHNxix5kMagW2MM4SUVPZiHe04l552tx6Au92MCrRRd/PvYX+5Ua5V\n\
+tOwcZGp3DYSRWp3xbwi2rMAZCqVlkoLbHnXKByibMcNnXYrg9GAwBnvrMRyiGD8p\n\
+0tlxssFUg1qUhduxqRvI9iH2WSqYHlgW7UpjpzIdNFGPILLJfISiXSW7By2S4m0H\n\
+fTmLD+TYNHLmgN78Iq1gm6H4H4XKEQlzuWCziFQhwQKBgQD2zT2auIXFGaH1ZslB\n\
+3GQ+0Z1kx/QetTYv+p3kYG+QmrRYi84qdMzr/rsSuZIR4luNiwRivgPesD+mgTeq\n\
+9QTizD49ha8xhahX2C8SBJOh870bhjuxHAtbD1kiYaCSB7Ri/YYvd1XBdUticq6S\n\
+AKRjdn76JkLKQxMMfMFoo1T4wwKBgQDmxINQJWOug8dkGs/NXPeo2HU4yHyksa7r\n\
+YFgc+HrIJIXLMJSlieAKIF3ZxkzELPdj4qGILuO5kc+M/L7IKTXc1eJ+VArYUZy0\n\
+WNh2KW1rf5i1xzdv5zoN2QcrFCmM24QLjxzlR+go8nheUAPmwHxR6zv267QCjfC9\n\
+18iSs6dNsQKBgQDhIhIrPF3SkXJbUJsQeEH9x+sCzx/Sj01R8RTtCkdbKrSO/WFg\n\
++1EfiiwOhbdIlysa8BBdHqabEj3N3pvwWDhPxy6ToopQ63LIR02Q6xndJ2F/ZTC4\n\
+fDOjqlmN8m6uJ1cW4dvxGrPgmOXedWznhKxwityDxjkxFoSe5ILtt+jATwKBgGUp\n\
+3M7ztSE6D9zojBRhHwjb63d7HHkuk5oH4FjC7UB0Elsi7ucq7BZEXiAr+Fc/xyv4\n\
+nAuRUq91JmGOIyyoND6dXO84dJCkJmhBUpNqUdeAVjfKH5lk6mRLsgLGkfh3+wj+\n\
+MhKpVTMuKGpf9XXhCB75Wo5CgeVkyBbRU9JMA5nhAoGAOK7uV7K/OBIp3wRXKG5+\n\
+rN8HTHwkkuuG9cHeMerWmUZr3dObttZLsplZsAmhj3Vc8TuMkUmmG8k6UNdKN77D\n\
+/e2ktwu95MJY3rA49i7Afy5hCsweWeKqDBdc5CmfFjAeMgOP13AzyshOHikFMyIR\n\
+r505x5efhfXsC6a3RlUJdGU=\n\
+-----END PRIVATE KEY-----\n";
+
     fn run_handshake(
         prov: Arc<CryptoProvider>,
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) {
-        let mut ca_cur = std::io::Cursor::new(TEST_CA_PEM);
+        run_handshake_with_creds(prov, versions, TEST_CA_PEM, TEST_CERT_PEM, TEST_KEY_PEM);
+    }
+
+    fn run_handshake_with_creds(
+        prov: Arc<CryptoProvider>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) {
+        let mut ca_cur = std::io::Cursor::new(ca_pem);
         let mut roots = rustls::RootCertStore::empty();
         for cert in rustls_pemfile::certs(&mut ca_cur) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let mut cert_cur = std::io::Cursor::new(TEST_CERT_PEM);
+        let mut cert_cur = std::io::Cursor::new(cert_pem);
         let certs: Vec<_> = rustls_pemfile::certs(&mut cert_cur)
             .collect::<Result<_, _>>()
             .unwrap();
-        let mut key_cur = std::io::Cursor::new(TEST_KEY_PEM);
+        let mut key_cur = std::io::Cursor::new(key_pem);
         let key = rustls_pemfile::private_key(&mut key_cur).unwrap().unwrap();
 
         let server_cfg = Arc::new(
@@ -1487,6 +1574,28 @@ Wiecv+ZO/AaboHgcouwBeSpjO6yCSPkpjT7ci3YMmlejnnBF6wjMOXOU\n\
                 run_handshake(Arc::new(p), &[&rustls::version::TLS12]);
             }
         }
+        for &suite in &[
+            TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ] {
+            let mut p = provider();
+            p.cipher_suites = vec![suite];
+            run_handshake_with_creds(
+                Arc::new(p),
+                &[&rustls::version::TLS12],
+                TEST_RSA_CA_PEM,
+                TEST_RSA_CERT_PEM,
+                TEST_RSA_KEY_PEM,
+            );
+        }
+        // Invalid private key DER preserves per-algorithm parse diagnostics.
+        let err = load_any_private_key(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(vec![
+            0x30, 0x00,
+        ])))
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("rsa:") && msg.contains("p256:"), "got: {msg}");
     }
 
     #[test]

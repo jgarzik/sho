@@ -125,75 +125,94 @@ impl SandboxPolicy {
         caps.set_cwd(cwd);
 
         // 1. Environment variables (host env + `--env-file`, filtered by `--deny-env`/`--allow-env`).
-        if !self.deny_env {
-            let mut env_map: Vec<(String, String)> = std::env::vars().collect();
-            for env_path in &self.env_files {
-                let raw = fs::read_to_string(env_path).map_err(|e| {
-                    format!("failed to read --env-file `{}`: {e}", env_path.display())
-                })?;
-                for (k, v) in parse_env_file(&raw) {
-                    if let Some(slot) = env_map.iter_mut().find(|(ek, _)| ek == &k) {
-                        slot.1 = v;
-                    } else {
-                        env_map.push((k, v));
-                    }
-                }
-            }
-            if !self.allow_env.is_empty() {
-                env_map.retain(|(k, _)| self.allow_env.iter().any(|a| a == k));
-            }
-            caps.set_env(env_map);
-        }
+        self.apply_env_caps(caps)?;
 
         // 2. Filesystem directory capabilities: `(handle, path, writable)`.
-        let mut preopened_dirs: Vec<(u32, String, bool)> = Vec::new();
-        if !self.deny_fs {
-            if self.allow_read.is_empty() && self.allow_write.is_empty() {
-                let h = caps
-                    .insert_dir("/", Rights::FS_ALL)
-                    .map_err(|e| format!("failed to preopen `/`: {e}"))?
-                    .map_err(|e| e.to_string())?;
-                preopened_dirs.push((h.raw(), "/".to_owned(), true));
-            } else {
-                for dir in &self.allow_write {
-                    let h = caps
-                        .insert_dir(dir, Rights::FS_ALL)
-                        .map_err(|e| format!("failed to preopen `{}`: {e}", dir.display()))?
-                        .map_err(|e| e.to_string())?;
-                    preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned(), true));
-                    for (lex, canon) in &self.allow_read_aliases {
-                        if canon == dir {
-                            preopened_dirs.push((
-                                h.raw(),
-                                lex.to_string_lossy().into_owned(),
-                                true,
-                            ));
-                        }
-                    }
-                }
-                for dir in &self.allow_read {
-                    if self.allow_write.contains(dir) {
-                        continue;
-                    }
-                    let h = caps
-                        .insert_dir(dir, Rights::FS_READ_ONLY)
-                        .map_err(|e| format!("failed to preopen `{}`: {e}", dir.display()))?
-                        .map_err(|e| e.to_string())?;
-                    preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned(), false));
-                    for (lex, canon) in &self.allow_read_aliases {
-                        if canon == dir {
-                            preopened_dirs.push((
-                                h.raw(),
-                                lex.to_string_lossy().into_owned(),
-                                false,
-                            ));
-                        }
-                    }
+        let preopened_dirs = self.apply_fs_caps(caps)?;
+
+        // 3. Network & child-process spawn policies.
+        self.apply_net_and_proc_caps(caps)?;
+
+        // 4. Stdio descriptors (duplicated with O_CLOEXEC).
+        if attach_stdio {
+            let _ = caps.set_stdin_fd(0);
+            let _ = caps.set_stdout_fd(1);
+            let _ = caps.set_stderr_fd(2);
+        }
+
+        Ok(preopened_dirs)
+    }
+
+    fn apply_env_caps(&self, caps: &mut CapTable) -> Result<(), String> {
+        if self.deny_env {
+            if !self.env_files.is_empty() {
+                return Err(
+                    "--env-file cannot be combined with --deny-env/--deny-all without --allow-env"
+                        .to_owned(),
+                );
+            }
+            return Ok(());
+        }
+        let mut env_map: Vec<(String, String)> = std::env::vars().collect();
+        for env_path in &self.env_files {
+            let raw = fs::read_to_string(env_path)
+                .map_err(|e| format!("failed to read --env-file `{}`: {e}", env_path.display()))?;
+            for (k, v) in parse_env_file(&raw) {
+                if let Some(slot) = env_map.iter_mut().find(|(ek, _)| ek == &k) {
+                    slot.1 = v;
+                } else {
+                    env_map.push((k, v));
                 }
             }
         }
+        if !self.allow_env.is_empty() {
+            env_map.retain(|(k, _)| self.allow_env.iter().any(|a| a == k));
+        }
+        caps.set_env(env_map);
+        Ok(())
+    }
 
-        // 3. Network policy.
+    fn apply_fs_caps(&self, caps: &mut CapTable) -> Result<Vec<(u32, String, bool)>, String> {
+        let mut preopened_dirs: Vec<(u32, String, bool)> = Vec::new();
+        if self.deny_fs {
+            return Ok(preopened_dirs);
+        }
+        if self.allow_read.is_empty() && self.allow_write.is_empty() {
+            let h = caps
+                .insert_dir("/", Rights::FS_ALL)
+                .map_err(|e| format!("failed to preopen `/`: {e}"))?
+                .map_err(|e| e.to_string())?;
+            preopened_dirs.push((h.raw(), "/".to_owned(), true));
+            return Ok(preopened_dirs);
+        }
+        let mut register_dir = |dir: &PathBuf,
+                                rights: Rights,
+                                writable: bool|
+         -> Result<(), String> {
+            let h = caps
+                .insert_dir(dir, rights)
+                .map_err(|e| format!("failed to preopen `{}`: {e}", dir.display()))?
+                .map_err(|e| e.to_string())?;
+            preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned(), writable));
+            for (lex, canon) in &self.allow_read_aliases {
+                if canon == dir {
+                    preopened_dirs.push((h.raw(), lex.to_string_lossy().into_owned(), writable));
+                }
+            }
+            Ok(())
+        };
+        for dir in &self.allow_write {
+            register_dir(dir, Rights::FS_ALL, true)?;
+        }
+        for dir in &self.allow_read {
+            if !self.allow_write.contains(dir) {
+                register_dir(dir, Rights::FS_READ_ONLY, false)?;
+            }
+        }
+        Ok(preopened_dirs)
+    }
+
+    fn apply_net_and_proc_caps(&self, caps: &mut CapTable) -> Result<(), String> {
         let net_policy = if self.deny_net {
             NetPolicy::deny_all()
         } else if self.allow_net.is_empty() {
@@ -203,7 +222,6 @@ impl SandboxPolicy {
         };
         caps.set_net_policy(net_policy);
 
-        // 4. Child-process spawn policy.
         let proc_policy = if self.deny_run {
             ProcPolicy::deny_all()
         } else if self.allow_run.is_empty() {
@@ -224,15 +242,7 @@ impl SandboxPolicy {
             }
         };
         caps.set_proc_policy(proc_policy);
-
-        // 5. Stdio descriptors (duplicated with O_CLOEXEC).
-        if attach_stdio {
-            let _ = caps.set_stdin_fd(0);
-            let _ = caps.set_stdout_fd(1);
-            let _ = caps.set_stderr_fd(2);
-        }
-
-        Ok(preopened_dirs)
+        Ok(())
     }
 }
 
