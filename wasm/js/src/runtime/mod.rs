@@ -614,10 +614,16 @@ pub struct Runtime {
     /// Non-zero while `String.prototype` & `Object.prototype` remain unmutated
     /// (offset 40 = `RT_OFF_FAST_STRING_VALID` on `wasm32`).
     pub fast_string_valid: u32,
-    /// Alignment pad keeping `heap` 8-byte aligned at offset 48 on `wasm32`.
+    /// Holds `intrinsics.map_proto.0` while `Map.prototype` & `Object.prototype`
+    /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 44 = `RT_OFF_FAST_MAP_PROTO`).
+    pub fast_map_proto: u32,
+    /// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
+    /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 48 = `RT_OFF_FAST_SET_PROTO`).
+    pub fast_set_proto: u32,
+    /// Alignment pad keeping `heap` 8-byte aligned at offset 56 on `wasm32`.
     _hdr_pad: u32,
-    /// Kept at offset 48 (`RT_OFF_OBJECTS_PTR` = 48, `RT_OFF_ENVS_PTR` = 80,
-    /// `RT_OFF_STRINGS_PTR` = 112) so inline property ICs, array ops, `JsEnv`,
+    /// Kept at offset 56 (`RT_OFF_OBJECTS_PTR` = 56, `RT_OFF_ENVS_PTR` = 88,
+    /// `RT_OFF_STRINGS_PTR` = 120) so inline property ICs, array ops, `JsEnv`,
     /// `String`, and `call_indirect` fast paths index GC arenas directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
@@ -774,6 +780,8 @@ const _: () = {
     assert!(offset_of!(Runtime, proto_epoch) == crate::gc::RT_OFF_PROTO_EPOCH as usize);
     assert!(offset_of!(Runtime, fast_array_proto) == crate::gc::RT_OFF_FAST_ARRAY_PROTO as usize);
     assert!(offset_of!(Runtime, fast_string_valid) == crate::gc::RT_OFF_FAST_STRING_VALID as usize);
+    assert!(offset_of!(Runtime, fast_map_proto) == crate::gc::RT_OFF_FAST_MAP_PROTO as usize);
+    assert!(offset_of!(Runtime, fast_set_proto) == crate::gc::RT_OFF_FAST_SET_PROTO as usize);
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
     assert!(std::mem::size_of::<FastIcEntry>() == crate::gc::FAST_IC_ENTRY_STRIDE as usize);
     assert!(std::mem::size_of::<FastIc>() == crate::gc::FAST_IC_STRIDE as usize);
@@ -1124,6 +1132,8 @@ impl Runtime {
             proto_epoch: 1,
             fast_array_proto: crate::gc::FAST_BUILTIN_INVALID,
             fast_string_valid: 0,
+            fast_map_proto: crate::gc::FAST_BUILTIN_INVALID,
+            fast_set_proto: crate::gc::FAST_BUILTIN_INVALID,
             _hdr_pad: 0,
             heap,
             shapes,
@@ -1945,6 +1955,12 @@ impl Runtime {
         if obj_ref == self.intrinsics.string_proto || obj_ref == self.intrinsics.object_proto {
             self.fast_string_valid = 0;
         }
+        if obj_ref == self.intrinsics.map_proto || obj_ref == self.intrinsics.object_proto {
+            self.fast_map_proto = crate::gc::FAST_BUILTIN_INVALID;
+        }
+        if obj_ref == self.intrinsics.set_proto || obj_ref == self.intrinsics.object_proto {
+            self.fast_set_proto = crate::gc::FAST_BUILTIN_INVALID;
+        }
     }
 
     /// Updates `obj_ref`'s prototype pointer, marks `proto` as a prototype, and
@@ -2565,7 +2581,11 @@ impl Runtime {
         self.strict_eq(a, b)
     }
 
+    #[inline]
     pub fn same_value_zero(&self, a: JsValue, b: JsValue) -> bool {
+        if a.to_bits() == b.to_bits() {
+            return true;
+        }
         if a.is_number() && b.is_number() {
             if a.is_int() && b.is_int() {
                 return a.to_bits() == b.to_bits();

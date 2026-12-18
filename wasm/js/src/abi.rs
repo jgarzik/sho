@@ -974,6 +974,81 @@ pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
 
 /// Intrinsic `Array.prototype.push` single-argument helper invoked by the inline
 /// `arr.push(x)` fast path on capacity growth or post-arg array freeze/seal.
+/// Direct register-passing fast helpers for `Map.prototype.{get,set,has,delete}`
+/// and `Set.prototype.{add,has,delete}` when the receiver is a plain `Map`/`Set`
+/// inheriting an unmutated intrinsic prototype (zero `ShadowStack` spills).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_map_get_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> u64 {
+    with_rt(rt_ptr, |rt| {
+        crate::builtins::map_get(rt, GcRef(obj_ref), JsValue::from_bits(key_bits))
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_bits()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_map_set_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64, val_bits: u64) {
+    with_rt(rt_ptr, |rt| {
+        crate::builtins::map_set(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+            JsValue::from_bits(val_bits),
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_map_has_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        i32::from(crate::builtins::map_has(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_map_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        i32::from(crate::builtins::map_delete(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_add_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) {
+    with_rt(rt_ptr, |rt| {
+        crate::builtins::set_add(rt, GcRef(obj_ref), JsValue::from_bits(key_bits));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_has_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        i32::from(crate::builtins::set_has(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        i32::from(crate::builtins::set_delete(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+        ))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_array_push_intrinsic(
     rt_ptr: u32,

@@ -205,3 +205,55 @@ fn prop_cse_invalidation_freeze_delete_proto_and_rhs_rebind() {
         r#"{"freeze":[21,2,true],"del":["10,10,,,",25],"rebind":[101,101],"cfreeze":[3,true],"proto":"-1,-1,2,3,4","nw":[7,28],"acc":30}"#
     );
 }
+
+#[test]
+fn map_set_fast_paths_respect_proto_mutation_shadowing_and_arg_order() {
+    let out = eval_one(
+        r#"
+        (function() {
+            // 1. -0/+0 and NaN SameValueZero semantics on fast paths.
+            const m = new Map();
+            const s = new Set();
+            m.set(-0, "zero");
+            m.set(NaN, "nan");
+            s.add(-0);
+            s.add(NaN);
+            const svz = [m.get(0), m.has(NaN), m.get(NaN), s.has(0), s.has(NaN), m.delete(-0), s.delete(NaN), m.size, s.size];
+
+            // 2. Own shadowed property on Map/Set must bypass fast path.
+            const m2 = new Map();
+            let shadowCalls = 0;
+            m2.set = function(k, v) { shadowCalls++; return Map.prototype.set.call(this, k, v * 10); };
+            m2.set(1, 5);
+            const shadowOk = [shadowCalls, m2.get(1)];
+
+            // 3. Arg mutating Map.prototype.set mid-call: callee was resolved BEFORE arg eval!
+            const origSet = Map.prototype.set;
+            const m3 = new Map();
+            let patchedCalls = 0;
+            m3.set("a", (Map.prototype.set = function() { patchedCalls++; return this; }, 42));
+            m3.set("b", 99);
+            Map.prototype.set = origSet;
+            const orderOk = [m3.get("a"), m3.get("b") === undefined, patchedCalls];
+
+            // 4. Custom non-Map object with .get/.set/.has/.delete/.add still works.
+            const custom = {
+                v: 0,
+                get(k) { return k + 1; },
+                set(k, v) { this.v = k + v; return this; },
+                has(k) { return k === this.v; },
+                delete(k) { return k === 9; },
+                add(k) { this.v += k; return this; },
+            };
+            custom.set(3, 4).add(2);
+            const customOk = [custom.get(5), custom.has(9), custom.delete(9)];
+
+            return JSON.stringify({ svz, shadowOk, orderOk, customOk });
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"svz":["zero",true,"nan",true,true,true,true,1,1],"shadowOk":[1,50],"orderOk":[42,true,1],"customOk":[6,true,true]}"#
+    );
+}

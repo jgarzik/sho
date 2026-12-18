@@ -1871,9 +1871,15 @@ pub const RT_OFF_FAST_ARRAY_PROTO: u32 = 36;
 pub const FAST_BUILTIN_INVALID: u32 = u32::MAX - 1;
 /// Non-zero while `String.prototype` & `Object.prototype` remain unmutated.
 pub const RT_OFF_FAST_STRING_VALID: u32 = 40;
-pub const RT_OFF_OBJECTS_PTR: u32 = 48;
-pub const RT_OFF_ENVS_PTR: u32 = 80;
-pub const RT_OFF_STRINGS_PTR: u32 = 112;
+/// Holds `intrinsics.map_proto.0` while `Map.prototype` & `Object.prototype`
+/// remain unmutated, else `FAST_BUILTIN_INVALID`.
+pub const RT_OFF_FAST_MAP_PROTO: u32 = 44;
+/// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
+/// remain unmutated, else `FAST_BUILTIN_INVALID`.
+pub const RT_OFF_FAST_SET_PROTO: u32 = 48;
+pub const RT_OFF_OBJECTS_PTR: u32 = 56;
+pub const RT_OFF_ENVS_PTR: u32 = 88;
+pub const RT_OFF_STRINGS_PTR: u32 = 120;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;
@@ -1887,6 +1893,8 @@ pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
 pub const OBJ_OFF_KIND_TAG: u32 = 64;
 pub const OBJ_KIND_ARRAY: u32 = 1;
 pub const OBJ_KIND_FUNCTION: u32 = 2;
+pub const OBJ_KIND_MAP: u32 = 3;
+pub const OBJ_KIND_SET: u32 = 4;
 /// Maximum `ObjectKind` discriminant eligible for prototype-chain property IC
 /// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5`).
 pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 5;

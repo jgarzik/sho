@@ -1421,6 +1421,16 @@ impl<'a> ModuleCompiler<'a> {
         )
     }
 
+    fn import_fn_sig_ret(&mut self, name: &str, params: &[WasmType], results: &[WasmType]) -> u32 {
+        self.wasm.import_func(
+            name,
+            FuncSig {
+                params: params.to_vec(),
+                results: results.to_vec(),
+            },
+        )
+    }
+
     fn intern_portable_sym(&mut self, s: &JsString) -> u32 {
         if let Some(&idx) = self.const_syms_map.get(s) {
             return idx;

@@ -936,6 +936,12 @@ fn map_find(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<(usize, usize)> 
     }
 }
 
+#[inline]
+pub(crate) fn map_has(rt: &mut Runtime, r: GcRef, key: JsValue) -> bool {
+    map_find(rt, r, key).is_some()
+}
+
+#[inline]
 pub(crate) fn map_get(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<JsValue> {
     let (_, entry_idx) = map_find(rt, r, key)?;
     match &rt.heap.get_object(r).kind {
@@ -944,7 +950,8 @@ pub(crate) fn map_get(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<JsValu
     }
 }
 
-fn map_delete(rt: &mut Runtime, r: GcRef, key: JsValue) -> bool {
+#[inline]
+pub(crate) fn map_delete(rt: &mut Runtime, r: GcRef, key: JsValue) -> bool {
     let Some((bucket_slot, entry_idx)) = map_find(rt, r, key) else {
         return false;
     };
@@ -957,12 +964,14 @@ fn map_delete(rt: &mut Runtime, r: GcRef, key: JsValue) -> bool {
     false
 }
 
+#[inline]
 pub(crate) fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
     // Normalize -0.0 to +0.0 per ECMA-262 Map key semantics.
-    if let Some(n) = key.as_number()
+    if !key.is_int()
+        && let Some(n) = key.as_number()
         && n == 0.0
     {
-        key = JsValue::from_number(0.0);
+        key = JsValue::from_i32(0);
     }
     let need_rehash = match &rt.heap.get_object(r).kind {
         ObjectKind::Map(m) => {
@@ -1104,11 +1113,13 @@ pub(crate) fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
     false
 }
 
+#[inline]
 pub(crate) fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
-    if let Some(n) = val.as_number()
+    if !val.is_int()
+        && let Some(n) = val.as_number()
         && n == 0.0
     {
-        val = JsValue::from_number(0.0);
+        val = JsValue::from_i32(0);
     }
     let need_rehash = match &rt.heap.get_object(r).kind {
         ObjectKind::Set(s) => {

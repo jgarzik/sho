@@ -214,6 +214,10 @@ impl FuncBody {
         }
     }
 
+    pub fn drop_op(&mut self) {
+        self.op(0x1A);
+    }
+
     pub fn select(&mut self) {
         self.op(0x1B);
     }

@@ -143,6 +143,11 @@ impl JsValue {
     }
 
     #[inline]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    #[inline]
     pub const fn hi_tag(self) -> u32 {
         (self.0 >> 32) as u32
     }
