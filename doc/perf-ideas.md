@@ -13,31 +13,13 @@ correctness, W^X, or SFI isolation.
 
 ## JavaScript engine (`wasm/js/src/`)
 
-1. **Loop-invariant property-shape and slot-pointer CSE.** Hoist repeated
-   `obj_ptr`, shape, and `PropSlots` base checks across consecutive property
-   reads and writes on the same `const` object in a basic block or inner loop
-   (targeting `macro_nbody_f64` and `object_shapes_100k`).
-2. **Inline `Map`/`Set` hash lookups and fast generator/promise frames.**
-   Specialize `Map.prototype.{get,set,has,delete}` and `Set.prototype.*` on
-   intact prototypes and pool short-lived generator/promise records (targeting
-   `map_set_churn_20k`, `gen_iter_for_of_20k`, and `promise_microtask_5k`).
-3. **Top-level global lexical cells.** Cache top-level script lexical bindings
-   in direct cells instead of routing every access through `js_rt_global_get`
-   and `js_rt_global_set`.
-4. **Lazy per-function compilation.** Parse cold function bodies to source
+1. **Lazy per-function compilation.** Parse cold function bodies to source
    ranges and emit small stubs that compile AST -> WASM -> x86-64 on first
    invocation, avoiding upfront codegen for unused functions.
-5. **Dense unboxed numeric arrays.** Specialize dense numeric arrays into raw
-   `Vec<i32>` or `Vec<f64>` storage, transitioning to `Vec<JsValue>` on
-   non-numeric writes.
-6. **Shape property hash index.** Add an open-addressed hash table on
-   `Shape.props` for medium shape-mode objects (~8–64 keys) to avoid linear
-   property scans below the `DictProps` transition threshold.
-7. **Custom guest Wasm arena allocator.** Replace `dlmalloc` for short-lived
-   AST, IR, Wasm-emit, and compiler scratch allocations in `shomado_js.wasm`
-   with an arena/bump allocator.
-8. **TLS/HTTPS streaming fast path and small-packet TCP/HTTP runtime tuning.**
-   Eliminate remaining IPC/copy overhead on TLS/HTTPS streams (deferred from
-   plain TCP/HTTP/FS tuning) and further trim per-request `ClientRequest` /
-   `ServerResponse` / `IncomingMessage` JS object overhead on `http_keepalive_rps`
-   and `tcp_ping_pong_rtt`.
+2. **Compiler scratch arena allocator.** Complement `SmallSlabAlloc` with a
+   dedicated bump/arena allocator for short-lived AST, IR, and Wasm-emit
+   compiler scratch allocations in `shomado_js.wasm`.
+3. **TLS/HTTPS streaming fast path and small-packet TCP/HTTP runtime tuning.**
+   Eliminate remaining IPC/copy overhead on TLS/HTTPS streams and further trim
+   per-request `ClientRequest` / `ServerResponse` / `IncomingMessage` JS object
+   overhead on `http_keepalive_rps` and `tcp_ping_pong_rtt`.
