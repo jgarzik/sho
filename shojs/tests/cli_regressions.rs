@@ -1536,3 +1536,412 @@ assert.throws(() => { throw new Error('ok'); }, nullProtoPred);
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "EXT12_OK\n");
 }
+
+#[test]
+fn track4_checkpoint_self_review_regressions() {
+    let dir = TempDir::new("shojs_t4_rev");
+
+    // 1. Lazy global / FastConsole descriptor preservation & method identity BEFORE globals boot.
+    let s1 = dir.path().join("lazy_globals_and_console.js");
+    fs::write(
+        &s1,
+        r#"
+let consoleGetterCalls = 0;
+const customConsole = { tag: 'custom' };
+Object.defineProperty(globalThis, 'console', {
+  get() { consoleGetterCalls++; return customConsole; },
+  configurable: true,
+  enumerable: true,
+});
+Object.defineProperty(globalThis, 'fetch', {
+  value: 12345,
+  writable: true,
+  configurable: true,
+  enumerable: true,
+});
+// Trigger lazy GLOBALS_JS bootstrap via `Buffer`.
+const b = Buffer.from('ok');
+const assert = require('node:assert');
+assert.strictEqual(b.toString(), 'ok');
+assert.strictEqual(globalThis.fetch, 12345);
+assert.strictEqual(globalThis.console, customConsole);
+assert.strictEqual(consoleGetterCalls, 1);
+const cDesc = Object.getOwnPropertyDescriptor(globalThis, 'console');
+assert.strictEqual(typeof cDesc.get, 'function');
+assert.strictEqual('value' in cDesc, false);
+"#,
+    )
+    .unwrap();
+    let out1 = run_shojs(&[s1.to_str().unwrap()], None);
+    assert!(
+        out1.status.success(),
+        "lazy_globals_and_console failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. FastConsole method identity (`log !== info`), `delete console.log`,
+    //    `writeFileSync` invalid data does not truncate, `mkdirSync` returns resolved path,
+    //    and `server.close()` inside request handler flushes active response cleanly.
+    let s2 = dir.path().join("fs_http_console.js");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(
+        &s2,
+        format!(
+            r#"
+const logRef = console.log;
+const infoRef = console.info;
+if (logRef === infoRef) throw new Error('console.log must not alias console.info');
+delete console.Console;
+
+const assert = require('node:assert');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+
+assert.strictEqual('Console' in console, false);
+
+const existing = path.join({work:?}, 'keep.txt');
+fs.writeFileSync(existing, 'ORIGINAL_CONTENT');
+assert.throws(() => fs.writeFileSync(existing, 12345), TypeError);
+assert.strictEqual(fs.readFileSync(existing, 'utf8'), 'ORIGINAL_CONTENT');
+
+const prevCwd = process.cwd();
+process.chdir({work:?});
+const created = fs.mkdirSync('rel_dir', {{ recursive: true }});
+process.chdir(prevCwd);
+assert.strictEqual(created, path.join({work:?}, 'rel_dir'));
+
+(async () => {{
+  const srv = http.createServer((req, res) => {{
+    res.writeHead(200, {{ 'Content-Type': 'text/plain' }});
+    res.end('FLUSHED_OK');
+    // Closing server immediately after `res.end` must NOT abort active response!
+    srv.close();
+  }});
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const resp = await fetch(`http://127.0.0.1:${{port}}/test`);
+  assert.strictEqual(resp.status, 200);
+  assert.strictEqual(await resp.text(), 'FLUSHED_OK');
+  process.stdout.write('T4_REV_OK\n');
+}})().catch((e) => {{
+  process.stderr.write(String(e && e.stack || e) + '\n');
+  process.exit(1);
+}});
+"#,
+            work = work_dir.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let out2 = run_shojs(&[s2.to_str().unwrap()], None);
+    assert!(
+        out2.status.success(),
+        "fs_http_console failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(String::from_utf8(out2.stdout).unwrap(), "T4_REV_OK\n");
+}
+
+#[test]
+fn track4d1_inline_numeric_and_prop_ic_invalidation() {
+    let dir = TempDir::new("shojs_t4d1");
+    let script = dir.path().join("ic_and_num.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert');
+
+// 1. Mixed Int50/f64 arithmetic, comparisons, ==/!=, and inline `%` edge cases.
+let one = 1, half = 0.5, neg4 = -4, two = 2, zero = 0, seven = 7, three = 3;
+assert.strictEqual(one + half, 1.5);
+assert.strictEqual(half + one, 1.5);
+assert.strictEqual(one - half, 0.5);
+assert.strictEqual(half - one, -0.5);
+assert.strictEqual(two * half, 1);
+assert.strictEqual(one / half, 2);
+assert.strictEqual(one < 1.5, true);
+assert.strictEqual(1.5 > one, true);
+assert.strictEqual(one == 1.0, true);
+assert.strictEqual(one != 1.5, true);
+assert.strictEqual(-0.0 == zero, true);
+assert.strictEqual(NaN == NaN, false);
+assert.strictEqual(NaN != NaN, true);
+assert.strictEqual(5 % 11, 5);
+assert.strictEqual(Object.is(neg4 % two, -0), true);
+assert.strictEqual(Number.isNaN(one % zero), true);
+assert.strictEqual((-seven) % three, -1);
+
+// 2. Own-property GET/SET IC invalidation on freeze, accessor redefinition, and delete.
+function getX(o) { return o.x; }
+function setX(o, v) { o.x = v; }
+const a = { x: 10, y: 20 };
+for (let i = 0; i < 5; i++) {
+  assert.strictEqual(getX(a), 10 + i);
+  setX(a, 10 + i + 1);
+}
+Object.freeze(a);
+assert.throws(() => setX(a, 99), TypeError);
+assert.strictEqual(getX(a), 15);
+
+const b = { x: 1, y: 2 };
+assert.strictEqual(getX(b), 1);
+let getterHits = 0, setterHits = 0;
+Object.defineProperty(b, 'x', {
+  get() { getterHits++; return 77; },
+  set(v) { setterHits += v; },
+  configurable: true,
+});
+assert.strictEqual(getX(b), 77);
+setX(b, 5);
+assert.strictEqual(getterHits, 1);
+assert.strictEqual(setterHits, 5);
+
+// 3. Prototype-chain GET IC invalidation on prototype mutation & setPrototypeOf.
+function readP(o) { return o.p; }
+const proto1 = { p: 'v1' };
+const proto2 = { p: 'v2' };
+const inst = Object.create(proto1);
+for (let i = 0; i < 5; i++) assert.strictEqual(readP(inst), 'v1');
+proto1.p = 'v1_updated';
+assert.strictEqual(readP(inst), 'v1_updated');
+Object.setPrototypeOf(inst, proto2);
+assert.strictEqual(readP(inst), 'v2');
+
+// 4. Shape-transition SET IC invalidation when setter is added to Object.prototype.
+function addFresh(o, v) { o.freshIcKey = v; }
+for (let i = 0; i < 5; i++) {
+  const o = {};
+  addFresh(o, i);
+  assert.strictEqual(o.freshIcKey, i);
+}
+let protoSetVal = 0;
+Object.defineProperty(Object.prototype, 'freshIcKey', {
+  set(v) { protoSetVal = v; },
+  configurable: true,
+});
+const oAfter = {};
+addFresh(oAfter, 42);
+delete Object.prototype.freshIcKey;
+assert.strictEqual(protoSetVal, 42);
+assert.strictEqual(Object.prototype.hasOwnProperty.call(oAfter, 'freshIcKey'), false);
+
+// 5. Array fast-index get/set respects Object.freeze.
+const arr = [1, 2, 3];
+for (let i = 0; i < 3; i++) arr[i] = i + 10;
+assert.strictEqual(arr[2], 12);
+Object.freeze(arr);
+assert.throws(() => { arr[0] = 99; }, TypeError);
+assert.strictEqual(arr[0], 10);
+
+console.log('T4D1_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track4d1_inline_numeric_and_prop_ic_invalidation failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D1_OK\n");
+}
+
+#[test]
+fn track4d2_dynamic_cranelift_tier_up_and_5param_call_abi() {
+    let tmp = TempDir::new("t4d2");
+    let script = tmp.path().join("t4d2.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+
+// 1. Closure metadata & prototype invariants via cached shapes (`alloc_compiled_fn_meta`).
+function makeAdder(base) {
+  let acc = base;
+  return function addTo(x) {
+    acc += x;
+    return acc;
+  };
+}
+const a1 = makeAdder(10);
+const a2 = makeAdder(100);
+assert.strictEqual(a1.name, 'addTo');
+assert.strictEqual(a1.length, 1);
+assert.strictEqual(a1.prototype.constructor, a1);
+assert.notStrictEqual(a1.prototype, a2.prototype);
+assert.strictEqual(a1(5), 15);
+assert.strictEqual(a2(7), 107);
+assert.strictEqual(a1(3), 18);
+
+// 2. Intra-script >262,144 calls triggers sampled Tier-1 -> Cranelift Tier-2 promotion mid-run.
+function step(x, y) {
+  return (x + y) | 0;
+}
+let total = 0;
+for (let i = 0; i < 270000; i++) {
+  total = step(total, i & 7);
+}
+assert.strictEqual(total, 945000);
+
+// 3. Cross-script re-entry (>=4 times) triggers promotion and preserves exceptions + `super()`.
+globalThis.__hotLib = function hotLib(n) {
+  if (n < 0) throw new RangeError('neg:' + n);
+  return n * 3 + 1;
+};
+for (let i = 0; i < 8; i++) {
+  assert.strictEqual(eval('globalThis.__hotLib(' + i + ')'), i * 3 + 1);
+}
+assert.throws(() => eval('globalThis.__hotLib(-5)'), /neg:-5/);
+delete globalThis.__hotLib;
+
+class Base {
+  constructor(a, b, c) {
+    this.sum = a + b + c;
+  }
+}
+class Derived extends Base {
+  constructor(a, b, c) {
+    super(a, b, c);
+    this.sum *= 2;
+  }
+}
+assert.strictEqual(new Derived(2, 3, 4).sum, 18);
+
+console.log('T4D2_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track4d2_dynamic_cranelift_tier_up_and_5param_call_abi failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D2_OK\n");
+}
+
+#[test]
+fn track4d_self_review_6_findings_regressions() {
+    let tmp = TempDir::new("t4d_rev");
+    let script = tmp.path().join("t4d_rev.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+
+// 1. Object.prototype (GcRef(0)) inherited GET IC + plain {} shape-transition SET IC.
+const o = { a: 1, b: 2 };
+for (let i = 0; i < 5; i++) {
+  assert.strictEqual(typeof o.toString, 'function');
+  assert.strictEqual(typeof o.hasOwnProperty, 'function');
+  assert.strictEqual(o.hasOwnProperty('a'), true);
+}
+function addPlain(target, v) {
+  target.addedProp = v;
+}
+for (let i = 0; i < 5; i++) {
+  const plain = {};
+  addPlain(plain, i + 10);
+  assert.strictEqual(plain.addedProp, i + 10);
+}
+const nullProto = Object.create(null);
+addPlain(nullProto, 77);
+assert.strictEqual(nullProto.addedProp, 77);
+
+// 2. Dense array fast path rejects Int50 indices >= 2^32 (no 32-bit wasm32 truncation).
+const a = [10, 20];
+assert.strictEqual(a[4294967296], undefined);
+a[4294967296] = 99;
+assert.strictEqual(a[0], 10);
+assert.strictEqual(a[4294967296], 99);
+
+// 3. Shape-transition SET IC validates prototype chain (prototype setter / Proxy trap).
+let setterHits = 0;
+const setterProto = {
+  set lazyProp(v) {
+    setterHits++;
+    Object.defineProperty(this, 'lazyProp', {
+      value: v,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  },
+};
+function assignLazy(target, v) {
+  target.lazyProp = v;
+}
+for (let i = 0; i < 5; i++) {
+  const inst = Object.create(setterProto);
+  assignLazy(inst, i);
+  assert.strictEqual(inst.lazyProp, i);
+}
+assert.strictEqual(setterHits, 5);
+
+// 4. Prototype-chain GET IC does not skip virtual Array.length on Array prototype.
+const baseWithLen = { length: 999 };
+const arrProto = [1, 2, 3];
+Object.setPrototypeOf(arrProto, baseWithLen);
+const childOfArr = Object.create(arrProto);
+function readLen(x) {
+  return x.length;
+}
+for (let i = 0; i < 5; i++) {
+  assert.strictEqual(readLen(childOfArr), 3);
+}
+
+// 5. Built-in constructor prototypes (Error, Function, %TypedArray%) set is_proto.
+Error.t4dZ = 123;
+function getErrZ() {
+  return TypeError.t4dZ;
+}
+assert.strictEqual(getErrZ(), 123);
+assert.strictEqual(getErrZ(), 123);
+Object.defineProperty(Error, 't4dZ', {
+  get() {
+    return 456;
+  },
+  configurable: true,
+});
+assert.strictEqual(getErrZ(), 456);
+delete Error.t4dZ;
+
+// 6. `return expr` inside `finally` does not clobber outer pending return if `expr` throws and is caught.
+function boom() {
+  throw new Error('boom');
+}
+function finallyReturn() {
+  try {
+    return 42;
+  } finally {
+    try {
+      return boom();
+    } catch (_) {}
+  }
+}
+assert.strictEqual(finallyReturn(), 42);
+
+console.log('T4D_REV_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track4d_self_review_6_findings_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D_REV_OK\n");
+}

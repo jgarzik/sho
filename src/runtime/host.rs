@@ -15,6 +15,7 @@ pub struct HostCaller<'a> {
 /// Table slots registered for exported functions of a dynamically instantiated
 /// module inside a domain's [`Store`].
 pub(crate) struct DynamicInstResult {
+    pub instance_id: InstanceId,
     pub table_addr: Option<u32>,
     pub slots: Vec<u32>,
 }
@@ -177,9 +178,20 @@ impl<'a> HostCaller<'a> {
             funcref_slot_cache,
         )?;
         Ok(DynamicInstResult {
+            instance_id: res.instance_id,
             table_addr: res.table_addr,
             slots: res.func_slots,
         })
+    }
+
+    /// Replaces the compiled machine code of a live instance in-place (used by
+    /// `WASM_CTL_OPTIMIZE_MODULE` for Tier-1 -> Cranelift Tier-2 promotion).
+    pub(crate) fn upgrade_instance_code(
+        &mut self,
+        inst: InstanceId,
+        opt_compiled: Arc<CompiledModule>,
+    ) -> Result<(), LinkError> {
+        self.store.upgrade_instance_code(inst, opt_compiled)
     }
 
     /// Overwrites dynamically registered table slots back to `NULL_REF` on
@@ -920,6 +932,7 @@ impl<'a> HostCaller<'a> {
 
         self.store.sync_runtime_pointers();
         Ok(DynamicExplicitInstResult {
+            instance_id: new_inst,
             table_addr: target_table_addr,
             func_slots,
             exports,
@@ -936,6 +949,7 @@ pub(crate) enum DynamicExportItem {
 }
 
 pub(crate) struct DynamicExplicitInstResult {
+    pub(crate) instance_id: InstanceId,
     pub(crate) table_addr: Option<u32>,
     pub(crate) func_slots: Vec<u32>,
     pub(crate) exports: Vec<DynamicExportItem>,

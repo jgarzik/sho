@@ -391,8 +391,7 @@ impl WorkerIoCtx {
     }
 
     pub(super) fn submit_and_poll(&mut self, shared: &KernelShared) {
-        let _ = self.ring.submit();
-        let _ = self.ring.flush_deferred();
+        let _ = self.ring.submit_and_flush();
         self.drain_cqes(shared);
     }
 

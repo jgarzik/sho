@@ -13,6 +13,100 @@ use shoken::{Engine, Module};
 shoken::include_builtin!(js);
 shoken::include_builtin!(regexp);
 shoken::include_builtin!(unicode);
+shoken::include_builtin!(node_bundle_0);
+shoken::include_builtin!(node_bundle_1);
+shoken::include_builtin!(node_bundle_2);
+shoken::include_builtin!(node_bundle_3);
+shoken::include_builtin!(node_bundle_4);
+shoken::include_builtin!(node_bundle_5);
+shoken::include_builtin!(node_bundle_6);
+shoken::include_builtin!(node_bundle_7);
+shoken::include_builtin!(node_bundle_8);
+shoken::include_builtin!(node_bundle_9);
+shoken::include_builtin!(node_bundle_10);
+shoken::include_builtin!(node_bundle_11);
+shoken::include_builtin!(node_bundle_12);
+
+pub(crate) type PrecompiledNodeBundle = (u32, fn() -> Arc<Module>, &'static [u8]);
+
+fn compiled_in_node_bundles() -> Vec<PrecompiledNodeBundle> {
+    vec![
+        (
+            0,
+            node_bundle_0::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_0.meta")),
+        ),
+        (
+            1,
+            node_bundle_1::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_1.meta")),
+        ),
+        (
+            2,
+            node_bundle_2::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_2.meta")),
+        ),
+        (
+            3,
+            node_bundle_3::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_3.meta")),
+        ),
+        (
+            4,
+            node_bundle_4::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_4.meta")),
+        ),
+        (
+            5,
+            node_bundle_5::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_5.meta")),
+        ),
+        (
+            6,
+            node_bundle_6::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_6.meta")),
+        ),
+        (
+            7,
+            node_bundle_7::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_7.meta")),
+        ),
+        (
+            8,
+            node_bundle_8::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_8.meta")),
+        ),
+        (
+            9,
+            node_bundle_9::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_9.meta")),
+        ),
+        (
+            10,
+            node_bundle_10::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/node_bundles/node_bundle_10.meta"
+            )),
+        ),
+        (
+            11,
+            node_bundle_11::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/node_bundles/node_bundle_11.meta"
+            )),
+        ),
+        (
+            12,
+            node_bundle_12::compiled_module as fn() -> Arc<Module>,
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/node_bundles/node_bundle_12.meta"
+            )),
+        ),
+    ]
+}
 
 /// Compiled-in guest WebAssembly components embedded in this binary.
 pub(crate) const KNOWN_BUILTINS: &[&str] = &["js", "regexp", "unicode"];
@@ -158,7 +252,7 @@ pub(crate) struct Cli {
     #[arg(
         long = "workers",
         value_name = "N",
-        default_value_t = 2,
+        default_value_t = 1,
         value_parser = parse_workers
     )]
     pub(crate) workers: usize,
@@ -258,12 +352,14 @@ pub(crate) struct BuiltinRegistry {
     overrides: HashMap<String, PathBuf>,
 }
 
-/// Resolved bundle of compiled guest modules (`js`, `unicode`, `regexp`).
+/// Resolved bundle of compiled guest modules (`js`, `unicode`, `regexp`, plus
+/// optional build-time AOT-compiled Node/Web JS runtime bundles).
 #[derive(Clone)]
 pub(crate) struct JsModules {
     pub(crate) js: Arc<Module>,
     pub(crate) unicode: Arc<Module>,
     pub(crate) regexp: Arc<Module>,
+    pub(crate) node_bundles: Vec<PrecompiledNodeBundle>,
 }
 
 impl BuiltinRegistry {
@@ -308,10 +404,18 @@ impl BuiltinRegistry {
     }
 
     pub(crate) fn resolve_js_modules(&self) -> Result<JsModules, CliError> {
+        let js_is_builtin = !self.overrides.contains_key("js")
+            && !self.disable_all
+            && !self.disabled.contains("js");
         Ok(JsModules {
             js: self.resolve("js")?,
             unicode: self.resolve("unicode")?,
             regexp: self.resolve("regexp")?,
+            node_bundles: if js_is_builtin {
+                compiled_in_node_bundles()
+            } else {
+                Vec::new()
+            },
         })
     }
 }

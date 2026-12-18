@@ -238,7 +238,7 @@ pub fn mop_set_prototype_of(
         {
             return Ok(false);
         }
-        rt.heap.get_object_mut(obj_ref).proto = proto;
+        rt.set_object_proto(obj_ref, proto);
         return Ok(true);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;

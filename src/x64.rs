@@ -397,6 +397,15 @@ impl Asm {
         self.fixups.push(Fixup::Rel32 { patch_pos, target });
     }
 
+    /// Emits `call rel32` with a zero placeholder and returns the byte offset of
+    /// the 4-byte displacement for external relocation patching.
+    pub fn call_rel32_placeholder(&mut self) -> usize {
+        self.u8(0xe8);
+        let patch_pos = self.pos();
+        self.i32(0);
+        patch_pos
+    }
+
     pub fn call_r(&mut self, r: Reg) {
         self.rex(false, 0, 0, r.hi());
         self.u8(0xff);

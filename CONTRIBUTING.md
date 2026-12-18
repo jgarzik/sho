@@ -97,17 +97,17 @@ benchmark harness (`tools/bench-js` and `examples/js_bench.rs`).
 
 - **Target only x86-64-v3 Linux 6.1+.** Do not add cross-OS or
   cross-architecture portability layers.
-- **Pure Rust with opinionated minimal dependencies.**
-  - `shoken` (root crate `[dependencies]` and `[build-dependencies]`) is
-    strictly pure Rust with `libc` only: no C, C++, native build crates (`cc`,
-    `cmake`, `bindgen`), or external Rust WebAssembly crates.
+- **Pure Rust with justified minimal dependencies.**
+  - Minimize dependencies as a strong preference, justifying each crate with
+    engineering or security data. Never add C, C++, native build crates
+    (`cc`, `cmake`, `bindgen`), `*-sys` crates, or external WASM runtimes.
+  - `shoken` uses `libc` plus pure-Rust `cranelift-codegen` and
+    `cranelift-frontend` (x86-64-v3 optimizing AOT and Tier-2 codegen).
   - `shomado` guest `.wasm` modules (`wasm/*`) default to zero Cargo
     dependencies on `wasm32-unknown-unknown`.
-  - Thin application crates (`shojs`, `websho`) may use pure-Rust CLI and
-    protocol crates (such as `clap`). Violating the zero-dependency preference
-    for `shomado` or app crates is permitted only with pure-Rust crates (zero
-    C/C++/`*-sys`) when security or data clearly justify it (for example,
-    audited TLS/cryptography), preferring the app edge over `shomado`.
+  - Thin application crates (`shojs`, `websho`) may use pure-Rust CLI,
+    protocol, and audited TLS/crypto crates (such as `clap`, `rustls`,
+    RustCrypto, `flate2`), preferring the app edge over `shomado`.
   - Test harnesses (such as `wast`) belong strictly in `[dev-dependencies]`.
     Pin Cargo dependencies to major versions only.
 - **Fail fast on missing features.** An unimplemented WebAssembly opcode or

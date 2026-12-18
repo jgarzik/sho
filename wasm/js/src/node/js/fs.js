@@ -68,17 +68,22 @@
 
   function readFileSync(p, opts) {
     const enc = typeof opts === 'string' ? opts : (opts && opts.encoding ? opts.encoding : null);
-    const bytes = b.fsReadFileSync(toPathStr(p));
-    if (enc) return b.decodeBytes(bytes, 0, bytes.length, enc);
-    return new Buffer(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (enc === 'utf8' || enc === 'utf-8') {
+      return b.fsReadFileSync(toPathStr(p), enc);
+    }
+    const buf = b.fsReadFileSync(toPathStr(p));
+    if (enc) return b.decodeBytes(buf, 0, buf.length, enc);
+    return buf;
   }
 
   function writeFileSync(p, data, opts) {
     const enc = typeof opts === 'string' ? opts : (opts && opts.encoding ? opts.encoding : 'utf8');
     const flag = (opts && typeof opts === 'object' && opts.flag) || 'w';
     const mode = (opts && typeof opts === 'object' && opts.mode) || 0o666;
-    const bytes = typeof data === 'string' ? b.encodeString(data, enc) : data;
-    b.fsWriteFileSync(toPathStr(p), bytes, flag, mode);
+    const payload = (typeof data === 'string' && enc !== 'utf8' && enc !== 'utf-8')
+      ? b.encodeString(data, enc)
+      : data;
+    b.fsWriteFileSync(toPathStr(p), payload, flag, mode);
   }
 
   function appendFileSync(p, data, opts) {
@@ -160,6 +165,17 @@
       b.fsMkdirSync(target, mode);
       return undefined;
     }
+    try {
+      b.fsMkdirSync(target, mode);
+      return pathPosix.resolve(target);
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        const st = b.fsStatSync(target, false);
+        if ((st.mode & 0o170000) === 0o040000) return undefined;
+        throw err;
+      }
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
     const abs = pathPosix.resolve(target);
     // Walk up from `abs` until we hit an existing directory (or reach an
     // unpermitted/root ancestor) so `--allow-write <subdir>` never attempts
@@ -219,29 +235,27 @@
   }
   function rmSync(p, opts = {}) {
     const target = toPathStr(p);
-    let st;
-    try { st = lstatSync(target); } catch (err) {
-      if (opts.force && err.code === 'ENOENT') return;
-      throw err;
-    }
-    if (st.isDirectory()) {
-      if (!opts.recursive) {
-        b.fsUnlinkSync(target, true);
-        return;
-      }
-      const prefix = target === '/' ? '/' : (target.endsWith('/') ? target : target + '/');
-      for (const entry of b.fsReaddirSync(target)) {
-        const child = prefix + entry.name;
-        if (entry.type === 4 || entry.type === 0) {
-          rmSync(child, opts);
-        } else {
-          b.fsUnlinkSync(child, false);
-        }
-      }
-      b.fsUnlinkSync(target, true);
-    } else {
+    try {
       b.fsUnlinkSync(target, false);
+      return;
+    } catch (err) {
+      if (opts.force && err.code === 'ENOENT') return;
+      if (err.code !== 'EISDIR') throw err;
     }
+    if (!opts.recursive) {
+      b.fsUnlinkSync(target, true);
+      return;
+    }
+    const prefix = target === '/' ? '/' : (target.endsWith('/') ? target : target + '/');
+    for (const entry of b.fsReaddirSync(target)) {
+      const child = prefix + entry.name;
+      if (entry.type === 4 || entry.type === 0) {
+        rmSync(child, opts);
+      } else {
+        b.fsUnlinkSync(child, false);
+      }
+    }
+    b.fsUnlinkSync(target, true);
   }
   function renameSync(oldP, newP) { b.fsRenameSync(toPathStr(oldP), toPathStr(newP)); }
   function copyFileSync(src, dst, mode = 0) {

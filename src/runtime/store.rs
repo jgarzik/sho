@@ -6,6 +6,9 @@ use super::*;
 pub struct Store {
     pub(super) id: u64,
     pub(super) instances: Vec<InstanceState>,
+    /// Previous `CompiledModule`s retained after in-place Tier-2 upgrades so
+    /// active T1 frames on the call stack never return into unmapped code.
+    pub(super) retired_modules: Vec<Arc<CompiledModule>>,
     // `Box` provides address stability across `Vec::push` for raw pointers in `VmCtx`.
     #[allow(clippy::vec_box)]
     pub(super) memories: Vec<Box<MemoryEntity>>,
@@ -80,6 +83,7 @@ impl Store {
         Self {
             id: next_store_id(),
             instances: Vec::new(),
+            retired_modules: Vec::new(),
             memories: Vec::new(),
             tables: Vec::new(),
             globals: Vec::new(),
@@ -285,20 +289,29 @@ impl Store {
     pub(super) unsafe fn trace_jit_chain(&mut self, mut cur_rbp: u64, mut cur_ret_pc: u64) {
         let enter_ret = enter_jit_ret_addr();
         while cur_rbp != 0 && cur_ret_pc != 0 && cur_ret_pc != enter_ret {
-            let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
-            if !frame_vmctx.is_null() {
-                let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
-                if let Some(inst) = self.instances.get(inst_id) {
-                    let code_base = inst.compiled.arena().base() as u64;
-                    let code_len = inst.compiled.arena().code_len() as u64;
-                    if cur_ret_pc >= code_base && cur_ret_pc <= code_base.wrapping_add(code_len) {
-                        let rel_pc = (cur_ret_pc - code_base) as u32;
-                        if let Some(offsets) = inst.compiled.find_stack_map(rel_pc) {
-                            for &off in offsets {
-                                let raw_bits = unsafe {
-                                    *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
-                                };
-                                self.gc.mark_raw(RawVal(raw_bits));
+            // Cranelift frames (`fuel_in_r13 == 0`) do not store a T1 `VmCtx`
+            // at `[rbp - 8]` and carry no WasmGC stack maps in Phase 1.
+            let is_cranelift = self
+                .code_ranges
+                .iter()
+                .any(|r| r.fuel_in_r13 == 0 && cur_ret_pc >= r.start && cur_ret_pc <= r.end);
+            if !is_cranelift {
+                let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
+                if !frame_vmctx.is_null() {
+                    let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
+                    if let Some(inst) = self.instances.get(inst_id) {
+                        let code_base = inst.compiled.arena().base() as u64;
+                        let code_len = inst.compiled.arena().code_len() as u64;
+                        if cur_ret_pc >= code_base && cur_ret_pc <= code_base.wrapping_add(code_len)
+                        {
+                            let rel_pc = (cur_ret_pc - code_base) as u32;
+                            if let Some(offsets) = inst.compiled.find_stack_map(rel_pc) {
+                                for &off in offsets {
+                                    let raw_bits = unsafe {
+                                        *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
+                                    };
+                                    self.gc.mark_raw(RawVal(raw_bits));
+                                }
                             }
                         }
                     }
@@ -625,21 +638,30 @@ impl Store {
         let entry = match &kind {
             FuncKind::Wasm {
                 entry_ptr,
+                clif_entry_ptr,
                 vmctx,
                 mem0_base,
-            } => FuncTableEntry {
-                entry_ptr: *entry_ptr,
-                vmctx: *vmctx,
-                mem0_base: *mem0_base,
-                store_type_id,
-                _pad: 0,
-            },
+            } => {
+                let clif_delta = if clif_entry_ptr.is_null() {
+                    0
+                } else {
+                    let delta = (*clif_entry_ptr as isize) - (*entry_ptr as isize);
+                    i32::try_from(delta).unwrap_or(0)
+                };
+                FuncTableEntry {
+                    entry_ptr: *entry_ptr,
+                    vmctx: *vmctx,
+                    mem0_base: *mem0_base,
+                    store_type_id,
+                    clif_delta,
+                }
+            }
             FuncKind::Host { .. } => FuncTableEntry {
                 entry_ptr: ptr::null(),
                 vmctx: ptr::null_mut(),
                 mem0_base: ptr::null_mut(),
                 store_type_id,
-                _pad: 0,
+                clif_delta: 0,
             },
         };
         let addr = self.funcs.len() as u32;
@@ -916,6 +938,113 @@ impl Store {
             // (preserving access to `inst`'s linear memories).
             self.exec_instance_func_idx_unchecked(inst, start_idx, &[], &mut [])?;
         }
+        Ok(())
+    }
+
+    /// Replaces the compiled code backing a live instance in place (Tier-1 to
+    /// Cranelift Tier-2 promotion), updating `funcs`, `func_entries`, and any
+    /// cross-instance `import_targets` while retaining the previous
+    /// [`CompiledModule`] in `retired_modules` so active frames never UAF.
+    pub(crate) fn upgrade_instance_code(
+        &mut self,
+        inst: InstanceId,
+        opt_compiled: Arc<CompiledModule>,
+    ) -> Result<(), LinkError> {
+        if inst.store_id != self.id {
+            return Err(LinkError::ExportNotFound(format!("instance {}", inst.id)));
+        }
+        let inst_idx = inst.id as usize;
+        let Some(state) = self.instances.get(inst_idx) else {
+            return Err(LinkError::ExportNotFound(format!("instance {}", inst.id)));
+        };
+        let total_funcs = opt_compiled.func_ptrs().len();
+        if total_funcs != state.func_addrs.len() {
+            return Err(LinkError::ExportNotFound("func count mismatch".to_owned()));
+        }
+        let num_imported = match (opt_compiled.validated(), state.compiled.validated()) {
+            (Some(new_v), Some(old_v))
+                if new_v.num_imported_funcs() == old_v.num_imported_funcs() =>
+            {
+                new_v.num_imported_funcs()
+            }
+            _ => {
+                return Err(LinkError::ExportNotFound(
+                    "module metadata mismatch".to_owned(),
+                ));
+            }
+        };
+
+        // Register the new code arena's trap table & fuel ABI before exposing
+        // any new entry pointers.
+        let traps = opt_compiled.traps();
+        let code_range = CodeRange {
+            start: opt_compiled.arena().base() as u64,
+            end: opt_compiled.arena().end() as u64,
+            trap_table: if traps.is_empty() {
+                ptr::null()
+            } else {
+                traps.as_ptr()
+            },
+            trap_count: traps.len(),
+            fuel_in_r13: u8::from(opt_compiled.fuel_in_r13()),
+            _pad: [0; 7],
+        };
+        if !self.code_ranges.contains(&code_range) {
+            self.code_ranges.push(code_range);
+        }
+
+        let old_compiled = std::mem::replace(
+            &mut self.instances[inst_idx].compiled,
+            Arc::clone(&opt_compiled),
+        );
+        self.retired_modules.push(old_compiled);
+
+        let func_ptrs = opt_compiled.func_ptrs();
+        let clif_deltas = opt_compiled.clif_deltas();
+        let mut upgraded: Vec<(u32, *const u8, *const u8)> =
+            Vec::with_capacity(total_funcs.saturating_sub(num_imported));
+
+        for (func_idx, &entry_ptr) in func_ptrs.iter().enumerate().skip(num_imported) {
+            let func_addr = self.instances[inst_idx].func_addrs[func_idx];
+            let clif_delta = clif_deltas.get(func_idx).copied().unwrap_or(0);
+            let clif_entry_ptr = if clif_delta == 0 {
+                ptr::null()
+            } else {
+                entry_ptr.wrapping_offset(clif_delta as isize)
+            };
+            if let Some(ent) = self.funcs.get_mut(func_addr as usize)
+                && let FuncKind::Wasm {
+                    entry_ptr: ep,
+                    clif_entry_ptr: cep,
+                    ..
+                } = &mut ent.kind
+            {
+                *ep = entry_ptr;
+                *cep = clif_entry_ptr;
+            }
+            if let Some(ft_ent) = self.func_entries.get_mut(func_addr as usize) {
+                ft_ent.entry_ptr = entry_ptr;
+                ft_ent.clif_delta = clif_delta;
+            }
+            upgraded.push((func_addr, entry_ptr, clif_entry_ptr));
+        }
+
+        // Refresh any cross-instance import caches pointing at upgraded funcs.
+        if !upgraded.is_empty() {
+            for other in &mut self.instances {
+                for target in &mut other._import_targets {
+                    if let Some(&(_, ep, cep)) = upgraded
+                        .iter()
+                        .find(|&&(fa, _, _)| u64::from(fa) == target.func_addr)
+                    {
+                        target.entry_ptr = ep;
+                        target.clif_entry_ptr = cep;
+                    }
+                }
+            }
+        }
+
+        self.sync_runtime_pointers();
         Ok(())
     }
 
@@ -1374,8 +1503,8 @@ impl Store {
             call_state.code
         };
 
-        let trapped_fuel =
-            (self.trap_frame.has_trapped_fuel != 0).then_some(self.trap_frame.trapped_fuel);
+        let trap_fuel_kind = self.trap_frame.has_trapped_fuel;
+        let trapped_fuel = self.trap_frame.trapped_fuel;
         self.trap_frame.has_trapped_fuel = 0;
         self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
         self.store_rt.gc_safepoint_pc = prev_sp_pc;
@@ -1400,10 +1529,14 @@ impl Store {
         }
 
         if code != 0 {
-            if let Some(tfuel) = trapped_fuel {
-                self.store_rt.fuel_remaining = tfuel;
-            }
             let tc = TrapCode::from_u64(code);
+            if trap_fuel_kind == 1 {
+                self.store_rt.fuel_remaining = trapped_fuel;
+            } else if trap_fuel_kind == 2 && self.store_rt.fuel_budget != u64::MAX {
+                // Forfeit the active uncharged slice on a Cranelift OOB SIGSEGV
+                // so trapped leaf-loop functions cannot bypass fuel metering.
+                self.store_rt.fuel_remaining = 0;
+            }
             if tc == TrapCode::UncaughtException {
                 let exn = self.pending_exception.take().unwrap_or(ExnRef::INVALID);
                 return Err(Trap::UncaughtException(exn));

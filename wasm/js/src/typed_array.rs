@@ -496,7 +496,7 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
     for (i, kind) in ALL_TYPED_ARRAY_KINDS.iter().copied().enumerate() {
         let proto = rt.intrinsics.typed_array_protos[i];
         let ctor = rt.alloc_native_fn(kind.name(), NativeFn::TypedArrayCtor(kind), 3, true);
-        rt.heap.get_object_mut(ctor).proto = Some(ta_ctor);
+        rt.set_object_proto(ctor, Some(ta_ctor));
         link_ctor_proto(rt, ctor, proto);
         let bpe = JsValue::from_i32(kind.elem_size() as i32);
         define_data(

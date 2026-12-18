@@ -754,7 +754,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ),
     ] {
         let ctor = rt.alloc_native_fn(name, func, arity, true);
-        rt.heap.get_object_mut(ctor).proto = Some(err_ctor);
+        rt.set_object_proto(ctor, Some(err_ctor));
         link_ctor_proto(rt, ctor, proto);
         let name_val = rt.alloc_string(name.to_owned());
         let empty_val = rt.alloc_string(String::new());
@@ -1120,7 +1120,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         1,
         true,
     );
-    rt.heap.get_object_mut(gen_fn_ctor).proto = Some(fn_ctor);
+    rt.set_object_proto(gen_fn_ctor, Some(fn_ctor));
     rt.define_own_data_property(
         gen_fn_ctor,
         SYM_PROTOTYPE,
@@ -1154,7 +1154,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     // `%AsyncFunction%`, `%AsyncFunction.prototype%` (ECMA-262 27.7)
     let async_fn_proto = rt.intrinsics.async_function_proto;
     let async_fn_ctor = rt.alloc_native_fn("AsyncFunction", NativeFn::AsyncFunctionCtor, 1, true);
-    rt.heap.get_object_mut(async_fn_ctor).proto = Some(fn_ctor);
+    rt.set_object_proto(async_fn_ctor, Some(fn_ctor));
     rt.define_own_data_property(
         async_fn_ctor,
         SYM_PROTOTYPE,
@@ -1205,7 +1205,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         1,
         true,
     );
-    rt.heap.get_object_mut(async_gen_fn_ctor).proto = Some(fn_ctor);
+    rt.set_object_proto(async_gen_fn_ctor, Some(fn_ctor));
     rt.define_own_data_property(
         async_gen_fn_ctor,
         SYM_PROTOTYPE,

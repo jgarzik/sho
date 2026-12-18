@@ -24,7 +24,7 @@ use crate::runtime::{
     VmCtx, encode_heap_type_imm,
 };
 use crate::simd::{SimdBinOp, SimdShiftOp, SimdUnOp};
-use crate::trap::TrapCode;
+use crate::trap::{TrapCode, TrapSite};
 use crate::types::CanonStorageType;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
 use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
@@ -167,11 +167,12 @@ fn emit_perfmap_for_module(module: &CompiledModule) {
             }
         }
         CompiledBacking::Static(s) => {
-            for (imp_func_idx, imp) in s.imports.iter().enumerate() {
-                names.insert(
-                    imp_func_idx as u32,
-                    format!("imp_{}.{}", imp.module, imp.name),
-                );
+            let mut imp_func_idx = 0u32;
+            for imp in s.imports {
+                if matches!(imp.desc, crate::aot::StaticImportDesc::Func(_)) {
+                    names.insert(imp_func_idx, format!("imp_{}.{}", imp.module, imp.name));
+                    imp_func_idx += 1;
+                }
             }
             for exp in s.exports {
                 if exp.kind == ExportKind::Func {
@@ -181,20 +182,32 @@ fn emit_perfmap_for_module(module: &CompiledModule) {
         }
     }
 
+    let clif_deltas = module.clif_deltas();
+    let mut regions: Vec<(usize, String)> = Vec::with_capacity(ptrs.len() * 2);
     for (i, &ptr) in ptrs.iter().enumerate() {
-        let start = ptr as usize;
-        let end = ptrs
-            .get(i + 1)
-            .map_or(code_end, |&next_ptr| next_ptr as usize);
-        let len = end.saturating_sub(start);
-        if len == 0 {
-            continue;
-        }
-        let label = match names.get(&(i as u32)) {
+        let base_label = match names.get(&(i as u32)) {
             Some(n) => format!("{prefix}#{seq}::{n}"),
             None => format!("{prefix}#{seq}::fn_{i}"),
         };
-        let line = format_perfmap_line(start, len, &label);
+        let delta = clif_deltas.get(i).copied().unwrap_or(0);
+        if delta != 0 {
+            let body_addr = ptr.wrapping_offset(delta as isize) as usize;
+            regions.push((body_addr, base_label.clone()));
+            regions.push((ptr as usize, format!("{base_label}::t1_thunk")));
+        } else {
+            regions.push((ptr as usize, base_label));
+        }
+    }
+    regions.sort_unstable_by_key(|(addr, _)| *addr);
+    for (idx, (start, label)) in regions.iter().enumerate() {
+        let end = regions
+            .get(idx + 1)
+            .map_or(code_end, |(next_addr, _)| *next_addr);
+        let len = end.saturating_sub(*start);
+        if len == 0 {
+            continue;
+        }
+        let line = format_perfmap_line(*start, len, label);
         let _ = writer.file.write_all(line.as_bytes());
     }
     let _ = writer.file.flush();
@@ -341,6 +354,9 @@ pub(crate) struct DynamicCompiledData {
     pub validated: ValidatedModule,
     pub func_offsets: Vec<CodeOffset>,
     pub func_ptrs: Box<[*const u8]>,
+    pub clif_deltas: Vec<i32>,
+    pub traps: Vec<TrapSite>,
+    pub fuel_in_r13: bool,
     pub try_tables: Vec<TryTableEntry>,
     pub try_spans: Vec<TrySpan>,
     pub catch_clauses: Vec<CompiledCatchClause>,
@@ -379,6 +395,13 @@ unsafe impl Send for CompiledModule {}
 unsafe impl Sync for CompiledModule {}
 
 impl CompiledModule {
+    #[inline]
+    pub(crate) fn from_parts(arena: CodeArena, backing: CompiledBacking) -> Arc<Self> {
+        let module = Arc::new(Self { arena, backing });
+        emit_perfmap_for_module(&module);
+        module
+    }
+
     /// Returns the validated module metadata for dynamically compiled modules,
     /// or `None` for compiled-in static AOT modules.
     #[inline]
@@ -426,6 +449,35 @@ impl CompiledModule {
         }
     }
 
+    /// Returns signed byte deltas from each function's T1-ABI entry point to its
+    /// native Cranelift `CallConv::Tail` body (`0` for T1 / imports).
+    #[inline]
+    pub(crate) fn clif_deltas(&self) -> &[i32] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.clif_deltas,
+            CompiledBacking::Static(s) => s.clif_deltas,
+        }
+    }
+
+    /// Returns the sorted PC-indexed `ud2` trap table for Cranelift code.
+    #[inline]
+    pub(crate) fn traps(&self) -> &[TrapSite] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.traps,
+            CompiledBacking::Static(s) => s.traps,
+        }
+    }
+
+    /// Returns `true` if this module pins live fuel in `r13` (baseline T1),
+    /// or `false` if fuel lives authoritatively in `StoreRuntime.fuel_remaining` (Cranelift).
+    #[inline]
+    pub(crate) fn fuel_in_r13(&self) -> bool {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.fuel_in_r13,
+            CompiledBacking::Static(s) => s.fuel_in_r13,
+        }
+    }
+
     /// Returns the total emitted x86-64 machine-code length in bytes.
     #[inline]
     pub fn code_len(&self) -> usize {
@@ -441,12 +493,33 @@ impl CompiledModule {
     /// Returns the emitted x86-64 machine code bytes for function `func_idx`.
     pub fn func_machine_code(&self, func_idx: usize) -> Option<&[u8]> {
         let ptrs = self.func_ptrs();
-        let start = *ptrs.get(func_idx)? as usize;
-        let end = ptrs
-            .get(func_idx + 1)
-            .map_or(self.arena.end(), |&p| p as usize);
+        let entry = *ptrs.get(func_idx)?;
+        let delta = self.clif_deltas().get(func_idx).copied().unwrap_or(0);
         let base = self.arena.base() as usize;
-        if start < base || end > self.arena.end() || end < start {
+        let arena_end = self.arena.end();
+        let (start, end) = if delta != 0 {
+            let body_start = entry.wrapping_offset(delta as isize) as usize;
+            let mut body_end = arena_end;
+            for (i, &p) in ptrs.iter().enumerate() {
+                let p_addr = p as usize;
+                if p_addr > body_start && p_addr < body_end {
+                    body_end = p_addr;
+                }
+                let d = self.clif_deltas().get(i).copied().unwrap_or(0);
+                if d != 0 {
+                    let b_addr = p.wrapping_offset(d as isize) as usize;
+                    if b_addr > body_start && b_addr < body_end {
+                        body_end = b_addr;
+                    }
+                }
+            }
+            (body_start, body_end)
+        } else {
+            let start = entry as usize;
+            let end = ptrs.get(func_idx + 1).map_or(arena_end, |&p| p as usize);
+            (start, end)
+        };
+        if start < base || end > arena_end || end < start {
             return None;
         }
         // SAFETY: `self.arena` keeps `[base, self.arena.end())` mapped readable
@@ -732,6 +805,9 @@ impl CompiledModule {
                 validated,
                 func_offsets: pic.func_offsets,
                 func_ptrs,
+                clif_deltas: pic.clif_deltas,
+                traps: pic.traps,
+                fuel_in_r13: pic.fuel_in_r13,
                 try_tables: pic.try_tables,
                 try_spans: pic.try_spans,
                 catch_clauses: pic.catch_clauses,
@@ -749,6 +825,9 @@ impl CompiledModule {
 pub(crate) struct PicCompilation {
     pub code: Vec<u8>,
     pub func_offsets: Vec<CodeOffset>,
+    pub clif_deltas: Vec<i32>,
+    pub traps: Vec<TrapSite>,
+    pub fuel_in_r13: bool,
     pub try_tables: Vec<TryTableEntry>,
     pub try_spans: Vec<TrySpan>,
     pub catch_clauses: Vec<CompiledCatchClause>,
@@ -904,6 +983,9 @@ pub(crate) fn compile_to_pic(
     Ok(PicCompilation {
         code,
         func_offsets,
+        clif_deltas: Vec::new(),
+        traps: Vec::new(),
+        fuel_in_r13: true,
         try_tables,
         try_spans,
         catch_clauses,
@@ -1005,7 +1087,12 @@ fn emit_call_helper(asm: &mut Asm, helper_offset: usize) {
     asm.call_r(Reg::Rax);
 }
 
-fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32, param_tys: &[ValType]) {
+pub(crate) fn emit_import_stub(
+    asm: &mut Asm,
+    label: Label,
+    import_idx: u32,
+    param_tys: &[ValType],
+) {
     asm.bind(label);
     let host_lbl = asm.label();
 

@@ -18,7 +18,9 @@ pub(crate) struct FuncTableEntry {
     pub vmctx: *mut VmCtx,
     pub mem0_base: *mut u8,
     pub store_type_id: u32,
-    pub _pad: u32,
+    /// Signed byte offset from `entry_ptr` (T1-ABI thunk) to native Cranelift
+    /// `CallConv::Tail` body (`0` for T1 baseline functions and host callbacks).
+    pub clif_delta: i32,
 }
 
 const _: () = {
@@ -97,7 +99,7 @@ pub(super) struct GlobalEntity {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResolvedFunc {
-    /// Executable entry point (`null` for host callbacks).
+    /// Executable T1-ABI entry point (`null` for host callbacks).
     pub entry_ptr: *const u8,
     /// Callee `VmCtx` (`null` for host callbacks).
     pub vmctx: *mut VmCtx,
@@ -105,15 +107,18 @@ pub(crate) struct ResolvedFunc {
     pub mem0_base: *mut u8,
     /// Store-wide `FuncHandle` address (used to dispatch host callbacks).
     pub func_addr: u64,
+    /// Native Cranelift `CallConv::Tail` entry point (`null` for T1 / host callbacks).
+    pub clif_entry_ptr: *const u8,
 }
 
 impl ResolvedFunc {
-    pub(super) const fn null() -> Self {
+    pub(crate) const fn null() -> Self {
         Self {
             entry_ptr: ptr::null(),
             vmctx: ptr::null_mut(),
             mem0_base: ptr::null_mut(),
             func_addr: 0,
+            clif_entry_ptr: ptr::null(),
         }
     }
 }
@@ -339,6 +344,7 @@ impl VmCtx {
 pub(super) enum FuncKind {
     Wasm {
         entry_ptr: *const u8,
+        clif_entry_ptr: *const u8,
         vmctx: *mut VmCtx,
         mem0_base: *mut u8,
     },

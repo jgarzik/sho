@@ -12,8 +12,8 @@ use crate::runtime::Runtime;
 use crate::value::{JsResult, JsValue};
 
 use super::{
-    alloc_uint8_array, arg_bool, arg_f64, arg_str, arg_u32, extract_bytes, on_worker_evt_ipc,
-    resolve_cap_for_js, set_prop, throw_msg_error, throw_sys_error,
+    alloc_buffer, alloc_uint8_array, arg_bool, arg_f64, arg_str, arg_u32, extract_bytes,
+    on_worker_evt_ipc, resolve_cap_for_js, set_prop, throw_msg_error, throw_sys_error,
 };
 
 // ---------------------------------------------------------------------------
@@ -58,7 +58,7 @@ pub(super) fn b_zlib_op(
     body.push(level as u8);
     body.extend_from_slice(&data);
     let out = call_svc(rt, SVC_ZLIB_OP, &body)?;
-    alloc_uint8_array(rt, out)
+    alloc_buffer(rt, out)
 }
 
 pub(super) fn b_zlib_open(
@@ -95,7 +95,7 @@ pub(super) fn b_zlib_feed(
     body.push(finish);
     body.extend_from_slice(&chunk);
     let out = call_svc(rt, SVC_ZLIB_FEED, &body)?;
-    alloc_uint8_array(rt, out)
+    alloc_buffer(rt, out)
 }
 
 pub(super) fn b_zlib_close(
@@ -178,7 +178,7 @@ pub(super) fn b_crypto_hash(
     push_len8_str(&mut body, &alg);
     body.extend_from_slice(&data);
     let out = call_svc(rt, SVC_CRYPTO_HASH, &body)?;
-    alloc_uint8_array(rt, out)
+    alloc_buffer(rt, out)
 }
 
 pub(super) fn b_crypto_hmac(
@@ -195,7 +195,7 @@ pub(super) fn b_crypto_hmac(
     push_len32(&mut body, &key);
     body.extend_from_slice(&data);
     let out = call_svc(rt, SVC_CRYPTO_HMAC, &body)?;
-    alloc_uint8_array(rt, out)
+    alloc_buffer(rt, out)
 }
 
 pub(super) fn b_crypto_pbkdf2(

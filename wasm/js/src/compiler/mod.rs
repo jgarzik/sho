@@ -11,11 +11,14 @@
 //! - Dynamic module compilation, linking, and automatic unloading over
 //!   `sho.ring_enter`.
 
+mod aot_meta;
 mod capture;
 mod expr;
 mod gen_cfg;
 mod pattern;
 mod stmt;
+
+pub use aot_meta::{DecodedProgramMeta, decode_program_meta, encode_program_meta};
 
 use capture::{
     collect_block_lex_names, collect_captures_in_expr, collect_captures_in_pattern,
@@ -38,15 +41,15 @@ use crate::value::{
 };
 use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
 
-/// Fixed parameter indices of every compiled JS-to-WASM function:
-/// `(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref) -> i32`.
+/// Fixed 5-parameter register-only ABI indices of every compiled JS-to-WASM function:
+/// `(rt_ptr: i32, ret_this: i64, args_base: i32, argc: i32, env_ref: i32) -> i32`,
+/// where `ret_this = (ret_slot as u64) | ((this_slot as u64) << 32)`.
 const P_RT: u32 = 0;
-const P_RET: u32 = 1;
-const P_THIS: u32 = 2;
-const P_ARGS: u32 = 3;
-const P_ARGC: u32 = 4;
-const P_ENV: u32 = 5;
-const JS_PARAM_COUNT: u32 = 6;
+const P_RET_THIS: u32 = 1;
+const P_ARGS: u32 = 2;
+const P_ARGC: u32 = 3;
+const P_ENV: u32 = 4;
+const JS_PARAM_COUNT: u32 = 5;
 
 const ABRUPT_NORMAL: i32 = 0;
 const ABRUPT_THROW: i32 = 1;
@@ -64,19 +67,31 @@ pub struct PendingFuncMeta {
     pub name: String,
 }
 
+/// Number of reserved `Runtime::scripts` slots (`0..NUM_AOT_NODE_BUNDLES`)
+/// dedicated to build-time AOT-compiled Node/Web JS bundles so their baked-in
+/// `script_id` never collides with dynamically compiled user scripts.
+pub const NUM_AOT_NODE_BUNDLES: u32 = 13;
+
 /// Self-contained compiled WebAssembly module produced from a JS [`Program`].
 pub struct CompiledProgram {
     pub wasm: Vec<u8>,
     pub funcs: Vec<PendingFuncMeta>,
     pub const_strings: Vec<JsString>,
+    pub const_syms: Vec<JsString>,
+    pub const_shapes: Vec<Vec<u32>>,
     pub const_bigints: Vec<crate::bigint::JsBigInt>,
     pub template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     pub env_metas: Vec<Vec<(String, bool)>>,
+    pub prop_ic_count: u32,
 }
 
 fn reserve_script_id(rt: &mut Runtime) -> u32 {
-    if let Some(pos) = rt.scripts.iter().position(Option::is_none) {
-        pos as u32
+    let base = NUM_AOT_NODE_BUNDLES as usize;
+    if rt.scripts.len() < base {
+        rt.scripts.resize(base, None);
+    }
+    if let Some(rel) = rt.scripts[base..].iter().position(Option::is_none) {
+        (base + rel) as u32
     } else {
         let id = rt.scripts.len() as u32;
         rt.scripts.push(None);
@@ -92,6 +107,15 @@ struct ScriptModuleContext {
     import_ns_names: Vec<String>,
     module_meta: Option<GcRef>,
     module_specifier: Option<String>,
+}
+
+fn compute_tier_up_threshold(num_funcs: usize, wasm_bytes: usize) -> u32 {
+    if num_funcs <= 8 && wasm_bytes <= 32 * 1024 {
+        262_144
+    } else {
+        let scale = (num_funcs / 8).max(wasm_bytes / (32 * 1024)).max(1) as u32;
+        scale.saturating_mul(262_144)
+    }
 }
 
 fn instantiate_and_run_compiled(
@@ -125,15 +149,20 @@ fn instantiate_and_run_compiled(
         .funcs
         .into_iter()
         .zip(table_slots.iter().copied())
-        .map(|(m, table_slot)| CompiledFuncMeta {
-            table_slot,
-            arity: m.arity,
-            is_arrow: m.is_arrow,
-            is_constructor: m.is_constructor,
-            is_strict: m.is_strict,
-            is_generator: m.is_generator,
-            is_async: m.is_async,
-            name: m.name,
+        .map(|(m, table_slot)| {
+            let name_sym = rt.interner.intern(&m.name);
+            let name_str = rt.heap.alloc_string(m.name);
+            CompiledFuncMeta {
+                table_slot,
+                arity: m.arity,
+                is_arrow: m.is_arrow,
+                is_constructor: m.is_constructor,
+                is_strict: m.is_strict,
+                is_generator: m.is_generator,
+                is_async: m.is_async,
+                name_sym,
+                name_str,
+            }
         })
         .collect();
     let const_strings: Vec<GcRef> = compiled
@@ -168,12 +197,48 @@ fn instantiate_and_run_compiled(
                 .collect()
         })
         .collect();
+    let const_syms: Vec<SymId> = compiled
+        .const_syms
+        .into_iter()
+        .map(|s| rt.interner.intern_js_string(&s))
+        .collect();
+    let const_shapes: Vec<crate::value::ShapeId> = compiled
+        .const_shapes
+        .into_iter()
+        .map(|keys| {
+            let mut sid = crate::gc::ShapeTable::EMPTY;
+            for sym_idx in keys {
+                sid = rt
+                    .shapes
+                    .transition_add(
+                        sid,
+                        const_syms[sym_idx as usize],
+                        crate::gc::PropertyAttrs::DATA_DEFAULT,
+                    )
+                    .0;
+            }
+            sid
+        })
+        .collect();
     let single_func_only = funcs.len() == 1;
+    let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
+    let (hotness, tier_up_threshold) = if single_func_only {
+        (u32::MAX, u32::MAX)
+    } else {
+        rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
+        (
+            0,
+            compute_tier_up_threshold(funcs.len(), compiled.wasm.len()),
+        )
+    };
     let entry_slot = funcs[0].table_slot;
     rt.scripts[script_id as usize] = Some(CompiledScript {
         mod_id,
         funcs,
         const_strings,
+        const_syms,
+        const_shapes,
+        prop_ics: vec![crate::runtime::PropIc::default(); compiled.prop_ic_count as usize],
         const_bigints,
         template_sites,
         env_metas,
@@ -183,6 +248,9 @@ fn instantiate_and_run_compiled(
         import_ns_names: mod_ctx.import_ns_names,
         module_meta: mod_ctx.module_meta,
         module_specifier: mod_ctx.module_specifier,
+        hotness,
+        tier_up_threshold,
+        wasm_bytes,
     });
 
     let res = rt.invoke_compiled(script_id, entry_slot, this_val, &[], env);
@@ -228,6 +296,145 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
         None,
         ScriptModuleContext::default(),
     )
+}
+
+/// Instantiates and executes a host-provided precompiled AOT script bundle
+/// (`mod_id`, `meta_bytes`) at its fixed reserved `script_id` (`0..NUM_AOT_NODE_BUNDLES`).
+pub fn eval_precompiled_script(
+    rt: &mut Runtime,
+    script_id: u32,
+    mod_id: u32,
+    meta_bytes: &[u8],
+) -> JsResult<JsValue> {
+    if script_id >= NUM_AOT_NODE_BUNDLES {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error("Invalid precompiled AOT bundle script ID");
+        return Err(JsThrow);
+    }
+    let Some(meta) = decode_program_meta(meta_bytes) else {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error("Invalid precompiled AOT bundle metadata");
+        return Err(JsThrow);
+    };
+    let mut table_slots = vec![0u32; meta.funcs.len()];
+    if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error(&format!(
+            "Failed to instantiate precompiled AOT module (status {rc})"
+        ));
+        return Err(JsThrow);
+    }
+
+    let funcs: Vec<CompiledFuncMeta> = meta
+        .funcs
+        .into_iter()
+        .zip(table_slots.iter().copied())
+        .map(|(m, table_slot)| {
+            let name_sym = rt.interner.intern(&m.name);
+            let name_str = rt.heap.alloc_string(m.name);
+            CompiledFuncMeta {
+                table_slot,
+                arity: m.arity,
+                is_arrow: m.is_arrow,
+                is_constructor: m.is_constructor,
+                is_strict: m.is_strict,
+                is_generator: m.is_generator,
+                is_async: m.is_async,
+                name_sym,
+                name_str,
+            }
+        })
+        .collect();
+    let const_strings: Vec<GcRef> = meta
+        .const_strings
+        .into_iter()
+        .map(|s| rt.heap.alloc_string(s))
+        .collect();
+    let const_syms: Vec<SymId> = meta
+        .const_syms
+        .into_iter()
+        .map(|s| rt.interner.intern_js_string(&s))
+        .collect();
+    let const_shapes: Vec<crate::value::ShapeId> = meta
+        .const_shapes
+        .into_iter()
+        .map(|keys| {
+            let mut sid = crate::gc::ShapeTable::EMPTY;
+            for sym_idx in keys {
+                sid = rt
+                    .shapes
+                    .transition_add(
+                        sid,
+                        const_syms[sym_idx as usize],
+                        crate::gc::PropertyAttrs::DATA_DEFAULT,
+                    )
+                    .0;
+            }
+            sid
+        })
+        .collect();
+    let const_bigints: Vec<GcRef> = meta
+        .const_bigints
+        .into_iter()
+        .map(|b| rt.heap.alloc_bigint(b))
+        .collect();
+    let template_sites: Vec<TemplateSiteEntry> = meta
+        .template_sites
+        .into_iter()
+        .map(|(cooked, raw)| {
+            let c = cooked
+                .into_iter()
+                .map(|o| o.map(|s| rt.heap.alloc_string(s)))
+                .collect();
+            let r = raw.into_iter().map(|s| rt.heap.alloc_string(s)).collect();
+            (c, r, None)
+        })
+        .collect();
+    let env_metas: Vec<Vec<(SymId, bool)>> = meta
+        .env_metas
+        .into_iter()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|(name, is_const)| (rt.interner.intern(&name), is_const))
+                .collect()
+        })
+        .collect();
+
+    let needed = (script_id as usize) + 1;
+    if rt.scripts.len() < needed {
+        rt.scripts.resize(needed, None);
+    }
+    if let Some(prev) = rt.scripts[script_id as usize].take() {
+        if prev.hotness < prev.tier_up_threshold {
+            rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_sub(1);
+        }
+        let _ = host_module_unload(prev.mod_id);
+    }
+    let entry_slot = funcs[0].table_slot;
+    rt.scripts[script_id as usize] = Some(CompiledScript {
+        mod_id,
+        funcs,
+        const_strings,
+        const_syms,
+        const_shapes,
+        prop_ics: vec![crate::runtime::PropIc::default(); meta.prop_ic_count as usize],
+        const_bigints,
+        template_sites,
+        env_metas,
+        import_cells: Vec::new(),
+        import_names: Vec::new(),
+        import_namespaces: Vec::new(),
+        import_ns_names: Vec::new(),
+        module_meta: None,
+        module_specifier: None,
+        hotness: u32::MAX,
+        tier_up_threshold: u32::MAX,
+        wasm_bytes: 0,
+    });
+
+    let global_this = JsValue::from_object(rt.global_obj);
+    rt.invoke_compiled(script_id, entry_slot, global_this, &[], None)
 }
 
 /// Evaluates a direct `eval(src)` call in the caller's lexical environment,
@@ -379,15 +586,20 @@ pub fn compile_and_instantiate_module(
         .funcs
         .into_iter()
         .zip(table_slots.iter().copied())
-        .map(|(m, table_slot)| CompiledFuncMeta {
-            table_slot,
-            arity: m.arity,
-            is_arrow: m.is_arrow,
-            is_constructor: m.is_constructor,
-            is_strict: m.is_strict,
-            is_generator: m.is_generator,
-            is_async: m.is_async,
-            name: m.name,
+        .map(|(m, table_slot)| {
+            let name_sym = rt.interner.intern(&m.name);
+            let name_str = rt.heap.alloc_string(m.name);
+            CompiledFuncMeta {
+                table_slot,
+                arity: m.arity,
+                is_arrow: m.is_arrow,
+                is_constructor: m.is_constructor,
+                is_strict: m.is_strict,
+                is_generator: m.is_generator,
+                is_async: m.is_async,
+                name_sym,
+                name_str,
+            }
         })
         .collect();
     let const_strings: Vec<GcRef> = compiled
@@ -424,10 +636,16 @@ pub fn compile_and_instantiate_module(
         .collect();
     let init_slot = funcs[0].table_slot;
     let entry_slot = funcs[1].table_slot;
+    let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
+    let tier_up_threshold = compute_tier_up_threshold(funcs.len(), compiled.wasm.len());
+    rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
     rt.scripts[script_id as usize] = Some(CompiledScript {
         mod_id,
         funcs,
         const_strings,
+        const_syms: Vec::new(),
+        const_shapes: Vec::new(),
+        prop_ics: vec![crate::runtime::PropIc::default(); compiled.prop_ic_count as usize],
         const_bigints,
         template_sites,
         env_metas,
@@ -440,6 +658,9 @@ pub fn compile_and_instantiate_module(
         import_ns_names: ns_imports.iter().map(|i| i.local_name.clone()).collect(),
         module_meta: meta_obj,
         module_specifier: Some(specifier.to_owned()),
+        hotness: 0,
+        tier_up_threshold,
+        wasm_bytes,
     });
     Ok((script_id, init_slot, entry_slot))
 }
@@ -456,31 +677,68 @@ pub fn compile_program_to_wasm(
     Ok(mc.finish())
 }
 
+/// Compiles a parsed [`Program`] into a runtime-independent portable WebAssembly
+/// module suitable for build-time AOT compilation (`shoken::aot`). All symbols
+/// and object-literal shapes are resolved via per-script runtime tables
+/// (`js_rt_script_sym` / `js_rt_script_shape`) at load time.
+pub fn compile_program_portable(script_id: u32, prog: &Program) -> Result<CompiledProgram, String> {
+    let mut mc = ModuleCompiler::new_portable(script_id);
+    mc.compile_script(prog)?;
+    Ok(mc.finish())
+}
+
+/// Reference to a JS property/identifier symbol emitted by the compiler.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SymRef {
+    /// Runtime-bound `SymId` baked directly as an `i32.const` (dynamic JIT).
+    Direct(u32),
+    /// Index into `CompiledScript::const_syms` resolved via `js_rt_script_sym` (portable AOT).
+    Portable(u32),
+}
+
 // ---------------------------------------------------------------------------
 // Module-level compiler state
 // ---------------------------------------------------------------------------
 
 struct ModuleCompiler<'a> {
-    rt: &'a mut Runtime,
+    rt: Option<&'a mut Runtime>,
     script_id: u32,
     wasm: WasmModuleBuilder,
     js_fn_type: u32,
     funcs: Vec<PendingFuncMeta>,
     const_strings: Vec<JsString>,
     const_strings_map: crate::fxhash::FxHashMap<JsString, u32>,
+    const_syms: Vec<JsString>,
+    const_syms_map: crate::fxhash::FxHashMap<JsString, u32>,
+    const_shapes: Vec<Vec<u32>>,
     const_bigints: Vec<crate::bigint::JsBigInt>,
     const_bigints_map: crate::fxhash::FxHashMap<crate::bigint::JsBigInt, u32>,
     template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     env_metas: Vec<Vec<(String, bool)>>,
+    prop_ic_count: u32,
     module_imports: Vec<String>,
     module_ns_imports: Vec<String>,
 }
 
 impl<'a> ModuleCompiler<'a> {
     fn new(rt: &'a mut Runtime, script_id: u32) -> Self {
+        Self::new_inner(Some(rt), script_id)
+    }
+
+    fn new_portable(script_id: u32) -> Self {
+        Self::new_inner(None, script_id)
+    }
+
+    fn new_inner(rt: Option<&'a mut Runtime>, script_id: u32) -> Self {
         let mut wasm = WasmModuleBuilder::new();
         let js_fn_type = wasm.intern_type(FuncSig {
-            params: vec![WasmType::I32; JS_PARAM_COUNT as usize],
+            params: vec![
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I32,
+                WasmType::I32,
+                WasmType::I32,
+            ],
             results: vec![WasmType::I32],
         });
         Self {
@@ -491,10 +749,14 @@ impl<'a> ModuleCompiler<'a> {
             funcs: Vec::new(),
             const_strings: Vec::new(),
             const_strings_map: Default::default(),
+            const_syms: Vec::new(),
+            const_syms_map: Default::default(),
+            const_shapes: Vec::new(),
             const_bigints: Vec::new(),
             const_bigints_map: Default::default(),
             template_sites: Vec::new(),
             env_metas: Vec::new(),
+            prop_ic_count: 0,
             module_imports: Vec::new(),
             module_ns_imports: Vec::new(),
         }
@@ -505,10 +767,19 @@ impl<'a> ModuleCompiler<'a> {
             wasm: self.wasm.finish(),
             funcs: self.funcs,
             const_strings: self.const_strings,
+            const_syms: self.const_syms,
+            const_shapes: self.const_shapes,
             const_bigints: self.const_bigints,
             template_sites: self.template_sites,
             env_metas: self.env_metas,
+            prop_ic_count: self.prop_ic_count,
         }
+    }
+
+    pub(super) fn alloc_prop_ic(&mut self) -> u32 {
+        let idx = self.prop_ic_count;
+        self.prop_ic_count += 1;
+        idx
     }
 
     fn import_fn(&mut self, name: &str, n_i32_params: usize, has_i32_result: bool) -> u32 {
@@ -525,8 +796,45 @@ impl<'a> ModuleCompiler<'a> {
         )
     }
 
-    fn intern_sym(&mut self, name: &str) -> u32 {
-        self.rt.interner.intern(name).0
+    fn import_fn_sig(&mut self, name: &str, params: &[WasmType], has_i32_result: bool) -> u32 {
+        self.wasm.import_func(
+            name,
+            FuncSig {
+                params: params.to_vec(),
+                results: if has_i32_result {
+                    vec![WasmType::I32]
+                } else {
+                    Vec::new()
+                },
+            },
+        )
+    }
+
+    fn intern_portable_sym(&mut self, s: &JsString) -> u32 {
+        if let Some(&idx) = self.const_syms_map.get(s) {
+            return idx;
+        }
+        let idx = self.const_syms.len() as u32;
+        self.const_syms.push(s.clone());
+        self.const_syms_map.insert(s.clone(), idx);
+        idx
+    }
+
+    fn intern_sym(&mut self, name: &str) -> SymRef {
+        if let Some(rt) = self.rt.as_mut() {
+            SymRef::Direct(rt.interner.intern(name).0)
+        } else {
+            let s = JsString::from_str_slice(name);
+            SymRef::Portable(self.intern_portable_sym(&s))
+        }
+    }
+
+    fn intern_js_sym(&mut self, s: &JsString) -> SymRef {
+        if let Some(rt) = self.rt.as_mut() {
+            SymRef::Direct(rt.interner.intern_js_string(s).0)
+        } else {
+            SymRef::Portable(self.intern_portable_sym(s))
+        }
     }
 
     fn intern_str_const(&mut self, s: &str) -> u32 {
@@ -920,12 +1228,12 @@ impl<'a> ModuleCompiler<'a> {
         fc.push_scope_ex(env_vars, has_direct_eval, true);
         if arrow_uses_this {
             let tmp = fc.alloc_slot();
-            fc.emit_copy_abs_param_to_rel(P_THIS, tmp);
+            fc.emit_copy_this_to_rel(tmp);
             fc.emit_var_init("$this", tmp)?;
         }
 
         let this_slot = fc.alloc_slot();
-        fc.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+        fc.emit_copy_this_to_rel(this_slot);
 
         if has_instance_brand {
             let brand_slot = fc.alloc_slot();
@@ -980,7 +1288,7 @@ impl<'a> ModuleCompiler<'a> {
         fc.body.end();
         fc.wasm_depth -= 1;
         fc.targets.pop();
-        fc.emit_copy_rel_to_abs_param(fc.ret_tmp_slot, P_RET);
+        fc.emit_copy_rel_to_ret(fc.ret_tmp_slot);
         fc.body.local_get(P_RT);
         fc.body.local_get(fc.l_frame_base);
         fc.body.i32_store(2, 0);
@@ -1068,9 +1376,9 @@ enum VarStorage {
         is_const: bool,
     },
     /// Top-level script lexical binding (`Runtime::global_lex`).
-    GlobalLex { sym: u32, is_const: bool },
+    GlobalLex { sym: SymRef, is_const: bool },
     /// Top-level script `var` / hoisted function on `globalThis`.
-    GlobalVar { sym: u32 },
+    GlobalVar { sym: SymRef },
     /// Live ES module import binding (`CompiledScript::import_cells[idx]`).
     ModuleImport { idx: u32 },
     /// ES module namespace import (`CompiledScript::import_namespaces[idx]`).
@@ -1411,7 +1719,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_gen_suspend(&mut self, val_slot: u32, resume_pc: u32, kind: SuspendKind) {
         let f_yield = self.mc.import_fn("js_rt_gen_yield", 8, false);
         self.body.local_get(P_RT);
-        self.body.local_get(P_THIS);
+        self.emit_p_this();
         self.body.local_get(self.l_frame_base);
         self.body.local_get(self.l_gen_num_slots);
         self.body.i32_const(resume_pc as i32);
@@ -1436,7 +1744,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.switch_gen_block(resume_bb);
         let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
         self.body.local_get(P_RT);
-        self.body.local_get(P_THIS);
+        self.emit_p_this();
         self.emit_abs_slot(dst);
         self.body.call(f_info);
         self.body.local_set(self.l_tmp_i32_a);
@@ -1546,11 +1854,91 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_store(3, dst * 8);
     }
 
-    fn emit_copy_rel_to_abs_param(&mut self, src_rel: u32, dst_abs_param: u32) {
-        self.emit_abs_slot_addr_from_local(dst_abs_param);
+    /// Extracts `ret_slot: i32` (low 32 bits) from packed `P_RET_THIS`.
+    pub(super) fn emit_p_ret(&mut self) {
+        self.body.local_get(P_RET_THIS);
+        self.body.i32_wrap_i64();
+    }
+
+    /// Extracts `this_slot: i32` (high 32 bits) from packed `P_RET_THIS`.
+    pub(super) fn emit_p_this(&mut self) {
+        self.body.local_get(P_RET_THIS);
+        self.body.i64_const(32);
+        self.body.i64_shr_u();
+        self.body.i32_wrap_i64();
+    }
+
+    /// Packs `(frame_base + lo_rel) | ((frame_base + hi_rel) << 32)` into an `i64`.
+    pub(super) fn emit_pack_abs_pair(&mut self, lo_rel: u32, hi_rel: u32) {
+        self.emit_abs_slot(lo_rel);
+        self.body.i64_extend_i32_u();
+        self.emit_abs_slot(hi_rel);
+        self.body.i64_extend_i32_u();
+        self.body.i64_const(32);
+        self.body.i64_shl();
+        self.body.i64_or();
+    }
+
+    /// Calls `js_rt_call` or `js_rt_super_call` via its 5-parameter register-only ABI.
+    pub(super) fn emit_call_helper(
+        &mut self,
+        name: &str,
+        callee_slot: u32,
+        this_or_nt_slot: u32,
+        args_base: u32,
+        argc: u32,
+        dst: u32,
+    ) {
+        let f = self.mc.import_fn_sig(
+            name,
+            &[
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I32,
+                WasmType::I32,
+                WasmType::I32,
+            ],
+            true,
+        );
+        self.body.local_get(P_RT);
+        self.emit_pack_abs_pair(callee_slot, this_or_nt_slot);
+        self.emit_abs_slot(args_base);
+        self.body.i32_const(argc as i32);
+        self.emit_abs_slot(dst);
+        self.body.call(f);
+    }
+
+    pub(super) fn emit_copy_rel_to_ret(&mut self, src_rel: u32) {
+        self.body.local_get(self.l_sbase);
+        self.emit_p_ret();
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, src_rel * 8);
         self.body.i64_store(3, 0);
+    }
+
+    pub(super) fn emit_copy_rel_to_this(&mut self, src_rel: u32) {
+        self.body.local_get(self.l_sbase);
+        self.emit_p_this();
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, src_rel * 8);
+        self.body.i64_store(3, 0);
+    }
+
+    pub(super) fn emit_copy_this_to_rel(&mut self, dst_rel: u32) {
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_sbase);
+        self.emit_p_this();
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.i64_load(3, 0);
+        self.body.i64_store(3, dst_rel * 8);
     }
 
     fn emit_copy_abs_param_to_rel(&mut self, src_abs_param: u32, dst_rel: u32) {
@@ -1828,6 +2216,86 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         None
     }
 
+    pub(super) fn emit_sym_ref(&mut self, sym: SymRef) {
+        match sym {
+            SymRef::Direct(id) => self.body.i32_const(id as i32),
+            SymRef::Portable(idx) => {
+                let f = self.mc.import_fn("js_rt_script_sym", 3, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(idx as i32);
+                self.body.call(f);
+            }
+        }
+    }
+
+    /// Emits a 5-parameter `js_rt_get_prop_ic(rt, (script_id<<32)|ic, obj, sym, dst)` call
+    /// so every argument stays in x86-64 GP registers with zero stack spills.
+    pub(super) fn emit_get_prop_ic(&mut self, obj_slot: u32, sym: SymRef, dst_slot: u32) {
+        let ic = self.mc.alloc_prop_ic();
+        let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
+        let f = self.mc.import_fn_sig(
+            "js_rt_get_prop_ic",
+            &[
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I32,
+                WasmType::I32,
+                WasmType::I32,
+            ],
+            true,
+        );
+        self.body.local_get(P_RT);
+        self.body.i64_const(ic_packed as i64);
+        self.emit_abs_slot(obj_slot);
+        self.emit_sym_ref(sym);
+        self.emit_abs_slot(dst_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+    }
+
+    /// Emits a 5-parameter `js_rt_set_prop_ic(rt, (script_id<<32)|ic, obj, sym|(strict<<32), val)` call
+    /// so every argument stays in x86-64 GP registers with zero stack spills.
+    pub(super) fn emit_set_prop_ic(&mut self, obj_slot: u32, sym: SymRef, val_slot: u32) {
+        let ic = self.mc.alloc_prop_ic();
+        let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
+        let strict_hi = if self.is_strict { 1u64 << 32 } else { 0u64 };
+        let f = self.mc.import_fn_sig(
+            "js_rt_set_prop_ic",
+            &[
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I32,
+            ],
+            true,
+        );
+        self.body.local_get(P_RT);
+        self.body.i64_const(ic_packed as i64);
+        self.emit_abs_slot(obj_slot);
+        match sym {
+            SymRef::Direct(id) => {
+                self.body.i64_const((strict_hi | (id as u64)) as i64);
+            }
+            SymRef::Portable(idx) => {
+                let fs = self.mc.import_fn("js_rt_script_sym", 3, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(idx as i32);
+                self.body.call(fs);
+                self.body.i64_extend_i32_u();
+                if strict_hi != 0 {
+                    self.body.i64_const(strict_hi as i64);
+                    self.body.i64_or();
+                }
+            }
+        }
+        self.emit_abs_slot(val_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+    }
+
     fn env_hops(&self, env_idx: usize) -> u32 {
         let total_envs = self.outer_envs.len() + self.local_envs.len();
         (total_envs - 1 - env_idx) as u32
@@ -1840,7 +2308,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_env_or_global_set", 5, true);
                 self.body.local_get(P_RT);
                 self.body.local_get(self.l_cur_env);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.i32_const(0);
                 self.body.call(f);
@@ -1850,7 +2318,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             // Fallback to global var
             let f = self.mc.import_fn("js_rt_global_var_set", 3, true);
             self.body.local_get(P_RT);
-            self.body.i32_const(sym as i32);
+            self.emit_sym_ref(sym);
             self.emit_abs_slot(src_rel);
             self.body.call(f);
             self.emit_check_throw();
@@ -1870,11 +2338,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_abs_slot(src_rel);
                     self.body.call(f);
                 } else {
-                    let f = self.mc.import_fn("js_rt_env_set", 6, true);
+                    let f = self.mc.import_fn_sig(
+                        "js_rt_env_set",
+                        &[
+                            WasmType::I32,
+                            WasmType::I32,
+                            WasmType::I64,
+                            WasmType::I32,
+                            WasmType::I32,
+                        ],
+                        true,
+                    );
+                    let hops_slot = u64::from(hops) | (u64::from(slot) << 32);
                     self.body.local_get(P_RT);
                     self.body.local_get(self.l_cur_env);
-                    self.body.i32_const(hops as i32);
-                    self.body.i32_const(slot as i32);
+                    self.body.i64_const(hops_slot as i64);
                     self.emit_abs_slot(src_rel);
                     self.body.i32_const(0);
                     self.body.call(f);
@@ -1884,7 +2362,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             VarStorage::GlobalLex { sym, is_const } => {
                 let f = self.mc.import_fn("js_rt_global_lex_init", 4, false);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.i32_const(i32::from(is_const));
                 self.body.call(f);
@@ -1892,7 +2370,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             VarStorage::GlobalVar { sym } => {
                 let f = self.mc.import_fn("js_rt_global_var_set", 3, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.call(f);
                 self.emit_check_throw();
@@ -1921,7 +2399,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let sym = self.mc.intern_sym(name);
                         let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
                         self.body.local_get(P_RT);
-                        self.body.i32_const(sym as i32);
+                        self.emit_sym_ref(sym);
                         self.body.call(f);
                         self.emit_check_throw();
                         self.body.end();
@@ -1943,7 +2421,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_get", 3, true);
                     self.body.local_get(P_RT);
-                    self.body.i32_const(sym as i32);
+                    self.emit_sym_ref(sym);
                     self.emit_abs_slot(dst_rel);
                     self.body.call(f);
                     self.emit_check_throw();
@@ -1972,14 +2450,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_env_or_global_get", 4, true);
                 self.body.local_get(P_RT);
                 self.body.local_get(self.l_cur_env);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(dst_rel);
                 self.body.call(f);
                 self.emit_check_throw();
             } else {
                 let f = self.mc.import_fn("js_rt_global_get", 3, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(dst_rel);
                 self.body.call(f);
                 self.emit_check_throw();
@@ -2006,7 +2484,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let sym = self.mc.intern_sym(name);
                         let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
                         self.body.local_get(P_RT);
-                        self.body.i32_const(sym as i32);
+                        self.emit_sym_ref(sym);
                         self.body.call(f);
                         self.emit_check_throw();
                         self.body.end();
@@ -2027,11 +2505,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     is_const,
                 } => {
                     let hops = self.env_hops(env_idx);
-                    let f = self.mc.import_fn("js_rt_env_set", 6, true);
+                    let f = self.mc.import_fn_sig(
+                        "js_rt_env_set",
+                        &[
+                            WasmType::I32,
+                            WasmType::I32,
+                            WasmType::I64,
+                            WasmType::I32,
+                            WasmType::I32,
+                        ],
+                        true,
+                    );
+                    let hops_slot = u64::from(hops) | (u64::from(slot) << 32);
                     self.body.local_get(P_RT);
                     self.body.local_get(self.l_cur_env);
-                    self.body.i32_const(hops as i32);
-                    self.body.i32_const(slot as i32);
+                    self.body.i64_const(hops_slot as i64);
                     self.emit_abs_slot(src_rel);
                     self.body.i32_const(i32::from(is_const));
                     self.body.call(f);
@@ -2040,7 +2528,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_set", 4, true);
                     self.body.local_get(P_RT);
-                    self.body.i32_const(sym as i32);
+                    self.emit_sym_ref(sym);
                     self.emit_abs_slot(src_rel);
                     self.body.i32_const(i32::from(self.is_strict));
                     self.body.call(f);
@@ -2059,7 +2547,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_env_or_global_set", 5, true);
                 self.body.local_get(P_RT);
                 self.body.local_get(self.l_cur_env);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.i32_const(i32::from(self.is_strict));
                 self.body.call(f);
@@ -2067,7 +2555,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } else {
                 let f = self.mc.import_fn("js_rt_global_set", 4, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.i32_const(i32::from(self.is_strict));
                 self.body.call(f);
@@ -2103,7 +2591,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             // Block 0: initialize `gen_this_slot` from `GeneratorData.this_val` and abrupt = NORMAL.
             let f_this = self.mc.import_fn("js_rt_gen_get_this", 3, false);
             self.body.local_get(P_RT);
-            self.body.local_get(P_THIS);
+            self.emit_p_this();
             self.emit_abs_slot(self.gen_this_slot);
             self.body.call(f_this);
             self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_NORMAL);
@@ -2194,7 +2682,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if self.is_suspendable() {
                 self.emit_copy_rel_to_rel(self.gen_this_slot, tmp);
             } else {
-                self.emit_copy_abs_param_to_rel(P_THIS, tmp);
+                self.emit_copy_this_to_rel(tmp);
             }
             self.emit_var_init("$this", tmp)?;
             self.uses_captured_this = true;
@@ -2231,19 +2719,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let this_copy = self.alloc_slot();
             let dummy_dst = self.alloc_slot();
             self.emit_var_get("\0init_fields", init_fn_slot)?;
-            self.emit_copy_abs_param_to_rel(P_THIS, this_copy);
+            self.emit_copy_this_to_rel(this_copy);
             self.emit_is_nullish_i32(init_fn_slot);
             self.body.i32_eqz();
             self.body.if_void();
             self.wasm_depth += 1;
-            let f_call = self.mc.import_fn("js_rt_call", 6, true);
-            self.body.local_get(P_RT);
-            self.emit_abs_slot(init_fn_slot);
-            self.emit_abs_slot(this_copy);
-            self.emit_abs_slot(dummy_dst);
-            self.body.i32_const(0);
-            self.emit_abs_slot(dummy_dst);
-            self.body.call(f_call);
+            self.emit_call_helper(
+                "js_rt_call",
+                init_fn_slot,
+                this_copy,
+                dummy_dst,
+                0,
+                dummy_dst,
+            );
             self.emit_check_throw();
             self.body.end();
             self.wasm_depth -= 1;
@@ -2269,7 +2757,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     let f = self.mc.import_fn("js_rt_env_add_var", 3, false);
                     self.body.local_get(P_RT);
                     self.body.local_get(P_ENV);
-                    self.body.i32_const(sym as i32);
+                    self.emit_sym_ref(sym);
                     self.body.call(f);
                 }
                 continue;
@@ -2288,7 +2776,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let sym = self.mc.intern_sym(n);
                 let f = self.mc.import_fn("js_rt_global_var_decl", 2, false);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.body.call(f);
                 self.declare_in_current_scope(n.clone(), VarStorage::GlobalVar { sym });
             } else {
@@ -2331,7 +2819,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let sym = self.mc.intern_sym(n);
                 let f = self.mc.import_fn("js_rt_global_lex_decl", 3, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.body.i32_const(i32::from(*is_const));
                 self.body.call(f);
                 self.emit_check_throw();
@@ -2455,7 +2943,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
             // If we fell through normally without `return`, `ret_tmp_slot` is `undefined`.
             self.body.local_get(P_RT);
-            self.body.local_get(P_THIS);
+            self.emit_p_this();
             self.emit_abs_slot(self.ret_tmp_slot);
             self.body.call(f_complete);
             self.body.local_get(P_RT);
@@ -2487,18 +2975,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_abs_slot(sync_slot);
             self.body.call(f_get);
             self.body.op(0x1A); // drop
-            self.emit_copy_rel_to_abs_param(sync_slot, P_THIS);
+            self.emit_copy_rel_to_this(sync_slot);
             self.body.end();
         }
 
-        // Copy staged `return` value into `P_RET` ONLY when the function exited via `return`,
+        // Copy staged `return` value into `ret_slot` ONLY when the function exited via `return`,
         // preventing `finally` overrides (`break`/`continue`/`throw`) from leaking stale values.
         if !self.is_script && !self.is_direct_eval {
             self.body.local_get(self.l_abrupt);
             self.body.i32_const(ABRUPT_RETURN);
             self.body.i32_eq();
             self.body.if_void();
-            self.emit_copy_rel_to_abs_param(self.ret_tmp_slot, P_RET);
+            self.emit_copy_rel_to_ret(self.ret_tmp_slot);
             self.body.end();
         }
 
@@ -2585,7 +3073,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // pc = js_rt_gen_enter(rt, gen_slot, f_base, num_slots)
         self.body.local_get(P_RT);
-        self.body.local_get(P_THIS);
+        self.emit_p_this();
         self.body.local_get(self.l_frame_base);
         self.body.local_get(self.l_gen_num_slots);
         self.body.call(f_gen_enter);
@@ -2595,7 +3083,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_gen_pc);
         self.body.if_void();
         self.body.local_get(P_RT);
-        self.body.local_get(P_THIS);
+        self.emit_p_this();
         self.body.call(f_gen_env);
         self.body.local_set(self.l_cur_env);
         self.body.else_op();

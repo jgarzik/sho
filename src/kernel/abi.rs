@@ -77,6 +77,9 @@ pub const OP_CANCEL: u16 = 5;
 /// `GuestSqe.opcode`: validate and W^X-compile a `.wasm` binary (`ptr`, `len`),
 /// returning `module_id` in `GuestCqe.aux` (requires `CapTable::allows_code_load()`).
 pub const OP_MODULE_COMPILE: u16 = 6;
+/// `OP_MODULE_COMPILE` `GuestSqe.flags` bit: compile directly with Cranelift
+/// (`opt_level=speed`, x86-64-v3) when eligible, falling back to baseline T1.
+pub const MODULE_COMPILE_OPTIMIZE: u16 = 1 << 0;
 /// `OP_MODULE_INSTANTIATE` `GuestSqe.flags` bit: instantiate with empty imports
 /// (no `"env"` access to the caller's memory or exports), isolating untrusted
 /// guest-loaded WebAssembly modules.
@@ -258,6 +261,16 @@ pub const WASM_CTL_FUNC_SIG: u16 = 14;
 pub const WASM_CTL_EXTERNREF_LIVE_IDS: u16 = 15;
 pub const WASM_CTL_INSTANTIATE: u16 = 16;
 pub const WASM_CTL_RES_FREE: u16 = 17;
+/// `OP_WASM_CTL` sub-op: recompile an existing dynamic module (`handle = mod_id`)
+/// with Cranelift (`opt_level=speed`, x86-64-v3) and upgrade all of its live
+/// instances in place (`aux = 1` if upgraded/already optimized, `0` if ineligible).
+pub const WASM_CTL_OPTIMIZE_MODULE: u16 = 18;
+/// `OP_WASM_CTL` sub-op: register a host-provided precompiled AOT module
+/// (`handle = bundle_id`) into the domain's dynamic module table, copying its
+/// companion metadata blob into guest `(ptr, len)` and returning `mod_id` in
+/// `aux` (`RING_ENOENT` if absent, `RING_EBUFFER_TOO_SMALL` with exact length
+/// in `aux` if the buffer is too small).
+pub const WASM_CTL_LOAD_PRECOMPILED: u16 = 19;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
@@ -432,6 +445,26 @@ pub struct DomainOutcome {
     pub stats: DomainStats,
 }
 
+/// Source of a host-provided precompiled AOT module attached to a [`DomainSpec`].
+#[derive(Clone)]
+pub enum PrecompiledModule {
+    /// Already-constructed `Arc<CompiledModule>`.
+    Ready(Arc<CompiledModule>),
+    /// Lazy constructor invoked only when the guest calls `WASM_CTL_LOAD_PRECOMPILED`
+    /// for this bundle ID, avoiding touching unused ELF `.data.rel.ro` pages on cold startup.
+    Lazy(fn() -> Arc<CompiledModule>),
+}
+
+impl PrecompiledModule {
+    #[inline]
+    pub(super) fn resolve(&self) -> Arc<CompiledModule> {
+        match self {
+            Self::Ready(m) => Arc::clone(m),
+            Self::Lazy(f) => f(),
+        }
+    }
+}
+
 /// Configuration for spawning a new isolated domain on a [`Kernel`].
 pub struct DomainSpec {
     pub module: Arc<CompiledModule>,
@@ -448,6 +481,10 @@ pub struct DomainSpec {
     /// explicitly shared. The `"sho"` module name is reserved for the kernel
     /// ABI.
     pub linked_modules: Vec<(String, Arc<CompiledModule>)>,
+    /// Host-provided precompiled AOT modules (`(bundle_id, module, metadata)`)
+    /// loadable on demand by the guest via `WASM_CTL_LOAD_PRECOMPILED` without
+    /// runtime decode, validation, or JIT compilation.
+    pub precompiled_modules: Vec<(u32, PrecompiledModule, &'static [u8])>,
     pub caps: CapTable,
     pub stack_bytes: usize,
     /// Maximum byte length accepted for a single `OP_LOG` entry (default: 64 KiB).
@@ -481,6 +518,7 @@ impl DomainSpec {
             config: InstanceConfig::default(),
             extra_imports: Imports::new(),
             linked_modules: Vec::new(),
+            precompiled_modules: Vec::new(),
             caps: CapTable::new(),
             stack_bytes: DEFAULT_FIBER_STACK_BYTES,
             max_log_message_bytes: DEFAULT_MAX_LOG_MESSAGE_BYTES,
@@ -506,11 +544,47 @@ impl DomainSpec {
         self.linked_modules.push((import_module.into(), module));
         self
     }
+
+    /// Registers a precompiled AOT module and its companion metadata blob under
+    /// `bundle_id`, making it loadable via `WASM_CTL_LOAD_PRECOMPILED`.
+    pub fn with_precompiled_module(
+        mut self,
+        bundle_id: u32,
+        module: Arc<CompiledModule>,
+        metadata: &'static [u8],
+    ) -> Self {
+        self.precompiled_modules
+            .push((bundle_id, PrecompiledModule::Ready(module), metadata));
+        self
+    }
+
+    /// Registers a lazily resolved precompiled AOT module constructor and its
+    /// companion metadata blob under `bundle_id`, deferring `CompiledModule`
+    /// initialization until the guest explicitly loads `bundle_id`.
+    pub fn with_lazy_precompiled_module(
+        mut self,
+        bundle_id: u32,
+        loader: fn() -> Arc<CompiledModule>,
+        metadata: &'static [u8],
+    ) -> Self {
+        self.precompiled_modules
+            .push((bundle_id, PrecompiledModule::Lazy(loader), metadata));
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DynamicOptState {
+    Unoptimized,
+    Optimized,
+    Ineligible,
 }
 
 pub(super) struct DynamicModuleEntry {
     pub(super) compiled: Arc<CompiledModule>,
     pub(super) allocated_slots: Vec<(u32, u32)>,
+    pub(super) instances: Vec<crate::runtime::InstanceId>,
+    pub(super) opt_state: DynamicOptState,
 }
 
 /// Minimum mapped W^X page granularity charged per dynamic module compile
@@ -529,6 +603,7 @@ pub(super) struct DomainDynamicCodeState {
     pub(super) next_id: u32,
     pub(super) next_res_id: u32,
     pub(super) modules: HashMap<u32, DynamicModuleEntry>,
+    pub(super) precompiled: HashMap<u32, (PrecompiledModule, &'static [u8])>,
     pub(super) memories: HashMap<u32, crate::runtime::MemoryHandle>,
     pub(super) tables: HashMap<u32, crate::runtime::TableHandle>,
     pub(super) globals: HashMap<u32, crate::runtime::GlobalHandle>,
@@ -564,11 +639,17 @@ impl DomainDynamicCodeState {
         max_code_bytes: usize,
         max_instances: usize,
         max_instance_bytes: usize,
+        precompiled_modules: Vec<(u32, PrecompiledModule, &'static [u8])>,
     ) -> Self {
+        let mut precompiled = HashMap::with_capacity(precompiled_modules.len());
+        for (id, m, meta) in precompiled_modules {
+            precompiled.insert(id, (m, meta));
+        }
         Self {
             next_id: 1,
             next_res_id: 1,
             modules: HashMap::new(),
+            precompiled,
             memories: HashMap::new(),
             tables: HashMap::new(),
             globals: HashMap::new(),

@@ -141,6 +141,10 @@ const WASM_CTL_EXTERNREF_LIVE_IDS: u16 = 15;
 const WASM_CTL_INSTANTIATE: u16 = 16;
 #[cfg(target_arch = "wasm32")]
 const WASM_CTL_RES_FREE: u16 = 17;
+#[cfg(target_arch = "wasm32")]
+const WASM_CTL_OPTIMIZE_MODULE: u16 = 18;
+#[cfg(target_arch = "wasm32")]
+const WASM_CTL_LOAD_PRECOMPILED: u16 = 19;
 
 const MODULE_CALL_TAG_I32: u8 = 0;
 const MODULE_CALL_TAG_I64: u8 = 1;
@@ -452,6 +456,65 @@ pub fn host_module_compile(wasm: &[u8]) -> Result<u32, i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_module_compile(_wasm: &[u8]) -> Result<u32, i32> {
     Err(-1)
+}
+
+/// Promotes a dynamically compiled Tier-1 module (`mod_id`) to Cranelift Tier-2
+/// optimized x86-64-v3 machine code via `WASM_CTL_OPTIMIZE_MODULE`, updating
+/// live function table slots in place.
+#[cfg(target_arch = "wasm32")]
+pub fn host_module_optimize(mod_id: u32) -> Result<bool, i32> {
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_WASM_CTL,
+        flags: WASM_CTL_OPTIMIZE_MODULE,
+        handle: mod_id,
+        ..GuestSqe::default()
+    });
+    if cqe.status == 0 {
+        Ok(cqe.aux != 0)
+    } else {
+        Err(cqe.status)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_module_optimize(_mod_id: u32) -> Result<bool, i32> {
+    Ok(false)
+}
+
+/// Loads a host-provided precompiled AOT bundle (`bundle_id`) via
+/// `WASM_CTL_LOAD_PRECOMPILED`, returning `(mod_id, metadata_bytes)` if present
+/// or `None` if the host did not attach a precompiled bundle for this ID.
+#[cfg(target_arch = "wasm32")]
+pub fn host_load_precompiled(bundle_id: u32) -> Option<(u32, Vec<u8>)> {
+    const MAX_META_BYTES: usize = 8 * 1024 * 1024;
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_WASM_CTL,
+            flags: WASM_CTL_LOAD_PRECOMPILED,
+            handle: bundle_id,
+            ptr: buf.as_mut_ptr() as u32,
+            len: buf.len() as u32,
+            ..GuestSqe::default()
+        });
+        if cqe.status == RING_EBUFFER_TOO_SMALL {
+            let need = cqe.aux as usize;
+            if need == 0 || need > MAX_META_BYTES || need <= buf.len() {
+                return None;
+            }
+            buf.resize(need, 0);
+            continue;
+        }
+        if cqe.status == RING_OK {
+            return Some((cqe.aux, buf));
+        }
+        return None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_load_precompiled(_bundle_id: u32) -> Option<(u32, Vec<u8>)> {
+    None
 }
 
 /// Instantiates a compiled module into this domain's `Store` linked against
@@ -1275,9 +1338,14 @@ pub fn host_timeout_ns(_ns: u64) -> i32 {
     0
 }
 
-/// Uniform native ABI signature for every JS-to-WASM compiled function:
-/// `(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref) -> status (0 = ok, 1 = throw)`.
-pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32, u32) -> i32;
+/// Uniform 5-parameter register-only native ABI signature for every JS-to-WASM
+/// compiled function:
+/// `(rt_ptr, ret_this, args_base, argc, env_ref) -> status (0 = ok, 1 = throw)`
+/// where `ret_this = (ret_slot as u64) | ((this_slot as u64) << 32)`.
+///
+/// Keeping the parameter count at 5 avoids x86-64 `CallConv::Tail` stack spills
+/// and microcoded callee-pop `ret` instructions on every JS function call.
+pub type CompiledJsFn = extern "C" fn(u32, u64, u32, u32, u32) -> i32;
 
 /// Invokes a dynamically loaded JS-to-WASM function registered in
 /// `__indirect_function_table` at `table_slot` via a single `call_indirect`.
@@ -1288,7 +1356,7 @@ pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32, u32) -> i32;
 /// - `table_slot` must reference a validated compiled JS function with
 ///   signature [`CompiledJsFn`] (or `0`, which returns `1` without calling).
 #[cfg(target_arch = "wasm32")]
-#[inline]
+#[inline(always)]
 pub unsafe fn call_compiled_js(
     table_slot: u32,
     rt_ptr: u32,
@@ -1305,7 +1373,8 @@ pub unsafe fn call_compiled_js(
     else {
         return 1;
     };
-    f(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref)
+    let ret_this = u64::from(ret_slot) | (u64::from(this_slot) << 32);
+    f(rt_ptr, ret_this, args_base, argc, env_ref)
 }
 
 /// Host-target stub for [`call_compiled_js`].

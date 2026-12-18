@@ -11,6 +11,14 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+precompile = []
+
+[[bin]]
+name = "precompile_node_bundles"
+path = "src/bin/precompile_node_bundles.rs"
+required-features = ["precompile"]
+
 # On `wasm32-unknown-unknown`, `shomado_js.wasm` has zero Cargo dependencies and
 # imports `"regexp"::*` directly from the peer `shomado_regexp.wasm` module via
 # `shoken`'s same-`Store` library linking. Native host unit tests delegate to the

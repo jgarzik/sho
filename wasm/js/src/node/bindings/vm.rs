@@ -174,13 +174,13 @@ pub(super) fn b_vm_run_in_context(
         .and_then(|n| n.vm_lex_envs.remove(&sandbox_ref))
         .unwrap_or_default();
 
-    rt.heap.get_object_mut(sandbox_ref).proto = Some(bridge);
+    rt.set_object_proto(sandbox_ref, Some(bridge));
     rt.global_obj = sandbox_ref;
     rt.global_lex = ctx_lex;
     let res = crate::compiler::eval_script_source(&mut rt, &src, false);
     let updated_lex = std::mem::replace(&mut rt.global_lex, saved_lex);
     rt.global_obj = saved_global;
-    rt.heap.get_object_mut(sandbox_ref).proto = orig_proto;
+    rt.set_object_proto(sandbox_ref, orig_proto);
     if let Some(node) = rt.node.as_mut() {
         node.vm_lex_envs.insert(sandbox_ref, updated_lex);
     }

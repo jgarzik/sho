@@ -58,6 +58,27 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 // ---------------------------------------------------------------------------
 
 pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
+    alloc_u8_with_proto(
+        rt,
+        data,
+        rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()],
+    )
+}
+
+/// Allocates a Node `Buffer` (backed by an owned `ArrayBuffer`) directly with
+/// `Buffer.prototype` when initialized, avoiding an extra JS `new Buffer(...)`
+/// wrapper allocation.
+pub(crate) fn alloc_buffer(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
+    let proto = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("bufferProto").copied())
+        .and_then(|v| v.as_object_ref())
+        .unwrap_or(rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()]);
+    alloc_u8_with_proto(rt, data, proto)
+}
+
+fn alloc_u8_with_proto(rt: &mut Runtime, data: Vec<u8>, proto: GcRef) -> JsResult<JsValue> {
     let len = data.len();
     let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     ab_obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
@@ -73,7 +94,6 @@ pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsV
         rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
-    let proto = rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()];
     let mut ta_obj = JsObject::new_ordinary(Some(proto));
     ta_obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
         buffer: ab_ref,
@@ -426,7 +446,10 @@ fn env_hook_get(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let val = rt.node.as_ref().and_then(|n| n.env.get(&k).cloned());
+    let val = rt.node.as_mut().and_then(|n| {
+        n.ensure_env();
+        n.env.get(&k).cloned()
+    });
     match val {
         Some(v) => Ok(HostPropResult::Handled(rt.alloc_string(v))),
         None => Ok(HostPropResult::NotHandled),
@@ -447,6 +470,7 @@ fn env_hook_set(
     };
     let v = rt.to_string_rust(value)?;
     if let Some(node) = rt.node.as_mut() {
+        node.ensure_env();
         node.env.insert(k, v);
     }
     Ok(HostPropResult::Handled(true))
@@ -458,10 +482,13 @@ fn env_hook_has(
     _payload: u64,
     key: SymId,
 ) -> JsResult<HostPropResult<bool>> {
-    let Some(k) = rt.interner.try_get(key) else {
+    let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let present = rt.node.as_ref().is_some_and(|n| n.env.contains_key(k));
+    let present = rt.node.as_mut().is_some_and(|n| {
+        n.ensure_env();
+        n.env.contains_key(&k)
+    });
     if present {
         Ok(HostPropResult::Handled(true))
     } else {
@@ -480,6 +507,7 @@ fn env_hook_delete(
         return Ok(HostPropResult::NotHandled);
     };
     if let Some(node) = rt.node.as_mut() {
+        node.ensure_env();
         node.env.remove(&k);
     }
     Ok(HostPropResult::Handled(true))
@@ -494,7 +522,10 @@ fn env_hook_get_own_property(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let val = rt.node.as_ref().and_then(|n| n.env.get(&k).cloned());
+    let val = rt.node.as_mut().and_then(|n| {
+        n.ensure_env();
+        n.env.get(&k).cloned()
+    });
     match val {
         Some(v) => {
             let s = rt.alloc_string(v);
@@ -512,8 +543,11 @@ fn env_hook_get_own_property(
 fn env_hook_own_keys(rt: &mut Runtime, _obj: GcRef, _payload: u64) -> JsResult<Vec<SymId>> {
     let keys: Vec<String> = rt
         .node
-        .as_ref()
-        .map(|n| n.env.keys().cloned().collect())
+        .as_mut()
+        .map(|n| {
+            n.ensure_env();
+            n.env.keys().cloned().collect()
+        })
         .unwrap_or_default();
     Ok(keys.iter().map(|k| rt.interner.intern(k)).collect())
 }
@@ -878,7 +912,14 @@ fn b_boot_config(
 }
 
 fn b_argv(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
-    let argv = rt.node.as_ref().map(|n| n.argv.clone()).unwrap_or_default();
+    let argv = rt
+        .node
+        .as_mut()
+        .map(|n| {
+            n.ensure_argv();
+            n.argv.clone()
+        })
+        .unwrap_or_default();
     let saved = rt.shadow.sp();
     let mut vals = Vec::with_capacity(argv.len());
     for a in argv {

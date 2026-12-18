@@ -90,7 +90,15 @@ pub(super) fn handle_guest_module_compile(
         max_code_bytes: remaining_code_bytes,
         ..CompileConfig::default()
     };
-    let compiled = match CompiledModule::from_bytes_with_config(&wasm_bytes, compile_cfg) {
+    let want_opt = (sqe.flags & MODULE_COMPILE_OPTIMIZE) != 0;
+    let compile_res = if want_opt {
+        run_on_compiler_stack(move || {
+            CompiledModule::from_bytes_optimized_with_config(&wasm_bytes, compile_cfg)
+        })
+    } else {
+        CompiledModule::from_bytes_with_config(&wasm_bytes, compile_cfg)
+    };
+    let compiled = match compile_res {
         Ok(m) => m,
         Err(CompileError::LimitExceeded(_)) => {
             return Ok(GuestCqe {
@@ -144,11 +152,18 @@ pub(super) fn handle_guest_module_compile(
     dc.total_wasm_bytes = dc.total_wasm_bytes.saturating_add(byte_len as u64);
     dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
     dc.compile_ns = dc.compile_ns.saturating_add(compile_elapsed_ns);
+    let opt_state = if !compiled.fuel_in_r13() {
+        DynamicOptState::Optimized
+    } else {
+        DynamicOptState::Unoptimized
+    };
     dc.modules.insert(
         id,
         DynamicModuleEntry {
             compiled,
             allocated_slots: Vec::new(),
+            instances: Vec::new(),
+            opt_state,
         },
     );
     Ok(GuestCqe {
@@ -297,21 +312,26 @@ pub(super) fn handle_guest_module_instantiate(
         }
     }
 
-    if let Some(table_addr) = inst.table_addr {
+    {
         let mut dc = lock_unpoisoned(dynamic_code);
         if let Some(entry) = dc.modules.get_mut(&mod_id) {
-            for &s in &inst.slots {
-                entry.allocated_slots.push((table_addr, s));
-            }
-            for &s in &inst.slots {
-                dc.slot_owner.insert((table_addr, s), mod_id);
+            entry.instances.push(inst.instance_id);
+            if let Some(table_addr) = inst.table_addr {
+                for &s in &inst.slots {
+                    entry.allocated_slots.push((table_addr, s));
+                }
+                for &s in &inst.slots {
+                    dc.slot_owner.insert((table_addr, s), mod_id);
+                }
             }
         } else {
             // `start` unloaded its own `mod_id` re-entrantly: clear and recycle
             // the newly registered table slots so they never leak.
             drop(dc);
-            let pairs: Vec<(u32, u32)> = inst.slots.iter().map(|&s| (table_addr, s)).collect();
-            recycle_dynamic_table_slots(caller, dynamic_code, &pairs);
+            if let Some(table_addr) = inst.table_addr {
+                let pairs: Vec<(u32, u32)> = inst.slots.iter().map(|&s| (table_addr, s)).collect();
+                recycle_dynamic_table_slots(caller, dynamic_code, &pairs);
+            }
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         }
     }
@@ -920,6 +940,10 @@ pub(super) fn handle_guest_wasm_ctl(
             }
         }
         WASM_CTL_INSTANTIATE => handle_guest_wasm_ctl_instantiate(caller, dynamic_code, sqe),
+        WASM_CTL_OPTIMIZE_MODULE => handle_guest_wasm_ctl_optimize(caller, dynamic_code, sqe),
+        WASM_CTL_LOAD_PRECOMPILED => {
+            handle_guest_wasm_ctl_load_precompiled(caller, dynamic_code, sqe)
+        }
         _ => err(RING_EINVAL, 0),
     }
 }
@@ -1261,19 +1285,25 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
 
     // If `start` re-entrantly unloaded its own `mod_id`, clear and recycle the
     // newly registered table slots so they never leak.
-    if let Some(table_addr) = inst.table_addr {
+    {
         let mut dc = lock_unpoisoned(dynamic_code);
         if let Some(entry) = dc.modules.get_mut(&mod_id) {
-            for &s in &inst.func_slots {
-                entry.allocated_slots.push((table_addr, s));
-            }
-            for &s in &inst.func_slots {
-                dc.slot_owner.insert((table_addr, s), mod_id);
+            entry.instances.push(inst.instance_id);
+            if let Some(table_addr) = inst.table_addr {
+                for &s in &inst.func_slots {
+                    entry.allocated_slots.push((table_addr, s));
+                }
+                for &s in &inst.func_slots {
+                    dc.slot_owner.insert((table_addr, s), mod_id);
+                }
             }
         } else {
             drop(dc);
-            let pairs: Vec<(u32, u32)> = inst.func_slots.iter().map(|&s| (table_addr, s)).collect();
-            recycle_dynamic_table_slots(caller, dynamic_code, &pairs);
+            if let Some(table_addr) = inst.table_addr {
+                let pairs: Vec<(u32, u32)> =
+                    inst.func_slots.iter().map(|&s| (table_addr, s)).collect();
+                recycle_dynamic_table_slots(caller, dynamic_code, &pairs);
+            }
             return err(RING_ENOENT, 0);
         }
     }
@@ -1518,4 +1548,185 @@ pub(super) fn handle_guest_module_call(
         status: RING_OK,
         aux: results.len() as u32,
     })
+}
+
+/// Runs a Cranelift compilation pass off the bounded guest `FiberStack` on a
+/// dedicated 8 MiB OS stack so deep ISLE lowering frames (especially in debug
+/// builds or under deep guest recursion) never hit the fiber stack guard page.
+fn run_on_compiler_stack<T, F>(f: F) -> Result<T, CompileError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CompileError> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("sho-cranelift".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(f)
+        .map_err(|_| CompileError::LimitExceeded("cranelift helper thread"))?
+        .join()
+        .map_err(|_| CompileError::LimitExceeded("cranelift compiler panicked"))?
+}
+
+pub(super) fn handle_guest_wasm_ctl_optimize(
+    caller: &mut HostCaller<'_>,
+    dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    let mod_id = sqe.handle;
+    let (compiled, max_module_bytes, remaining_code_bytes) = {
+        let dc = lock_unpoisoned(dynamic_code);
+        let Some(entry) = dc.modules.get(&mod_id) else {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
+        };
+        match entry.opt_state {
+            DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
+            DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
+            DynamicOptState::Unoptimized => {}
+        }
+        let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
+        if rem == 0 {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        (Arc::clone(&entry.compiled), dc.max_module_bytes, rem)
+    };
+
+    let Some(validated) = compiled.validated().cloned() else {
+        return Ok(GuestCqe::ok(sqe.user_data, 0));
+    };
+
+    let fuel_units = (validated.module().codes.len() as u64)
+        .max(1)
+        .saturating_mul(8);
+    caller.consume_fuel(fuel_units)?;
+
+    let t0 = Instant::now();
+    let compile_cfg = CompileConfig {
+        decode: DecodeConfig {
+            max_module_bytes,
+            ..DecodeConfig::default()
+        },
+        max_code_bytes: remaining_code_bytes,
+        ..CompileConfig::default()
+    };
+    let opt_compiled = match run_on_compiler_stack(move || {
+        CompiledModule::compile_cranelift_only_with_config(validated, compile_cfg)
+    }) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            if let Some(entry) = lock_unpoisoned(dynamic_code).modules.get_mut(&mod_id) {
+                entry.opt_state = DynamicOptState::Ineligible;
+            }
+            return Ok(GuestCqe::ok(sqe.user_data, 0));
+        }
+        Err(CompileError::LimitExceeded(_)) => {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        Err(_) => {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        }
+    };
+
+    let compile_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let x64_code_bytes = opt_compiled.code_len() as u64;
+    let arena = opt_compiled.arena();
+    let mapped_bytes = arena
+        .end()
+        .saturating_sub(arena.base() as usize)
+        .max(DYNAMIC_CODE_PAGE_BYTES);
+
+    let instances = {
+        let mut dc = lock_unpoisoned(dynamic_code);
+        if dc
+            .total_code_bytes
+            .checked_add(mapped_bytes)
+            .is_none_or(|n| n > dc.max_code_bytes)
+        {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        let Some(entry) = dc.modules.get_mut(&mod_id) else {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
+        };
+        match entry.opt_state {
+            DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
+            DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
+            DynamicOptState::Unoptimized => {}
+        }
+        entry.compiled = Arc::clone(&opt_compiled);
+        entry.opt_state = DynamicOptState::Optimized;
+        let insts = entry.instances.clone();
+        dc.total_code_bytes += mapped_bytes;
+        dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
+        dc.compile_ns = dc.compile_ns.saturating_add(compile_elapsed_ns);
+        insts
+    };
+
+    for inst_id in instances {
+        if caller
+            .upgrade_instance_code(inst_id, Arc::clone(&opt_compiled))
+            .is_err()
+        {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        }
+    }
+
+    Ok(GuestCqe::ok(sqe.user_data, 1))
+}
+
+pub(super) fn handle_guest_wasm_ctl_load_precompiled(
+    caller: &mut HostCaller<'_>,
+    dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    let bundle_id = sqe.handle;
+    let (compiled, meta) = {
+        let dc = lock_unpoisoned(dynamic_code);
+        let Some((m, meta)) = dc.precompiled.get(&bundle_id) else {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
+        };
+        if dc.modules.len() >= dc.max_modules {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        (m.resolve(), *meta)
+    };
+
+    let Ok(meta_len_u32) = u32::try_from(meta.len()) else {
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+    };
+    if (sqe.len as usize) < meta.len() {
+        return Ok(GuestCqe::new(
+            sqe.user_data,
+            RING_EBUFFER_TOO_SMALL,
+            meta_len_u32,
+        ));
+    }
+    if !meta.is_empty() && !validate_guest_range(caller, sqe.ptr, meta.len()) {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+    }
+
+    let fuel_units = 16u64.saturating_add(meta.len().div_ceil(FUEL_BYTES_PER_UNIT) as u64);
+    caller.consume_fuel(fuel_units)?;
+
+    if !meta.is_empty() && caller.write_bytes(sqe.ptr, meta).is_err() {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+    }
+
+    let mut dc = lock_unpoisoned(dynamic_code);
+    if dc.modules.len() >= dc.max_modules {
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+    }
+    let id = dc.next_id;
+    let Some(next) = id.checked_add(1) else {
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+    };
+    dc.next_id = next;
+    dc.modules.insert(
+        id,
+        DynamicModuleEntry {
+            compiled,
+            allocated_slots: Vec::new(),
+            instances: Vec::new(),
+            opt_state: DynamicOptState::Optimized,
+        },
+    );
+    Ok(GuestCqe::ok(sqe.user_data, id))
 }

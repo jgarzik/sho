@@ -12,7 +12,9 @@ pub mod loader;
 
 use std::collections::VecDeque;
 
+use crate::ext::{HostClassOps, HostPropDescriptor, HostPropResult};
 use crate::fxhash::FxHashMap;
+use crate::gc::PropertyAttrs;
 
 use crate::host::{
     FS_OPEN_READ, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES,
@@ -24,7 +26,7 @@ use crate::host::{
     host_stash_cqes, host_unstash_cqes_front,
 };
 use crate::runtime::{Runtime, TimerEntry};
-use crate::value::{GcRef, JsResult, JsThrow, JsValue};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId, format_number};
 
 // Service request opcodes matching `shojs/src/service.rs`.
 pub const SVC_ZLIB_OP: u16 = 1;
@@ -356,7 +358,9 @@ impl<'a> WireReader<'a> {
 pub struct NodeState {
     pub boot: NodeBootConfig,
     pub argv: Vec<String>,
+    pub argv_loaded: bool,
     pub env: FxHashMap<String, String>,
+    pub env_loaded: bool,
     pub cwd: String,
     pub stdin_handle: u32,
     pub stdout_handle: u32,
@@ -386,6 +390,14 @@ pub struct NodeState {
     pub vm_lex_envs: FxHashMap<GcRef, FxHashMap<crate::value::SymId, (JsValue, bool)>>,
     /// Set once the entry CommonJS file has been executed (so REPL/subsequent calls run normally).
     pub entry_ran: bool,
+    /// True once `GLOBALS_JS` has been compiled and executed in this realm.
+    pub globals_loaded: bool,
+    /// Re-entrancy guard while `GLOBALS_JS` is executing.
+    pub loading_globals: bool,
+    /// Map of installed native lazy global symbols to their placeholder getter
+    /// `GcRef`, used during `ensure_node_globals_loaded` to detect and preserve
+    /// any user override (via assignment OR `Object.defineProperty`).
+    pub lazy_global_getters: FxHashMap<SymId, GcRef>,
     /// Bitmask of lazily loaded JS runtime bundles (bit `1 << bundle_id`).
     pub loaded_bundles: u32,
     /// Uncaught exception captured during a nested microtask/`nextTick` drain
@@ -399,20 +411,14 @@ pub struct NodeState {
 
 impl NodeState {
     pub fn from_boot(boot: NodeBootConfig) -> Self {
-        let argv = query_proc_info_nul_list(PROC_INFO_ARGV).unwrap_or_default();
-        let env_raw = query_proc_info_nul_list(PROC_INFO_ENV).unwrap_or_default();
-        let mut env = FxHashMap::with_capacity_and_hasher(env_raw.len(), Default::default());
-        for item in env_raw {
-            if let Some((k, v)) = item.split_once('=') {
-                env.insert(k.to_owned(), v.to_owned());
-            }
-        }
         let cwd = query_proc_info_cwd().unwrap_or_else(|| "/".to_owned());
         let (stdin_handle, stdout_handle, stderr_handle) = query_proc_info_stdio();
         Self {
             boot,
-            argv,
-            env,
+            argv: Vec::new(),
+            argv_loaded: false,
+            env: FxHashMap::default(),
+            env_loaded: false,
             cwd,
             stdin_handle,
             stdout_handle,
@@ -433,9 +439,32 @@ impl NodeState {
             parent_port_refed: false,
             vm_lex_envs: FxHashMap::default(),
             entry_ran: false,
+            globals_loaded: false,
+            loading_globals: false,
+            lazy_global_getters: FxHashMap::default(),
             loaded_bundles: 0,
             uncaught_error: None,
             unhandled_rejections: VecDeque::new(),
+        }
+    }
+
+    pub fn ensure_argv(&mut self) {
+        if !self.argv_loaded {
+            self.argv_loaded = true;
+            self.argv = query_proc_info_nul_list(PROC_INFO_ARGV).unwrap_or_default();
+        }
+    }
+
+    pub fn ensure_env(&mut self) {
+        if !self.env_loaded {
+            self.env_loaded = true;
+            let env_raw = query_proc_info_nul_list(PROC_INFO_ENV).unwrap_or_default();
+            self.env.reserve(env_raw.len());
+            for item in env_raw {
+                if let Some((k, v)) = item.split_once('=') {
+                    self.env.insert(k.to_owned(), v.to_owned());
+                }
+            }
         }
     }
 
@@ -509,16 +538,17 @@ impl NodeState {
         if st < 0 {
             return Err(format!("service send failed (ring status {st})"));
         }
-        let mut resp = vec![0u8; 4096];
+        let mut resp = vec![0u8; 16 * 1024];
         let n = host_ipc_recv(self.boot.svc_rep as i32, &mut resp);
         if n <= 0 {
             return Err(format!("service recv failed (ring status {n})"));
         }
-        let slice = &resp[..n as usize];
-        if slice[0] == 0 {
-            Ok(slice[1..].to_vec())
+        resp.truncate(n as usize);
+        if resp[0] == 0 {
+            resp.remove(0);
+            Ok(resp)
         } else {
-            Err(String::from_utf8_lossy(&slice[1..]).into_owned())
+            Err(String::from_utf8_lossy(&resp[1..]).into_owned())
         }
     }
 
@@ -581,15 +611,26 @@ impl NodeState {
         }
         let fd = RingFd::new(cqe.aux);
         let mut out = Vec::new();
-        let mut chunk = vec![0u8; 64 * 1024];
+        // Start with an 8 KiB stack buffer to avoid 64 KiB guest+host zero-fill
+        // on small files, scaling up to 64 KiB heap chunks only for larger files.
+        let mut small = [0u8; 8 * 1024];
+        let mut large: Vec<u8> = Vec::new();
         let mut off = 0u64;
         loop {
+            let (ptr, cap) = if large.is_empty() {
+                (small.as_mut_ptr() as u32, small.len() as u32)
+            } else {
+                (
+                    large.as_mut_ptr() as u32,
+                    large.len().min(MAX_IO_CHUNK_BYTES) as u32,
+                )
+            };
             let rcqe = host_ring_submit_one(GuestSqe {
                 opcode: OP_FS_READ,
                 flags: 0,
                 handle: fd.raw(),
-                ptr: chunk.as_mut_ptr() as u32,
-                len: chunk.len().min(MAX_IO_CHUNK_BYTES) as u32,
+                ptr,
+                len: cap,
                 arg: off,
                 user_data: 0,
             });
@@ -600,7 +641,14 @@ impl NodeState {
             if n == 0 {
                 break;
             }
-            out.extend_from_slice(&chunk[..n]);
+            if large.is_empty() {
+                out.extend_from_slice(&small[..n]);
+                if n == small.len() {
+                    large = vec![0u8; 64 * 1024];
+                }
+            } else {
+                out.extend_from_slice(&large[..n]);
+            }
             off += n as u64;
         }
         Ok(out)
@@ -816,24 +864,41 @@ const TLS_HTTP_JS: &str = include_str!("js/tls_http.js");
 const PROC_JS: &str = include_str!("js/proc.js");
 const WORKER_VM_TEST_JS: &str = include_str!("js/worker_vm_test.js");
 
+/// Ordered table of all 13 built-in Node/Web JS runtime bundles (`0..13`).
+/// Shared between runtime lazy loading and `precompile_node_bundles` AOT build.
+pub const NODE_BUNDLE_SOURCES: [(&str, &str); 13] = [
+    ("globals", GLOBALS_JS),
+    ("web_core", WEB_CORE_JS),
+    ("web_extra", WEB_EXTRA_JS),
+    ("path", PATH_JS),
+    ("fs", FS_JS),
+    ("stream", STREAM_JS),
+    ("util_assert", UTIL_ASSERT_JS),
+    ("misc_t1", MISC_T1_JS),
+    ("crypto_zlib", CRYPTO_ZLIB_JS),
+    ("net_dns", NET_DNS_JS),
+    ("tls_http", TLS_HTTP_JS),
+    ("proc", PROC_JS),
+    ("worker_vm_test", WORKER_VM_TEST_JS),
+];
+
+/// Evaluates a built-in Node/Web JS bundle (`0..13`), preferring a host-provided
+/// Cranelift AOT precompiled module via `WASM_CTL_LOAD_PRECOMPILED` and falling
+/// back seamlessly to runtime JS compilation when absent.
+fn eval_node_bundle(rt: &mut Runtime, bundle_id: u32, src: &str) -> JsResult<JsValue> {
+    if let Some((mod_id, meta)) = crate::host::host_load_precompiled(bundle_id) {
+        return crate::compiler::eval_precompiled_script(rt, bundle_id, mod_id, &meta);
+    }
+    crate::compiler::eval_script_source(rt, src, false)
+}
+
 /// Lazily compiles and registers an individual Node/Web runtime bundle on first
 /// `require()` / `import` or Web global property access.
 pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
-    let src = match bundle_id {
-        1 => WEB_CORE_JS,
-        2 => WEB_EXTRA_JS,
-        3 => PATH_JS,
-        4 => FS_JS,
-        5 => STREAM_JS,
-        6 => UTIL_ASSERT_JS,
-        7 => MISC_T1_JS,
-        8 => CRYPTO_ZLIB_JS,
-        9 => NET_DNS_JS,
-        10 => TLS_HTTP_JS,
-        11 => PROC_JS,
-        12 => WORKER_VM_TEST_JS,
-        _ => return Ok(()),
-    };
+    if bundle_id == 0 || (bundle_id as usize) >= NODE_BUNDLE_SOURCES.len() {
+        return Ok(());
+    }
+    let src = NODE_BUNDLE_SOURCES[bundle_id as usize].1;
     let bit = 1u32 << bundle_id;
     if rt
         .node
@@ -862,7 +927,7 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
         let mut rt = rt.shadow_scope();
         rt.root(binding)?;
         rt.root(internal)?;
-        let init_fn = crate::compiler::eval_script_source(&mut rt, src, false)?;
+        let init_fn = eval_node_bundle(&mut rt, bundle_id, src)?;
         rt.root(init_fn)?;
         rt.call_value(init_fn, JsValue::UNDEFINED, &[binding, internal])?;
         Ok(())
@@ -875,31 +940,643 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
     res
 }
 
-/// Installs the opt-in Node.js runtime state, globals, and CJS/ESM hooks on `rt`
-/// (invoked on `\0NODE_HOST\n`).
+const LAZY_NODE_GLOBALS: &[&str] = &[
+    "process",
+    "Buffer",
+    "require",
+    "module",
+    "exports",
+    "__filename",
+    "__dirname",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "setImmediate",
+    "clearImmediate",
+    "queueMicrotask",
+    "btoa",
+    "atob",
+    "TextEncoder",
+    "TextDecoder",
+    "URL",
+    "URLSearchParams",
+    "structuredClone",
+    "Event",
+    "CustomEvent",
+    "EventTarget",
+    "AbortSignal",
+    "AbortController",
+    "performance",
+    "crypto",
+    "CryptoKey",
+    "ReadableStream",
+    "WritableStream",
+    "TransformStream",
+    "CountQueuingStrategy",
+    "ByteLengthQueuingStrategy",
+    "Headers",
+    "Request",
+    "Response",
+    "fetch",
+];
+
+fn lazy_node_global_get(rt: &mut Runtime, idx: usize) -> JsResult<JsValue> {
+    ensure_node_globals_loaded(rt)?;
+    let sym = rt.interner.intern(LAZY_NODE_GLOBALS[idx]);
+    let global_val = JsValue::from_object(rt.global_obj);
+    rt.get_property_sym(global_val, sym)
+}
+
+fn lazy_node_global_set(rt: &mut Runtime, idx: usize, args: &[JsValue]) -> JsResult<JsValue> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let sym = rt.interner.intern(LAZY_NODE_GLOBALS[idx]);
+    let global_obj = rt.global_obj;
+    rt.define_own_data_property(global_obj, sym, val, PropertyAttrs::DATA_DEFAULT);
+    Ok(JsValue::UNDEFINED)
+}
+
+macro_rules! lazy_global_table {
+    ($($idx:literal),+ $(,)?) => {
+        const LAZY_GLOBAL_GETTERS: &[crate::ext::HostFnCallback] = &[
+            $({
+                fn g(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
+                    lazy_node_global_get(rt, $idx)
+                }
+                g
+            }),+
+        ];
+        const LAZY_GLOBAL_SETTERS: &[crate::ext::HostFnCallback] = &[
+            $({
+                fn s(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+                    lazy_node_global_set(rt, $idx, args)
+                }
+                s
+            }),+
+        ];
+    };
+}
+
+lazy_global_table!(
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
+);
+
+const _: () = {
+    assert!(LAZY_NODE_GLOBALS.len() == LAZY_GLOBAL_GETTERS.len());
+    assert!(LAZY_NODE_GLOBALS.len() == LAZY_GLOBAL_SETTERS.len());
+};
+
+fn try_fast_format_console(rt: &Runtime, args: &[JsValue]) -> Option<String> {
+    let mut out = String::new();
+    for (i, &arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if arg.is_undefined() {
+            out.push_str("undefined");
+        } else if arg.is_null() {
+            out.push_str("null");
+        } else if let Some(b) = arg.as_bool() {
+            out.push_str(if b { "true" } else { "false" });
+        } else if let Some(n) = arg.as_number() {
+            if n == 0.0 && n.is_sign_negative() {
+                out.push_str("-0");
+            } else {
+                out.push_str(&format_number(n));
+            }
+        } else {
+            let sref = arg.as_string_ref()?;
+            let s = rt.heap.get_string(sref);
+            if let Some(ascii) = s.as_ascii_str() {
+                if i == 0 && args.len() > 1 && ascii.contains('%') {
+                    return None;
+                }
+                out.push_str(ascii);
+            } else {
+                let text = s.to_rust_string_lossy();
+                if i == 0 && args.len() > 1 && text.contains('%') {
+                    return None;
+                }
+                out.push_str(&text);
+            }
+        }
+    }
+    out.push('\n');
+    Some(out)
+}
+
+fn fast_console_dispatch(
+    rt: &mut Runtime,
+    is_stderr: bool,
+    method: &str,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let globals_loaded = rt.node.as_ref().is_some_and(|n| n.globals_loaded);
+    if !globals_loaded && let Some(line) = try_fast_format_console(rt, args) {
+        if let Some(node) = rt.node.as_ref() {
+            node.write_stdio(is_stderr, line.as_bytes());
+        }
+        return Ok(JsValue::UNDEFINED);
+    }
+    ensure_node_globals_loaded(rt)?;
+    let real_console = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("defaultConsole").copied())
+        .unwrap_or(JsValue::UNDEFINED);
+    let sym = rt.interner.intern(method);
+    let func = rt.get_property_sym(real_console, sym)?;
+    rt.call_value(func, real_console, args)
+}
+
+fn fast_console_log(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    fast_console_dispatch(rt, false, "log", args)
+}
+
+fn fast_console_info(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    fast_console_dispatch(rt, false, "info", args)
+}
+
+fn fast_console_debug(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    fast_console_dispatch(rt, false, "debug", args)
+}
+
+fn fast_console_warn(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    fast_console_dispatch(rt, true, "warn", args)
+}
+
+fn fast_console_err(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    fast_console_dispatch(rt, true, "error", args)
+}
+
+fn real_console_val(rt: &mut Runtime) -> JsResult<JsValue> {
+    ensure_node_globals_loaded(rt)?;
+    Ok(rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("defaultConsole").copied())
+        .unwrap_or(JsValue::UNDEFINED))
+}
+
+fn fast_console_hook_get(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+    _receiver: JsValue,
+) -> JsResult<HostPropResult<JsValue>> {
+    let globals_loaded = rt.node.as_ref().is_some_and(|n| n.globals_loaded);
+    if !globals_loaded && let Some(name) = rt.interner.try_get(key) {
+        let root_key = match name {
+            "log" => Some("fastConsoleLog"),
+            "info" => Some("fastConsoleInfo"),
+            "debug" => Some("fastConsoleDebug"),
+            "warn" => Some("fastConsoleWarn"),
+            "error" => Some("fastConsoleErr"),
+            _ => None,
+        };
+        if let Some(rk) = root_key
+            && let Some(f) = rt.node.as_ref().and_then(|n| n.roots.get(rk).copied())
+        {
+            return Ok(HostPropResult::Handled(f));
+        }
+    }
+    let real = real_console_val(rt)?;
+    Ok(HostPropResult::Handled(rt.get_property_sym(real, key)?))
+}
+
+fn fast_console_hook_set(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+    value: JsValue,
+    _receiver: JsValue,
+    strict: bool,
+) -> JsResult<HostPropResult<bool>> {
+    let real = real_console_val(rt)?;
+    rt.set_property_sym(real, key, value, strict)?;
+    Ok(HostPropResult::Handled(true))
+}
+
+fn fast_console_hook_has(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+) -> JsResult<HostPropResult<bool>> {
+    let real = real_console_val(rt)?;
+    let Some(r) = real.as_object_ref() else {
+        return Ok(HostPropResult::Handled(false));
+    };
+    Ok(HostPropResult::Handled(rt.has_property_sym(r, key)))
+}
+
+fn fast_console_hook_delete(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+    strict: bool,
+) -> JsResult<HostPropResult<bool>> {
+    let real = real_console_val(rt)?;
+    let ok = rt.delete_property_sym(real, key, strict)?;
+    Ok(HostPropResult::Handled(ok))
+}
+
+fn fast_console_hook_get_own_property(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+) -> JsResult<HostPropResult<Option<HostPropDescriptor>>> {
+    let real = real_console_val(rt)?;
+    let Some(r) = real.as_object_ref() else {
+        return Ok(HostPropResult::Handled(None));
+    };
+    if let Some(prop) = rt.heap.get_object(r).lookup_prop(&rt.shapes, key) {
+        let val = rt.heap.get_object(r).slots[prop.slot as usize];
+        if val.as_accessor_ref().is_some() {
+            // Never expose raw internal TAG_ACCESSOR values as a data descriptor.
+            return Ok(HostPropResult::NotHandled);
+        }
+        Ok(HostPropResult::Handled(Some(HostPropDescriptor {
+            value: val,
+            writable: prop.attrs.writable(),
+            enumerable: prop.attrs.enumerable(),
+            configurable: prop.attrs.configurable(),
+        })))
+    } else {
+        Ok(HostPropResult::Handled(None))
+    }
+}
+
+fn fast_console_hook_own_keys(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+) -> JsResult<Vec<SymId>> {
+    let real = real_console_val(rt)?;
+    let Some(r) = real.as_object_ref() else {
+        return Ok(Vec::new());
+    };
+    let keys = rt.own_enumerable_keys(r)?;
+    Ok(keys
+        .iter()
+        .map(|k| rt.interner.intern_js_string(k))
+        .collect())
+}
+
+static FAST_CONSOLE_OPS: HostClassOps = HostClassOps {
+    get: Some(fast_console_hook_get),
+    set: Some(fast_console_hook_set),
+    has: Some(fast_console_hook_has),
+    delete: Some(fast_console_hook_delete),
+    get_own_property: Some(fast_console_hook_get_own_property),
+    own_keys: Some(fast_console_hook_own_keys),
+    trace: None,
+    finalize: None,
+};
+
+enum SavedGlobalProp {
+    Data(SymId, JsValue, PropertyAttrs),
+    Accessor(SymId, JsValue, JsValue, PropertyAttrs),
+}
+
+/// Lazily compiles and executes `GLOBALS_JS` on the first access to any Node/Web
+/// global, CommonJS entry, or `node:*` ESM import. Zero cost for pure JS +
+/// primitive `console.log` cold startups.
+pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
+    let Some(node) = rt.node.as_mut() else {
+        return Ok(());
+    };
+    if node.globals_loaded || node.loading_globals {
+        return Ok(());
+    }
+    node.loading_globals = true;
+
+    let global_obj = rt.global_obj;
+    let global_val = JsValue::from_object(global_obj);
+    let sym_console = rt.interner.intern("console");
+    let fast_console_val = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("fastConsole").copied());
+
+    let mut rt = rt.shadow_scope();
+    let res = (|| -> JsResult<()> {
+        // Capture any user overrides (assignment OR `Object.defineProperty`,
+        // both data and accessor descriptors) on lazy globals and `console`,
+        // then strip our temporary native lazy accessors so `GLOBALS_JS` installs
+        // its real values cleanly without re-entering our setters.
+        let lazy_getters = rt
+            .node
+            .as_ref()
+            .map(|n| n.lazy_global_getters.clone())
+            .unwrap_or_default();
+        let mut saved_overrides: Vec<SavedGlobalProp> = Vec::new();
+        for &name in LAZY_NODE_GLOBALS {
+            let sym = rt.interner.intern(name);
+            let Some(prop) = rt.heap.get_object(global_obj).lookup_prop(&rt.shapes, sym) else {
+                continue;
+            };
+            let raw = rt.heap.get_object(global_obj).slots[prop.slot as usize];
+            if let Some(acc_ref) = raw.as_accessor_ref() {
+                let (getter, setter) = rt.heap.get_accessor(acc_ref);
+                let is_our_lazy = lazy_getters
+                    .get(&sym)
+                    .is_some_and(|&expected| getter.as_object_ref() == Some(expected));
+                if !is_our_lazy {
+                    rt.root(getter)?;
+                    rt.root(setter)?;
+                    saved_overrides
+                        .push(SavedGlobalProp::Accessor(sym, getter, setter, prop.attrs));
+                }
+            } else {
+                rt.root(raw)?;
+                saved_overrides.push(SavedGlobalProp::Data(sym, raw, prop.attrs));
+            }
+        }
+        if let Some(fc) = fast_console_val
+            && let Some(prop) = rt
+                .heap
+                .get_object(global_obj)
+                .lookup_prop(&rt.shapes, sym_console)
+        {
+            let raw = rt.heap.get_object(global_obj).slots[prop.slot as usize];
+            if let Some(acc_ref) = raw.as_accessor_ref() {
+                let (getter, setter) = rt.heap.get_accessor(acc_ref);
+                rt.root(getter)?;
+                rt.root(setter)?;
+                saved_overrides.push(SavedGlobalProp::Accessor(
+                    sym_console,
+                    getter,
+                    setter,
+                    prop.attrs,
+                ));
+            } else if raw.0 != fc.0 {
+                rt.root(raw)?;
+                saved_overrides.push(SavedGlobalProp::Data(sym_console, raw, prop.attrs));
+            }
+        }
+
+        // Temporarily remove both placeholder lazy accessors and any
+        // configurable user overrides (including getter-only accessors like
+        // `console`) so `GLOBALS_JS` can install its defaults cleanly without
+        // throwing `Cannot set property ... which has only a getter`. All user
+        // overrides are restored verbatim immediately after `GLOBALS_JS` runs.
+        for (&sym, &expected_getter) in &lazy_getters {
+            let is_placeholder = rt
+                .heap
+                .get_object(global_obj)
+                .lookup_prop(&rt.shapes, sym)
+                .and_then(|prop| {
+                    let raw = rt.heap.get_object(global_obj).slots[prop.slot as usize];
+                    raw.as_accessor_ref().map(|acc_ref| {
+                        let (g, _) = rt.heap.get_accessor(acc_ref);
+                        g.as_object_ref() == Some(expected_getter)
+                    })
+                })
+                .unwrap_or(false);
+            if is_placeholder {
+                let _ = rt.delete_property_sym(global_val, sym, false);
+            }
+        }
+        for saved in &saved_overrides {
+            let (sym, attrs) = match *saved {
+                SavedGlobalProp::Data(s, _, a) | SavedGlobalProp::Accessor(s, _, _, a) => (s, a),
+            };
+            if attrs.configurable() {
+                let _ = rt.delete_property_sym(global_val, sym, false);
+            }
+        }
+
+        let binding = bindings::create_internal_binding_object(&mut rt)?;
+        rt.root(binding)?;
+        let init_fn = eval_node_bundle(&mut rt, 0, GLOBALS_JS)?;
+        rt.root(init_fn)?;
+        rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
+        let default_console = rt.get_property_sym(global_val, sym_console)?;
+        if let Some(node) = rt.node.as_mut() {
+            node.roots.insert("binding".to_owned(), binding);
+            node.roots
+                .insert("defaultConsole".to_owned(), default_console);
+            node.lazy_global_getters.clear();
+            node.globals_loaded = true;
+            node.loading_globals = false;
+        }
+        if let Some((pending_mod, pending_req)) = rt.node.as_ref().and_then(|n| {
+            Some((
+                n.roots.get("pendingMainMod").copied()?,
+                n.roots.get("pendingMainReq").copied()?,
+            ))
+        }) && let Some(adopt_fn) = rt
+            .node
+            .as_ref()
+            .and_then(|n| n.roots.get("adoptMainModule").copied())
+            && rt.is_callable(adopt_fn)
+        {
+            let real_req =
+                rt.call_value(adopt_fn, JsValue::UNDEFINED, &[pending_mod, pending_req])?;
+            if let Some(node) = rt.node.as_mut() {
+                node.roots.insert("adoptedMainReq".to_owned(), real_req);
+            }
+        }
+        for saved in saved_overrides {
+            match saved {
+                SavedGlobalProp::Data(sym, val, attrs) => {
+                    rt.define_own_data_property(global_obj, sym, val, attrs);
+                }
+                SavedGlobalProp::Accessor(sym, getter, setter, attrs) => {
+                    rt.define_own_accessor_property(global_obj, sym, getter, setter, attrs);
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if res.is_err()
+        && let Some(node) = rt.node.as_mut()
+    {
+        node.loading_globals = false;
+    }
+    res
+}
+
+/// Installs the opt-in Node.js runtime state, native fast `console`, and lazy
+/// global accessors on `rt` (invoked on `\0NODE_HOST\n`), deferring `GLOBALS_JS`
+/// compilation until first Node/Web global or module access.
 pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()> {
+    let eager_load = !boot.preloads.is_empty() || boot.worker_id != 0;
     let state = NodeState::from_boot(boot);
     rt.node = Some(Box::new(state));
 
-    let binding = bindings::create_internal_binding_object(rt)?;
-    let mut rt = rt.shadow_scope();
-    rt.root(binding)?;
-    let init_fn = crate::compiler::eval_script_source(&mut rt, GLOBALS_JS, false)?;
-    rt.root(init_fn)?;
-    rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
-    if let Some(node) = rt.node.as_mut() {
-        node.roots.insert("binding".to_owned(), binding);
+    let global_obj = rt.global_obj;
+    let sym_global = rt.interner.intern("global");
+    rt.define_own_data_property(
+        global_obj,
+        sym_global,
+        JsValue::from_object(global_obj),
+        PropertyAttrs::DATA_DEFAULT,
+    );
+
+    if eager_load {
+        ensure_node_globals_loaded(rt)?;
+        let run_preloads = rt
+            .node
+            .as_ref()
+            .and_then(|n| n.roots.get("runPreloads").copied())
+            .unwrap_or(JsValue::UNDEFINED);
+        if rt.is_callable(run_preloads) {
+            rt.call_value(run_preloads, JsValue::UNDEFINED, &[])?;
+        }
+        return Ok(());
     }
-    // Run `-r` / `--require` preload modules before main entry.
-    let run_preloads = rt
-        .node
-        .as_ref()
-        .and_then(|n| n.roots.get("runPreloads").copied())
-        .unwrap_or(JsValue::UNDEFINED);
-    if rt.is_callable(run_preloads) {
-        rt.call_value(run_preloads, JsValue::UNDEFINED, &[])?;
+
+    let mut rt = rt.shadow_scope();
+    let fast_console_methods: [(&str, &str, crate::ext::HostFnCallback); 5] = [
+        ("log", "fastConsoleLog", fast_console_log),
+        ("info", "fastConsoleInfo", fast_console_info),
+        ("debug", "fastConsoleDebug", fast_console_debug),
+        ("warn", "fastConsoleWarn", fast_console_warn),
+        ("error", "fastConsoleErr", fast_console_err),
+    ];
+    let mut method_vals: Vec<(&str, JsValue)> = Vec::with_capacity(fast_console_methods.len());
+    for &(name, root_key, cb) in &fast_console_methods {
+        let id = rt.register_host_fn(cb);
+        let fn_val = JsValue::from_object(rt.alloc_host_fn(name, id, 0, false));
+        rt.root(fn_val)?;
+        method_vals.push((root_key, fn_val));
+    }
+
+    let cls_id = rt.register_host_class(FAST_CONSOLE_OPS);
+    let proto = rt.intrinsics.object_proto;
+    let fast_console = JsValue::from_object(rt.alloc_host_object(cls_id, 0, Some(proto)));
+    rt.root(fast_console)?;
+
+    if let Some(node) = rt.node.as_mut() {
+        node.roots.insert("fastConsole".to_owned(), fast_console);
+        for (root_key, fn_val) in method_vals {
+            node.roots.insert(root_key.to_owned(), fn_val);
+        }
+    }
+
+    let sym_console = rt.interner.intern("console");
+    rt.define_own_data_property(
+        global_obj,
+        sym_console,
+        fast_console,
+        PropertyAttrs::DATA_DEFAULT,
+    );
+
+    for (idx, &name) in LAZY_NODE_GLOBALS.iter().enumerate() {
+        let g_id = rt.register_host_fn(LAZY_GLOBAL_GETTERS[idx]);
+        let s_id = rt.register_host_fn(LAZY_GLOBAL_SETTERS[idx]);
+        let getter_ref = rt.alloc_host_fn(name, g_id, 0, false);
+        let getter = JsValue::from_object(getter_ref);
+        rt.root(getter)?;
+        let setter = JsValue::from_object(rt.alloc_host_fn(name, s_id, 1, false));
+        rt.root(setter)?;
+        let sym = rt.interner.intern(name);
+        if let Some(node) = rt.node.as_mut() {
+            node.lazy_global_getters.insert(sym, getter_ref);
+        }
+        rt.define_own_accessor_property(
+            global_obj,
+            sym,
+            getter,
+            setter,
+            PropertyAttrs::accessor(true, true),
+        );
     }
     Ok(())
+}
+
+fn posix_dirname_rust(p: &str) -> &str {
+    match p.rfind('/') {
+        None => ".",
+        Some(0) => "/",
+        Some(idx) => &p[..idx],
+    }
+}
+
+fn lazy_cjs_require(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    ensure_node_globals_loaded(rt)?;
+    let real_req = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("adoptedMainReq").copied())
+        .unwrap_or(JsValue::UNDEFINED);
+    rt.call_value(real_req, JsValue::UNDEFINED, args)
+}
+
+fn lazy_req_prop_get(rt: &mut Runtime, prop: &str) -> JsResult<JsValue> {
+    ensure_node_globals_loaded(rt)?;
+    let req = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("pendingMainReq").copied())
+        .unwrap_or(JsValue::UNDEFINED);
+    let sym = rt.interner.intern(prop);
+    rt.get_property_sym(req, sym)
+}
+
+fn lazy_req_resolve_get(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    lazy_req_prop_get(rt, "resolve")
+}
+
+fn lazy_req_cache_get(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    lazy_req_prop_get(rt, "cache")
+}
+
+fn lazy_req_ext_get(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    lazy_req_prop_get(rt, "extensions")
 }
 
 /// Evaluates an entry script in CommonJS file mode when `boot.mode` is
@@ -921,25 +1598,125 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
     let Some(entry_path) = entry_opt else {
         return Ok(None);
     };
-    let run_fn = rt
-        .node
-        .as_ref()
-        .and_then(|n| n.roots.get("runCjsFile").copied())
-        .unwrap_or(JsValue::UNDEFINED);
-    if !rt.is_callable(run_fn) {
-        return Ok(None);
+
+    // If `GLOBALS_JS` is already loaded (e.g., via `--require`), delegate to `runCjsFile`.
+    if rt.node.as_ref().is_some_and(|n| n.globals_loaded) {
+        let run_fn = rt
+            .node
+            .as_ref()
+            .and_then(|n| n.roots.get("runCjsFile").copied())
+            .unwrap_or(JsValue::UNDEFINED);
+        if !rt.is_callable(run_fn) {
+            return Ok(None);
+        }
+        let mut rt = rt.shadow_scope();
+        let p_val = rt.alloc_string(entry_path);
+        rt.root(p_val)?;
+        let s_val = rt.alloc_string(src.to_owned());
+        rt.root(s_val)?;
+        return rt
+            .call_value(run_fn, JsValue::UNDEFINED, &[p_val, s_val])
+            .map(Some);
     }
+
+    // Zero-JS fast CJS entry: wrap and run the file natively without parsing
+    // `GLOBALS_JS`; `require(...)` or any Node global lazily bootstraps and
+    // adopts this main module into `CjsModule._cache` / `CjsModule._main`.
+    let resolved = normalize_posix_path(&entry_path);
+    let dirname = posix_dirname_rust(&resolved).to_owned();
     let mut rt = rt.shadow_scope();
-    let p_val = rt.alloc_string(entry_path);
-    rt.root(p_val)?;
-    let s_val = rt.alloc_string(src.to_owned());
-    rt.root(s_val)?;
-    rt.call_value(run_fn, JsValue::UNDEFINED, &[p_val, s_val])
-        .map(Some)
+
+    let exports_val = rt.alloc_ordinary_object();
+    rt.root(exports_val)?;
+    let mod_val = rt.alloc_ordinary_object();
+    rt.root(mod_val)?;
+    let children_val = rt.alloc_array(Vec::new());
+    rt.root(children_val)?;
+    let paths_val = rt.alloc_array(Vec::new());
+    rt.root(paths_val)?;
+    let filename_val = rt.alloc_string(resolved);
+    rt.root(filename_val)?;
+    let dirname_val = rt.alloc_string(dirname);
+    rt.root(dirname_val)?;
+    let dot_val = rt.alloc_string(".".to_owned());
+    rt.root(dot_val)?;
+
+    let req_id = rt.register_host_fn(lazy_cjs_require);
+    let req_ref = rt.alloc_host_fn("require", req_id, 1, false);
+    let req_val = JsValue::from_object(req_ref);
+    rt.root(req_val)?;
+
+    for (prop, cb) in [
+        (
+            "resolve",
+            lazy_req_resolve_get as crate::ext::HostFnCallback,
+        ),
+        ("cache", lazy_req_cache_get as crate::ext::HostFnCallback),
+        ("extensions", lazy_req_ext_get as crate::ext::HostFnCallback),
+    ] {
+        let g_id = rt.register_host_fn(cb);
+        let getter = JsValue::from_object(rt.alloc_host_fn(prop, g_id, 0, false));
+        rt.root(getter)?;
+        let sym = rt.interner.intern(prop);
+        rt.define_own_accessor_property(
+            req_ref,
+            sym,
+            getter,
+            JsValue::UNDEFINED,
+            PropertyAttrs::accessor(true, true),
+        );
+    }
+    let sym_main = rt.interner.intern("main");
+    rt.define_own_data_property(req_ref, sym_main, mod_val, PropertyAttrs::DATA_DEFAULT);
+
+    let mod_ref = mod_val.as_object_ref().expect("ordinary object");
+    for (k, v) in [
+        ("id", dot_val),
+        ("filename", filename_val),
+        ("path", dirname_val),
+        ("exports", exports_val),
+        ("parent", JsValue::NULL),
+        ("loaded", JsValue::from_bool(false)),
+        ("children", children_val),
+        ("paths", paths_val),
+        ("require", req_val),
+    ] {
+        let sym = rt.interner.intern(k);
+        rt.define_own_data_property(mod_ref, sym, v, PropertyAttrs::DATA_DEFAULT);
+    }
+
+    if let Some(node) = rt.node.as_mut() {
+        node.roots.insert("pendingMainMod".to_owned(), mod_val);
+        node.roots.insert("pendingMainReq".to_owned(), req_val);
+    }
+
+    let clean = strip_shebang(src);
+    let wrapped =
+        format!("(function(exports, require, module, __filename, __dirname) {{\n{clean}\n}})");
+    let fn_val = crate::compiler::eval_script_source(&mut rt, &wrapped, false)?;
+    rt.root(fn_val)?;
+    rt.call_value(
+        fn_val,
+        exports_val,
+        &[exports_val, req_val, mod_val, filename_val, dirname_val],
+    )?;
+    let sym_loaded = rt.interner.intern("loaded");
+    rt.define_own_data_property(
+        mod_ref,
+        sym_loaded,
+        JsValue::from_bool(true),
+        PropertyAttrs::DATA_DEFAULT,
+    );
+    let sym_exports = rt.interner.intern("exports");
+    let final_exports = rt.get_property_sym(mod_val, sym_exports)?;
+    Ok(Some(final_exports))
 }
 
 /// Invokes a zero-arg Node lifecycle hook (`emitBeforeExit` / `emitExit`).
 fn invoke_node_lifecycle_hook(rt: &mut Runtime, name: &str) -> JsResult<()> {
+    if rt.node.as_ref().is_none_or(|n| !n.globals_loaded) {
+        return Ok(());
+    }
     let cb = rt
         .node
         .as_ref()
@@ -990,6 +1767,9 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
 
 /// Invokes a boolean-returning Node lifecycle hook registered via `b.setNodeHook`.
 fn invoke_node_bool_hook(rt: &mut Runtime, name: &str, args: &[JsValue]) -> JsResult<bool> {
+    if rt.node.as_ref().is_none_or(|n| !n.globals_loaded) {
+        return Ok(false);
+    }
     let hook = rt.node.as_ref().and_then(|n| n.roots.get(name).copied());
     let Some(fn_val) = hook else {
         return Ok(false);

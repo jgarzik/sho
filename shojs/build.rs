@@ -78,6 +78,67 @@ fn build_and_emit_builtin(
         .unwrap_or_else(|e| panic!("failed to AOT-compile {wasm_filename} into builtin: {e}"));
 }
 
+fn precompile_and_emit_node_bundles(manifest_dir: &Path, out_dir: &Path, cargo: &str) {
+    const NUM_NODE_BUNDLES: u32 = 13;
+
+    let js_dir = manifest_dir
+        .join("../wasm/js")
+        .canonicalize()
+        .expect("canonicalize ../wasm/js directory");
+    let js_manifest = js_dir.join("Cargo.toml");
+    let host_target_dir = out_dir.join("host_precompile_target");
+    let bundles_dir = out_dir.join("node_bundles");
+    fs::create_dir_all(&bundles_dir).expect("create OUT_DIR/node_bundles");
+
+    // Build and run the host-side JS-to-WASM precompiler into an isolated
+    // target directory inside `OUT_DIR` to avoid outer workspace lock deadlock.
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(&js_dir)
+        .args([
+            "run",
+            "--manifest-path",
+            js_manifest.to_str().expect("UTF-8 manifest path"),
+            "--locked",
+            "--features",
+            "precompile",
+            "--bin",
+            "precompile_node_bundles",
+            "--",
+        ])
+        .arg(&bundles_dir)
+        .env("CARGO_TARGET_DIR", &host_target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+
+    let status = cmd
+        .status()
+        .expect("failed to invoke precompile_node_bundles");
+    assert!(
+        status.success(),
+        "precompile_node_bundles failed with status {status}"
+    );
+
+    // AOT-compile all 13 Node/Web JS bundle WASM modules in parallel via Cranelift.
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(NUM_NODE_BUNDLES as usize);
+        for id in 0..NUM_NODE_BUNDLES {
+            let wasm_path = bundles_dir.join(format!("node_bundle_{id}.wasm"));
+            handles.push(scope.spawn(move || {
+                let name = format!("node_bundle_{id}");
+                shoken::aot::emit_builtin(&name, &wasm_path, out_dir).unwrap_or_else(|e| {
+                    panic!(
+                        "failed to AOT-compile {name} from {}: {e}",
+                        wasm_path.display()
+                    )
+                });
+            }));
+        }
+        for h in handles {
+            h.join().expect("AOT bundle compiler thread panicked");
+        }
+    });
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -107,4 +168,5 @@ fn main() {
         "shomado_js.wasm",
         "js",
     );
+    precompile_and_emit_node_bundles(&manifest_dir, &out_dir, &cargo);
 }

@@ -263,6 +263,14 @@ impl FuncBody {
         self.op(0x84);
     }
 
+    pub fn i64_shl(&mut self) {
+        self.op(0x86);
+    }
+
+    pub fn i64_shr_u(&mut self) {
+        self.op(0x88);
+    }
+
     pub fn i32_wrap_i64(&mut self) {
         self.op(0xA7);
     }
@@ -317,6 +325,19 @@ impl FuncBody {
 
     pub fn f64_mul(&mut self) {
         self.op(0xA2);
+    }
+
+    pub fn if_f64(&mut self) {
+        self.op(0x04);
+        self.op(0x7C);
+    }
+
+    pub fn i64_rem_s(&mut self) {
+        self.op(0x81);
+    }
+
+    pub fn f64_reinterpret_i64(&mut self) {
+        self.op(0xBF);
     }
 
     pub fn f64_div(&mut self) {

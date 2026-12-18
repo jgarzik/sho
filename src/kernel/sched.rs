@@ -552,6 +552,7 @@ impl Kernel {
             spec.max_dynamic_code_bytes,
             spec.max_dynamic_instances,
             spec.max_dynamic_instance_bytes,
+            spec.precompiled_modules,
         )));
 
         for (mod_name, _) in &spec.linked_modules {

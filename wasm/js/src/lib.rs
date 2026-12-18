@@ -295,4 +295,32 @@ mod compiler_tests {
         assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
         assert!(wasm.len() > 256);
     }
+
+    #[test]
+    fn portable_node_bundles_compile_and_roundtrip_metadata() {
+        use crate::compiler::{compile_program_portable, decode_program_meta, encode_program_meta};
+        use crate::node::NODE_BUNDLE_SOURCES;
+
+        for (idx, &(name, src)) in NODE_BUNDLE_SOURCES.iter().enumerate() {
+            let prog = parse_program(src, false)
+                .unwrap_or_else(|e| panic!("parse bundle `{name}` failed: {e}"));
+            let compiled = compile_program_portable(idx as u32, &prog)
+                .unwrap_or_else(|e| panic!("portable compile `{name}` failed: {e}"));
+            assert!(compiled.wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+            assert!(!compiled.funcs.is_empty());
+
+            let encoded = encode_program_meta(&compiled);
+            let mut padded = encoded.clone();
+            padded.extend_from_slice(&[0u8; 64]);
+            let decoded = decode_program_meta(&padded)
+                .unwrap_or_else(|| panic!("decode metadata for `{name}` failed"));
+            assert_eq!(decoded.funcs.len(), compiled.funcs.len());
+            assert_eq!(decoded.const_strings.len(), compiled.const_strings.len());
+            assert_eq!(decoded.const_syms.len(), compiled.const_syms.len());
+            assert_eq!(decoded.const_shapes, compiled.const_shapes);
+            assert_eq!(decoded.const_bigints, compiled.const_bigints);
+            assert_eq!(decoded.template_sites.len(), compiled.template_sites.len());
+            assert_eq!(decoded.env_metas, compiled.env_metas);
+        }
+    }
 }

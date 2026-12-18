@@ -525,7 +525,6 @@ pub(crate) struct WorkerSpawnCtx {
 /// the guest domain closes `svc_req_rx`.
 pub(crate) struct HostServiceBroker {
     start: Instant,
-    provider: Arc<CryptoProvider>,
     tls_sessions: SessionTable<TlsSession>,
     zlib_sessions: SessionTable<ZlibStreamSession>,
     workers: HashMap<u32, SpawnedWorker>,
@@ -541,6 +540,11 @@ pub(crate) struct HostServiceBroker {
     policy: SandboxPolicy,
 }
 
+fn shared_tls_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(crate::tls_provider::provider())))
+}
+
 impl HostServiceBroker {
     pub(crate) fn new(
         start: Instant,
@@ -550,7 +554,6 @@ impl HostServiceBroker {
     ) -> Self {
         Self {
             start,
-            provider: Arc::new(crate::tls_provider::provider()),
             tls_sessions: SessionTable::new(MAX_TLS_SESSIONS, "too many concurrent TLS sessions"),
             zlib_sessions: SessionTable::new(MAX_ZLIB_SESSIONS, "too many concurrent zlib streams"),
             workers: HashMap::new(),
@@ -647,19 +650,19 @@ impl HostServiceBroker {
             } else {
                 default_root_certs()
             };
-            ClientConfig::builder_with_provider(Arc::clone(&self.provider))
+            let provider = shared_tls_provider();
+            ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .map_err(|e| ServiceError::new(format!("tls config error: {e}")))?
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         } else {
-            ClientConfig::builder_with_provider(Arc::clone(&self.provider))
+            let provider = shared_tls_provider();
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
                 .with_safe_default_protocol_versions()
                 .map_err(|e| ServiceError::new(format!("tls config error: {e}")))?
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoCertVerify {
-                    provider: Arc::clone(&self.provider),
-                }))
+                .with_custom_certificate_verifier(Arc::new(NoCertVerify { provider }))
                 .with_no_client_auth()
         };
         if !alpn_raw.is_empty() {
@@ -696,7 +699,7 @@ impl HostServiceBroker {
             .map_err(|e| ServiceError::new(format!("invalid server private key PEM: {e}")))?
             .ok_or_else(|| ServiceError::new("no private key found in PEM"))?;
 
-        let mut config = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
+        let mut config = ServerConfig::builder_with_provider(shared_tls_provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| ServiceError::new(format!("tls server config error: {e}")))?
             .with_no_client_auth()

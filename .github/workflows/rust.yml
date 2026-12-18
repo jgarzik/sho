@@ -28,9 +28,9 @@ jobs:
         run: |
           if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
           cargo tree --workspace --edges normal,build --locked --prefix none > "$RUNNER_TEMP/deps"
-          if grep -E '^(cc|cmake|bindgen) ' "$RUNNER_TEMP/deps"; then exit 1; fi
-          cargo tree -p shoken --edges normal,build --locked --prefix none > "$RUNNER_TEMP/shoken-deps"
-          if grep -Ev '^(shoken |libc )' "$RUNNER_TEMP/shoken-deps"; then exit 1; fi
+          if grep -E '^(cc|cmake|bindgen|wasmtime|wasmer|wasmi) |^[a-zA-Z0-9_-]+-sys ' "$RUNNER_TEMP/deps"; then exit 1; fi
+          cargo tree -p shoken --depth 1 --edges normal,build --locked --prefix none > "$RUNNER_TEMP/shoken-deps"
+          if grep -Ev '^(shoken |libc |cranelift-codegen |cranelift-frontend )' "$RUNNER_TEMP/shoken-deps"; then exit 1; fi
       - run: cargo fmt --all --check
       - run: cargo fmt --manifest-path wasm/dom/Cargo.toml --check
       - run: cargo fmt --manifest-path wasm/html/Cargo.toml --check
