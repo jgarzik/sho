@@ -404,20 +404,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     && !self.has_direct_eval
                     && !self.is_direct_eval
                     && !self.is_suspendable()
+                    && self.scopes.last().is_some_and(|s| !s.is_switch_scope)
                     && let Pattern::Ident(name) = &d.pat
                     && matches!(init, Expr::Arrow(_) | Expr::Function(_))
                     && let Some((fast_wasm_fn_idx, param_count)) =
                         self.mc.fast_wasm_fns.get(prev_fn_idx).copied().flatten()
                 {
                     let env_depth = self.outer_envs.len() + self.local_envs.len();
-                    self.scopes.last_mut().unwrap().direct_fns.insert(
-                        name.clone(),
-                        super::DirectFnInfo {
-                            fast_wasm_fn_idx,
-                            param_count,
-                            env_depth,
-                        },
-                    );
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.direct_fns.insert(
+                            name.clone(),
+                            super::DirectFnInfo {
+                                fast_wasm_fn_idx,
+                                param_count,
+                                env_depth,
+                            },
+                        );
+                    }
                 }
                 self.restore_temps(mark);
             } else if kind == VarKind::Let {
@@ -968,6 +971,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_cur_env);
         self.body.local_set(saved_switch_env);
         self.push_scope(env_vars);
+        self.scopes.last_mut().unwrap().is_switch_scope = true;
         for (n, is_const, is_fn, _) in &lex {
             if self.scopes.last().unwrap().vars.contains_key(n) {
                 continue;

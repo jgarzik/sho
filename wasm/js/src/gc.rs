@@ -1888,7 +1888,7 @@ pub struct PropSlots {
 
 impl Clone for PropSlots {
     fn clone(&self) -> Self {
-        if self.heap_ptr == 0 {
+        if self.heap.is_empty() {
             Self {
                 heap_ptr: 0,
                 len: self.len,
@@ -1988,12 +1988,12 @@ impl PropSlots {
 
     #[inline]
     pub fn is_inline(&self) -> bool {
-        self.heap_ptr == 0
+        self.heap.is_empty()
     }
 
     #[inline]
     pub fn push(&mut self, val: JsValue) {
-        if self.heap_ptr == 0 {
+        if self.heap.is_empty() {
             let n = self.len as usize;
             if n < INLINE_PROP_SLOTS {
                 self.inline[n] = val;
@@ -2015,7 +2015,7 @@ impl PropSlots {
 
     #[inline]
     pub fn resize(&mut self, new_len: usize, fill: JsValue) {
-        if self.heap_ptr == 0 {
+        if self.heap.is_empty() {
             let cur = self.len as usize;
             if new_len <= INLINE_PROP_SLOTS {
                 if new_len > cur {
@@ -2054,7 +2054,7 @@ impl std::ops::Deref for PropSlots {
 
     #[inline]
     fn deref(&self) -> &[JsValue] {
-        if self.heap_ptr == 0 {
+        if self.heap.is_empty() {
             &self.inline[..self.len as usize]
         } else {
             self.heap.as_slice()
@@ -2065,7 +2065,7 @@ impl std::ops::Deref for PropSlots {
 impl std::ops::DerefMut for PropSlots {
     #[inline]
     fn deref_mut(&mut self) -> &mut [JsValue] {
-        if self.heap_ptr == 0 {
+        if self.heap.is_empty() {
             &mut self.inline[..self.len as usize]
         } else {
             self.heap.as_mut_slice()

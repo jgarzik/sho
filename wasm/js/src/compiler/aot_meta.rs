@@ -242,9 +242,9 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
         let export_idx = dec.u32()?;
         let fast_export_idx = dec.u32()?;
         let name = dec.str()?;
-        if export_idx >= num_exports
-            || (fast_export_idx != u32::MAX && fast_export_idx >= num_exports)
-        {
+        let fast_valid = (fast_export_idx == u32::MAX && fast_arity == 0xFF)
+            || (fast_export_idx != u32::MAX && fast_export_idx < num_exports && fast_arity <= 3);
+        if export_idx >= num_exports || !fast_valid {
             return None;
         }
         funcs.push(PendingFuncMeta {

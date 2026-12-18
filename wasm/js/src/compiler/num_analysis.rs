@@ -815,7 +815,12 @@ fn is_bounded_for_int(
         Expr::Number(n) => as_safe_i64_lit(*n).is_some_and(|v| (0..=MAX_LOOP_BOUND).contains(&v)),
         Expr::Ident(_) => ident_res
             .get(&(init as *const Expr as usize))
-            .is_some_and(|oid| bounded_small_ints.contains(oid) || const_ints.contains_key(oid)),
+            .is_some_and(|oid| {
+                bounded_small_ints.contains(oid)
+                    || const_ints
+                        .get(oid)
+                        .is_some_and(|v| (0..=MAX_LOOP_BOUND).contains(v))
+            }),
         Expr::Binary(BinOp::Add, l, r) => match (l.as_ref(), r.as_ref()) {
             (Expr::Ident(_), Expr::Number(n)) => {
                 ident_res
@@ -928,13 +933,39 @@ pub(super) fn infer_local_numeric_kinds(
                 &bounded_small_ints,
             ) {
                 kinds.insert(id, LocalNumKind::Int);
+                let small_init = match info.init {
+                    Some(Expr::Number(n)) => {
+                        as_safe_i64_lit(*n).is_some_and(|v| (0..=(1 << 24)).contains(&v))
+                    }
+                    Some(Expr::Ident(ident_name)) => {
+                        let _ = ident_name;
+                        let ptr = info.init.unwrap() as *const Expr as usize;
+                        collector.ident_res.get(&ptr).is_some_and(|oid| {
+                            bounded_small_ints.contains(oid)
+                                || const_ints
+                                    .get(oid)
+                                    .is_some_and(|v| (0..=(1 << 24)).contains(v))
+                        })
+                    }
+                    Some(Expr::Binary(BinOp::Add, l, r)) => match (l.as_ref(), r.as_ref()) {
+                        (Expr::Ident(_), Expr::Number(n)) => {
+                            collector
+                                .ident_res
+                                .get(&(l.as_ref() as *const Expr as usize))
+                                .is_some_and(|oid| bounded_small_ints.contains(oid))
+                                && as_safe_i64_lit(*n).is_some_and(|v| (0..=1024).contains(&v))
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
                 let small_bound = matches!(
                     info.for_header,
                     Some((Some(Expr::Binary(BinOp::Lt | BinOp::Le, _, r)), _))
                         if known_pos_bound(r, &collector.ident_res, &const_ints)
                             .is_some_and(|b| b <= (1 << 24))
                 );
-                if small_bound {
+                if small_init && small_bound {
                     bounded_small_ints.insert(id);
                 }
                 changed = true;

@@ -1119,7 +1119,8 @@ impl<'a> ModuleCompiler<'a> {
         b.if_void();
 
         // Fast register-ABI getter dispatch (`fast_arity == 0 && env_raw == u32::MAX`):
-        // zero ShadowStack push/pop and zero `call_depth` overhead for leaf getters.
+        // zero ShadowStack push/pop while still checking/bumping `rt.call_depth` so
+        // infinitely recursive leaf getters throw catchable `RangeError`.
         b.local_get(l_tmp);
         b.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FAST_ARITY);
         b.i32_eqz();
@@ -1128,14 +1129,29 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_const(-1);
         b.i32_eq();
         b.i32_and();
+        b.local_get(P_RT_H);
+        b.i32_load(2, crate::gc::RT_OFF_CALL_DEPTH);
+        b.local_tee(l_depth);
+        b.i32_const(crate::runtime::MAX_CALL_DEPTH as i32);
+        b.i32_lt_u();
+        b.i32_and();
         b.if_void();
+        b.local_get(P_RT_H);
+        b.local_get(l_depth);
+        b.i32_const(1);
+        b.i32_add();
+        b.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
         b.local_get(P_RT_H);
         b.i32_const(-1);
         b.local_get(P_OBJ_VAL);
         b.local_get(l_tmp);
         b.i32_load(2, crate::gc::OBJ_OFF_FN_FAST_TABLE_SLOT);
         b.call_indirect(self.fast_reg_types[0], 0);
-        b.local_tee(l_val);
+        b.local_set(l_val);
+        b.local_get(P_RT_H);
+        b.local_get(l_depth);
+        b.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
+        b.local_get(l_val);
         b.i64_const(V_EMPTY as i64);
         b.i64_eq();
         b.if_void();
@@ -2257,6 +2273,8 @@ struct ScopeFrame {
     vars: HashMap<String, VarStorage>,
     /// Statically resolved direct-call targets declared in this scope.
     direct_fns: HashMap<String, DirectFnInfo>,
+    /// True for a `switch` shared case scope (prevents cross-case `const` TDZ bypass).
+    is_switch_scope: bool,
     /// If this scope allocated a `JsEnv`, index into `env_stack` and saved outer env local/slot.
     env_idx: Option<usize>,
     saved_env_local: Option<u32>,
@@ -2364,6 +2382,8 @@ struct FuncCompiler<'a, 'b> {
     used_lazy_frame: bool,
     has_try: bool,
     fast_uses_this: bool,
+    fast_has_member_access: bool,
+    this_only_as_sole_member_recv: bool,
     l_ret_val: u32,
     l_saved_depth: u32,
 
@@ -2466,21 +2486,41 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             lazy_frame,
             has_try,
             fast_uses_this,
+            fast_has_member_access,
+            this_only_as_sole_member_recv,
         ) = if let Some((k, analysis)) = fast_reg {
             let can_lazy = captured_names.is_empty()
                 && !analysis.has_try
                 && !analysis.has_boxed_local_or_nested_fn;
+            let leaf = !analysis.has_calls;
+            let sole_this = leaf
+                && !analysis.has_loop
+                && analysis.member_access_count == 1
+                && analysis.this_ref_count == 1
+                && analysis.sole_member_obj_is_this;
             (
                 true,
                 3 + u32::from(k),
                 u32::from(k),
-                !analysis.has_calls,
+                leaf,
                 can_lazy,
                 analysis.has_try,
                 analysis.uses_this,
+                analysis.member_access_count > 0,
+                sole_this,
             )
         } else {
-            (false, JS_PARAM_COUNT, 0, false, false, true, false)
+            (
+                false,
+                JS_PARAM_COUNT,
+                0,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+            )
         };
         let mut body = FuncBody::new();
         let l_frame_base = body.add_local(param_count, WasmType::I32);
@@ -2523,6 +2563,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             used_lazy_frame: false,
             has_try,
             fast_uses_this,
+            fast_has_member_access,
+            this_only_as_sole_member_recv,
             l_ret_val,
             l_saved_depth,
             body,
@@ -3289,6 +3331,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.scopes.push(ScopeFrame {
                 vars: HashMap::default(),
                 direct_fns: HashMap::default(),
+                is_switch_scope: false,
                 env_idx: None,
                 saved_env_local: None,
                 saved_env_slot: None,
@@ -3350,6 +3393,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.scopes.push(ScopeFrame {
             vars,
             direct_fns: HashMap::default(),
+            is_switch_scope: false,
             env_idx: Some(env_idx),
             saved_env_local,
             saved_env_slot,
@@ -4464,7 +4508,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_var_init("$this", tmp)?;
             self.uses_captured_this = true;
             if !self.is_script && !self.is_direct_eval && !self.is_suspendable() {
-                let loc = self.body.add_local(JS_PARAM_COUNT, WasmType::I32);
+                let loc = self.add_i32_local();
                 self.body.local_get(self.l_cur_env);
                 self.body.local_set(loc);
                 func_this_env_local = Some(loc);
@@ -4671,9 +4715,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_var_init(name, tmp)?;
                 }
             }
-            if self.lazy_frame && !self.is_leaf {
+            if self.lazy_frame && (!self.is_leaf || self.fast_has_member_access) {
                 let mut any_check = false;
-                if self.fast_uses_this {
+                if self.fast_uses_this && !self.this_only_as_sole_member_recv {
                     self.body.local_get(P_FAST_THIS);
                     self.body.i64_const(V_TAG_BASE as i64);
                     self.body.i64_sub();
@@ -4735,6 +4779,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             for p in params {
                 let mut pn = Vec::new();
                 collect_pattern_names(p, &mut pn);
+                param_names_all.extend(pn);
+            }
+            if let Some(r) = rest {
+                let mut pn = Vec::new();
+                collect_pattern_names(r, &mut pn);
                 param_names_all.extend(pn);
             }
             let mut name_counts: HashMap<&str, usize> = HashMap::default();

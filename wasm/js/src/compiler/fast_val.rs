@@ -2776,6 +2776,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(TAG_OBJECT as i32);
         self.body.i32_eq();
         self.body.if_void();
+        self.wasm_depth += 1;
 
         // 2. `obj_ptr`.
         self.body.local_get(P_RT);
@@ -2846,6 +2847,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         self.body.end();
+        self.wasm_depth -= 1;
 
         // 5. Cold miss path.
         let mark = self.save_temps();

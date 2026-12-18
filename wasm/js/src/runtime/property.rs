@@ -959,6 +959,10 @@ impl Runtime {
                 }
                 return Ok(false);
             }
+            self.note_obj_mutated(recv_ref, Some(key));
+            if self.heap.get_object(recv_ref).is_proto {
+                self.bump_proto_epoch();
+            }
             self.heap.get_object_mut(recv_ref).slots[prop.slot as usize] = new_val;
             return Ok(true);
         }
@@ -1007,7 +1011,13 @@ impl Runtime {
                 }
                 let p = self.heap.get_object(p_ref);
                 if p.has_index_props
-                    || matches!(p.kind, ObjectKind::Proxy(_) | ObjectKind::HostObject(_))
+                    || matches!(
+                        p.kind,
+                        ObjectKind::Proxy(_)
+                            | ObjectKind::HostObject(_)
+                            | ObjectKind::Array(_)
+                            | ObjectKind::BoxedPrimitive(_)
+                    )
                 {
                     has_indexed_proto = true;
                     break;
@@ -1034,13 +1044,31 @@ impl Runtime {
                         }
                         return Ok(ok);
                     }
-                    let (found, next_proto) = {
+                    let (readonly_exotic, found, next_proto) = {
                         let p = self.heap.get_object(p_ref);
+                        let readonly_exotic = match &p.kind {
+                            ObjectKind::Array(elems) => {
+                                p.frozen_elements && idx < elems.len() && !elems[idx].is_empty()
+                            }
+                            ObjectKind::BoxedPrimitive(v) => v
+                                .as_string_ref()
+                                .is_some_and(|sr| idx < self.heap.get_string(sr).utf16_len()),
+                            _ => false,
+                        };
                         let found = p
                             .lookup_prop(&self.shapes, key)
                             .map(|prop| (prop.attrs, p.slots[prop.slot as usize]));
-                        (found, p.proto())
+                        (readonly_exotic, found, p.proto())
                     };
+                    if readonly_exotic {
+                        if strict {
+                            self.throw_type_error(&format!(
+                                "Cannot assign to read only property '{idx}'"
+                            ));
+                            return Err(JsThrow);
+                        }
+                        return Ok(false);
+                    }
                     if let Some((attrs, slot)) = found {
                         if slot.as_accessor_ref().is_none() {
                             if !attrs.writable() {

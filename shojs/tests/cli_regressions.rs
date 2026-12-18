@@ -3154,3 +3154,129 @@ console.log('T5H_FAST_REG_CALL_OK');
         "T5H_FAST_REG_CALL_OK\n"
     );
 }
+
+#[test]
+fn track5_fresh_eyes_review_10_findings_regressions() {
+    let dir = TempDir::new("shojs_t5rev");
+    let script = dir.path().join("t5rev.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert');
+
+// Finding 1: negative / +-2^48 const loop initializers must not underflow Int50 or wrap i*i.
+function testNegConstLoopStep() {
+  const NEG = -281474976710656; // -2^48
+  let out = 0;
+  for (let i = NEG; i < NEG + 2; i++) {
+    for (let j = 0; j < 10; j += i) {
+      if (j < -562949953421312) {
+        out = j;
+        break;
+      }
+    }
+  }
+  return out;
+}
+assert.strictEqual(testNegConstLoopStep(), -844424930131965);
+
+function testNegConstSquareInit() {
+  const NEG = -281474976710656;
+  for (let i = NEG; i < NEG + 1; i++) {
+    for (let j = i * i; j < 10; j++) {
+      return j; // must never execute
+    }
+  }
+  return 'SAFE';
+}
+assert.strictEqual(testNegConstSquareInit(), 'SAFE');
+
+// Finding 2: leaf lazy-frame GC rooting across compiled prototype getters (params and `this`).
+class GcGetter {
+  constructor(y) { this.y = y; }
+  get trigger() {
+    for (let i = 0; i < 4000; i++) ({ k: i, s: 'gc_' + i });
+    return 1;
+  }
+  get chained() {
+    return this.trigger + this.y;
+  }
+}
+function leafWithFreshArg(c, fresh) {
+  return c.trigger + fresh.val;
+}
+const gInst = new GcGetter(10);
+assert.strictEqual(leafWithFreshArg(gInst, { val: 1 }), 2);
+for (let i = 0; i < 8; i++) {
+  assert.strictEqual(leafWithFreshArg(gInst, { val: 40 + i }), 41 + i);
+  assert.strictEqual((new GcGetter(100 + i)).chained, 101 + i);
+}
+
+// Finding 3: infinitely recursive leaf getter throws catchable RangeError (no native stack trap).
+class InfGetter {
+  get a() { return this.a; }
+}
+assert.throws(() => (new InfGetter()).a, RangeError);
+
+// Finding 5: `const f = () => ...` inside switch preserves TDZ across cases.
+function switchConstFnTdz(k) {
+  switch (k) {
+    case 1:
+      const f = () => 42;
+      return f();
+    case 2:
+      return f();
+  }
+}
+assert.strictEqual(switchConstFnTdz(1), 42);
+assert.throws(() => switchConstFnTdz(2), ReferenceError);
+
+// Finding 6: Reflect.set invalidates Math, Array.prototype, and String.prototype fast guards.
+function callSqrt(x) { return Math.sqrt(x); }
+assert.strictEqual(callSqrt(9), 3);
+const origSqrt = Math.sqrt;
+Reflect.set({}, 'sqrt', () => 999, Math);
+assert.strictEqual(callSqrt(9), 999);
+Reflect.set({}, 'sqrt', origSqrt, Math);
+
+const origPush = Array.prototype.push;
+const rArr = [1];
+assert.strictEqual(rArr.push(2), 2);
+Reflect.set({}, 'push', () => 888, Array.prototype);
+assert.strictEqual(rArr.push(3), 888);
+Reflect.set({}, 'push', origPush, Array.prototype);
+
+const origCharCode = String.prototype.charCodeAt;
+assert.strictEqual('abc'.charCodeAt(0), 97);
+Reflect.set({}, 'charCodeAt', () => 777, String.prototype);
+assert.strictEqual('abc'.charCodeAt(0), 777);
+Reflect.set({}, 'charCodeAt', origCharCode, String.prototype);
+
+// Finding 7: set_array_element respects frozen Array and boxed String prototypes.
+const frozenProto = Object.freeze([10, 20]);
+const arrFromFrozen = [];
+Object.setPrototypeOf(arrFromFrozen, frozenProto);
+assert.throws(() => { arrFromFrozen[0] = 99; }, TypeError);
+assert.strictEqual(arrFromFrozen[0], 10);
+
+const strProto = new String('abc');
+const arrFromStr = [];
+Object.setPrototypeOf(arrFromStr, strProto);
+assert.throws(() => { arrFromStr[0] = 'z'; }, TypeError);
+assert.strictEqual(arrFromStr[0], 'a');
+
+console.log('T5_REVIEW_10_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5_fresh_eyes_review_10_findings_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5_REVIEW_10_OK\n");
+}

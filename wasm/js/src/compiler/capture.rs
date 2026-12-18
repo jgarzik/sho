@@ -1101,8 +1101,12 @@ pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct FastFuncAnalysis {
     pub uses_this: bool,
+    pub this_ref_count: u32,
     pub uses_new_target_or_super: bool,
     pub has_calls: bool,
+    pub has_loop: bool,
+    pub member_access_count: u32,
+    pub sole_member_obj_is_this: bool,
     pub has_try: bool,
     pub has_boxed_local_or_nested_fn: bool,
 }
@@ -1159,6 +1163,9 @@ fn analyze_fast_stmt(
             }
         }
         Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            if !in_arrow {
+                out.has_loop = true;
+            }
             analyze_fast_expr(test, unboxed_locals, in_arrow, out);
             analyze_fast_stmt(body, unboxed_locals, in_arrow, out);
         }
@@ -1168,6 +1175,9 @@ fn analyze_fast_stmt(
             update,
             body,
         } => {
+            if !in_arrow {
+                out.has_loop = true;
+            }
             if let Some(init) = init {
                 match init.as_ref() {
                     ForInit::Var(_, decls) => {
@@ -1345,6 +1355,10 @@ fn analyze_fast_target(
     match target {
         AssignTarget::Ident(_) => {}
         AssignTarget::Member { obj, prop } => {
+            if !in_arrow {
+                out.member_access_count = out.member_access_count.saturating_add(1);
+                out.sole_member_obj_is_this = false;
+            }
             analyze_fast_expr(obj, unboxed_locals, in_arrow, out);
             if let MemberProp::Computed(e) = prop {
                 analyze_fast_expr(e, unboxed_locals, in_arrow, out);
@@ -1369,7 +1383,10 @@ fn analyze_fast_expr(
         | Expr::RegExp { .. }
         | Expr::ImportMeta
         | Expr::Ident(_) => {}
-        Expr::This => out.uses_this = true,
+        Expr::This => {
+            out.uses_this = true;
+            out.this_ref_count = out.this_ref_count.saturating_add(1);
+        }
         Expr::NewTarget => out.uses_new_target_or_super = true,
         Expr::SuperCall(args) => {
             out.uses_new_target_or_super = true;
@@ -1504,6 +1521,12 @@ fn analyze_fast_expr(
             }
         }
         Expr::Member { obj, prop, .. } => {
+            if !in_arrow {
+                out.member_access_count = out.member_access_count.saturating_add(1);
+                out.sole_member_obj_is_this = out.member_access_count == 1
+                    && matches!(obj.as_ref(), Expr::This)
+                    && matches!(prop, MemberProp::Named(_));
+            }
             analyze_fast_expr(obj, unboxed_locals, in_arrow, out);
             if let MemberProp::Computed(e) = prop {
                 analyze_fast_expr(e, unboxed_locals, in_arrow, out);
