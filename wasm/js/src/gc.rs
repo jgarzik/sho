@@ -1480,17 +1480,207 @@ pub struct PrivateStorage {
     pub fields: Vec<(GcRef, JsValue)>,
 }
 
+/// Owned `#[repr(C)]` dense JS array backing buffer with guaranteed `(ptr, len, cap)`
+/// field layout so inline compiled JS-to-WASM element GET/SET and `.length` fast paths
+/// can load `ptr` (+0) and `len` (+4 on `wasm32`) directly without relying on `Vec`'s
+/// unspecified `#[repr(Rust)]` field ordering.
+#[repr(C)]
+pub struct JsArray {
+    ptr: *mut JsValue,
+    len: usize,
+    cap: usize,
+}
+
+// SAFETY: `JsArray` owns its heap allocation exclusively, identical to `Vec<JsValue>`.
+unsafe impl Send for JsArray {}
+unsafe impl Sync for JsArray {}
+
+struct JsArrayMutGuard<'a> {
+    arr: &'a mut JsArray,
+    vec: std::mem::ManuallyDrop<Vec<JsValue>>,
+}
+
+impl<'a> Drop for JsArrayMutGuard<'a> {
+    #[inline]
+    fn drop(&mut self) {
+        self.arr.ptr = self.vec.as_mut_ptr();
+        self.arr.len = self.vec.len();
+        self.arr.cap = self.vec.capacity();
+    }
+}
+
+impl JsArray {
+    #[inline]
+    pub fn new() -> Self {
+        Self::from(Vec::new())
+    }
+
+    #[inline]
+    pub fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<JsValue>) -> R) -> R {
+        // SAFETY: `(self.ptr, self.len, self.cap)` always came from a live `Vec<JsValue>`.
+        let vec = unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) };
+        self.ptr = std::ptr::NonNull::dangling().as_ptr();
+        self.len = 0;
+        self.cap = 0;
+        let mut guard = JsArrayMutGuard {
+            arr: self,
+            vec: std::mem::ManuallyDrop::new(vec),
+        };
+        f(&mut guard.vec)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[JsValue] {
+        // SAFETY: `self.ptr` is valid for `self.len` initialized `JsValue` elements
+        // (and non-null dangling when `len == 0`).
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [JsValue] {
+        // SAFETY: `self.ptr` is exclusively owned and valid for `self.len` elements.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    #[inline]
+    pub fn push(&mut self, val: JsValue) {
+        self.with_vec_mut(|v| v.push(val));
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<JsValue> {
+        self.with_vec_mut(Vec::pop)
+    }
+
+    #[inline]
+    pub fn resize(&mut self, new_len: usize, fill: JsValue) {
+        self.with_vec_mut(|v| v.resize(new_len, fill));
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        self.with_vec_mut(|v| v.truncate(new_len));
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.with_vec_mut(Vec::clear);
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.with_vec_mut(|v| v.reserve(additional));
+    }
+
+    #[inline]
+    pub fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.with_vec_mut(|v| v.try_reserve(additional))
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, other: &[JsValue]) {
+        self.with_vec_mut(|v| v.extend_from_slice(other));
+    }
+
+    #[inline]
+    pub fn insert(&mut self, index: usize, val: JsValue) {
+        self.with_vec_mut(|v| v.insert(index, val));
+    }
+
+    #[inline]
+    pub fn remove(&mut self, index: usize) -> JsValue {
+        self.with_vec_mut(|v| v.remove(index))
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+}
+
+impl Default for JsArray {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl From<Vec<JsValue>> for JsArray {
+    #[inline]
+    fn from(vec: Vec<JsValue>) -> Self {
+        let mut vec = std::mem::ManuallyDrop::new(vec);
+        Self {
+            ptr: vec.as_mut_ptr(),
+            len: vec.len(),
+            cap: vec.capacity(),
+        }
+    }
+}
+
+impl Clone for JsArray {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::from(self.as_slice().to_vec())
+    }
+}
+
+impl std::fmt::Debug for JsArray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl Drop for JsArray {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `(self.ptr, self.len, self.cap)` always came from a live `Vec<JsValue>`.
+        unsafe {
+            drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+        }
+    }
+}
+
+impl std::ops::Deref for JsArray {
+    type Target = [JsValue];
+
+    #[inline]
+    fn deref(&self) -> &[JsValue] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for JsArray {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [JsValue] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a JsArray {
+    type Item = &'a JsValue;
+    type IntoIter = std::slice::Iter<'a, JsValue>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 ///
 /// Cold payloads are boxed so `ObjectKind` stays compact (<= 40 bytes), keeping
 /// ordinary objects, arrays, and functions dense in [`Heap`]'s object arena.
-/// `#[repr(u8)]` guarantees tag byte `0` at offset 0 iff `ObjectKind::Ordinary`,
-/// enabling inline WASM monomorphic property IC checks with a single byte load.
-#[repr(u8)]
+/// `#[repr(C, u8)]` guarantees tag byte `0` for `Ordinary` and `1` for `Array`
+/// at offset 0, with the `JsArray` payload at offset `align_of::<ObjectKind>()`,
+/// enabling inline WASM property IC and dense array fast paths.
+#[repr(C, u8)]
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
     Ordinary = 0,
-    Array(Vec<JsValue>),
+    Array(JsArray) = 1,
     Function(JsFunction),
     Error {
         name: SymId,
@@ -1553,15 +1743,21 @@ const _: () = {
 };
 
 /// Compile-time `wasm32` layout constants shared with compiled JS-to-WASM
-/// inline monomorphic property IC fast paths (verified below by `const assert!`).
+/// inline monomorphic property IC, dense array, and `Math` fast paths
+/// (verified below by `const assert!`).
 pub const RT_OFF_IC_TABLE_PTR: u32 = 12;
-pub const RT_OFF_OBJECTS_PTR: u32 = 16;
+pub const RT_OFF_FAST_MATH_VALID: u32 = 16;
+pub const RT_OFF_OBJECTS_PTR: u32 = 24;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;
+pub const OBJ_OFF_FROZEN_ELEMENTS: u32 = 7;
 pub const OBJ_OFF_SLOTS_HEAP_PTR: u32 = 8;
 pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
 pub const OBJ_OFF_KIND_TAG: u32 = 64;
+pub const OBJ_KIND_ARRAY: u32 = 1;
+pub const OBJ_OFF_ARRAY_PTR: u32 = 72;
+pub const OBJ_OFF_ARRAY_LEN: u32 = 76;
 
 /// Maximum own property slots stored inline inside [`JsObject`] without a
 /// separate heap allocation. Covers small object literals (`{ a, b, c }`,
@@ -1806,9 +2002,10 @@ pub struct JsObject {
 
 #[cfg(target_arch = "wasm32")]
 const _: () = {
-    use std::mem::{offset_of, size_of};
+    use std::mem::{align_of, offset_of, size_of};
     assert!(offset_of!(JsObject, shape) == OBJ_OFF_SHAPE as usize);
     assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_IS_PROTO as usize);
+    assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FROZEN_ELEMENTS as usize);
     assert!(
         offset_of!(JsObject, slots) + offset_of!(PropSlots, heap_ptr)
             == OBJ_OFF_SLOTS_HEAP_PTR as usize
@@ -1818,6 +2015,15 @@ const _: () = {
             == OBJ_OFF_SLOTS_INLINE as usize
     );
     assert!(offset_of!(JsObject, kind) == OBJ_OFF_KIND_TAG as usize);
+    // For `#[repr(C, u8)]`, the payload union starts at `align_of::<ObjectKind>()`.
+    assert!(align_of::<ObjectKind>() == 8);
+    assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_ARRAY_PTR as usize);
+    assert!(offset_of!(JsArray, ptr) == 0);
+    assert!(offset_of!(JsArray, len) == 4);
+    assert!(
+        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, len)
+            == OBJ_OFF_ARRAY_LEN as usize
+    );
     assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));
     assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));
     assert!(offset_of!(Heap, objects) == 0);
@@ -1851,7 +2057,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             slots: PropSlots::new(),
-            kind: ObjectKind::Array(elems),
+            kind: ObjectKind::Array(JsArray::from(elems)),
             proto,
             dict: None,
             private_slots: None,
@@ -3335,5 +3541,43 @@ mod tests {
         assert_eq!(r[0].as_number(), Some(9.0));
         assert!(r[3].is_empty());
         assert!(r[5].is_undefined());
+    }
+
+    #[test]
+    fn js_array_repr_c_and_mutations() {
+        let mut a = JsArray::new();
+        assert!(a.is_empty());
+        a.push(JsValue::from_number(10.0));
+        a.push(JsValue::from_number(20.0));
+        a.extend_from_slice(&[JsValue::from_number(30.0), JsValue::from_number(40.0)]);
+        assert_eq!(a.len(), 4);
+        assert_eq!(a[2].as_number(), Some(30.0));
+        assert_eq!(a.pop().and_then(JsValue::as_number), Some(40.0));
+        a.insert(1, JsValue::from_number(15.0));
+        assert_eq!(a[1].as_number(), Some(15.0));
+        assert_eq!(a.remove(1).as_number(), Some(15.0));
+        let b = a.clone();
+        assert_ne!(a.ptr, b.ptr);
+        assert_eq!(b.len(), 3);
+        a.resize(5, JsValue::EMPTY);
+        assert_eq!(a.len(), 5);
+        assert!(a[4].is_empty());
+        a.truncate(2);
+        assert_eq!(a.len(), 2);
+        a.clear();
+        assert!(a.is_empty());
+
+        // Verify `#[repr(C, u8)] ObjectKind::Array` byte offset matches payload union alignment.
+        let obj = JsObject::new_array(None, vec![JsValue::from_number(7.0)]);
+        let base = (&raw const obj).cast::<u8>() as usize;
+        let kind_off = (&raw const obj.kind).cast::<u8>() as usize - base;
+        if let ObjectKind::Array(ref arr) = obj.kind {
+            let ptr_off = (&raw const arr.ptr).cast::<u8>() as usize - base;
+            let len_off = (&raw const arr.len).cast::<u8>() as usize - base;
+            assert_eq!(ptr_off, kind_off + std::mem::align_of::<ObjectKind>());
+            assert_eq!(len_off, ptr_off + std::mem::size_of::<*mut JsValue>());
+        } else {
+            panic!("expected ObjectKind::Array");
+        }
     }
 }

@@ -20,6 +20,13 @@ pub const UNOP_BIT_NOT: u32 = 3;
 pub const UNOP_TYPEOF: u32 = 4;
 pub const UNOP_VOID: u32 = 5;
 
+/// Shared intrinsic unary `Math.*` operator tags between `compiler` and `abi.rs`.
+pub const MATH_UNOP_SQRT: u32 = 0;
+pub const MATH_UNOP_ABS: u32 = 1;
+pub const MATH_UNOP_FLOOR: u32 = 2;
+pub const MATH_UNOP_CEIL: u32 = 3;
+pub const MATH_UNOP_TRUNC: u32 = 4;
+
 /// Shared binary operator tags between `compiler.rs` and `abi.rs`.
 pub const BINOP_ADD: u32 = 0;
 pub const BINOP_SUB: u32 = 1;
@@ -331,7 +338,7 @@ pub extern "C" fn js_rt_direct_eval(
         let args: Vec<JsValue> = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems.clone()
+            elems.to_vec()
         } else {
             Vec::new()
         };
@@ -960,7 +967,7 @@ pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
         if let Some(r) = arr.as_object_ref()
             && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
         {
-            elems.push(JsValue::UNDEFINED);
+            elems.push(JsValue::EMPTY);
         }
     });
 }
@@ -1513,6 +1520,28 @@ pub extern "C" fn js_rt_set_prop(
             rt.set_property_sym(obj, SymId(sym), val, strict != 0)
                 .map(|_| ()),
         )
+    })
+}
+
+/// Cold fallback for inline intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)`
+/// when `arg` is non-numeric (e.g. string, object with `valueOf`, or `Symbol`).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_math_unary(rt_ptr: u32, op: u32, arg_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let arg = rt.shadow.get(arg_slot as usize);
+        let Ok(n) = rt.to_number(arg) else {
+            return 1;
+        };
+        let out = match op {
+            MATH_UNOP_SQRT => n.sqrt(),
+            MATH_UNOP_ABS => n.abs(),
+            MATH_UNOP_FLOOR => n.floor(),
+            MATH_UNOP_CEIL => n.ceil(),
+            MATH_UNOP_TRUNC => n.trunc(),
+            _ => f64::NAN,
+        };
+        rt.shadow.set(dst as usize, JsValue::from_number(out));
+        0
     })
 }
 
@@ -2545,7 +2574,7 @@ pub extern "C" fn js_rt_object_rest(
         if let Some(er) = excl.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(er).kind
         {
-            let elems_copy = elems.clone();
+            let elems_copy = elems.to_vec();
             for e in elems_copy {
                 if let Ok(sym) = rt.to_property_key(e) {
                     excluded_syms.push(sym);
@@ -2668,7 +2697,7 @@ pub extern "C" fn js_rt_call_spread(
         let args = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems.clone()
+            elems.to_vec()
         } else {
             Vec::new()
         };
@@ -2738,7 +2767,7 @@ pub extern "C" fn js_rt_super_call_spread(
         let args = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems.clone()
+            elems.to_vec()
         } else {
             Vec::new()
         };
@@ -2806,7 +2835,7 @@ pub extern "C" fn js_rt_construct_spread(
         let args = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems.clone()
+            elems.to_vec()
         } else {
             Vec::new()
         };

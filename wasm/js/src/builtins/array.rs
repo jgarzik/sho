@@ -441,9 +441,10 @@ pub(super) fn call_array_native(
                             return Err(JsThrow);
                         }
                         if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                            let removed: Vec<JsValue> = elems
-                                .splice(start..start + del_count, inserts.iter().copied())
-                                .collect();
+                            let removed: Vec<JsValue> = elems.with_vec_mut(|v| {
+                                v.splice(start..start + del_count, inserts.iter().copied())
+                                    .collect()
+                            });
                             return Ok(rt.alloc_array(removed));
                         }
                     }

@@ -321,8 +321,28 @@ impl FuncBody {
         self.op(0x66);
     }
 
+    pub fn f64_abs(&mut self) {
+        self.op(0x99);
+    }
+
     pub fn f64_neg(&mut self) {
         self.op(0x9A);
+    }
+
+    pub fn f64_ceil(&mut self) {
+        self.op(0x9B);
+    }
+
+    pub fn f64_floor(&mut self) {
+        self.op(0x9C);
+    }
+
+    pub fn f64_trunc(&mut self) {
+        self.op(0x9D);
+    }
+
+    pub fn f64_sqrt(&mut self) {
+        self.op(0x9F);
     }
 
     pub fn f64_add(&mut self) {
@@ -344,6 +364,10 @@ impl FuncBody {
 
     pub fn i64_rem_s(&mut self) {
         self.op(0x81);
+    }
+
+    pub fn i64_reinterpret_f64(&mut self) {
+        self.op(0xBD);
     }
 
     pub fn f64_reinterpret_i64(&mut self) {

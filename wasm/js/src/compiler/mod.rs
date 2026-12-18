@@ -833,6 +833,9 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     fn intern_sym(&mut self, name: &str) -> SymRef {
+        if name == "length" {
+            return SymRef::Direct(crate::intern::SYM_LENGTH.0);
+        }
         if let Some(rt) = self.rt.as_mut() {
             SymRef::Direct(rt.interner.intern(name).0)
         } else {
@@ -2284,9 +2287,28 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
         self.body.i32_shl();
         self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 2b. Fast inline `Array.length` when property key is statically `"length"`.
+        if matches!(sym, SymRef::Direct(id) if id == crate::intern::SYM_LENGTH.0) {
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+            self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
+            self.body.i64_extend_i32_u();
+            self.body.i64_const(V_INT_BIAS as i64);
+            self.body.i64_add();
+            self.body.i64_store(3, dst_slot * 8);
+            self.body.br(2);
+            self.body.end();
+        }
 
         // 3. `obj.shape == mono_ic[ic].shape && obj.kind_tag == 0 (Ordinary)`.
+        self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.local_get(self.l_ic_base);
         self.body.i32_load(2, ic_off);
@@ -2431,6 +2453,177 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
         self.emit_abs_slot(val_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+    }
+
+    /// Emits an inline dense-array element GET fast path directly in WASM for
+    /// non-negative `Int50` indices (`0 <= i < arr.len`) on non-hole elements,
+    /// falling back to `js_rt_get_elem` on non-arrays, holes, or out-of-bounds.
+    pub(super) fn emit_get_elem_fast(&mut self, obj_slot: u32, key_slot: u32, dst_slot: u32) {
+        let f = self.mc.import_fn("js_rt_get_elem", 4, true);
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        // 1. `key >=u V_INT_BIAS` (non-negative Int50) && `hi32(obj) == TAG_OBJECT`.
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, key_slot * 8);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_ge_u();
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, obj_slot * 8 + 4);
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.if_void();
+
+        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + (lo32 << OBJ_SLOT_SHIFT)`.
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, obj_slot * 8);
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        // 3. `obj.kind_tag == OBJ_KIND_ARRAY && (key - V_INT_BIAS) <u (arr.len as u64)`.
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_sub();
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
+        self.body.i64_extend_i32_u();
+        self.body.i64_lt_u();
+        self.body.i32_and();
+        self.body.if_void();
+
+        // 4. Load element and check `!= V_EMPTY` (non-hole).
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.i64_load(3, 0);
+        self.body.local_tee(self.l_tmp_i64_b);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.if_void();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_tmp_i64_b);
+        self.body.i64_store(3, dst_slot * 8);
+        self.body.br(3);
+        self.body.end();
+
+        self.body.end();
+        self.body.end();
+
+        // 5. Cold fallback.
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(obj_slot);
+        self.emit_abs_slot(key_slot);
+        self.emit_abs_slot(dst_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+    }
+
+    /// Emits an inline dense-array element SET fast path directly in WASM for
+    /// non-negative `Int50` indices (`0 <= i < arr.len`) overwriting an existing
+    /// non-hole element on a non-frozen, non-prototype array.
+    pub(super) fn emit_set_elem_fast(&mut self, obj_slot: u32, key_slot: u32, val_slot: u32) {
+        let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        // 1. `key >=u V_INT_BIAS` (non-negative Int50) && `hi32(obj) == TAG_OBJECT`.
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, key_slot * 8);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_ge_u();
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, obj_slot * 8 + 4);
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.if_void();
+
+        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + (lo32 << OBJ_SLOT_SHIFT)`.
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, obj_slot * 8);
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        // 3. `kind_tag == ARRAY && (is_proto | frozen_elements) == 0 && idx <u arr.len`.
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_IS_PROTO);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FROZEN_ELEMENTS);
+        self.body.i32_or();
+        self.body.i32_eqz();
+        self.body.i32_and();
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_sub();
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
+        self.body.i64_extend_i32_u();
+        self.body.i64_lt_u();
+        self.body.i32_and();
+        self.body.if_void();
+
+        // 4. Compute element address and store iff existing slot `!= V_EMPTY`.
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_b);
+        self.body.i64_load(3, 0);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.if_void();
+        self.body.local_get(self.l_tmp_i32_b);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, val_slot * 8);
+        self.body.i64_store(3, 0);
+        self.body.br(3);
+        self.body.end();
+
+        self.body.end();
+        self.body.end();
+
+        // 5. Cold fallback.
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(obj_slot);
+        self.emit_abs_slot(key_slot);
+        self.emit_abs_slot(val_slot);
+        self.body.i32_const(i32::from(self.is_strict));
         self.body.call(f);
         self.emit_check_throw();
 

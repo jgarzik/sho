@@ -668,6 +668,13 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         JsValue::from_object(math),
         PropertyAttrs::METHOD_DEFAULT,
     );
+    rt.intrinsics.math_obj = math;
+    // Mark `Math` and `globalThis` as `is_proto` so inline SET ICs cannot bypass
+    // `set_property_sym` -> `note_obj_mutated` invalidation of `fast_math_valid`.
+    rt.heap.get_object_mut(math).is_proto = true;
+    rt.heap.get_object_mut(global).is_proto = true;
+    rt.math_intact = true;
+    rt.fast_math_valid = 1;
 
     // `JSON`
     let json_obj = rt.alloc_object_with_proto(Some(obj_proto));
@@ -2119,7 +2126,7 @@ pub(super) fn extract_array_elems(rt: &Runtime, val: JsValue) -> Vec<JsValue> {
     if let Some(r) = val.as_object_ref()
         && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
     {
-        return elems.clone();
+        return elems.to_vec();
     }
     Vec::new()
 }

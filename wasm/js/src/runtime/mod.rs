@@ -348,6 +348,7 @@ pub struct Intrinsics {
     pub regexp_string_iterator_proto: GcRef,
     pub array_proto_values: GcRef,
     pub eval_fn: GcRef,
+    pub math_obj: GcRef,
     pub shadow_realm_proto: GcRef,
     pub wasm_compile_error_proto: GcRef,
     pub wasm_link_error_proto: GcRef,
@@ -436,6 +437,7 @@ impl Intrinsics {
             self.regexp_string_iterator_proto,
             self.array_proto_values,
             self.eval_fn,
+            self.math_obj,
             self.shadow_realm_proto,
             self.wasm_compile_error_proto,
             self.wasm_link_error_proto,
@@ -480,8 +482,16 @@ pub struct Runtime {
     /// (`RT_OFF_IC_TABLE_PTR`), allowing compiled JS prologues to load their
     /// script's `mono_ics` base address in two instructions.
     pub fast_ic_ptrs: u32,
-    /// Kept at offset 16 (`RT_OFF_OBJECTS_PTR`) with `objects.fast_ptr` at +0
-    /// so inline monomorphic property ICs index `JsObject` slots directly.
+    /// Non-zero while `globalThis.Math` and all intrinsic `Math.*` methods
+    /// remain unmutated (offset 16 = `RT_OFF_FAST_MATH_VALID` on `wasm32`).
+    pub fast_math_valid: u32,
+    /// Permanently cleared if `intrinsics.math_obj` or main `globalThis.Math`
+    /// is ever mutated, so temporary `vm.runInContext` global swaps know whether
+    /// `fast_math_valid` is still safe to re-enable on exit.
+    pub math_intact: bool,
+    /// Kept at offset 24 (`RT_OFF_OBJECTS_PTR`) with `objects.fast_ptr` at +0
+    /// so inline monomorphic property ICs and array fast paths index `JsObject`
+    /// slots directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
     pub interner: Interner,
@@ -629,6 +639,7 @@ const _: () = {
 const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(Runtime, fast_ic_ptrs) == crate::gc::RT_OFF_IC_TABLE_PTR as usize);
+    assert!(offset_of!(Runtime, fast_math_valid) == crate::gc::RT_OFF_FAST_MATH_VALID as usize);
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
     assert!(std::mem::size_of::<MonoIc>() == 8);
     assert!(offset_of!(MonoIc, shape) == 0);
@@ -927,6 +938,7 @@ impl Runtime {
             regexp_string_iterator_proto,
             array_proto_values: object_proto,
             eval_fn: object_proto,
+            math_obj: object_proto,
             shadow_realm_proto,
             wasm_compile_error_proto,
             wasm_link_error_proto,
@@ -967,6 +979,8 @@ impl Runtime {
         let mut rt = Self {
             shadow,
             fast_ic_ptrs: 0,
+            fast_math_valid: 0,
+            math_intact: false,
             heap,
             shapes,
             interner,
@@ -1752,10 +1766,24 @@ impl Runtime {
         }
     }
 
+    /// Clears `fast_math_valid` whenever `Math` or `globalThis.Math` (or their
+    /// prototype chain) is mutated, deleted, or redefined.
+    #[inline]
+    pub fn note_obj_mutated(&mut self, obj_ref: GcRef, key: Option<SymId>) {
+        if self.math_intact
+            && (obj_ref == self.intrinsics.math_obj
+                || (obj_ref == self.global_obj && key.is_none_or(|k| k == crate::intern::SYM_MATH)))
+        {
+            self.fast_math_valid = 0;
+            self.math_intact = false;
+        }
+    }
+
     /// Updates `obj_ref`'s prototype pointer, marks `proto` as a prototype, and
     /// bumps `proto_epoch` so cached prototype ICs never observe stale chains.
     #[inline]
     pub fn set_object_proto(&mut self, obj_ref: GcRef, proto: Option<GcRef>) {
+        self.note_obj_mutated(obj_ref, None);
         if let Some(p) = proto {
             self.heap.get_object_mut(p).is_proto = true;
         }

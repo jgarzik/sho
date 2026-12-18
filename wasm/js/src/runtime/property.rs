@@ -28,6 +28,7 @@ impl Runtime {
         val: JsValue,
         attrs: PropertyAttrs,
     ) {
+        self.note_obj_mutated(obj_ref, Some(key));
         let is_index = self
             .interner
             .try_get(key)
@@ -103,6 +104,7 @@ impl Runtime {
         setter: JsValue,
         attrs: PropertyAttrs,
     ) {
+        self.note_obj_mutated(obj_ref, Some(key));
         let is_index = self
             .interner
             .try_get(key)
@@ -761,6 +763,7 @@ impl Runtime {
                     return Ok(false);
                 }
                 if same_receiver {
+                    self.note_obj_mutated(obj_ref, Some(key));
                     let is_proto = self.heap.get_object(obj_ref).is_proto;
                     self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] = new_val;
                     if is_proto {
@@ -1141,6 +1144,7 @@ impl Runtime {
             }
             return Ok(false);
         }
+        self.note_obj_mutated(obj_ref, Some(key));
         let is_proto = self.heap.get_object(obj_ref).is_proto;
         let obj = self.heap.get_object_mut(obj_ref);
         let deleted_slot = obj.to_dict_mode(&self.shapes).delete(key);
@@ -2528,6 +2532,10 @@ impl Runtime {
     // -----------------------------------------------------------------------
 
     pub fn define_global_lex(&mut self, name: SymId, val: JsValue, is_const: bool) {
+        if name == crate::intern::SYM_MATH {
+            self.fast_math_valid = 0;
+            self.math_intact = false;
+        }
         self.global_lex.insert(name, (val, is_const));
     }
 

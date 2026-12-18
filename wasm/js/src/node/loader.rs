@@ -586,7 +586,7 @@ fn match_condition_target(
     }
     let r = val.as_object_ref()?;
     if let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind {
-        let elems = elems.clone();
+        let elems = elems.to_vec();
         for e in elems {
             if let Some(hit) = match_condition_target(rt, e, conditions, depth + 1) {
                 return Some(hit);

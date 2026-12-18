@@ -2081,3 +2081,135 @@ console.log('T5A_MONO_IC_OK');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5A_MONO_IC_OK\n");
 }
+
+#[test]
+fn track5b_inline_array_and_math_fast_path_invariants() {
+    let tmp = TempDir::new("track5b-array-math");
+    let script = tmp.path().join("t5b_array_math.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+// 1. Dense Array GET/SET/update/compound + Array.length fast paths.
+function sumAndMutate(arr) {
+  let total = 0;
+  for (let i = 0; i < arr.length; i++) {
+    arr[i] += 2;
+    arr[i]++;
+    total += arr[i];
+  }
+  return total;
+}
+const dense = [1, 2, 3, 4, 5];
+assert.strictEqual(sumAndMutate(dense), 30);
+assert.deepStrictEqual(dense, [4, 5, 6, 7, 8]);
+
+// 2. Sparse holes, negative / >=2^32 indices, frozen arrays, prototypes, non-arrays.
+const sparse = [10, , 30];
+Array.prototype[1] = 200;
+try {
+  assert.strictEqual(sparse[1], 200);
+  sparse[1] = 20;
+  assert.strictEqual(sparse[1], 20);
+} finally {
+  delete Array.prototype[1];
+}
+assert.strictEqual(dense[-1], undefined);
+assert.strictEqual(dense[4294967296], undefined);
+dense[4294967296] = 99;
+assert.strictEqual(dense[0], 4);
+assert.strictEqual(dense[4294967296], 99);
+
+const frozenArr = Object.freeze([1, 2, 3]);
+assert.strictEqual(frozenArr[0], 1);
+assert.throws(() => { frozenArr[0] = 9; }, TypeError);
+assert.strictEqual(frozenArr[0], 1);
+
+const protoArr = [100, 200];
+const childOfArr = Object.create(protoArr);
+assert.strictEqual(childOfArr[0], 100);
+protoArr[0] = 111;
+assert.strictEqual(childOfArr[0], 111);
+
+const u8 = new Uint8Array([7, 8, 9]);
+assert.strictEqual(u8.length, 3);
+assert.strictEqual(u8[1], 8);
+u8[1] = 42;
+assert.strictEqual(u8[1], 42);
+
+// 3. Inline Math.{sqrt,abs,floor,ceil,trunc} IEEE-754 & ECMA-262 edge cases.
+function runMath(x) {
+  return [
+    Math.sqrt(x),
+    Math.abs(x),
+    Math.floor(x),
+    Math.ceil(x),
+    Math.trunc(x),
+  ];
+}
+assert.deepStrictEqual(runMath(9), [3, 9, 9, 9, 9]);
+assert.deepStrictEqual(runMath(2.25), [1.5, 2.25, 2, 3, 2]);
+assert.ok(Object.is(Math.sqrt(-0.0), -0.0));
+assert.ok(Object.is(Math.abs(-0.0), 0.0));
+assert.ok(Object.is(Math.floor(-0.5), -1));
+assert.ok(Object.is(Math.ceil(-0.5), -0.0));
+assert.ok(Object.is(Math.trunc(-0.5), -0.0));
+assert.ok(Number.isNaN(Math.sqrt(-1)));
+assert.strictEqual(Math.sqrt('16'), 4);
+assert.strictEqual(Math.abs({ valueOf() { return -7.5; } }), 7.5);
+assert.throws(() => Math.sqrt(Symbol('x')), TypeError);
+
+// 4. Lexical shadowing of Math.
+function shadowed(Math) {
+  return Math.sqrt(4);
+}
+assert.strictEqual(shadowed({ sqrt: (x) => x * 100 }), 400);
+
+// 5. vm.runInContext with custom Math does NOT use host fast_math_valid,
+//    and does NOT corrupt host fast_math_valid when sandbox Math is separate.
+const vmOut = vm.runInContext('Math.sqrt(9)', vm.createContext({ Math: { sqrt: () => 555 } }));
+assert.strictEqual(vmOut, 555);
+assert.strictEqual(Math.sqrt(9), 3);
+
+// 6. ECMA-262 evaluation order: mutating Math.sqrt inside argument expression
+//    still invokes the pre-evaluated intrinsic sqrt for THAT call, then uses the
+//    new function on subsequent calls!
+const origSqrt = Math.sqrt;
+try {
+  const first = Math.sqrt((Math.sqrt = () => 999, 25));
+  assert.strictEqual(first, 5);
+  assert.strictEqual(Math.sqrt(25), 999);
+} finally {
+  Math.sqrt = origSqrt;
+}
+
+// 7. Reassigning globalThis.Math invalidates fast_math_valid.
+const origMath = globalThis.Math;
+try {
+  globalThis.Math = { sqrt: () => 777, abs: () => 888 };
+  assert.strictEqual(Math.sqrt(4), 777);
+  assert.strictEqual(Math.abs(-4), 888);
+} finally {
+  globalThis.Math = origMath;
+}
+
+console.log('T5B_ARRAY_MATH_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5b_inline_array_and_math_fast_path_invariants failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "T5B_ARRAY_MATH_OK\n"
+    );
+}
