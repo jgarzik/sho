@@ -95,8 +95,9 @@ benchmark harness (`tools/bench-js` and `examples/js_bench.rs`).
 
 ## Engineering rules
 
-- **Target only x86-64-v3 Linux 6.1+.** Do not add cross-OS or
-  cross-architecture portability layers.
+- **Target `>= x86-64-v3` with native OS I/O.** Do not add cross-architecture
+  portability layers; the current OS backend is Linux 6.1+ (`io_uring`), with
+  native Windows I/O support planned later.
 - **Pure Rust with justified minimal dependencies.**
   - Minimize dependencies as a strong preference, justifying each crate with
     engineering or security data. Never add C, C++, native build crates

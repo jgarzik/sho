@@ -1,10 +1,11 @@
 # sho
 
 `sho` is a fast, pure-Rust WebAssembly Core 3.0 runtime and Node.js-compatible
-JavaScript platform built specifically for `x86-64-v3` Linux 6.1+. By targeting
-modern Linux and x86-64 hardware directly—with zero C/C++ runtime dependencies
-or portability layers—`sho` delivers instant startup, native `io_uring` I/O,
-and capability-based sandboxing in a small, auditable codebase.
+JavaScript platform built specifically for `>= x86-64-v3` hardware. By
+targeting modern x86-64 instructions and native OS async I/O directly (Linux
+6.1+ `io_uring` today, with native Windows I/O planned)—with zero C/C++ runtime
+dependencies—`sho` delivers instant startup, high-throughput I/O, and
+capability-based sandboxing in a small, auditable codebase.
 
 ## Why sho
 
@@ -34,8 +35,8 @@ and capability-based sandboxing in a small, auditable codebase.
 
 ## Quick start
 
-Requires Rust 1.96+ on `x86-64-v3` Linux 6.1+ with the `wasm32-unknown-unknown`
-target:
+Requires Rust 1.96+ on `>= x86-64-v3` (currently Linux 6.1+) with the
+`wasm32-unknown-unknown` target:
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -60,7 +61,8 @@ cargo test --workspace --release --locked
 
 ## Non-goals
 
-- Hosts other than `x86-64-v3` Linux 6.1+ (no portability layers).
+- CPU architectures other than `>= x86-64-v3` (no cross-architecture
+  portability layers).
 - C/C++, `*-sys`, or external WebAssembly runtime dependencies in the core
   engine.
 - A desktop GUI shell.

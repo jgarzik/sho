@@ -9,7 +9,10 @@ building new standalone `shomado` `.wasm` modules.
 
 Rules that are easy to miss:
 
-- The host is x86-64-v3 Linux 6.1+ only. Add no portability layers.
+- The CPU target is `>= x86-64-v3` only (no cross-architecture portability
+  layers). The current OS backend is Linux 6.1+ (`io_uring`), with native
+  Windows I/O support planned later without lowest-common-denominator
+  portability wrappers.
 - Prefer minimal pure-Rust dependencies and justify every added crate with
   engineering data. Never add C, C++, `*-sys`/native-build crates, or external
   WASM runtimes. `shoken` uses `libc` plus pure-Rust `cranelift-codegen` /
