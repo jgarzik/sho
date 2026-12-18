@@ -1284,26 +1284,69 @@ pub enum PromiseState {
     Rejected,
 }
 
+/// Target capability for a [`PromiseReaction`].
+#[derive(Clone, Copy, Debug)]
+pub enum PromiseTarget {
+    /// Built-in `%Promise%` child whose `resolve`/`reject` closures never escape to JS.
+    Direct(GcRef),
+    /// Custom/subclass capability (or `UNDEFINED` for internal fire-and-forget reactions).
+    Capability { resolve: JsValue, reject: JsValue },
+}
+
 /// Reaction record registered on a `Promise` via `.then()`.
 #[derive(Clone, Copy, Debug)]
 pub struct PromiseReaction {
-    /// Child promise capability `(resolve, reject)`.
-    pub resolve: JsValue,
-    pub reject: JsValue,
+    /// Child promise capability or direct built-in child `Promise`.
+    pub target: PromiseTarget,
     /// `onFulfilled` / `onRejected` callback (`JsValue::UNDEFINED` for identity/thrower).
     pub handler: JsValue,
     pub is_fulfill: bool,
 }
 
 /// Heap-allocated, GC-traced state for an ES6 `Promise` object.
+/// Stores the first fulfill/reject reaction inline to avoid `Vec` allocations
+/// on single-`.then()` promise chains.
 #[derive(Clone, Debug)]
 pub struct PromiseData {
     pub state: PromiseState,
     pub result: JsValue,
+    pub first_fulfill: Option<PromiseReaction>,
+    pub first_reject: Option<PromiseReaction>,
     pub fulfill_reactions: Vec<PromiseReaction>,
     pub reject_reactions: Vec<PromiseReaction>,
     /// True once a rejection handler (or `.then`) has observed this promise.
     pub handled: bool,
+}
+
+impl PromiseData {
+    #[inline]
+    pub fn push_fulfill(&mut self, rx: PromiseReaction) {
+        if self.first_fulfill.is_none() {
+            self.first_fulfill = Some(rx);
+        } else {
+            self.fulfill_reactions.push(rx);
+        }
+    }
+
+    #[inline]
+    pub fn push_reject(&mut self, rx: PromiseReaction) {
+        if self.first_reject.is_none() {
+            self.first_reject = Some(rx);
+        } else {
+            self.reject_reactions.push(rx);
+        }
+    }
+
+    #[inline]
+    pub fn reset_pending(&mut self) {
+        self.state = PromiseState::Pending;
+        self.result = JsValue::UNDEFINED;
+        self.first_fulfill = None;
+        self.first_reject = None;
+        self.fulfill_reactions.clear();
+        self.reject_reactions.clear();
+        self.handled = false;
+    }
 }
 
 /// Empty bucket sentinel in [`MapData::buckets`] / [`SetData::buckets`].
@@ -1877,6 +1920,9 @@ pub const RT_OFF_FAST_MAP_PROTO: u32 = 44;
 /// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
 /// remain unmutated, else `FAST_BUILTIN_INVALID`.
 pub const RT_OFF_FAST_SET_PROTO: u32 = 48;
+/// Holds `intrinsics.promise_proto.0` while `Promise`, `Promise.prototype`,
+/// and `Object.prototype` remain unmutated, else `FAST_BUILTIN_INVALID`.
+pub const RT_OFF_FAST_PROMISE_PROTO: u32 = 52;
 pub const RT_OFF_OBJECTS_PTR: u32 = 56;
 pub const RT_OFF_ENVS_PTR: u32 = 88;
 pub const RT_OFF_STRINGS_PTR: u32 = 120;
@@ -1895,6 +1941,7 @@ pub const OBJ_KIND_ARRAY: u32 = 1;
 pub const OBJ_KIND_FUNCTION: u32 = 2;
 pub const OBJ_KIND_MAP: u32 = 3;
 pub const OBJ_KIND_SET: u32 = 4;
+pub const OBJ_KIND_PROMISE: u32 = 5;
 /// Maximum `ObjectKind` discriminant eligible for prototype-chain property IC
 /// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5`).
 pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 5;
@@ -3028,6 +3075,10 @@ pub struct Heap {
     pub dead_host_objects: Vec<crate::ext::HostObjectData>,
     /// `cb_id`s for JS import callbacks owned by swept `WebAssembly.Instance`s.
     pub dead_wasm_import_callbacks: Vec<u32>,
+    /// Recycled `Box<PromiseData>` frames reclaimed during GC sweep to avoid
+    /// `dlmalloc` churn on short-lived promise chains.
+    #[allow(clippy::vec_box)]
+    promise_pool: Vec<Box<PromiseData>>,
     /// Per-heap RegExp handle store (ZST on `wasm32`, isolated `RegExpStore` on native).
     pub regexp: crate::regexp_bridge::RegExpEngine,
 }
@@ -3062,7 +3113,26 @@ impl Heap {
             pending_finalization_registries: Vec::new(),
             dead_host_objects: Vec::new(),
             dead_wasm_import_callbacks: Vec::new(),
+            promise_pool: Vec::new(),
             regexp: crate::regexp_bridge::RegExpEngine::new(),
+        }
+    }
+
+    #[inline]
+    pub fn take_promise_data(&mut self) -> Box<PromiseData> {
+        if let Some(mut p) = self.promise_pool.pop() {
+            p.reset_pending();
+            p
+        } else {
+            Box::new(PromiseData {
+                state: PromiseState::Pending,
+                result: JsValue::UNDEFINED,
+                first_fulfill: None,
+                first_reject: None,
+                fulfill_reactions: Vec::new(),
+                reject_reactions: Vec::new(),
+                handled: false,
+            })
         }
     }
 
@@ -3577,8 +3647,14 @@ impl Heap {
                         _ => {}
                     }
                     // Reset to empty dead ordinary object (`shape == 0`, `gc_live == false`)
-                    // dropping owned buffers/boxes without any allocation.
-                    slot.val = JsObject::new_ordinary(None);
+                    // recycling pooled PromiseData boxes and dropping other owned buffers.
+                    let dead = std::mem::replace(&mut slot.val, JsObject::new_ordinary(None));
+                    if let ObjectKind::Promise(mut p) = dead.kind
+                        && self.promise_pool.len() < 1024
+                    {
+                        p.reset_pending();
+                        self.promise_pool.push(p);
+                    }
                     self.objects.free.push(idx as u32);
                     self.objects.live_count -= 1;
                     freed += 1;
@@ -3859,12 +3935,23 @@ fn trace_object_kind(
             if let Some(c) = p.result.as_gc_root() {
                 children.push(c);
             }
-            for rx in p.fulfill_reactions.iter().chain(p.reject_reactions.iter()) {
-                if let Some(c) = rx.resolve.as_gc_root() {
-                    children.push(c);
-                }
-                if let Some(c) = rx.reject.as_gc_root() {
-                    children.push(c);
+            for rx in p
+                .first_fulfill
+                .iter()
+                .chain(p.first_reject.iter())
+                .chain(p.fulfill_reactions.iter())
+                .chain(p.reject_reactions.iter())
+            {
+                match rx.target {
+                    PromiseTarget::Direct(child) => children.push(GcRoot::Object(child)),
+                    PromiseTarget::Capability { resolve, reject } => {
+                        if let Some(c) = resolve.as_gc_root() {
+                            children.push(c);
+                        }
+                        if let Some(c) = reject.as_gc_root() {
+                            children.push(c);
+                        }
+                    }
                 }
                 if let Some(c) = rx.handler.as_gc_root() {
                     children.push(c);

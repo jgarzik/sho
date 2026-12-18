@@ -628,8 +628,10 @@ pub struct Runtime {
     /// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
     /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 48 = `RT_OFF_FAST_SET_PROTO`).
     pub fast_set_proto: u32,
-    /// Alignment pad keeping `heap` 8-byte aligned at offset 56 on `wasm32`.
-    _hdr_pad: u32,
+    /// Holds `intrinsics.promise_proto.0` while `Promise`, `Promise.prototype`,
+    /// and `Object.prototype` remain unmutated, else `FAST_BUILTIN_INVALID`
+    /// (offset 52 = `RT_OFF_FAST_PROMISE_PROTO`, keeping `heap` 8-byte aligned at 56).
+    pub fast_promise_proto: u32,
     /// Kept at offset 56 (`RT_OFF_OBJECTS_PTR` = 56, `RT_OFF_ENVS_PTR` = 88,
     /// `RT_OFF_STRINGS_PTR` = 120) so inline property ICs, array ops, `JsEnv`,
     /// `String`, and `call_indirect` fast paths index GC arenas directly.
@@ -790,6 +792,9 @@ const _: () = {
     assert!(offset_of!(Runtime, fast_string_valid) == crate::gc::RT_OFF_FAST_STRING_VALID as usize);
     assert!(offset_of!(Runtime, fast_map_proto) == crate::gc::RT_OFF_FAST_MAP_PROTO as usize);
     assert!(offset_of!(Runtime, fast_set_proto) == crate::gc::RT_OFF_FAST_SET_PROTO as usize);
+    assert!(
+        offset_of!(Runtime, fast_promise_proto) == crate::gc::RT_OFF_FAST_PROMISE_PROTO as usize
+    );
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
     assert!(std::mem::size_of::<FastIcEntry>() == crate::gc::FAST_IC_ENTRY_STRIDE as usize);
     assert!(std::mem::size_of::<FastIc>() == crate::gc::FAST_IC_STRIDE as usize);
@@ -1142,7 +1147,7 @@ impl Runtime {
             fast_string_valid: 0,
             fast_map_proto: crate::gc::FAST_BUILTIN_INVALID,
             fast_set_proto: crate::gc::FAST_BUILTIN_INVALID,
-            _hdr_pad: 0,
+            fast_promise_proto: crate::gc::FAST_BUILTIN_INVALID,
             heap,
             shapes,
             interner,
@@ -1678,11 +1683,18 @@ impl Runtime {
         for job in &self.microtasks {
             match job {
                 Microtask::Reaction { reaction, argument } => {
-                    if let Some(r) = reaction.resolve.as_gc_root() {
-                        roots.push(r);
-                    }
-                    if let Some(r) = reaction.reject.as_gc_root() {
-                        roots.push(r);
+                    match reaction.target {
+                        crate::gc::PromiseTarget::Direct(child) => {
+                            roots.push(GcRoot::Object(child));
+                        }
+                        crate::gc::PromiseTarget::Capability { resolve, reject } => {
+                            if let Some(r) = resolve.as_gc_root() {
+                                roots.push(r);
+                            }
+                            if let Some(r) = reject.as_gc_root() {
+                                roots.push(r);
+                            }
+                        }
                     }
                     if let Some(r) = reaction.handler.as_gc_root() {
                         roots.push(r);
@@ -1968,6 +1980,12 @@ impl Runtime {
         }
         if obj_ref == self.intrinsics.set_proto || obj_ref == self.intrinsics.object_proto {
             self.fast_set_proto = crate::gc::FAST_BUILTIN_INVALID;
+        }
+        if obj_ref == self.intrinsics.promise_proto
+            || obj_ref == self.intrinsics.promise_ctor
+            || obj_ref == self.intrinsics.object_proto
+        {
+            self.fast_promise_proto = crate::gc::FAST_BUILTIN_INVALID;
         }
     }
 
@@ -3113,6 +3131,62 @@ impl Runtime {
             let res = crate::proxy::proxy_call(self, fn_ref, this_arg, args);
             self.call_depth -= 1;
             return res;
+        }
+        // Direct register-ABI fast path for compiled JS callbacks invoked from
+        // native builtins (e.g. `Array.prototype.{map,filter,forEach,reduce}`,
+        // `Promise` microtask reactions) once Tier-2 promotion has completed.
+        #[cfg(target_arch = "wasm32")]
+        if self.fast_call_disabled == 0
+            && self.call_depth < MAX_CALL_DEPTH
+            && let ObjectKind::Function(JsFunction::Compiled(cf)) =
+                &self.heap.get_object(fn_ref).kind
+            && cf.fast_table_slot != u32::MAX
+            && cf.fast_arity <= 3
+        {
+            let fast_table_slot = cf.fast_table_slot;
+            let fast_arity = cf.fast_arity;
+            let env_raw = cf.env_raw;
+            let saved_sp = if env_raw != u32::MAX {
+                let sp = self.shadow.sp();
+                if self.shadow.push(callee).is_none() {
+                    self.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                Some(sp)
+            } else {
+                None
+            };
+            let a0 = args
+                .first()
+                .copied()
+                .unwrap_or(JsValue::UNDEFINED)
+                .to_bits();
+            let a1 = args.get(1).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
+            let a2 = args.get(2).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
+            self.call_depth += 1;
+            let rt_ptr = self as *mut Runtime as usize as u32;
+            // SAFETY: `fast_table_slot` was produced by the compiler for `fast_arity`
+            // and `rt_ptr` points to this live `Runtime`.
+            let raw = unsafe {
+                crate::host::call_compiled_fast(
+                    fast_table_slot,
+                    fast_arity,
+                    rt_ptr,
+                    env_raw,
+                    this_arg.to_bits(),
+                    a0,
+                    a1,
+                    a2,
+                )
+            };
+            self.call_depth -= 1;
+            if let Some(sp) = saved_sp {
+                self.shadow.pop_to(sp);
+            }
+            if raw == crate::value::V_EMPTY {
+                return Err(JsThrow);
+            }
+            return Ok(JsValue::from_bits(raw));
         }
         let func = match &self.heap.get_object(fn_ref).kind {
             ObjectKind::Function(f) => f.clone(),

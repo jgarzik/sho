@@ -1049,6 +1049,59 @@ pub extern "C" fn js_rt_set_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64
     })
 }
 
+/// Direct register-passing fast helper for `Promise.prototype.then(onFul, onRej)`
+/// when receiver is a plain `%Promise%` inheriting an intact prototype.
+/// Returns the child `Promise` `JsValue` bits, or `V_EMPTY` on pending exception.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_promise_then_fast(
+    rt_ptr: u32,
+    p_ref: u32,
+    on_ful_bits: u64,
+    on_rej_bits: u64,
+) -> u64 {
+    with_rt(rt_ptr, |rt| {
+        let p_ref = GcRef(p_ref);
+        let on_ful = JsValue::from_bits(on_ful_bits);
+        let on_rej = JsValue::from_bits(on_rej_bits);
+        let is_fast = {
+            let obj = rt.heap.get_object(p_ref);
+            matches!(obj.kind, ObjectKind::Promise(_))
+                && obj.shape == crate::gc::ShapeTable::EMPTY
+                && obj.proto_raw == rt.fast_promise_proto
+        };
+        if is_fast {
+            let proto = rt.intrinsics.promise_proto;
+            rt.maybe_gc_with_extra(
+                &[on_ful, on_rej],
+                &[
+                    crate::value::GcRoot::Object(p_ref),
+                    crate::value::GcRoot::Object(proto),
+                ],
+            );
+            let mut obj = JsObject::new_ordinary(Some(proto));
+            obj.kind = ObjectKind::Promise(rt.heap.take_promise_data());
+            let child_ref = rt.heap.alloc_object(obj);
+            rt.perform_promise_then_target(
+                p_ref,
+                on_ful,
+                on_rej,
+                crate::gc::PromiseTarget::Direct(child_ref),
+            );
+            return JsValue::from_object(child_ref).to_bits();
+        }
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::PromiseProtoThen,
+            JsValue::from_object(p_ref),
+            &[on_ful, on_rej],
+            false,
+        ) {
+            Ok(v) => v.to_bits(),
+            Err(JsThrow) => crate::value::V_EMPTY,
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_array_push_intrinsic(
     rt_ptr: u32,

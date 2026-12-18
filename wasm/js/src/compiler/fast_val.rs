@@ -900,6 +900,34 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.free_i64_temp(res_loc);
                             return Ok(());
                         }
+                        ("then", [CallArg::Expr(ful_expr)]) => {
+                            let res_loc = self.alloc_i64_temp();
+                            self.emit_promise_then_fast_val(
+                                obj,
+                                prop,
+                                args,
+                                ful_expr,
+                                None,
+                                Some(res_loc),
+                            )?;
+                            self.body.local_get(res_loc);
+                            self.free_i64_temp(res_loc);
+                            return Ok(());
+                        }
+                        ("then", [CallArg::Expr(ful_expr), CallArg::Expr(rej_expr)]) => {
+                            let res_loc = self.alloc_i64_temp();
+                            self.emit_promise_then_fast_val(
+                                obj,
+                                prop,
+                                args,
+                                ful_expr,
+                                Some(rej_expr),
+                                Some(res_loc),
+                            )?;
+                            self.body.local_get(res_loc);
+                            self.free_i64_temp(res_loc);
+                            return Ok(());
+                        }
                         _ => {}
                     }
                 }
@@ -1509,6 +1537,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_map_get_fast_val(obj, prop, args, key_expr, None)?;
                             return Ok(());
                         }
+                        ("then", [CallArg::Expr(ful_expr)]) => {
+                            self.emit_promise_then_fast_val(obj, prop, args, ful_expr, None, None)?;
+                            return Ok(());
+                        }
+                        ("then", [CallArg::Expr(ful_expr), CallArg::Expr(rej_expr)]) => {
+                            self.emit_promise_then_fast_val(
+                                obj,
+                                prop,
+                                args,
+                                ful_expr,
+                                Some(rej_expr),
+                                None,
+                            )?;
+                            return Ok(());
+                        }
                         _ => {}
                     }
                 }
@@ -2018,6 +2061,135 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
         self.free_i32_temp(kind_tmp);
         self.free_i64_temp(key_val);
+        self.free_i64_temp(obj_val);
+        self.restore_temps(mark);
+        Ok(())
+    }
+
+    fn emit_promise_then_fast_val(
+        &mut self,
+        obj: &Expr,
+        prop: &MemberProp,
+        args: &[CallArg],
+        ful_expr: &Expr,
+        rej_expr: Option<&Expr>,
+        res_loc: Option<u32>,
+    ) -> Result<(), String> {
+        let mark = self.save_temps();
+        let obj_val = self.alloc_i64_temp();
+        let ful_val = self.alloc_i64_temp();
+        let rej_val = self.alloc_i64_temp();
+        let out_tmp = self.alloc_i64_temp();
+        self.compile_expr_i64(obj)?;
+        self.body.local_set(obj_val);
+        let args_can_gc =
+            !self.expr_cannot_gc(ful_expr) || rej_expr.is_some_and(|e| !self.expr_cannot_gc(e));
+        if args_can_gc && !self.expr_is_const_local(obj) {
+            self.emit_root_i64_across_gc(obj_val);
+        }
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(obj_val);
+        self.body.i64_const(32);
+        self.body.i64_shr_u();
+        self.body.i32_wrap_i64();
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(obj_val);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.i32_const(crate::gc::OBJ_KIND_PROMISE as i32);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+        self.body.i32_eqz();
+        self.body.i32_and();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_FAST_PROMISE_PROTO);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        self.compile_expr_i64(ful_expr)?;
+        self.body.local_set(ful_val);
+        if let Some(re) = rej_expr {
+            if !self.expr_cannot_gc(re) && !self.expr_is_const_local(ful_expr) {
+                self.emit_root_i64_across_gc(ful_val);
+            }
+            self.compile_expr_i64(re)?;
+            self.body.local_set(rej_val);
+        } else {
+            self.body.i64_const(V_UNDEFINED as i64);
+            self.body.local_set(rej_val);
+        }
+        let f_then = self.mc.import_fn_sig_ret(
+            "js_rt_promise_then_fast",
+            &[
+                crate::wasm_emit::WasmType::I32,
+                crate::wasm_emit::WasmType::I32,
+                crate::wasm_emit::WasmType::I64,
+                crate::wasm_emit::WasmType::I64,
+            ],
+            &[crate::wasm_emit::WasmType::I64],
+        );
+        self.body.local_get(P_RT);
+        self.body.local_get(obj_val);
+        self.body.i32_wrap_i64();
+        self.body.local_get(ful_val);
+        self.body.local_get(rej_val);
+        self.body.call(f_then);
+        self.body.local_tee(out_tmp);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_eq();
+        self.emit_check_throw();
+        if let Some(dst) = res_loc {
+            self.body.local_get(out_tmp);
+            self.body.local_set(dst);
+        }
+        self.body.br(2);
+
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // Cold slow path.
+        let mark_slow = self.save_temps();
+        let this_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+        let d_slot = self.alloc_slot();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(obj_val);
+        self.body.i64_store(3, this_slot * 8);
+        self.emit_member_get(this_slot, prop, callee_slot)?;
+        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
+        if let Some(dst) = res_loc {
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, d_slot * 8);
+            self.body.local_set(dst);
+        }
+        self.restore_temps(mark_slow);
+
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.free_i64_temp(out_tmp);
+        self.free_i64_temp(rej_val);
+        self.free_i64_temp(ful_val);
         self.free_i64_temp(obj_val);
         self.restore_temps(mark);
         Ok(())

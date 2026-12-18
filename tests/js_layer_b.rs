@@ -50,11 +50,11 @@ fn unicode_wasm_module() -> Arc<Module> {
     Arc::clone(UNICODE_MOD.get_or_init(|| build_wasm("wasm/unicode", "shomado_unicode.wasm")))
 }
 
-fn eval_one(script: &str) -> String {
+fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let kernel = Kernel::new(1);
     let compiled = js_wasm_module();
-    let (in_tx, in_rx) = kernel.create_channel(4, 256 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(4, 256 * 1024);
+    let (in_tx, in_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
 
     let mut caps = CapTable::new();
     caps.set_allow_log(true);
@@ -73,7 +73,9 @@ fn eval_one(script: &str) -> String {
     };
 
     let handle = kernel.spawn(spec).unwrap();
-    in_tx.send_host(script.as_bytes().to_vec()).unwrap();
+    for s in scripts {
+        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
+    }
     drop(in_tx);
 
     let outcome = handle.join();
@@ -83,7 +85,15 @@ fn eval_one(script: &str) -> String {
         "domain trapped: {:?}",
         outcome.result
     );
-    String::from_utf8(out_rx.recv_host().expect("reply")).unwrap()
+    let mut replies = Vec::new();
+    while let Ok(msg) = out_rx.recv_host() {
+        replies.push(String::from_utf8(msg).unwrap());
+    }
+    replies
+}
+
+fn eval_one(script: &str) -> String {
+    eval_batch(&[script]).into_iter().next().unwrap()
 }
 
 #[test]
@@ -255,5 +265,52 @@ fn map_set_fast_paths_respect_proto_mutation_shadowing_and_arg_order() {
     assert_eq!(
         out,
         r#"{"svz":["zero",true,"nan",true,true,true,true,1,1],"shadowOk":[1,50],"orderOk":[42,true,1],"customOk":[6,true,true]}"#
+    );
+}
+
+#[test]
+fn promise_direct_then_respects_species_subclass_multi_listeners_and_rejection() {
+    let replies = eval_batch(&[
+        r#"
+        (function() {
+            globalThis.__prom_out = [];
+
+            // 1. Multiple .then() listeners on a single pending promise (inline + overflow).
+            let res1;
+            const p1 = new Promise(r => { res1 = r; });
+            p1.then(v => globalThis.__prom_out.push("a:" + v));
+            p1.then(v => globalThis.__prom_out.push("b:" + (v + 1)));
+            p1.then(v => globalThis.__prom_out.push("c:" + (v + 2)));
+            res1(10);
+
+            // 2. Chained direct promises with rejection + recovery.
+            Promise.resolve(1)
+                .then(v => v + 2)
+                .then(() => { throw new Error("boom"); })
+                .then(() => 999, e => e.message + ":ok")
+                .then(v => globalThis.__prom_out.push(v));
+
+            // 3. Subclass with Symbol.species must use custom constructor.
+            let speciesCalls = 0;
+            class MyPromise extends Promise {
+                static get [Symbol.species]() {
+                    speciesCalls++;
+                    return MyPromise;
+                }
+            }
+            const mp = MyPromise.resolve(7).then(v => v * 3);
+            globalThis.__prom_out.push("isMy:" + (mp instanceof MyPromise));
+            globalThis.__prom_out.push("sp:" + speciesCalls);
+            mp.then(v => globalThis.__prom_out.push("mp:" + v));
+
+            return "scheduled";
+        })()
+        "#,
+        "JSON.stringify(globalThis.__prom_out)",
+    ]);
+    assert_eq!(replies[0], "scheduled");
+    assert_eq!(
+        replies[1],
+        r#"["isMy:true","sp:1","a:10","b:11","c:12","mp:21","boom:ok"]"#
     );
 }

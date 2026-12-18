@@ -1360,6 +1360,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     rt.fast_string_valid = 1;
     rt.fast_map_proto = rt.intrinsics.map_proto.0;
     rt.fast_set_proto = rt.intrinsics.set_proto.0;
+    rt.fast_promise_proto = rt.intrinsics.promise_proto.0;
 }
 
 pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
