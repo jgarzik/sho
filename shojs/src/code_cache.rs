@@ -89,8 +89,11 @@ impl DiskCodeCache {
         if no_code_cache || policy.deny_fs {
             return None;
         }
-        let dir = resolve_cache_dir(override_dir)?;
-        if policy.is_sandboxed() && policy.fs_overlaps_dir(&dir) {
+        let raw_dir = resolve_cache_dir(override_dir)?;
+        let dir = crate::sandbox::resolve_canonical_prefix(&raw_dir);
+        if policy.is_sandboxed()
+            && (policy.fs_overlaps_dir(&raw_dir) || policy.fs_overlaps_dir(&dir))
+        {
             return None;
         }
         Some(Self::new(dir))
@@ -665,6 +668,27 @@ mod tests {
             )
             .is_some()
         );
+
+        // Symlink + `..` traversal escaping into an `--allow-write` root -> disabled.
+        let sym_base = temp_cache_dir("sym_dotdot");
+        let work_sub = sym_base.join("work").join("sub");
+        let decoy = sym_base.join("decoy");
+        fs::create_dir_all(&work_sub).unwrap();
+        fs::create_dir_all(&decoy).unwrap();
+        let link = decoy.join("sym");
+        std::os::unix::fs::symlink(&work_sub, &link).unwrap();
+        let sym_policy = SandboxPolicy {
+            deny_run: true,
+            allow_read: vec![fs::canonicalize(sym_base.join("work")).unwrap()],
+            allow_write: vec![fs::canonicalize(sym_base.join("work")).unwrap()],
+            ..SandboxPolicy::default()
+        };
+        let escaping_cache = link.join("..").join("cache");
+        assert!(
+            DiskCodeCache::from_cli(false, &sym_policy, Some(&escaping_cache)).is_none(),
+            "symlink/.. cache dir escaping into allow_write root MUST disable DiskCodeCache"
+        );
+        let _ = fs::remove_dir_all(&sym_base);
 
         let dir = temp_cache_dir("evict");
         let cache = DiskCodeCache::with_limits(dir.clone(), 1024 * 1024, 2);

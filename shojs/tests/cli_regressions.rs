@@ -4183,6 +4183,19 @@ const net = require('node:net');
   });
   assert.strictEqual(body, 'ok:/first');
 
+  // 5. Mutated Array header value containing CRLF must be rejected in b_http_format_head fallback.
+  await assert.rejects(async () => {
+    const arrVal = ['ok'];
+    const badReq = http.request({ hostname: '127.0.0.1', port, path: '/hdr-split', agent: false });
+    badReq.setHeader('X-Mutated', arrVal);
+    arrVal[0] = 'ok\r\nX-Injected: 1';
+    await new Promise((resolve, reject) => {
+      badReq.on('error', reject);
+      badReq.on('response', resolve);
+      badReq.end();
+    });
+  }, TypeError);
+
   await new Promise((r) => srv.close(r));
   console.log('LAYER_B_HTTP_SEC_OK');
 })().catch((e) => { console.error(e); process.exit(1); });

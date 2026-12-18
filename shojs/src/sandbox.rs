@@ -435,27 +435,47 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-/// Canonicalizes the longest existing ancestor of `path` and reattaches any
-/// non-existent trailing components so symlinked parents are resolved even
-/// before a directory (such as the code cache) has been created.
-fn resolve_canonical_prefix(path: &Path) -> PathBuf {
-    let lex = normalize_lexical_path(path);
-    let mut cur = lex.as_path();
-    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut out = canon;
-            for comp in suffix.into_iter().rev() {
-                out.push(comp);
+/// Resolves symlinks component-by-component on the raw path (matching kernel
+/// path resolution so `symlink/..` resolves `symlink` BEFORE applying `..`),
+/// preserving any trailing non-existent components.
+pub(crate) fn resolve_canonical_prefix(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut cur = PathBuf::new();
+    let mut existing = true;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+                existing = true;
             }
-            return out;
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                suffix.push(name);
-                cur = parent;
+            Component::CurDir => {}
+            Component::Normal(s) => {
+                cur.push(s);
+                if existing {
+                    if let Ok(canon) = fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else {
+                        existing = false;
+                    }
+                }
             }
-            _ => return lex,
+            Component::ParentDir => {
+                // Because `cur` is canonicalized whenever `existing == true`,
+                // any intermediate symlink was already expanded before popping.
+                cur.pop();
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                    existing = true;
+                }
+            }
         }
     }
+    cur
 }

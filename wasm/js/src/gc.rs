@@ -1986,8 +1986,8 @@ impl JsArray {
         debug_assert_eq!(self.elem_kind, ARRAY_ELEM_I32);
         let old = unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
         // Clear fields immediately so `JsArray::drop` cannot double-free `old` if
-        // `Vec::with_capacity` unwinds.
-        self.ptr = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        // `Vec::with_capacity` unwinds (keep properly aligned dangling ptr for `i32`).
+        self.ptr = std::ptr::NonNull::<i32>::dangling().as_ptr().cast::<u8>();
         self.len = 0;
         self.cap = 0;
         let mut out = Vec::with_capacity(old.capacity().max(old.len()));
@@ -2010,7 +2010,7 @@ impl JsArray {
             ARRAY_ELEM_I32 => {
                 let old =
                     unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
-                self.ptr = std::ptr::NonNull::<u8>::dangling().as_ptr();
+                self.ptr = std::ptr::NonNull::<i32>::dangling().as_ptr().cast::<u8>();
                 self.len = 0;
                 self.cap = 0;
                 let mut out = Vec::with_capacity(old.capacity().max(old.len()));
@@ -2026,7 +2026,7 @@ impl JsArray {
             ARRAY_ELEM_F64 => {
                 let old =
                     unsafe { Vec::from_raw_parts(self.ptr.cast::<f64>(), self.len, self.cap) };
-                self.ptr = std::ptr::NonNull::<u8>::dangling().as_ptr();
+                self.ptr = std::ptr::NonNull::<f64>::dangling().as_ptr().cast::<u8>();
                 self.len = 0;
                 self.cap = 0;
                 let mut out = Vec::with_capacity(old.capacity().max(old.len()));

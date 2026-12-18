@@ -1160,9 +1160,24 @@ pub(super) fn b_http_format_head(
                             return Err(JsThrow);
                         }
                         let r = (|| {
+                            let name_start = out.len();
                             push_http_latin1_val(rt, &mut out, k_val)?;
+                            if out.len() == name_start
+                                || !out[name_start..].iter().copied().all(is_tchar)
+                            {
+                                rt.throw_type_error("Invalid HTTP header name");
+                                return Err(JsThrow);
+                            }
                             out.extend_from_slice(b": ");
+                            let val_start = out.len();
                             push_http_latin1_val(rt, &mut out, item)?;
+                            if out[val_start..]
+                                .iter()
+                                .any(|&b| b == b'\r' || b == b'\n' || b == 0)
+                            {
+                                rt.throw_type_error("Invalid HTTP header value");
+                                return Err(JsThrow);
+                            }
                             out.extend_from_slice(b"\r\n");
                             Ok(())
                         })();
@@ -1170,9 +1185,22 @@ pub(super) fn b_http_format_head(
                         r?;
                     }
                 } else {
+                    let name_start = out.len();
                     push_http_latin1_val(rt, &mut out, k_val)?;
+                    if out.len() == name_start || !out[name_start..].iter().copied().all(is_tchar) {
+                        rt.throw_type_error("Invalid HTTP header name");
+                        return Err(JsThrow);
+                    }
                     out.extend_from_slice(b": ");
+                    let val_start = out.len();
                     push_http_latin1_val(rt, &mut out, v_val)?;
+                    if out[val_start..]
+                        .iter()
+                        .any(|&b| b == b'\r' || b == b'\n' || b == 0)
+                    {
+                        rt.throw_type_error("Invalid HTTP header value");
+                        return Err(JsThrow);
+                    }
                     out.extend_from_slice(b"\r\n");
                 }
                 Ok(())
