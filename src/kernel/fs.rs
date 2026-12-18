@@ -16,8 +16,10 @@ pub(super) fn handle_guest_io_close(
     };
 
     // Cancel all in-flight async/blocking operations targeting `handle` so pending
-    // `recv`/`accept`/`read` ops complete immediately with `RING_ECANCELED` and drop
-    // their `Arc<TrackedFd>` references (closing the OS fd and freeing the fd quota).
+    // `recv`/`accept`/`read` ops cancel and drop their `Arc<TrackedFd>` references
+    // (closing the OS fd and freeing the fd quota). For zero-copy guest-DMA ops,
+    // defer `RING_ECANCELED` until the real `io_uring` CQE is reaped so the guest
+    // cannot reuse its buffer while the kernel is still accessing it.
     let mut to_cancel_io: Vec<(usize, u64)> = Vec::new();
     {
         let mut rs = lock_unpoisoned(ring_state);
@@ -31,11 +33,25 @@ pub(super) fn handle_guest_io_close(
                     owner_worker,
                     target_handle: Some(h),
                     cancelled,
+                    uses_guest_dma,
                 } if h == handle => {
-                    cancelled.store(true, Ordering::SeqCst);
-                    to_cancel_io.push((owner_worker, io_id));
-                    rs.ready_cqes
-                        .push_back(GuestCqe::err(user_data, RING_ECANCELED));
+                    let already = cancelled.swap(true, Ordering::SeqCst);
+                    if !already {
+                        to_cancel_io.push((owner_worker, io_id));
+                    }
+                    if uses_guest_dma {
+                        keep.push(PendingGuestSqe::AsyncIo {
+                            user_data,
+                            io_id,
+                            owner_worker,
+                            target_handle: Some(h),
+                            cancelled,
+                            uses_guest_dma,
+                        });
+                    } else if !already {
+                        rs.ready_cqes
+                            .push_back(GuestCqe::err(user_data, RING_ECANCELED));
+                    }
                 }
                 PendingGuestSqe::BlockingIo {
                     user_data,
@@ -229,12 +245,14 @@ pub(super) fn handle_guest_fs_openat(
 
     let raw_dir_fd = dir_fd.as_raw_fd();
     let mut force_async_wq = false;
-    if sync_direct {
-        // Probe with `O_NONBLOCK` so opening a named FIFO never blocks the worker
-        // OS thread. Write-only FIFOs without a reader return `ENXIO` and read-only
-        // FIFOs report `FdKind::Fifo`; both fall back transparently to cancellable
-        // async `io_uring` `push_openat2(..., async_wq = true)` preserving exact
-        // POSIX blocking-open semantics off the worker thread.
+    // Fast inline `openat2` is 100% race-free for directories (`O_DIRECTORY`
+    // rejects FIFOs with `ENOTDIR`), `O_RDWR` (POSIX never blocks on FIFOs),
+    // and `O_WRONLY | O_NONBLOCK` (returns `ENXIO` without waking any peer when
+    // no reader exists, or connects directly when a reader is present).
+    // Read-only opens (`O_RDONLY`) go directly through cancellable `io_uring`
+    // `openat2` so we never probe-open a FIFO with `O_NONBLOCK` (which would
+    // prematurely wake a waiting writer like `echo hi > fifo`).
+    if sync_direct && (want_dir || want_write) {
         let mut nb_how = how_val;
         nb_how.flags |= libc::O_NONBLOCK as u64;
         match crate::io::openat2_raw(raw_dir_fd, &cpath, &nb_how) {
@@ -254,35 +272,25 @@ pub(super) fn handle_guest_fs_openat(
                         },
                     }));
                 }
-                match crate::io::fd_kind(owned.as_raw_fd()) {
-                    crate::io::FdKind::Fifo => {
-                        // Drop the nonblocking FIFO fd and re-open via `io-wq` so
-                        // POSIX read-open blocking semantics remain intact and cancellable.
-                        drop(owned);
-                        force_async_wq = true;
-                    }
-                    kind => {
-                        let is_reg = kind == crate::io::FdKind::Regular;
-                        if !is_reg {
-                            crate::io::clear_nonblock(owned.as_raw_fd());
-                        }
-                        let mut table = lock_unpoisoned(caps);
-                        return Ok(Some(
-                            match table.insert_file_fd_with_reg(owned, child_rights, is_reg) {
-                                Ok(h) => GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_OK,
-                                    aux: h.raw(),
-                                },
-                                Err(e) => GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: cap_err_to_status(e),
-                                    aux: 0,
-                                },
-                            },
-                        ));
-                    }
+                let is_reg = crate::io::fd_kind(owned.as_raw_fd()) == crate::io::FdKind::Regular;
+                if !is_reg {
+                    crate::io::clear_nonblock(owned.as_raw_fd());
                 }
+                let mut table = lock_unpoisoned(caps);
+                return Ok(Some(
+                    match table.insert_file_fd_with_reg(owned, child_rights, is_reg) {
+                        Ok(h) => GuestCqe {
+                            user_data: sqe.user_data,
+                            status: RING_OK,
+                            aux: h.raw(),
+                        },
+                        Err(e) => GuestCqe {
+                            user_data: sqe.user_data,
+                            status: cap_err_to_status(e),
+                            aux: 0,
+                        },
+                    },
+                ));
             }
             Err(libc::ENXIO) if !want_dir => {
                 // Write-only FIFO with no reader: fall through to `io-wq` `openat2`.
@@ -557,10 +565,52 @@ pub(super) fn handle_guest_fs_write(
     }
 }
 
+fn execute_statx_op(
+    base_fd: &Arc<TrackedFd>,
+    is_host_root: bool,
+    path_bytes: Option<&[u8]>,
+    nofollow: bool,
+) -> Result<libc::statx, i32> {
+    let Some(path_bytes) = path_bytes else {
+        return crate::io::statx_raw(base_fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH);
+    };
+    if nofollow {
+        let (pfd, leaf) = resolve_parent_beneath(base_fd.as_raw_fd(), is_host_root, path_bytes)?;
+        let target_fd = pfd.as_ref().map_or(base_fd.as_raw_fd(), |f| f.as_raw_fd());
+        return crate::io::statx_raw(target_fd, &leaf, libc::AT_SYMLINK_NOFOLLOW);
+    }
+    // Fast path for a single-component relative name (no `/`, not `..`):
+    // `statx(AT_SYMLINK_NOFOLLOW)` is strictly confined to `base_fd`; if the
+    // entry is not a symlink (the common case), `lstat == stat` in 1 syscall!
+    let full_cpath = validate_guest_rel_path(path_bytes)?;
+    let is_single_safe = !path_bytes.contains(&b'/') && path_bytes != b".." && path_bytes != b".";
+    if is_single_safe {
+        match crate::io::statx_raw(base_fd.as_raw_fd(), &full_cpath, libc::AT_SYMLINK_NOFOLLOW) {
+            Ok(stx) if (u32::from(stx.stx_mode) & libc::S_IFMT) != libc::S_IFLNK => {
+                return Ok(stx);
+            }
+            Ok(_) => {} // Symlink: resolve safely beneath `base_fd` via `openat2`.
+            Err(e) => return Err(e),
+        }
+    }
+    // Validate confinement directly from `base_fd` via
+    // `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | O_PATH)` so valid
+    // intra-jail symlinks resolve cleanly while escaping symlinks fail `EXDEV`.
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: dir_resolve_flag_for(is_host_root) | RESOLVE_NO_MAGICLINKS,
+    };
+    let resolved = crate::io::openat2_raw(base_fd.as_raw_fd(), &full_cpath, &how)?;
+    crate::io::statx_raw(resolved.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+}
+
 pub(super) fn handle_guest_fs_stat(
     caller: &mut HostCaller<'_>,
     caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
+    sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     if sqe.len != 16 {
         return Ok(Some(GuestCqe {
@@ -598,8 +648,8 @@ pub(super) fn handle_guest_fs_stat(
             Err(e) => return Ok(Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e)))),
         };
 
-    let stx_res = if path_len == 0 {
-        crate::io::statx_raw(base_fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+    let path_bytes = if path_len == 0 {
+        None
     } else {
         if !is_dir {
             return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
@@ -608,84 +658,56 @@ pub(super) fn handle_guest_fs_stat(
             return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::ENAMETOOLONG)));
         }
         caller.consume_fuel(path_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
-        let Some(path_bytes) = read_guest_bytes_checked(caller, path_ptr, path_len) else {
+        let Some(bytes) = read_guest_bytes_checked(caller, path_ptr, path_len) else {
             return Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)));
         };
-        if (sqe.flags & FS_STAT_NOFOLLOW) != 0 {
-            let (pfd, leaf) =
-                match resolve_parent_beneath(base_fd.as_raw_fd(), is_host_root, &path_bytes) {
-                    Ok(v) => v,
-                    Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
-                };
-            let target_fd = pfd.as_ref().map_or(base_fd.as_raw_fd(), |f| f.as_raw_fd());
-            crate::io::statx_raw(target_fd, &leaf, libc::AT_SYMLINK_NOFOLLOW)
-        } else {
-            // Fast path for a single-component relative name (no `/`, not `..`):
-            // `statx(AT_SYMLINK_NOFOLLOW)` is strictly confined to `base_fd`; if the
-            // entry is not a symlink (the common case), `lstat == stat` in 1 syscall!
-            let full_cpath = match validate_guest_rel_path(&path_bytes) {
-                Ok(p) => p,
-                Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
-            };
-            let is_single_safe =
-                !path_bytes.contains(&b'/') && path_bytes != b".." && path_bytes != b".";
-            let single_try = if is_single_safe {
-                match crate::io::statx_raw(
-                    base_fd.as_raw_fd(),
-                    &full_cpath,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                ) {
-                    Ok(stx) if (u32::from(stx.stx_mode) & libc::S_IFMT) != libc::S_IFLNK => {
-                        Some(Ok(stx))
-                    }
-                    Ok(_) => None, // Symlink: resolve safely beneath `base_fd` via `openat2`.
-                    Err(e) => Some(Err(e)),
-                }
-            } else {
-                None
-            };
-            if let Some(res) = single_try {
-                res
-            } else {
-                // Validate confinement directly from `base_fd` via
-                // `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | O_PATH)` so valid
-                // intra-jail symlinks resolve cleanly while escaping symlinks fail `EXDEV`.
-                let how = OpenHow {
-                    flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
-                    mode: 0,
-                    resolve: dir_resolve_flag_for(is_host_root) | RESOLVE_NO_MAGICLINKS,
-                };
-                match crate::io::openat2_raw(base_fd.as_raw_fd(), &full_cpath, &how) {
-                    Ok(resolved) => {
-                        crate::io::statx_raw(resolved.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
-                    }
-                    Err(errno) => Err(errno),
-                }
-            }
-        }
+        Some(bytes)
     };
+    let nofollow = (sqe.flags & FS_STAT_NOFOLLOW) != 0;
 
-    match stx_res {
-        Ok(stx) => {
-            let encoded = encode_statx_record(&stx);
-            if caller.write_bytes(out_ptr, &encoded).is_err() {
-                Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)))
-            } else {
-                Ok(Some(GuestCqe::new(
-                    sqe.user_data,
-                    RING_OK,
-                    FS_STAT_RECORD_SIZE as u32,
-                )))
+    if sync_direct {
+        return match execute_statx_op(&base_fd, is_host_root, path_bytes.as_deref(), nofollow) {
+            Ok(stx) => {
+                let encoded = encode_statx_record(&stx);
+                if caller.write_bytes(out_ptr, &encoded).is_err() {
+                    Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)))
+                } else {
+                    Ok(Some(GuestCqe::new(
+                        sqe.user_data,
+                        RING_OK,
+                        FS_STAT_RECORD_SIZE as u32,
+                    )))
+                }
             }
+            Err(errno) => Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
+        };
+    }
+
+    let user_data = sqe.user_data;
+    match submit_blocking_fs_io(ring_state, user_data, Some(base_handle), move || {
+        match execute_statx_op(&base_fd, is_host_root, path_bytes.as_deref(), nofollow) {
+            Ok(stx) => CompletedIo::CopyBytes {
+                user_data,
+                dst_ptr: out_ptr,
+                data: encode_statx_record(&stx).to_vec(),
+                status: RING_OK,
+                aux: FS_STAT_RECORD_SIZE as u32,
+                _buf_guard: None,
+            },
+            Err(errno) => CompletedIo::Cqe(os_errno_to_cqe(user_data, errno)),
         }
-        Err(errno) => Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
+    }) {
+        Ok(()) => Ok(None),
+        Err(cqe) => Ok(Some(cqe)),
     }
 }
 
 pub(super) fn handle_guest_fs_readdir(
     caller: &mut HostCaller<'_>,
     caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
+    sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     let dir_handle = CapHandle::from_raw(sqe.handle);
     let (dir_fd, _, _) = match lock_unpoisoned(caps).get_dir_fd(dir_handle, Rights::FS_READ) {
@@ -705,25 +727,60 @@ pub(super) fn handle_guest_fs_readdir(
     // Charge baseline fuel before scanning the directory so a 0-fuel domain
     // cannot invoke `getdents64`, then charge proportional bytes afterward.
     caller.consume_fuel(1)?;
-    match read_dir_entries(dir_fd.as_raw_fd(), sqe.arg, len) {
-        Ok((data, count)) => {
-            let extra_fuel = data.len().div_ceil(FUEL_BYTES_PER_UNIT).saturating_sub(1) as u64;
-            if extra_fuel > 0 {
-                caller.consume_fuel(extra_fuel)?;
+    if sync_direct {
+        return match read_dir_entries(dir_fd.as_raw_fd(), sqe.arg, len) {
+            Ok((data, count)) => {
+                let extra_fuel = data.len().div_ceil(FUEL_BYTES_PER_UNIT).saturating_sub(1) as u64;
+                if extra_fuel > 0 {
+                    caller.consume_fuel(extra_fuel)?;
+                }
+                let n = data.len() as i32;
+                if caller.write_bytes(sqe.ptr, &data).is_err() {
+                    Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)))
+                } else {
+                    Ok(Some(GuestCqe::new(sqe.user_data, n, count)))
+                }
             }
-            let n = data.len() as i32;
-            if caller.write_bytes(sqe.ptr, &data).is_err() {
-                Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)))
-            } else {
-                Ok(Some(GuestCqe::new(sqe.user_data, n, count)))
+            Err(BlockingReadError::BufferTooSmall(needed)) => Ok(Some(GuestCqe::new(
+                sqe.user_data,
+                RING_EBUFFER_TOO_SMALL,
+                needed.min(u32::MAX as usize) as u32,
+            ))),
+            Err(BlockingReadError::Errno(errno)) => Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
+        };
+    }
+
+    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_ELIMIT)));
+    };
+    let user_data = sqe.user_data;
+    let dst_ptr = sqe.ptr;
+    let cookie = sqe.arg;
+    match submit_blocking_fs_io(ring_state, user_data, Some(dir_handle), move || {
+        match read_dir_entries(dir_fd.as_raw_fd(), cookie, len) {
+            Ok((data, count)) => {
+                let n = data.len() as i32;
+                CompletedIo::CopyBytes {
+                    user_data,
+                    dst_ptr,
+                    data,
+                    status: n,
+                    aux: count,
+                    _buf_guard: Some(buf_guard),
+                }
+            }
+            Err(BlockingReadError::BufferTooSmall(needed)) => CompletedIo::Cqe(GuestCqe::new(
+                user_data,
+                RING_EBUFFER_TOO_SMALL,
+                needed.min(u32::MAX as usize) as u32,
+            )),
+            Err(BlockingReadError::Errno(errno)) => {
+                CompletedIo::Cqe(os_errno_to_cqe(user_data, errno))
             }
         }
-        Err(BlockingReadError::BufferTooSmall(needed)) => Ok(Some(GuestCqe::new(
-            sqe.user_data,
-            RING_EBUFFER_TOO_SMALL,
-            needed.min(u32::MAX as usize) as u32,
-        ))),
-        Err(BlockingReadError::Errno(errno)) => Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
+    }) {
+        Ok(()) => Ok(None),
+        Err(cqe) => Ok(Some(cqe)),
     }
 }
 

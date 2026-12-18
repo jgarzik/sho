@@ -444,11 +444,12 @@ fn fs_async_read_on_pipe_supports_op_cancel_and_domain_teardown() {
 
             (local.set $n (call $ring_enter (i32.const 0x0000) (i32.const 1) (i32.const 0x0100) (i32.const 4) (i32.const 2)))
             (if (i32.ne (local.get $n) (i32.const 2)) (then (return (i32.const -3))))
-            ;; CQE 0: ud=100 RING_ECANCELED; CQE 1: ud=300 RING_OK
-            (if (i64.ne (i64.load (i32.const 0x0100)) (i64.const 100)) (then (return (i32.const -4))))
-            (if (i32.ne (i32.load (i32.const 0x0108)) (i32.const {RING_ECANCELED})) (then (return (i32.const -5))))
-            (if (i64.ne (i64.load (i32.const 0x0110)) (i64.const 300)) (then (return (i32.const -6))))
-            (if (i32.ne (i32.load (i32.const 0x0118)) (i32.const {RING_OK})) (then (return (i32.const -7))))
+            ;; For zero-copy guest-DMA OP_FS_READ, OP_CANCEL completes first (ud=300 RING_OK)
+            ;; and ud=100 RING_ECANCELED is delivered strictly after the kernel io_uring CQE is reaped.
+            (if (i64.ne (i64.load (i32.const 0x0100)) (i64.const 300)) (then (return (i32.const -4))))
+            (if (i32.ne (i32.load (i32.const 0x0108)) (i32.const {RING_OK})) (then (return (i32.const -5))))
+            (if (i64.ne (i64.load (i32.const 0x0110)) (i64.const 100)) (then (return (i32.const -6))))
+            (if (i32.ne (i32.load (i32.const 0x0118)) (i32.const {RING_ECANCELED})) (then (return (i32.const -7))))
             (i32.const 1)
           )
         )
@@ -2079,4 +2080,152 @@ fn solo_wait_cancel_fifo_nonblocking_and_sync_direct_aux_regressions() {
         .join_timeout(Duration::from_secs(2))
         .expect("sync_direct aux check finished");
     assert_eq!(out3.result, Ok(vec![Val::I32(1)]));
+}
+
+#[test]
+fn external_review_2026_12_18_fifo_writer_and_async_stat_readdir_regressions() {
+    let tmp = TempDir::new("ext-rev-1218");
+    std::fs::write(tmp.path().join("alpha.txt"), b"hello").unwrap();
+    let fifo_path = tmp.path().join("reader_writer.fifo");
+    let fifo_c = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    // SAFETY: Valid NUL-terminated path for `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+    // 1. Finding #6: A writer already blocked on `open(fifo, O_WRONLY)` must NOT
+    //    receive `EPIPE`/lost data when a guest opens the FIFO for reading.
+    let writer_path = fifo_path.clone();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&writer_path)
+            .expect("open FIFO for write");
+        f.write_all(b"fifo-ok!")
+            .expect("write to FIFO without EPIPE");
+        f.flush().expect("flush FIFO");
+    });
+    std::thread::sleep(Duration::from_millis(20));
+
+    let open_r = FS_OPEN_READ;
+    let wat_fifo_read = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x200) "reader_writer.fifo")
+          (func (export "run") (param $dir i32) (result i32)
+            (local $fd i32)
+            ;; Open FIFO for reading.
+            (i32.store16 (i32.const 0) (i32.const {OP_FS_OPENAT}))
+            (i32.store16 (i32.const 2) (i32.const {open_r}))
+            (i32.store   (i32.const 4) (local.get $dir))
+            (i32.store   (i32.const 8) (i32.const 0x200))
+            (i32.store   (i32.const 12) (i32.const 18))
+            (i64.store   (i32.const 16) (i64.const 0))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (if (i32.ne (i32.load (i32.const 0x108)) (i32.const {RING_OK}))
+              (then (return (i32.const -1))))
+            (local.set $fd (i32.load (i32.const 0x10c)))
+
+            ;; Read 8 bytes written by the host writer thread.
+            (i32.store16 (i32.const 0) (i32.const {OP_FS_READ}))
+            (i32.store16 (i32.const 2) (i32.const 0))
+            (i32.store   (i32.const 4) (local.get $fd))
+            (i32.store   (i32.const 8) (i32.const 0x300))
+            (i32.store   (i32.const 12) (i32.const 16))
+            (i64.store   (i32.const 16) (i64.const -1))
+            (i64.store   (i32.const 24) (i64.const 2))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (if (i32.ne (i32.load (i32.const 0x108)) (i32.const 8))
+              (then (return (i32.const -2))))
+            ;; Check first byte 'f' (102) and last byte '!' (33).
+            (if (i32.ne (i32.load8_u (i32.const 0x300)) (i32.const 102))
+              (then (return (i32.const -3))))
+            (if (i32.ne (i32.load8_u (i32.const 0x307)) (i32.const 33))
+              (then (return (i32.const -4))))
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+    let kernel = Kernel::new(1);
+    let mut caps = CapTable::new();
+    let dir_h = caps
+        .insert_dir(tmp.path(), Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let mut spec = DomainSpec::new(compile_wat(&wat_fifo_read), "run");
+    spec.args = vec![Val::I32(dir_h.raw() as i32)];
+    spec.caps = caps;
+    let out = kernel
+        .spawn(spec)
+        .unwrap()
+        .join_timeout(Duration::from_secs(3))
+        .expect("FIFO read completed without deadlock");
+    writer.join().expect("FIFO writer succeeded without EPIPE");
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+
+    // 2. Finding #5: Async (`min_complete = 0`, `sync_direct = false`) OP_FS_STAT
+    //    and OP_FS_READDIR execute cleanly via the blocking FS helper pool.
+    let wat_async_fs = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x200) "alpha.txt")
+          (func (export "run") (param $dir i32) (result i32)
+            ;; Stat descriptor at 0x280: [path_ptr, path_len, out_ptr, out_len]
+            (i32.store (i32.const 0x280) (i32.const 0x200))
+            (i32.store (i32.const 0x284) (i32.const 9))
+            (i32.store (i32.const 0x288) (i32.const 0x300))
+            (i32.store (i32.const 0x28c) (i32.const {FS_STAT_RECORD_SIZE}))
+
+            ;; SQE 0: OP_FS_STAT
+            (i32.store16 (i32.const 0) (i32.const {OP_FS_STAT}))
+            (i32.store16 (i32.const 2) (i32.const 0))
+            (i32.store   (i32.const 4) (local.get $dir))
+            (i32.store   (i32.const 8) (i32.const 0x280))
+            (i32.store   (i32.const 12) (i32.const 16))
+            (i64.store   (i32.const 16) (i64.const 0))
+            (i64.store   (i32.const 24) (i64.const 11))
+
+            ;; SQE 1: OP_FS_READDIR
+            (i32.store16 (i32.const 32) (i32.const {OP_FS_READDIR}))
+            (i32.store16 (i32.const 34) (i32.const 0))
+            (i32.store   (i32.const 36) (local.get $dir))
+            (i32.store   (i32.const 40) (i32.const 0x400))
+            (i32.store   (i32.const 44) (i32.const 4096))
+            (i64.store   (i32.const 48) (i64.const 0))
+            (i64.store   (i32.const 56) (i64.const 12))
+
+            ;; Submit 2 SQEs in one batch (`sync_direct = false`), wait for both.
+            (if (i32.ne (call $ring_enter (i32.const 0) (i32.const 2) (i32.const 0x100) (i32.const 4) (i32.const 2)) (i32.const 2))
+              (then (return (i32.const -1))))
+            ;; Check both succeeded (>= 0) and stat size == 5 bytes (offset 0 in statx record).
+            (if (i32.lt_s (i32.load (i32.const 0x108)) (i32.const 0))
+              (then (return (i32.const -2))))
+            (if (i32.lt_s (i32.load (i32.const 0x118)) (i32.const 0))
+              (then (return (i32.const -3))))
+            (if (i64.ne (i64.load (i32.const 0x300)) (i64.const 5))
+              (then (return (i32.const -4))))
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+    let mut caps2 = CapTable::new();
+    let dir_h2 = caps2
+        .insert_dir(tmp.path(), Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let mut spec2 = DomainSpec::new(compile_wat(&wat_async_fs), "run");
+    spec2.args = vec![Val::I32(dir_h2.raw() as i32)];
+    spec2.caps = caps2;
+    let out2 = kernel
+        .spawn(spec2)
+        .unwrap()
+        .join_timeout(Duration::from_secs(3))
+        .expect("async stat + readdir completed");
+    assert_eq!(out2.result, Ok(vec![Val::I32(1)]));
 }

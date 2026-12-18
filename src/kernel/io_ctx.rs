@@ -29,6 +29,11 @@ pub(super) enum PendingGuestSqe {
         owner_worker: usize,
         target_handle: Option<CapHandle>,
         cancelled: Arc<AtomicBool>,
+        /// True for zero-copy guest-DMA ops (`Read`, `Write`, `Recv`, `Send`)
+        /// where `RING_ECANCELED` must be deferred until the real `io_uring`
+        /// CQE is reaped so the guest cannot reuse the buffer while the kernel
+        /// is still reading/writing it.
+        uses_guest_dma: bool,
     },
     BlockingIo {
         user_data: u64,
@@ -302,6 +307,15 @@ pub(super) enum IoOpResources {
     },
 }
 
+impl IoOpResources {
+    pub(super) const fn uses_guest_dma(&self) -> bool {
+        matches!(
+            self,
+            Self::Read { .. } | Self::Write { .. } | Self::Recv { .. } | Self::Send { .. }
+        )
+    }
+}
+
 pub(super) struct InFlightIo {
     pub(super) domain_slot: Weak<DomainSlot>,
     pub(super) ring_state: Arc<Mutex<DomainRingState>>,
@@ -435,8 +449,32 @@ impl WorkerIoCtx {
         let Some(entry) = self.in_flight.remove(&io_id) else {
             return;
         };
+        let uses_guest_dma = entry.resources.uses_guest_dma();
         if entry.cancelled.load(Ordering::SeqCst) {
             Self::reap_cancelled_io(entry.resources, cqe.res);
+            drop(entry.buf_guard);
+            if uses_guest_dma {
+                // Deliver deferred `RING_ECANCELED` strictly AFTER the kernel
+                // CQE has been reaped so the guest buffer is safe to reuse.
+                let delivered = {
+                    let mut rs = lock_unpoisoned(&entry.ring_state);
+                    if let Some(pos) = rs.pending.iter().position(
+                        |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
+                    ) {
+                        rs.pending.swap_remove(pos);
+                        rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe::err(
+                            entry.user_data,
+                            RING_ECANCELED,
+                        )));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if delivered && let Some(slot) = entry.domain_slot.upgrade() {
+                    shared.wake_domain_on_worker(&slot, self.worker_id);
+                }
+            }
             return;
         }
         let (completed, created_handle) = Self::complete_single_io(
@@ -447,10 +485,26 @@ impl WorkerIoCtx {
             cqe.res,
         );
 
-        let raced_cancel = {
+        let (raced_cancel, should_wake) = {
             let mut rs = lock_unpoisoned(&entry.ring_state);
             if entry.cancelled.load(Ordering::SeqCst) {
-                true
+                let delivered = if uses_guest_dma {
+                    if let Some(pos) = rs.pending.iter().position(
+                        |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
+                    ) {
+                        rs.pending.swap_remove(pos);
+                        rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe::err(
+                            entry.user_data,
+                            RING_ECANCELED,
+                        )));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                (true, delivered)
             } else {
                 if let Some(pos) = rs.pending.iter().position(
                     |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
@@ -458,16 +512,13 @@ impl WorkerIoCtx {
                     rs.pending.swap_remove(pos);
                 }
                 rs.completed_io.push_back(completed);
-                false
+                (false, true)
             }
         };
-        if raced_cancel {
-            if let Some(h) = created_handle {
-                let _ = lock_unpoisoned(&entry.caps).revoke(h);
-            }
-            return;
+        if raced_cancel && let Some(h) = created_handle {
+            let _ = lock_unpoisoned(&entry.caps).revoke(h);
         }
-        if let Some(slot) = entry.domain_slot.upgrade() {
+        if should_wake && let Some(slot) = entry.domain_slot.upgrade() {
             shared.wake_domain_on_worker(&slot, self.worker_id);
         }
     }
@@ -1009,6 +1060,7 @@ where
         };
         let io_id = ctx.shared.alloc_io_id();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let uses_guest_dma = resources.uses_guest_dma();
         let entry = InFlightIo {
             domain_slot: Arc::downgrade(&ctx.slot),
             ring_state: Arc::clone(ring_state),
@@ -1045,6 +1097,7 @@ where
                 owner_worker: worker_id,
                 target_handle,
                 cancelled,
+                uses_guest_dma,
             });
         Ok(())
     })
@@ -1184,12 +1237,51 @@ pub(super) fn cancel_worker_io(owner_worker: usize, io_id: u64) {
 }
 
 /// Submits a non-`io_uring` blocking libc/NSS DNS operation (`getaddrinfo`) to
-/// the dedicated lazy bounded helper pool, enforcing a per-domain in-flight cap
-/// so one domain cannot stall peer domains.
+/// the dedicated lazy bounded DNS helper pool.
 pub(super) fn submit_blocking_dns_io<F>(
     ring_state: &Arc<Mutex<DomainRingState>>,
     user_data: u64,
     target_handle: Option<CapHandle>,
+    work: F,
+) -> Result<(), GuestCqe>
+where
+    F: FnOnce() -> CompletedIo + Send + 'static,
+{
+    submit_blocking_pool_io(
+        ring_state,
+        user_data,
+        target_handle,
+        |shared| shared.dns_blocking_pool(),
+        work,
+    )
+}
+
+/// Submits a potentially blocking filesystem metadata/directory operation
+/// (`statx`/`openat2`/`getdents64`) to the lazy bounded FS helper pool when
+/// peer domains are runnable or the call is asynchronous.
+pub(super) fn submit_blocking_fs_io<F>(
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    user_data: u64,
+    target_handle: Option<CapHandle>,
+    work: F,
+) -> Result<(), GuestCqe>
+where
+    F: FnOnce() -> CompletedIo + Send + 'static,
+{
+    submit_blocking_pool_io(
+        ring_state,
+        user_data,
+        target_handle,
+        |shared| shared.fs_blocking_pool(),
+        work,
+    )
+}
+
+fn submit_blocking_pool_io<F>(
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    user_data: u64,
+    target_handle: Option<CapHandle>,
+    select_pool: fn(&KernelShared) -> &BlockingPool,
     work: F,
 ) -> Result<(), GuestCqe>
 where
@@ -1226,7 +1318,7 @@ where
     let slot_weak = Arc::downgrade(&slot);
     let shared_clone = Arc::clone(&shared);
     let cancel_clone = Arc::clone(&cancelled);
-    let submitted = shared.dns_blocking_pool().submit(Box::new(move || {
+    let submitted = select_pool(&shared).submit(Box::new(move || {
         let _blocking_guard = blocking_guard;
         if cancel_clone.load(Ordering::SeqCst) {
             return;

@@ -202,6 +202,7 @@ pub(super) struct KernelShared {
     pub(super) next_timer_seq: AtomicU64,
     pub(super) next_io_id: AtomicU64,
     pub(super) dns_blocking_pool: OnceLock<BlockingPool>,
+    pub(super) fs_blocking_pool: OnceLock<BlockingPool>,
     pub(super) shutdown: AtomicBool,
     pub(super) next_domain_id: AtomicU64,
 }
@@ -222,6 +223,11 @@ impl KernelShared {
     pub(super) fn dns_blocking_pool(&self) -> &BlockingPool {
         self.dns_blocking_pool
             .get_or_init(|| BlockingPool::new("sho-dns-helper", self.workers.len()))
+    }
+
+    pub(super) fn fs_blocking_pool(&self) -> &BlockingPool {
+        self.fs_blocking_pool
+            .get_or_init(|| BlockingPool::new("sho-fs-helper", self.workers.len()))
     }
 
     pub(super) fn wake_worker(&self, idx: usize) -> bool {
@@ -526,6 +532,7 @@ impl Kernel {
             next_timer_seq: AtomicU64::new(1),
             next_io_id: AtomicU64::new(1),
             dns_blocking_pool: OnceLock::new(),
+            fs_blocking_pool: OnceLock::new(),
             shutdown: AtomicBool::new(false),
             next_domain_id: AtomicU64::new(1),
         });
@@ -686,9 +693,12 @@ impl Drop for Kernel {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        // Detach DNS helper threads on shutdown so a hung libc `getaddrinfo`
-        // lookup never deadlocks `Kernel::drop`.
+        // Detach blocking helper threads on shutdown so a hung libc `getaddrinfo`
+        // or stalled NFS/FUSE syscall never deadlocks `Kernel::drop`.
         if let Some(pool) = self.shared.dns_blocking_pool.get() {
+            pool.shutdown(true);
+        }
+        if let Some(pool) = self.shared.fs_blocking_pool.get() {
             pool.shutdown(true);
         }
     }

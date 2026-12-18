@@ -288,33 +288,54 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
     {
         let mut rs = lock_unpoisoned(ring_state);
         if let Some(pos) = rs.pending.iter().position(|p| p.user_data() == target) {
-            let removed = rs.pending.remove(pos);
-            match removed {
-                PendingGuestSqe::IpcSend { channel, .. }
-                | PendingGuestSqe::IpcRecv { channel, .. } => {
-                    if let Some(id) = dom_id {
-                        channel.remove_waiter(id);
+            // For zero-copy guest-DMA ops (`Read`/`Write`/`Recv`/`Send`), leave
+            // the entry in `rs.pending` and defer `RING_ECANCELED` until the
+            // real `io_uring` CQE is reaped so the guest cannot reuse its
+            // buffer while the kernel is still accessing it.
+            if let PendingGuestSqe::AsyncIo {
+                io_id,
+                owner_worker,
+                cancelled,
+                uses_guest_dma: true,
+                ..
+            } = &rs.pending[pos]
+            {
+                if cancelled.swap(true, Ordering::SeqCst) {
+                    rs.ready_cqes
+                        .push_back(GuestCqe::err(sqe.user_data, RING_ENOENT));
+                } else {
+                    cancel_io = Some((*owner_worker, *io_id));
+                    rs.ready_cqes.push_back(GuestCqe::ok(sqe.user_data, 0));
+                }
+            } else {
+                let removed = rs.pending.remove(pos);
+                match removed {
+                    PendingGuestSqe::IpcSend { channel, .. }
+                    | PendingGuestSqe::IpcRecv { channel, .. } => {
+                        if let Some(id) = dom_id {
+                            channel.remove_waiter(id);
+                        }
+                    }
+                    PendingGuestSqe::Timeout { armed_cancel, .. } => {
+                        cancel_timer = armed_cancel;
+                    }
+                    PendingGuestSqe::AsyncIo {
+                        io_id,
+                        owner_worker,
+                        cancelled,
+                        ..
+                    } => {
+                        cancelled.store(true, Ordering::SeqCst);
+                        cancel_io = Some((owner_worker, io_id));
+                    }
+                    PendingGuestSqe::BlockingIo { cancelled, .. } => {
+                        cancelled.store(true, Ordering::SeqCst);
                     }
                 }
-                PendingGuestSqe::Timeout { armed_cancel, .. } => {
-                    cancel_timer = armed_cancel;
-                }
-                PendingGuestSqe::AsyncIo {
-                    io_id,
-                    owner_worker,
-                    cancelled,
-                    ..
-                } => {
-                    cancelled.store(true, Ordering::SeqCst);
-                    cancel_io = Some((owner_worker, io_id));
-                }
-                PendingGuestSqe::BlockingIo { cancelled, .. } => {
-                    cancelled.store(true, Ordering::SeqCst);
-                }
+                rs.ready_cqes
+                    .push_back(GuestCqe::err(target, RING_ECANCELED));
+                rs.ready_cqes.push_back(GuestCqe::ok(sqe.user_data, 0));
             }
-            rs.ready_cqes
-                .push_back(GuestCqe::err(target, RING_ECANCELED));
-            rs.ready_cqes.push_back(GuestCqe::ok(sqe.user_data, 0));
         } else {
             rs.ready_cqes
                 .push_back(GuestCqe::err(sqe.user_data, RING_ENOENT));
@@ -464,12 +485,13 @@ fn dispatch_guest_sqe(
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),
         },
-        OP_FS_STAT => match handle_guest_fs_stat(caller, caps, sqe)? {
+        OP_FS_STAT => match handle_guest_fs_stat(caller, caps, ring_state, sqe, sync_direct)? {
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),
         },
         OP_FS_READDIR => {
-            if let Some(cqe) = handle_guest_fs_readdir(caller, caps, sqe)? {
+            if let Some(cqe) = handle_guest_fs_readdir(caller, caps, ring_state, sqe, sync_direct)?
+            {
                 push_ready(cqe);
             }
         }
