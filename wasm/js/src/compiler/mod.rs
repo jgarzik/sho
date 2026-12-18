@@ -5095,8 +5095,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         let f_overflow = self.mc.import_fn("js_rt_stack_overflow", 1, false);
-        let f_gen_enter = self.mc.import_fn("js_rt_gen_enter", 4, true);
-        let f_gen_env = self.mc.import_fn("js_rt_gen_saved_env", 2, true);
+        let f_gen_enter = self.mc.import_fn_sig_ret(
+            "js_rt_gen_enter",
+            &[WasmType::I32, WasmType::I32, WasmType::I32, WasmType::I32],
+            &[WasmType::I64],
+        );
 
         let num_slots = self.max_slots.max(1);
         // Assemble directly into `self.body` (which already carries all local declarations!).
@@ -5121,20 +5124,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_set(self.l_ic_base);
         }
 
-        // pc = js_rt_gen_enter(rt, gen_slot, f_base, num_slots)
+        // packed = js_rt_gen_enter(rt, gen_slot, f_base, num_slots)
+        // lo32 = pc, hi32 = saved_env
         self.body.local_get(P_RT);
         self.emit_p_this();
         self.body.local_get(self.l_frame_base);
         self.body.local_get(self.l_gen_num_slots);
         self.body.call(f_gen_enter);
-        self.body.local_set(self.l_gen_pc);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i32_wrap_i64();
+        self.body.local_tee(self.l_gen_pc);
 
-        // Restore `l_cur_env`: on resume (`pc > 0`) load saved env, on initial start use `P_ENV`.
-        self.body.local_get(self.l_gen_pc);
+        // Restore `l_cur_env`: on resume (`pc > 0`) unpack hi32(packed), on initial start use `P_ENV`.
         self.body.if_void();
-        self.body.local_get(P_RT);
-        self.emit_p_this();
-        self.body.call(f_gen_env);
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(32);
+        self.body.i64_shr_u();
+        self.body.i32_wrap_i64();
         self.body.local_set(self.l_cur_env);
         self.body.else_op();
         self.body.local_get(P_ENV);

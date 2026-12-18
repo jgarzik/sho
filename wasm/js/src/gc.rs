@@ -2959,6 +2959,37 @@ impl ShadowStack {
         unsafe { self.ptr.as_ptr().add(slot).write(val) };
     }
 
+    /// Copies `len` slots starting at `base` into `dst` (reusing `dst`'s capacity).
+    #[inline]
+    pub fn copy_range_into(&self, base: usize, len: usize, dst: &mut Vec<JsValue>) {
+        assert!(
+            base.checked_add(len)
+                .is_some_and(|end| end <= self.cap as usize),
+            "shadow stack range out of bounds"
+        );
+        dst.clear();
+        dst.reserve(len);
+        // SAFETY: Bounds checked above; `dst`'s heap buffer is disjoint from `self.ptr`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(base), dst.as_mut_ptr(), len);
+            dst.set_len(len);
+        }
+    }
+
+    /// Copies `src` into shadow-stack slots starting at `base`.
+    #[inline]
+    pub fn copy_from_slice(&mut self, base: usize, src: &[JsValue]) {
+        assert!(
+            base.checked_add(src.len())
+                .is_some_and(|end| end <= self.cap as usize),
+            "shadow stack range out of bounds"
+        );
+        // SAFETY: Bounds checked above; `src` is disjoint from `self.ptr`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr().add(base), src.len());
+        }
+    }
+
     /// Visits every active rooted slot via raw reads (never forming a slice reference).
     #[inline]
     pub fn for_each_active(&self, mut f: impl FnMut(JsValue)) {

@@ -35,6 +35,14 @@ pub const MAX_CALL_DEPTH: u32 = 128;
 pub(super) const MAX_MICROTASKS_PER_TURN: usize = 100_000;
 pub const MAX_ITER_ELEMS: usize = 1_000_000;
 
+/// Outcome of stepping an ES6 Generator without allocating `{ value, done }`.
+pub(crate) enum GenStepOutcome {
+    Yielded(JsValue),
+    Done(JsValue),
+    /// Raw inner iterator result object delegated via `yield*`.
+    RawResult(JsValue),
+}
+
 /// Callback invoked by indirect `eval(...)` and `Function(...)` to compile and
 /// execute JavaScript source dynamically via `sho.ring_enter`.
 pub type EvalCompilerFn = fn(&mut Runtime, &str, bool) -> JsResult<JsValue>;
@@ -4651,16 +4659,15 @@ impl Runtime {
     }
 
     /// Resumes an ES6 Generator instance via `.next(v)`, `.return(v)`, or `.throw(e)`.
-    pub fn resume_generator(
+    /// Direct result of stepping an ES6 Generator state machine without
+    /// allocating an intermediate `{ value, done }` iterator result object.
+    pub(crate) fn resume_generator_step(
         &mut self,
+        gen_ref: GcRef,
         gen_val: JsValue,
         kind: GenResumeKind,
         arg_val: JsValue,
-    ) -> JsResult<JsValue> {
-        let Some(gen_ref) = gen_val.as_object_ref() else {
-            self.throw_type_error("Generator.prototype method requires a Generator");
-            return Err(JsThrow);
-        };
+    ) -> JsResult<GenStepOutcome> {
         let (status, script_id, table_slot, outer_env, init_args) =
             match &self.heap.get_object(gen_ref).kind {
                 ObjectKind::Generator(g) => (
@@ -4668,10 +4675,10 @@ impl Runtime {
                     g.script_id,
                     g.table_slot,
                     g.outer_env,
-                    if g.status == GenStatus::SuspendedStart {
-                        g.args.clone()
+                    if g.status == GenStatus::SuspendedStart && !g.args.is_empty() {
+                        Some(g.args.clone())
                     } else {
-                        Vec::new()
+                        None
                     },
                 ),
                 _ => {
@@ -4687,8 +4694,8 @@ impl Runtime {
             }
             GenStatus::Completed => {
                 return match kind {
-                    GenResumeKind::Next => self.alloc_iter_result(JsValue::UNDEFINED, true),
-                    GenResumeKind::Return => self.alloc_iter_result(arg_val, true),
+                    GenResumeKind::Next => Ok(GenStepOutcome::Done(JsValue::UNDEFINED)),
+                    GenResumeKind::Return => Ok(GenStepOutcome::Done(arg_val)),
                     GenResumeKind::Throw => {
                         self.pending_exception = arg_val;
                         Err(JsThrow)
@@ -4700,7 +4707,7 @@ impl Runtime {
                     if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
                         Self::complete_generator(g);
                     }
-                    return self.alloc_iter_result(arg_val, true);
+                    return Ok(GenStepOutcome::Done(arg_val));
                 }
                 if kind == GenResumeKind::Throw {
                     if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
@@ -4722,8 +4729,9 @@ impl Runtime {
             g.yield_val = JsValue::UNDEFINED;
         }
 
+        let args_slice: &[JsValue] = init_args.as_deref().unwrap_or(&[]);
         self.new_target_stack.push(JsValue::UNDEFINED);
-        let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &init_args, outer_env);
+        let call_res = self.invoke_compiled(script_id, table_slot, gen_val, args_slice, outer_env);
         self.new_target_stack.pop();
         match call_res {
             Err(JsThrow) => {
@@ -4739,7 +4747,9 @@ impl Runtime {
                             let dy = g.did_yield;
                             let raw = g.suspend_kind == SuspendKind::YieldRaw;
                             let val = g.yield_val;
-                            g.args.clear();
+                            if !g.args.is_empty() {
+                                g.args.clear();
+                            }
                             g.resume_val = JsValue::UNDEFINED;
                             g.yield_val = JsValue::UNDEFINED;
                             g.suspend_kind = SuspendKind::Yield;
@@ -4753,11 +4763,30 @@ impl Runtime {
                         _ => unreachable!(),
                     };
                 if did_yield && yield_raw {
-                    Ok(out_val)
+                    Ok(GenStepOutcome::RawResult(out_val))
+                } else if did_yield {
+                    Ok(GenStepOutcome::Yielded(out_val))
                 } else {
-                    self.alloc_iter_result(out_val, !did_yield)
+                    Ok(GenStepOutcome::Done(out_val))
                 }
             }
+        }
+    }
+
+    pub fn resume_generator(
+        &mut self,
+        gen_val: JsValue,
+        kind: GenResumeKind,
+        arg_val: JsValue,
+    ) -> JsResult<JsValue> {
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            self.throw_type_error("Generator.prototype method requires a Generator");
+            return Err(JsThrow);
+        };
+        match self.resume_generator_step(gen_ref, gen_val, kind, arg_val)? {
+            GenStepOutcome::Yielded(v) => self.alloc_iter_result(v, false),
+            GenStepOutcome::Done(v) => self.alloc_iter_result(v, true),
+            GenStepOutcome::RawResult(obj) => Ok(obj),
         }
     }
 

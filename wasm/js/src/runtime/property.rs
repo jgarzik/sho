@@ -1462,6 +1462,81 @@ impl Runtime {
         iter: JsValue,
         next_method: JsValue,
     ) -> JsResult<Option<JsValue>> {
+        // Fast path: stepping an intrinsic ES6 Generator directly avoids
+        // allocating a throwaway `{ value, done }` object and two property
+        // lookups on every `for...of` / destructuring / spread step.
+        if let Some(gen_ref) = iter.as_object_ref()
+            && let Some(fn_ref) = next_method.as_object_ref()
+            && matches!(
+                self.heap.get_object(fn_ref).kind,
+                ObjectKind::Function(JsFunction::Native {
+                    func: crate::gc::NativeFn::GeneratorProtoNext,
+                    ..
+                })
+            )
+            && matches!(self.heap.get_object(gen_ref).kind, ObjectKind::Generator(_))
+        {
+            let saved_sp = self.shadow.sp();
+            if self.shadow.push(iter).is_none() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let step = self.resume_generator_step(
+                gen_ref,
+                iter,
+                crate::gc::GenResumeKind::Next,
+                JsValue::UNDEFINED,
+            );
+            match step {
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+                Ok(super::GenStepOutcome::Yielded(v)) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(Some(v));
+                }
+                Ok(super::GenStepOutcome::Done(_)) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(None);
+                }
+                Ok(super::GenStepOutcome::RawResult(result)) => {
+                    // `yield*` delegated a raw inner iterator result object;
+                    // inspect `.done` and `.value` via full property semantics.
+                    if !result.is_object() {
+                        self.shadow.pop_to(saved_sp);
+                        self.throw_type_error("Iterator result is not an object");
+                        return Err(JsThrow);
+                    }
+                    if self.shadow.push(result).is_none() {
+                        self.shadow.pop_to(saved_sp);
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let done_val = match self.get_property_sym(result, SYM_DONE) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            self.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    if self.to_boolean(done_val) {
+                        self.shadow.pop_to(saved_sp);
+                        return Ok(None);
+                    }
+                    let value = match self.get_property_sym(result, SYM_VALUE) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            self.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(Some(value));
+                }
+            }
+        }
         let saved_sp = self.shadow.sp();
         if self.shadow.push(iter).is_none() || self.shadow.push(next_method).is_none() {
             self.shadow.pop_to(saved_sp);

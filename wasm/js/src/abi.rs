@@ -2328,41 +2328,31 @@ pub extern "C" fn js_rt_iter_close(rt_ptr: u32, iter_slot: u32, is_throw: u32) -
 
 /// Enters or resumes a compiled ES6 Generator state machine.
 ///
-/// Returns the next basic-block PC (`0` on initial start; `>= 1` on resume).
-/// When `pc > 0`, restores the generator's saved shadow-stack frame into
-/// `shadow[f_base .. f_base + num_slots]`.
+/// Returns packed `u64`: `lo32 = next basic-block PC` (`0` on initial start;
+/// `>= 1` on resume), `hi32 = saved JsEnv GcRef.0` (`u32::MAX` if `None`).
+/// When `pc > 0`, restores the generator's saved shadow-stack frame directly
+/// into `shadow[f_base .. f_base + num_slots]` without intermediate allocation.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_slots: u32) -> i32 {
+pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_slots: u32) -> u64 {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
         let Some(gen_ref) = gen_val.as_object_ref() else {
-            return 0;
+            return (u64::from(u32::MAX)) << 32;
         };
-        let (pc, saved) = match rt.gen_data(gen_ref) {
-            Some(g) => (g.pc, g.saved_slots.clone()),
-            None => return 0,
+        let Some(g) = rt.gen_data(gen_ref) else {
+            return (u64::from(u32::MAX)) << 32;
         };
+        let pc = g.pc;
+        let saved_env = g.saved_env.map_or(u32::MAX, |r| r.0);
         if pc > 0 {
-            let n = saved.len().min(num_slots as usize);
-            for (i, &v) in saved.iter().take(n).enumerate() {
-                rt.shadow.set(f_base as usize + i, v);
-            }
+            let n = g.saved_slots.len().min(num_slots as usize);
+            // SAFETY: `g.saved_slots` lives on the Rust heap inside `rt.heap`,
+            // disjoint from `rt.shadow`'s fixed buffer.
+            let src_ptr = g.saved_slots.as_ptr();
+            let src = unsafe { std::slice::from_raw_parts(src_ptr, n) };
+            rt.shadow.copy_from_slice(f_base as usize, src);
         }
-        pc as i32
-    })
-}
-
-/// Returns the saved `JsEnv` `GcRef.0` (`u32::MAX` if `None`) for a resuming state machine.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gen_saved_env(rt_ptr: u32, gen_slot: u32) -> u32 {
-    with_rt(rt_ptr, |rt| {
-        let gen_val = rt.shadow.get(gen_slot as usize);
-        let Some(gen_ref) = gen_val.as_object_ref() else {
-            return u32::MAX;
-        };
-        rt.gen_data(gen_ref)
-            .and_then(|g| g.saved_env)
-            .map_or(u32::MAX, |r| r.0)
+        u64::from(pc) | (u64::from(saved_env) << 32)
     })
 }
 
@@ -2400,18 +2390,23 @@ pub extern "C" fn js_rt_gen_yield(
         let Some(gen_ref) = gen_val.as_object_ref() else {
             return;
         };
-        let mut snapshot = Vec::with_capacity(num_slots as usize);
-        for i in 0..num_slots as usize {
-            snapshot.push(rt.shadow.get(f_base as usize + i));
-        }
         let saved_env = if cur_env == u32::MAX {
             None
         } else {
             Some(GcRef(cur_env))
         };
-        if let Some(g) = rt.gen_data_mut(gen_ref) {
+        // Snapshot the shadow-stack range directly into `g.saved_slots` in place,
+        // reusing its existing capacity across repeated `yield` suspensions.
+        let shadow = &rt.shadow;
+        let gen_data = match &mut rt.heap.get_object_mut(gen_ref).kind {
+            ObjectKind::Generator(g) => Some(&mut **g),
+            ObjectKind::AsyncFrame(f) => Some(&mut f.frame),
+            ObjectKind::AsyncGenerator(ag) => Some(&mut ag.frame),
+            _ => None,
+        };
+        if let Some(g) = gen_data {
             g.pc = resume_pc;
-            g.saved_slots = snapshot;
+            shadow.copy_range_into(f_base as usize, num_slots as usize, &mut g.saved_slots);
             g.saved_env = saved_env;
             g.yield_val = yield_val;
             g.did_yield = true;
