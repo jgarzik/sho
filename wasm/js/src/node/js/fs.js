@@ -508,26 +508,28 @@
 
   const fsPromises = {
     constants: fsConstants,
-    readFile: (p, opts) => {
+    readFile: (p, opts) => new Promise((resolve, reject) => {
       const pathStr = toPathStr(p);
       const enc = typeof opts === 'string' ? opts : (opts && opts.encoding ? opts.encoding : null);
       const wantUtf8 = enc === 'utf8' || enc === 'utf-8';
-      return new Promise((resolve, reject) => {
-        b.fsReadFileAsync(pathStr, wantUtf8, (status, data, osErrno) => {
-          if (status < 0) {
-            const err = internal.makeRingError(status, 'open', osErrno);
-            err.path = pathStr;
-            reject(err);
-            return;
-          }
-          if (enc && !wantUtf8) {
+      b.fsReadFileAsync(pathStr, wantUtf8, (status, data, osErrno) => {
+        if (status < 0) {
+          const err = internal.makeRingError(status, 'open', osErrno);
+          err.path = pathStr;
+          reject(err);
+          return;
+        }
+        if (enc && !wantUtf8) {
+          try {
             resolve(b.decodeBytes(data, 0, data.length, enc));
-          } else {
-            resolve(data);
+          } catch (err) {
+            reject(err);
           }
-        });
+        } else {
+          resolve(data);
+        }
       });
-    },
+    }),
     writeFile: async (p, data, opts) => { writeFileSync(p, data, opts); },
     appendFile: async (p, data, opts) => { appendFileSync(p, data, opts); },
     stat: (p) => new Promise((resolve, reject) => {

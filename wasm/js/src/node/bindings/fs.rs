@@ -1,5 +1,6 @@
 //! Capability-based filesystem bindings (`OP_FS_*` sync + async).
 
+use crate::gc::ObjectKind;
 use crate::host::{
     FS_FSYNC_DATA, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL, FS_OPEN_READ,
     FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, GuestCqe,
@@ -154,6 +155,20 @@ pub(super) fn b_fs_write_sync(
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
     let data_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // Coerce all numeric arguments BEFORE borrowing `data_val` so hostile
+    // `valueOf()` hooks cannot detach/resize `data_val`'s backing ArrayBuffer.
+    let raw_offset = arg_u32(rt, args, 2, 0)? as usize;
+    let raw_req_len = if args.get(3).is_none_or(|v| v.is_undefined() || v.is_null()) {
+        None
+    } else {
+        Some(arg_u32(rt, args, 3, 0)? as usize)
+    };
+    let pos_v = args.get(4).copied().unwrap_or(JsValue::NULL);
+    let file_off = if pos_v.is_null() || pos_v.is_undefined() {
+        u64::MAX
+    } else {
+        rt.to_number(pos_v)?.max(0.0) as u64
+    };
     let borrowed = borrow_js_bytes(rt, data_val);
     let owned: Vec<u8>;
     let total_len = if let Some((_, base, end)) = borrowed {
@@ -163,18 +178,8 @@ pub(super) fn b_fs_write_sync(
         owned = extract_bytes(rt, data_val)?;
         owned.len()
     };
-    let offset = (arg_u32(rt, args, 2, 0)? as usize).min(total_len);
-    let req_len = if args.get(3).is_none_or(|v| v.is_undefined() || v.is_null()) {
-        total_len - offset
-    } else {
-        (arg_u32(rt, args, 3, 0)? as usize).min(total_len - offset)
-    };
-    let pos_v = args.get(4).copied().unwrap_or(JsValue::NULL);
-    let file_off = if pos_v.is_null() || pos_v.is_undefined() {
-        u64::MAX
-    } else {
-        rt.to_number(pos_v)?.max(0.0) as u64
-    };
+    let offset = raw_offset.min(total_len);
+    let req_len = raw_req_len.map_or(total_len - offset, |r| r.min(total_len - offset));
     let write_res: Result<usize, GuestCqe> = (|| {
         let slice = if let Some((buf_ref, base, _)) = borrowed {
             js_buf_slice(rt, buf_ref, base + offset, base + offset + req_len)
@@ -469,25 +474,31 @@ pub(super) fn b_fs_readdir_sync(
     let mut rt = rt.shadow_scope();
     if !with_types {
         names_only.sort_unstable();
-        let mut vals = Vec::with_capacity(names_only.len());
+        let arr_val = rt.alloc_array(Vec::with_capacity(names_only.len()));
+        rt.root(arr_val)?;
+        let arr_ref = arr_val.as_object_ref().expect("array");
         for name in names_only {
             let ns = rt.alloc_string(name);
-            rt.root(ns)?;
-            vals.push(ns);
+            if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(arr_ref).kind {
+                arr.push(ns);
+            }
         }
-        return Ok(rt.alloc_array(vals));
+        return Ok(arr_val);
     }
-    let mut vals = Vec::with_capacity(entries.len());
+    let arr_val = rt.alloc_array(Vec::with_capacity(entries.len()));
+    rt.root(arr_val)?;
+    let arr_ref = arr_val.as_object_ref().expect("array");
     for (name, d_type) in entries {
         let o_ref = rt.alloc_ordinary_ref();
         let o = JsValue::from_object(o_ref);
-        rt.root(o)?;
+        if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(arr_ref).kind {
+            arr.push(o);
+        }
         let ns = rt.alloc_string(name);
         set_prop(&mut rt, o_ref, "name", ns);
         set_prop(&mut rt, o_ref, "type", JsValue::from_i32(i32::from(d_type)));
-        vals.push(o);
     }
-    Ok(rt.alloc_array(vals))
+    Ok(arr_val)
 }
 
 pub(super) fn b_fs_mkdir_sync(
@@ -686,7 +697,7 @@ fn on_async_read_file_open(
             handle: fd,
             ptr,
             len,
-            arg: 0,
+            arg: u64::MAX,
             ..GuestSqe::default()
         },
         PendingAsyncOp {
@@ -754,7 +765,7 @@ fn on_async_read_file_chunk(
                 handle: fd,
                 ptr,
                 len: rem as u32,
-                arg: total as u64,
+                arg: u64::MAX,
                 ..GuestSqe::default()
             },
             PendingAsyncOp {

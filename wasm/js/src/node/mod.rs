@@ -386,6 +386,9 @@ pub struct NodeState {
     pub http_head_shape: Option<crate::value::ShapeId>,
     /// Active `OP_TIMEOUT` user_data currently armed in kernel ring for timers.
     pub armed_timer_ud: Option<u64>,
+    /// Deadline (epoch ms) corresponding to `armed_timer_ud`, kept armed across
+    /// I/O wakeups so timers do not cancel/re-arm on every network event.
+    pub armed_timer_due_ms: Option<i64>,
     /// Cached JS references (`binding`, `internal`, hooks, `workerEventHandler`).
     pub roots: FxHashMap<String, JsValue>,
     /// `evt_rx` async recv `user_data` if currently armed.
@@ -448,6 +451,7 @@ impl NodeState {
             stats_shape: None,
             http_head_shape: None,
             armed_timer_ud: None,
+            armed_timer_due_ms: None,
             roots: FxHashMap::default(),
             evt_rx_ud: None,
             parent_rx_ud: None,
@@ -2002,9 +2006,9 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             }
         }
 
-        // 2. Drain any stashed CQEs; only perform a non-blocking `ring_enter(..., 0)`
-        //    poll here when immediates or timers will keep this turn busy, otherwise
-        //    Step 5 merges all `queued_sqes` into one blocking `ring_enter(..., 1)`.
+        // 2. Drain any stashed CQEs; when timers or immediates will keep this
+        //    turn busy, flush queued SQEs or perform a non-blocking poll so
+        //    ready I/O completions are never starved by `setImmediate`/0ms timer loops.
         stashed.clear();
         host_drain_stashed_cqes(&mut stashed);
         let has_immediates = rt
@@ -2012,15 +2016,37 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             .as_ref()
             .is_some_and(|n| !n.immediate_queue.is_empty());
         let has_queued = rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty());
-        if stashed.is_empty() && (fired_timer || has_immediates) && has_queued {
-            flush_queued_sqes_nonblocking(rt);
-            host_drain_stashed_cqes(&mut stashed);
+        let has_inflight_io = rt
+            .node
+            .as_ref()
+            .is_some_and(|n| !n.async_ops.is_empty() || n.armed_timer_ud.is_some());
+        if stashed.is_empty() && (fired_timer || has_immediates) {
+            if has_queued {
+                flush_queued_sqes_nonblocking(rt);
+                host_drain_stashed_cqes(&mut stashed);
+            } else if has_inflight_io {
+                let n = host_ring_enter(&[], &mut cqes, 0);
+                if n > 0 {
+                    let count = (n as usize).min(cqes.len());
+                    stashed.extend_from_slice(&cqes[..count]);
+                }
+            }
         }
         let mut dispatched_cqe = false;
         if !stashed.is_empty() {
-            dispatched_cqe = true;
             for i in 0..stashed.len() {
                 let cqe = stashed[i];
+                if let Some(node) = rt.node.as_mut()
+                    && node.armed_timer_ud == Some(cqe.user_data)
+                {
+                    node.armed_timer_ud = None;
+                    node.armed_timer_due_ms = None;
+                    continue;
+                }
+                if cqe.user_data == 0 {
+                    continue;
+                }
+                dispatched_cqe = true;
                 let res = dispatch_async_cqe(rt, cqe);
                 let step = capture_callback_result(rt, res).and_then(|()| drain_turn_queues(rt));
                 if step.is_err() || rt.node.as_ref().is_some_and(|n| n.exited) {
@@ -2087,6 +2113,11 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             continue;
         }
         if !has_refed_timers && !has_refed_io {
+            // Flush any trailing fire-and-forget SQEs (e.g. `OP_IO_CLOSE`) before
+            // firing lifecycle hooks or returning to REPL/exit.
+            if rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty()) {
+                flush_queued_sqes_nonblocking(rt);
+            }
             // Fire `process.emit('beforeExit')` once when the loop empties; if
             // listeners schedule new work, continue looping.
             let is_repl = rt.node.as_ref().is_some_and(|n| n.boot.mode == "repl");
@@ -2107,18 +2138,34 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 }
                 invoke_node_lifecycle_hook(rt, "emitExit")?;
             }
+            if let Some(node) = rt.node.as_mut()
+                && let Some(prev) = node.armed_timer_ud.take()
+            {
+                node.armed_timer_due_ms = None;
+                node.queued_sqes.push(GuestSqe {
+                    opcode: OP_CANCEL,
+                    arg: prev,
+                    user_data: 0,
+                    ..GuestSqe::default()
+                });
+            }
+            if rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty()) {
+                flush_queued_sqes_nonblocking(rt);
+            }
             break;
         }
 
         // 5. Park in `sho.ring_enter(..., min_complete=1)`, flushing all queued
-        //    async SQEs and the earliest timer's `OP_TIMEOUT` in a single syscall!
+        //    async SQEs and keeping any matching `OP_TIMEOUT` armed persistently
+        //    across turns (only cancelling/re-arming when the earliest deadline
+        //    changes, and flushing synchronous `OP_CANCEL` SQEs non-blockingly
+        //    before parking so `user_data == 0` completions never spin the loop).
         let mut sqes = rt
             .node
             .as_mut()
             .map(|n| std::mem::take(&mut n.queued_sqes))
             .unwrap_or_default();
         let next_due = rt.timers.iter().map(|t| t.due_ms).min();
-        let mut armed_ud: Option<u64> = None;
         if let Some(due_ms) = next_due {
             let now2 = host_clock_now_ms();
             if due_ms <= now2 {
@@ -2127,33 +2174,83 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 }
                 continue;
             }
-            let wait_ns = ((due_ms - now2) as u64).saturating_mul(1_000_000);
-            if let Some(node) = rt.node.as_mut() {
-                if let Some(prev) = node.armed_timer_ud.take() {
+            let already_armed = rt.node.as_ref().is_some_and(|n| {
+                n.armed_timer_ud.is_some() && n.armed_timer_due_ms == Some(due_ms)
+            });
+            if !already_armed {
+                let wait_ns = ((due_ms - now2) as u64).saturating_mul(1_000_000);
+                if let Some(node) = rt.node.as_mut() {
+                    if let Some(prev) = node.armed_timer_ud.take() {
+                        node.armed_timer_due_ms = None;
+                        sqes.push(GuestSqe {
+                            opcode: OP_CANCEL,
+                            arg: prev,
+                            user_data: 0,
+                            ..GuestSqe::default()
+                        });
+                    }
+                    let ud = node.alloc_async_ud();
+                    node.armed_timer_ud = Some(ud);
+                    node.armed_timer_due_ms = Some(due_ms);
                     sqes.push(GuestSqe {
-                        opcode: OP_CANCEL,
-                        arg: prev,
-                        user_data: 0,
+                        opcode: OP_TIMEOUT,
+                        arg: wait_ns,
+                        user_data: ud,
                         ..GuestSqe::default()
                     });
                 }
-                let ud = node.alloc_async_ud();
-                node.armed_timer_ud = Some(ud);
-                armed_ud = Some(ud);
-                sqes.push(GuestSqe {
-                    opcode: OP_TIMEOUT,
-                    arg: wait_ns,
-                    user_data: ud,
-                    ..GuestSqe::default()
-                });
+            }
+        } else if let Some(node) = rt.node.as_mut()
+            && let Some(prev) = node.armed_timer_ud.take()
+        {
+            node.armed_timer_due_ms = None;
+            sqes.push(GuestSqe {
+                opcode: OP_CANCEL,
+                arg: prev,
+                user_data: 0,
+                ..GuestSqe::default()
+            });
+        }
+        // Flush synchronous fire-and-forget `OP_CANCEL` SQEs non-blockingly so
+        // their immediate `user_data == 0` CQE never short-circuits `min_complete=1`.
+        if sqes
+            .iter()
+            .any(|s| s.opcode == OP_CANCEL && s.user_data == 0)
+        {
+            let mut cancels = Vec::new();
+            let mut remaining = Vec::with_capacity(sqes.len());
+            for s in sqes {
+                if s.opcode == OP_CANCEL && s.user_data == 0 {
+                    cancels.push(s);
+                } else {
+                    remaining.push(s);
+                }
+            }
+            sqes = remaining;
+            let cn = host_ring_enter(&cancels, &mut cqes, 0);
+            if cn > 0 {
+                let ccount = (cn as usize).min(cqes.len());
+                let keep: Vec<GuestCqe> = cqes[..ccount]
+                    .iter()
+                    .copied()
+                    .filter(|c| c.user_data != 0)
+                    .collect();
+                if !keep.is_empty() {
+                    host_stash_cqes(&keep);
+                    if let Some(node) = rt.node.as_mut() {
+                        node.queued_sqes = sqes;
+                    }
+                    continue;
+                }
             }
         }
+        let cur_armed_ud = rt.node.as_ref().and_then(|n| n.armed_timer_ud);
         let n = host_ring_enter(&sqes, &mut cqes, 1);
         if n < 0 {
             if !sqes.is_empty() {
                 let synth: Vec<GuestCqe> = sqes
                     .iter()
-                    .filter(|s| s.user_data != 0 && armed_ud != Some(s.user_data))
+                    .filter(|s| s.user_data != 0 && cur_armed_ud != Some(s.user_data))
                     .map(|s| GuestCqe {
                         user_data: s.user_data,
                         status: n,
@@ -2167,14 +2264,13 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             break;
         }
         let count = (n as usize).min(cqes.len());
-        let mut saw_timer = false;
         for (i, &cqe) in cqes[..count].iter().enumerate() {
-            if armed_ud == Some(cqe.user_data) {
-                saw_timer = true;
+            if cur_armed_ud == Some(cqe.user_data) {
                 if let Some(node) = rt.node.as_mut()
-                    && node.armed_timer_ud == armed_ud
+                    && node.armed_timer_ud == cur_armed_ud
                 {
                     node.armed_timer_ud = None;
+                    node.armed_timer_due_ms = None;
                 }
                 continue;
             }
@@ -2187,14 +2283,10 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 if i + 1 < count {
                     host_unstash_cqes_front(&cqes[i + 1..count]);
                 }
-                if let Some(ud) = armed_ud
-                    && !saw_timer
+                if let Some(node) = rt.node.as_mut()
+                    && let Some(ud) = node.armed_timer_ud.take()
                 {
-                    if let Some(node) = rt.node.as_mut()
-                        && node.armed_timer_ud == Some(ud)
-                    {
-                        node.armed_timer_ud = None;
-                    }
+                    node.armed_timer_due_ms = None;
                     let _ = host_ring_submit_one(GuestSqe {
                         opcode: OP_CANCEL,
                         arg: ud,
@@ -2204,23 +2296,6 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 step?;
                 return Ok(());
             }
-        }
-        // Cancel the timeout SQE if an I/O CQE woke us before the timer expired.
-        // Queue the cancel into `queued_sqes` so it piggybacks on the next turn's
-        // `ring_enter` instead of burning an extra syscall!
-        if let Some(ud) = armed_ud
-            && !saw_timer
-            && let Some(node) = rt.node.as_mut()
-        {
-            if node.armed_timer_ud == Some(ud) {
-                node.armed_timer_ud = None;
-            }
-            node.queued_sqes.push(GuestSqe {
-                opcode: OP_CANCEL,
-                arg: ud,
-                user_data: 0,
-                ..GuestSqe::default()
-            });
         }
     }
     Ok(())

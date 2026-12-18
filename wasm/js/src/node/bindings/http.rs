@@ -104,21 +104,6 @@ fn bytes_to_latin1_string(b: &[u8]) -> String {
 }
 
 #[inline]
-fn has_ascii_ci_substr(hay: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if needle_lower.len() > hay.len() {
-        return false;
-    }
-    hay.windows(needle_lower.len()).any(|w| {
-        w.iter()
-            .zip(needle_lower)
-            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-    })
-}
-
-#[inline]
 fn has_conn_token_bytes(hdr: &[u8], token_lower: &[u8]) -> bool {
     for part in hdr.split(|&b| b == b',') {
         let t = trim_ows(part);
@@ -214,11 +199,22 @@ pub(super) fn b_http_validate_header(
         s
     };
     if let Some(r) = val.as_object_ref()
-        && let ObjectKind::Array(arr) = &rt.heap.get_object(r).kind
+        && matches!(&rt.heap.get_object(r).kind, ObjectKind::Array(_))
     {
-        let elems = arr.to_vec();
-        for item in elems {
-            validate_header_value_val(rt, &name, item)?;
+        let mut i = 0usize;
+        while let Some(item) = match &rt.heap.get_object(r).kind {
+            ObjectKind::Array(arr) => arr.as_slice().get(i).copied(),
+            _ => None,
+        } {
+            i += 1;
+            let saved_sp = rt.shadow.sp();
+            if rt.shadow.push(item).is_none() {
+                rt.throw_range_error("Shadow stack overflow");
+                return Err(JsThrow);
+            }
+            let res = validate_header_value_val(rt, &name, item);
+            rt.shadow.pop_to(saved_sp);
+            res?;
         }
         return Ok(JsValue::UNDEFINED);
     }
@@ -285,6 +281,9 @@ pub(super) fn b_http_parse_head(
         let head_bytes = &data[..sep];
         let first_end = find_crlf(head_bytes).unwrap_or(head_bytes.len());
         let first_line = &head_bytes[..first_end];
+        if first_line.iter().any(|&b| b == b'\r' || b == b'\n') {
+            return Err("Malformed HTTP start line");
+        }
 
         let (http_version, method, url, status_code, status_message, is_http_11) = if is_response {
             // `HTTP/X.Y SP DDD [SP REASON]`
@@ -335,7 +334,7 @@ pub(super) fn b_http_parse_head(
                 .position(|&b| b == b' ' || b == b'\t')
                 .ok_or("Malformed HTTP request line")?;
             let meth = &first_line[..sp1];
-            if meth.is_empty() {
+            if meth.is_empty() || !meth.iter().copied().all(is_tchar) {
                 return Err("Malformed HTTP request line");
             }
             let mut rest = &first_line[sp1..];
@@ -367,6 +366,7 @@ pub(super) fn b_http_parse_head(
 
         let mut raw_pairs: Vec<(String, String)> = Vec::with_capacity(8);
         let mut merged_headers: Vec<(String, HeaderValue)> = Vec::with_capacity(8);
+        let mut has_te = false;
         let mut chunked = false;
         let mut seen_cl: Option<&[u8]> = None;
         let mut conn_close = false;
@@ -385,10 +385,16 @@ pub(super) fn b_http_parse_head(
             } else {
                 head_bytes.len()
             };
+            if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+                return Err("Invalid bare CR or LF in HTTP header");
+            }
             let Some(colon) = line.iter().position(|&b| b == b':') else {
-                continue;
+                return Err("Malformed HTTP header line");
             };
-            let key_b = trim_ows(&line[..colon]);
+            let key_b = &line[..colon];
+            if key_b.is_empty() || !key_b.iter().copied().all(is_tchar) {
+                return Err("Invalid HTTP header name");
+            }
             let val_b = trim_ows(&line[colon + 1..]);
             let mut lk_stack = [0u8; 64];
             let lk_owned: Vec<u8>;
@@ -412,9 +418,15 @@ pub(super) fn b_http_parse_head(
                 }
                 seen_cl = Some(val_b);
             } else if lk_b == b"transfer-encoding" {
-                if has_ascii_ci_substr(val_b, b"chunked") {
-                    chunked = true;
+                has_te = true;
+                let mut last_tok: Option<&[u8]> = None;
+                for part in val_b.split(|&b| b == b',') {
+                    let t = trim_ows(part);
+                    if !t.is_empty() {
+                        last_tok = Some(t);
+                    }
                 }
+                chunked = last_tok.is_some_and(|t| t.eq_ignore_ascii_case(b"chunked"));
             } else if lk_b == b"connection" {
                 if has_conn_token_bytes(val_b, b"close") {
                     conn_close = true;
@@ -446,10 +458,10 @@ pub(super) fn b_http_parse_head(
             }
         }
 
-        if !is_response && chunked && seen_cl.is_some() {
-            return Err("Conflicting Transfer-Encoding and Content-Length");
+        if !is_response && has_te && (seen_cl.is_some() || !chunked) {
+            return Err("Invalid or conflicting Transfer-Encoding header");
         }
-        let content_length = if !chunked {
+        let content_length = if !has_te {
             if let Some(cl_b) = seen_cl {
                 Some(parse_strict_content_length_bytes(cl_b).ok_or("Invalid Content-Length")?)
             } else {
@@ -496,19 +508,24 @@ pub(super) fn b_http_parse_head(
     let headers_val = JsValue::from_object(headers_ref);
     rt.root(headers_val)?;
 
-    let mut raw_elems = Vec::with_capacity(parsed.raw_pairs.len() * 2);
+    // Root the `rawHeaders` Array once and push elements directly into it so
+    // GC traces every string via the array (O(1) shadow-stack slots even with
+    // thousands of headers).
+    let raw_headers_val = rt.alloc_array(Vec::with_capacity(parsed.raw_pairs.len() * 2));
+    rt.root(raw_headers_val)?;
+    let raw_headers_ref = raw_headers_val.as_object_ref().expect("array");
     let mut raw_val_refs = Vec::with_capacity(parsed.raw_pairs.len());
     for (k, v) in parsed.raw_pairs {
         let ks = rt.alloc_string(k);
-        rt.root(ks)?;
+        if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(raw_headers_ref).kind {
+            arr.push(ks);
+        }
         let vs = rt.alloc_string(v);
-        rt.root(vs)?;
-        raw_elems.push(ks);
-        raw_elems.push(vs);
+        if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(raw_headers_ref).kind {
+            arr.push(vs);
+        }
         raw_val_refs.push(vs);
     }
-    let raw_headers_val = rt.alloc_array(raw_elems);
-    rt.root(raw_headers_val)?;
 
     for (idx, (lk, val)) in parsed.merged_headers.into_iter().enumerate() {
         let sym = rt.interner.intern(&lk);
@@ -530,19 +547,20 @@ pub(super) fn b_http_parse_head(
                 );
             }
             HeaderValue::SetCookie(list) => {
-                let mut vals = Vec::with_capacity(list.len());
-                for item in list {
-                    let vs = rt.alloc_string(item);
-                    rt.root(vs)?;
-                    vals.push(vs);
-                }
-                let arr = rt.alloc_array(vals);
+                let arr_val = rt.alloc_array(Vec::with_capacity(list.len()));
+                let arr_ref = arr_val.as_object_ref().expect("array");
                 rt.define_own_data_property(
                     headers_ref,
                     sym,
-                    arr,
+                    arr_val,
                     crate::gc::PropertyAttrs::DATA_DEFAULT,
                 );
+                for item in list {
+                    let vs = rt.alloc_string(item);
+                    if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(arr_ref).kind {
+                        arr.push(vs);
+                    }
+                }
             }
         }
     }
@@ -665,8 +683,14 @@ pub(super) fn b_http_parse_chunked(
         let mut done = false;
 
         while let Some(rel_crlf) = find_crlf(&data[pos..]) {
+            if rel_crlf > MAX_HTTP_HEADER_BYTES {
+                return Err("Chunk header too large");
+            }
             let crlf = pos + rel_crlf;
             let raw_size = &data[pos..crlf];
+            if raw_size.iter().any(|&b| b == b'\r' || b == b'\n') {
+                return Err("Invalid chunked encoding size");
+            }
             let before_ext = raw_size
                 .iter()
                 .position(|&b| b == b';')
@@ -701,9 +725,16 @@ pub(super) fn b_http_parse_chunked(
                     done = true;
                     break;
                 }
-                let Some(end_rel) = find_crlf_crlf(&data[after_zero..]) else {
+                let scan_lim = (data.len() - after_zero).min(MAX_HTTP_HEADER_BYTES + 4);
+                let Some(end_rel) = find_crlf_crlf(&data[after_zero..after_zero + scan_lim]) else {
+                    if data.len() - after_zero > MAX_HTTP_HEADER_BYTES {
+                        return Err("Chunk trailers too large");
+                    }
                     break;
                 };
+                if end_rel > MAX_HTTP_HEADER_BYTES {
+                    return Err("Chunk trailers too large");
+                }
                 pos = after_zero + end_rel + 4;
                 done = true;
                 break;
@@ -725,6 +756,9 @@ pub(super) fn b_http_parse_chunked(
             ranges.push((data_start, size));
             total_bytes = total_bytes.saturating_add(size);
             pos = after_chunk;
+        }
+        if !done && find_crlf(&data[pos..]).is_none() && data.len() - pos > MAX_HTTP_HEADER_BYTES {
+            return Err("Chunk header too large");
         }
 
         let mut out = Vec::with_capacity(total_bytes);
@@ -786,42 +820,26 @@ pub(super) fn b_http_format_head(
     let headers_val = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
     let body_val = args.get(4).copied().unwrap_or(JsValue::UNDEFINED);
 
-    if is_request
-        && (field_a.is_empty()
-            || field_a
+    if is_request {
+        if field_a.is_empty()
+            || !field_a.bytes().all(is_tchar)
+            || field_b.is_empty()
+            || field_b
                 .bytes()
-                .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace())
-            || field_b.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0))
+                .any(|b| b == b'\r' || b == b'\n' || b == 0 || b.is_ascii_whitespace())
+        {
+            rt.throw_type_error("Invalid HTTP request method or path");
+            return Err(JsThrow);
+        }
+    } else if field_a.is_empty()
+        || !field_a.bytes().all(|b| b.is_ascii_digit())
+        || field_b.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
     {
-        rt.throw_type_error("Invalid HTTP request method or path");
+        rt.throw_type_error("Invalid HTTP status code or message");
         return Err(JsThrow);
     }
 
-    let body_borrowed = borrow_js_bytes(rt, body_val);
-    let body_ascii_sref = if body_borrowed.is_none() {
-        body_val
-            .as_string_ref()
-            .filter(|&sr| rt.heap.get_string(sr).as_ascii_str().is_some())
-    } else {
-        None
-    };
-    let body_utf8_owned =
-        if body_borrowed.is_none() && body_ascii_sref.is_none() && body_val.is_string() {
-            Some(rt.to_string_rust(body_val)?)
-        } else {
-            None
-        };
-    let body_len = if let Some((_, lo, hi)) = body_borrowed {
-        hi - lo
-    } else if let Some(sr) = body_ascii_sref {
-        rt.heap.get_string(sr).as_ascii_str().map_or(0, str::len)
-    } else if let Some(ref s) = body_utf8_owned {
-        s.len()
-    } else {
-        0
-    };
-
-    let mut out = Vec::with_capacity(256 + body_len);
+    let mut out = Vec::with_capacity(256);
     if is_request {
         out.extend_from_slice(field_a.as_bytes());
         out.push(b' ');
@@ -836,42 +854,77 @@ pub(super) fn b_http_format_head(
     }
 
     if let Some(arr_ref) = headers_val.as_object_ref()
-        && let ObjectKind::Array(arr) = &rt.heap.get_object(arr_ref).kind
+        && matches!(&rt.heap.get_object(arr_ref).kind, ObjectKind::Array(_))
     {
-        let elems = arr.to_vec();
-        let mut i = 0;
-        while i + 1 < elems.len() {
-            let k_val = elems[i];
-            let v_val = elems[i + 1];
+        let mut i = 0usize;
+        while let Some((k_val, v_val)) = match &rt.heap.get_object(arr_ref).kind {
+            ObjectKind::Array(arr) => {
+                let s = arr.as_slice();
+                if i + 1 < s.len() {
+                    Some((s[i], s[i + 1]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        } {
             i += 2;
-            if let Some(vr) = v_val.as_object_ref()
-                && let ObjectKind::Array(varr) = &rt.heap.get_object(vr).kind
-            {
-                let v_elems = varr.to_vec();
-                for item in v_elems {
+            let saved_sp = rt.shadow.sp();
+            if rt.shadow.push(k_val).is_none() || rt.shadow.push(v_val).is_none() {
+                rt.shadow.pop_to(saved_sp);
+                rt.throw_range_error("Shadow stack overflow");
+                return Err(JsThrow);
+            }
+            let res: JsResult<()> = (|| {
+                if let Some(vr) = v_val.as_object_ref()
+                    && matches!(&rt.heap.get_object(vr).kind, ObjectKind::Array(_))
+                {
+                    let mut j = 0usize;
+                    while let Some(item) = match &rt.heap.get_object(vr).kind {
+                        ObjectKind::Array(varr) => varr.as_slice().get(j).copied(),
+                        _ => None,
+                    } {
+                        j += 1;
+                        let item_sp = rt.shadow.sp();
+                        if rt.shadow.push(item).is_none() {
+                            rt.throw_range_error("Shadow stack overflow");
+                            return Err(JsThrow);
+                        }
+                        let r = (|| {
+                            push_ascii_or_string_bytes(rt, &mut out, k_val)?;
+                            out.extend_from_slice(b": ");
+                            push_ascii_or_string_bytes(rt, &mut out, item)?;
+                            out.extend_from_slice(b"\r\n");
+                            Ok(())
+                        })();
+                        rt.shadow.pop_to(item_sp);
+                        r?;
+                    }
+                } else {
                     push_ascii_or_string_bytes(rt, &mut out, k_val)?;
                     out.extend_from_slice(b": ");
-                    push_ascii_or_string_bytes(rt, &mut out, item)?;
+                    push_ascii_or_string_bytes(rt, &mut out, v_val)?;
                     out.extend_from_slice(b"\r\n");
                 }
-            } else {
-                push_ascii_or_string_bytes(rt, &mut out, k_val)?;
-                out.extend_from_slice(b": ");
-                push_ascii_or_string_bytes(rt, &mut out, v_val)?;
-                out.extend_from_slice(b"\r\n");
-            }
+                Ok(())
+            })();
+            rt.shadow.pop_to(saved_sp);
+            res?;
         }
     }
     out.extend_from_slice(b"\r\n");
-    if let Some((bref, lo, hi)) = body_borrowed
-        && hi > lo
-    {
-        out.extend_from_slice(js_buf_slice(rt, bref, lo, hi));
-    } else if let Some(sr) = body_ascii_sref
+    // Borrow `body_val` AFTER all header coercions have run so user `toString()`
+    // hooks cannot invalidate or detach `body_val`'s backing ArrayBuffer.
+    if let Some((bref, lo, hi)) = borrow_js_bytes(rt, body_val) {
+        if hi > lo {
+            out.extend_from_slice(js_buf_slice(rt, bref, lo, hi));
+        }
+    } else if let Some(sr) = body_val.as_string_ref()
         && let Some(ascii) = rt.heap.get_string(sr).as_ascii_str()
     {
         out.extend_from_slice(ascii.as_bytes());
-    } else if let Some(ref s) = body_utf8_owned {
+    } else if body_val.is_string() {
+        let s = rt.to_string_rust(body_val)?;
         out.extend_from_slice(s.as_bytes());
     }
     alloc_buffer(rt, out)

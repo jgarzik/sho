@@ -298,6 +298,10 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+/// Upper bound for a single `Buffer.alloc` / `Buffer.concat` allocation (256 MiB)
+/// so hostile or malformed sizes throw `RangeError` instead of OOM-aborting WASM.
+const MAX_BUFFER_LEN: usize = 256 * 1024 * 1024;
+
 pub(super) fn b_buf_index_of(
     rt: &mut Runtime,
     _this: JsValue,
@@ -307,17 +311,17 @@ pub(super) fn b_buf_index_of(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let raw_off = arg_f64(rt, args, 2, 0.0)? as isize;
-    let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target) else {
-        return Ok(JsValue::from_i32(-1));
-    };
-    let len = base_end - base;
-    let start = if raw_off < 0 {
-        (len as isize + raw_off).max(0) as usize
-    } else {
-        raw_off as usize
-    };
     if val.is_number() {
         let needle = [(rt.to_number(val)? as i64 & 0xff) as u8];
+        let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target) else {
+            return Ok(JsValue::from_i32(-1));
+        };
+        let len = base_end - base;
+        let start = if raw_off < 0 {
+            (len as isize + raw_off).max(0) as usize
+        } else {
+            raw_off as usize
+        };
         if start >= len {
             return Ok(JsValue::from_i32(-1));
         }
@@ -328,6 +332,15 @@ pub(super) fn b_buf_index_of(
     if let Some(sref) = val.as_string_ref() {
         let enc_is_default = args.get(3).is_none_or(|v| v.is_undefined());
         if enc_is_default && let Some(ascii) = rt.heap.get_string(sref).as_ascii_str() {
+            let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target) else {
+                return Ok(JsValue::from_i32(-1));
+            };
+            let len = base_end - base;
+            let start = if raw_off < 0 {
+                (len as isize + raw_off).max(0) as usize
+            } else {
+                raw_off as usize
+            };
             let needle = ascii.as_bytes();
             if needle.is_empty() {
                 return Ok(JsValue::from_i32(start.min(len) as i32));
@@ -339,6 +352,8 @@ pub(super) fn b_buf_index_of(
             let pos = find_bytes(hay, needle).map_or(-1i32, |p| (start + p) as i32);
             return Ok(JsValue::from_i32(pos));
         }
+        // Coerce `encoding` and `val` BEFORE borrowing `target` so user
+        // `toString()` hooks cannot detach/resize `target`'s ArrayBuffer.
         let enc = if enc_is_default {
             "utf8".to_owned()
         } else {
@@ -346,6 +361,15 @@ pub(super) fn b_buf_index_of(
         };
         let s = rt.to_string_rust(val)?;
         let needle = encode_string_bytes(&s, &enc).map_err(|e| throw_msg_error(rt, e))?;
+        let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target) else {
+            return Ok(JsValue::from_i32(-1));
+        };
+        let len = base_end - base;
+        let start = if raw_off < 0 {
+            (len as isize + raw_off).max(0) as usize
+        } else {
+            raw_off as usize
+        };
         if needle.is_empty() {
             return Ok(JsValue::from_i32(start.min(len) as i32));
         }
@@ -356,7 +380,15 @@ pub(super) fn b_buf_index_of(
         let pos = find_bytes(hay, &needle).map_or(-1i32, |p| (start + p) as i32);
         return Ok(JsValue::from_i32(pos));
     }
-    if let Some((n_ref, n_base, n_end)) = borrow_js_bytes(rt, val) {
+    if let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target)
+        && let Some((n_ref, n_base, n_end)) = borrow_js_bytes(rt, val)
+    {
+        let len = base_end - base;
+        let start = if raw_off < 0 {
+            (len as isize + raw_off).max(0) as usize
+        } else {
+            raw_off as usize
+        };
         let nlen = n_end - n_base;
         if nlen == 0 {
             return Ok(JsValue::from_i32(start.min(len) as i32));
@@ -379,7 +411,7 @@ pub(super) fn b_buf_alloc(
     _: bool,
 ) -> JsResult<JsValue> {
     let size = arg_f64(rt, args, 0, 0.0)?;
-    if !size.is_finite() || size < 0.0 {
+    if !size.is_finite() || size < 0.0 || size > MAX_BUFFER_LEN as f64 {
         rt.throw_range_error("The value of \"size\" is out of range");
         return Err(JsThrow);
     }
@@ -397,6 +429,22 @@ pub(super) fn b_buf_concat(
     let Some(arr_ref) = list_val.as_object_ref() else {
         rt.throw_type_error("The \"list\" argument must be an instance of Array");
         return Err(JsThrow);
+    };
+    if !matches!(&rt.heap.get_object(arr_ref).kind, ObjectKind::Array(_)) {
+        rt.throw_type_error("The \"list\" argument must be an instance of Array");
+        return Err(JsThrow);
+    }
+    // Coerce optional `totalLength` BEFORE borrowing buffer slices so a hostile
+    // `valueOf()` on `totalLength` cannot detach/shrink buffers in `list`.
+    let explicit_total = if args.get(1).is_none_or(|v| v.is_undefined()) {
+        None
+    } else {
+        let v = arg_f64(rt, args, 1, 0.0)?;
+        if !v.is_finite() || v < 0.0 || v > MAX_BUFFER_LEN as f64 {
+            rt.throw_range_error("The value of \"totalLength\" is out of range");
+            return Err(JsThrow);
+        }
+        Some(v as usize)
     };
     let elems: Vec<JsValue> = match &rt.heap.get_object(arr_ref).kind {
         ObjectKind::Array(v) => v.to_vec(),
@@ -418,11 +466,11 @@ pub(super) fn b_buf_concat(
             return Err(JsThrow);
         }
     }
-    let total = if args.get(1).is_none_or(|v| v.is_undefined()) {
-        sum
-    } else {
-        (arg_f64(rt, args, 1, sum as f64)? as isize).max(0) as usize
-    };
+    let total = explicit_total.unwrap_or(sum);
+    if total > MAX_BUFFER_LEN {
+        rt.throw_range_error("Buffer length exceeds maximum allowed size");
+        return Err(JsThrow);
+    }
     let mut out = vec![0u8; total];
     let mut pos = 0usize;
     for (bref, lo, hi) in slices {

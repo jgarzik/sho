@@ -249,7 +249,14 @@
       return e ? e[1] : undefined;
     }
     hasHeader(name) { return this._hdrs[String(name).toLowerCase()] !== undefined; }
-    removeHeader(name) { delete this._hdrs[String(name).toLowerCase()]; }
+    removeHeader(name) {
+      const lk = String(name).toLowerCase();
+      if (this._hdrs[lk] !== undefined) {
+        delete this._hdrs[lk];
+        const idx = this._hdrOrder.indexOf(lk);
+        if (idx !== -1) this._hdrOrder.splice(idx, 1);
+      }
+    }
     getHeaders() {
       const out = Object.create(null);
       for (let i = 0; i < this._hdrOrder.length; i++) {
@@ -291,11 +298,17 @@
     _buildHeadBuf(contentLength, initialBody) {
       this.headersSent = true;
       const hasCL = this._hdrs['content-length'] !== undefined;
-      const hasTE = this._hdrs['transfer-encoding'] !== undefined;
-      if (contentLength !== null && !hasCL && !hasTE) {
+      const teEntry = this._hdrs['transfer-encoding'];
+      const hasTE = teEntry !== undefined;
+      if (hasTE) {
+        const teVal = Array.isArray(teEntry[1]) ? teEntry[1].join(',') : String(teEntry[1]);
+        const parts = teVal.split(',');
+        const lastTok = parts[parts.length - 1].trim().toLowerCase();
+        if (lastTok === 'chunked') this._chunked = true;
+      } else if (contentLength !== null && !hasCL) {
         this._hdrOrder.push('content-length');
         this._hdrs['content-length'] = ['Content-Length', String(contentLength)];
-      } else if (contentLength === null && !hasCL && !hasTE) {
+      } else if (contentLength === null && !hasCL) {
         this._hdrOrder.push('transfer-encoding');
         this._hdrs['transfer-encoding'] = ['Transfer-Encoding', 'chunked'];
         this._chunked = true;
@@ -343,13 +356,27 @@
         cb();
       } else {
         this._uncorkSocket();
-        this.socket.once('drain', cb);
+        const sock = this.socket;
+        let done = false;
+        const onDrain = () => { cleanup(); cb(); };
+        const onClose = () => { cleanup(); cb(); };
+        const onErr = (err) => { cleanup(); cb(err); };
+        const cleanup = () => {
+          if (done) return;
+          done = true;
+          sock.removeListener('drain', onDrain);
+          sock.removeListener('close', onClose);
+          sock.removeListener('error', onErr);
+        };
+        sock.once('drain', onDrain);
+        sock.once('close', onClose);
+        sock.once('error', onErr);
       }
     }
     end(chunk, encoding, cb) {
       if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-      if (!this.headersSent) {
+      if (!this.headersSent && this._hdrs['transfer-encoding'] === undefined) {
         if (chunk === undefined || chunk === null) {
           this._sendHead(0, null);
         } else if (typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8')) {
@@ -573,7 +600,7 @@
     while (list.length > 0) {
       const sock = list.pop();
       sock._httpPoolKey = null;
-      if (!sock.destroyed && !sock._closed && sock._fd) {
+      if (!sock.destroyed && !sock._closed && !sock.readableEnded && !sock.writableEnded && !sock.writableFinished && sock._fd) {
         if (list.length === 0) httpKeepAlivePool.delete(key);
         sock.ref();
         return sock;
@@ -583,7 +610,7 @@
     return null;
   }
   function releasePooledHttpSocket(key, sock) {
-    if (sock.destroyed || sock._closed || !sock._fd) return;
+    if (sock.destroyed || sock._closed || sock.readableEnded || sock.writableEnded || sock.writableFinished || !sock._fd) return;
     let list = httpKeepAlivePool.get(key);
     if (!list) {
       list = [];
@@ -642,7 +669,14 @@
       this._hdrs[lk] = [origName, value];
     }
     getHeader(name) { const e = this._hdrs[String(name).toLowerCase()]; return e ? e[1] : undefined; }
-    removeHeader(name) { delete this._hdrs[String(name).toLowerCase()]; }
+    removeHeader(name) {
+      const lk = String(name).toLowerCase();
+      if (this._hdrs[lk] !== undefined) {
+        delete this._hdrs[lk];
+        const idx = this._hdrOrder.indexOf(lk);
+        if (idx !== -1) this._hdrOrder.splice(idx, 1);
+      }
+    }
     _write(chunk, encoding, cb) {
       this._bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8'));
       cb();
@@ -774,8 +808,8 @@
               }
               this._emit1('response', res);
               if (this.method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304) {
-                finishRes();
                 completeSocket(true);
+                finishRes();
                 return;
               }
             }
@@ -784,7 +818,7 @@
                 const r = b.httpParseChunked(buf, bufOff);
                 if (r.consumed > 0) bufOff += r.consumed;
                 if (r.data !== null) res.push(r.data);
-                if (r.done) { finishRes(); completeSocket(true); return; }
+                if (r.done) { completeSocket(true); finishRes(); return; }
               } else if (remaining !== null) {
                 const avail = buf.length - bufOff;
                 const take = remaining < avail ? remaining : avail;
@@ -800,7 +834,7 @@
                   }
                   remaining -= take;
                 }
-                if (remaining <= 0) { finishRes(); completeSocket(true); return; }
+                if (remaining <= 0) { completeSocket(true); finishRes(); return; }
               } else if (bufOff < buf.length) {
                 const out = bufOff === 0 ? buf : buf.subarray(bufOff);
                 buf = EMPTY_BUF;

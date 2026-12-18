@@ -3674,3 +3674,235 @@ const net = require('node:net');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE3_OK\n");
 }
+
+#[test]
+fn io_self_review_regressions() {
+    let tmp = TempDir::new("io-self-review");
+    let big_dir = tmp.path().join("many_files");
+    fs::create_dir_all(&big_dir).unwrap();
+    for i in 0..300 {
+        fs::write(big_dir.join(format!("f_{i:04}.txt")), "x").unwrap();
+    }
+    let sample_file = tmp.path().join("sample.txt");
+    fs::write(&sample_file, "hello-self-review").unwrap();
+
+    let script = tmp.path().join("self_review.cjs");
+    fs::write(
+        &script,
+        format!(
+            r#"
+const assert = require('node:assert');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+
+const SAMPLE = {sample:?};
+const BIG_DIR = {big_dir:?};
+
+(async () => {{
+  // #2: Timer coexisting with idle async I/O must NOT spin at 100% CPU after an I/O wakeup.
+  let ioWoke = false;
+  const idleSrv = net.createServer((s) => s.on('data', (d) => s.write(d)));
+  await new Promise((r) => idleSrv.listen(0, '127.0.0.1', r));
+  const timerStart = Date.now();
+  await new Promise((resolve, reject) => {{
+    const t = setTimeout(() => resolve(), 80);
+    const cli = net.connect(idleSrv.address().port, '127.0.0.1', () => cli.write('ping'));
+    cli.on('data', () => {{
+      ioWoke = true;
+      cli.destroy();
+    }});
+    cli.on('error', (e) => {{ clearTimeout(t); reject(e); }});
+  }});
+  assert.strictEqual(ioWoke, true);
+  assert.ok(Date.now() - timerStart >= 60, 'timer must fire at due time, not spin/early-exit');
+  await new Promise((r) => idleSrv.close(r));
+
+  // #4: Continuous setImmediate loop must NOT starve in-flight async I/O.
+  let immTicks = 0;
+  let stopImm = false;
+  function pumpImm() {{
+    if (stopImm) return;
+    immTicks++;
+    setImmediate(pumpImm);
+  }}
+  setImmediate(pumpImm);
+  const readDuringImm = await fs.promises.readFile(SAMPLE, 'utf8');
+  stopImm = true;
+  assert.strictEqual(readDuringImm, 'hello-self-review');
+  assert.ok(immTicks >= 1, 'setImmediate should have ticked alongside I/O');
+
+  // #3, #5, #7, #10, #11: HTTP framing, removeHeader dedup, smuggling/splitting rejection,
+  // and keep-alive reuse when chaining from res.on('end').
+  let srvConns = 0;
+  const srv = http.createServer((req, res) => {{
+    if (req.url === '/explicit-chunked') {{
+      res.setHeader('Transfer-Encoding', 'chunked');
+      res.end('chunked-via-end');
+      return;
+    }}
+    if (req.url === '/remove-hdr') {{
+      res.setHeader('X-Dup', 'first');
+      res.removeHeader('X-Dup');
+      res.setHeader('X-Dup', 'second');
+      res.end('ok');
+      return;
+    }}
+    if (req.url === '/split') {{
+      res.statusMessage = 'OK\r\nX-Injected: evil';
+      try {{
+        res.end('bad');
+      }} catch (e) {{
+        res.statusMessage = 'OK';
+        res.end('CAUGHT:' + e.name);
+      }}
+      return;
+    }}
+    if (req.url === '/many-hdrs') {{
+      res.end(String(Object.keys(req.headers).length));
+      return;
+    }}
+    if (req.url === '/drain-body') {{
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => res.end(Buffer.concat(chunks)));
+      return;
+    }}
+    res.end('ka:' + req.url);
+  }});
+  srv.on('connection', () => {{ srvConns++; }});
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  // #3: Explicit Transfer-Encoding: chunked + res.end(body) decodes cleanly.
+  const explicitChunked = await new Promise((resolve, reject) => {{
+    http.get({{ host: '127.0.0.1', port, path: '/explicit-chunked', headers: {{ Connection: 'close' }} }}, (res) => {{
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    }}).on('error', reject);
+  }});
+  assert.strictEqual(explicitChunked, 'chunked-via-end');
+
+  // #7: removeHeader + re-setHeader emits the header exactly once on the wire.
+  const sendRaw = (wire) => new Promise((resolve, reject) => {{
+    const s = net.connect(port, '127.0.0.1', () => s.write(wire));
+    const chunks = [];
+    s.on('data', (c) => chunks.push(c));
+    s.on('end', () => resolve(Buffer.concat(chunks).toString('latin1')));
+    s.on('error', reject);
+  }});
+  const rawRm = await sendRaw('GET /remove-hdr HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  assert.strictEqual(rawRm.split('X-Dup:').length - 1, 1, 'X-Dup must appear once: ' + rawRm);
+  assert.ok(rawRm.includes('X-Dup: second\r\n'), 'X-Dup value mismatch: ' + rawRm);
+
+  // ClientRequest.removeHeader + setHeader must also emit once.
+  const reqTest = http.request({{ host: '127.0.0.1', port, path: '/remove-hdr', headers: {{ 'X-Cli': 'a', Connection: 'close' }} }});
+  reqTest.removeHeader('X-Cli');
+  reqTest.setHeader('X-Cli', 'b');
+  const cliRmRes = await new Promise((resolve, reject) => {{
+    reqTest.on('response', (res) => {{
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    }});
+    reqTest.on('error', reject);
+    reqTest.end();
+  }});
+  assert.strictEqual(cliRmRes, 200);
+
+  // #10: Response splitting via statusMessage rejected.
+  const splitRes = await sendRaw('GET /split HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  assert.ok(!splitRes.includes('X-Injected:'), 'must not inject header: ' + splitRes);
+  assert.ok(splitRes.includes('CAUGHT:TypeError'), 'expected TypeError on statusMessage CRLF: ' + splitRes);
+
+  // #5: RFC 9110/9112 smuggling & malformed header rejections.
+  const badReqs = [
+    'GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length : 0\r\n\r\n',
+    'GET / HTTP/1.1\r\nHost: localhost\r\nGarbageNoColon\r\n\r\n',
+    'GET / HTTP/1.1\r\nHost: localhost\r\nX-Bare: a\nb\r\n\r\n',
+    'POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n',
+    'POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\nContent-Length: 0\r\n\r\n',
+  ];
+  for (const bad of badReqs) {{
+    const resp = await sendRaw(bad);
+    assert.ok(resp.startsWith('HTTP/1.1 400 '), 'expected 400 for malformed req, got: ' + JSON.stringify(resp));
+  }}
+
+  // #10: Oversized unterminated chunk-size line rejected with 400.
+  const hugeChunkLine = await sendRaw(
+    'POST /drain-body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' + '1'.repeat(70000)
+  );
+  assert.ok(hugeChunkLine.startsWith('HTTP/1.1 400 '), 'expected 400 on huge chunk header: ' + hugeChunkLine);
+
+  // #11: Chained keep-alive requests from inside res.on('end') reuse the same socket.
+  const beforeConns = srvConns;
+  await new Promise((resolve, reject) => {{
+    let left = 5;
+    function next() {{
+      http.get({{ host: '127.0.0.1', port, path: '/ka-' + left }}, (res) => {{
+        res.resume();
+        res.on('end', () => {{
+          left--;
+          if (left === 0) resolve();
+          else next();
+        }});
+      }}).on('error', reject);
+    }}
+    next();
+  }});
+  assert.strictEqual(srvConns - beforeConns, 1, 'chained res.on(end) requests must reuse 1 keep-alive socket');
+
+  // #12: Many directory entries and many HTTP headers (O(1) shadow-stack slots).
+  const dirEntries = fs.readdirSync(BIG_DIR);
+  assert.strictEqual(dirEntries.length, 300);
+  const dirWithTypes = fs.readdirSync(BIG_DIR, {{ withFileTypes: true }});
+  assert.strictEqual(dirWithTypes.length, 300);
+  let manyHdrsWire = 'GET /many-hdrs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n';
+  for (let i = 0; i < 200; i++) manyHdrsWire += `X-H-${{i}}: v${{i}}\r\n`;
+  manyHdrsWire += '\r\n';
+  const manyHdrsRes = await sendRaw(manyHdrsWire);
+  assert.ok(manyHdrsRes.endsWith('\r\n\r\n202'), 'expected 202 headers, got: ' + manyHdrsRes);
+
+  // #6: Buffer allocation caps throw RangeError (not OOM abort) + coercion safety.
+  assert.throws(() => Buffer.alloc(512 * 1024 * 1024), RangeError);
+  assert.throws(() => Buffer.concat([Buffer.alloc(1)], 512 * 1024 * 1024), RangeError);
+  const hay = Buffer.from('abcdef');
+  assert.strictEqual(hay.indexOf('cd', 0, {{ toString() {{ return 'utf8'; }} }}), 2);
+
+  // #13: fs.promises.readFile rejects (never throws synchronously) on bad path/encoding,
+  //      and reads non-seekable /proc/self/cmdline cleanly.
+  let badPathSyncThrew = false;
+  let badPathProm;
+  try {{
+    badPathProm = fs.promises.readFile(12345);
+  }} catch (_) {{
+    badPathSyncThrew = true;
+  }}
+  assert.strictEqual(badPathSyncThrew, false, 'fs.promises.readFile must reject, not throw synchronously');
+  await assert.rejects(badPathProm);
+  await assert.rejects(fs.promises.readFile(SAMPLE, 'not-a-real-encoding'));
+  const cmdline = await fs.promises.readFile('/proc/self/cmdline', 'utf8');
+  assert.ok(cmdline.length > 0, 'non-seekable /proc/self/cmdline must read without ESPIPE');
+
+  await new Promise((r) => srv.close(r));
+  console.log('IO_SELF_REVIEW_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+            sample = sample_file.to_str().unwrap(),
+            big_dir = big_dir.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "io_self_review_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "IO_SELF_REVIEW_OK\n"
+    );
+}
