@@ -19,6 +19,7 @@ use cranelift_codegen::{Context, FinalizedRelocTarget};
 use cranelift_frontend::FunctionBuilderContext;
 
 use crate::binary::{BlockType, CompositeType, Instr, ValType};
+use crate::cache::{CodeCache, CodeCacheKey, decode_cached_pic, encode_cached_pic};
 use crate::compile::{
     CompileConfig, CompileError, CompiledBacking, CompiledModule, DynamicCompiledData,
     PicCompilation,
@@ -401,31 +402,75 @@ impl CompiledModule {
         bytes: &[u8],
         config: CompileConfig,
     ) -> Result<Arc<Self>, CompileError> {
+        Self::from_bytes_optimized_with_cache(bytes, config, None)
+    }
+
+    /// Decodes, validates, and compiles raw WebAssembly binary bytes with
+    /// Cranelift (`opt_level=speed`, x86-64-v3), consulting an optional
+    /// authenticated [`CodeCache`] fail-open before running Cranelift.
+    pub fn from_bytes_optimized_with_cache(
+        bytes: &[u8],
+        config: CompileConfig,
+        cache: Option<&dyn CodeCache>,
+    ) -> Result<Arc<Self>, CompileError> {
         let decoded = crate::binary::decode_module_with_config(bytes, config.decode)
             .map_err(CompileError::Decode)?;
         let validated = crate::validate::validate_module_with_config(decoded, config.decode)
             .map_err(CompileError::Validate)?;
-        Self::compile_optimized_with_config(validated, config)
+        if !can_compile_with_cranelift(&validated) {
+            return Self::compile_with_config(validated, config);
+        }
+        let wasm_hash = cache.map(|c| c.hash_wasm(bytes));
+        Self::publish_cranelift_validated_with_cache(validated, config, cache, wasm_hash)
     }
 
     /// Compiles an already-validated module strictly with Cranelift
-    /// (`opt_level=speed`, x86-64-v3), returning `Ok(None)` when the module
-    /// uses instructions/proposals outside the Cranelift backend.
-    pub(crate) fn compile_cranelift_only_with_config(
+    /// (`opt_level=speed`, x86-64-v3), consulting an optional [`CodeCache`]
+    /// when `wasm_hash` is provided, and returning `Ok(None)` when ineligible.
+    pub(crate) fn compile_cranelift_only_with_cache(
         validated: ValidatedModule,
         config: CompileConfig,
+        cache: Option<&dyn CodeCache>,
+        wasm_hash: Option<[u8; 32]>,
     ) -> Result<Option<Arc<Self>>, CompileError> {
         if !can_compile_with_cranelift(&validated) {
             return Ok(None);
         }
-        Self::publish_cranelift_validated(validated, config).map(Some)
+        Self::publish_cranelift_validated_with_cache(validated, config, cache, wasm_hash).map(Some)
     }
 
     fn publish_cranelift_validated(
         validated: ValidatedModule,
         config: CompileConfig,
     ) -> Result<Arc<Self>, CompileError> {
-        let pic = compile_to_pic_cranelift_unchecked(&validated, config)?;
+        Self::publish_cranelift_validated_with_cache(validated, config, None, None)
+    }
+
+    fn publish_cranelift_validated_with_cache(
+        validated: ValidatedModule,
+        config: CompileConfig,
+        cache: Option<&dyn CodeCache>,
+        wasm_hash: Option<[u8; 32]>,
+    ) -> Result<Arc<Self>, CompileError> {
+        let total_funcs = validated.num_imported_funcs() + validated.module().codes.len();
+        let cache_key = match (cache, wasm_hash) {
+            (Some(_), Some(hash)) => Some(CodeCacheKey::for_cranelift(hash, config)),
+            _ => None,
+        };
+        let pic = if let (Some(c), Some(key)) = (cache, cache_key.as_ref())
+            && let Some(raw) = c.load(key)
+            && let Some(decoded) = decode_cached_pic(&raw, key, total_funcs, config.max_code_bytes)
+        {
+            decoded
+        } else {
+            let compiled = compile_to_pic_cranelift_unchecked(&validated, config)?;
+            if let (Some(c), Some(key)) = (cache, cache_key.as_ref())
+                && let Some(encoded) = encode_cached_pic(key, &compiled)
+            {
+                c.store(key, &encoded);
+            }
+            compiled
+        };
         let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
         let func_ptrs: Box<[*const u8]> = pic
             .func_offsets

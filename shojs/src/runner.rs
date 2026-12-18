@@ -32,6 +32,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) argv: Vec<String>,
     pub(crate) conditions: &'a [String],
     pub(crate) preloads: &'a [String],
+    pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
 }
 
 /// Parameters for launching a child `node:worker_threads` guest domain.
@@ -133,6 +134,7 @@ struct NodeDomainConfig<'a> {
     conditions: Vec<String>,
     active_workers: Arc<AtomicUsize>,
     worker_parent_channels: Option<(ChannelEndpoint, ChannelEndpoint)>,
+    code_cache: Option<Arc<dyn shoken::CodeCache>>,
 }
 
 enum BootOutcome {
@@ -225,6 +227,7 @@ impl NodeDomain {
             fuel: cfg.fuel,
             conditions: cfg.conditions,
             active_workers: cfg.active_workers,
+            code_cache: cfg.code_cache.clone(),
         };
         let broker = HostServiceBroker::new(
             Instant::now(),
@@ -242,6 +245,9 @@ impl NodeDomain {
             .with_linked_module("regexp", cfg.modules.regexp);
         for (bundle_id, loader, meta) in cfg.modules.node_bundles {
             spec = spec.with_lazy_precompiled_module(bundle_id, loader, meta);
+        }
+        if let Some(cache) = cfg.code_cache {
+            spec = spec.with_code_cache(cache);
         }
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
@@ -638,6 +644,7 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         conditions: ctx.conditions.clone(),
         active_workers: Arc::clone(&ctx.active_workers),
         worker_parent_channels: Some((from_parent_rx, from_worker_tx)),
+        code_cache: ctx.code_cache.clone(),
     })
     .map_err(|e| e.to_string())?;
 
@@ -801,7 +808,7 @@ pub(crate) fn run_bytes(
 ) -> Result<u8, CliError> {
     match detect_input_type(explicit_type, path, bytes) {
         InputType::Wasm => {
-            run_wasm_bytes(bytes, wasm_func, opts.fuel, opts.workers)?;
+            run_wasm_bytes(bytes, wasm_func, opts.fuel, opts.workers, opts.code_cache)?;
             Ok(0)
         }
         InputType::Js | InputType::Commonjs => {
@@ -824,9 +831,14 @@ pub(crate) fn run_wasm_bytes(
     export: &str,
     fuel: u64,
     workers: usize,
+    code_cache: Option<Arc<dyn shoken::CodeCache>>,
 ) -> Result<(), CliError> {
-    let compiled = Engine::new()
-        .compile(bytes)
+    let mut engine = Engine::new();
+    if let Some(cache) = code_cache {
+        engine = engine.with_code_cache(cache);
+    }
+    let compiled = engine
+        .compile_optimized(bytes)
         .map_err(|e| CliError::Runtime(e.to_string()))?;
     let kernel = Kernel::new(workers);
     let mut spec = DomainSpec::new(compiled, export);
@@ -877,6 +889,7 @@ pub(crate) fn run_js_script(
         conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
+        code_cache: opts.code_cache,
     })?;
 
     let entry_str = entry_path.map(|p| p.to_string_lossy().into_owned());
@@ -1274,6 +1287,7 @@ pub(crate) fn run_js_module(
         conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
+        code_cache: opts.code_cache,
     })?;
 
     match domain.boot(
@@ -1372,6 +1386,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
+        code_cache: opts.code_cache,
     })?;
 
     match domain.boot(opts.conditions, opts.preloads, None, "repl", false)? {

@@ -236,6 +236,15 @@ pub(crate) struct Cli {
     )]
     pub(crate) builtin: Vec<BuiltinOverride>,
 
+    /// Disable the authenticated persistent disk code cache for dynamic Cranelift Tier-2 code
+    #[arg(long = "no-code-cache")]
+    pub(crate) no_code_cache: bool,
+
+    /// Override the directory used for authenticated persistent code-cache artifacts
+    /// (also configurable via `SHO_CODE_CACHE_DIR`)
+    #[arg(long = "code-cache-dir", value_name = "DIR")]
+    pub(crate) code_cache_dir: Option<PathBuf>,
+
     /// Script or WebAssembly module path (`-` reads stdin; omit on TTY for REPL),
     /// followed by any arguments forwarded to the script (not parsed as `shojs` flags)
     #[arg(value_name = "ENTRY", trailing_var_arg = true)]

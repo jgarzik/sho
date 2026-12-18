@@ -1,4 +1,5 @@
 mod cli;
+mod code_cache;
 mod runner;
 mod sandbox;
 mod service;
@@ -12,6 +13,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use crate::cli::{BuiltinRegistry, Cli, CliError, InputType, build_node_argv};
+use crate::code_cache::DiskCodeCache;
 use crate::runner::{RunOptions, run_bytes, run_js_module, run_js_script, run_repl};
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 
@@ -29,6 +31,12 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<u8, CliError> {
     let builtins = BuiltinRegistry::from_cli(&cli);
     let policy = SandboxPolicy::from_cli(&cli);
+    let code_cache = DiskCodeCache::from_cli(
+        cli.no_code_cache,
+        cli.deny_all,
+        cli.deny_fs,
+        cli.code_cache_dir.as_deref(),
+    );
     let fuel = cli.fuel.unwrap_or(u64::MAX);
 
     // 1. `-e` / `--eval` or `-p` / `--print` inline JavaScript evaluation.
@@ -51,6 +59,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             argv: build_node_argv("", cli.script_args()),
             conditions: &cli.conditions,
             preloads: &cli.require,
+            code_cache,
         };
         let modules = builtins.resolve_js_modules()?;
         if cli.input_type == Some(InputType::Module) {
@@ -74,6 +83,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 argv: build_node_argv("-", forwarded),
                 conditions: &cli.conditions,
                 preloads: &cli.require,
+                code_cache,
             };
             return run_bytes(
                 &builtins,
@@ -95,6 +105,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             argv: build_node_argv(&abs_entry.to_string_lossy(), forwarded),
             conditions: &cli.conditions,
             preloads: &cli.require,
+            code_cache,
         };
         return run_bytes(
             &builtins,
@@ -119,6 +130,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             argv: build_node_argv("", &[]),
             conditions: &cli.conditions,
             preloads: &cli.require,
+            code_cache,
         };
         return run_bytes(
             &builtins,
@@ -143,6 +155,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         argv: build_node_argv("", &[]),
         conditions: &cli.conditions,
         preloads: &cli.require,
+        code_cache,
     };
     run_repl(modules, opts)
 }
@@ -530,6 +543,7 @@ mod tests {
                 argv: vec!["shojs".into()],
                 conditions: &[],
                 preloads: &[],
+                code_cache: None,
             },
         )
         .expect("repl exited cleanly");
@@ -564,6 +578,7 @@ mod tests {
                 argv: vec!["shojs".into()],
                 conditions: &[],
                 preloads: &[],
+                code_cache: None,
             },
         )
         .expect("repl worker_threads exited cleanly");
@@ -607,6 +622,7 @@ mod tests {
                 argv: vec!["shojs".into()],
                 conditions: &[],
                 preloads: &[],
+                code_cache: None,
             },
         )
         .expect("run wasm");

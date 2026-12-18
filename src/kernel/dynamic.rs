@@ -21,7 +21,7 @@ pub(super) fn handle_guest_module_compile(
             aux: 0,
         });
     }
-    let (max_module_bytes, remaining_code_bytes) = {
+    let (max_module_bytes, remaining_code_bytes, code_cache) = {
         let dc = lock_unpoisoned(dynamic_code);
         if dc.modules.len() >= dc.max_modules {
             return Ok(GuestCqe {
@@ -45,7 +45,7 @@ pub(super) fn handle_guest_module_compile(
                 aux: 0,
             });
         }
-        (dc.max_module_bytes, rem)
+        (dc.max_module_bytes, rem, dc.code_cache.clone())
     };
 
     if !validate_guest_range(caller, sqe.ptr, byte_len) {
@@ -74,9 +74,18 @@ pub(super) fn handle_guest_module_compile(
         ..CompileConfig::default()
     };
     let want_opt = (sqe.flags & MODULE_COMPILE_OPTIMIZE) != 0;
+    // Hash input bytes only when a code cache is configured so later Tier-2
+    // promotion (`WASM_CTL_OPTIMIZE_MODULE`) can key the disk cache without
+    // touching the filesystem during baseline T1 compilation.
+    let wasm_hash = code_cache.as_ref().map(|c| c.hash_wasm(&wasm_bytes));
     let compile_res = if want_opt {
+        let cache_for_opt = code_cache.clone();
         run_on_compiler_stack(move || {
-            CompiledModule::from_bytes_optimized_with_config(&wasm_bytes, compile_cfg)
+            CompiledModule::from_bytes_optimized_with_cache(
+                &wasm_bytes,
+                compile_cfg,
+                cache_for_opt.as_deref(),
+            )
         })
     } else {
         CompiledModule::from_bytes_with_config(&wasm_bytes, compile_cfg)
@@ -147,6 +156,7 @@ pub(super) fn handle_guest_module_compile(
             allocated_slots: Vec::new(),
             instances: Vec::new(),
             opt_state,
+            wasm_hash,
         },
     );
     Ok(GuestCqe {
@@ -1670,7 +1680,7 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
     let mod_id = sqe.handle;
-    let (compiled, max_module_bytes, remaining_code_bytes) = {
+    let (compiled, max_module_bytes, remaining_code_bytes, code_cache, wasm_hash) = {
         let dc = lock_unpoisoned(dynamic_code);
         let Some(entry) = dc.modules.get(&mod_id) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
@@ -1684,7 +1694,13 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
         if rem == 0 {
             return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
-        (Arc::clone(&entry.compiled), dc.max_module_bytes, rem)
+        (
+            Arc::clone(&entry.compiled),
+            dc.max_module_bytes,
+            rem,
+            dc.code_cache.clone(),
+            entry.wasm_hash,
+        )
     };
 
     let Some(validated) = compiled.validated().cloned() else {
@@ -1706,7 +1722,12 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
         ..CompileConfig::default()
     };
     let opt_compiled = match run_on_compiler_stack(move || {
-        CompiledModule::compile_cranelift_only_with_config(validated, compile_cfg)
+        CompiledModule::compile_cranelift_only_with_cache(
+            validated,
+            compile_cfg,
+            code_cache.as_deref(),
+            wasm_hash,
+        )
     }) {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -1842,6 +1863,7 @@ pub(super) fn handle_guest_wasm_ctl_load_precompiled(
             allocated_slots: Vec::new(),
             instances: Vec::new(),
             opt_state: DynamicOptState::Optimized,
+            wasm_hash: None,
         },
     );
     Ok(GuestCqe::ok(sqe.user_data, id))

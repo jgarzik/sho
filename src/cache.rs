@@ -1,0 +1,483 @@
+//! Authenticated disk code-cache abstraction and flat binary PIC artifact codec.
+//!
+//! `shoken` stays free of cryptographic crates per `AGENTS.md`: this module
+//! defines the [`CodeCache`] trait, composite [`CodeCacheKey`] (module hash,
+//! `AOT_ABI_VERSION`, x86-64 CPU feature mask, compiler build fingerprint,
+//! compile config hash, and tier), and a strictly bounds-checked binary codec
+//! for Cranelift [`PicCompilation`] artifacts. Embedders (`shojs`) implement
+//! [`CodeCache`] with HMAC-SHA256 authentication, atomic writes, and bounded
+//! disk eviction.
+//!
+//! All cache operations fail open: any miss, I/O error, MAC failure, ABI/CPU
+//! mismatch, or structural validation failure falls back seamlessly to fresh
+//! compilation.
+
+use crate::aot::AOT_ABI_VERSION;
+use crate::compile::{CompileConfig, PicCompilation};
+use crate::memory::CodeOffset;
+use crate::trap::TrapSite;
+
+const CACHE_MAGIC: [u8; 8] = *b"SHOCACHE";
+const CACHE_FORMAT_VERSION: u32 = 1;
+/// Bump whenever Cranelift PIC codegen changes incompatibly without altering `AOT_ABI_VERSION`.
+const CRANELIFT_CODEGEN_EPOCH: u64 = 1;
+/// Cranelift Tier-2 optimizing compiler cache tier tag.
+pub const CACHE_TIER_CRANELIFT: u8 = 2;
+
+const HEADER_BYTES: usize = 8 + 4 + 8 + 8 + 8 + 8 + 32 + 4 + 16; // 96 bytes
+
+/// Composite key identifying a cached native PIC compilation artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CodeCacheKey {
+    /// 32-byte cryptographic digest (e.g. SHA-256) of raw input `.wasm` bytes.
+    pub wasm_hash: [u8; 32],
+    /// Runtime `VmCtx`/`RuntimeHelpers`/`TableView` ABI fingerprint (`AOT_ABI_VERSION`).
+    pub abi_version: u64,
+    /// Host x86-64 CPU feature bitmask required by the emitted machine code.
+    pub cpu_features: u64,
+    /// Compiler version and codegen epoch fingerprint.
+    pub compiler_fingerprint: u64,
+    /// Hash of compile/decode configuration affecting codegen semantics.
+    pub config_hash: u64,
+    /// Compiler tier (`CACHE_TIER_CRANELIFT`).
+    pub tier: u8,
+}
+
+impl CodeCacheKey {
+    /// Builds a [`CodeCacheKey`] for Cranelift Tier-2 compilation of a module
+    /// whose raw `.wasm` digest is `wasm_hash`.
+    pub fn for_cranelift(wasm_hash: [u8; 32], config: CompileConfig) -> Self {
+        Self {
+            wasm_hash,
+            abi_version: AOT_ABI_VERSION,
+            cpu_features: host_cpu_feature_mask(),
+            compiler_fingerprint: compiler_build_fingerprint(),
+            config_hash: compile_config_hash(config),
+            tier: CACHE_TIER_CRANELIFT,
+        }
+    }
+
+    /// Serializes all key fields canonically in little-endian order (65 bytes)
+    /// for embedder filename derivation and MAC domain separation.
+    pub fn to_key_bytes(&self) -> [u8; 65] {
+        let mut out = [0u8; 65];
+        out[0..32].copy_from_slice(&self.wasm_hash);
+        out[32..40].copy_from_slice(&self.abi_version.to_le_bytes());
+        out[40..48].copy_from_slice(&self.cpu_features.to_le_bytes());
+        out[48..56].copy_from_slice(&self.compiler_fingerprint.to_le_bytes());
+        out[56..64].copy_from_slice(&self.config_hash.to_le_bytes());
+        out[64] = self.tier;
+        out
+    }
+}
+
+/// Embedder-provided persistent (or in-memory) authenticated cache for native
+/// PIC compilation artifacts.
+///
+/// Implementations must be thread-safe and fail-open: returning `None` on
+/// misses, corruption, MAC mismatch, or I/O failures, and silently ignoring
+/// best-effort `store` errors.
+pub trait CodeCache: Send + Sync {
+    /// Computes a 32-byte collision-resistant digest (SHA-256) of raw `.wasm` bytes.
+    fn hash_wasm(&self, wasm_bytes: &[u8]) -> [u8; 32];
+
+    /// Loads and authenticates a previously stored artifact for `key`.
+    fn load(&self, key: &CodeCacheKey) -> Option<Vec<u8>>;
+
+    /// Authenticates and persists `artifact` under `key` (best-effort, fail-open).
+    fn store(&self, key: &CodeCacheKey, artifact: &[u8]);
+}
+
+/// Returns a deterministic bitmask of host x86-64-v3 CPU features relevant to
+/// Cranelift codegen.
+pub fn host_cpu_feature_mask() -> u64 {
+    let mut mask = 0u64;
+    if std::is_x86_feature_detected!("sse4.2") {
+        mask |= 1 << 0;
+    }
+    if std::is_x86_feature_detected!("popcnt") {
+        mask |= 1 << 1;
+    }
+    if std::is_x86_feature_detected!("avx") {
+        mask |= 1 << 2;
+    }
+    if std::is_x86_feature_detected!("avx2") {
+        mask |= 1 << 3;
+    }
+    if std::is_x86_feature_detected!("bmi1") {
+        mask |= 1 << 4;
+    }
+    if std::is_x86_feature_detected!("bmi2") {
+        mask |= 1 << 5;
+    }
+    if std::is_x86_feature_detected!("fma") {
+        mask |= 1 << 6;
+    }
+    if std::is_x86_feature_detected!("lzcnt") {
+        mask |= 1 << 7;
+    }
+    if std::is_x86_feature_detected!("f16c") {
+        mask |= 1 << 8;
+    }
+    if std::is_x86_feature_detected!("movbe") {
+        mask |= 1 << 9;
+    }
+    mask
+}
+
+const fn fnv_mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+const fn fnv_mix_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+/// Deterministic fingerprint of this `shoken` compiler build and Cranelift epoch.
+pub const fn compiler_build_fingerprint() -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv_mix_bytes(h, env!("CARGO_PKG_VERSION").as_bytes());
+    h = fnv_mix_bytes(h, b"shoken-cranelift-x86_64-v3-speed");
+    h = fnv_mix_u64(h, CRANELIFT_CODEGEN_EPOCH);
+    h = fnv_mix_u64(h, AOT_ABI_VERSION);
+    h
+}
+
+/// Deterministic hash of codegen-affecting [`CompileConfig`] options.
+///
+/// Resource limits (`max_code_bytes`, `decode.*`) do not alter emitted machine
+/// code and are enforced independently on decode/load so domains with different
+/// remaining quotas share identical cached artifacts cleanly.
+pub const fn compile_config_hash(_config: CompileConfig) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv_mix_bytes(h, b"pic-speed-guard8g-fuelmem");
+    h
+}
+
+/// Encodes a Cranelift [`PicCompilation`] into a self-describing flat binary
+/// artifact suitable for authenticated persistence by a [`CodeCache`].
+///
+/// Returns `None` if any table length overflows `u32` (caller skips caching).
+pub(crate) fn encode_cached_pic(key: &CodeCacheKey, pic: &PicCompilation) -> Option<Vec<u8>> {
+    // Cranelift PIC artifacts have no T1 EH or GC stack maps.
+    if !pic.try_tables.is_empty()
+        || !pic.try_spans.is_empty()
+        || !pic.catch_clauses.is_empty()
+        || !pic.stack_maps.is_empty()
+        || !pic.stack_map_offsets.is_empty()
+    {
+        return None;
+    }
+    let code_len = u32::try_from(pic.code.len()).ok()?;
+    let func_len = u32::try_from(pic.func_offsets.len()).ok()?;
+    let delta_len = u32::try_from(pic.clif_deltas.len()).ok()?;
+    let traps_len = u32::try_from(pic.traps.len()).ok()?;
+    if func_len != delta_len {
+        return None;
+    }
+
+    let total_bytes = HEADER_BYTES
+        .checked_add(pic.code.len())?
+        .checked_add(pic.func_offsets.len().checked_mul(4)?)?
+        .checked_add(pic.clif_deltas.len().checked_mul(4)?)?
+        .checked_add(pic.traps.len().checked_mul(5)?)?;
+
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&CACHE_MAGIC);
+    out.extend_from_slice(&CACHE_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&key.abi_version.to_le_bytes());
+    out.extend_from_slice(&key.cpu_features.to_le_bytes());
+    out.extend_from_slice(&key.compiler_fingerprint.to_le_bytes());
+    out.extend_from_slice(&key.config_hash.to_le_bytes());
+    out.extend_from_slice(&key.wasm_hash);
+    out.push(key.tier);
+    out.push(u8::from(pic.fuel_in_r13));
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&code_len.to_le_bytes());
+    out.extend_from_slice(&func_len.to_le_bytes());
+    out.extend_from_slice(&delta_len.to_le_bytes());
+    out.extend_from_slice(&traps_len.to_le_bytes());
+    debug_assert_eq!(out.len(), HEADER_BYTES);
+
+    out.extend_from_slice(&pic.code);
+    for off in &pic.func_offsets {
+        let off_u32 = u32::try_from(off.0).ok()?;
+        out.extend_from_slice(&off_u32.to_le_bytes());
+    }
+    for &delta in &pic.clif_deltas {
+        out.extend_from_slice(&delta.to_le_bytes());
+    }
+    for trap in &pic.traps {
+        out.extend_from_slice(&trap.pc_off.to_le_bytes());
+        out.push(trap.trap_code);
+    }
+    debug_assert_eq!(out.len(), total_bytes);
+    Some(out)
+}
+
+/// Decodes and structurally validates a cached [`PicCompilation`] against
+/// `expected_key`, `expected_funcs`, and `max_code_bytes`.
+///
+/// Returns `None` (fail-open) on any header mismatch, truncation, trailing
+/// bytes, out-of-bounds offset/delta/trap, or unsorted trap table.
+pub(crate) fn decode_cached_pic(
+    bytes: &[u8],
+    expected_key: &CodeCacheKey,
+    expected_funcs: usize,
+    max_code_bytes: usize,
+) -> Option<PicCompilation> {
+    if bytes.len() < HEADER_BYTES {
+        return None;
+    }
+    if bytes[0..8] != CACHE_MAGIC {
+        return None;
+    }
+    let read_u32 =
+        |off: usize| -> u32 { u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) };
+    let read_u64 =
+        |off: usize| -> u64 { u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) };
+
+    if read_u32(8) != CACHE_FORMAT_VERSION {
+        return None;
+    }
+    if read_u64(12) != expected_key.abi_version
+        || read_u64(20) != expected_key.cpu_features
+        || read_u64(28) != expected_key.compiler_fingerprint
+        || read_u64(36) != expected_key.config_hash
+    {
+        return None;
+    }
+    if bytes[44..76] != expected_key.wasm_hash {
+        return None;
+    }
+    let tier = bytes[76];
+    let fuel_in_r13_byte = bytes[77];
+    let pad = u16::from_le_bytes([bytes[78], bytes[79]]);
+    if tier != expected_key.tier || fuel_in_r13_byte > 1 || pad != 0 {
+        return None;
+    }
+    let fuel_in_r13 = fuel_in_r13_byte != 0;
+
+    let code_len = read_u32(80) as usize;
+    let func_len = read_u32(84) as usize;
+    let delta_len = read_u32(88) as usize;
+    let traps_len = read_u32(92) as usize;
+
+    if code_len == 0
+        || code_len > max_code_bytes
+        || func_len != expected_funcs
+        || delta_len != expected_funcs
+    {
+        return None;
+    }
+    let expected_total = HEADER_BYTES
+        .checked_add(code_len)?
+        .checked_add(func_len.checked_mul(4)?)?
+        .checked_add(delta_len.checked_mul(4)?)?
+        .checked_add(traps_len.checked_mul(5)?)?;
+    if bytes.len() != expected_total {
+        return None;
+    }
+
+    let mut pos = HEADER_BYTES;
+    let code = bytes[pos..pos + code_len].to_vec();
+    pos += code_len;
+
+    let mut func_offsets = Vec::with_capacity(func_len);
+    for _ in 0..func_len {
+        let off = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if off >= code_len {
+            return None;
+        }
+        func_offsets.push(CodeOffset(off));
+    }
+
+    let mut clif_deltas = Vec::with_capacity(delta_len);
+    for &off in &func_offsets {
+        let delta = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if delta != 0 {
+            let target = (off.0 as i64).checked_add(i64::from(delta))?;
+            if target < 0 || (target as usize) >= code_len {
+                return None;
+            }
+        }
+        clif_deltas.push(delta);
+    }
+
+    let mut traps = Vec::with_capacity(traps_len);
+    let mut prev_pc: Option<u32> = None;
+    for _ in 0..traps_len {
+        let pc_off = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let trap_code = bytes[pos + 4];
+        pos += 5;
+        if (pc_off as usize) >= code_len {
+            return None;
+        }
+        if prev_pc.is_some_and(|p| pc_off < p) {
+            return None;
+        }
+        prev_pc = Some(pc_off);
+        traps.push(TrapSite::new(pc_off, trap_code));
+    }
+    debug_assert_eq!(pos, bytes.len());
+
+    Some(PicCompilation {
+        code,
+        func_offsets,
+        clif_deltas,
+        traps,
+        fuel_in_r13,
+        try_tables: Vec::new(),
+        try_spans: Vec::new(),
+        catch_clauses: Vec::new(),
+        stack_maps: Vec::new(),
+        stack_map_offsets: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::{Engine, Imports, Instance, InstanceConfig, Val};
+
+    struct MemCodeCache {
+        map: Mutex<HashMap<[u8; 65], Vec<u8>>>,
+        hits: AtomicUsize,
+        stores: AtomicUsize,
+    }
+
+    impl MemCodeCache {
+        fn new() -> Self {
+            Self {
+                map: Mutex::new(HashMap::new()),
+                hits: AtomicUsize::new(0),
+                stores: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl CodeCache for MemCodeCache {
+        fn hash_wasm(&self, wasm_bytes: &[u8]) -> [u8; 32] {
+            // Simple deterministic 256-bit test hash (production shojs uses SHA-256).
+            let mut out = [0u8; 32];
+            for (lane, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let mut h = 0xcbf2_9ce4_8422_2325u64 ^ ((lane as u64).wrapping_mul(0x9e37_79b9));
+                h = fnv_mix_bytes(h, wasm_bytes);
+                chunk.copy_from_slice(&h.to_le_bytes());
+            }
+            out
+        }
+
+        fn load(&self, key: &CodeCacheKey) -> Option<Vec<u8>> {
+            let guard = self.map.lock().unwrap();
+            let got = guard.get(&key.to_key_bytes()).cloned();
+            if got.is_some() {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            got
+        }
+
+        fn store(&self, key: &CodeCacheKey, artifact: &[u8]) {
+            self.map
+                .lock()
+                .unwrap()
+                .insert(key.to_key_bytes(), artifact.to_vec());
+            self.stores.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn cached_pic_codec_roundtrips_and_rejects_corruption() {
+        let key = CodeCacheKey::for_cranelift([0x5a; 32], CompileConfig::default());
+        let pic = PicCompilation {
+            code: vec![0x90, 0x90, 0xc3, 0x0f, 0x0b, 0xc3],
+            func_offsets: vec![CodeOffset(0), CodeOffset(5)],
+            clif_deltas: vec![0, -3],
+            traps: vec![TrapSite::new(3, 1)],
+            fuel_in_r13: false,
+            try_tables: Vec::new(),
+            try_spans: Vec::new(),
+            catch_clauses: Vec::new(),
+            stack_maps: Vec::new(),
+            stack_map_offsets: Vec::new(),
+        };
+        let encoded = encode_cached_pic(&key, &pic).expect("encode");
+        let decoded = decode_cached_pic(&encoded, &key, 2, 1024).expect("decode");
+        assert_eq!(decoded.code, pic.code);
+        assert_eq!(decoded.func_offsets, pic.func_offsets);
+        assert_eq!(decoded.clif_deltas, pic.clif_deltas);
+        assert_eq!(decoded.traps.len(), 1);
+        assert_eq!(decoded.traps[0].pc_off, 3);
+
+        // Wrong ABI version must fail open.
+        let mut wrong_abi = key.clone();
+        wrong_abi.abi_version ^= 1;
+        assert!(decode_cached_pic(&encoded, &wrong_abi, 2, 1024).is_none());
+
+        // Wrong CPU mask must fail open.
+        let mut wrong_cpu = key.clone();
+        wrong_cpu.cpu_features ^= 1;
+        assert!(decode_cached_pic(&encoded, &wrong_cpu, 2, 1024).is_none());
+
+        // Wrong func count or max_code_bytes must fail open.
+        assert!(decode_cached_pic(&encoded, &key, 3, 1024).is_none());
+        assert!(decode_cached_pic(&encoded, &key, 2, 4).is_none());
+
+        // Trailing garbage or truncation must fail open.
+        let mut extra = encoded.clone();
+        extra.push(0);
+        assert!(decode_cached_pic(&extra, &key, 2, 1024).is_none());
+        assert!(decode_cached_pic(&encoded[..encoded.len() - 1], &key, 2, 1024).is_none());
+
+        // Out-of-bounds func_offset or clif_delta must fail open.
+        let mut bad_off = encoded.clone();
+        let off_pos = HEADER_BYTES + pic.code.len();
+        bad_off[off_pos..off_pos + 4].copy_from_slice(&999u32.to_le_bytes());
+        assert!(decode_cached_pic(&bad_off, &key, 2, 1024).is_none());
+    }
+
+    #[test]
+    fn engine_compile_optimized_uses_code_cache_and_executes() {
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // (i32, i32) -> i32
+            0x03, 0x02, 0x01, 0x00, // func 0
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // export "add"
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ];
+        let cache = Arc::new(MemCodeCache::new());
+        let engine = Engine::new().with_code_cache(cache.clone());
+
+        // First compile misses cache and stores artifact.
+        let m1 = engine.compile_optimized(wasm).expect("compile 1");
+        assert_eq!(cache.stores.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
+
+        // Second compile hits cache and skips Cranelift compilation.
+        let m2 = engine.compile_optimized(wasm).expect("compile 2");
+        assert_eq!(cache.stores.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
+
+        for m in [m1, m2] {
+            let mut inst =
+                Instance::instantiate(m, &Imports::new(), InstanceConfig::default()).unwrap();
+            assert_eq!(
+                inst.call("add", &[Val::I32(19), Val::I32(23)]),
+                Ok(vec![Val::I32(42)])
+            );
+        }
+    }
+}
