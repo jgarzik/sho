@@ -303,6 +303,7 @@ pub(super) fn handle_guest_io_close(
     caps: &Arc<Mutex<CapTable>>,
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
+    sync_direct: bool,
 ) -> Option<GuestCqe> {
     let handle = CapHandle::from_raw(sqe.handle);
     let CloseFdOutcome {
@@ -370,6 +371,10 @@ pub(super) fn handle_guest_io_close(
             return Some(GuestCqe::ok(sqe.user_data, 0));
         }
     };
+    if sync_direct {
+        drop(tracked_fd);
+        return Some(GuestCqe::ok(sqe.user_data, 0));
+    }
     let (close_raw_fd, fd_guard) = tracked_fd.into_raw_fd_with_guard();
     match submit_worker_io(
         ring_state,
@@ -399,6 +404,7 @@ pub(super) fn handle_guest_fs_openat(
     caps: &Arc<Mutex<CapTable>>,
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
+    sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     let flags = sqe.flags;
     let want_read = (flags & FS_OPEN_READ) != 0;
@@ -497,11 +503,11 @@ pub(super) fn handle_guest_fs_openat(
     if want_nofollow {
         resolve |= RESOLVE_NO_SYMLINKS;
     }
-    let how = Box::new(OpenHow {
+    let how_val = OpenHow {
         flags: os_flags as u64,
         mode,
         resolve,
-    });
+    };
 
     let child_rights = if want_dir {
         parent_rights
@@ -520,6 +526,35 @@ pub(super) fn handle_guest_fs_openat(
     };
 
     let raw_dir_fd = dir_fd.as_raw_fd();
+    if sync_direct {
+        return Ok(Some(
+            match crate::io::openat2_raw(raw_dir_fd, &cpath, &how_val) {
+                Ok(owned) => {
+                    let mut table = lock_unpoisoned(caps);
+                    let res = if want_dir {
+                        table.insert_dir_fd(owned, child_rights)
+                    } else {
+                        table.insert_file_fd(owned, child_rights)
+                    };
+                    match res {
+                        Ok(h) => GuestCqe {
+                            user_data: sqe.user_data,
+                            status: RING_OK,
+                            aux: h.raw(),
+                        },
+                        Err(e) => GuestCqe {
+                            user_data: sqe.user_data,
+                            status: cap_err_to_status(e),
+                            aux: 0,
+                        },
+                    }
+                }
+                Err(errno) => os_errno_to_cqe(sqe.user_data, errno),
+            },
+        ));
+    }
+
+    let how = Box::new(how_val);
     let resources = IoOpResources::OpenAt2 {
         _dir_fd: dir_fd,
         _path: cpath,
@@ -552,10 +587,11 @@ pub(super) fn handle_guest_fs_read(
     caps: &Arc<Mutex<CapTable>>,
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
+    sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     let handle = CapHandle::from_raw(sqe.handle);
-    let fd = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_READ) {
-        Ok(fd) => fd,
+    let (fd, is_regular_file) = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_READ) {
+        Ok(v) => v,
         Err(e) => {
             return Ok(Some(GuestCqe {
                 user_data: sqe.user_data,
@@ -593,6 +629,48 @@ pub(super) fn handle_guest_fs_read(
             aux: 0,
         }));
     };
+    let raw_fd = fd.as_raw_fd();
+    let offset = sqe.arg;
+    if sync_direct && is_regular_file {
+        if offset != u64::MAX && offset > i64::MAX as u64 {
+            return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EINVAL)));
+        }
+        let n = loop {
+            // SAFETY: `mem_pin` (`Arc<MmapRegion>`) pins `[guest_ptr, guest_ptr + len)`
+            // within committed guest linear memory for the duration of this syscall.
+            let rc = unsafe {
+                if offset == u64::MAX {
+                    libc::read(raw_fd, guest_ptr.cast::<libc::c_void>(), len)
+                } else {
+                    libc::pread(
+                        raw_fd,
+                        guest_ptr.cast::<libc::c_void>(),
+                        len,
+                        offset as libc::off_t,
+                    )
+                }
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if err == libc::EINTR {
+                    continue;
+                }
+                return Ok(Some(os_errno_to_cqe(sqe.user_data, err)));
+            }
+            break rc as usize;
+        };
+        drop(mem_pin);
+        if n > 0 {
+            caller.consume_fuel(n.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+        }
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: n as i32,
+            aux: 0,
+        }));
+    }
     let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
@@ -600,8 +678,6 @@ pub(super) fn handle_guest_fs_read(
             aux: 0,
         }));
     };
-    let raw_fd = fd.as_raw_fd();
-    let offset = sqe.arg;
     let resources = IoOpResources::Read {
         _fd: fd,
         _mem: mem_pin,
@@ -630,10 +706,12 @@ pub(super) fn handle_guest_fs_write(
     caps: &Arc<Mutex<CapTable>>,
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
+    sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     let handle = CapHandle::from_raw(sqe.handle);
-    let fd = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_WRITE) {
-        Ok(fd) => fd,
+    let (fd, is_regular_file) = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_WRITE)
+    {
+        Ok(v) => v,
         Err(e) => {
             return Ok(Some(GuestCqe {
                 user_data: sqe.user_data,
@@ -657,13 +735,6 @@ pub(super) fn handle_guest_fs_write(
             aux: 0,
         }));
     };
-    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
-        return Ok(Some(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_ELIMIT,
-            aux: 0,
-        }));
-    };
     caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
     if len == 0 {
         return Ok(Some(GuestCqe {
@@ -674,6 +745,49 @@ pub(super) fn handle_guest_fs_write(
     }
     let raw_fd = fd.as_raw_fd();
     let offset = sqe.arg;
+    if sync_direct && is_regular_file {
+        if offset != u64::MAX && offset > i64::MAX as u64 {
+            return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EINVAL)));
+        }
+        let n = loop {
+            // SAFETY: `mem_pin` pins `[guest_ptr, guest_ptr + len)` in committed guest memory.
+            let rc = unsafe {
+                if offset == u64::MAX {
+                    libc::write(raw_fd, guest_ptr.cast::<libc::c_void>(), len)
+                } else {
+                    libc::pwrite(
+                        raw_fd,
+                        guest_ptr.cast::<libc::c_void>(),
+                        len,
+                        offset as libc::off_t,
+                    )
+                }
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if err == libc::EINTR {
+                    continue;
+                }
+                return Ok(Some(os_errno_to_cqe(sqe.user_data, err)));
+            }
+            break rc as usize;
+        };
+        drop(mem_pin);
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: n as i32,
+            aux: 0,
+        }));
+    }
+    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        }));
+    };
     let resources = IoOpResources::Write {
         _fd: fd,
         _mem: mem_pin,
@@ -1049,6 +1163,7 @@ pub(super) fn handle_guest_fs_unlink(
     caps: &Arc<Mutex<CapTable>>,
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
+    sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     let (base_fd, _, is_host_root) = match lock_unpoisoned(caps)
         .get_dir_fd(CapHandle::from_raw(sqe.handle), Rights::FS_DELETE)
@@ -1084,6 +1199,18 @@ pub(super) fn handle_guest_fs_unlink(
     } else {
         0
     };
+    if sync_direct {
+        // SAFETY: `leaf` is a validated NUL-terminated CString relative to `target_fd`.
+        let rc = unsafe { libc::unlinkat(target_fd, leaf.as_ptr(), unlink_flags as libc::c_int) };
+        return Ok(Some(if rc < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            os_errno_to_cqe(sqe.user_data, err)
+        } else {
+            GuestCqe::ok(sqe.user_data, 0)
+        }));
+    }
     let resources = IoOpResources::UnlinkAt {
         _base_fd: base_fd,
         _parent_fd: parent_fd,

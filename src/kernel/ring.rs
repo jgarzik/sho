@@ -236,6 +236,7 @@ pub(super) fn register_kernel_abi(
             };
 
             // 1. Process newly submitted SQEs immediately (arming unfinished ones persistently).
+            let sync_direct = sq_len == 1 && min_complete >= 1;
             let mut submitted_uring_ops = false;
             for &sqe in batch_slice {
                 if caller.is_cancelled() {
@@ -736,14 +737,17 @@ pub(super) fn register_kernel_abi(
                         lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_IO_CLOSE => {
-                        if let Some(cqe) = handle_guest_io_close(&caps, &ring_state, &sqe) {
+                        if let Some(cqe) =
+                            handle_guest_io_close(&caps, &ring_state, &sqe, sync_direct)
+                        {
                             lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
                     }
                     OP_FS_OPENAT => {
-                        match handle_guest_fs_openat(caller, &caps, &ring_state, &sqe) {
+                        match handle_guest_fs_openat(caller, &caps, &ring_state, &sqe, sync_direct)
+                        {
                             Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                             Ok(None) => submitted_uring_ops = true,
                             Err(trap) => {
@@ -753,24 +757,28 @@ pub(super) fn register_kernel_abi(
                             }
                         }
                     }
-                    OP_FS_READ => match handle_guest_fs_read(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                        Ok(None) => submitted_uring_ops = true,
-                        Err(trap) => {
-                            caller.set_pending_trap(trap.code());
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
+                    OP_FS_READ => {
+                        match handle_guest_fs_read(caller, &caps, &ring_state, &sqe, sync_direct) {
+                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
+                            Ok(None) => submitted_uring_ops = true,
+                            Err(trap) => {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
                         }
-                    },
-                    OP_FS_WRITE => match handle_guest_fs_write(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                        Ok(None) => submitted_uring_ops = true,
-                        Err(trap) => {
-                            caller.set_pending_trap(trap.code());
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
+                    }
+                    OP_FS_WRITE => {
+                        match handle_guest_fs_write(caller, &caps, &ring_state, &sqe, sync_direct) {
+                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
+                            Ok(None) => submitted_uring_ops = true,
+                            Err(trap) => {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
                         }
-                    },
+                    }
                     OP_FS_STAT => match handle_guest_fs_stat(caller, &caps, &sqe) {
                         Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Ok(None) => submitted_uring_ops = true,
@@ -810,7 +818,8 @@ pub(super) fn register_kernel_abi(
                         }
                     }
                     OP_FS_UNLINK => {
-                        match handle_guest_fs_unlink(caller, &caps, &ring_state, &sqe) {
+                        match handle_guest_fs_unlink(caller, &caps, &ring_state, &sqe, sync_direct)
+                        {
                             Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                             Ok(None) => submitted_uring_ops = true,
                             Err(trap) => {

@@ -1562,14 +1562,17 @@ impl CapTable {
     }
 
     /// Clones the `Arc<TrackedFd>` of a readable/writable file or pipe capability.
+    /// Clones the `Arc<TrackedFd>` of a file or pipe stream capability, returning
+    /// `(fd, is_regular_file)`.
     pub(crate) fn get_stream_fd(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<Arc<TrackedFd>, CapError> {
+    ) -> Result<(Arc<TrackedFd>, bool), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
-            CapResource::File(fd) | CapResource::Pipe(fd) => Ok(Arc::clone(fd)),
+            CapResource::File(fd) => Ok((Arc::clone(fd), true)),
+            CapResource::Pipe(fd) => Ok((Arc::clone(fd), false)),
             _ => Err(CapError::WrongResourceType),
         }
     }
