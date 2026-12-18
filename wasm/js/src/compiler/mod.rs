@@ -109,6 +109,15 @@ struct ScriptModuleContext {
     module_specifier: Option<String>,
 }
 
+fn compute_tier_up_threshold(num_funcs: usize, wasm_bytes: usize) -> u32 {
+    if num_funcs <= 8 && wasm_bytes <= 32 * 1024 {
+        262_144
+    } else {
+        let scale = (num_funcs / 8).max(wasm_bytes / (32 * 1024)).max(1) as u32;
+        scale.saturating_mul(262_144)
+    }
+}
+
 fn instantiate_and_run_compiled(
     rt: &mut Runtime,
     script_id: u32,
@@ -212,11 +221,15 @@ fn instantiate_and_run_compiled(
         })
         .collect();
     let single_func_only = funcs.len() == 1;
+    let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
     let (hotness, tier_up_threshold) = if single_func_only {
         (u32::MAX, u32::MAX)
     } else {
         rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
-        (0, 262_144)
+        (
+            0,
+            compute_tier_up_threshold(funcs.len(), compiled.wasm.len()),
+        )
     };
     let entry_slot = funcs[0].table_slot;
     rt.scripts[script_id as usize] = Some(CompiledScript {
@@ -237,6 +250,7 @@ fn instantiate_and_run_compiled(
         module_specifier: mod_ctx.module_specifier,
         hotness,
         tier_up_threshold,
+        wasm_bytes,
     });
 
     let res = rt.invoke_compiled(script_id, entry_slot, this_val, &[], env);
@@ -416,6 +430,7 @@ pub fn eval_precompiled_script(
         module_specifier: None,
         hotness: u32::MAX,
         tier_up_threshold: u32::MAX,
+        wasm_bytes: 0,
     });
 
     let global_this = JsValue::from_object(rt.global_obj);
@@ -621,7 +636,8 @@ pub fn compile_and_instantiate_module(
         .collect();
     let init_slot = funcs[0].table_slot;
     let entry_slot = funcs[1].table_slot;
-    let tier_up_threshold = 262_144;
+    let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
+    let tier_up_threshold = compute_tier_up_threshold(funcs.len(), compiled.wasm.len());
     rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
     rt.scripts[script_id as usize] = Some(CompiledScript {
         mod_id,
@@ -644,6 +660,7 @@ pub fn compile_and_instantiate_module(
         module_specifier: Some(specifier.to_owned()),
         hotness: 0,
         tier_up_threshold,
+        wasm_bytes,
     });
     Ok((script_id, init_slot, entry_slot))
 }

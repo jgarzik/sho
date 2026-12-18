@@ -177,6 +177,8 @@ pub struct CompiledScript {
     pub hotness: u32,
     /// Call count at which this dynamic script promotes to Cranelift Tier-2.
     pub tier_up_threshold: u32,
+    /// Size of the compiled WASM module in bytes (used for cost-aware tier-up).
+    pub wasm_bytes: u32,
 }
 
 /// Target of an ES module export entry.
@@ -3859,17 +3861,27 @@ impl Runtime {
 
     /// Counts weighted invocations of a dynamic Tier-1 script and promotes its
     /// module to Cranelift Tier-2 x86-64-v3 code once `tier_up_threshold` is
-    /// reached. One-shot short scripts stay on Tier-1; long-running loops and
-    /// repeatedly entered user scripts/modules promote automatically.
+    /// reached. Small focused modules promote quickly on repeated cross-script
+    /// entry; larger multi-function libraries/harnesses require proportionally
+    /// more calls before paying Cranelift compile cost.
     #[cold]
     #[inline(never)]
-    fn maybe_tier_up_script(&mut self, script_id: u32, weight: u32) {
+    fn maybe_tier_up_script(&mut self, script_id: u32, is_cross_entry: bool, sample_weight: u32) {
         let Some(Some(script)) = self.scripts.get_mut(script_id as usize) else {
             return;
         };
         if script.hotness >= script.tier_up_threshold {
             return;
         }
+        let weight = if is_cross_entry {
+            if script.funcs.len() <= 8 && script.wasm_bytes <= 32 * 1024 {
+                65_536
+            } else {
+                256
+            }
+        } else {
+            sample_weight
+        };
         script.hotness = script.hotness.saturating_add(weight);
         if script.hotness >= script.tier_up_threshold {
             script.hotness = u32::MAX;
@@ -3895,7 +3907,7 @@ impl Runtime {
         env: Option<GcRef>,
     ) -> JsResult<JsValue> {
         if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
-            self.maybe_tier_up_script(script_id, 1);
+            self.maybe_tier_up_script(script_id, false, 1);
         }
         let saved_sp = self.shadow.sp();
         let Some(ret_slot) = self.shadow.push(JsValue::UNDEFINED) else {
@@ -3962,20 +3974,16 @@ impl Runtime {
         let pushed_script = self.active_scripts.last().copied() != Some(script_id);
         if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
             if pushed_script {
-                let weight = if let Some(&caller_sid) = self.active_scripts.last()
-                    && caller_sid >= crate::compiler::NUM_AOT_NODE_BUNDLES
-                    && !self.active_scripts.contains(&script_id)
-                {
-                    65_536
-                } else {
-                    1
-                };
-                self.maybe_tier_up_script(script_id, weight);
+                let is_cross_entry = self.active_scripts.last().is_some_and(|&caller_sid| {
+                    caller_sid >= crate::compiler::NUM_AOT_NODE_BUNDLES
+                        && !self.active_scripts.contains(&script_id)
+                });
+                self.maybe_tier_up_script(script_id, is_cross_entry, 1);
             } else {
                 let sample = self.tier_up_sample.wrapping_add(1);
                 self.tier_up_sample = sample;
                 if (sample & 255) == 0 {
-                    self.maybe_tier_up_script(script_id, 256);
+                    self.maybe_tier_up_script(script_id, false, 256);
                 }
             }
         }
@@ -4062,7 +4070,7 @@ impl Runtime {
         env: Option<GcRef>,
     ) -> JsResult<JsValue> {
         if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
-            self.maybe_tier_up_script(script_id, 1);
+            self.maybe_tier_up_script(script_id, false, 1);
         }
         let saved_sp = self.shadow.sp();
         // Reserve [ret_slot, this_slot, args[0..argc]] on the shadow stack.
