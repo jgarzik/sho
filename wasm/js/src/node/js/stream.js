@@ -243,7 +243,8 @@
     }
     _flushPending() {
       if (this._writing || this._corked > 0) return;
-      if (this._pendingHead >= this._pending.length) {
+      const avail = this._pending.length - this._pendingHead;
+      if (avail <= 0) {
         this._pending.length = 0;
         this._pendingHead = 0;
         if (this._needDrain && this._bufferedBytes <= this._highWaterMark) {
@@ -251,6 +252,41 @@
           this._emit0('drain');
         }
         if (this.writableEnded && !this.writableFinished) this._finish();
+        return;
+      }
+      if (avail >= 2 && typeof this._writev === 'function') {
+        const batch = [];
+        let batchBytes = 0;
+        const maxBatchBytes = 131072;
+        while (this._pendingHead < this._pending.length) {
+          const next = this._pending[this._pendingHead];
+          if (batch.length > 0 && batchBytes + next.sz > maxBatchBytes) break;
+          this._pending[this._pendingHead] = undefined;
+          this._pendingHead++;
+          batch.push(next);
+          batchBytes += next.sz;
+        }
+        if (this._pendingHead >= this._pending.length) {
+          this._pending.length = 0;
+          this._pendingHead = 0;
+        }
+        this._writing = true;
+        this._writev(batch, (err) => {
+          this._writing = false;
+          this._bufferedBytes -= batchBytes;
+          if (this._bufferedBytes < 0) this._bufferedBytes = 0;
+          if (err) {
+            for (let i = 0; i < batch.length; i++) {
+              if (batch[i].cb) batch[i].cb(err);
+            }
+            this._emit1('error', err);
+            return;
+          }
+          for (let i = 0; i < batch.length; i++) {
+            if (batch[i].cb) batch[i].cb();
+          }
+          this._flushPending();
+        });
         return;
       }
       const item = this._pending[this._pendingHead];

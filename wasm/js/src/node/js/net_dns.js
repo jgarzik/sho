@@ -131,7 +131,7 @@
   // -------------------------------------------------------------------------
   class Socket extends Duplex {
     constructor(opts = {}) {
-      super();
+      super({ highWaterMark: opts.highWaterMark || 65536 });
       this._fd = opts.fd || 0;
       this._recvUd = 0;
       this._recvSize = 16384;
@@ -372,6 +372,22 @@
         });
       };
       sendNext();
+    }
+    _writev(batch, cb) {
+      if (this._connecting) {
+        this.once('connect', () => this._writev(batch, cb));
+        return;
+      }
+      const bufs = [];
+      for (let i = 0; i < batch.length; i++) {
+        const item = batch[i];
+        const d = item.data;
+        const buf = Buffer.isBuffer(d) ? d : Buffer.from(d, item.encoding || 'utf8');
+        if (buf.length > 0) bufs.push(buf);
+      }
+      if (bufs.length === 0) { cb(); return; }
+      const combined = bufs.length === 1 ? bufs[0] : b.bufConcat(bufs);
+      this._write(combined, 'buffer', cb);
     }
     _final(cb) {
       if (this._fd && !this._closed) {

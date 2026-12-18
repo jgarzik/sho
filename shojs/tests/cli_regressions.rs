@@ -3545,3 +3545,132 @@ assert.ok(sawBackpressure);
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE2_OK\n");
 }
+
+#[test]
+fn io_phase3_http_native_parser_chunked_writev_and_smuggling_regressions() {
+    let dir = TempDir::new("io-phase3-reg");
+    let script = dir.path().join("phase3.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+
+(async () => {
+  // 1. Header validation rejects invalid names/values without regexes.
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/chunked') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Set-Cookie': ['a=1', 'b=2'] });
+      for (let i = 0; i < 8; i++) res.write(`chunk-${i};`);
+      res.end();
+      return;
+    }
+    if (req.url === '/echo') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': body.length });
+        res.end(body);
+      });
+      return;
+    }
+    assert.throws(() => res.setHeader('Bad Header', 'v'), TypeError);
+    assert.throws(() => res.setHeader('X-Ok', 'bad\r\nInject: 1'), TypeError);
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  // 2. Chunked response with cork + _writev coalescing + multi Set-Cookie.
+  const chunkRes = await new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/chunked' }, (res) => {
+      const parts = [];
+      res.on('data', (c) => parts.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        cookies: res.headers['set-cookie'],
+        body: Buffer.concat(parts).toString('utf8'),
+      }));
+    });
+    req.on('error', reject);
+  });
+  assert.strictEqual(chunkRes.status, 200);
+  assert.deepStrictEqual(chunkRes.cookies, ['a=1', 'b=2']);
+  assert.strictEqual(chunkRes.body, 'chunk-0;chunk-1;chunk-2;chunk-3;chunk-4;chunk-5;chunk-6;chunk-7;');
+
+  // 3. Raw TCP client tests: smuggling rejection (TE + CL), conflicting duplicate CL,
+  //    pipelined requests in one TCP write, and chunked request with extensions + trailers.
+  const sendRaw = (wire) => new Promise((resolve, reject) => {
+    const s = net.connect(port, '127.0.0.1', () => s.write(wire));
+    const chunks = [];
+    s.on('data', (c) => chunks.push(c));
+    s.on('end', () => resolve(Buffer.concat(chunks).toString('latin1')));
+    s.on('error', reject);
+  });
+
+  const smuggle = await sendRaw(
+    'POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n'
+  );
+  assert.ok(smuggle.startsWith('HTTP/1.1 400 '), 'expected 400 on TE+CL, got: ' + smuggle);
+
+  const dupCl = await sendRaw(
+    'POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc'
+  );
+  assert.ok(dupCl.startsWith('HTTP/1.1 400 '), 'expected 400 on conflicting CL, got: ' + dupCl);
+
+  const chunkedReq = await sendRaw(
+    'POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n' +
+    '5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: done\r\n\r\n'
+  );
+  assert.ok(chunkedReq.endsWith('\r\n\r\nhello world'), 'chunked req body mismatch: ' + chunkedReq);
+
+  const pipelined = await sendRaw(
+    'GET /a HTTP/1.1\r\nHost: localhost\r\n\r\nGET /b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'
+  );
+  assert.strictEqual(pipelined.split('HTTP/1.1 200 OK').length - 1, 2);
+
+  // 4. Socket cork/uncork + _writev coalescing preserves exact byte order and callback order.
+  const echoSrv = net.createServer((s) => s.on('data', (d) => s.write(d)));
+  await new Promise((r) => echoSrv.listen(0, '127.0.0.1', r));
+  const echoPort = echoSrv.address().port;
+  const cbOrder = [];
+  const echoed = await new Promise((resolve, reject) => {
+    const c = net.connect(echoPort, '127.0.0.1', () => {
+      c.cork();
+      c.write('one-', () => cbOrder.push(1));
+      c.write('two-', () => cbOrder.push(2));
+      c.write('three', () => cbOrder.push(3));
+      c.uncork();
+    });
+    const got = [];
+    c.on('data', (d) => {
+      got.push(d);
+      const total = got.reduce((a, b) => a + b.length, 0);
+      if (total >= 13) { c.destroy(); resolve(Buffer.concat(got).toString('ascii')); }
+    });
+    c.on('error', reject);
+  });
+  assert.strictEqual(echoed, 'one-two-three');
+  assert.deepStrictEqual(cbOrder, [1, 2, 3]);
+  await new Promise((r) => echoSrv.close(r));
+
+  await new Promise((r) => srv.close(r));
+  console.log('IO_PHASE3_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "io_phase3_http_native_parser_chunked_writev_and_smuggling_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE3_OK\n");
+}

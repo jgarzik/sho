@@ -7,6 +7,7 @@
 
 mod encoding;
 mod fs;
+mod http;
 mod net;
 mod proc;
 mod svc;
@@ -21,6 +22,10 @@ use fs::{
     b_fs_read_async, b_fs_read_file_async, b_fs_read_file_sync, b_fs_read_sync, b_fs_readdir_sync,
     b_fs_rename_sync, b_fs_stat_async, b_fs_stat_sync, b_fs_unlink_sync, b_fs_write_async,
     b_fs_write_file_sync, b_fs_write_sync,
+};
+use http::{
+    b_http_format_head, b_http_frame_chunk, b_http_parse_chunked, b_http_parse_head,
+    b_http_validate_header,
 };
 use net::{
     b_dns_resolve, b_io_cancel, b_io_set_ref, b_net_accept_start, b_net_addr, b_net_connect,
@@ -1482,6 +1487,13 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "ioCancel", b_io_cancel, 1);
     register_binding_fn(rt, r, "ioSetRef", b_io_set_ref, 2);
     register_binding_fn(rt, r, "dnsResolve", b_dns_resolve, 3);
+
+    // HTTP/1.1 native parser & wire framing
+    register_binding_fn(rt, r, "httpValidateHeader", b_http_validate_header, 2);
+    register_binding_fn(rt, r, "httpParseHead", b_http_parse_head, 3);
+    register_binding_fn(rt, r, "httpParseChunked", b_http_parse_chunked, 2);
+    register_binding_fn(rt, r, "httpFormatHead", b_http_format_head, 5);
+    register_binding_fn(rt, r, "httpFrameChunk", b_http_frame_chunk, 3);
 
     // Subprocess
     register_binding_fn(rt, r, "procSpawn", b_proc_spawn, 7);

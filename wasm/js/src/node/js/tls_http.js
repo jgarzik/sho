@@ -191,57 +191,21 @@
   };
   const METHODS = ['DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT', 'CONNECT', 'TRACE'];
 
-  const MAX_HTTP_HEADER_BYTES = 64 * 1024;
+  const EMPTY_BUF = Buffer.alloc(0);
 
   function validateHeaderToken(name, value) {
-    const n = String(name);
-    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(n)) {
-      throw new TypeError(`Invalid HTTP header name: ${n}`);
-    }
-    const checkVal = (v) => {
-      const s = String(v);
-      if (/[\r\n\0]/.test(s)) throw new TypeError(`Invalid characters in HTTP header "${n}"`);
-    };
-    if (Array.isArray(value)) { for (const v of value) checkVal(v); }
-    else checkVal(value);
+    b.httpValidateHeader(name, value);
   }
 
-  function parseStrictContentLength(val) {
-    if (val === undefined) return 0;
-    const s = String(val).trim();
-    if (!/^\d+$/.test(s)) throw new Error('Invalid Content-Length');
-    const n = Number(s);
-    if (!Number.isSafeInteger(n) || n < 0) throw new Error('Invalid Content-Length');
-    return n;
-  }
-
-  function parseHeaderBlock(rawStr) {
-    const lines = rawStr.split('\r\n');
-    const firstLine = lines[0] || '';
-    const headers = Object.create(null);
-    const rawHeaders = [];
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i];
-      const colon = line.indexOf(':');
-      if (colon === -1) continue;
-      const key = line.slice(0, colon).trim();
-      const val = line.slice(colon + 1).trim();
-      rawHeaders.push(key, val);
-      const lk = key.toLowerCase();
-      if (lk === 'content-length' && headers[lk] !== undefined) {
-        if (headers[lk] !== val) throw new Error('Conflicting duplicate Content-Length headers');
-        continue;
-      }
-      if (lk === 'set-cookie') {
-        if (headers[lk]) headers[lk].push(val);
-        else headers[lk] = [val];
-      } else if (headers[lk] !== undefined) {
-        headers[lk] += ', ' + val;
-      } else {
-        headers[lk] = val;
-      }
+  function hasConnToken(hdr, token) {
+    if (!hdr) return false;
+    const s = String(hdr);
+    if (s.indexOf(',') === -1) return s.trim().toLowerCase() === token;
+    const parts = s.toLowerCase().split(',');
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].trim() === token) return true;
     }
-    return { firstLine, headers, rawHeaders };
+    return false;
   }
 
   class IncomingMessage extends Readable {
@@ -266,24 +230,33 @@
       this.statusCode = 200;
       this.statusMessage = undefined;
       this.headersSent = false;
-      this._headers = new Map();
+      this._hdrs = Object.create(null);
+      this._hdrOrder = [];
       this._keepAlive = keepAlive;
       this._chunked = false;
+      this._socketCorked = false;
     }
     setHeader(name, value) {
       validateHeaderToken(name, value);
-      this._headers.set(String(name).toLowerCase(), { name: String(name), value });
+      const origName = String(name);
+      const lk = origName.toLowerCase();
+      if (this._hdrs[lk] === undefined) this._hdrOrder.push(lk);
+      this._hdrs[lk] = [origName, value];
       return this;
     }
     getHeader(name) {
-      const e = this._headers.get(String(name).toLowerCase());
-      return e ? e.value : undefined;
+      const e = this._hdrs[String(name).toLowerCase()];
+      return e ? e[1] : undefined;
     }
-    hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
-    removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
+    hasHeader(name) { return this._hdrs[String(name).toLowerCase()] !== undefined; }
+    removeHeader(name) { delete this._hdrs[String(name).toLowerCase()]; }
     getHeaders() {
       const out = Object.create(null);
-      for (const [k, e] of this._headers) out[k] = e.value;
+      for (let i = 0; i < this._hdrOrder.length; i++) {
+        const lk = this._hdrOrder[i];
+        const e = this._hdrs[lk];
+        if (e !== undefined) out[lk] = e[1];
+      }
       return out;
     }
     writeHead(statusCode, statusMessage, headers) {
@@ -294,52 +267,83 @@
       this.statusCode = statusCode;
       if (statusMessage !== undefined) this.statusMessage = statusMessage;
       if (headers && typeof headers === 'object') {
-        for (const [k, v] of Object.entries(headers)) this.setHeader(k, v);
+        const keys = Object.keys(headers);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          this.setHeader(k, headers[k]);
+        }
       }
       return this;
     }
-    _sendHead(contentLength, initialBody) {
-      if (this.headersSent) return;
+    _corkSocket() {
+      if (!this._socketCorked && this.socket && !this.socket.destroyed) {
+        this._socketCorked = true;
+        this.socket.cork();
+        g.process.nextTick(() => this._uncorkSocket());
+      }
+    }
+    _uncorkSocket() {
+      if (this._socketCorked) {
+        this._socketCorked = false;
+        if (this.socket && !this.socket.destroyed) this.socket.uncork();
+      }
+    }
+    _buildHeadBuf(contentLength, initialBody) {
       this.headersSent = true;
-      if (contentLength !== null && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
-        this.setHeader('Content-Length', String(contentLength));
-      } else if (contentLength === null && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
-        this.setHeader('Transfer-Encoding', 'chunked');
+      const hasCL = this._hdrs['content-length'] !== undefined;
+      const hasTE = this._hdrs['transfer-encoding'] !== undefined;
+      if (contentLength !== null && !hasCL && !hasTE) {
+        this._hdrOrder.push('content-length');
+        this._hdrs['content-length'] = ['Content-Length', String(contentLength)];
+      } else if (contentLength === null && !hasCL && !hasTE) {
+        this._hdrOrder.push('transfer-encoding');
+        this._hdrs['transfer-encoding'] = ['Transfer-Encoding', 'chunked'];
         this._chunked = true;
       }
-      if (!this.hasHeader('connection')) {
-        this.setHeader('Connection', this._keepAlive ? 'keep-alive' : 'close');
+      if (this._hdrs.connection === undefined) {
+        this._hdrOrder.push('connection');
+        this._hdrs.connection = ['Connection', this._keepAlive ? 'keep-alive' : 'close'];
       }
-      const msg = this.statusMessage || STATUS_CODES[this.statusCode] || 'OK';
-      let head = `HTTP/1.1 ${this.statusCode} ${msg}\r\n`;
-      for (const { name, value } of this._headers.values()) {
-        if (Array.isArray(value)) {
-          for (const v of value) head += `${name}: ${v}\r\n`;
-        } else {
-          head += `${name}: ${value}\r\n`;
+      const pairs = [];
+      for (let i = 0; i < this._hdrOrder.length; i++) {
+        const e = this._hdrs[this._hdrOrder[i]];
+        if (e !== undefined) {
+          pairs.push(e[0], e[1]);
         }
       }
-      head += '\r\n';
-      if (initialBody && initialBody.length > 0) {
-        const headBuf = Buffer.from(head, 'latin1');
-        const combined = Buffer.allocUnsafe(headBuf.length + initialBody.length);
-        combined.set(headBuf, 0);
-        combined.set(initialBody, headBuf.length);
-        this.socket.write(combined);
-      } else {
-        this.socket.write(head);
-      }
+      const msg = this.statusMessage || STATUS_CODES[this.statusCode] || 'OK';
+      return b.httpFormatHead(false, String(this.statusCode), msg, pairs, initialBody || null);
+    }
+    _sendHead(contentLength, initialBody) {
+      if (this.headersSent) return;
+      const buf = this._buildHeadBuf(contentLength, initialBody);
+      this.socket.write(buf);
     }
     _write(chunk, encoding, cb) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8');
-      this._sendHead(null);
-      if (buf.length === 0) { cb(); return; }
+      let headBuf = null;
+      if (!this.headersSent) {
+        headBuf = this._buildHeadBuf(null, null);
+      }
+      if (buf.length === 0) {
+        if (headBuf) this.socket.write(headBuf);
+        cb();
+        return;
+      }
+      this._corkSocket();
+      let payload;
       if (this._chunked) {
-        this.socket.write(`${buf.length.toString(16)}\r\n`);
-        this.socket.write(buf);
-        this.socket.write('\r\n', cb);
+        payload = b.httpFrameChunk(buf, headBuf, false);
+      } else if (headBuf) {
+        payload = b.bufConcat([headBuf, buf]);
       } else {
-        this.socket.write(buf, cb);
+        payload = buf;
+      }
+      if (this.socket.write(payload)) {
+        cb();
+      } else {
+        this._uncorkSocket();
+        this.socket.once('drain', cb);
       }
     }
     end(chunk, encoding, cb) {
@@ -347,63 +351,23 @@
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
       if (!this.headersSent) {
         const buf = chunk === undefined || chunk === null
-          ? Buffer.alloc(0)
+          ? EMPTY_BUF
           : (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8'));
-        this._sendHead(buf.length, buf);
+        this._sendHead(buf.length, buf.length > 0 ? buf : null);
         chunk = undefined;
       }
       return super.end(chunk, encoding, cb);
     }
     _final(cb) {
-      if (!this.headersSent) this._sendHead(0);
+      if (!this.headersSent) this._sendHead(0, null);
       if (this._chunked) this.socket.write('0\r\n\r\n');
+      this._uncorkSocket();
       if (this.socket._httpActiveCount > 0) this.socket._httpActiveCount--;
       if (!this._keepAlive || (this.socket._closeAfterRes && this.socket._httpActiveCount === 0)) {
         this.socket.end();
       }
       cb();
     }
-  }
-
-  function decodeChunkedIncremental(buf) {
-    let pos = 0;
-    const parts = [];
-    while (true) {
-      const crlf = buf.indexOf('\r\n', pos);
-      if (crlf === -1) return { done: false, parts, consumed: pos };
-      const sizeHex = buf.subarray(pos, crlf).toString('ascii').split(';')[0].trim();
-      if (!/^[0-9a-fA-F]+$/.test(sizeHex)) throw new Error('Invalid chunked encoding size');
-      const size = parseInt(sizeHex, 16);
-      if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid chunked encoding size');
-      if (size === 0) {
-        const afterZero = crlf + 2;
-        if (afterZero + 2 > buf.length) return { done: false, parts, consumed: pos };
-        // Empty trailer block ends immediately with `\r\n`.
-        if (buf[afterZero] === 0x0d && buf[afterZero + 1] === 0x0a) {
-          return { done: true, parts, consumed: afterZero + 2 };
-        }
-        // Non-empty trailer block terminates at `\r\n\r\n`.
-        const endMark = buf.indexOf('\r\n\r\n', afterZero);
-        if (endMark === -1) return { done: false, parts, consumed: pos };
-        return { done: true, parts, consumed: endMark + 4 };
-      }
-      const dataStart = crlf + 2;
-      if (dataStart + size + 2 > buf.length) return { done: false, parts, consumed: pos };
-      if (buf[dataStart + size] !== 0x0d || buf[dataStart + size + 1] !== 0x0a) {
-        throw new Error('Missing CRLF after chunk payload');
-      }
-      parts.push(buf.subarray(dataStart, dataStart + size));
-      pos = dataStart + size + 2;
-    }
-  }
-
-  function hasConnToken(hdr, token) {
-    if (!hdr) return false;
-    const parts = String(hdr).toLowerCase().split(',');
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i].trim() === token) return true;
-    }
-    return false;
   }
 
   function closeServerConns(conns) {
@@ -418,66 +382,61 @@
   }
 
   function attachHttpServerConnection(server, socket) {
+    if (typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
     socket._httpActiveCount = 0;
     socket._closeAfterRes = false;
     if (server._conns) {
       server._conns.add(socket);
       socket.once('close', () => server._conns.delete(socket));
     }
-    let buffer = Buffer.alloc(0);
+    let buffer = EMPTY_BUF;
+    let bufOff = 0;
     let curReq = null;
     let bodyRemaining = 0;
     let isChunked = false;
 
+    const resetOrCompact = () => {
+      if (bufOff >= buffer.length) {
+        buffer = EMPTY_BUF;
+        bufOff = 0;
+      } else if (bufOff > 0 && (bufOff >= 32768 || bufOff * 2 >= buffer.length)) {
+        buffer = buffer.subarray(bufOff);
+        bufOff = 0;
+      }
+    };
+
     const processBuf = () => {
-      while (true) {
+      while (bufOff < buffer.length) {
         if (!curReq) {
-          const sep = buffer.indexOf('\r\n\r\n');
-          if (sep === -1) {
-            if (buffer.length > MAX_HTTP_HEADER_BYTES) { socket.destroy(); return; }
-            return;
-          }
-          if (sep > MAX_HTTP_HEADER_BYTES) { socket.destroy(); return; }
-          const headStr = buffer.subarray(0, sep).toString('latin1');
-          buffer = buffer.subarray(sep + 4);
           let parsedHead;
           try {
-            const { firstLine, headers, rawHeaders } = parseHeaderBlock(headStr);
-            const m = /^(\S+)\s+(\S+)\s+HTTP\/(\d+\.\d+)$/.exec(firstLine);
-            if (!m) throw new Error('Malformed HTTP request line');
-            const te = (headers['transfer-encoding'] || '').toLowerCase();
-            const chunked = te.includes('chunked');
-            if (chunked && headers['content-length'] !== undefined) {
-              throw new Error('Conflicting Transfer-Encoding and Content-Length');
-            }
-            const cl = chunked ? 0 : parseStrictContentLength(headers['content-length']);
-            parsedHead = { m, headers, rawHeaders, chunked, cl };
+            parsedHead = b.httpParseHead(buffer, bufOff, false);
           } catch (_) {
             try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (_e) {}
             socket.destroy();
             return;
           }
-          const { m, headers, rawHeaders, chunked, cl } = parsedHead;
+          if (!parsedHead) {
+            resetOrCompact();
+            return;
+          }
+          bufOff = parsedHead.headEnd;
           const req = new IncomingMessage(socket);
-          req.method = m[1];
-          req.url = m[2];
-          req.httpVersion = m[3];
-          req.headers = headers;
-          req.rawHeaders = rawHeaders;
-          const keepAlive = !socket._closeAfterRes && (
-            req.httpVersion === '1.1'
-              ? !hasConnToken(headers.connection, 'close')
-              : hasConnToken(headers.connection, 'keep-alive')
-          );
+          req.method = parsedHead.method;
+          req.url = parsedHead.url;
+          req.httpVersion = parsedHead.httpVersion;
+          req.headers = parsedHead.headers;
+          req.rawHeaders = parsedHead.rawHeaders;
+          const keepAlive = !socket._closeAfterRes && parsedHead.keepAlive;
           socket._httpActiveCount++;
           const res = new ServerResponse(socket, keepAlive);
 
-          isChunked = chunked;
-          bodyRemaining = cl;
+          isChunked = parsedHead.chunked;
+          bodyRemaining = parsedHead.contentLength > 0 ? parsedHead.contentLength : 0;
           curReq = req;
           // Emit `'request'` outside parser try/catch so handler exceptions
           // propagate to `process.emit('uncaughtException')` matching Node.js.
-          server.emit('request', req, res);
+          server._emit2('request', req, res);
           if (!isChunked && bodyRemaining === 0) {
             req.complete = true;
             req.push(null);
@@ -486,27 +445,36 @@
         } else if (isChunked) {
           let r;
           try {
-            r = decodeChunkedIncremental(buffer);
+            r = b.httpParseChunked(buffer, bufOff);
           } catch (_) {
             try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (_e) {}
             socket.destroy();
             return;
           }
-          for (const p of r.parts) curReq.push(Buffer.from(p));
-          if (r.consumed > 0) buffer = buffer.subarray(r.consumed);
+          if (r.consumed > 0) bufOff += r.consumed;
+          if (r.data !== null) curReq.push(r.data);
           if (r.done) {
             curReq.complete = true;
             curReq.push(null);
             curReq = null;
             isChunked = false;
           } else {
+            resetOrCompact();
             return;
           }
         } else {
-          if (buffer.length === 0) return;
-          const take = Math.min(bodyRemaining, buffer.length);
-          curReq.push(Buffer.from(buffer.subarray(0, take)));
-          buffer = buffer.subarray(take);
+          const avail = buffer.length - bufOff;
+          if (avail <= 0) break;
+          const take = bodyRemaining < avail ? bodyRemaining : avail;
+          if (bufOff === 0 && take === buffer.length) {
+            const whole = buffer;
+            buffer = EMPTY_BUF;
+            bufOff = 0;
+            curReq.push(whole);
+          } else {
+            curReq.push(Buffer.from(buffer.subarray(bufOff, bufOff + take)));
+            bufOff += take;
+          }
           bodyRemaining -= take;
           if (bodyRemaining === 0) {
             curReq.complete = true;
@@ -515,10 +483,18 @@
           }
         }
       }
+      resetOrCompact();
     };
 
     socket.on('data', (chunk) => {
-      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+      if (bufOff >= buffer.length) {
+        buffer = chunk;
+        bufOff = 0;
+      } else {
+        const rem = bufOff === 0 ? buffer : buffer.subarray(bufOff);
+        buffer = b.bufConcat([rem, chunk]);
+        bufOff = 0;
+      }
       processBuf();
     });
     socket.on('error', () => {});
@@ -619,19 +595,26 @@
       this.port = Number(opts.port) || (isHttps ? 443 : 80);
       this._isHttps = isHttps;
       this._opts = opts;
-      this._headers = new Map();
+      this._hdrs = Object.create(null);
+      this._hdrOrder = [];
       if (opts.headers) {
-        for (const [k, v] of Object.entries(opts.headers)) this.setHeader(k, v);
+        const keys = Object.keys(opts.headers);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          this.setHeader(k, opts.headers[k]);
+        }
       }
-      if (!this._headers.has('host')) {
+      if (this._hdrs.host === undefined) {
         const defaultPort = isHttps ? 443 : 80;
         const hostHdr = this.host.includes(':') && !this.host.startsWith('[')
           ? `[${this.host}]`
           : this.host;
-        this.setHeader('Host', this.port === defaultPort ? hostHdr : `${hostHdr}:${this.port}`);
+        this._hdrOrder.push('host');
+        this._hdrs.host = ['Host', this.port === defaultPort ? hostHdr : `${hostHdr}:${this.port}`];
       }
-      if (!this._headers.has('connection')) {
-        this.setHeader('Connection', this._isHttps ? 'close' : 'keep-alive');
+      if (this._hdrs.connection === undefined) {
+        this._hdrOrder.push('connection');
+        this._hdrs.connection = ['Connection', this._isHttps ? 'close' : 'keep-alive'];
       }
       this._bodyChunks = [];
       this._sent = false;
@@ -640,10 +623,13 @@
     }
     setHeader(name, value) {
       validateHeaderToken(name, value);
-      this._headers.set(String(name).toLowerCase(), { name: String(name), value });
+      const origName = String(name);
+      const lk = origName.toLowerCase();
+      if (this._hdrs[lk] === undefined) this._hdrOrder.push(lk);
+      this._hdrs[lk] = [origName, value];
     }
-    getHeader(name) { const e = this._headers.get(String(name).toLowerCase()); return e ? e.value : undefined; }
-    removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
+    getHeader(name) { const e = this._hdrs[String(name).toLowerCase()]; return e ? e[1] : undefined; }
+    removeHeader(name) { delete this._hdrs[String(name).toLowerCase()]; }
     _write(chunk, encoding, cb) {
       this._bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8'));
       cb();
@@ -651,21 +637,25 @@
     _final(cb) {
       if (this._sent) { cb(); return; }
       this._sent = true;
-      if (/[\r\n\s]/.test(this.method) || /[\r\n\0]/.test(this.path)) {
-        cb(new TypeError('Invalid HTTP request method or path'));
+      let body = null;
+      if (this._bodyChunks.length === 1) body = this._bodyChunks[0];
+      else if (this._bodyChunks.length > 1) body = b.bufConcat(this._bodyChunks);
+      if (body && body.length > 0 && this._hdrs['content-length'] === undefined) {
+        this._hdrOrder.push('content-length');
+        this._hdrs['content-length'] = ['Content-Length', String(body.length)];
+      }
+      const pairs = [];
+      for (let i = 0; i < this._hdrOrder.length; i++) {
+        const e = this._hdrs[this._hdrOrder[i]];
+        if (e !== undefined) pairs.push(e[0], e[1]);
+      }
+      let payload;
+      try {
+        payload = b.httpFormatHead(true, this.method, this.path, pairs, body && body.length > 0 ? body : null);
+      } catch (err) {
+        cb(err);
         return;
       }
-      const body = this._bodyChunks.length ? Buffer.concat(this._bodyChunks) : Buffer.alloc(0);
-      if (body.length > 0 && !this._headers.has('content-length')) {
-        this.setHeader('Content-Length', String(body.length));
-      }
-      let head = `${this.method} ${this.path} HTTP/1.1\r\n`;
-      for (const { name, value } of this._headers.values()) {
-        if (Array.isArray(value)) { for (const v of value) head += `${name}: ${v}\r\n`; }
-        else head += `${name}: ${value}\r\n`;
-      }
-      head += '\r\n';
-      const payload = body.length > 0 ? Buffer.concat([Buffer.from(head, 'latin1'), body]) : Buffer.from(head, 'latin1');
 
       const connectHost = this.host.startsWith('[') && this.host.endsWith(']')
         ? this.host.slice(1, -1)
@@ -701,11 +691,15 @@
                 autoSelectFamily: this._opts.autoSelectFamily,
                 lookup: this._opts.lookup,
               });
+          if (!this._isHttps) {
+            sock.once('connect', () => sock.setNoDelay(true));
+          }
         }
         this.socket = sock;
-        this.emit('socket', sock);
+        this._emit1('socket', sock);
 
-        let buf = Buffer.alloc(0);
+        let buf = EMPTY_BUF;
+        let bufOff = 0;
         let res = null;
         let isChunked = false;
         let remaining = null;
@@ -725,7 +719,7 @@
           sock.off('data', onData);
           sock.off('end', onEnd);
           sock.off('error', onError);
-          if (reusable && poolKey && resKeepAlive && buf.length === 0) {
+          if (reusable && poolKey && resKeepAlive && bufOff >= buf.length) {
             releasePooledHttpSocket(poolKey, sock);
           } else {
             sock.destroy();
@@ -739,40 +733,35 @@
         };
 
         const onData = (chunk) => {
-          buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+          if (bufOff >= buf.length) {
+            buf = chunk;
+            bufOff = 0;
+          } else {
+            const rem = bufOff === 0 ? buf : buf.subarray(bufOff);
+            buf = b.bufConcat([rem, chunk]);
+            bufOff = 0;
+          }
           try {
             while (!res) {
-              const sep = buf.indexOf('\r\n\r\n');
-              if (sep === -1) {
-                if (buf.length > MAX_HTTP_HEADER_BYTES) throw new Error('HTTP response headers too large');
-                return;
-              }
-              if (sep > MAX_HTTP_HEADER_BYTES) throw new Error('HTTP response headers too large');
-              const headStr = buf.subarray(0, sep).toString('latin1');
-              buf = buf.subarray(sep + 4);
-              const { firstLine, headers, rawHeaders } = parseHeaderBlock(headStr);
-              const m = /^HTTP\/(\d+\.\d+)\s+(\d{3})(?:\s+(.*))?$/.exec(firstLine);
-              if (!m) throw new Error(`Malformed HTTP response line: ${firstLine}`);
-              const code = parseInt(m[2], 10);
+              const parsed = b.httpParseHead(buf, bufOff, true);
+              if (!parsed) return;
+              bufOff = parsed.headEnd;
+              const code = parsed.statusCode;
               if (code >= 100 && code < 200 && code !== 101) {
-                // Skip interim 1xx responses (e.g., 100 Continue) and continue parsing.
                 continue;
               }
               res = new IncomingMessage(sock);
-              res.httpVersion = m[1];
+              res.httpVersion = parsed.httpVersion;
               res.statusCode = code;
-              res.statusMessage = m[3] || STATUS_CODES[code] || '';
-              res.headers = headers;
-              res.rawHeaders = rawHeaders;
-              resKeepAlive = res.httpVersion === '1.1'
-                ? !hasConnToken(headers.connection, 'close')
-                : hasConnToken(headers.connection, 'keep-alive');
-              const te = (headers['transfer-encoding'] || '').toLowerCase();
-              isChunked = te.includes('chunked');
-              if (!isChunked && headers['content-length'] !== undefined) {
-                remaining = parseStrictContentLength(headers['content-length']);
+              res.statusMessage = parsed.statusMessage || STATUS_CODES[code] || '';
+              res.headers = parsed.headers;
+              res.rawHeaders = parsed.rawHeaders;
+              resKeepAlive = parsed.keepAlive;
+              isChunked = parsed.chunked;
+              if (!isChunked && parsed.contentLength >= 0) {
+                remaining = parsed.contentLength;
               }
-              this.emit('response', res);
+              this._emit1('response', res);
               if (this.method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304) {
                 finishRes();
                 completeSocket(true);
@@ -781,26 +770,40 @@
             }
             if (res && !res.complete) {
               if (isChunked) {
-                const r = decodeChunkedIncremental(buf);
-                for (const p of r.parts) res.push(Buffer.from(p));
-                if (r.consumed > 0) buf = buf.subarray(r.consumed);
-                if (r.done) { finishRes(); completeSocket(true); }
+                const r = b.httpParseChunked(buf, bufOff);
+                if (r.consumed > 0) bufOff += r.consumed;
+                if (r.data !== null) res.push(r.data);
+                if (r.done) { finishRes(); completeSocket(true); return; }
               } else if (remaining !== null) {
-                const take = Math.min(remaining, buf.length);
+                const avail = buf.length - bufOff;
+                const take = remaining < avail ? remaining : avail;
                 if (take > 0) {
-                  res.push(Buffer.from(buf.subarray(0, take)));
-                  buf = buf.subarray(take);
+                  if (bufOff === 0 && take === buf.length) {
+                    const whole = buf;
+                    buf = EMPTY_BUF;
+                    bufOff = 0;
+                    res.push(whole);
+                  } else {
+                    res.push(Buffer.from(buf.subarray(bufOff, bufOff + take)));
+                    bufOff += take;
+                  }
                   remaining -= take;
                 }
-                if (remaining <= 0) { finishRes(); completeSocket(true); }
-              } else if (buf.length > 0) {
-                res.push(buf);
-                buf = Buffer.alloc(0);
+                if (remaining <= 0) { finishRes(); completeSocket(true); return; }
+              } else if (bufOff < buf.length) {
+                const out = bufOff === 0 ? buf : buf.subarray(bufOff);
+                buf = EMPTY_BUF;
+                bufOff = 0;
+                res.push(out);
               }
+            }
+            if (bufOff >= buf.length) {
+              buf = EMPTY_BUF;
+              bufOff = 0;
             }
           } catch (err) {
             completeSocket(false);
-            this.emit('error', err);
+            this._emit1('error', err);
           }
         };
         const onEnd = () => {
