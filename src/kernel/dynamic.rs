@@ -92,7 +92,9 @@ pub(super) fn handle_guest_module_compile(
     };
     let want_opt = (sqe.flags & MODULE_COMPILE_OPTIMIZE) != 0;
     let compile_res = if want_opt {
-        CompiledModule::from_bytes_optimized_with_config(&wasm_bytes, compile_cfg)
+        run_on_compiler_stack(move || {
+            CompiledModule::from_bytes_optimized_with_config(&wasm_bytes, compile_cfg)
+        })
     } else {
         CompiledModule::from_bytes_with_config(&wasm_bytes, compile_cfg)
     };
@@ -1548,6 +1550,23 @@ pub(super) fn handle_guest_module_call(
     })
 }
 
+/// Runs a Cranelift compilation pass off the bounded guest `FiberStack` on a
+/// dedicated 8 MiB OS stack so deep ISLE lowering frames (especially in debug
+/// builds or under deep guest recursion) never hit the fiber stack guard page.
+fn run_on_compiler_stack<T, F>(f: F) -> Result<T, CompileError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CompileError> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("sho-cranelift".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(f)
+        .map_err(|_| CompileError::LimitExceeded("cranelift helper thread"))?
+        .join()
+        .map_err(|_| CompileError::LimitExceeded("cranelift compiler panicked"))?
+}
+
 pub(super) fn handle_guest_wasm_ctl_optimize(
     caller: &mut HostCaller<'_>,
     dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
@@ -1589,22 +1608,23 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
         max_code_bytes: remaining_code_bytes,
         ..CompileConfig::default()
     };
-    let opt_compiled =
-        match CompiledModule::compile_cranelift_only_with_config(validated, compile_cfg) {
-            Ok(Some(m)) => m,
-            Ok(None) => {
-                if let Some(entry) = lock_unpoisoned(dynamic_code).modules.get_mut(&mod_id) {
-                    entry.opt_state = DynamicOptState::Ineligible;
-                }
-                return Ok(GuestCqe::ok(sqe.user_data, 0));
+    let opt_compiled = match run_on_compiler_stack(move || {
+        CompiledModule::compile_cranelift_only_with_config(validated, compile_cfg)
+    }) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            if let Some(entry) = lock_unpoisoned(dynamic_code).modules.get_mut(&mod_id) {
+                entry.opt_state = DynamicOptState::Ineligible;
             }
-            Err(CompileError::LimitExceeded(_)) => {
-                return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
-            }
-            Err(_) => {
-                return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
-            }
-        };
+            return Ok(GuestCqe::ok(sqe.user_data, 0));
+        }
+        Err(CompileError::LimitExceeded(_)) => {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        Err(_) => {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        }
+    };
 
     let compile_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     let x64_code_bytes = opt_compiled.code_len() as u64;

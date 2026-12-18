@@ -212,7 +212,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     let tmp = self.alloc_slot();
                     self.compile_expr(expr, tmp)?;
                     if self.is_async && self.is_generator {
-                        self.emit_await_slot(tmp, self.ret_tmp_slot);
+                        let awaited = self.alloc_slot();
+                        self.emit_await_slot(tmp, awaited);
+                        self.emit_copy_rel_to_rel(awaited, self.ret_tmp_slot);
                     } else {
                         self.emit_copy_rel_to_rel(tmp, self.ret_tmp_slot);
                     }

@@ -1828,3 +1828,120 @@ console.log('T4D2_OK');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D2_OK\n");
 }
+
+#[test]
+fn track4d_self_review_6_findings_regressions() {
+    let tmp = TempDir::new("t4d_rev");
+    let script = tmp.path().join("t4d_rev.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+
+// 1. Object.prototype (GcRef(0)) inherited GET IC + plain {} shape-transition SET IC.
+const o = { a: 1, b: 2 };
+for (let i = 0; i < 5; i++) {
+  assert.strictEqual(typeof o.toString, 'function');
+  assert.strictEqual(typeof o.hasOwnProperty, 'function');
+  assert.strictEqual(o.hasOwnProperty('a'), true);
+}
+function addPlain(target, v) {
+  target.addedProp = v;
+}
+for (let i = 0; i < 5; i++) {
+  const plain = {};
+  addPlain(plain, i + 10);
+  assert.strictEqual(plain.addedProp, i + 10);
+}
+const nullProto = Object.create(null);
+addPlain(nullProto, 77);
+assert.strictEqual(nullProto.addedProp, 77);
+
+// 2. Dense array fast path rejects Int50 indices >= 2^32 (no 32-bit wasm32 truncation).
+const a = [10, 20];
+assert.strictEqual(a[4294967296], undefined);
+a[4294967296] = 99;
+assert.strictEqual(a[0], 10);
+assert.strictEqual(a[4294967296], 99);
+
+// 3. Shape-transition SET IC validates prototype chain (prototype setter / Proxy trap).
+let setterHits = 0;
+const setterProto = {
+  set lazyProp(v) {
+    setterHits++;
+    Object.defineProperty(this, 'lazyProp', {
+      value: v,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  },
+};
+function assignLazy(target, v) {
+  target.lazyProp = v;
+}
+for (let i = 0; i < 5; i++) {
+  const inst = Object.create(setterProto);
+  assignLazy(inst, i);
+  assert.strictEqual(inst.lazyProp, i);
+}
+assert.strictEqual(setterHits, 5);
+
+// 4. Prototype-chain GET IC does not skip virtual Array.length on Array prototype.
+const baseWithLen = { length: 999 };
+const arrProto = [1, 2, 3];
+Object.setPrototypeOf(arrProto, baseWithLen);
+const childOfArr = Object.create(arrProto);
+function readLen(x) {
+  return x.length;
+}
+for (let i = 0; i < 5; i++) {
+  assert.strictEqual(readLen(childOfArr), 3);
+}
+
+// 5. Built-in constructor prototypes (Error, Function, %TypedArray%) set is_proto.
+Error.t4dZ = 123;
+function getErrZ() {
+  return TypeError.t4dZ;
+}
+assert.strictEqual(getErrZ(), 123);
+assert.strictEqual(getErrZ(), 123);
+Object.defineProperty(Error, 't4dZ', {
+  get() {
+    return 456;
+  },
+  configurable: true,
+});
+assert.strictEqual(getErrZ(), 456);
+delete Error.t4dZ;
+
+// 6. `return expr` inside `finally` does not clobber outer pending return if `expr` throws and is caught.
+function boom() {
+  throw new Error('boom');
+}
+function finallyReturn() {
+  try {
+    return 42;
+  } finally {
+    try {
+      return boom();
+    } catch (_) {}
+  }
+}
+assert.strictEqual(finallyReturn(), 42);
+
+console.log('T4D_REV_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track4d_self_review_6_findings_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D_REV_OK\n");
+}

@@ -221,7 +221,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Stmt::Continue(label) => self.compile_break_continue(label.as_deref(), false),
             Stmt::Return(arg) => {
                 if let Some(expr) = arg {
-                    self.compile_expr(expr, self.ret_tmp_slot)?;
+                    let tmp = self.alloc_slot();
+                    self.compile_expr(expr, tmp)?;
+                    self.emit_copy_rel_to_rel(tmp, self.ret_tmp_slot);
                 } else {
                     self.emit_store_undefined(self.ret_tmp_slot);
                 }

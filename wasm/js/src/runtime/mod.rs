@@ -61,28 +61,55 @@ pub struct CompiledFuncMeta {
 /// Per-site tagged template literal pool entry: `(cooked_strings, raw_strings, cached_frozen_obj)`.
 pub type TemplateSiteEntry = (Vec<Option<GcRef>>, Vec<GcRef>, Option<GcRef>);
 
+/// Sentinel for an unpopulated [`PropIcEntry::shape_id`] slot (`u32::MAX` avoids
+/// colliding with `ShapeTable::EMPTY == ShapeId(0)`).
+pub const PROP_IC_EMPTY_SHAPE: u32 = u32::MAX;
+/// Sentinel for [`PropIcEntry::holder_ref`] indicating an own data property
+/// rather than an inherited holder or shape transition (`u32::MAX` avoids
+/// colliding with `Object.prototype == GcRef(0)`).
+pub const PROP_IC_NO_HOLDER: u32 = u32::MAX;
+/// Sentinel for [`PropIcEntry::proto_ref`] indicating a `null` prototype
+/// (`u32::MAX` avoids colliding with `Object.prototype == GcRef(0)`).
+pub const PROP_IC_NO_PROTO: u32 = u32::MAX;
+
 /// Single entry in a 4-way polymorphic property inline cache.
 ///
 /// For GET sites:
-/// - `holder_ref == 0`: own non-accessor data property on an `ObjectKind::Ordinary`
-///   receiver matching `shape_id >= 2`, stored at `receiver.slots[slot]`.
-/// - `holder_ref != 0`: inherited non-accessor data property on `GcRef(holder_ref)`
-///   at `holder.slots[slot]` when `proto_epoch == rt.proto_epoch`, receiver matches
-///   `shape_id` and `proto == Some(GcRef(proto_ref))`.
+/// - `holder_ref == PROP_IC_NO_HOLDER`: own non-accessor data property on an
+///   `ObjectKind::Ordinary` receiver matching `shape_id >= 2`, stored at
+///   `receiver.slots[slot]`.
+/// - `holder_ref != PROP_IC_NO_HOLDER`: inherited non-accessor data property on
+///   `GcRef(holder_ref)` at `holder.slots[slot]` when `proto_epoch == rt.proto_epoch`,
+///   receiver matches `shape_id`, and `proto == Some(GcRef(proto_ref))`.
 ///
 /// For SET sites:
-/// - `holder_ref == 0`: existing writable own data property on non-prototype
-///   `ObjectKind::Ordinary` receiver matching `shape_id >= 2`, at `receiver.slots[slot]`.
-/// - `holder_ref != 0`: shape transition (`shape_id -> ShapeId(holder_ref)`) appending
-///   a new own data property when `proto_epoch == rt.proto_epoch`, `extensible`,
-///   `!is_proto`, and `proto == Some(GcRef(proto_ref))`.
-#[derive(Clone, Copy, Debug, Default)]
+/// - `holder_ref == PROP_IC_NO_HOLDER`: existing writable own data property on
+///   non-prototype `ObjectKind::Ordinary` receiver matching `shape_id >= 2`,
+///   at `receiver.slots[slot]`.
+/// - `holder_ref != PROP_IC_NO_HOLDER`: shape transition
+///   (`shape_id -> ShapeId(holder_ref)`) appending a new own data property when
+///   `proto_epoch == rt.proto_epoch`, `extensible`, `!is_proto`, and
+///   `proto.map_or(PROP_IC_NO_PROTO, |p| p.0) == proto_ref`.
+#[derive(Clone, Copy, Debug)]
 pub struct PropIcEntry {
     pub shape_id: u32,
     pub slot: u32,
     pub holder_ref: u32,
     pub proto_ref: u32,
     pub proto_epoch: u32,
+}
+
+impl Default for PropIcEntry {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            shape_id: PROP_IC_EMPTY_SHAPE,
+            slot: 0,
+            holder_ref: PROP_IC_NO_HOLDER,
+            proto_ref: PROP_IC_NO_PROTO,
+            proto_epoch: 0,
+        }
+    }
 }
 
 /// 4-way polymorphic inline cache for a compiled JS named property get/set site.
@@ -95,7 +122,7 @@ pub struct PropIc {
 impl PropIc {
     #[inline]
     pub fn insert(&mut self, entry: PropIcEntry) {
-        // Update an existing slot for the same receiver shape if present.
+        // Update an existing slot for the same receiver shape & prototype if present.
         for e in &mut self.entries {
             if e.shape_id == entry.shape_id && e.proto_ref == entry.proto_ref {
                 *e = entry;
@@ -103,7 +130,7 @@ impl PropIc {
             }
         }
         for e in &mut self.entries {
-            if e.shape_id == 0 && e.holder_ref == 0 {
+            if e.shape_id == PROP_IC_EMPTY_SHAPE {
                 *e = entry;
                 return;
             }
