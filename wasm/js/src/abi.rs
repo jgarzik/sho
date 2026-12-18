@@ -886,10 +886,19 @@ pub extern "C" fn js_rt_new_object_shape(
         rt.maybe_gc();
         let n = count as usize;
         let base = vals_base as usize;
-        let mut slots = Vec::with_capacity(n);
-        for i in 0..n {
-            slots.push(rt.shadow.get(base + i));
-        }
+        let slots = if n <= crate::gc::INLINE_PROP_SLOTS {
+            let mut data = [JsValue::EMPTY; crate::gc::INLINE_PROP_SLOTS];
+            for (i, dst_slot) in data.iter_mut().enumerate().take(n) {
+                *dst_slot = rt.shadow.get(base + i);
+            }
+            crate::gc::PropSlots::Inline { len: n as u8, data }
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                v.push(rt.shadow.get(base + i));
+            }
+            crate::gc::PropSlots::Heap(v)
+        };
         let shape = ShapeId(shape_id);
         let cached = rt.shapes.get(shape).has_index_props;
         let has_index_props = if cached != 0 {
@@ -1094,6 +1103,102 @@ pub extern "C" fn js_rt_define_accessor(
     })
 }
 
+#[cold]
+#[inline(never)]
+fn js_rt_get_prop_ic_slow(
+    rt: &mut Runtime,
+    script_id: usize,
+    ic_idx: usize,
+    obj_val: JsValue,
+    sym: u32,
+    dst: u32,
+) -> i32 {
+    let key = SymId(sym);
+    match rt.get_property_sym(obj_val, key) {
+        Ok(v) => {
+            rt.shadow.set(dst as usize, v);
+            if let Some(obj_ref) = obj_val.as_object_ref() {
+                let obj = rt.heap.get_object(obj_ref);
+                let shape_id = obj.shape.0;
+                if matches!(obj.kind, ObjectKind::Ordinary)
+                    && shape_id >= 2
+                    && let Some(prop) = rt.shapes.lookup(obj.shape, key)
+                {
+                    if !prop.attrs.is_accessor() {
+                        let entry = crate::runtime::PropIcEntry {
+                            shape_id,
+                            slot: prop.slot,
+                            holder_ref: 0,
+                            proto_ref: 0,
+                            proto_epoch: 0,
+                        };
+                        rt.scripts[script_id]
+                            .as_mut()
+                            .expect("script registered")
+                            .prop_ics[ic_idx]
+                            .insert(entry);
+                    }
+                    return 0;
+                }
+                let proto_cacheable_kind = matches!(obj.kind, ObjectKind::Ordinary)
+                    || (matches!(
+                        obj.kind,
+                        ObjectKind::Array(_)
+                            | ObjectKind::Map(_)
+                            | ObjectKind::Set(_)
+                            | ObjectKind::Promise(_)
+                            | ObjectKind::Function(_)
+                    ) && key != crate::intern::SYM_LENGTH
+                        && !rt
+                            .interner
+                            .try_get(key)
+                            .is_some_and(|s| crate::value::parse_array_index_str(s).is_some()));
+                if proto_cacheable_kind
+                    && !obj.is_dict()
+                    && obj.lookup_prop(&rt.shapes, key).is_none()
+                    && let Some(first_proto) = obj.proto
+                {
+                    let mut cur = Some(first_proto);
+                    let mut hops = 0usize;
+                    while let Some(p_ref) = cur {
+                        if hops > 16 {
+                            break;
+                        }
+                        hops += 1;
+                        let pobj = rt.heap.get_object(p_ref);
+                        if !matches!(
+                            pobj.kind,
+                            ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
+                        ) {
+                            break;
+                        }
+                        if let Some(prop) = pobj.lookup_prop(&rt.shapes, key) {
+                            if !prop.attrs.is_accessor() && !pobj.is_dict() {
+                                let entry = crate::runtime::PropIcEntry {
+                                    shape_id,
+                                    slot: prop.slot,
+                                    holder_ref: p_ref.0,
+                                    proto_ref: first_proto.0,
+                                    proto_epoch: rt.proto_epoch,
+                                };
+                                rt.scripts[script_id]
+                                    .as_mut()
+                                    .expect("script registered")
+                                    .prop_ics[ic_idx]
+                                    .insert(entry);
+                            }
+                            break;
+                        }
+                        cur = pobj.proto;
+                    }
+                }
+            }
+            0
+        }
+        Err(JsThrow) => 1,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_get_prop_ic(
     rt_ptr: u32,
@@ -1115,7 +1220,7 @@ pub extern "C" fn js_rt_get_prop_ic(
             {
                 if is_ordinary && shape_id >= 2 {
                     // Ultra-fast monomorphic check on entry 0 (zero loop overhead).
-                    let e0 = ic.entries[0];
+                    let e0 = &ic.entries[0];
                     if e0.shape_id == shape_id && e0.holder_ref == 0 {
                         let val = obj.slots[e0.slot as usize];
                         rt.shadow.set(dst as usize, val);
@@ -1163,95 +1268,88 @@ pub extern "C" fn js_rt_get_prop_ic(
                 }
             }
         }
+        js_rt_get_prop_ic_slow(rt, script_id, ic_idx, obj_val, sym, dst)
+    })
+}
 
-        // Slow path + IC populate.
-        let key = SymId(sym);
-        match rt.get_property_sym(obj_val, key) {
-            Ok(v) => {
-                rt.shadow.set(dst as usize, v);
-                if let Some(obj_ref) = obj_val.as_object_ref() {
-                    let obj = rt.heap.get_object(obj_ref);
-                    let shape_id = obj.shape.0;
-                    if matches!(obj.kind, ObjectKind::Ordinary)
-                        && shape_id >= 2
-                        && let Some(prop) = rt.shapes.lookup(obj.shape, key)
+#[cold]
+#[inline(never)]
+fn js_rt_set_prop_ic_slow(
+    rt: &mut Runtime,
+    script_id: usize,
+    ic_idx: usize,
+    obj_val: JsValue,
+    sym: u32,
+    val: JsValue,
+    strict: bool,
+) -> i32 {
+    let key = SymId(sym);
+    let before = obj_val.as_object_ref().map(|r| {
+        let o = rt.heap.get_object(r);
+        (
+            r,
+            o.shape.0,
+            matches!(o.kind, ObjectKind::Ordinary),
+            o.is_proto,
+            o.extensible,
+            o.proto.map_or(0, |p| p.0),
+        )
+    });
+    match rt.set_property_sym(obj_val, key, val, strict) {
+        Ok(true) => {
+            if let Some((obj_ref, old_shape, is_ord, is_proto, extensible, proto_raw)) = before
+                && is_ord
+                && !is_proto
+                && key != crate::intern::SYM_PROTO
+            {
+                let obj = rt.heap.get_object(obj_ref);
+                let new_shape = obj.shape.0;
+                if new_shape >= 2
+                    && let Some(prop) = rt.shapes.lookup(obj.shape, key)
+                    && prop.attrs.writable()
+                    && !prop.attrs.is_accessor()
+                {
+                    if new_shape == old_shape {
+                        let entry = crate::runtime::PropIcEntry {
+                            shape_id: new_shape,
+                            slot: prop.slot,
+                            holder_ref: 0,
+                            proto_ref: 0,
+                            proto_epoch: 0,
+                        };
+                        rt.scripts[script_id]
+                            .as_mut()
+                            .expect("script registered")
+                            .prop_ics[ic_idx]
+                            .insert(entry);
+                    } else if extensible
+                        && proto_raw != 0
+                        && obj.proto.map_or(0, |p| p.0) == proto_raw
+                        && !rt
+                            .interner
+                            .try_get(key)
+                            .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
                     {
-                        if !prop.attrs.is_accessor() {
-                            let entry = crate::runtime::PropIcEntry {
-                                shape_id,
-                                slot: prop.slot,
-                                holder_ref: 0,
-                                proto_ref: 0,
-                                proto_epoch: 0,
-                            };
-                            rt.scripts[script_id]
-                                .as_mut()
-                                .expect("script registered")
-                                .prop_ics[ic_idx]
-                                .insert(entry);
-                        }
-                        return 0;
-                    }
-                    let proto_cacheable_kind = matches!(obj.kind, ObjectKind::Ordinary)
-                        || (matches!(
-                            obj.kind,
-                            ObjectKind::Array(_)
-                                | ObjectKind::Map(_)
-                                | ObjectKind::Set(_)
-                                | ObjectKind::Promise(_)
-                                | ObjectKind::Function(_)
-                        ) && key != crate::intern::SYM_LENGTH
-                            && !rt
-                                .interner
-                                .try_get(key)
-                                .is_some_and(|s| crate::value::parse_array_index_str(s).is_some()));
-                    if proto_cacheable_kind
-                        && !obj.is_dict()
-                        && obj.lookup_prop(&rt.shapes, key).is_none()
-                        && let Some(first_proto) = obj.proto
-                    {
-                        let mut cur = Some(first_proto);
-                        let mut hops = 0usize;
-                        while let Some(p_ref) = cur {
-                            if hops > 16 {
-                                break;
-                            }
-                            hops += 1;
-                            let pobj = rt.heap.get_object(p_ref);
-                            if !matches!(
-                                pobj.kind,
-                                ObjectKind::Ordinary
-                                    | ObjectKind::Array(_)
-                                    | ObjectKind::Function(_)
-                            ) {
-                                break;
-                            }
-                            if let Some(prop) = pobj.lookup_prop(&rt.shapes, key) {
-                                if !prop.attrs.is_accessor() && !pobj.is_dict() {
-                                    let entry = crate::runtime::PropIcEntry {
-                                        shape_id,
-                                        slot: prop.slot,
-                                        holder_ref: p_ref.0,
-                                        proto_ref: first_proto.0,
-                                        proto_epoch: rt.proto_epoch,
-                                    };
-                                    rt.scripts[script_id]
-                                        .as_mut()
-                                        .expect("script registered")
-                                        .prop_ics[ic_idx]
-                                        .insert(entry);
-                                }
-                                break;
-                            }
-                            cur = pobj.proto;
-                        }
+                        let entry = crate::runtime::PropIcEntry {
+                            shape_id: old_shape,
+                            slot: prop.slot,
+                            holder_ref: new_shape,
+                            proto_ref: proto_raw,
+                            proto_epoch: rt.proto_epoch,
+                        };
+                        rt.scripts[script_id]
+                            .as_mut()
+                            .expect("script registered")
+                            .prop_ics[ic_idx]
+                            .insert(entry);
                     }
                 }
-                0
             }
-            Err(JsThrow) => 1,
+            0
         }
-    })
+        Ok(false) => 0,
+        Err(JsThrow) => 1,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1288,7 +1386,7 @@ pub extern "C" fn js_rt_set_prop_ic(
                     .and_then(|s| s.prop_ics.get(ic_idx))
                     .and_then(|ic| {
                         if shape_id >= 2 {
-                            let e0 = ic.entries[0];
+                            let e0 = &ic.entries[0];
                             if e0.shape_id == shape_id && e0.holder_ref == 0 {
                                 return Some((0u32, e0.slot));
                             }
@@ -1332,75 +1430,7 @@ pub extern "C" fn js_rt_set_prop_ic(
                 }
             }
         }
-
-        // Slow path + IC populate.
-        let key = SymId(sym);
-        let before = obj_val.as_object_ref().map(|r| {
-            let o = rt.heap.get_object(r);
-            (
-                r,
-                o.shape.0,
-                matches!(o.kind, ObjectKind::Ordinary),
-                o.is_proto,
-                o.extensible,
-                o.proto.map_or(0, |p| p.0),
-            )
-        });
-        match rt.set_property_sym(obj_val, key, val, strict) {
-            Ok(true) => {
-                if let Some((obj_ref, old_shape, is_ord, is_proto, extensible, proto_raw)) = before
-                    && is_ord
-                    && !is_proto
-                    && key != crate::intern::SYM_PROTO
-                {
-                    let obj = rt.heap.get_object(obj_ref);
-                    let new_shape = obj.shape.0;
-                    if new_shape >= 2
-                        && let Some(prop) = rt.shapes.lookup(obj.shape, key)
-                        && prop.attrs.writable()
-                        && !prop.attrs.is_accessor()
-                    {
-                        if new_shape == old_shape {
-                            let entry = crate::runtime::PropIcEntry {
-                                shape_id: new_shape,
-                                slot: prop.slot,
-                                holder_ref: 0,
-                                proto_ref: 0,
-                                proto_epoch: 0,
-                            };
-                            rt.scripts[script_id]
-                                .as_mut()
-                                .expect("script registered")
-                                .prop_ics[ic_idx]
-                                .insert(entry);
-                        } else if extensible
-                            && proto_raw != 0
-                            && obj.proto.map_or(0, |p| p.0) == proto_raw
-                            && !rt
-                                .interner
-                                .try_get(key)
-                                .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
-                        {
-                            let entry = crate::runtime::PropIcEntry {
-                                shape_id: old_shape,
-                                slot: prop.slot,
-                                holder_ref: new_shape,
-                                proto_ref: proto_raw,
-                                proto_epoch: rt.proto_epoch,
-                            };
-                            rt.scripts[script_id]
-                                .as_mut()
-                                .expect("script registered")
-                                .prop_ics[ic_idx]
-                                .insert(entry);
-                        }
-                    }
-                }
-                0
-            }
-            Ok(false) => 0,
-            Err(JsThrow) => 1,
-        }
+        js_rt_set_prop_ic_slow(rt, script_id, ic_idx, obj_val, sym, val, strict)
     })
 }
 

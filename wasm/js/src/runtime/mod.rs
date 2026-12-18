@@ -1776,21 +1776,26 @@ impl Runtime {
                 .heap
                 .alloc_object(JsObject::new_ordinary(Some(gen_proto_base)));
             fn_obj.shape = self.intrinsics.fn_len_name_proto_shape;
-            fn_obj.slots = vec![len_val, name_val, JsValue::from_object(gen_proto_obj)];
+            fn_obj.slots = crate::gc::PropSlots::from_inline3(
+                len_val,
+                name_val,
+                JsValue::from_object(gen_proto_obj),
+            );
             self.heap.alloc_object(fn_obj)
         } else if meta.is_constructor && !meta.is_async {
             fn_obj.shape = self.intrinsics.fn_len_name_proto_shape;
-            fn_obj.slots = vec![len_val, name_val, JsValue::UNDEFINED];
+            fn_obj.slots =
+                crate::gc::PropSlots::from_inline3(len_val, name_val, JsValue::UNDEFINED);
             let fn_ref = self.heap.alloc_object(fn_obj);
             let mut proto_obj = JsObject::new_ordinary(Some(self.intrinsics.object_proto));
             proto_obj.shape = self.intrinsics.proto_ctor_shape;
-            proto_obj.slots = vec![JsValue::from_object(fn_ref)];
+            proto_obj.slots = crate::gc::PropSlots::from_inline1(JsValue::from_object(fn_ref));
             let proto_ref = self.heap.alloc_object(proto_obj);
             self.heap.get_object_mut(fn_ref).slots[2] = JsValue::from_object(proto_ref);
             fn_ref
         } else {
             fn_obj.shape = self.intrinsics.fn_len_name_shape;
-            fn_obj.slots = vec![len_val, name_val];
+            fn_obj.slots = crate::gc::PropSlots::from_inline2(len_val, name_val);
             self.heap.alloc_object(fn_obj)
         }
     }

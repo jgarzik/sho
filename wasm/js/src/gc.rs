@@ -19,7 +19,7 @@ use crate::value::{GcRef, GcRoot, JsValue, ShapeId, SymId};
 pub const SHADOW_STACK_CAPACITY: usize = 16_384;
 
 /// Initial object count before the first automatic mark-sweep cycle.
-const INITIAL_GC_THRESHOLD: usize = 2_048;
+const INITIAL_GC_THRESHOLD: usize = 8_192;
 
 /// Property descriptor attribute bitmask (ECMA-262 6.1.7.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1549,6 +1549,137 @@ const _: () = {
     assert!(std::mem::size_of::<ObjectKind>() <= 40);
 };
 
+/// Maximum own property slots stored inline inside [`JsObject`] without a
+/// separate heap allocation. Covers small object literals (`{ a, b, c }`,
+/// `{ value, done }`), closures (`{ length, name, prototype }`), and errors.
+pub const INLINE_PROP_SLOTS: usize = 4;
+
+/// Compact small-object property slot storage: up to [`INLINE_PROP_SLOTS`]
+/// values live inline inside `JsObject` (zero `dlmalloc` overhead and better
+/// cache locality for inline caches), spilling to a heap `Vec` only when >4
+/// own properties are stored.
+#[derive(Clone, Debug)]
+pub enum PropSlots {
+    Inline {
+        len: u8,
+        data: [JsValue; INLINE_PROP_SLOTS],
+    },
+    Heap(Vec<JsValue>),
+}
+
+impl PropSlots {
+    #[inline]
+    pub const fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            data: [JsValue::EMPTY; INLINE_PROP_SLOTS],
+        }
+    }
+
+    #[inline]
+    pub const fn from_inline1(v0: JsValue) -> Self {
+        Self::Inline {
+            len: 1,
+            data: [v0, JsValue::EMPTY, JsValue::EMPTY, JsValue::EMPTY],
+        }
+    }
+
+    #[inline]
+    pub const fn from_inline2(v0: JsValue, v1: JsValue) -> Self {
+        Self::Inline {
+            len: 2,
+            data: [v0, v1, JsValue::EMPTY, JsValue::EMPTY],
+        }
+    }
+
+    #[inline]
+    pub const fn from_inline3(v0: JsValue, v1: JsValue, v2: JsValue) -> Self {
+        Self::Inline {
+            len: 3,
+            data: [v0, v1, v2, JsValue::EMPTY],
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, val: JsValue) {
+        match self {
+            Self::Inline { len, data } => {
+                let n = usize::from(*len);
+                if n < INLINE_PROP_SLOTS {
+                    data[n] = val;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_PROP_SLOTS * 2);
+                    v.extend_from_slice(&data[..INLINE_PROP_SLOTS]);
+                    v.push(val);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(val),
+        }
+    }
+
+    #[inline]
+    pub fn resize(&mut self, new_len: usize, fill: JsValue) {
+        match self {
+            Self::Inline { len, data } => {
+                let cur = usize::from(*len);
+                if new_len <= INLINE_PROP_SLOTS {
+                    if new_len > cur {
+                        data[cur..new_len].fill(fill);
+                    }
+                    *len = new_len as u8;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    v.extend_from_slice(&data[..cur]);
+                    v.resize(new_len, fill);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.resize(new_len, fill),
+        }
+    }
+}
+
+impl Default for PropSlots {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for PropSlots {
+    type Target = [JsValue];
+
+    #[inline]
+    fn deref(&self) -> &[JsValue] {
+        match self {
+            Self::Inline { len, data } => &data[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for PropSlots {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [JsValue] {
+        match self {
+            Self::Inline { len, data } => &mut data[..usize::from(*len)],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a PropSlots {
+    type Item = &'a JsValue;
+    type IntoIter = std::slice::Iter<'a, JsValue>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// GC-managed ECMAScript object with hidden-class shape (or O(1) dictionary
 /// mode via `dict`), prototype link, compact 8-byte property slots (`JsValue`,
 /// with `JsValue::EMPTY` for deleted properties and `TAG_ACCESSOR` pointing to
@@ -1557,7 +1688,7 @@ const _: () = {
 pub struct JsObject {
     pub shape: ShapeId,
     pub proto: Option<GcRef>,
-    pub slots: Vec<JsValue>,
+    pub slots: PropSlots,
     pub dict: Option<Box<DictProps>>,
     pub extensible: bool,
     pub sealed_elements: bool,
@@ -1572,7 +1703,7 @@ pub struct JsObject {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<JsObject>() <= 112);
+    assert!(std::mem::size_of::<JsObject>() <= 128);
 };
 
 impl JsObject {
@@ -1580,7 +1711,7 @@ impl JsObject {
         Self {
             shape: ShapeTable::EMPTY,
             proto,
-            slots: Vec::new(),
+            slots: PropSlots::new(),
             dict: None,
             extensible: true,
             sealed_elements: false,
@@ -1596,7 +1727,7 @@ impl JsObject {
         Self {
             shape: ShapeTable::EMPTY,
             proto,
-            slots: Vec::new(),
+            slots: PropSlots::new(),
             dict: None,
             extensible: true,
             sealed_elements: false,
@@ -1612,7 +1743,7 @@ impl JsObject {
         Self {
             shape: ShapeTable::EMPTY,
             proto,
-            slots: Vec::new(),
+            slots: PropSlots::new(),
             dict: None,
             extensible: true,
             sealed_elements: false,
@@ -2051,7 +2182,10 @@ impl Heap {
             _ => {}
         }
         if let Some(p) = obj.proto {
-            self.objects.get_mut(p).is_proto = true;
+            let p_obj = self.objects.get_mut(p);
+            if !p_obj.is_proto {
+                p_obj.is_proto = true;
+            }
         }
         self.total_allocated += 1;
         self.objects.alloc(obj)
@@ -2925,5 +3059,45 @@ impl Drop for Heap {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prop_slots_inline_spill_and_resize_invariants() {
+        let mut s = PropSlots::new();
+        assert!(matches!(s, PropSlots::Inline { len: 0, .. }));
+        assert_eq!(s.len(), 0);
+
+        for i in 0..INLINE_PROP_SLOTS {
+            s.push(JsValue::from_number(i as f64));
+        }
+        assert!(matches!(s, PropSlots::Inline { len: 4, .. }));
+        assert_eq!(s.len(), 4);
+        assert_eq!(s[3].as_number(), Some(3.0));
+
+        // 5th push spills cleanly to heap preserving all existing slots.
+        s.push(JsValue::from_number(4.0));
+        assert!(matches!(s, PropSlots::Heap(_)));
+        assert_eq!(s.len(), 5);
+        for i in 0..5 {
+            assert_eq!(s[i].as_number(), Some(i as f64));
+        }
+
+        // Resize within inline stays inline; resize past 4 spills cleanly.
+        let mut r = PropSlots::from_inline1(JsValue::from_number(9.0));
+        r.resize(4, JsValue::EMPTY);
+        assert!(matches!(r, PropSlots::Inline { len: 4, .. }));
+        assert_eq!(r[0].as_number(), Some(9.0));
+        assert!(r[3].is_empty());
+        r.resize(6, JsValue::UNDEFINED);
+        assert!(matches!(r, PropSlots::Heap(_)));
+        assert_eq!(r.len(), 6);
+        assert_eq!(r[0].as_number(), Some(9.0));
+        assert!(r[3].is_empty());
+        assert!(r[5].is_undefined());
     }
 }
