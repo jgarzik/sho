@@ -25,14 +25,420 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::Number(_) | Expr::Bool(_) | Expr::Null => true,
             Expr::Ident(name) => matches!(
                 self.resolve_var(name),
-                Some(VarStorage::Local {
-                    wasm_local: Some(_),
-                    tdz: false,
-                    ..
-                })
+                Some(
+                    VarStorage::Local {
+                        wasm_local: Some(_),
+                        tdz: false,
+                        ..
+                    } | VarStorage::UnboxedInt { .. }
+                        | VarStorage::UnboxedF64 { .. }
+                )
             ),
+            Expr::Unary(UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot, inner) => {
+                self.expr_is_pure_number(inner)
+            }
+            Expr::Binary(
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr,
+                l,
+                r,
+            ) => self.expr_is_pure_number(l) && self.expr_is_pure_number(r),
             _ => false,
         }
+    }
+
+    /// Returns true if `expr` is a pure numeric expression with no runtime calls,
+    /// property reads, side effects, or throws (literals + unboxed numeric locals
+    /// + arithmetic/bitwise ops on them).
+    pub(super) fn expr_is_pure_number(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(_) => true,
+            Expr::Ident(name) => matches!(
+                self.resolve_var(name),
+                Some(VarStorage::UnboxedInt { .. } | VarStorage::UnboxedF64 { .. })
+            ),
+            Expr::Unary(UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot, inner) => {
+                self.expr_is_pure_number(inner)
+            }
+            Expr::Binary(
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr,
+                l,
+                r,
+            ) => self.expr_is_pure_number(l) && self.expr_is_pure_number(r),
+            _ => false,
+        }
+    }
+
+    /// Returns true if `expr` can be evaluated directly as an unboxed signed
+    /// `i64` in `[-2^48, 2^48]` without boxing/unboxing or overflow checks.
+    pub(super) fn expr_is_unboxed_int(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(n) => super::num_analysis::as_safe_i64_lit(*n).is_some(),
+            Expr::Ident(name) => {
+                matches!(self.resolve_var(name), Some(VarStorage::UnboxedInt { .. }))
+            }
+            Expr::Binary(
+                BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr,
+                l,
+                r,
+            ) => self.expr_is_unboxed_int(l) && self.expr_is_unboxed_int(r),
+            _ => false,
+        }
+    }
+
+    /// Returns true iff `expr` is statically guaranteed to produce a JS Number
+    /// whenever it completes without throwing (never a String, BigInt, or Object).
+    pub(super) fn expr_is_definitely_number(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(_) => true,
+            Expr::Ident(name) => matches!(
+                self.resolve_var(name),
+                Some(VarStorage::UnboxedInt { .. } | VarStorage::UnboxedF64 { .. })
+            ),
+            Expr::Unary(UnaryOp::Pos, _) => true,
+            Expr::Unary(UnaryOp::Neg | UnaryOp::BitNot, inner) => {
+                self.expr_is_definitely_number(inner)
+            }
+            Expr::Binary(BinOp::Add, l, r) => {
+                self.expr_is_definitely_number(l) && self.expr_is_definitely_number(r)
+            }
+            Expr::Binary(BinOp::UShr, _, _) => true,
+            Expr::Binary(
+                BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Pow
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr,
+                l,
+                r,
+            ) => self.expr_is_definitely_number(l) || self.expr_is_definitely_number(r),
+            Expr::Conditional { cons, alt, .. } => {
+                self.expr_is_definitely_number(cons) && self.expr_is_definitely_number(alt)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns true when a proven-Number `Add|Sub|Mul|Div` expression should
+    /// lower directly through raw WASM `f64` arithmetic instead of boxed `i64`.
+    fn expr_prefers_f64(&self, expr: &Expr) -> bool {
+        if !self.expr_is_definitely_number(expr) {
+            return false;
+        }
+        fn has_f64_hint(fc: &FuncCompiler<'_, '_>, e: &Expr) -> bool {
+            match e {
+                Expr::Number(n) => super::num_analysis::as_safe_i64_lit(*n).is_none(),
+                Expr::Ident(name) => {
+                    matches!(fc.resolve_var(name), Some(VarStorage::UnboxedF64 { .. }))
+                }
+                Expr::Binary(BinOp::Div, _, _) => true,
+                Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, l, r) => {
+                    has_f64_hint(fc, l) || has_f64_hint(fc, r)
+                }
+                Expr::Unary(UnaryOp::Neg | UnaryOp::Pos, inner) => has_f64_hint(fc, inner),
+                _ => false,
+            }
+        }
+        has_f64_hint(self, expr)
+    }
+
+    /// Pops a NaN-boxed `JsValue` (`i64`) from the WASM stack and pushes its
+    /// IEEE-754 `f64` value (`ToNumber`), throwing `TypeError` on `Symbol`/`BigInt`.
+    pub(super) fn emit_any_i64_to_f64(&mut self) {
+        let tmp = self.alloc_i64_temp();
+        self.body.local_tee(tmp);
+        self.body.i64_const(V_TAG_BASE as i64);
+        self.body.i64_lt_u();
+        self.body.if_f64();
+        self.body.local_get(tmp);
+        self.body.f64_reinterpret_i64();
+        self.body.else_op();
+        self.body.local_get(tmp);
+        self.body.i64_const(V_INT_LO as i64);
+        self.body.i64_ge_u();
+        self.body.if_f64();
+        self.body.local_get(tmp);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_sub();
+        self.body.f64_convert_i64_s();
+        self.body.else_op();
+        self.wasm_depth += 2;
+        let mark = self.save_temps();
+        let s_slot = self.alloc_slot();
+        let d_slot = self.alloc_slot();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(tmp);
+        self.body.i64_store(3, s_slot * 8);
+        let f = self.mc.import_fn("js_rt_unary", 4, true);
+        self.body.local_get(P_RT);
+        self.body.i32_const(crate::abi::UNOP_POS as i32);
+        self.emit_abs_slot(s_slot);
+        self.emit_abs_slot(d_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, d_slot * 8);
+        self.body.local_set(tmp);
+        emit_num_to_f64(&mut self.body, tmp);
+        self.restore_temps(mark);
+        self.wasm_depth -= 2;
+        self.body.end();
+        self.body.end();
+        self.free_i64_temp(tmp);
+    }
+
+    /// Pops a NaN-boxed `JsValue` (`i64`) known to hold an integer in `Int50`/`i32`
+    /// range and pushes its unboxed signed `i64` value.
+    pub(super) fn emit_any_i64_to_unboxed_int(&mut self) {
+        let tmp = self.alloc_i64_temp();
+        let out = self.alloc_i64_temp();
+        self.body.local_tee(tmp);
+        self.body.i64_const(V_INT_LO as i64);
+        self.body.i64_ge_u();
+        self.body.if_void();
+        self.body.local_get(tmp);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_sub();
+        self.body.local_set(out);
+        self.body.else_op();
+        self.wasm_depth += 1;
+        let mark = self.save_temps();
+        let s_slot = self.alloc_slot();
+        let z_slot = self.alloc_slot();
+        let d_slot = self.alloc_slot();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(tmp);
+        self.body.i64_store(3, s_slot * 8);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_store(3, z_slot * 8);
+        let f = self.mc.import_fn("js_rt_binop", 5, true);
+        self.body.local_get(P_RT);
+        self.body.i32_const(crate::abi::BINOP_BIT_OR as i32);
+        self.emit_abs_slot(s_slot);
+        self.emit_abs_slot(z_slot);
+        self.emit_abs_slot(d_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, d_slot * 8);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_sub();
+        self.body.local_set(out);
+        self.restore_temps(mark);
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.body.local_get(out);
+        self.free_i64_temp(out);
+        self.free_i64_temp(tmp);
+    }
+
+    /// Evaluates `expr` directly to a raw unboxed signed `i64` (used for
+    /// `UnboxedInt` bindings, bounded integer loop bounds/steps, and array indices).
+    pub(super) fn compile_expr_int64(&mut self, expr: &Expr) -> Result<(), String> {
+        match expr {
+            Expr::Number(n) => {
+                if let Some(i) = super::num_analysis::as_safe_i64_lit(*n) {
+                    self.body.i64_const(i);
+                    return Ok(());
+                }
+            }
+            Expr::Ident(name) => {
+                if let Some(VarStorage::UnboxedInt { wasm_local, .. }) = self.resolve_var(name) {
+                    self.body.local_get(wasm_local);
+                    return Ok(());
+                }
+            }
+            Expr::Binary(
+                op @ (BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr),
+                lhs,
+                rhs,
+            ) if self.expr_is_unboxed_int(lhs) && self.expr_is_unboxed_int(rhs) => {
+                self.compile_expr_int64(lhs)?;
+                self.body.i32_wrap_i64();
+                self.compile_expr_int64(rhs)?;
+                self.body.i32_wrap_i64();
+                match op {
+                    BinOp::BitAnd => self.body.i32_and(),
+                    BinOp::BitOr => self.body.i32_or(),
+                    BinOp::BitXor => self.body.i32_xor(),
+                    BinOp::Shl => self.body.i32_shl(),
+                    BinOp::Shr => self.body.i32_shr_s(),
+                    BinOp::UShr => self.body.i32_shr_u(),
+                    _ => unreachable!(),
+                }
+                if matches!(op, BinOp::UShr) {
+                    self.body.i64_extend_i32_u();
+                } else {
+                    self.body.i64_extend_i32_s();
+                }
+                return Ok(());
+            }
+            Expr::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), lhs, rhs)
+                if self.expr_is_unboxed_int(lhs) && self.expr_is_unboxed_int(rhs) =>
+            {
+                self.compile_expr_int64(lhs)?;
+                self.compile_expr_int64(rhs)?;
+                match op {
+                    BinOp::Add => self.body.i64_add(),
+                    BinOp::Sub => self.body.i64_sub(),
+                    BinOp::Mul => self.body.i64_mul(),
+                    _ => unreachable!(),
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.compile_expr_i64(expr)?;
+        self.emit_any_i64_to_unboxed_int();
+        Ok(())
+    }
+
+    /// Evaluates `expr` directly to a raw IEEE-754 `f64` register without
+    /// NaN-boxing intermediates, preserving exact ECMA-262 evaluation order.
+    pub(super) fn compile_expr_f64(&mut self, expr: &Expr) -> Result<(), String> {
+        match expr {
+            Expr::Number(n) => {
+                self.body.f64_const(*n);
+                return Ok(());
+            }
+            Expr::Ident(name) => {
+                if let Some(storage) = self.resolve_var(name) {
+                    match storage {
+                        VarStorage::UnboxedF64 { wasm_local, .. } => {
+                            self.body.local_get(wasm_local);
+                            return Ok(());
+                        }
+                        VarStorage::UnboxedInt { wasm_local, .. } => {
+                            self.body.local_get(wasm_local);
+                            self.body.f64_convert_i64_s();
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Expr::Unary(UnaryOp::Neg, inner) if self.expr_is_definitely_number(inner) => {
+                self.compile_expr_f64(inner)?;
+                self.body.f64_neg();
+                return Ok(());
+            }
+            Expr::Unary(UnaryOp::Pos, inner) => {
+                self.compile_expr_f64(inner)?;
+                return Ok(());
+            }
+            Expr::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div), lhs, rhs)
+                if self.expr_is_definitely_number(expr) =>
+            {
+                if self.expr_is_definitely_number(lhs) || self.expr_is_pure_number(rhs) {
+                    self.compile_expr_f64(lhs)?;
+                    self.compile_expr_f64(rhs)?;
+                    emit_f64_arith_op(&mut self.body, *op);
+                } else {
+                    // Evaluate `lhs` before `rhs`, then coerce `lhs` after `rhs` (ECMA-262 order).
+                    let mark = self.save_temps();
+                    let l_loc = self.alloc_i64_temp();
+                    let r_f = self.alloc_f64_temp();
+                    self.compile_expr_i64(lhs)?;
+                    self.body.local_set(l_loc);
+                    if !self.expr_cannot_gc(rhs) && !self.expr_is_const_local(lhs) {
+                        let root = self.alloc_slot();
+                        self.body.local_get(self.l_faddr);
+                        self.body.local_get(l_loc);
+                        self.body.i64_store(3, root * 8);
+                    }
+                    self.compile_expr_f64(rhs)?;
+                    self.body.local_set(r_f);
+                    self.body.local_get(l_loc);
+                    self.emit_any_i64_to_f64();
+                    self.body.local_get(r_f);
+                    emit_f64_arith_op(&mut self.body, *op);
+                    self.free_f64_temp(r_f);
+                    self.free_i64_temp(l_loc);
+                    self.restore_temps(mark);
+                }
+                return Ok(());
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional: false,
+            } if !self.has_direct_eval
+                && !self.is_direct_eval
+                && self.resolve_var("Math").is_none() =>
+            {
+                if let [CallArg::Expr(arg_expr)] = args.as_slice()
+                    && let Expr::Member {
+                        obj,
+                        prop: MemberProp::Named(method),
+                        optional: false,
+                    } = callee.as_ref()
+                    && matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
+                    && let Some(math_op) = match method.as_str() {
+                        "sqrt" => Some(crate::abi::MATH_UNOP_SQRT),
+                        "abs" => Some(crate::abi::MATH_UNOP_ABS),
+                        "floor" => Some(crate::abi::MATH_UNOP_FLOOR),
+                        "ceil" => Some(crate::abi::MATH_UNOP_CEIL),
+                        "trunc" => Some(crate::abi::MATH_UNOP_TRUNC),
+                        _ => None,
+                    }
+                {
+                    let res_f = self.alloc_f64_temp();
+                    self.body.local_get(P_RT);
+                    self.body.i32_load(2, crate::gc::RT_OFF_FAST_MATH_VALID);
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.compile_expr_f64(arg_expr)?;
+                    emit_math_unary_f64_op(&mut self.body, math_op);
+                    self.body.local_set(res_f);
+                    self.body.else_op();
+                    self.compile_expr_i64(expr)?;
+                    self.emit_any_i64_to_f64();
+                    self.body.local_set(res_f);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    self.body.local_get(res_f);
+                    self.free_f64_temp(res_f);
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        self.compile_expr_i64(expr)?;
+        self.emit_any_i64_to_f64();
+        Ok(())
     }
 
     /// Returns true if `expr` is an identifier bound to a `const` local
@@ -87,6 +493,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_read_local_to_stack(name, slot, Some(loc), tdz);
                             return Ok(());
                         }
+                        VarStorage::UnboxedInt { wasm_local, .. } => {
+                            self.body.local_get(wasm_local);
+                            self.body.i64_const(V_INT_BIAS as i64);
+                            self.body.i64_add();
+                            return Ok(());
+                        }
+                        VarStorage::UnboxedF64 { wasm_local, .. } => {
+                            self.body.local_get(wasm_local);
+                            self.body.i64_reinterpret_f64();
+                            return Ok(());
+                        }
                         VarStorage::Env { env_idx, slot, .. } if self.env_hops(env_idx) == 0 => {
                             let res_loc = self.alloc_i64_temp();
                             self.emit_env_get_hop0_val(slot, res_loc);
@@ -138,9 +555,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.local_get(obj_val);
                     self.body.i64_store(3, root * 8);
                 }
-                self.compile_expr_i64(key_expr)?;
-                self.body.local_set(key_val);
-                self.emit_get_elem_fast_val(obj_val, key_val, res_loc);
+                if self.expr_is_unboxed_int(key_expr) {
+                    self.compile_expr_int64(key_expr)?;
+                    self.body.local_set(key_val);
+                    self.emit_get_elem_fast_int_val(obj_val, key_val, res_loc);
+                } else {
+                    self.compile_expr_i64(key_expr)?;
+                    self.body.local_set(key_val);
+                    self.emit_get_elem_fast_val(obj_val, key_val, res_loc);
+                }
                 self.body.local_get(res_loc);
                 self.free_i64_temp(res_loc);
                 self.free_i64_temp(key_val);
@@ -149,6 +572,29 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Binary(op, lhs, rhs) if is_fast_binop(*op) => {
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                    && self.expr_prefers_f64(expr)
+                {
+                    self.compile_expr_f64(expr)?;
+                    self.body.i64_reinterpret_f64();
+                    return Ok(());
+                }
+                if matches!(
+                    op,
+                    BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Shl
+                        | BinOp::Shr
+                        | BinOp::UShr
+                ) && self.expr_is_unboxed_int(lhs)
+                    && self.expr_is_unboxed_int(rhs)
+                {
+                    self.compile_expr_int64(expr)?;
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_add();
+                    return Ok(());
+                }
                 let mark = self.save_temps();
                 let l_val = self.alloc_i64_temp();
                 let r_val = self.alloc_i64_temp();
@@ -400,6 +846,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Binary(op, lhs, rhs) if is_fast_cmp(*op) => {
+                if self.expr_is_unboxed_int(lhs) && self.expr_is_unboxed_int(rhs) {
+                    self.compile_expr_int64(lhs)?;
+                    self.compile_expr_int64(rhs)?;
+                    emit_i64_s_cmp_op(&mut self.body, *op);
+                    return Ok(());
+                }
+                if self.expr_is_definitely_number(lhs) && self.expr_is_definitely_number(rhs) {
+                    self.compile_expr_f64(lhs)?;
+                    self.compile_expr_f64(rhs)?;
+                    emit_f64_cmp_op(&mut self.body, *op);
+                    return Ok(());
+                }
                 let mark = self.save_temps();
                 let l_val = self.alloc_i64_temp();
                 let r_val = self.alloc_i64_temp();
@@ -446,65 +904,99 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 target: AssignTarget::Ident(name),
                 ..
             } => {
-                if let Some(VarStorage::Local {
-                    slot,
-                    wasm_local: Some(loc),
-                    is_const: false,
-                    tdz,
-                }) = self.resolve_var(name)
-                {
-                    let is_inc = *op == crate::ast::UpdateOp::Inc;
-                    let delta = if is_inc { 1.0 } else { -1.0 };
-                    let limit = if is_inc { u64::MAX } else { V_INT_LO };
-                    if tdz {
-                        self.emit_tdz_check_local(name, loc);
+                if let Some(storage) = self.resolve_var(name) {
+                    match storage {
+                        VarStorage::UnboxedInt {
+                            wasm_local,
+                            is_const: false,
+                        } => {
+                            let step = if *op == crate::ast::UpdateOp::Inc {
+                                1
+                            } else {
+                                -1
+                            };
+                            self.body.local_get(wasm_local);
+                            self.body.i64_const(step);
+                            self.body.i64_add();
+                            self.body.local_set(wasm_local);
+                            return Ok(());
+                        }
+                        VarStorage::UnboxedF64 {
+                            wasm_local,
+                            is_const: false,
+                        } => {
+                            let delta = if *op == crate::ast::UpdateOp::Inc {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            self.body.local_get(wasm_local);
+                            self.body.f64_const(delta);
+                            self.body.f64_add();
+                            self.body.local_set(wasm_local);
+                            return Ok(());
+                        }
+                        VarStorage::Local {
+                            slot,
+                            wasm_local: Some(loc),
+                            is_const: false,
+                            tdz,
+                        } => {
+                            let is_inc = *op == crate::ast::UpdateOp::Inc;
+                            let delta = if is_inc { 1.0 } else { -1.0 };
+                            let limit = if is_inc { u64::MAX } else { V_INT_LO };
+                            if tdz {
+                                self.emit_tdz_check_local(name, loc);
+                            }
+                            // Fast path 1: Int50 not at boundary -> raw bits ± 1 in register!
+                            self.body.local_get(loc);
+                            self.body.i64_const(V_INT_LO as i64);
+                            self.body.i64_ge_u();
+                            self.body.local_get(loc);
+                            self.body.i64_const(limit as i64);
+                            self.body.i64_ne();
+                            self.body.i32_and();
+                            self.body.if_void();
+                            self.wasm_depth += 1;
+                            self.body.local_get(loc);
+                            self.body.i64_const(if is_inc { 1 } else { -1 });
+                            self.body.i64_add();
+                            self.emit_write_local_from_stack(slot, Some(loc));
+                            self.body.else_op();
+                            // Fast path 2: unbiased f64
+                            self.body.local_get(loc);
+                            self.body.i64_const(V_TAG_BASE as i64);
+                            self.body.i64_lt_u();
+                            self.body.if_void();
+                            self.wasm_depth += 1;
+                            self.body.local_get(loc);
+                            self.body.f64_reinterpret_i64();
+                            self.body.f64_const(delta);
+                            self.body.f64_add();
+                            self.body.i64_reinterpret_f64();
+                            self.emit_write_local_from_stack(slot, Some(loc));
+                            self.body.else_op();
+                            let mark = self.save_temps();
+                            let new_slot = self.alloc_slot();
+                            let f_inc = self.mc.import_fn("js_rt_inc_dec", 4, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(slot);
+                            self.emit_abs_slot(new_slot);
+                            self.body.i32_const(if is_inc { 1 } else { -1 });
+                            self.body.call(f_inc);
+                            self.emit_check_throw();
+                            self.body.local_get(self.l_faddr);
+                            self.body.i64_load(3, new_slot * 8);
+                            self.emit_write_local_from_stack(slot, Some(loc));
+                            self.restore_temps(mark);
+                            self.body.end();
+                            self.wasm_depth -= 1;
+                            self.body.end();
+                            self.wasm_depth -= 1;
+                            return Ok(());
+                        }
+                        _ => {}
                     }
-                    // Fast path 1: Int50 not at boundary -> raw bits ± 1 in register!
-                    self.body.local_get(loc);
-                    self.body.i64_const(V_INT_LO as i64);
-                    self.body.i64_ge_u();
-                    self.body.local_get(loc);
-                    self.body.i64_const(limit as i64);
-                    self.body.i64_ne();
-                    self.body.i32_and();
-                    self.body.if_void();
-                    self.wasm_depth += 1;
-                    self.body.local_get(loc);
-                    self.body.i64_const(if is_inc { 1 } else { -1 });
-                    self.body.i64_add();
-                    self.emit_write_local_from_stack(slot, Some(loc));
-                    self.body.else_op();
-                    // Fast path 2: unbiased f64
-                    self.body.local_get(loc);
-                    self.body.i64_const(V_TAG_BASE as i64);
-                    self.body.i64_lt_u();
-                    self.body.if_void();
-                    self.wasm_depth += 1;
-                    self.body.local_get(loc);
-                    self.body.f64_reinterpret_i64();
-                    self.body.f64_const(delta);
-                    self.body.f64_add();
-                    self.body.i64_reinterpret_f64();
-                    self.emit_write_local_from_stack(slot, Some(loc));
-                    self.body.else_op();
-                    let mark = self.save_temps();
-                    let new_slot = self.alloc_slot();
-                    let f_inc = self.mc.import_fn("js_rt_inc_dec", 4, true);
-                    self.body.local_get(P_RT);
-                    self.emit_abs_slot(slot);
-                    self.emit_abs_slot(new_slot);
-                    self.body.i32_const(if is_inc { 1 } else { -1 });
-                    self.body.call(f_inc);
-                    self.emit_check_throw();
-                    self.body.local_get(self.l_faddr);
-                    self.body.i64_load(3, new_slot * 8);
-                    self.emit_write_local_from_stack(slot, Some(loc));
-                    self.restore_temps(mark);
-                    self.body.end();
-                    self.wasm_depth -= 1;
-                    self.body.end();
-                    self.wasm_depth -= 1;
-                    return Ok(());
                 }
             }
             Expr::Assign {
@@ -514,6 +1006,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } if !is_anonymous_fn_def(right) => {
                 if let Some(storage) = self.resolve_var(name) {
                     match storage {
+                        VarStorage::UnboxedInt {
+                            wasm_local,
+                            is_const: false,
+                        } => {
+                            self.compile_expr_int64(right)?;
+                            self.body.local_set(wasm_local);
+                            return Ok(());
+                        }
+                        VarStorage::UnboxedF64 {
+                            wasm_local,
+                            is_const: false,
+                        } => {
+                            self.compile_expr_f64(right)?;
+                            self.body.local_set(wasm_local);
+                            return Ok(());
+                        }
                         VarStorage::Local {
                             slot,
                             wasm_local: Some(loc),
@@ -556,6 +1064,78 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     && let Some(storage) = self.resolve_var(name)
                 {
                     match storage {
+                        VarStorage::UnboxedInt {
+                            wasm_local,
+                            is_const: false,
+                        } => match bin_op {
+                            BinOp::Add => {
+                                self.body.local_get(wasm_local);
+                                self.compile_expr_int64(right)?;
+                                self.body.i64_add();
+                                self.body.local_set(wasm_local);
+                                return Ok(());
+                            }
+                            BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor
+                            | BinOp::Shl
+                            | BinOp::Shr
+                            | BinOp::UShr
+                                if self.expr_is_unboxed_int(right) =>
+                            {
+                                self.body.local_get(wasm_local);
+                                self.body.i32_wrap_i64();
+                                self.compile_expr_int64(right)?;
+                                self.body.i32_wrap_i64();
+                                match bin_op {
+                                    BinOp::BitAnd => self.body.i32_and(),
+                                    BinOp::BitOr => self.body.i32_or(),
+                                    BinOp::BitXor => self.body.i32_xor(),
+                                    BinOp::Shl => self.body.i32_shl(),
+                                    BinOp::Shr => self.body.i32_shr_s(),
+                                    BinOp::UShr => self.body.i32_shr_u(),
+                                    _ => unreachable!(),
+                                }
+                                if matches!(bin_op, BinOp::UShr) {
+                                    self.body.i64_extend_i32_u();
+                                } else {
+                                    self.body.i64_extend_i32_s();
+                                }
+                                self.body.local_set(wasm_local);
+                                return Ok(());
+                            }
+                            _ => {}
+                        },
+                        VarStorage::UnboxedF64 {
+                            wasm_local,
+                            is_const: false,
+                        } if matches!(
+                            bin_op,
+                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div
+                        ) =>
+                        {
+                            if self.expr_is_pure_number(right) {
+                                self.body.local_get(wasm_local);
+                                self.compile_expr_f64(right)?;
+                                emit_f64_arith_op(&mut self.body, bin_op);
+                                self.body.local_set(wasm_local);
+                            } else {
+                                // Preserve ECMA-262 LHS value capture before evaluating RHS.
+                                let lhs_f = self.alloc_f64_temp();
+                                self.body.local_get(wasm_local);
+                                self.body.local_set(lhs_f);
+                                self.compile_expr_f64(right)?;
+                                let rhs_f = self.alloc_f64_temp();
+                                self.body.local_set(rhs_f);
+                                self.body.local_get(lhs_f);
+                                self.body.local_get(rhs_f);
+                                emit_f64_arith_op(&mut self.body, bin_op);
+                                self.body.local_set(wasm_local);
+                                self.free_f64_temp(rhs_f);
+                                self.free_f64_temp(lhs_f);
+                            }
+                            return Ok(());
+                        }
                         VarStorage::Local {
                             slot,
                             wasm_local: Some(loc),
@@ -675,9 +1255,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.body.local_get(cur_val);
                         self.body.i64_store(3, root * 8);
                     }
-                    self.compile_expr_i64(right)?;
-                    self.body.local_set(rhs_val);
-                    self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
+                    if matches!(bin_op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                        && self.expr_prefers_f64(right)
+                    {
+                        let rhs_f = self.alloc_f64_temp();
+                        self.compile_expr_f64(right)?;
+                        self.body.local_set(rhs_f);
+                        self.emit_binop_any_f64(bin_op, cur_val, rhs_f, res_loc);
+                        self.free_f64_temp(rhs_f);
+                    } else {
+                        self.compile_expr_i64(right)?;
+                        self.body.local_set(rhs_val);
+                        self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
+                    }
                     self.emit_set_prop_ic_val(obj_val, sym, res_loc);
                     self.free_i64_temp(res_loc);
                     self.free_i64_temp(rhs_val);
@@ -710,17 +1300,25 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.local_get(obj_val);
                     self.body.i64_store(3, root * 8);
                 }
-                self.compile_expr_i64(key_expr)?;
-                self.body.local_set(key_val);
-                if !self.expr_cannot_gc(right) && !self.expr_is_const_local(key_expr) {
-                    let root = self.alloc_slot();
-                    self.body.local_get(self.l_faddr);
-                    self.body.local_get(key_val);
-                    self.body.i64_store(3, root * 8);
+                if self.expr_is_unboxed_int(key_expr) {
+                    self.compile_expr_int64(key_expr)?;
+                    self.body.local_set(key_val);
+                    self.compile_expr_i64(right)?;
+                    self.body.local_set(val_loc);
+                    self.emit_set_elem_fast_int_val(obj_val, key_val, val_loc);
+                } else {
+                    self.compile_expr_i64(key_expr)?;
+                    self.body.local_set(key_val);
+                    if !self.expr_cannot_gc(right) && !self.expr_is_const_local(key_expr) {
+                        let root = self.alloc_slot();
+                        self.body.local_get(self.l_faddr);
+                        self.body.local_get(key_val);
+                        self.body.i64_store(3, root * 8);
+                    }
+                    self.compile_expr_i64(right)?;
+                    self.body.local_set(val_loc);
+                    self.emit_set_elem_fast_val(obj_val, key_val, val_loc);
                 }
-                self.compile_expr_i64(right)?;
-                self.body.local_set(val_loc);
-                self.emit_set_elem_fast_val(obj_val, key_val, val_loc);
                 self.free_i64_temp(val_loc);
                 self.free_i64_temp(key_val);
                 self.free_i64_temp(obj_val);
@@ -1368,6 +1966,216 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
+    /// Dense-array GET fast path when `idx_val` is already an unboxed signed `i64`.
+    pub(super) fn emit_get_elem_fast_int_val(&mut self, obj_val: u32, idx_val: u32, res_loc: u32) {
+        let f = self.mc.import_fn("js_rt_get_elem", 4, true);
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(obj_val);
+        self.body.i64_const(32);
+        self.body.i64_shr_u();
+        self.body.i32_wrap_i64();
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.if_void();
+
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(obj_val);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
+        self.body.i32_eq();
+        self.body.local_get(idx_val);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
+        self.body.i64_extend_i32_u();
+        self.body.i64_lt_u();
+        self.body.i32_and();
+        self.body.if_void();
+
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+        self.body.local_get(idx_val);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.i64_load(3, 0);
+        self.body.local_tee(res_loc);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.br_if(2);
+
+        self.body.end();
+        self.body.end();
+
+        let mark = self.save_temps();
+        let obj_slot = self.alloc_slot();
+        let key_slot = self.alloc_slot();
+        let dst_slot = self.alloc_slot();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(obj_val);
+        self.body.i64_store(3, obj_slot * 8);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(idx_val);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_add();
+        self.body.i64_store(3, key_slot * 8);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(obj_slot);
+        self.emit_abs_slot(key_slot);
+        self.emit_abs_slot(dst_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, dst_slot * 8);
+        self.body.local_set(res_loc);
+        self.restore_temps(mark);
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+    }
+
+    /// Dense-array SET fast path when `idx_val` is already an unboxed signed `i64`.
+    pub(super) fn emit_set_elem_fast_int_val(&mut self, obj_val: u32, idx_val: u32, val_loc: u32) {
+        let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(obj_val);
+        self.body.i64_const(32);
+        self.body.i64_shr_u();
+        self.body.i32_wrap_i64();
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.if_void();
+
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(obj_val);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_IS_PROTO);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FROZEN_ELEMENTS);
+        self.body.i32_or();
+        self.body.i32_eqz();
+        self.body.i32_and();
+        self.body.local_get(idx_val);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
+        self.body.i64_extend_i32_u();
+        self.body.i64_lt_u();
+        self.body.i32_and();
+        self.body.if_void();
+
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+        self.body.local_get(idx_val);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_b);
+        self.body.i64_load(3, 0);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.if_void();
+        self.body.local_get(self.l_tmp_i32_b);
+        self.body.local_get(val_loc);
+        self.body.i64_store(3, 0);
+        self.body.br(3);
+        self.body.end();
+
+        self.body.end();
+        self.body.end();
+
+        let mark = self.save_temps();
+        let obj_slot = self.alloc_slot();
+        let key_slot = self.alloc_slot();
+        let val_slot = self.alloc_slot();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(obj_val);
+        self.body.i64_store(3, obj_slot * 8);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(idx_val);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_add();
+        self.body.i64_store(3, key_slot * 8);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(val_loc);
+        self.body.i64_store(3, val_slot * 8);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(obj_slot);
+        self.emit_abs_slot(key_slot);
+        self.emit_abs_slot(val_slot);
+        self.body.i32_const(i32::from(self.is_strict));
+        self.body.call(f);
+        self.emit_check_throw();
+        self.restore_temps(mark);
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+    }
+
+    /// Evaluates `l_val <op> rhs_f` (`Add|Sub|Mul|Div`) where `rhs_f` is already
+    /// an unboxed IEEE-754 `f64`, storing the NaN-boxed result into `res_loc`.
+    fn emit_binop_any_f64(&mut self, op: BinOp, l_val: u32, rhs_f: u32, res_loc: u32) {
+        self.body.local_get(l_val);
+        self.body.i64_const(V_TAG_BASE as i64);
+        self.body.i64_lt_u();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(l_val);
+        self.body.f64_reinterpret_i64();
+        self.body.local_get(rhs_f);
+        emit_f64_arith_op(&mut self.body, op);
+        self.body.i64_reinterpret_f64();
+        self.body.local_set(res_loc);
+        self.body.else_op();
+        self.body.local_get(l_val);
+        self.body.i64_const(V_INT_LO as i64);
+        self.body.i64_ge_u();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(l_val);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_sub();
+        self.body.f64_convert_i64_s();
+        self.body.local_get(rhs_f);
+        emit_f64_arith_op(&mut self.body, op);
+        self.body.i64_reinterpret_f64();
+        self.body.local_set(res_loc);
+        self.body.else_op();
+        let r_boxed = self.alloc_i64_temp();
+        self.body.local_get(rhs_f);
+        self.body.i64_reinterpret_f64();
+        self.body.local_set(r_boxed);
+        self.emit_binop_cold_call(binop_code(op), l_val, r_boxed, res_loc);
+        self.free_i64_temp(r_boxed);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
     pub(super) fn emit_get_elem_fast_val(&mut self, obj_val: u32, key_val: u32, res_loc: u32) {
         let f = self.mc.import_fn("js_rt_get_elem", 4, true);
 
@@ -1555,14 +2363,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let fast_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
         let fast_cmp = is_fast_cmp(op);
 
-        // ---- Fast path 1: Both operands are Int50 ----
+        // ---- Fast path 1: Both operands are Int50: `(l & r) >=u V_INT_LO` ----
         self.body.local_get(l_val);
-        self.body.i64_const(V_INT_LO as i64);
-        self.body.i64_ge_u();
         self.body.local_get(r_val);
+        self.body.i64_and();
         self.body.i64_const(V_INT_LO as i64);
         self.body.i64_ge_u();
-        self.body.i32_and();
         self.body.if_void();
         self.wasm_depth += 1;
 
@@ -1776,14 +2582,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.else_op();
 
         if fast_arith || fast_cmp {
-            // ---- Fast path 2: Both operands are f64 (branch-free FP kernel!) ----
+            // ---- Fast path 2: Both operands are f64: `(l | r) <u V_TAG_BASE` ----
             self.body.local_get(l_val);
-            self.body.i64_const(V_TAG_BASE as i64);
-            self.body.i64_lt_u();
             self.body.local_get(r_val);
+            self.body.i64_or();
             self.body.i64_const(V_TAG_BASE as i64);
             self.body.i64_lt_u();
-            self.body.i32_and();
             self.body.if_void();
             self.wasm_depth += 1;
 
@@ -1877,14 +2681,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_cmp_i32_val(&mut self, op: BinOp, l_val: u32, r_val: u32) {
         let code = binop_code(op);
 
-        // Fast path 1: both Int50
+        // Fast path 1: both Int50: `(l & r) >=u V_INT_LO`
         self.body.local_get(l_val);
-        self.body.i64_const(V_INT_LO as i64);
-        self.body.i64_ge_u();
         self.body.local_get(r_val);
+        self.body.i64_and();
         self.body.i64_const(V_INT_LO as i64);
         self.body.i64_ge_u();
-        self.body.i32_and();
         self.body.if_i32();
         self.wasm_depth += 1;
         self.body.local_get(l_val);
@@ -2011,6 +2813,19 @@ fn compound_fast_binop(op: AssignOp) -> Option<BinOp> {
         AssignOp::Shr => Some(BinOp::Shr),
         AssignOp::UShr => Some(BinOp::UShr),
         _ => None,
+    }
+}
+
+#[inline]
+fn emit_i64_s_cmp_op(body: &mut crate::wasm_emit::FuncBody, op: BinOp) {
+    match op {
+        BinOp::Lt => body.i64_lt_s(),
+        BinOp::Le => body.i64_le_s(),
+        BinOp::Gt => body.i64_gt_s(),
+        BinOp::Ge => body.i64_ge_s(),
+        BinOp::StrictEq | BinOp::Eq => body.i64_eq(),
+        BinOp::StrictNeq | BinOp::Neq => body.i64_ne(),
+        _ => unreachable!(),
     }
 }
 

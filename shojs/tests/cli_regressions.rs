@@ -2636,3 +2636,153 @@ console.log('T5E_POLY_IC_OK');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5E_POLY_IC_OK\n");
 }
+
+#[test]
+fn track5f_unboxed_numeric_locals_and_f64_lowering_invariants() {
+    let dir = TempDir::new("shojs_t5f");
+    let script = dir.path().join("t5f_unboxed_num.js");
+    fs::write(
+        &script,
+        r#"
+const assert = require('node:assert');
+
+// 1. Sibling and nested bounded `UnboxedInt` loops + `UnboxedF64` accumulators.
+function loopsAndPrecision() {
+  let s = 0;
+  for (let i = 0; i < 1000; i++) s += i;
+  // Sibling loop reusing `i` with a different bound & inner `j = i + 1` loop.
+  let pairs = 0;
+  for (let i = 0; i < 6; i++) {
+    for (let j = i + 1; j < 6; j++) {
+      pairs += i * 10 + j;
+    }
+  }
+  // Exact IEEE-754 boundaries: `-0.0`, `NaN`, `Infinity`, `2^53`.
+  let nz = -0.0;
+  let big = 9007199254740992;
+  big += 1;
+  let inf = 1 / 0;
+  let nan = 0 / 0;
+  return [s, pairs, Object.is(nz, -0.0), big === 9007199254740992, inf === Infinity, Number.isNaN(nan)];
+}
+assert.deepStrictEqual(loopsAndPrecision(), [499500, 255, true, true, true, true]);
+
+// 2. BigInt & string coercion safety (must NEVER miscompile BigInt or `+ string`).
+function coercionSafety(o) {
+  const diff = o.a - o.b;
+  let strMix = 1;
+  strMix += 'abc';
+  let coerced = 10.5;
+  coerced -= '0.5';
+  return [diff, strMix, coerced];
+}
+assert.deepStrictEqual(coercionSafety({ a: 10n, b: 3n }), [7n, '1abc', 10]);
+assert.deepStrictEqual(coercionSafety({ a: 10, b: 3 }), [7, '1abc', 10]);
+
+function mixBigIntThrows() {
+  let x = 1.5;
+  x -= 1n;
+  return x;
+}
+assert.throws(() => mixBigIntThrows(), TypeError);
+
+// 3. Exact ECMA-262 evaluation order in `lhs * rhs` when `rhs` is proven Number.
+function evalOrder() {
+  const log = [];
+  const lhsObj = { valueOf() { log.push('lhs_val'); return 3; } };
+  function getLhs() { log.push('lhs'); return lhsObj; }
+  function getRhs() { log.push('rhs'); return 2; }
+  const dt = 0.5;
+  const res = getLhs() * (getRhs() * dt);
+  return [res, log];
+}
+assert.deepStrictEqual(evalOrder(), [3, ['lhs', 'rhs', 'lhs_val']]);
+
+// 4. TDZ & const assignment errors preserved on numeric-looking locals.
+function tdzSelfInit() {
+  let x = x + 1;
+  return x;
+}
+assert.throws(() => tdzSelfInit(), ReferenceError);
+
+function tdzBeforeDecl() {
+  const y = x;
+  let x = 5;
+  return y;
+}
+assert.throws(() => tdzBeforeDecl(), ReferenceError);
+
+function switchTdz(k) {
+  switch (k) {
+    case 1: return v;
+    case 2: let v = 42; return v;
+  }
+}
+assert.throws(() => switchTdz(1), ReferenceError);
+assert.strictEqual(switchTdz(2), 42);
+
+function constAssign() {
+  const c = 7;
+  c = 8;
+  return c;
+}
+assert.throws(() => constAssign(), TypeError);
+
+// 5. Try/catch preserves unboxed local mutations across throw.
+function tryCatchUnboxed() {
+  let acc = 0.5;
+  let last = 0;
+  for (let i = 0; i < 10; i++) {
+    try {
+      acc += i;
+      last = i;
+      if (i === 5) throw new Error('stop');
+    } catch (e) {
+      acc += 100;
+    }
+  }
+  return [acc, last];
+}
+assert.deepStrictEqual(tryCatchUnboxed(), [145.5, 9]);
+
+// 6. Shadowed inner `let` inside block resolves independently from outer `const`.
+function shadowedNumeric() {
+  const x = 10;
+  let out = 0;
+  {
+    let x = 0.25;
+    x += 0.75;
+    out = x;
+  }
+  return [x, out];
+}
+assert.deepStrictEqual(shadowedNumeric(), [10, 1]);
+
+// 7. Monkey-patching `Math.sqrt` invalidates `compile_expr_f64`'s inline `Math.sqrt`.
+const origSqrt = Math.sqrt;
+function useSqrt(a) {
+  const k = 2.0;
+  return k * Math.sqrt(a);
+}
+assert.strictEqual(useSqrt(9), 6);
+Math.sqrt = () => 100;
+assert.strictEqual(useSqrt(9), 200);
+Math.sqrt = origSqrt;
+
+console.log('T5F_UNBOXED_NUM_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5f_unboxed_numeric_locals_and_f64_lowering_invariants failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "T5F_UNBOXED_NUM_OK\n"
+    );
+}

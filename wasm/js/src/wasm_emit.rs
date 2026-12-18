@@ -289,16 +289,32 @@ impl FuncBody {
         self.op(0x52);
     }
 
+    pub fn i64_lt_s(&mut self) {
+        self.op(0x53);
+    }
+
     pub fn i64_lt_u(&mut self) {
         self.op(0x54);
+    }
+
+    pub fn i64_gt_s(&mut self) {
+        self.op(0x55);
     }
 
     pub fn i64_gt_u(&mut self) {
         self.op(0x56);
     }
 
+    pub fn i64_le_s(&mut self) {
+        self.op(0x57);
+    }
+
     pub fn i64_le_u(&mut self) {
         self.op(0x58);
+    }
+
+    pub fn i64_ge_s(&mut self) {
+        self.op(0x59);
     }
 
     pub fn i64_ge_u(&mut self) {
@@ -315,6 +331,10 @@ impl FuncBody {
 
     pub fn i64_mul(&mut self) {
         self.op(0x7E);
+    }
+
+    pub fn i64_and(&mut self) {
+        self.op(0x83);
     }
 
     pub fn i64_or(&mut self) {

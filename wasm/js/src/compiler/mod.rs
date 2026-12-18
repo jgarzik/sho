@@ -16,6 +16,7 @@ mod capture;
 mod expr;
 mod fast_val;
 mod gen_cfg;
+mod num_analysis;
 mod pattern;
 mod stmt;
 
@@ -1835,7 +1836,18 @@ impl<'a> ModuleCompiler<'a> {
             && !flags.is_direct_eval
             && (flags.has_direct_eval || stmts_reference_ident(stmts, "arguments"));
 
+        let unboxed_locals = if !flags.is_generator
+            && !flags.is_async
+            && !flags.has_direct_eval
+            && !flags.is_direct_eval
+            && !flags.is_script
+        {
+            num_analysis::infer_local_numeric_kinds(params, rest, stmts, &captured_names)
+        } else {
+            HashMap::default()
+        };
         let mut fc = FuncCompiler::new(self, fn_idx, flags, captured_names, outer_envs.to_vec());
+        fc.unboxed_locals = unboxed_locals;
 
         fc.compile_body(
             params,
@@ -1871,6 +1883,12 @@ enum VarStorage {
         is_const: bool,
         tdz: bool,
     },
+    /// Proven unboxed signed integer local guaranteed in `[-2^48, 2^48]`
+    /// (raw WASM `i64` register, zero `ShadowStack` slot, zero GC root).
+    UnboxedInt { wasm_local: u32, is_const: bool },
+    /// Proven unboxed IEEE-754 JS Number local (raw WASM `f64` register,
+    /// zero `ShadowStack` slot, zero GC root).
+    UnboxedF64 { wasm_local: u32, is_const: bool },
     /// Captured variable stored in `JsEnv` (`env_depth_from_top` hops from `cur_env`).
     Env {
         env_idx: usize,
@@ -2003,6 +2021,10 @@ struct FuncCompiler<'a, 'b> {
     used_prop_ic: bool,
     /// Pool of reusable scratch WASM `i64` locals for register-based value lowering.
     free_i64_locals: Vec<u32>,
+    /// Pool of reusable scratch WASM `f64` locals for unboxed FP expression lowering.
+    free_f64_locals: Vec<u32>,
+    /// Statically inferred unboxed numeric locals keyed by `VarDeclarator` AST pointer.
+    unboxed_locals: HashMap<usize, num_analysis::LocalNumKind>,
 
     // Shadow-stack slot allocator (linear bump within function frame; peak size patched in prologue)
     next_slot: u32,
@@ -2097,6 +2119,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_ic_base,
             used_prop_ic: false,
             free_i64_locals: Vec::new(),
+            free_f64_locals: Vec::new(),
+            unboxed_locals: HashMap::default(),
             next_slot: 0,
             max_slots: 0,
             ret_tmp_slot: 0,
@@ -2286,6 +2310,49 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     pub(super) fn free_i64_temp(&mut self, loc: u32) {
         self.free_i64_locals.push(loc);
+    }
+
+    pub(super) fn alloc_f64_temp(&mut self) -> u32 {
+        if let Some(loc) = self.free_f64_locals.pop() {
+            loc
+        } else {
+            self.body.add_local(JS_PARAM_COUNT, WasmType::F64)
+        }
+    }
+
+    pub(super) fn free_f64_temp(&mut self, loc: u32) {
+        self.free_f64_locals.push(loc);
+    }
+
+    /// Allocates an unboxed numeric local (`UnboxedInt`/`UnboxedF64`) when
+    /// proven safe by `num_analysis`, otherwise falls back to `alloc_local_var`.
+    pub(super) fn alloc_local_var_for_decl(
+        &mut self,
+        is_const: bool,
+        tdz: bool,
+        decl_id_opt: Option<usize>,
+    ) -> VarStorage {
+        if let Some(id) = decl_id_opt
+            && let Some(&kind) = self.unboxed_locals.get(&id)
+        {
+            return match kind {
+                num_analysis::LocalNumKind::Int => {
+                    let wasm_local = self.body.add_local(JS_PARAM_COUNT, WasmType::I64);
+                    VarStorage::UnboxedInt {
+                        wasm_local,
+                        is_const,
+                    }
+                }
+                num_analysis::LocalNumKind::F64 => {
+                    let wasm_local = self.body.add_local(JS_PARAM_COUNT, WasmType::F64);
+                    VarStorage::UnboxedF64 {
+                        wasm_local,
+                        is_const,
+                    }
+                }
+            };
+        }
+        self.alloc_local_var(is_const, tdz)
     }
 
     /// Allocates a local variable backed by a GC-rooted `ShadowStack` slot and,
@@ -3311,6 +3378,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_copy_rel_to_rel(src_rel, slot);
                 }
             }
+            VarStorage::UnboxedInt { wasm_local, .. } => {
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, src_rel * 8);
+                self.emit_any_i64_to_unboxed_int();
+                self.body.local_set(wasm_local);
+            }
+            VarStorage::UnboxedF64 { wasm_local, .. } => {
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, src_rel * 8);
+                self.emit_any_i64_to_f64();
+                self.body.local_set(wasm_local);
+            }
             VarStorage::Env { env_idx, slot, .. } => {
                 let hops = self.env_hops(env_idx);
                 if hops == 0 {
@@ -3403,6 +3482,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                         self.emit_copy_rel_to_rel(slot, dst_rel);
                     }
+                }
+                VarStorage::UnboxedInt { wasm_local, .. } => {
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(wasm_local);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_add();
+                    self.body.i64_store(3, dst_rel * 8);
+                }
+                VarStorage::UnboxedF64 { wasm_local, .. } => {
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(wasm_local);
+                    self.body.i64_reinterpret_f64();
+                    self.body.i64_store(3, dst_rel * 8);
                 }
                 VarStorage::Env { env_idx, slot, .. } => {
                     let hops = self.env_hops(env_idx);
@@ -3512,6 +3604,38 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_write_local_from_stack(slot, Some(loc));
                     } else {
                         self.emit_copy_rel_to_rel(src_rel, slot);
+                    }
+                }
+                VarStorage::UnboxedInt {
+                    wasm_local,
+                    is_const,
+                } => {
+                    if is_const {
+                        let f = self.mc.import_fn("js_rt_throw_const", 1, true);
+                        self.body.local_get(P_RT);
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    } else {
+                        self.body.local_get(self.l_faddr);
+                        self.body.i64_load(3, src_rel * 8);
+                        self.emit_any_i64_to_unboxed_int();
+                        self.body.local_set(wasm_local);
+                    }
+                }
+                VarStorage::UnboxedF64 {
+                    wasm_local,
+                    is_const,
+                } => {
+                    if is_const {
+                        let f = self.mc.import_fn("js_rt_throw_const", 1, true);
+                        self.body.local_get(P_RT);
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    } else {
+                        self.body.local_get(self.l_faddr);
+                        self.body.i64_load(3, src_rel * 8);
+                        self.emit_any_i64_to_f64();
+                        self.body.local_set(wasm_local);
                     }
                 }
                 VarStorage::Env {
@@ -3688,7 +3812,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                 }
             }
-            for (n, is_const, is_fn) in &top_lex {
+            for (n, is_const, is_fn, _) in &top_lex {
                 if !*is_fn && self.needs_env_capture(n) && !env_vars.iter().any(|(e, _)| e == n) {
                     env_vars.push((n.clone(), *is_const));
                 }
@@ -3818,7 +3942,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Allocate top-level lexical bindings (`let`/`const`/`class`) in TDZ.
         let mut lex_seen = HashSet::default();
-        for (n, is_const, is_fn) in &top_lex {
+        for (n, is_const, is_fn, decl_id_opt) in &top_lex {
             if *is_fn {
                 continue;
             }
@@ -3843,7 +3967,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     },
                 );
             } else if !self.scopes.last().unwrap().vars.contains_key(n) {
-                let storage = self.alloc_local_var(*is_const, true);
+                let storage = self.alloc_local_var_for_decl(*is_const, true, *decl_id_opt);
                 self.declare_in_current_scope(n.clone(), storage);
             }
         }

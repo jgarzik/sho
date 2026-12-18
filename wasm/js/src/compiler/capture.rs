@@ -1033,8 +1033,8 @@ pub(super) fn collect_hoisted_vars(
     }
 }
 
-pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool)> {
-    // Returns (name, is_const, is_func_decl)
+pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool, Option<usize>)> {
+    // Returns (name, is_const, is_func_decl, optional_decl_id_for_ident_declarator)
     let mut out = Vec::new();
     for s in stmts {
         match s {
@@ -1043,10 +1043,19 @@ pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool
                 decls,
             } => {
                 for d in decls {
-                    let mut names = Vec::new();
-                    collect_pattern_names(&d.pat, &mut names);
-                    for n in names {
-                        out.push((n, false, false));
+                    if let Pattern::Ident(n) = &d.pat {
+                        out.push((
+                            n.clone(),
+                            false,
+                            false,
+                            Some(super::num_analysis::decl_id(d)),
+                        ));
+                    } else {
+                        let mut names = Vec::new();
+                        collect_pattern_names(&d.pat, &mut names);
+                        for n in names {
+                            out.push((n, false, false, None));
+                        }
                     }
                 }
             }
@@ -1055,21 +1064,30 @@ pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool
                 decls,
             } => {
                 for d in decls {
-                    let mut names = Vec::new();
-                    collect_pattern_names(&d.pat, &mut names);
-                    for n in names {
-                        out.push((n, true, false));
+                    if let Pattern::Ident(n) = &d.pat {
+                        out.push((
+                            n.clone(),
+                            true,
+                            false,
+                            Some(super::num_analysis::decl_id(d)),
+                        ));
+                    } else {
+                        let mut names = Vec::new();
+                        collect_pattern_names(&d.pat, &mut names);
+                        for n in names {
+                            out.push((n, true, false, None));
+                        }
                     }
                 }
             }
             Stmt::ClassDecl(c) => {
                 if let Some(name) = &c.name {
-                    out.push((name.clone(), false, false));
+                    out.push((name.clone(), false, false, None));
                 }
             }
             Stmt::FuncDecl(f) => {
                 if let Some(name) = &f.name {
-                    out.push((name.clone(), false, true));
+                    out.push((name.clone(), false, true, None));
                 }
             }
             _ => {}

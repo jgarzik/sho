@@ -297,7 +297,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let lex = collect_block_lex_names(stmts);
         let mut lex_seen = HashSet::default();
         let mut env_vars = Vec::new();
-        for (n, is_const, _) in &lex {
+        for (n, is_const, _, _) in &lex {
             if !lex_seen.insert(n.clone()) {
                 return Err(format!(
                     "SyntaxError: Identifier '{n}' has already been declared"
@@ -309,11 +309,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         self.push_scope(env_vars);
 
-        for (n, is_const, is_fn) in &lex {
+        for (n, is_const, is_fn, decl_id_opt) in &lex {
             if self.scopes.last().unwrap().vars.contains_key(n) {
                 continue;
             }
-            let storage = self.alloc_local_var(*is_const, !*is_fn);
+            let storage = self.alloc_local_var_for_decl(*is_const, !*is_fn, *decl_id_opt);
             self.declare_in_current_scope(n.clone(), storage);
         }
 
@@ -352,15 +352,30 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if let Some(init) = &d.init {
                 if let Pattern::Ident(name) = &d.pat
                     && !super::capture::is_anonymous_fn_def(init)
-                    && let Some(VarStorage::Local {
-                        slot,
-                        wasm_local: Some(loc),
-                        ..
-                    }) = self.resolve_var(name)
+                    && let Some(storage) = self.resolve_var(name)
                 {
-                    self.compile_expr_i64(init)?;
-                    self.emit_write_local_from_stack(slot, Some(loc));
-                    continue;
+                    match storage {
+                        VarStorage::Local {
+                            slot,
+                            wasm_local: Some(loc),
+                            ..
+                        } => {
+                            self.compile_expr_i64(init)?;
+                            self.emit_write_local_from_stack(slot, Some(loc));
+                            continue;
+                        }
+                        VarStorage::UnboxedInt { wasm_local, .. } => {
+                            self.compile_expr_int64(init)?;
+                            self.body.local_set(wasm_local);
+                            continue;
+                        }
+                        VarStorage::UnboxedF64 { wasm_local, .. } => {
+                            self.compile_expr_f64(init)?;
+                            self.body.local_set(wasm_local);
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 let mark = self.save_temps();
                 let tmp = self.alloc_slot();
@@ -409,10 +424,25 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if let Some((_, root_slot)) = self.push_scope(env_vars) {
                 env_root_for_clone = Some(root_slot);
             }
-            for n in names {
-                if !self.scopes.last().unwrap().vars.contains_key(&n) {
-                    let storage = self.alloc_local_var(*kind == VarKind::Const, true);
-                    self.declare_in_current_scope(n, storage);
+            for d in decls {
+                if let Pattern::Ident(n) = &d.pat {
+                    if !self.scopes.last().unwrap().vars.contains_key(n) {
+                        let storage = self.alloc_local_var_for_decl(
+                            *kind == VarKind::Const,
+                            true,
+                            Some(super::num_analysis::decl_id(d)),
+                        );
+                        self.declare_in_current_scope(n.clone(), storage);
+                    }
+                } else {
+                    let mut pnames = Vec::new();
+                    collect_pattern_names(&d.pat, &mut pnames);
+                    for n in pnames {
+                        if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                            let storage = self.alloc_local_var(*kind == VarKind::Const, true);
+                            self.declare_in_current_scope(n, storage);
+                        }
+                    }
                 }
             }
             self.compile_var_decl(*kind, decls)?;
@@ -890,7 +920,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         let mut lex_seen = HashSet::default();
         let mut env_vars = Vec::new();
-        for (n, is_const, _) in &lex {
+        for (n, is_const, _, _) in &lex {
             if !lex_seen.insert(n.clone()) {
                 return Err(format!(
                     "SyntaxError: Identifier '{n}' has already been declared"
@@ -904,7 +934,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_cur_env);
         self.body.local_set(saved_switch_env);
         self.push_scope(env_vars);
-        for (n, is_const, is_fn) in &lex {
+        for (n, is_const, is_fn, _) in &lex {
             if self.scopes.last().unwrap().vars.contains_key(n) {
                 continue;
             }

@@ -949,7 +949,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         let mut lex_seen = HashSet::default();
         let mut env_vars: Vec<(String, bool)> = Vec::new();
-        for (n, is_const, _) in &lex_decls {
+        for (n, is_const, _, _) in &lex_decls {
             if !lex_seen.insert(n.clone()) {
                 return Err(format!(
                     "SyntaxError: Identifier '{n}' has already been declared"
@@ -960,7 +960,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
         self.push_scope(env_vars);
-        for (n, is_const, is_fn) in &lex_decls {
+        for (n, is_const, is_fn, _) in &lex_decls {
             if !self.scopes.last().unwrap().vars.contains_key(n) {
                 let slot = self.alloc_slot();
                 if *is_fn {
