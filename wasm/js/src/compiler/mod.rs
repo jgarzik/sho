@@ -38,7 +38,7 @@ use crate::js_string::JsString;
 use crate::parser::{parse_eval_program, parse_program};
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime, TemplateSiteEntry};
 use crate::value::{
-    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_OBJECT,
+    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_OBJECT, TAG_STRING,
     TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE,
     V_UNDEFINED,
 };
@@ -2938,6 +2938,30 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         self.body.block_void();
         self.wasm_depth += 1;
+
+        // 0. Fast inline `String.length` when property key is statically `"length"`.
+        if matches!(sym, SymRef::Direct(id) if id == crate::intern::SYM_LENGTH.0) {
+            self.body.local_get(self.l_faddr);
+            self.body.i32_load(2, obj_slot * 8 + 4);
+            self.body.i32_const(TAG_STRING as i32);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(P_RT);
+            self.body.i32_load(2, crate::gc::RT_OFF_STRINGS_PTR);
+            self.body.local_get(self.l_faddr);
+            self.body.i32_load(2, obj_slot * 8);
+            self.body.i32_const(crate::gc::STR_SLOT_SHIFT as i32);
+            self.body.i32_shl();
+            self.body.i32_add();
+            self.body.i32_load(2, crate::gc::STR_OFF_LEN);
+            self.body.i64_extend_i32_u();
+            self.body.i64_const(V_INT_BIAS as i64);
+            self.body.i64_add();
+            self.body.i64_store(3, dst_slot * 8);
+            self.body.br(1);
+            self.body.end();
+        }
 
         // 1. Tag check: `hi32(shadow[obj_slot]) == TAG_OBJECT`.
         self.body.local_get(self.l_faddr);

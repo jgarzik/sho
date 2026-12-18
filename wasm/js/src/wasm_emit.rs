@@ -184,6 +184,12 @@ impl FuncBody {
         push_uleb32(&mut self.code, offset);
     }
 
+    pub fn i32_load16_u(&mut self, align: u32, offset: u32) {
+        self.op(0x2F);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
     pub fn i64_load(&mut self, align: u32, offset: u32) {
         self.op(0x29);
         push_uleb32(&mut self.code, align);

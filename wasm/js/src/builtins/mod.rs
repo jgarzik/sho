@@ -1348,6 +1348,16 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     crate::temporal::install_temporal_builtins(rt, global);
     crate::shadow_realm::install_shadow_realm(rt);
     crate::wasm_api::install_webassembly(rt);
+
+    // Enable inline `Array.prototype.push` and `String.prototype.*` fast paths
+    // now that all builtin prototype properties have been installed. Mark
+    // `Object.prototype`, `Array.prototype`, and `String.prototype` as `is_proto`
+    // so inline SET ICs cannot bypass `note_obj_mutated` invalidation.
+    rt.heap.get_object_mut(rt.intrinsics.object_proto).is_proto = true;
+    rt.heap.get_object_mut(rt.intrinsics.array_proto).is_proto = true;
+    rt.heap.get_object_mut(rt.intrinsics.string_proto).is_proto = true;
+    rt.fast_array_proto = rt.intrinsics.array_proto.0;
+    rt.fast_string_valid = 1;
 }
 
 pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {

@@ -972,6 +972,156 @@ pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
     });
 }
 
+/// Intrinsic `Array.prototype.push` single-argument helper invoked by the inline
+/// `arr.push(x)` fast path on capacity growth or post-arg array freeze/seal.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_array_push_intrinsic(
+    rt_ptr: u32,
+    arr_slot: u32,
+    val_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.shadow.get(arr_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        if let Some(r) = arr.as_object_ref() {
+            let obj = rt.heap.get_object_mut(r);
+            if obj.extensible
+                && !obj.is_proto
+                && !obj.sealed_elements
+                && !obj.frozen_elements
+                && obj.shape == crate::gc::ShapeTable::EMPTY
+                && obj.proto_raw == rt.fast_array_proto
+                && let ObjectKind::Array(elems) = &mut obj.kind
+            {
+                elems.push(val);
+                rt.shadow
+                    .set(dst as usize, JsValue::from_number(elems.len() as f64));
+                return 0;
+            }
+        }
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::ArrayProtoPush,
+            arr,
+            &[val],
+            false,
+        ) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Intrinsic `String.prototype.charCodeAt` fallback for out-of-bounds or
+/// non-integer indices on string primitives.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_str_char_code_at(rt_ptr: u32, s_slot: u32, idx_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let s = rt.shadow.get(s_slot as usize);
+        let idx = rt.shadow.get(idx_slot as usize);
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::StringProtoCharCodeAt,
+            s,
+            &[idx],
+            false,
+        ) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Direct intrinsic `String.prototype.slice(start, end)` helper bypassing
+/// property lookup and `call_value` overhead when `String.prototype` is intact.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_str_slice(
+    rt_ptr: u32,
+    s_slot: u32,
+    start_slot: u32,
+    end_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let s = rt.shadow.get(s_slot as usize);
+        let start = rt.shadow.get(start_slot as usize);
+        let end = rt.shadow.get(end_slot as usize);
+        if let (Some(s_ref), Some(a_i), Some(b_i)) =
+            (s.as_string_ref(), start.as_int(), end.as_int())
+        {
+            let js_str = rt.heap.get_string(s_ref);
+            let len = js_str.utf16_len() as i64;
+            let norm = |idx: i64| -> usize {
+                if idx < 0 {
+                    (len + idx).max(0) as usize
+                } else {
+                    idx.min(len) as usize
+                }
+            };
+            let a = norm(a_i);
+            let b = norm(b_i);
+            let sliced = js_str.slice_u16(a, b);
+            let out = rt.alloc_string(sliced);
+            rt.shadow.set(dst as usize, out);
+            return 0;
+        }
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::StringProtoSlice,
+            s,
+            &[start, end],
+            false,
+        ) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Direct intrinsic `String.prototype.indexOf(needle)` helper bypassing
+/// property lookup and `call_value` overhead when `String.prototype` is intact.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_str_index_of(rt_ptr: u32, s_slot: u32, needle_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let s = rt.shadow.get(s_slot as usize);
+        let needle = rt.shadow.get(needle_slot as usize);
+        if let (Some(s_ref), Some(n_ref)) = (s.as_string_ref(), needle.as_string_ref()) {
+            let pos = rt
+                .heap
+                .get_string(s_ref)
+                .index_of_u16(rt.heap.get_string(n_ref), 0);
+            rt.shadow.set(
+                dst as usize,
+                JsValue::from_i64(pos.map_or(-1, |i| i as i64)),
+            );
+            return 0;
+        }
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::StringProtoIndexOf,
+            s,
+            &[needle],
+            false,
+        ) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
 /// Appends all elements of `iter_val` directly into the GC-rooted destination
 /// array `dst_arr_ref` via the real ES6 iterator protocol (`Symbol.iterator`).
 fn append_iterable_into_rooted_array(

@@ -2786,3 +2786,181 @@ console.log('T5F_UNBOXED_NUM_OK');
         "T5F_UNBOXED_NUM_OK\n"
     );
 }
+
+#[test]
+fn track5g_inline_array_push_string_and_iter_invariants() {
+    let dir = TempDir::new("shojs_t5g");
+    let script = dir.path().join("t5g.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert');
+
+// 1. Inline `arr.push(x)` growth across capacity reallocations, return value, and GC churn.
+function buildArr(n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const newLen = out.push(i * 2);
+    assert.strictEqual(newLen, i + 1);
+  }
+  return out;
+}
+const grown = buildArr(1500);
+assert.strictEqual(grown.length, 1500);
+assert.strictEqual(grown[0], 0);
+assert.strictEqual(grown[1499], 2998);
+
+// Side-effecting argument that allocates many objects (growing ObjectArena) while pushing.
+function pushWithAllocChurn() {
+  const target = [];
+  for (let i = 0; i < 600; i++) {
+    target.push({ a: i, b: i + 1 });
+  }
+  return target;
+}
+const churned = pushWithAllocChurn();
+assert.strictEqual(churned.length, 600);
+assert.strictEqual(churned[599].a, 599);
+
+// 2. `arr.push(x)` invalidation on freeze, seal, non-extensible, non-writable length,
+//    own shadowing, prototype setter, and mid-arg side effects.
+const frozen = [1, 2];
+Object.freeze(frozen);
+assert.throws(() => frozen.push(3), TypeError);
+assert.strictEqual(frozen.length, 2);
+
+const sealed = [1, 2];
+Object.seal(sealed);
+assert.throws(() => sealed.push(3), TypeError);
+
+const nonExt = [1, 2];
+Object.preventExtensions(nonExt);
+assert.throws(() => nonExt.push(3), TypeError);
+
+const roLen = [1, 2];
+Object.defineProperty(roLen, 'length', { writable: false });
+assert.throws(() => roLen.push(3), TypeError);
+
+// Mid-arg freeze must throw TypeError instead of writing inline.
+const midFreeze = [1, 2];
+assert.throws(() => midFreeze.push((Object.freeze(midFreeze), 3)), TypeError);
+assert.strictEqual(midFreeze.length, 2);
+
+// Own shadowing `arr.push`.
+const shadowed = [1];
+shadowed.push = function (v) { return v + 100; };
+assert.strictEqual(shadowed.push(7), 107);
+assert.strictEqual(shadowed.length, 1);
+
+// Mid-arg setter installation on Object.prototype must be observed by push.
+let protoTrap = 0;
+const midProto = [1, 2];
+midProto.push((Object.defineProperty(Object.prototype, '2', {
+  set(v) { protoTrap = v; },
+  configurable: true,
+}), 99));
+delete Object.prototype['2'];
+assert.strictEqual(protoTrap, 99);
+
+// ECMA-262 evaluation order: mutating Array.prototype.push inside arg must STILL call original push!
+const origPush = Array.prototype.push;
+let customPushCalled = 0;
+const orderArr = [10];
+const orderLen = orderArr.push((Array.prototype.push = function () { customPushCalled++; return -1; }, 20));
+assert.strictEqual(orderLen, 2);
+assert.strictEqual(customPushCalled, 0);
+assert.strictEqual(orderArr[1], 20);
+// Subsequent call uses the patched Array.prototype.push!
+assert.strictEqual(orderArr.push(30), -1);
+assert.strictEqual(customPushCalled, 1);
+Array.prototype.push = origPush;
+
+// 3. Inline String.length, charCodeAt (ASCII + UTF-16 astral + OOB + coercion), slice, indexOf.
+const ascii = 'hello world';
+const astral = 'a😀b';
+assert.strictEqual(ascii.length, 11);
+assert.strictEqual(astral.length, 4);
+assert.strictEqual(ascii.charCodeAt(0), 104);
+assert.strictEqual(ascii.charCodeAt(10), 100);
+assert.strictEqual(Number.isNaN(ascii.charCodeAt(-1)), true);
+assert.strictEqual(Number.isNaN(ascii.charCodeAt(11)), true);
+assert.strictEqual(astral.charCodeAt(0), 97);
+assert.strictEqual(astral.charCodeAt(1), 0xD83D);
+assert.strictEqual(astral.charCodeAt(2), 0xDE00);
+assert.strictEqual(astral.charCodeAt(3), 98);
+assert.strictEqual(ascii.charCodeAt('1'), 101);
+assert.strictEqual(ascii.slice(0, 5), 'hello');
+assert.strictEqual(ascii.slice(-5, 11), 'world');
+assert.strictEqual(astral.slice(1, 3), '😀');
+assert.strictEqual(ascii.indexOf('world'), 6);
+assert.strictEqual(ascii.indexOf('xyz'), -1);
+assert.strictEqual(astral.indexOf('😀'), 1);
+
+// String.prototype mutation invalidation & ECMA-262 arg evaluation order.
+const origSlice = String.prototype.slice;
+let patchedSlice = 0;
+const sOrder = 'abcdef'.slice(1, (String.prototype.slice = function () { patchedSlice++; return 'PATCHED'; }, 4));
+assert.strictEqual(sOrder, 'bcd');
+assert.strictEqual(patchedSlice, 0);
+assert.strictEqual('abcdef'.slice(1, 4), 'PATCHED');
+assert.strictEqual(patchedSlice, 1);
+String.prototype.slice = origSlice;
+
+// 4. Compiled `Array.prototype.map` and `Array.prototype.filter` fast loops:
+//    dense, sparse holes, mid-iteration shrink/mutation, throw unwind, sloppy primitive thisArg.
+const nums = [1, 2, 3, 4, 5];
+assert.deepStrictEqual(nums.map((x, i) => x * 10 + i), [10, 21, 32, 43, 54]);
+assert.deepStrictEqual(nums.filter((x) => (x & 1) === 1), [1, 3, 5]);
+
+// Sparse array holes must be skipped (and preserved in map output).
+const sparse = [1, , 3, , 5];
+let seen = 0;
+const mappedSparse = sparse.map((x) => { seen++; return x * 2; });
+assert.strictEqual(seen, 3);
+assert.strictEqual(mappedSparse.length, 5);
+assert.strictEqual(0 in mappedSparse, true);
+assert.strictEqual(1 in mappedSparse, false);
+assert.strictEqual(mappedSparse[2], 6);
+
+// Callback mutating / shrinking the array mid-iteration.
+const shrink = [10, 20, 30, 40];
+const shrinkOut = shrink.map((x, i, a) => {
+  if (i === 1) a.length = 2;
+  return x + 1;
+});
+assert.strictEqual(shrinkOut.length, 4);
+assert.strictEqual(shrinkOut[0], 11);
+assert.strictEqual(shrinkOut[1], 21);
+assert.strictEqual(2 in shrinkOut, false);
+assert.strictEqual(3 in shrinkOut, false);
+
+// Callback throwing inside compiled fast loop unwinds cleanly.
+assert.throws(() => [1, 2, 3].map((x) => { if (x === 2) throw new RangeError('boom'); return x; }), RangeError);
+assert.throws(() => [1, 2, 3].filter((x) => { if (x === 3) throw new RangeError('boom2'); return true; }), RangeError);
+
+// Sloppy non-arrow callback with primitive `thisArg` gets fresh wrapper per call.
+const sloppyMap = new Function('arr', 'return arr.map(function() { this.c = (this.c || 0) + 1; return this.c; }, 42);');
+assert.deepStrictEqual(sloppyMap([1, 2, 3]), [1, 1, 1]);
+
+// Generic array-like object still works via fallback.
+const like = { length: 3, 0: 5, 2: 9 };
+assert.deepStrictEqual(Array.prototype.filter.call(like, (x) => x > 6), [9]);
+
+console.log('T5G_FAST_BUILTINS_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5g_inline_array_push_string_and_iter_invariants failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "T5G_FAST_BUILTINS_OK\n"
+    );
+}

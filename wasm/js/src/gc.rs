@@ -1795,7 +1795,7 @@ const _: () = {
 };
 
 /// Compile-time `wasm32` layout constants shared with compiled JS-to-WASM
-/// inline polymorphic property IC, dense array, `Math`, `JsEnv`, and
+/// inline polymorphic property IC, dense array, `Math`, `JsEnv`, `String`, and
 /// `call_indirect` fast paths (verified below by `const assert!`).
 pub const RT_OFF_IC_TABLE_PTR: u32 = 12;
 pub const RT_OFF_FAST_MATH_VALID: u32 = 16;
@@ -1803,11 +1803,23 @@ pub const RT_OFF_CALL_DEPTH: u32 = 20;
 pub const RT_OFF_FAST_CALL_DISABLED: u32 = 24;
 pub const RT_OFF_GLOBAL_OBJ: u32 = 28;
 pub const RT_OFF_PROTO_EPOCH: u32 = 32;
-pub const RT_OFF_OBJECTS_PTR: u32 = 40;
-pub const RT_OFF_ENVS_PTR: u32 = 72;
+/// Holds `intrinsics.array_proto.0` while `Array.prototype` & `Object.prototype`
+/// remain unmutated, else `FAST_BUILTIN_INVALID` (`u32::MAX - 1`, never matches
+/// any `GcRef` or `null` `u32::MAX`).
+pub const RT_OFF_FAST_ARRAY_PROTO: u32 = 36;
+pub const FAST_BUILTIN_INVALID: u32 = u32::MAX - 1;
+/// Non-zero while `String.prototype` & `Object.prototype` remain unmutated.
+pub const RT_OFF_FAST_STRING_VALID: u32 = 40;
+pub const RT_OFF_OBJECTS_PTR: u32 = 48;
+pub const RT_OFF_ENVS_PTR: u32 = 80;
+pub const RT_OFF_STRINGS_PTR: u32 = 112;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;
+/// Packed 4-byte flags `(is_proto, extensible, sealed_elements, frozen_elements)`
+/// at offset 4: equals `0x0000_0100` on little-endian iff writable non-proto extensible.
+pub const OBJ_OFF_FLAGS_U32: u32 = 4;
+pub const OBJ_FLAGS_WRITABLE_ARRAY: u32 = 0x0000_0100;
 pub const OBJ_OFF_FROZEN_ELEMENTS: u32 = 7;
 pub const OBJ_OFF_SLOTS_HEAP_PTR: u32 = 8;
 pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
@@ -1819,6 +1831,7 @@ pub const OBJ_KIND_FUNCTION: u32 = 2;
 pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 5;
 pub const OBJ_OFF_ARRAY_PTR: u32 = 72;
 pub const OBJ_OFF_ARRAY_LEN: u32 = 76;
+pub const OBJ_OFF_ARRAY_CAP: u32 = 80;
 pub const OBJ_OFF_FUNC_TAG: u32 = 72;
 pub const FUNC_TAG_COMPILED: u32 = 0;
 pub const OBJ_OFF_FN_SCRIPT_ID: u32 = 80;
@@ -1828,6 +1841,10 @@ pub const OBJ_OFF_FN_FLAGS: u32 = 100;
 pub const OBJ_OFF_PROTO_RAW: u32 = 104;
 pub const ENV_SLOT_SHIFT: u32 = 6; // 64-byte EnvArenaSlot stride
 pub const ENV_OFF_SLOTS_PTR: u32 = 0;
+pub const STR_SLOT_SHIFT: u32 = 5; // 32-byte StringArenaSlot stride
+pub const STR_OFF_PTR: u32 = 0;
+pub const STR_OFF_LEN: u32 = 4;
+pub const STR_OFF_IS_UTF16: u32 = 8;
 pub const FAST_IC_STRIDE: u32 = 72;
 pub const FAST_IC_ENTRY_STRIDE: u32 = 16;
 pub const FAST_IC_ENTRIES_BYTES: u32 = 64;
@@ -2108,10 +2125,19 @@ const _: () = {
     assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_ARRAY_PTR as usize);
     assert!(offset_of!(JsArray, ptr) == 0);
     assert!(offset_of!(JsArray, len) == 4);
+    assert!(offset_of!(JsArray, cap) == 8);
     assert!(
         offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, len)
             == OBJ_OFF_ARRAY_LEN as usize
     );
+    assert!(
+        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, cap)
+            == OBJ_OFF_ARRAY_CAP as usize
+    );
+    assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_FLAGS_U32 as usize);
+    assert!(offset_of!(JsObject, extensible) == OBJ_OFF_FLAGS_U32 as usize + 1);
+    assert!(offset_of!(JsObject, sealed_elements) == OBJ_OFF_FLAGS_U32 as usize + 2);
+    assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FLAGS_U32 as usize + 3);
     assert!(align_of::<JsFunction>() == 8);
     assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_FUNC_TAG as usize);
     let fn_base = offset_of!(JsObject, kind) + align_of::<ObjectKind>() + align_of::<JsFunction>();
@@ -2129,6 +2155,12 @@ const _: () = {
     assert!(offset_of!(ObjectArena, fast_ptr) == 0);
     assert!(offset_of!(Heap, envs) == (RT_OFF_ENVS_PTR - RT_OFF_OBJECTS_PTR) as usize);
     assert!(offset_of!(EnvArena, fast_ptr) == 0);
+    assert!(offset_of!(Heap, strings) == (RT_OFF_STRINGS_PTR - RT_OFF_OBJECTS_PTR) as usize);
+    assert!(offset_of!(StringArena, fast_ptr) == 0);
+    assert!(size_of::<StringArenaSlot>() == (1usize << STR_SLOT_SHIFT));
+    assert!(offset_of!(StringArenaSlot, data_ptr) == STR_OFF_PTR as usize);
+    assert!(offset_of!(StringArenaSlot, len) == STR_OFF_LEN as usize);
+    assert!(offset_of!(StringArenaSlot, is_utf16) == STR_OFF_IS_UTF16 as usize);
 };
 
 impl JsObject {
@@ -2533,6 +2565,135 @@ impl ObjectArena {
     }
 }
 
+/// 32-byte-aligned string slot on `wasm32` exposing `(data_ptr, len, is_utf16)`
+/// directly to inline WASM `String.length` and `String.prototype.charCodeAt`.
+#[cfg_attr(target_arch = "wasm32", repr(C, align(32)))]
+#[cfg_attr(not(target_arch = "wasm32"), repr(C))]
+struct StringArenaSlot {
+    data_ptr: u32,
+    len: u32,
+    is_utf16: u8,
+    live: bool,
+    marked: bool,
+    _pad: u8,
+    val: JsString,
+}
+
+impl StringArenaSlot {
+    #[inline]
+    fn new_live(val: JsString) -> Self {
+        let (data_ptr, len, is_utf16) = val.raw_header();
+        Self {
+            data_ptr,
+            len,
+            is_utf16,
+            live: true,
+            marked: false,
+            _pad: 0,
+            val,
+        }
+    }
+
+    #[inline]
+    fn dead_empty() -> Self {
+        Self {
+            data_ptr: 0,
+            len: 0,
+            is_utf16: 0,
+            live: false,
+            marked: false,
+            _pad: 0,
+            val: JsString::empty(),
+        }
+    }
+}
+
+/// Specialized dense string arena keeping `fast_ptr` at offset 0 for direct
+/// linear-memory reads from compiled JS-to-WASM string fast paths.
+#[repr(C)]
+struct StringArena {
+    fast_ptr: u32,
+    slots: Vec<StringArenaSlot>,
+    free: Vec<u32>,
+    live_count: usize,
+}
+
+impl StringArena {
+    fn with_capacity(cap: usize) -> Self {
+        let slots = Vec::with_capacity(cap);
+        let fast_ptr = slots.as_ptr() as usize as u32;
+        Self {
+            fast_ptr,
+            slots,
+            free: Vec::new(),
+            live_count: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc(&mut self, val: JsString) -> GcRef {
+        self.live_count += 1;
+        let slot = StringArenaSlot::new_live(val);
+        if let Some(id) = self.free.pop() {
+            self.slots[id as usize] = slot;
+            GcRef(id)
+        } else {
+            let id = self.slots.len() as u32;
+            self.slots.push(slot);
+            self.fast_ptr = self.slots.as_ptr() as usize as u32;
+            GcRef(id)
+        }
+    }
+
+    #[inline]
+    fn get(&self, r: GcRef) -> &JsString {
+        let slot = &self.slots[r.0 as usize];
+        debug_assert!(slot.live, "dangling string GcRef");
+        &slot.val
+    }
+
+    #[inline]
+    fn is_live(&self, r: GcRef) -> bool {
+        self.slots.get(r.0 as usize).is_some_and(|s| s.live)
+    }
+
+    #[inline]
+    fn is_marked(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.live && s.marked)
+    }
+
+    #[inline]
+    fn mark(&mut self, r: GcRef) -> bool {
+        if let Some(slot) = self.slots.get_mut(r.0 as usize)
+            && slot.live
+            && !slot.marked
+        {
+            slot.marked = true;
+            return true;
+        }
+        false
+    }
+
+    fn sweep(&mut self) -> usize {
+        let mut freed = 0usize;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.live {
+                if slot.marked {
+                    slot.marked = false;
+                } else {
+                    *slot = StringArenaSlot::dead_empty();
+                    self.free.push(idx as u32);
+                    self.live_count -= 1;
+                    freed += 1;
+                }
+            }
+        }
+        freed
+    }
+}
+
 struct ArenaSlot<T> {
     marked: bool,
     val: T,
@@ -2741,7 +2902,7 @@ const GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
 pub struct Heap {
     objects: ObjectArena,
     envs: EnvArena,
-    strings: TypedArena<JsString>,
+    strings: StringArena,
     bigints: TypedArena<JsBigInt>,
     accessors: TypedArena<(JsValue, JsValue)>,
     gc_threshold: usize,
@@ -2781,7 +2942,7 @@ impl Heap {
         Self {
             objects: ObjectArena::with_capacity(256),
             envs: EnvArena::with_capacity(64),
-            strings: TypedArena::with_capacity(128),
+            strings: StringArena::with_capacity(128),
             bigints: TypedArena::with_capacity(16),
             accessors: TypedArena::with_capacity(32),
             gc_threshold: INITIAL_GC_THRESHOLD,
