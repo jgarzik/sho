@@ -21,11 +21,7 @@ pub(super) fn handle_guest_log(
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
     if !lock_unpoisoned(caps).allows_log() {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EPERM,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
     }
     let byte_len = sqe.len as usize;
     {
@@ -37,35 +33,20 @@ pub(super) fn handle_guest_log(
                 .checked_add(byte_len)
                 .is_none_or(|t| t > buf.max_total_bytes)
         {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
     }
     if !validate_guest_range(caller, sqe.ptr, byte_len) {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
     let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
     caller.consume_fuel(fuel_units)?;
-    let owned = match caller
+    let Some(owned) = caller
         .read_bytes(sqe.ptr, byte_len)
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
-    {
-        Some(msg) => msg,
-        None => {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EFAULT,
-                aux: 0,
-            });
-        }
+    else {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     };
     let maybe_sink = {
         let mut buf = lock_unpoisoned(logs);
@@ -75,11 +56,7 @@ pub(super) fn handle_guest_log(
                 .checked_add(owned.len())
                 .is_none_or(|t| t > buf.max_total_bytes)
         {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
         buf.entry_count += 1;
         buf.total_bytes += owned.len();
@@ -93,11 +70,7 @@ pub(super) fn handle_guest_log(
     if let Some((sink, msg)) = maybe_sink {
         sink(&msg);
     }
-    Ok(GuestCqe {
-        user_data: sqe.user_data,
-        status: RING_OK,
-        aux: 0,
-    })
+    Ok(GuestCqe::ok(sqe.user_data, 0))
 }
 
 pub(super) fn finish_guest_recv_copy(
@@ -109,17 +82,721 @@ pub(super) fn finish_guest_recv_copy(
     let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
     caller.consume_fuel(fuel_units)?;
     if caller.write_bytes(ptr, &msg).is_err() {
-        return Ok(GuestCqe {
-            user_data,
-            status: RING_EFAULT,
-            aux: 0,
+        return Ok(GuestCqe::err(user_data, RING_EFAULT));
+    }
+    Ok(GuestCqe::new(user_data, msg.len() as i32, msg.len() as u32))
+}
+
+fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
+    sqe.flags == 0
+        || (sqe.opcode == OP_MODULE_COMPILE && (sqe.flags & !MODULE_COMPILE_OPTIMIZE) == 0)
+        || (sqe.opcode == OP_MODULE_INSTANTIATE && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
+        || (sqe.opcode == OP_WASM_CTL
+            && (WASM_CTL_MEM_NEW..=WASM_CTL_LOAD_PRECOMPILED).contains(&sqe.flags))
+        || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
+        || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
+        || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
+        || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0)
+        || sqe.opcode == OP_NET_SOCKET
+        || (sqe.opcode == OP_NET_ACCEPT && (sqe.flags & !NET_ACCEPT_MULTISHOT) == 0)
+        || ((sqe.opcode == OP_NET_SEND || sqe.opcode == OP_NET_RECV)
+            && (sqe.flags & !NET_MSG_ADDR) == 0)
+        || (sqe.opcode == OP_NET_SHUTDOWN && sqe.flags <= NET_SHUT_RDWR)
+        || (sqe.opcode == OP_NET_SOCKOPT
+            && (NET_SOCKOPT_SET..=NET_SOCKOPT_PEER_ADDR).contains(&sqe.flags))
+        || (sqe.opcode == OP_DNS_RESOLVE && sqe.flags <= NET_AF_INET6)
+        || (sqe.opcode == OP_PROC_INFO && (PROC_INFO_ARGV..=PROC_INFO_STDIO).contains(&sqe.flags))
+        || (sqe.opcode == OP_PROC_SPAWN && (sqe.flags & !PROC_SPAWN_ALL_FLAGS) == 0)
+}
+
+fn lookup_channel(
+    caps: &Arc<Mutex<CapTable>>,
+    handle: CapHandle,
+    right: Rights,
+) -> Result<Arc<InProcessChannel>, i32> {
+    let table = lock_unpoisoned(caps);
+    match table.get(handle, right) {
+        Ok(ep) if !ep.is_closed() => {
+            let ChannelTransport::InProcess(ch) = ep.transport();
+            Ok(Arc::clone(ch))
+        }
+        Ok(_) => Err(RING_ECLOSED),
+        Err(_) => Err(RING_EPERM),
+    }
+}
+
+fn handle_guest_ipc_send(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Result<(), Trap> {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let byte_len = sqe.len as usize;
+    let ch = match lookup_channel(caps, handle, Rights::SEND) {
+        Ok(ch) => ch,
+        Err(status) => {
+            lock_unpoisoned(ring_state)
+                .ready_cqes
+                .push_back(GuestCqe::err(sqe.user_data, status));
+            return Ok(());
+        }
+    };
+    if byte_len > ch.max_bytes() || !validate_guest_range(caller, sqe.ptr, byte_len) {
+        lock_unpoisoned(ring_state)
+            .ready_cqes
+            .push_back(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        return Ok(());
+    }
+    let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+    caller.consume_fuel(fuel_units)?;
+    let Ok(payload) = caller.read_bytes(sqe.ptr, byte_len) else {
+        lock_unpoisoned(ring_state)
+            .ready_cqes
+            .push_back(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        return Ok(());
+    };
+    match ch.try_send(payload, None) {
+        Ok(()) => {
+            lock_unpoisoned(ring_state)
+                .ready_cqes
+                .push_back(GuestCqe::ok(sqe.user_data, 0));
+        }
+        Err((ChannelError::Full, payload)) => {
+            let mut rs = lock_unpoisoned(ring_state);
+            if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
+                rs.ready_cqes
+                    .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+            } else {
+                rs.pending.push(PendingGuestSqe::IpcSend {
+                    user_data: sqe.user_data,
+                    handle,
+                    channel: ch,
+                    payload,
+                });
+            }
+        }
+        Err((ChannelError::Closed, _)) => {
+            lock_unpoisoned(ring_state)
+                .ready_cqes
+                .push_back(GuestCqe::err(sqe.user_data, RING_ECLOSED));
+        }
+        Err(_) => {
+            lock_unpoisoned(ring_state)
+                .ready_cqes
+                .push_back(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        }
+    }
+    Ok(())
+}
+
+fn handle_guest_ipc_recv(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Result<(), Trap> {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let ch = match lookup_channel(caps, handle, Rights::RECV) {
+        Ok(ch) => ch,
+        Err(status) => {
+            lock_unpoisoned(ring_state)
+                .ready_cqes
+                .push_back(GuestCqe::err(sqe.user_data, status));
+            return Ok(());
+        }
+    };
+    if sqe.len > i32::MAX as u32 || !validate_guest_range(caller, sqe.ptr, sqe.len as usize) {
+        lock_unpoisoned(ring_state)
+            .ready_cqes
+            .push_back(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        return Ok(());
+    }
+    match ch.try_recv_bounded(sqe.len as usize, None) {
+        Ok(msg) => {
+            let cqe = finish_guest_recv_copy(caller, sqe.user_data, sqe.ptr, msg)?;
+            lock_unpoisoned(ring_state).ready_cqes.push_back(cqe);
+        }
+        Err(ChannelError::BufferTooSmall(needed)) => {
+            let cqe = if needed > i32::MAX as usize {
+                GuestCqe::err(sqe.user_data, RING_EFAULT)
+            } else {
+                GuestCqe::new(sqe.user_data, RING_EBUFFER_TOO_SMALL, needed as u32)
+            };
+            lock_unpoisoned(ring_state).ready_cqes.push_back(cqe);
+        }
+        Err(ChannelError::Empty) => {
+            let mut rs = lock_unpoisoned(ring_state);
+            if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
+                rs.ready_cqes
+                    .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+            } else {
+                rs.pending.push(PendingGuestSqe::IpcRecv {
+                    user_data: sqe.user_data,
+                    handle,
+                    channel: ch,
+                    ptr: sqe.ptr,
+                    cap: sqe.len,
+                });
+            }
+        }
+        Err(ChannelError::Closed) => {
+            lock_unpoisoned(ring_state)
+                .ready_cqes
+                .push_back(GuestCqe::err(sqe.user_data, RING_ECLOSED));
+        }
+        Err(_) => {
+            lock_unpoisoned(ring_state)
+                .ready_cqes
+                .push_back(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        }
+    }
+    Ok(())
+}
+
+fn handle_guest_timeout(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe) {
+    if sqe.arg == 0 {
+        lock_unpoisoned(ring_state)
+            .ready_cqes
+            .push_back(GuestCqe::ok(sqe.user_data, 0));
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(Duration::from_nanos(sqe.arg)) else {
+        lock_unpoisoned(ring_state)
+            .ready_cqes
+            .push_back(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        return;
+    };
+    let mut rs = lock_unpoisoned(ring_state);
+    if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
+        rs.ready_cqes
+            .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+    } else {
+        rs.pending.push(PendingGuestSqe::Timeout {
+            user_data: sqe.user_data,
+            deadline,
+            armed_cancel: None,
         });
     }
-    Ok(GuestCqe {
-        user_data,
-        status: msg.len() as i32,
-        aux: msg.len() as u32,
-    })
+}
+
+fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe) {
+    let target = sqe.arg;
+    let dom_id = current_domain_id();
+    let mut cancel_io: Option<(usize, u64)> = None;
+    let mut cancel_timer: Option<Arc<AtomicBool>> = None;
+    {
+        let mut rs = lock_unpoisoned(ring_state);
+        if let Some(pos) = rs.pending.iter().position(|p| p.user_data() == target) {
+            let removed = rs.pending.remove(pos);
+            match removed {
+                PendingGuestSqe::IpcSend { channel, .. }
+                | PendingGuestSqe::IpcRecv { channel, .. } => {
+                    if let Some(id) = dom_id {
+                        channel.remove_waiter(id);
+                    }
+                }
+                PendingGuestSqe::Timeout { armed_cancel, .. } => {
+                    cancel_timer = armed_cancel;
+                }
+                PendingGuestSqe::AsyncIo {
+                    io_id,
+                    owner_worker,
+                    cancelled,
+                    ..
+                } => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    cancel_io = Some((owner_worker, io_id));
+                }
+                PendingGuestSqe::BlockingIo { cancelled, .. } => {
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+            }
+            rs.ready_cqes
+                .push_back(GuestCqe::err(target, RING_ECANCELED));
+            rs.ready_cqes.push_back(GuestCqe::ok(sqe.user_data, 0));
+        } else {
+            rs.ready_cqes
+                .push_back(GuestCqe::err(sqe.user_data, RING_ENOENT));
+        }
+    }
+    if let Some(cancel) = cancel_timer {
+        cancel_current_kernel_timer(&cancel);
+    }
+    if let Some((owner_worker, io_id)) = cancel_io {
+        cancel_worker_io(owner_worker, io_id);
+    }
+}
+
+fn handle_guest_clock_now(caller: &mut HostCaller<'_>, sqe: &GuestSqe) -> GuestCqe {
+    if sqe.len < 8 {
+        return GuestCqe::err(sqe.user_data, RING_EINVAL);
+    }
+    if !validate_guest_range(caller, sqe.ptr, 8) {
+        return GuestCqe::err(sqe.user_data, RING_EFAULT);
+    }
+    let ms: i64 = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+        Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
+    };
+    if caller.write_bytes(sqe.ptr, &ms.to_le_bytes()).is_ok() {
+        GuestCqe::ok(sqe.user_data, 8)
+    } else {
+        GuestCqe::err(sqe.user_data, RING_EFAULT)
+    }
+}
+
+fn handle_guest_random_bytes(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    let req_len = sqe.len as usize;
+    if !lock_unpoisoned(caps).allows_random() {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
+    }
+    if req_len == 0 || req_len > MAX_RANDOM_BYTES {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+    }
+    if !validate_guest_range(caller, sqe.ptr, req_len) {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+    }
+    let fuel = 1u64.saturating_add((req_len as u64).div_ceil(FUEL_BYTES_PER_UNIT as u64));
+    caller.consume_fuel(fuel)?;
+
+    let mut buf = vec![0u8; req_len];
+    let mut filled = 0usize;
+    let mut err_code: Option<i32> = None;
+    while filled < req_len {
+        // SAFETY: `buf[filled..req_len]` is valid writable memory.
+        let n = unsafe {
+            libc::getrandom(
+                buf.as_mut_ptr().add(filled).cast::<libc::c_void>(),
+                req_len - filled,
+                0,
+            )
+        };
+        if n > 0 {
+            filled += n as usize;
+        } else if n == 0 {
+            err_code = Some(libc::EIO);
+            break;
+        } else {
+            let err = crate::io::last_errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            err_code = Some(err);
+            break;
+        }
+    }
+    if let Some(errno) = err_code {
+        Ok(os_errno_to_cqe(sqe.user_data, errno))
+    } else if caller.write_bytes(sqe.ptr, &buf).is_ok() {
+        Ok(GuestCqe::ok(sqe.user_data, req_len as u32))
+    } else {
+        Ok(GuestCqe::err(sqe.user_data, RING_EFAULT))
+    }
+}
+
+/// Dispatches one validated guest SQE, returning `Ok(true)` if an async
+/// `io_uring` SQE was staged on the worker ring.
+fn dispatch_guest_sqe(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    logs: &Arc<Mutex<LogBuffer>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
+    sqe: &GuestSqe,
+    sync_direct: bool,
+) -> Result<bool, Trap> {
+    if !sqe_flags_valid(sqe) {
+        lock_unpoisoned(ring_state)
+            .ready_cqes
+            .push_back(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        return Ok(false);
+    }
+
+    let push_ready = |cqe: GuestCqe| {
+        lock_unpoisoned(ring_state).ready_cqes.push_back(cqe);
+    };
+
+    match sqe.opcode {
+        OP_LOG => push_ready(handle_guest_log(caller, caps, logs, sqe)?),
+        OP_IPC_SEND => handle_guest_ipc_send(caller, caps, ring_state, sqe)?,
+        OP_IPC_RECV => handle_guest_ipc_recv(caller, caps, ring_state, sqe)?,
+        OP_TIMEOUT => handle_guest_timeout(ring_state, sqe),
+        OP_CANCEL => handle_guest_cancel(ring_state, sqe),
+        OP_MODULE_COMPILE => push_ready(handle_guest_module_compile(
+            caller,
+            caps,
+            dynamic_code,
+            sqe,
+        )?),
+        OP_MODULE_INSTANTIATE => {
+            push_ready(handle_guest_module_instantiate(
+                caller,
+                caps,
+                dynamic_code,
+                sqe,
+            )?);
+        }
+        OP_MODULE_UNLOAD => {
+            push_ready(handle_guest_module_unload(caller, caps, dynamic_code, sqe)?)
+        }
+        OP_MODULE_CALL => push_ready(handle_guest_module_call(caller, caps, dynamic_code, sqe)?),
+        OP_WASM_CTL => push_ready(handle_guest_wasm_ctl(caller, caps, dynamic_code, sqe)?),
+        OP_CLOCK_NOW => push_ready(handle_guest_clock_now(caller, sqe)),
+        OP_RANDOM_BYTES => push_ready(handle_guest_random_bytes(caller, caps, sqe)?),
+        OP_IO_CLOSE => match handle_guest_io_close(caps, ring_state, sqe, sync_direct) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_OPENAT => match handle_guest_fs_openat(caller, caps, ring_state, sqe, sync_direct)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_READ => match handle_guest_fs_read(caller, caps, ring_state, sqe, sync_direct)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_WRITE => match handle_guest_fs_write(caller, caps, ring_state, sqe, sync_direct)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_STAT => match handle_guest_fs_stat(caller, caps, sqe)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_READDIR => {
+            if let Some(cqe) = handle_guest_fs_readdir(caller, caps, sqe)? {
+                push_ready(cqe);
+            }
+        }
+        OP_FS_MKDIR => match handle_guest_fs_mkdir(caller, caps, ring_state, sqe)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_RENAME => match handle_guest_fs_rename(caller, caps, ring_state, sqe)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_UNLINK => match handle_guest_fs_unlink(caller, caps, ring_state, sqe, sync_direct)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_FSYNC => match handle_guest_fs_fsync(caps, ring_state, sqe) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_NET_SOCKET => match handle_guest_net_socket(caps, ring_state, sqe) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_NET_BIND => push_ready(handle_guest_net_bind(caller, caps, sqe)),
+        OP_NET_LISTEN => push_ready(handle_guest_net_listen(caps, sqe)),
+        OP_NET_ACCEPT => match handle_guest_net_accept(caller, caps, ring_state, sqe) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_NET_CONNECT => match handle_guest_net_connect(caller, caps, ring_state, sqe) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_NET_SEND => match handle_guest_net_send(caller, caps, ring_state, sqe)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_NET_RECV => match handle_guest_net_recv(caller, caps, ring_state, sqe) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_NET_SHUTDOWN => match handle_guest_net_shutdown(caps, ring_state, sqe) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_NET_SOCKOPT => push_ready(handle_guest_net_sockopt(caller, caps, sqe)),
+        OP_DNS_RESOLVE => {
+            if let Some(cqe) = handle_guest_dns_resolve(caller, caps, ring_state, sqe) {
+                push_ready(cqe);
+            }
+        }
+        OP_PROC_INFO => push_ready(handle_guest_proc_info(caller, caps, sqe)?),
+        OP_PROC_SPAWN => push_ready(handle_guest_proc_spawn(caller, caps, sqe)?),
+        OP_PROC_WAIT => match handle_guest_proc_wait(caps, ring_state, sqe) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_PROC_KILL => push_ready(handle_guest_proc_kill(caps, sqe)),
+        _ => push_ready(GuestCqe::err(sqe.user_data, RING_EINVAL)),
+    }
+    Ok(false)
+}
+
+/// Drains completed async/blocking I/O items into guest linear memory and
+/// appends their final CQEs to `ring_state.ready_cqes`.
+fn drain_completed_io(
+    caller: &mut HostCaller<'_>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+) -> Result<(), Trap> {
+    let drained_io: Vec<CompletedIo> = {
+        let mut rs = lock_unpoisoned(ring_state);
+        if rs.completed_io.is_empty() {
+            return Ok(());
+        }
+        rs.completed_io.drain(..).collect()
+    };
+
+    let mut new_cqes_stack = [GuestCqe::default(); 32];
+    let mut new_cqes_len = 0usize;
+    let mut new_cqes_heap: Vec<GuestCqe> = Vec::new();
+    for item in drained_io {
+        let cqe = match item {
+            CompletedIo::Cqe(cqe) => cqe,
+            CompletedIo::DirectCqe { cqe, fuel_bytes } => {
+                if fuel_bytes > 0 {
+                    let fuel_units = fuel_bytes.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                    caller.consume_fuel(fuel_units)?;
+                }
+                cqe
+            }
+            CompletedIo::CopyBytes {
+                user_data,
+                dst_ptr,
+                data,
+                status,
+                aux,
+                ..
+            } => {
+                let fuel_units = data.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                caller.consume_fuel(fuel_units)?;
+                if caller.write_bytes(dst_ptr, &data).is_err() {
+                    GuestCqe::err(user_data, RING_EFAULT)
+                } else {
+                    GuestCqe::new(user_data, status, aux)
+                }
+            }
+            CompletedIo::CopyTwo {
+                user_data,
+                first_ptr,
+                first,
+                second_ptr,
+                second,
+                status,
+                aux,
+                ..
+            } => {
+                let total = first.len().saturating_add(second.len());
+                let fuel_units = total.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                caller.consume_fuel(fuel_units)?;
+                if caller.write_bytes(first_ptr, &first).is_err()
+                    || caller.write_bytes(second_ptr, &second).is_err()
+                {
+                    GuestCqe::err(user_data, RING_EFAULT)
+                } else {
+                    GuestCqe::new(user_data, status, aux)
+                }
+            }
+        };
+        if new_cqes_len < new_cqes_stack.len() {
+            new_cqes_stack[new_cqes_len] = cqe;
+            new_cqes_len += 1;
+        } else {
+            new_cqes_heap.push(cqe);
+        }
+    }
+    let mut rs = lock_unpoisoned(ring_state);
+    rs.ready_cqes
+        .extend(new_cqes_stack[..new_cqes_len].iter().copied());
+    if !new_cqes_heap.is_empty() {
+        rs.ready_cqes.extend(new_cqes_heap);
+    }
+    Ok(())
+}
+
+/// Polls pending IPC and Timer SQEs without holding `ring_state` across `caps`,
+/// channel locks, or kernel timer arming (preventing AB-BA lock inversions and
+/// syscalls under mutex).
+fn poll_pending_non_io(
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    caps: &Arc<Mutex<CapTable>>,
+    waiter: Option<(DomainId, WakeFn)>,
+    active_slot_shared: Option<&(Arc<DomainSlot>, Arc<KernelShared>)>,
+) -> (Vec<(u64, u32, Vec<u8>)>, bool) {
+    let pending = std::mem::take(&mut lock_unpoisoned(ring_state).pending);
+    let mut still_pending = Vec::with_capacity(pending.len());
+    let mut newly_ready = Vec::new();
+    let mut completed_recvs: Vec<(u64, u32, Vec<u8>)> = Vec::new();
+    let mut made_progress = false;
+    let now = Instant::now();
+
+    for op in pending {
+        match op {
+            PendingGuestSqe::IpcSend {
+                user_data,
+                handle,
+                channel,
+                payload,
+            } => {
+                let permitted = lock_unpoisoned(caps).get(handle, Rights::SEND).is_ok();
+                if !permitted {
+                    newly_ready.push(GuestCqe::err(user_data, RING_EPERM));
+                    made_progress = true;
+                    continue;
+                }
+                match channel.try_send(payload, waiter.clone()) {
+                    Ok(()) => {
+                        newly_ready.push(GuestCqe::ok(user_data, 0));
+                        made_progress = true;
+                    }
+                    Err((ChannelError::Full, payload)) => {
+                        still_pending.push(PendingGuestSqe::IpcSend {
+                            user_data,
+                            handle,
+                            channel,
+                            payload,
+                        });
+                    }
+                    Err((ChannelError::Closed, _)) => {
+                        newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
+                        made_progress = true;
+                    }
+                    Err(_) => {
+                        newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
+                        made_progress = true;
+                    }
+                }
+            }
+            PendingGuestSqe::IpcRecv {
+                user_data,
+                handle,
+                channel,
+                ptr,
+                cap,
+            } => {
+                let permitted = lock_unpoisoned(caps).get(handle, Rights::RECV).is_ok();
+                if !permitted {
+                    newly_ready.push(GuestCqe::err(user_data, RING_EPERM));
+                    made_progress = true;
+                    continue;
+                }
+                match channel.try_recv_bounded(cap as usize, waiter.clone()) {
+                    Ok(msg) => {
+                        completed_recvs.push((user_data, ptr, msg));
+                        made_progress = true;
+                    }
+                    Err(ChannelError::BufferTooSmall(needed)) => {
+                        let cqe = if needed > i32::MAX as usize {
+                            GuestCqe::err(user_data, RING_EFAULT)
+                        } else {
+                            GuestCqe::new(user_data, RING_EBUFFER_TOO_SMALL, needed as u32)
+                        };
+                        newly_ready.push(cqe);
+                        made_progress = true;
+                    }
+                    Err(ChannelError::Empty) => {
+                        still_pending.push(PendingGuestSqe::IpcRecv {
+                            user_data,
+                            handle,
+                            channel,
+                            ptr,
+                            cap,
+                        });
+                    }
+                    Err(ChannelError::Closed) => {
+                        newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
+                        made_progress = true;
+                    }
+                    Err(_) => {
+                        newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
+                        made_progress = true;
+                    }
+                }
+            }
+            PendingGuestSqe::Timeout {
+                user_data,
+                deadline,
+                mut armed_cancel,
+            } => {
+                if now >= deadline {
+                    if let Some(cancel) = armed_cancel.take() {
+                        cancel_current_kernel_timer(&cancel);
+                    }
+                    newly_ready.push(GuestCqe::ok(user_data, 0));
+                    made_progress = true;
+                } else {
+                    if armed_cancel.is_none()
+                        && let Some((slot, shared)) = active_slot_shared
+                    {
+                        armed_cancel = Some(shared.arm_timer(deadline, slot));
+                    }
+                    still_pending.push(PendingGuestSqe::Timeout {
+                        user_data,
+                        deadline,
+                        armed_cancel,
+                    });
+                }
+            }
+            PendingGuestSqe::AsyncIo { .. } | PendingGuestSqe::BlockingIo { .. } => {
+                still_pending.push(op);
+            }
+        }
+    }
+
+    let mut rs = lock_unpoisoned(ring_state);
+    if rs.pending.is_empty() {
+        rs.pending = still_pending;
+    } else {
+        still_pending.append(&mut rs.pending);
+        rs.pending = still_pending;
+    }
+    rs.ready_cqes.extend(newly_ready);
+    if !rs.completed_io.is_empty() {
+        made_progress = true;
+    }
+    (completed_recvs, made_progress)
+}
+
+/// Reaps up to `cq_cap` ready CQEs into guest linear memory without heap
+/// allocation for the common `<= 64` completion batch.
+fn reap_ready_cqes(
+    caller: &mut HostCaller<'_>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    cq_ptr: u32,
+    cq_cap: usize,
+) -> Result<usize, ()> {
+    let mut stack_cqes = [0u8; 64 * std::mem::size_of::<GuestCqe>()];
+    let mut heap_cqes: Vec<u8> = Vec::new();
+    let count = {
+        let mut rs = lock_unpoisoned(ring_state);
+        let count = rs.ready_cqes.len().min(cq_cap);
+        if count <= 64 {
+            for i in 0..count {
+                let cqe = rs.ready_cqes.pop_front().expect("checked len");
+                let off = i * std::mem::size_of::<GuestCqe>();
+                stack_cqes[off..off + std::mem::size_of::<GuestCqe>()]
+                    .copy_from_slice(&cqe.to_le_bytes());
+            }
+        } else {
+            heap_cqes.reserve(count * std::mem::size_of::<GuestCqe>());
+            for _ in 0..count {
+                let cqe = rs.ready_cqes.pop_front().expect("checked len");
+                heap_cqes.extend_from_slice(&cqe.to_le_bytes());
+            }
+        }
+        count
+    };
+    if count > 0 {
+        let bytes = if count <= 64 {
+            &stack_cqes[..count * std::mem::size_of::<GuestCqe>()]
+        } else {
+            &heap_cqes
+        };
+        if caller.write_bytes(cq_ptr, bytes).is_err() {
+            return Err(());
+        }
+    }
+    Ok(count)
 }
 
 /// Registers the sole default-deny `"sho"` kernel capability ABI import:
@@ -162,19 +839,13 @@ pub(super) fn register_kernel_abi(
             let cq_cap = cq_cap_i as usize;
             let min_complete = min_complete_i as usize;
 
-            let sq_bytes_len = match sq_len.checked_mul(std::mem::size_of::<GuestSqe>()) {
-                Some(n) => n,
-                None => {
-                    rets[0] = Val::I32(RING_EFAULT);
-                    return Ok(());
-                }
+            let Some(sq_bytes_len) = sq_len.checked_mul(std::mem::size_of::<GuestSqe>()) else {
+                rets[0] = Val::I32(RING_EFAULT);
+                return Ok(());
             };
-            let cq_bytes_len = match cq_cap.checked_mul(std::mem::size_of::<GuestCqe>()) {
-                Some(n) => n,
-                None => {
-                    rets[0] = Val::I32(RING_EFAULT);
-                    return Ok(());
-                }
+            let Some(cq_bytes_len) = cq_cap.checked_mul(std::mem::size_of::<GuestCqe>()) else {
+                rets[0] = Val::I32(RING_EFAULT);
+                return Ok(());
             };
             if (sq_len > 0 && !validate_guest_range(caller, sq_ptr, sq_bytes_len))
                 || (cq_cap > 0 && !validate_guest_range(caller, cq_ptr, cq_bytes_len))
@@ -183,13 +854,12 @@ pub(super) fn register_kernel_abi(
                 return Ok(());
             }
 
-            // Cap unreaped CQEs before accepting new submissions so a guest calling
-            // `ring_enter(..., cq_cap=0, min_complete=0)` in a loop cannot OOM the host.
+            // Cap unreaped CQEs (including in-flight completed I/O) before accepting
+            // new submissions so a guest calling `ring_enter(..., cq_cap=0)` cannot OOM the host.
             if sq_len > 0 {
                 let rs = lock_unpoisoned(&ring_state);
-                if rs.ready_cqes.len().saturating_add(sq_len.saturating_mul(2))
-                    > MAX_READY_GUEST_CQES
-                {
+                let queued = rs.ready_cqes.len().saturating_add(rs.completed_io.len());
+                if queued.saturating_add(sq_len.saturating_mul(2)) > MAX_READY_GUEST_CQES {
                     rets[0] = Val::I32(RING_ELIMIT);
                     return Ok(());
                 }
@@ -240,689 +910,30 @@ pub(super) fn register_kernel_abi(
             };
 
             // 1. Process newly submitted SQEs immediately (arming unfinished ones persistently).
-            let sync_direct = sq_len == 1 && min_complete >= 1;
+            // Gate synchronous regular-file fast paths on no peer runnable domains so a
+            // blocking filesystem call never starves sibling domains.
+            let sync_direct = sq_len == 1 && min_complete >= 1 && !current_kernel_has_runnable();
             let mut submitted_uring_ops = false;
-            for &sqe in batch_slice {
+            for sqe in batch_slice {
                 if caller.is_cancelled() {
                     caller.mark_cancelled();
                     rets[0] = Val::I32(RING_ECLOSED);
                     return Ok(());
                 }
-                let flags_ok = sqe.flags == 0
-                    || (sqe.opcode == OP_MODULE_COMPILE
-                        && (sqe.flags & !MODULE_COMPILE_OPTIMIZE) == 0)
-                    || (sqe.opcode == OP_MODULE_INSTANTIATE
-                        && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
-                    || (sqe.opcode == OP_WASM_CTL
-                        && (WASM_CTL_MEM_NEW..=WASM_CTL_LOAD_PRECOMPILED).contains(&sqe.flags))
-                    || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
-                    || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
-                    || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
-                    || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0)
-                    || sqe.opcode == OP_NET_SOCKET
-                    || (sqe.opcode == OP_NET_ACCEPT && (sqe.flags & !NET_ACCEPT_MULTISHOT) == 0)
-                    || ((sqe.opcode == OP_NET_SEND || sqe.opcode == OP_NET_RECV)
-                        && (sqe.flags & !NET_MSG_ADDR) == 0)
-                    || (sqe.opcode == OP_NET_SHUTDOWN && sqe.flags <= NET_SHUT_RDWR)
-                    || (sqe.opcode == OP_NET_SOCKOPT
-                        && (NET_SOCKOPT_SET..=NET_SOCKOPT_PEER_ADDR).contains(&sqe.flags))
-                    || (sqe.opcode == OP_DNS_RESOLVE && sqe.flags <= NET_AF_INET6)
-                    || (sqe.opcode == OP_PROC_INFO
-                        && (PROC_INFO_ARGV..=PROC_INFO_STDIO).contains(&sqe.flags))
-                    || (sqe.opcode == OP_PROC_SPAWN && (sqe.flags & !PROC_SPAWN_ALL_FLAGS) == 0);
-                if !flags_ok {
-                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                        user_data: sqe.user_data,
-                        status: RING_EINVAL,
-                        aux: 0,
-                    });
-                    continue;
-                }
-                match sqe.opcode {
-                    OP_LOG => {
-                        let Ok(cqe) = handle_guest_log(caller, &caps, &logs, &sqe) else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_IPC_SEND => {
-                        let handle = CapHandle::from_raw(sqe.handle);
-                        let byte_len = sqe.len as usize;
-                        // Admission check BEFORE copying guest memory.
-                        let ch = {
-                            let table = lock_unpoisoned(&caps);
-                            match table.get(handle, Rights::SEND) {
-                                Ok(ep) if !ep.is_closed() => {
-                                    let ChannelTransport::InProcess(ch) = ep.transport();
-                                    Arc::clone(ch)
-                                }
-                                Ok(_) => {
-                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_ECLOSED,
-                                        aux: 0,
-                                    });
-                                    continue;
-                                }
-                                Err(_) => {
-                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_EPERM,
-                                        aux: 0,
-                                    });
-                                    continue;
-                                }
-                            }
-                        };
-                        if byte_len > ch.max_bytes()
-                            || !validate_guest_range(caller, sqe.ptr, byte_len)
-                        {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_EFAULT,
-                                aux: 0,
-                            });
-                            continue;
-                        }
-                        let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-                        if caller.consume_fuel(fuel_units).is_err() {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        }
-                        let Ok(payload) = caller.read_bytes(sqe.ptr, byte_len) else {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_EFAULT,
-                                aux: 0,
-                            });
-                            continue;
-                        };
-                        match ch.try_send(payload, None) {
-                            Ok(()) => {
-                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_OK,
-                                    aux: 0,
-                                });
-                            }
-                            Err((ChannelError::Full, payload)) => {
-                                let mut rs = lock_unpoisoned(&ring_state);
-                                if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
-                                    rs.ready_cqes.push_back(GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_ELIMIT,
-                                        aux: 0,
-                                    });
-                                } else {
-                                    rs.pending.push(PendingGuestSqe::IpcSend {
-                                        user_data: sqe.user_data,
-                                        handle,
-                                        channel: ch,
-                                        payload,
-                                    });
-                                }
-                            }
-                            Err((ChannelError::Closed, _)) => {
-                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_ECLOSED,
-                                    aux: 0,
-                                });
-                            }
-                            Err(_) => {
-                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_EFAULT,
-                                    aux: 0,
-                                });
-                            }
-                        }
-                    }
-                    OP_IPC_RECV => {
-                        let handle = CapHandle::from_raw(sqe.handle);
-                        let ch = {
-                            let table = lock_unpoisoned(&caps);
-                            match table.get(handle, Rights::RECV) {
-                                Ok(ep) if !ep.is_closed() => {
-                                    let ChannelTransport::InProcess(ch) = ep.transport();
-                                    Arc::clone(ch)
-                                }
-                                Ok(_) => {
-                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_ECLOSED,
-                                        aux: 0,
-                                    });
-                                    continue;
-                                }
-                                Err(_) => {
-                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_EPERM,
-                                        aux: 0,
-                                    });
-                                    continue;
-                                }
-                            }
-                        };
-                        if sqe.len > i32::MAX as u32
-                            || !validate_guest_range(caller, sqe.ptr, sqe.len as usize)
-                        {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_EFAULT,
-                                aux: 0,
-                            });
-                            continue;
-                        }
-                        match ch.try_recv_bounded(sqe.len as usize, None) {
-                            Ok(msg) => {
-                                let Ok(cqe) =
-                                    finish_guest_recv_copy(caller, sqe.user_data, sqe.ptr, msg)
-                                else {
-                                    rets[0] = Val::I32(RING_ECLOSED);
-                                    return Ok(());
-                                };
-                                lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                            }
-                            Err(ChannelError::BufferTooSmall(needed)) => {
-                                let cqe = if needed > i32::MAX as usize {
-                                    GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_EFAULT,
-                                        aux: 0,
-                                    }
-                                } else {
-                                    GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_EBUFFER_TOO_SMALL,
-                                        aux: needed as u32,
-                                    }
-                                };
-                                lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                            }
-                            Err(ChannelError::Empty) => {
-                                let mut rs = lock_unpoisoned(&ring_state);
-                                if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
-                                    rs.ready_cqes.push_back(GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_ELIMIT,
-                                        aux: 0,
-                                    });
-                                } else {
-                                    rs.pending.push(PendingGuestSqe::IpcRecv {
-                                        user_data: sqe.user_data,
-                                        handle,
-                                        channel: ch,
-                                        ptr: sqe.ptr,
-                                        cap: sqe.len,
-                                    });
-                                }
-                            }
-                            Err(ChannelError::Closed) => {
-                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_ECLOSED,
-                                    aux: 0,
-                                });
-                            }
-                            Err(_) => {
-                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_EFAULT,
-                                    aux: 0,
-                                });
-                            }
-                        }
-                    }
-                    OP_TIMEOUT => {
-                        if sqe.arg == 0 {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_OK,
-                                aux: 0,
-                            });
-                        } else {
-                            let mut rs = lock_unpoisoned(&ring_state);
-                            if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
-                                rs.ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_ELIMIT,
-                                    aux: 0,
-                                });
-                            } else {
-                                rs.pending.push(PendingGuestSqe::Timeout {
-                                    user_data: sqe.user_data,
-                                    deadline: Instant::now() + Duration::from_nanos(sqe.arg),
-                                    armed_in_kernel: false,
-                                });
-                            }
-                        }
-                    }
-                    OP_CANCEL => {
-                        let target = sqe.arg;
-                        let dom_id = current_domain_id();
-                        let mut cancel_io: Option<(usize, u64)> = None;
-                        {
-                            let mut rs = lock_unpoisoned(&ring_state);
-                            if let Some(pos) =
-                                rs.pending.iter().position(|p| p.user_data() == target)
-                            {
-                                let removed = rs.pending.remove(pos);
-                                match removed {
-                                    PendingGuestSqe::IpcSend { channel, .. }
-                                    | PendingGuestSqe::IpcRecv { channel, .. } => {
-                                        if let Some(id) = dom_id {
-                                            channel.remove_waiter(id);
-                                        }
-                                    }
-                                    PendingGuestSqe::Timeout { .. } => {}
-                                    PendingGuestSqe::AsyncIo {
-                                        io_id,
-                                        owner_worker,
-                                        cancelled,
-                                        ..
-                                    } => {
-                                        cancelled.store(true, Ordering::SeqCst);
-                                        cancel_io = Some((owner_worker, io_id));
-                                    }
-                                    PendingGuestSqe::BlockingIo { cancelled, .. } => {
-                                        cancelled.store(true, Ordering::SeqCst);
-                                    }
-                                }
-                                rs.ready_cqes.push_back(GuestCqe {
-                                    user_data: target,
-                                    status: RING_ECANCELED,
-                                    aux: 0,
-                                });
-                                rs.ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_OK,
-                                    aux: 0,
-                                });
-                            } else {
-                                rs.ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_ENOENT,
-                                    aux: 0,
-                                });
-                            }
-                        }
-                        if let Some((owner_worker, io_id)) = cancel_io {
-                            cancel_worker_io(owner_worker, io_id);
-                        }
-                    }
-                    OP_MODULE_COMPILE => {
-                        let cqe =
-                            match handle_guest_module_compile(caller, &caps, &dynamic_code, &sqe) {
-                                Ok(cqe) => cqe,
-                                Err(trap) => {
-                                    caller.set_pending_trap(trap.code());
-                                    rets[0] = Val::I32(RING_ECLOSED);
-                                    return Ok(());
-                                }
-                            };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_MODULE_INSTANTIATE => {
-                        let cqe = match handle_guest_module_instantiate(
-                            caller,
-                            &caps,
-                            &dynamic_code,
-                            &sqe,
-                        ) {
-                            Ok(cqe) => cqe,
-                            Err(trap) => {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                        };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_MODULE_UNLOAD => {
-                        let cqe =
-                            match handle_guest_module_unload(caller, &caps, &dynamic_code, &sqe) {
-                                Ok(cqe) => cqe,
-                                Err(trap) => {
-                                    caller.set_pending_trap(trap.code());
-                                    rets[0] = Val::I32(RING_ECLOSED);
-                                    return Ok(());
-                                }
-                            };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_MODULE_CALL => {
-                        let cqe = match handle_guest_module_call(caller, &caps, &dynamic_code, &sqe)
-                        {
-                            Ok(cqe) => cqe,
-                            Err(trap) => {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                        };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_WASM_CTL => {
-                        let cqe = match handle_guest_wasm_ctl(caller, &caps, &dynamic_code, &sqe) {
-                            Ok(cqe) => cqe,
-                            Err(trap) => {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                        };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_CLOCK_NOW => {
-                        let cqe = if sqe.len < 8 {
-                            GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_EINVAL,
-                                aux: 0,
-                            }
-                        } else if !validate_guest_range(caller, sqe.ptr, 8) {
-                            GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_EFAULT,
-                                aux: 0,
-                            }
-                        } else {
-                            let ms: i64 = match SystemTime::now().duration_since(UNIX_EPOCH) {
-                                Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
-                                Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
-                            };
-                            if caller.write_bytes(sqe.ptr, &ms.to_le_bytes()).is_ok() {
-                                GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_OK,
-                                    aux: 8,
-                                }
-                            } else {
-                                GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_EFAULT,
-                                    aux: 0,
-                                }
-                            }
-                        };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_RANDOM_BYTES => {
-                        let req_len = sqe.len as usize;
-                        let cqe = if !lock_unpoisoned(&caps).allows_random() {
-                            GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_EPERM,
-                                aux: 0,
-                            }
-                        } else if req_len == 0 || req_len > MAX_RANDOM_BYTES {
-                            GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_EINVAL,
-                                aux: 0,
-                            }
-                        } else if !validate_guest_range(caller, sqe.ptr, req_len) {
-                            GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_EFAULT,
-                                aux: 0,
-                            }
-                        } else {
-                            let fuel = 1u64.saturating_add(
-                                (req_len as u64).div_ceil(FUEL_BYTES_PER_UNIT as u64),
-                            );
-                            if let Err(trap) = caller.consume_fuel(fuel) {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                            let mut buf = vec![0u8; req_len];
-                            let mut filled = 0usize;
-                            let mut err_code: Option<i32> = None;
-                            while filled < req_len {
-                                // SAFETY: `buf[filled..req_len]` is valid writable memory.
-                                let n = unsafe {
-                                    libc::getrandom(
-                                        buf.as_mut_ptr().add(filled).cast::<libc::c_void>(),
-                                        req_len - filled,
-                                        0,
-                                    )
-                                };
-                                if n > 0 {
-                                    filled += n as usize;
-                                } else if n == 0 {
-                                    err_code = Some(libc::EIO);
-                                    break;
-                                } else {
-                                    // SAFETY: `__errno_location` returns thread-local errno pointer.
-                                    let err = unsafe { *libc::__errno_location() };
-                                    if err == libc::EINTR {
-                                        continue;
-                                    }
-                                    err_code = Some(err);
-                                    break;
-                                }
-                            }
-                            if let Some(errno) = err_code {
-                                os_errno_to_cqe(sqe.user_data, errno)
-                            } else if caller.write_bytes(sqe.ptr, &buf).is_ok() {
-                                GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_OK,
-                                    aux: req_len as u32,
-                                }
-                            } else {
-                                GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_EFAULT,
-                                    aux: 0,
-                                }
-                            }
-                        };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_IO_CLOSE => {
-                        if let Some(cqe) =
-                            handle_guest_io_close(&caps, &ring_state, &sqe, sync_direct)
-                        {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        } else {
-                            submitted_uring_ops = true;
-                        }
-                    }
-                    OP_FS_OPENAT => {
-                        match handle_guest_fs_openat(caller, &caps, &ring_state, &sqe, sync_direct)
-                        {
-                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                            Ok(None) => submitted_uring_ops = true,
-                            Err(trap) => {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                        }
-                    }
-                    OP_FS_READ => {
-                        match handle_guest_fs_read(caller, &caps, &ring_state, &sqe, sync_direct) {
-                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                            Ok(None) => submitted_uring_ops = true,
-                            Err(trap) => {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                        }
-                    }
-                    OP_FS_WRITE => {
-                        match handle_guest_fs_write(caller, &caps, &ring_state, &sqe, sync_direct) {
-                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                            Ok(None) => submitted_uring_ops = true,
-                            Err(trap) => {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                        }
-                    }
-                    OP_FS_STAT => match handle_guest_fs_stat(caller, &caps, &sqe) {
-                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                        Ok(None) => submitted_uring_ops = true,
-                        Err(trap) => {
-                            caller.set_pending_trap(trap.code());
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        }
-                    },
-                    OP_FS_READDIR => match handle_guest_fs_readdir(caller, &caps, &sqe) {
-                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                        Ok(None) => {}
-                        Err(trap) => {
-                            caller.set_pending_trap(trap.code());
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        }
-                    },
-                    OP_FS_MKDIR => match handle_guest_fs_mkdir(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                        Ok(None) => submitted_uring_ops = true,
-                        Err(trap) => {
-                            caller.set_pending_trap(trap.code());
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        }
-                    },
-                    OP_FS_RENAME => {
-                        match handle_guest_fs_rename(caller, &caps, &ring_state, &sqe) {
-                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                            Ok(None) => submitted_uring_ops = true,
-                            Err(trap) => {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                        }
-                    }
-                    OP_FS_UNLINK => {
-                        match handle_guest_fs_unlink(caller, &caps, &ring_state, &sqe, sync_direct)
-                        {
-                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                            Ok(None) => submitted_uring_ops = true,
-                            Err(trap) => {
-                                caller.set_pending_trap(trap.code());
-                                rets[0] = Val::I32(RING_ECLOSED);
-                                return Ok(());
-                            }
-                        }
-                    }
-                    OP_FS_FSYNC => {
-                        if let Some(cqe) = handle_guest_fs_fsync(&caps, &ring_state, &sqe) {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        } else {
-                            submitted_uring_ops = true;
-                        }
-                    }
-                    OP_NET_SOCKET => {
-                        if let Some(cqe) = handle_guest_net_socket(&caps, &ring_state, &sqe) {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        } else {
-                            submitted_uring_ops = true;
-                        }
-                    }
-                    OP_NET_BIND => {
-                        let cqe = handle_guest_net_bind(caller, &caps, &sqe);
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_NET_LISTEN => {
-                        let cqe = handle_guest_net_listen(&caps, &sqe);
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_NET_ACCEPT => {
-                        if let Some(cqe) = handle_guest_net_accept(caller, &caps, &ring_state, &sqe)
-                        {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        } else {
-                            submitted_uring_ops = true;
-                        }
-                    }
-                    OP_NET_CONNECT => {
-                        if let Some(cqe) =
-                            handle_guest_net_connect(caller, &caps, &ring_state, &sqe)
-                        {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        } else {
-                            submitted_uring_ops = true;
-                        }
-                    }
-                    OP_NET_SEND => match handle_guest_net_send(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                        Ok(None) => submitted_uring_ops = true,
-                        Err(trap) => {
-                            caller.set_pending_trap(trap.code());
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        }
-                    },
-                    OP_NET_RECV => {
-                        if let Some(cqe) = handle_guest_net_recv(caller, &caps, &ring_state, &sqe) {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        } else {
-                            submitted_uring_ops = true;
-                        }
-                    }
-                    OP_NET_SHUTDOWN => {
-                        if let Some(cqe) = handle_guest_net_shutdown(&caps, &ring_state, &sqe) {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        } else {
-                            submitted_uring_ops = true;
-                        }
-                    }
-                    OP_NET_SOCKOPT => {
-                        let cqe = handle_guest_net_sockopt(caller, &caps, &sqe);
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    OP_DNS_RESOLVE => {
-                        if let Some(cqe) =
-                            handle_guest_dns_resolve(caller, &caps, &ring_state, &sqe)
-                        {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        }
-                    }
-                    OP_PROC_INFO => match handle_guest_proc_info(caller, &caps, &sqe) {
-                        Ok(cqe) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                        Err(trap) => {
-                            caller.set_pending_trap(trap.code());
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        }
-                    },
-                    OP_PROC_SPAWN => match handle_guest_proc_spawn(caller, &caps, &sqe) {
-                        Ok(cqe) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
-                        Err(trap) => {
-                            caller.set_pending_trap(trap.code());
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        }
-                    },
-                    OP_PROC_WAIT => {
-                        if let Some(cqe) = handle_guest_proc_wait(&caps, &ring_state, &sqe) {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                        } else {
-                            submitted_uring_ops = true;
-                        }
-                    }
-                    OP_PROC_KILL => {
-                        let cqe = handle_guest_proc_kill(&caps, &sqe);
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
-                    }
-                    _ => {
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                            user_data: sqe.user_data,
-                            status: RING_EINVAL,
-                            aux: 0,
-                        });
+                match dispatch_guest_sqe(
+                    caller,
+                    &caps,
+                    &logs,
+                    &ring_state,
+                    &dynamic_code,
+                    sqe,
+                    sync_direct,
+                ) {
+                    Ok(submitted) => submitted_uring_ops |= submitted,
+                    Err(trap) => {
+                        caller.set_pending_trap(trap.code());
+                        rets[0] = Val::I32(RING_ECLOSED);
+                        return Ok(());
                     }
                 }
             }
@@ -939,7 +950,7 @@ pub(super) fn register_kernel_abi(
 
                 // Fast path: when blocking (`min_complete > 0`) on a solo worker with
                 // only worker-local `AsyncIo` pending, submit staged SQEs AND wait in a
-                // single `io_uring_enter(to_submit, 1, GETEVENTS)` with zero fiber switches!
+                // single `io_uring_enter(to_submit, 1, GETEVENTS)` with zero fiber switches.
                 let solo_waited = if min_complete > 0
                     && try_solo_wait_current_worker_io(&ring_state, min_complete)
                 {
@@ -949,8 +960,6 @@ pub(super) fn register_kernel_abi(
                     false
                 };
 
-                // Otherwise poll current worker `io_uring` once when new ops were submitted
-                // or when existing pending ops may have completions ready.
                 if !solo_waited
                     && (need_io_poll || !lock_unpoisoned(&ring_state).pending.is_empty())
                 {
@@ -958,110 +967,10 @@ pub(super) fn register_kernel_abi(
                     need_io_poll = false;
                 }
 
-                // Drain any completed async/blocking I/O into guest linear memory before deciding to block.
-                let drained_io: Vec<CompletedIo> = {
-                    let mut rs = lock_unpoisoned(&ring_state);
-                    if rs.completed_io.is_empty() {
-                        Vec::new()
-                    } else {
-                        rs.completed_io.drain(..).collect()
-                    }
-                };
-                if !drained_io.is_empty() {
-                    let mut new_cqes_stack = [GuestCqe::default(); 32];
-                    let mut new_cqes_len = 0usize;
-                    let mut new_cqes_heap: Vec<GuestCqe> = Vec::new();
-                    for item in drained_io {
-                        let cqe = match item {
-                            CompletedIo::Cqe(cqe) => cqe,
-                            CompletedIo::DirectCqe { cqe, fuel_bytes } => {
-                                if fuel_bytes > 0 {
-                                    let fuel_units =
-                                        fuel_bytes.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-                                    if let Err(trap) = caller.consume_fuel(fuel_units) {
-                                        caller.set_pending_trap(trap.code());
-                                        rets[0] = Val::I32(RING_ECLOSED);
-                                        return Ok(());
-                                    }
-                                }
-                                cqe
-                            }
-                            CompletedIo::CopyBytes {
-                                user_data,
-                                dst_ptr,
-                                data,
-                                status,
-                                aux,
-                                ..
-                            } => {
-                                let fuel_units =
-                                    data.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-                                if let Err(trap) = caller.consume_fuel(fuel_units) {
-                                    caller.set_pending_trap(trap.code());
-                                    rets[0] = Val::I32(RING_ECLOSED);
-                                    return Ok(());
-                                }
-                                if caller.write_bytes(dst_ptr, &data).is_err() {
-                                    GuestCqe {
-                                        user_data,
-                                        status: RING_EFAULT,
-                                        aux: 0,
-                                    }
-                                } else {
-                                    GuestCqe {
-                                        user_data,
-                                        status,
-                                        aux,
-                                    }
-                                }
-                            }
-                            CompletedIo::CopyTwo {
-                                user_data,
-                                first_ptr,
-                                first,
-                                second_ptr,
-                                second,
-                                status,
-                                aux,
-                                ..
-                            } => {
-                                let total = first.len().saturating_add(second.len());
-                                let fuel_units = total.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-                                if let Err(trap) = caller.consume_fuel(fuel_units) {
-                                    caller.set_pending_trap(trap.code());
-                                    rets[0] = Val::I32(RING_ECLOSED);
-                                    return Ok(());
-                                }
-                                if caller.write_bytes(first_ptr, &first).is_err()
-                                    || caller.write_bytes(second_ptr, &second).is_err()
-                                {
-                                    GuestCqe {
-                                        user_data,
-                                        status: RING_EFAULT,
-                                        aux: 0,
-                                    }
-                                } else {
-                                    GuestCqe {
-                                        user_data,
-                                        status,
-                                        aux,
-                                    }
-                                }
-                            }
-                        };
-                        if new_cqes_len < new_cqes_stack.len() {
-                            new_cqes_stack[new_cqes_len] = cqe;
-                            new_cqes_len += 1;
-                        } else {
-                            new_cqes_heap.push(cqe);
-                        }
-                    }
-                    let mut rs = lock_unpoisoned(&ring_state);
-                    rs.ready_cqes
-                        .extend(new_cqes_stack[..new_cqes_len].iter().copied());
-                    if !new_cqes_heap.is_empty() {
-                        rs.ready_cqes.extend(new_cqes_heap);
-                    }
+                if let Err(trap) = drain_completed_io(caller, &ring_state) {
+                    caller.set_pending_trap(trap.code());
+                    rets[0] = Val::I32(RING_ECLOSED);
+                    return Ok(());
                 }
 
                 let (need_block, has_non_io_pending, ready_ok_or_done) = {
@@ -1082,18 +991,13 @@ pub(super) fn register_kernel_abi(
                     (nb, non_io, done)
                 };
 
-                // Fast exit when no IPC/Timer pending ops need polling and we don't need to block.
                 if !has_non_io_pending && (!need_block || ready_ok_or_done) {
                     break;
                 }
-                // If we only have worker-local AsyncIo pending and still need more CQEs,
-                // loop straight back to the solo direct-wait fast path when eligible!
                 if !has_non_io_pending && solo_waited {
                     continue;
                 }
 
-                // If `min_complete == 0`, still do a single non-blocking poll of any
-                // previously armed persistent SQEs so ready completions surface immediately!
                 let (mut block_guard, waiter, active_slot_shared) = if need_block {
                     match prepare_block_waiter() {
                         BlockPrep::Ready(guard, wake, slot, shared) => {
@@ -1115,174 +1019,11 @@ pub(super) fn register_kernel_abi(
                     (None, None, None)
                 };
 
-                let mut completed_recvs: Vec<(u64, u32, Vec<u8>)> = Vec::new();
-                let mut made_progress = false;
-                let now = Instant::now();
-                {
-                    let mut rs = lock_unpoisoned(&ring_state);
-                    let pending = std::mem::take(&mut rs.pending);
-                    let mut still_pending = Vec::with_capacity(pending.len());
-                    for op in pending {
-                        match op {
-                            PendingGuestSqe::IpcSend {
-                                user_data,
-                                handle,
-                                channel,
-                                payload,
-                            } => {
-                                let permitted =
-                                    lock_unpoisoned(&caps).get(handle, Rights::SEND).is_ok();
-                                if !permitted {
-                                    rs.ready_cqes.push_back(GuestCqe {
-                                        user_data,
-                                        status: RING_EPERM,
-                                        aux: 0,
-                                    });
-                                    made_progress = true;
-                                    continue;
-                                }
-                                match channel.try_send(payload, waiter.clone()) {
-                                    Ok(()) => {
-                                        rs.ready_cqes.push_back(GuestCqe {
-                                            user_data,
-                                            status: RING_OK,
-                                            aux: 0,
-                                        });
-                                        made_progress = true;
-                                    }
-                                    Err((ChannelError::Full, payload)) => {
-                                        still_pending.push(PendingGuestSqe::IpcSend {
-                                            user_data,
-                                            handle,
-                                            channel,
-                                            payload,
-                                        });
-                                    }
-                                    Err((ChannelError::Closed, _)) => {
-                                        rs.ready_cqes.push_back(GuestCqe {
-                                            user_data,
-                                            status: RING_ECLOSED,
-                                            aux: 0,
-                                        });
-                                        made_progress = true;
-                                    }
-                                    Err(_) => {
-                                        rs.ready_cqes.push_back(GuestCqe {
-                                            user_data,
-                                            status: RING_EFAULT,
-                                            aux: 0,
-                                        });
-                                        made_progress = true;
-                                    }
-                                }
-                            }
-                            PendingGuestSqe::IpcRecv {
-                                user_data,
-                                handle,
-                                channel,
-                                ptr,
-                                cap,
-                            } => {
-                                let permitted =
-                                    lock_unpoisoned(&caps).get(handle, Rights::RECV).is_ok();
-                                if !permitted {
-                                    rs.ready_cqes.push_back(GuestCqe {
-                                        user_data,
-                                        status: RING_EPERM,
-                                        aux: 0,
-                                    });
-                                    made_progress = true;
-                                    continue;
-                                }
-                                match channel.try_recv_bounded(cap as usize, waiter.clone()) {
-                                    Ok(msg) => {
-                                        completed_recvs.push((user_data, ptr, msg));
-                                        made_progress = true;
-                                    }
-                                    Err(ChannelError::BufferTooSmall(needed)) => {
-                                        let cqe = if needed > i32::MAX as usize {
-                                            GuestCqe {
-                                                user_data,
-                                                status: RING_EFAULT,
-                                                aux: 0,
-                                            }
-                                        } else {
-                                            GuestCqe {
-                                                user_data,
-                                                status: RING_EBUFFER_TOO_SMALL,
-                                                aux: needed as u32,
-                                            }
-                                        };
-                                        rs.ready_cqes.push_back(cqe);
-                                        made_progress = true;
-                                    }
-                                    Err(ChannelError::Empty) => {
-                                        still_pending.push(PendingGuestSqe::IpcRecv {
-                                            user_data,
-                                            handle,
-                                            channel,
-                                            ptr,
-                                            cap,
-                                        });
-                                    }
-                                    Err(ChannelError::Closed) => {
-                                        rs.ready_cqes.push_back(GuestCqe {
-                                            user_data,
-                                            status: RING_ECLOSED,
-                                            aux: 0,
-                                        });
-                                        made_progress = true;
-                                    }
-                                    Err(_) => {
-                                        rs.ready_cqes.push_back(GuestCqe {
-                                            user_data,
-                                            status: RING_EFAULT,
-                                            aux: 0,
-                                        });
-                                        made_progress = true;
-                                    }
-                                }
-                            }
-                            PendingGuestSqe::Timeout {
-                                user_data,
-                                deadline,
-                                mut armed_in_kernel,
-                            } => {
-                                if now >= deadline {
-                                    rs.ready_cqes.push_back(GuestCqe {
-                                        user_data,
-                                        status: RING_OK,
-                                        aux: 0,
-                                    });
-                                    made_progress = true;
-                                } else {
-                                    if !armed_in_kernel
-                                        && let Some((slot, shared)) = &active_slot_shared
-                                    {
-                                        shared.arm_timer(deadline, slot);
-                                        armed_in_kernel = true;
-                                    }
-                                    still_pending.push(PendingGuestSqe::Timeout {
-                                        user_data,
-                                        deadline,
-                                        armed_in_kernel,
-                                    });
-                                }
-                            }
-                            PendingGuestSqe::AsyncIo { .. }
-                            | PendingGuestSqe::BlockingIo { .. } => {
-                                still_pending.push(op);
-                            }
-                        }
-                    }
-                    rs.pending = still_pending;
-                    if !rs.completed_io.is_empty() {
-                        made_progress = true;
-                    }
-                }
+                let (completed_recvs, made_progress) =
+                    poll_pending_non_io(&ring_state, &caps, waiter, active_slot_shared.as_ref());
 
                 // Finish recv copies AFTER dropping `block_guard` so `consume_fuel`
-                // never yields while `SchedState::Blocking` is active!
+                // never yields while `SchedState::Blocking` is active.
                 if !completed_recvs.is_empty() {
                     drop(block_guard.take());
                     for (user_data, ptr, msg) in completed_recvs {
@@ -1326,41 +1067,11 @@ pub(super) fn register_kernel_abi(
                 }
             }
 
-            // 3. Reap up to `cq_cap` ready CQEs into guest linear memory without heap
-            //    allocation for the common `<= 64` completion batch.
-            let mut stack_cqes = [0u8; 64 * std::mem::size_of::<GuestCqe>()];
-            let mut heap_cqes: Vec<u8> = Vec::new();
-            let count = {
-                let mut rs = lock_unpoisoned(&ring_state);
-                let count = rs.ready_cqes.len().min(cq_cap);
-                if count <= 64 {
-                    for i in 0..count {
-                        let cqe = rs.ready_cqes.pop_front().expect("checked len");
-                        let off = i * std::mem::size_of::<GuestCqe>();
-                        stack_cqes[off..off + std::mem::size_of::<GuestCqe>()]
-                            .copy_from_slice(&cqe.to_le_bytes());
-                    }
-                } else {
-                    heap_cqes.reserve(count * std::mem::size_of::<GuestCqe>());
-                    for _ in 0..count {
-                        let cqe = rs.ready_cqes.pop_front().expect("checked len");
-                        heap_cqes.extend_from_slice(&cqe.to_le_bytes());
-                    }
-                }
-                count
-            };
-            if count > 0 {
-                let bytes = if count <= 64 {
-                    &stack_cqes[..count * std::mem::size_of::<GuestCqe>()]
-                } else {
-                    &heap_cqes
-                };
-                if caller.write_bytes(cq_ptr, bytes).is_err() {
-                    rets[0] = Val::I32(RING_EFAULT);
-                    return Ok(());
-                }
+            // 3. Reap up to `cq_cap` ready CQEs into guest linear memory.
+            match reap_ready_cqes(caller, &ring_state, cq_ptr, cq_cap) {
+                Ok(count) => rets[0] = Val::I32(count as i32),
+                Err(()) => rets[0] = Val::I32(RING_EFAULT),
             }
-            rets[0] = Val::I32(count as i32);
             Ok(())
         },
     );

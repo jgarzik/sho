@@ -1,301 +1,5 @@
 use super::*;
 
-/// Submits a Linux `io_uring` operation on the active worker thread's single-issuer
-/// ring, pinning `resources` (and optional buffer quota guard) until the final CQE is reaped.
-pub(super) fn submit_worker_io<F>(
-    ring_state: &Arc<Mutex<DomainRingState>>,
-    caps: &Arc<Mutex<CapTable>>,
-    user_data: u64,
-    target_handle: Option<CapHandle>,
-    buf_guard: Option<IoBufQuotaGuard>,
-    resources: IoOpResources,
-    mut push_fn: F,
-) -> Result<(), GuestCqe>
-where
-    F: FnMut(&mut IoUring, &mut IoOpResources, u64) -> Result<(), crate::uring::RingFull>,
-{
-    {
-        let rs = lock_unpoisoned(ring_state);
-        if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
-            return Err(GuestCqe {
-                user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
-        }
-    }
-    ACTIVE_FIBER.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(ctx) = borrow.as_ref() else {
-            return Err(GuestCqe {
-                user_data,
-                status: RING_ECLOSED,
-                aux: 0,
-            });
-        };
-        let io_id = ctx.shared.alloc_io_id();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let entry = InFlightIo {
-            domain_slot: Arc::downgrade(&ctx.slot),
-            ring_state: Arc::clone(ring_state),
-            caps: Arc::clone(caps),
-            user_data,
-            cancelled: Arc::clone(&cancelled),
-            buf_guard,
-            resources,
-        };
-        // SAFETY: `worker_io` is exclusively owned by the current worker OS thread
-        // while this fiber executes inside `ring_enter`.
-        let io_ctx = unsafe { &mut *ctx.worker_io };
-        let worker_id = io_ctx.worker_id;
-        // Insert into `in_flight` BEFORE pushing SQE so `entry.resources` heap pointers
-        // remain at their final location (only inner `Box`/`CString` pointers are passed).
-        io_ctx.in_flight.insert(io_id, entry);
-        let stored = io_ctx.in_flight.get_mut(&io_id).expect("just inserted");
-        let pushed = if push_fn(&mut io_ctx.ring, &mut stored.resources, io_id).is_ok() {
-            true
-        } else {
-            let _ = io_ctx.ring.submit();
-            let stored2 = io_ctx.in_flight.get_mut(&io_id).expect("still present");
-            push_fn(&mut io_ctx.ring, &mut stored2.resources, io_id).is_ok()
-        };
-        if !pushed {
-            let _ = io_ctx.in_flight.remove(&io_id);
-            return Err(GuestCqe {
-                user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
-        }
-        lock_unpoisoned(ring_state)
-            .pending
-            .push(PendingGuestSqe::AsyncIo {
-                user_data,
-                io_id,
-                owner_worker: worker_id,
-                target_handle,
-                cancelled,
-            });
-        Ok(())
-    })
-}
-
-/// Flushes staged worker `io_uring` SQEs and reaps any ready CQEs into domain
-/// completion queues without blocking.
-pub(super) fn poll_current_worker_io() {
-    ACTIVE_FIBER.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(ctx) = borrow.as_ref() else {
-            return;
-        };
-        // SAFETY: `worker_io` is exclusively owned by this worker OS thread.
-        let io_ctx = unsafe { &mut *ctx.worker_io };
-        io_ctx.submit_and_poll(&ctx.shared);
-    });
-}
-
-/// Fast-path direct `io_uring_enter(to_submit, 1, GETEVENTS)` without fiber
-/// yield/resume when the current worker has no other runnable domains, no
-/// pending kernel timers, no pending cancels, and all of this domain's pending
-/// ops are `AsyncIo` owned by this worker.
-///
-/// Arms `WorkerQueue::arm_sleep` before entering `submit_and_wait(1)` so any
-/// concurrent `DomainHandle::cancel()`, `Kernel::spawn()`, or cross-worker
-/// wakeup breaks out immediately via `IORING_OP_MSG_RING`.
-pub(super) fn try_solo_wait_current_worker_io(
-    ring_state: &Arc<Mutex<DomainRingState>>,
-    min_complete: usize,
-) -> bool {
-    ACTIVE_FIBER.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(ctx) = borrow.as_ref() else {
-            return false;
-        };
-        // SAFETY: `worker_io` is exclusively owned by this worker OS thread.
-        let io_ctx = unsafe { &mut *ctx.worker_io };
-        let worker_id = io_ctx.worker_id;
-        if ctx.slot.cancelled.load(Ordering::SeqCst)
-            || ctx.shared.has_any_runnable()
-            || ctx.shared.has_pending_timers()
-            || !lock_unpoisoned(&ctx.shared.workers[worker_id].pending_cancels).is_empty()
-        {
-            return false;
-        }
-        let solo_eligible = {
-            let rs = lock_unpoisoned(ring_state);
-            rs.ready_cqes.len() < min_complete
-                && rs.completed_io.is_empty()
-                && !rs.pending.is_empty()
-                && rs.pending.iter().all(|op| {
-                    matches!(op, PendingGuestSqe::AsyncIo { owner_worker, .. } if *owner_worker == worker_id)
-                })
-        };
-        if !solo_eligible {
-            return false;
-        }
-        let sleep_guard = ctx.shared.workers[worker_id].arm_sleep(&mut io_ctx.sleep_epoch);
-        if ctx.slot.cancelled.load(Ordering::SeqCst)
-            || ctx.shared.has_any_runnable()
-            || ctx.shared.has_pending_timers()
-            || !lock_unpoisoned(&ctx.shared.workers[worker_id].pending_cancels).is_empty()
-        {
-            drop(sleep_guard);
-            return false;
-        }
-        if io_ctx.ring.has_cqe() {
-            drop(sleep_guard);
-            let _ = io_ctx.ring.submit();
-            io_ctx.drain_cqes(&ctx.shared);
-            return true;
-        }
-        let _ = io_ctx.ring.submit_and_wait(1);
-        drop(sleep_guard);
-        io_ctx.drain_cqes(&ctx.shared);
-        true
-    })
-}
-
-/// Cancels an in-flight `io_uring` op owned by `owner_worker` (directly if local,
-/// or via `pending_cancels` + `IORING_OP_MSG_RING` if owned by another worker).
-pub(super) fn cancel_worker_io(owner_worker: usize, io_id: u64) {
-    ACTIVE_FIBER.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(ctx) = borrow.as_ref() else {
-            return;
-        };
-        // SAFETY: `worker_io` is exclusively owned by this worker OS thread.
-        let io_ctx = unsafe { &mut *ctx.worker_io };
-        if io_ctx.worker_id == owner_worker {
-            if io_ctx.in_flight.contains_key(&io_id) {
-                if io_ctx
-                    .ring
-                    .push_async_cancel(io_id, WORKER_CANCEL_TAG)
-                    .is_err()
-                {
-                    let _ = io_ctx.ring.submit();
-                    if io_ctx
-                        .ring
-                        .push_async_cancel(io_id, WORKER_CANCEL_TAG)
-                        .is_err()
-                    {
-                        // SQ remained full even after flushing; re-queue on
-                        // `pending_cancels` so the next worker loop retries it.
-                        ctx.shared.request_io_cancel(owner_worker, io_id);
-                        return;
-                    }
-                }
-                let _ = io_ctx.ring.submit();
-            }
-        } else {
-            ctx.shared.request_io_cancel(owner_worker, io_id);
-        }
-    });
-}
-
-/// Submits a non-`io_uring` blocking libc/NSS operation to the dedicated lazy
-/// bounded helper pool (`Fs` for `getdents64`, `Dns` for `getaddrinfo`), enforcing
-/// a per-domain in-flight cap so one domain cannot stall peer domains.
-pub(super) fn submit_blocking_io<F>(
-    ring_state: &Arc<Mutex<DomainRingState>>,
-    kind: BlockingPoolKind,
-    user_data: u64,
-    target_handle: Option<CapHandle>,
-    work: F,
-) -> Result<(), GuestCqe>
-where
-    F: FnOnce() -> CompletedIo + Send + 'static,
-{
-    let blocking_guard = {
-        let rs = lock_unpoisoned(ring_state);
-        if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
-            return Err(GuestCqe {
-                user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
-        }
-        let Some(guard) = rs.reserve_blocking_op() else {
-            return Err(GuestCqe {
-                user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
-        };
-        guard
-    };
-    let (slot, shared) = ACTIVE_FIBER
-        .with(|cell| {
-            let borrow = cell.borrow();
-            let ctx = borrow.as_ref()?;
-            Some((Arc::clone(&ctx.slot), Arc::clone(&ctx.shared)))
-        })
-        .ok_or(GuestCqe {
-            user_data,
-            status: RING_ECLOSED,
-            aux: 0,
-        })?;
-
-    let cancelled = Arc::new(AtomicBool::new(false));
-    {
-        let mut rs = lock_unpoisoned(ring_state);
-        rs.pending.push(PendingGuestSqe::BlockingIo {
-            user_data,
-            target_handle,
-            cancelled: Arc::clone(&cancelled),
-        });
-    }
-    let rs_clone = Arc::clone(ring_state);
-    let slot_weak = Arc::downgrade(&slot);
-    let shared_clone = Arc::clone(&shared);
-    let cancel_clone = Arc::clone(&cancelled);
-    let submitted = shared.blocking_pool(kind).submit(Box::new(move || {
-        let _blocking_guard = blocking_guard;
-        if cancel_clone.load(Ordering::SeqCst) {
-            return;
-        }
-        let completed = work();
-        let delivered = {
-            let mut rs = lock_unpoisoned(&rs_clone);
-            if cancel_clone.load(Ordering::SeqCst) {
-                false
-            } else {
-                if let Some(pos) = rs.pending.iter().position(|p| {
-                    matches!(p, PendingGuestSqe::BlockingIo { cancelled: c, .. } if Arc::ptr_eq(c, &cancel_clone))
-                }) {
-                    rs.pending.remove(pos);
-                }
-                rs.completed_io.push_back(completed);
-                true
-            }
-        };
-        if delivered && let Some(s) = slot_weak.upgrade() {
-            shared_clone.wake_domain(&s);
-        }
-    }));
-    if submitted.is_err() {
-        let mut rs = lock_unpoisoned(ring_state);
-        if let Some(pos) = rs.pending.iter().position(|p| {
-            matches!(p, PendingGuestSqe::BlockingIo { cancelled: c, .. } if Arc::ptr_eq(c, &cancelled))
-        }) {
-            rs.pending.remove(pos);
-        }
-        return Err(GuestCqe {
-            user_data,
-            status: RING_ELIMIT,
-            aux: 0,
-        });
-    }
-    Ok(())
-}
-
-pub(super) fn read_guest_bytes_checked(
-    caller: &HostCaller<'_>,
-    ptr: u32,
-    len: usize,
-) -> Option<Vec<u8>> {
-    caller.read_bytes(ptr, len).ok()
-}
-
 pub(super) fn handle_guest_io_close(
     caps: &Arc<Mutex<CapTable>>,
     ring_state: &Arc<Mutex<DomainRingState>>,
@@ -386,12 +90,13 @@ pub(super) fn handle_guest_io_close(
         |ring, _, io_id| ring.push_close(close_raw_fd, io_id),
     ) {
         Ok(()) => None,
-        Err(cqe) => {
-            // Re-wrap and drop synchronously so the fd never leaks on ring full.
+        Err(_) => {
+            // Re-wrap and drop synchronously so the fd closes cleanly on ring full;
+            // the capability was already revoked and the OS descriptor is now closed.
             // SAFETY: `close_raw_fd` was just extracted and never submitted; `_fd_guard`
             // already dropped inside `submit_worker_io` on error.
             let _ = unsafe { OwnedFd::from_raw_fd(close_raw_fd) };
-            Some(cqe)
+            Some(GuestCqe::ok(sqe.user_data, 0))
         }
     }
 }
@@ -587,6 +292,10 @@ pub(super) fn handle_guest_fs_openat(
         }
     }
 
+    let fd_guard = match lock_unpoisoned(caps).reserve_fd_quota() {
+        Ok(g) => g,
+        Err(e) => return Ok(Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e)))),
+    };
     let how = Box::new(how_val);
     let resources = IoOpResources::OpenAt2 {
         _dir_fd: dir_fd,
@@ -594,6 +303,7 @@ pub(super) fn handle_guest_fs_openat(
         _how: how,
         child_rights,
         is_dir: want_dir,
+        fd_guard,
     };
     match submit_worker_io(
         ring_state,
@@ -692,9 +402,7 @@ pub(super) fn handle_guest_fs_read(
                 }
             };
             if rc < 0 {
-                let err = std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(libc::EIO);
+                let err = crate::io::last_errno();
                 if err == libc::EINTR {
                     continue;
                 }
@@ -805,9 +513,7 @@ pub(super) fn handle_guest_fs_write(
                 }
             };
             if rc < 0 {
-                let err = std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(libc::EIO);
+                let err = crate::io::last_errno();
                 if err == libc::EINTR {
                     continue;
                 }
@@ -863,18 +569,13 @@ pub(super) fn handle_guest_fs_stat(
             aux: 0,
         }));
     }
-    let mut desc = [0u8; 16];
-    if caller.read_bytes_into(sqe.ptr, &mut desc).is_err() {
-        return Ok(Some(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        }));
-    }
-    let path_ptr = u32::from_le_bytes(desc[0..4].try_into().unwrap());
-    let path_len = u32::from_le_bytes(desc[4..8].try_into().unwrap()) as usize;
-    let out_ptr = u32::from_le_bytes(desc[8..12].try_into().unwrap());
-    let out_len = u32::from_le_bytes(desc[12..16].try_into().unwrap()) as usize;
+    let Some([path_ptr, path_len_u32, out_ptr, out_len_u32]) =
+        read_guest_u32s::<4>(caller, sqe.ptr)
+    else {
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)));
+    };
+    let path_len = path_len_u32 as usize;
+    let out_len = out_len_u32 as usize;
     if out_len < FS_STAT_RECORD_SIZE {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
@@ -1001,10 +702,15 @@ pub(super) fn handle_guest_fs_readdir(
     if !validate_guest_range(caller, sqe.ptr, len) {
         return Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)));
     }
+    // Charge baseline fuel before scanning the directory so a 0-fuel domain
+    // cannot invoke `getdents64`, then charge proportional bytes afterward.
+    caller.consume_fuel(1)?;
     match read_dir_entries(dir_fd.as_raw_fd(), sqe.arg, len) {
         Ok((data, count)) => {
-            let fuel_units = data.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-            caller.consume_fuel(fuel_units)?;
+            let extra_fuel = data.len().div_ceil(FUEL_BYTES_PER_UNIT).saturating_sub(1) as u64;
+            if extra_fuel > 0 {
+                caller.consume_fuel(extra_fuel)?;
+            }
             let n = data.len() as i32;
             if caller.write_bytes(sqe.ptr, &data).is_err() {
                 Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)))
@@ -1094,17 +800,12 @@ pub(super) fn handle_guest_fs_rename(
             aux: 0,
         }));
     }
-    let Some(desc) = read_guest_bytes_checked(caller, sqe.ptr, 16) else {
-        return Ok(Some(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        }));
+    let Some([old_ptr, old_len_u32, new_ptr, new_len_u32]) = read_guest_u32s::<4>(caller, sqe.ptr)
+    else {
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)));
     };
-    let old_ptr = u32::from_le_bytes(desc[0..4].try_into().unwrap());
-    let old_len = u32::from_le_bytes(desc[4..8].try_into().unwrap()) as usize;
-    let new_ptr = u32::from_le_bytes(desc[8..12].try_into().unwrap());
-    let new_len = u32::from_le_bytes(desc[12..16].try_into().unwrap()) as usize;
+    let old_len = old_len_u32 as usize;
+    let new_len = new_len_u32 as usize;
     if old_len == 0 || old_len > MAX_FS_PATH_BYTES || new_len == 0 || new_len > MAX_FS_PATH_BYTES {
         return Ok(Some(os_errno_to_cqe(
             sqe.user_data,
@@ -1244,10 +945,7 @@ pub(super) fn handle_guest_fs_unlink(
         // SAFETY: `leaf` is a validated NUL-terminated CString relative to `target_fd`.
         let rc = unsafe { libc::unlinkat(target_fd, leaf.as_ptr(), unlink_flags as libc::c_int) };
         return Ok(Some(if rc < 0 {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            os_errno_to_cqe(sqe.user_data, err)
+            os_errno_to_cqe(sqe.user_data, crate::io::last_errno())
         } else {
             GuestCqe::ok(sqe.user_data, 0)
         }));

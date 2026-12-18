@@ -81,6 +81,10 @@ pub(super) fn handle_guest_net_socket(
             });
         }
     };
+    let fd_guard = match lock_unpoisoned(caps).reserve_fd_quota() {
+        Ok(g) => g,
+        Err(e) => return Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
+    };
     // Keep sockets blocking (`SOCK_CLOEXEC` only, no `SOCK_NONBLOCK`) so Linux
     // `io_uring` internally arms poll and completes `CONNECT`/`ACCEPT`/`SEND`/`RECV`
     // asynchronously instead of immediately returning `-EAGAIN`/`-EINPROGRESS`.
@@ -89,6 +93,7 @@ pub(super) fn handle_guest_net_socket(
         domain,
         sock_type,
         rights,
+        fd_guard,
     };
     submit_worker_io(
         ring_state,
@@ -182,9 +187,7 @@ pub(super) fn ensure_udp_bound_within_policy(
         }
     };
     if rc < 0 {
-        return Err(io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO));
+        return Err(crate::io::last_errno());
     }
     lock_unpoisoned(caps).mark_socket_bound(handle);
     Ok(())
@@ -251,19 +254,10 @@ pub(super) fn handle_guest_net_bind(
         )
     };
     if rc < 0 {
-        os_errno_to_cqe(
-            sqe.user_data,
-            io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO),
-        )
+        os_errno_to_cqe(sqe.user_data, crate::io::last_errno())
     } else {
         lock_unpoisoned(caps).mark_socket_bound(handle);
-        GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_OK,
-            aux: 0,
-        }
+        GuestCqe::ok(sqe.user_data, 0)
     }
 }
 
@@ -295,18 +289,9 @@ pub(super) fn handle_guest_net_listen(caps: &Arc<Mutex<CapTable>>, sqe: &GuestSq
     // SAFETY: Valid owned socket fd.
     let rc = unsafe { libc::listen(fd.as_raw_fd(), backlog) };
     if rc < 0 {
-        os_errno_to_cqe(
-            sqe.user_data,
-            io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO),
-        )
+        os_errno_to_cqe(sqe.user_data, crate::io::last_errno())
     } else {
-        GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_OK,
-            aux: 0,
-        }
+        GuestCqe::ok(sqe.user_data, 0)
     }
 }
 
@@ -367,6 +352,10 @@ pub(super) fn handle_guest_net_accept(
             aux: 0,
         });
     }
+    let fd_guard = match lock_unpoisoned(caps).reserve_fd_quota() {
+        Ok(g) => g,
+        Err(e) => return Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
+    };
     // SAFETY: `sockaddr_storage` is POD.
     let addr = Box::new(unsafe { std::mem::zeroed::<libc::sockaddr_storage>() });
     let addr_len = Box::new(std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t);
@@ -378,6 +367,7 @@ pub(super) fn handle_guest_net_accept(
         addr_len,
         dst_addr_ptr: sqe.ptr,
         dst_addr_cap: sqe.len,
+        fd_guard,
     };
     submit_worker_io(
         ring_state,
@@ -1167,9 +1157,8 @@ pub(super) fn handle_guest_dns_resolve(
     let user_data = sqe.user_data;
     let port = sqe.arg as u16;
     let family_hint = sqe.flags;
-    submit_blocking_io(
+    submit_blocking_dns_io(
         ring_state,
-        BlockingPoolKind::Dns,
         user_data,
         None,
         move || match resolve_dns_blocking(&host_str, port, family_hint, out_len) {

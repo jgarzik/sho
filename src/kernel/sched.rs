@@ -38,6 +38,8 @@ pub(super) struct DomainExec {
     pub(super) logs: Arc<Mutex<LogBuffer>>,
     pub(super) ring_state: Arc<Mutex<DomainRingState>>,
     pub(super) dynamic_code: Arc<Mutex<DomainDynamicCodeState>>,
+    /// Declared after `instance` so the `Arc<AtomicBool>` backing `instance`'s
+    /// raw cancellation flag pointer outlives `instance` during drop.
     pub(super) _cancelled: Arc<AtomicBool>,
 }
 
@@ -95,6 +97,7 @@ pub(super) struct TimerEntry {
     pub(super) deadline: Instant,
     pub(super) seq: u64,
     pub(super) slot: Weak<DomainSlot>,
+    pub(super) cancelled: Arc<AtomicBool>,
 }
 
 impl PartialEq for TimerEntry {
@@ -195,6 +198,7 @@ pub(super) struct KernelShared {
     pub(super) workers: Vec<WorkerQueue>,
     pub(super) live_domains: Mutex<HashMap<DomainId, Arc<DomainSlot>>>,
     pub(super) timers: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
+    pub(super) active_timers: AtomicUsize,
     pub(super) next_timer_seq: AtomicU64,
     pub(super) next_io_id: AtomicU64,
     pub(super) dns_blocking_pool: OnceLock<BlockingPool>,
@@ -215,12 +219,9 @@ impl KernelShared {
         }
     }
 
-    pub(super) fn blocking_pool(&self, kind: BlockingPoolKind) -> &BlockingPool {
-        match kind {
-            BlockingPoolKind::Dns => self
-                .dns_blocking_pool
-                .get_or_init(|| BlockingPool::new("sho-dns-helper", self.workers.len())),
-        }
+    pub(super) fn dns_blocking_pool(&self) -> &BlockingPool {
+        self.dns_blocking_pool
+            .get_or_init(|| BlockingPool::new("sho-dns-helper", self.workers.len()))
     }
 
     pub(super) fn wake_worker(&self, idx: usize) -> bool {
@@ -286,8 +287,10 @@ impl KernelShared {
         }
     }
 
-    pub(super) fn arm_timer(&self, deadline: Instant, slot: &Arc<DomainSlot>) {
+    pub(super) fn arm_timer(&self, deadline: Instant, slot: &Arc<DomainSlot>) -> Arc<AtomicBool> {
         let seq = self.next_timer_seq.fetch_add(1, Ordering::Relaxed);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.active_timers.fetch_add(1, Ordering::AcqRel);
         let became_earliest = {
             let mut heap = lock_unpoisoned(&self.timers);
             let prev_earliest = heap.peek().map(|r| r.0.deadline);
@@ -295,11 +298,21 @@ impl KernelShared {
                 deadline,
                 seq,
                 slot: Arc::downgrade(slot),
+                cancelled: Arc::clone(&cancelled),
             }));
             prev_earliest.is_none_or(|d| deadline < d)
         };
         if became_earliest {
             self.wake_any_sleeping_worker(slot.home_worker % self.workers.len());
+        }
+        cancelled
+    }
+
+    /// Marks an armed timer cancelled and decrements `active_timers` at most
+    /// once so cancelled timers immediately stop blocking solo-wait fast paths.
+    pub(super) fn cancel_timer(&self, cancelled: &AtomicBool) {
+        if !cancelled.swap(true, Ordering::AcqRel) {
+            self.active_timers.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -311,13 +324,18 @@ impl KernelShared {
                 let Some(top) = heap.peek() else {
                     break None;
                 };
-                if top.0.deadline <= now {
+                if top.0.cancelled.load(Ordering::Acquire) || top.0.slot.strong_count() == 0 {
                     let entry = heap.pop().expect("checked peek").0;
-                    if let Some(slot) = entry.slot.upgrade() {
-                        to_wake.push(slot);
+                    self.cancel_timer(&entry.cancelled);
+                } else if top.0.deadline <= now {
+                    let entry = heap.pop().expect("checked peek").0;
+                    let was_active = !entry.cancelled.swap(true, Ordering::AcqRel);
+                    if was_active {
+                        self.active_timers.fetch_sub(1, Ordering::AcqRel);
+                        if let Some(slot) = entry.slot.upgrade() {
+                            to_wake.push(slot);
+                        }
                     }
-                } else if top.0.slot.strong_count() == 0 {
-                    let _ = heap.pop();
                 } else {
                     break Some(top.0.deadline.saturating_duration_since(now));
                 }
@@ -381,7 +399,7 @@ impl KernelShared {
     }
 
     pub(super) fn has_pending_timers(&self) -> bool {
-        !lock_unpoisoned(&self.timers).is_empty()
+        self.active_timers.load(Ordering::Acquire) > 0
     }
 
     pub(super) fn has_live_domains(&self) -> bool {
@@ -504,6 +522,7 @@ impl Kernel {
             workers,
             live_domains: Mutex::new(HashMap::new()),
             timers: Mutex::new(BinaryHeap::new()),
+            active_timers: AtomicUsize::new(0),
             next_timer_seq: AtomicU64::new(1),
             next_io_id: AtomicU64::new(1),
             dns_blocking_pool: OnceLock::new(),
@@ -839,6 +858,7 @@ pub(super) fn run_domain_slice(
         .expect("runnable domain holds exec state");
     let exec_ptr = exec.as_ptr();
 
+    // SAFETY: Scheduler exclusively owns `started` while the fiber is suspended.
     let started = unsafe { (*exec_ptr).started };
     if !started && slot.cancelled.load(Ordering::SeqCst) {
         // SAFETY: Fiber never started; zero suspended references exist.

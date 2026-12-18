@@ -935,8 +935,11 @@ pub(crate) struct TrackedFd {
 }
 
 impl TrackedFd {
-    fn new(fd: OwnedFd, open_fds: Arc<AtomicUsize>) -> Self {
-        open_fds.fetch_add(1, Ordering::Relaxed);
+    fn from_reserved(fd: OwnedFd, guard: FdQuotaGuard) -> Self {
+        // SAFETY/RAII: Transfer the pre-reserved quota charge into `TrackedFd`
+        // without running `guard`'s `Drop` (which would decrement `open_fds`).
+        let open_fds = Arc::clone(&guard.open_fds);
+        std::mem::forget(guard);
         Self {
             fd: Some(fd),
             open_fds,
@@ -1247,11 +1250,35 @@ impl CapTable {
         self.stderr
     }
 
-    fn wrap_fd_or_return(&self, fd: OwnedFd) -> Result<Arc<TrackedFd>, (CapError, OwnedFd)> {
-        if self.open_fds.load(Ordering::Relaxed) >= self.max_open_fds {
-            return Err((CapError::FdLimitExceeded, fd));
+    /// Atomically reserves one descriptor slot against `max_open_fds` before
+    /// submitting an async OS-fd-creating operation (`openat2`, `socket`, `accept`).
+    pub(crate) fn reserve_fd_quota(&self) -> Result<FdQuotaGuard, CapError> {
+        let mut cur = self.open_fds.load(Ordering::Relaxed);
+        loop {
+            if cur >= self.max_open_fds {
+                return Err(CapError::FdLimitExceeded);
+            }
+            match self.open_fds.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(FdQuotaGuard {
+                        open_fds: Arc::clone(&self.open_fds),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
         }
-        Ok(Arc::new(TrackedFd::new(fd, Arc::clone(&self.open_fds))))
+    }
+
+    fn wrap_fd_or_return(&self, fd: OwnedFd) -> Result<Arc<TrackedFd>, (CapError, OwnedFd)> {
+        match self.reserve_fd_quota() {
+            Ok(guard) => Ok(Arc::new(TrackedFd::from_reserved(fd, guard))),
+            Err(err) => Err((err, fd)),
+        }
     }
 
     fn wrap_fd(&self, fd: OwnedFd) -> Result<Arc<TrackedFd>, CapError> {
@@ -1325,9 +1352,20 @@ impl CapTable {
 
     /// Inserts an already-open directory `OwnedFd` with `rights`.
     pub fn insert_dir_fd(&mut self, fd: OwnedFd, rights: Rights) -> Result<CapHandle, CapError> {
+        let guard = self.reserve_fd_quota()?;
+        self.insert_dir_fd_reserved(fd, rights, guard)
+    }
+
+    /// Inserts an already-open directory `OwnedFd` adopting a pre-reserved [`FdQuotaGuard`].
+    pub(crate) fn insert_dir_fd_reserved(
+        &mut self,
+        fd: OwnedFd,
+        rights: Rights,
+        guard: FdQuotaGuard,
+    ) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::FS_ALL);
         let is_host_root = sys_io::is_host_root_fd(fd.as_raw_fd());
-        let tracked = self.wrap_fd(fd)?;
+        let tracked = Arc::new(TrackedFd::from_reserved(fd, guard));
         self.insert_resource(
             CapResource::Dir {
                 fd: tracked,
@@ -1369,6 +1407,25 @@ impl CapTable {
     pub fn insert_file_fd(&mut self, fd: OwnedFd, rights: Rights) -> Result<CapHandle, CapError> {
         let is_reg = sys_io::fd_is_regular_file(fd.as_raw_fd());
         self.insert_file_fd_with_reg(fd, rights, is_reg)
+    }
+
+    /// Inserts an already-open file `OwnedFd` adopting a pre-reserved [`FdQuotaGuard`].
+    pub(crate) fn insert_file_fd_reserved(
+        &mut self,
+        fd: OwnedFd,
+        rights: Rights,
+        guard: FdQuotaGuard,
+    ) -> Result<CapHandle, CapError> {
+        let is_reg = sys_io::fd_is_regular_file(fd.as_raw_fd());
+        let masked = rights.intersection(Rights::FS_ALL);
+        let tracked = Arc::new(TrackedFd::from_reserved(fd, guard));
+        self.insert_resource(
+            CapResource::File {
+                fd: tracked,
+                is_reg,
+            },
+            masked,
+        )
     }
 
     /// Inserts an already-open file `OwnedFd` when `is_reg` (`S_ISREG`) was
@@ -1447,8 +1504,21 @@ impl CapTable {
         sock_type: i32,
         rights: Rights,
     ) -> Result<CapHandle, CapError> {
+        let guard = self.reserve_fd_quota()?;
+        self.insert_socket_fd_reserved(fd, domain, sock_type, rights, guard)
+    }
+
+    /// Inserts an already-open socket `OwnedFd` adopting a pre-reserved [`FdQuotaGuard`].
+    pub(crate) fn insert_socket_fd_reserved(
+        &mut self,
+        fd: OwnedFd,
+        domain: i32,
+        sock_type: i32,
+        rights: Rights,
+        guard: FdQuotaGuard,
+    ) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::NET_ALL);
-        let tracked = self.wrap_fd(fd)?;
+        let tracked = Arc::new(TrackedFd::from_reserved(fd, guard));
         self.insert_resource(
             CapResource::Socket {
                 fd: tracked,
