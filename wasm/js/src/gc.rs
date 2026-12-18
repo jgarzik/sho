@@ -99,12 +99,39 @@ pub struct ShapeProp {
     pub attrs: PropertyAttrs,
 }
 
+/// Minimum property count on a [`Shape`] before attaching an open-addressed
+/// hash index for O(1) lookup (`ShapeTable::lookup`).
+const SHAPE_HASH_THRESHOLD: usize = 8;
+
+/// Builds a compact power-of-2 open-addressed hash table mapping `SymId` ->
+/// index in `props` (`u16::MAX` = empty slot) for shapes with `>= 8` keys.
+fn build_shape_prop_index(props: &[ShapeProp]) -> Option<Box<[u16]>> {
+    let n = props.len();
+    if n < SHAPE_HASH_THRESHOLD || n >= u16::MAX as usize {
+        return None;
+    }
+    let cap = (n * 2).next_power_of_two().max(16);
+    let mask = cap - 1;
+    let mut table = vec![u16::MAX; cap].into_boxed_slice();
+    for (i, prop) in props.iter().enumerate() {
+        let mut idx = (prop.key.0.wrapping_mul(0x9E37_79B9) as usize) & mask;
+        while table[idx] != u16::MAX {
+            idx = (idx + 1) & mask;
+        }
+        table[idx] = i as u16;
+    }
+    Some(table)
+}
+
 /// Hidden class / object shape describing property insertion order, slot
 /// offsets, and descriptor attributes shared across structurally identical
 /// objects.
 #[derive(Clone, Debug)]
 pub struct Shape {
     pub props: Vec<ShapeProp>,
+    /// Optional open-addressed hash index into `props` for shapes with `>= 8`
+    /// properties, making [`ShapeTable::lookup`] O(1) across medium shapes.
+    prop_index: Option<Box<[u16]>>,
     pub next_slot: u32,
     /// Cached array-index key check: `0` = unchecked, `1` = none, `2` = has index keys.
     pub has_index_props: u8,
@@ -260,12 +287,14 @@ impl ShapeTable {
             shapes: vec![
                 Shape {
                     props: Vec::new(),
+                    prop_index: None,
                     next_slot: 0,
                     has_index_props: 1,
                     transitions: Vec::new(),
                 },
                 Shape {
                     props: Vec::new(),
+                    prop_index: None,
                     next_slot: 0,
                     has_index_props: 0,
                     transitions: Vec::new(),
@@ -287,11 +316,23 @@ impl ShapeTable {
 
     #[inline]
     pub fn lookup(&self, id: ShapeId, key: SymId) -> Option<ShapeProp> {
-        self.shapes[id.0 as usize]
-            .props
-            .iter()
-            .copied()
-            .find(|p| p.key == key)
+        let shape = &self.shapes[id.0 as usize];
+        if let Some(ref table) = shape.prop_index {
+            let mask = table.len() - 1;
+            let mut idx = (key.0.wrapping_mul(0x9E37_79B9) as usize) & mask;
+            loop {
+                let entry = table[idx];
+                if entry == u16::MAX {
+                    return None;
+                }
+                let prop = shape.props[entry as usize];
+                if prop.key == key {
+                    return Some(prop);
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        shape.props.iter().copied().find(|p| p.key == key)
     }
 
     /// Follows or creates a cached hidden-class transition adding `key` with `attrs`.
@@ -317,6 +358,7 @@ impl ShapeTable {
                     slot: 0,
                     attrs,
                 }],
+                prop_index: None,
                 next_slot: 1,
                 has_index_props: 0,
                 transitions: Vec::new(),
@@ -345,9 +387,11 @@ impl ShapeTable {
         let slot = self.shapes[from.0 as usize].next_slot;
         let mut props = self.shapes[from.0 as usize].props.clone();
         props.push(ShapeProp { key, slot, attrs });
+        let prop_index = build_shape_prop_index(&props);
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
+            prop_index,
             next_slot: slot + 1,
             has_index_props: 0,
             transitions: Vec::new(),
@@ -372,9 +416,11 @@ impl ShapeTable {
         let slot = self.shapes[from.0 as usize].next_slot;
         let mut props = self.shapes[from.0 as usize].props.clone();
         props.push(ShapeProp { key, slot, attrs });
+        let prop_index = build_shape_prop_index(&props);
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
+            prop_index,
             next_slot: slot + 1,
             has_index_props: 0,
             transitions: Vec::new(),
@@ -390,6 +436,7 @@ impl ShapeTable {
         new_attrs: PropertyAttrs,
     ) -> ShapeId {
         let mut props = self.shapes[from.0 as usize].props.clone();
+        let prop_index = self.shapes[from.0 as usize].prop_index.clone();
         let next_slot = self.shapes[from.0 as usize].next_slot;
         let has_index_props = self.shapes[from.0 as usize].has_index_props;
         if let Some(p) = props.iter_mut().find(|p| p.key == key) {
@@ -398,6 +445,7 @@ impl ShapeTable {
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
+            prop_index,
             next_slot,
             has_index_props,
             transitions: Vec::new(),
@@ -424,11 +472,13 @@ impl ShapeTable {
         if !changed {
             return from;
         }
+        let prop_index = cur.prop_index.clone();
         let next_slot = cur.next_slot;
         let has_index_props = cur.has_index_props;
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
+            prop_index,
             next_slot,
             has_index_props,
             transitions: Vec::new(),
@@ -2498,12 +2548,38 @@ pub const RT_OFF_FAST_MAP_PROTO: u32 = 44;
 /// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
 /// remain unmutated, else `FAST_BUILTIN_INVALID`.
 pub const RT_OFF_FAST_SET_PROTO: u32 = 48;
+/// Direct-indexed cell for top-level script lexical bindings (`let`/`const`/`class`).
+///
+/// `#[repr(C)]` 16-byte layout (`val` at +0, `flags` at +8) allows compiled JS
+/// functions to read and write global lexical bindings via direct linear-memory
+/// loads/stores instead of calling `js_rt_global_get`/`js_rt_global_set`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalLexCell {
+    pub val: JsValue,
+    /// `0` = undeclared, `1` = declared mutable `let`, `2` = declared `const`.
+    pub flags: u64,
+}
+
+pub const GLOBAL_LEX_UNDECLARED: u64 = 0;
+pub const GLOBAL_LEX_LET: u64 = 1;
+pub const GLOBAL_LEX_CONST: u64 = 2;
+pub const GLOBAL_LEX_CELL_STRIDE: u32 = 16;
+pub const GLOBAL_LEX_OFF_VAL: u32 = 0;
+pub const GLOBAL_LEX_OFF_FLAGS: u32 = 8;
+
 /// Holds `intrinsics.promise_proto.0` while `Promise`, `Promise.prototype`,
 /// and `Object.prototype` remain unmutated, else `FAST_BUILTIN_INVALID`.
 pub const RT_OFF_FAST_PROMISE_PROTO: u32 = 52;
-pub const RT_OFF_OBJECTS_PTR: u32 = 56;
-pub const RT_OFF_ENVS_PTR: u32 = 88;
-pub const RT_OFF_STRINGS_PTR: u32 = 120;
+/// Raw `wasm32` pointer to `Runtime::global_lex_cells.as_ptr()` (`0` while
+/// inside `vm.runInContext` so compiled fast paths fall back cleanly).
+pub const RT_OFF_GLOBAL_LEX_PTR: u32 = 56;
+/// Number of active cells in `Runtime::global_lex_cells` (`0` while inside
+/// `vm.runInContext`).
+pub const RT_OFF_GLOBAL_LEX_LEN: u32 = 60;
+pub const RT_OFF_OBJECTS_PTR: u32 = 64;
+pub const RT_OFF_ENVS_PTR: u32 = 96;
+pub const RT_OFF_STRINGS_PTR: u32 = 128;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;

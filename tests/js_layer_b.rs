@@ -389,3 +389,69 @@ fn dense_unboxed_numeric_arrays_transitions_and_edge_cases() {
         r#"{"i32Bounds":[0,1,-2147483648,2147483647,3],"f64Ok":[7,true,true,true,true,3.5,6],"holeCheck":[false,true,"hello"],"sparseOk":[true,false,true,10,30],"denseMap":[5,10],"filled":[9,9,0,9,9],"frozeThrew":true}"#
     );
 }
+
+#[test]
+fn global_lex_cells_and_medium_shape_hash_index() {
+    let replies = eval_batch(&[
+        // 1. Top-level let/const accessed across functions & scripts, plus TDZ & const errors.
+        r#"
+        const __gConst = { base: 100 };
+        let __gLet = 5;
+        function readBoth() { return __gConst.base + __gLet; }
+        function bumpLet(d) { __gLet = __gLet + d; return __gLet; }
+        function tryWriteConst() {
+            try { __gConst = 1; return "no-throw"; }
+            catch (e) { return e.name; }
+        }
+        JSON.stringify([readBoth(), bumpLet(7), readBoth(), tryWriteConst()])
+        "#,
+        // 2. Cross-script reads & writes hitting the same direct global lexical cells.
+        r#"
+        function crossReadWrite() {
+            __gLet = __gLet * 2;
+            return __gConst.base + __gLet;
+        }
+        JSON.stringify([crossReadWrite(), typeof __gLet, typeof __undeclared_var])
+        "#,
+        // 3. TDZ ReferenceError must still trigger when accessing an uninitialized global lexical.
+        r#"
+        (function() {
+            let tdzErr = "";
+            try {
+                eval("function f() { return __tdz_x; } f(); let __tdz_x = 1;");
+            } catch (e) {
+                tdzErr = e.name;
+            }
+            // 4. Medium shape-mode objects (24 keys, >= SHAPE_HASH_THRESHOLD=8 and < DICT_MODE_THRESHOLD=64)
+            //    including lookup, hit/miss, reconfigure, freeze, and delete.
+            const o = {};
+            for (let i = 0; i < 24; i++) {
+                o["k" + i] = i * 3;
+            }
+            let sum = 0;
+            for (let i = 0; i < 24; i++) {
+                sum += o["k" + i];
+            }
+            const miss = o.not_present === undefined;
+            Object.defineProperty(o, "k12", { value: 999, writable: false, enumerable: true, configurable: true });
+            const afterReconf = o.k12;
+            const frozen = Object.freeze({ ...o });
+            let frozenThrew = false;
+            try {
+                (function() { "use strict"; frozen.k15 = 1; })();
+            } catch (e) {
+                frozenThrew = e instanceof TypeError;
+            }
+            delete o.k5;
+            const afterDelete = [o.k5 === undefined, o.k6, o.k23];
+            return JSON.stringify({ tdzErr, sum, miss, afterReconf, frozenK15: frozen.k15, frozenThrew, afterDelete });
+        })()
+        "#,
+    ]);
+    assert_eq!(replies[0], r#"[105,12,112,"TypeError"]"#);
+    assert_eq!(replies[1], r#"[124,"number","undefined"]"#);
+    assert_eq!(
+        replies[2],
+        r#"{"tdzErr":"ReferenceError","sum":828,"miss":true,"afterReconf":999,"frozenK15":45,"frozenThrew":true,"afterDelete":[true,18,69]}"#
+    );
+}

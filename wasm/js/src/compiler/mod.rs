@@ -1461,6 +1461,22 @@ impl<'a> ModuleCompiler<'a> {
         }
     }
 
+    fn ensure_global_lex_cell(&mut self, sym: SymRef) -> Option<u32> {
+        if let (Some(rt), SymRef::Direct(sym_id)) = (self.rt.as_deref_mut(), sym) {
+            let idx = rt.ensure_global_lex_cell(crate::value::SymId(sym_id));
+            (idx < (1 << 24)).then_some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn lookup_global_lex_cell(&self, name: &str) -> Option<(SymRef, u32)> {
+        let rt = self.rt.as_deref()?;
+        let sym_id = rt.interner.lookup(name)?;
+        let idx = rt.lookup_global_lex_cell_idx(sym_id)?;
+        (idx < (1 << 24)).then_some((SymRef::Direct(sym_id.0), idx))
+    }
+
     fn intern_str_const(&mut self, s: &str) -> u32 {
         self.intern_js_str_const(&JsString::from_str_slice(s))
     }
@@ -2270,8 +2286,12 @@ enum VarStorage {
         slot: u32,
         is_const: bool,
     },
-    /// Top-level script lexical binding (`Runtime::global_lex`).
-    GlobalLex { sym: SymRef, is_const: bool },
+    /// Top-level script lexical binding (`Runtime::global_lex_cells`).
+    GlobalLex {
+        sym: SymRef,
+        cell_idx: Option<u32>,
+        is_const: bool,
+    },
     /// Top-level script `var` / hoisted function on `globalThis`.
     GlobalVar { sym: SymRef },
     /// Live ES module import binding (`CompiledScript::import_cells[idx]`).
@@ -4045,7 +4065,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_check_throw();
                 }
             }
-            VarStorage::GlobalLex { sym, is_const } => {
+            VarStorage::GlobalLex { sym, is_const, .. } => {
                 let f = self.mc.import_fn("js_rt_global_lex_init", 4, false);
                 self.body.local_get(P_RT);
                 self.emit_sym_ref(sym);
@@ -4145,6 +4165,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_check_throw();
                     }
                 }
+                VarStorage::GlobalLex {
+                    sym,
+                    cell_idx: Some(idx),
+                    ..
+                } if !self.is_suspendable() => {
+                    let res_loc = self.alloc_i64_temp();
+                    self.emit_global_lex_get_val(sym, idx, res_loc);
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(res_loc);
+                    self.body.i64_store(3, dst_rel * 8);
+                    self.free_i64_temp(res_loc);
+                }
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_get", 3, true);
                     self.body.local_get(P_RT);
@@ -4181,6 +4213,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_abs_slot(dst_rel);
                 self.body.call(f);
                 self.emit_check_throw();
+            } else if !self.is_suspendable()
+                && let Some((lex_sym, idx)) = self.mc.lookup_global_lex_cell(name)
+            {
+                let res_loc = self.alloc_i64_temp();
+                self.emit_global_lex_get_val(lex_sym, idx, res_loc);
+                self.body.local_get(self.l_faddr);
+                self.body.local_get(res_loc);
+                self.body.i64_store(3, dst_rel * 8);
+                self.free_i64_temp(res_loc);
             } else {
                 let f = self.mc.import_fn("js_rt_global_get", 3, true);
                 self.body.local_get(P_RT);
@@ -4313,6 +4354,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_check_throw();
                     }
                 }
+                VarStorage::GlobalLex {
+                    sym,
+                    cell_idx: Some(idx),
+                    is_const: false,
+                } if !self.is_suspendable() => {
+                    let val_loc = self.alloc_i64_temp();
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_load(3, src_rel * 8);
+                    self.body.local_set(val_loc);
+                    self.emit_global_lex_set_val(sym, idx, val_loc);
+                    self.free_i64_temp(val_loc);
+                }
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_set", 4, true);
                     self.body.local_get(P_RT);
@@ -4340,6 +4393,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i32_const(i32::from(self.is_strict));
                 self.body.call(f);
                 self.emit_check_throw();
+            } else if !self.is_suspendable()
+                && let Some((lex_sym, idx)) = self.mc.lookup_global_lex_cell(name)
+            {
+                let val_loc = self.alloc_i64_temp();
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, src_rel * 8);
+                self.body.local_set(val_loc);
+                self.emit_global_lex_set_val(lex_sym, idx, val_loc);
+                self.free_i64_temp(val_loc);
             } else {
                 let f = self.mc.import_fn("js_rt_global_set", 4, true);
                 self.body.local_get(P_RT);
@@ -4651,6 +4713,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             if self.is_script {
                 let sym = self.mc.intern_sym(n);
+                let cell_idx = self.mc.ensure_global_lex_cell(sym);
                 let f = self.mc.import_fn("js_rt_global_lex_decl", 3, true);
                 self.body.local_get(P_RT);
                 self.emit_sym_ref(sym);
@@ -4661,6 +4724,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     n.clone(),
                     VarStorage::GlobalLex {
                         sym,
+                        cell_idx,
                         is_const: *is_const,
                     },
                 );

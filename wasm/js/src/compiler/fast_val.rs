@@ -536,8 +536,28 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.free_i64_temp(res_loc);
                             return Ok(());
                         }
+                        VarStorage::GlobalLex {
+                            sym,
+                            cell_idx: Some(idx),
+                            ..
+                        } => {
+                            let res_loc = self.alloc_i64_temp();
+                            self.emit_global_lex_get_val(sym, idx, res_loc);
+                            self.body.local_get(res_loc);
+                            self.free_i64_temp(res_loc);
+                            return Ok(());
+                        }
                         _ => {}
                     }
+                } else if !self.has_direct_eval
+                    && !self.is_direct_eval
+                    && let Some((lex_sym, idx)) = self.mc.lookup_global_lex_cell(name)
+                {
+                    let res_loc = self.alloc_i64_temp();
+                    self.emit_global_lex_get_val(lex_sym, idx, res_loc);
+                    self.body.local_get(res_loc);
+                    self.free_i64_temp(res_loc);
+                    return Ok(());
                 }
                 let mark = self.save_temps();
                 let tmp = self.alloc_slot();
@@ -1289,8 +1309,30 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.free_i64_temp(val_loc);
                             return Ok(());
                         }
+                        VarStorage::GlobalLex {
+                            sym,
+                            cell_idx: Some(idx),
+                            is_const: false,
+                        } => {
+                            let val_loc = self.alloc_i64_temp();
+                            self.compile_expr_i64(right)?;
+                            self.body.local_set(val_loc);
+                            self.emit_global_lex_set_val(sym, idx, val_loc);
+                            self.free_i64_temp(val_loc);
+                            return Ok(());
+                        }
                         _ => {}
                     }
+                } else if !self.has_direct_eval
+                    && !self.is_direct_eval
+                    && let Some((lex_sym, idx)) = self.mc.lookup_global_lex_cell(name)
+                {
+                    let val_loc = self.alloc_i64_temp();
+                    self.compile_expr_i64(right)?;
+                    self.body.local_set(val_loc);
+                    self.emit_global_lex_set_val(lex_sym, idx, val_loc);
+                    self.free_i64_temp(val_loc);
+                    return Ok(());
                 }
             }
             Expr::Assign {
@@ -4537,6 +4579,109 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_abs_slot(obj_slot);
         self.emit_abs_slot(key_slot);
         self.emit_abs_slot(val_slot);
+        self.body.i32_const(i32::from(self.is_strict));
+        self.body.call(f);
+        self.emit_check_throw();
+        self.restore_temps(mark);
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+    }
+
+    /// Emits an inline read of a top-level global lexical cell (`Runtime::global_lex_cells`)
+    /// into `res_loc`, falling back to `js_rt_global_get` on TDZ (`V_EMPTY`),
+    /// undeclared cells, or `vm.runInContext` sandbox swaps (`global_lex_len == 0`).
+    pub(super) fn emit_global_lex_get_val(&mut self, sym: SymRef, cell_idx: u32, res_loc: u32) {
+        let f = self.mc.import_fn("js_rt_global_get", 3, true);
+        let byte_off = cell_idx * crate::gc::GLOBAL_LEX_CELL_STRIDE;
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.i32_const(cell_idx as i32);
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_LEN);
+        self.body.i32_lt_u();
+        self.body.if_void();
+
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_PTR);
+        self.body
+            .i64_load(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
+        self.body.local_tee(res_loc);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.br_if(1);
+
+        self.body.end();
+
+        let mark = self.save_temps();
+        let dst_slot = self.alloc_slot();
+        self.emit_ensure_lazy_frame();
+        self.body.local_get(P_RT);
+        self.emit_sym_ref(sym);
+        self.emit_abs_slot(dst_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, dst_slot * 8);
+        self.body.local_set(res_loc);
+        self.restore_temps(mark);
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+    }
+
+    /// Emits an inline write of `val_loc` into a mutable top-level global lexical
+    /// cell (`flags == GLOBAL_LEX_LET` and `val != V_EMPTY`), falling back to
+    /// `js_rt_global_set` on `const` TypeError, TDZ, undeclared cells, or
+    /// `vm.runInContext`.
+    pub(super) fn emit_global_lex_set_val(&mut self, sym: SymRef, cell_idx: u32, val_loc: u32) {
+        let f = self.mc.import_fn("js_rt_global_set", 4, true);
+        let byte_off = cell_idx * crate::gc::GLOBAL_LEX_CELL_STRIDE;
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.i32_const(cell_idx as i32);
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_LEN);
+        self.body.i32_lt_u();
+        self.body.if_void();
+
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_PTR);
+        self.body.local_tee(self.l_tmp_i32_a);
+        self.body
+            .i64_load(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body
+            .i32_load(2, byte_off + crate::gc::GLOBAL_LEX_OFF_FLAGS);
+        self.body.i32_const(crate::gc::GLOBAL_LEX_LET as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.if_void();
+
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(val_loc);
+        self.body
+            .i64_store(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
+        self.body.br(2);
+
+        self.body.end();
+        self.body.end();
+
+        let mark = self.save_temps();
+        let src_slot = self.alloc_slot();
+        self.emit_ensure_lazy_frame();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(val_loc);
+        self.body.i64_store(3, src_slot * 8);
+        self.body.local_get(P_RT);
+        self.emit_sym_ref(sym);
+        self.emit_abs_slot(src_slot);
         self.body.i32_const(i32::from(self.is_strict));
         self.body.call(f);
         self.emit_check_throw();

@@ -2767,18 +2767,77 @@ impl Runtime {
     // Global lexical bindings (`let` / `const`)
     // -----------------------------------------------------------------------
 
+    #[inline]
+    pub fn sync_global_lex_header(&mut self) {
+        if self.vm_active_lex.is_some() {
+            self.global_lex_ptr = 0;
+            self.global_lex_len = 0;
+        } else {
+            self.global_lex_ptr = self.global_lex_cells.as_ptr() as usize as u32;
+            self.global_lex_len = self.global_lex_cells.len() as u32;
+        }
+    }
+
+    /// Allocates or returns the stable direct cell index for a top-level
+    /// global lexical binding in the main realm. Newly reserved cells start
+    /// undeclared (`flags == GLOBAL_LEX_UNDECLARED`, `val == V_EMPTY`) until
+    /// `define_global_lex` runs.
+    pub fn ensure_global_lex_cell(&mut self, name: SymId) -> u32 {
+        if let Some(&idx) = self.global_lex_idx.get(&name) {
+            return idx;
+        }
+        let idx = self.global_lex_cells.len() as u32;
+        self.global_lex_cells.push(crate::gc::GlobalLexCell {
+            val: JsValue::EMPTY,
+            flags: crate::gc::GLOBAL_LEX_UNDECLARED,
+        });
+        self.global_lex_idx.insert(name, idx);
+        self.sync_global_lex_header();
+        idx
+    }
+
+    #[inline]
+    pub fn lookup_global_lex_cell_idx(&self, name: SymId) -> Option<u32> {
+        self.global_lex_idx.get(&name).copied()
+    }
+
+    #[inline]
+    pub fn get_global_lex_entry(&self, name: SymId) -> Option<(JsValue, bool)> {
+        if let Some(ref vm_lex) = self.vm_active_lex {
+            return vm_lex.get(&name).copied();
+        }
+        let &idx = self.global_lex_idx.get(&name)?;
+        let cell = self.global_lex_cells[idx as usize];
+        if cell.flags == crate::gc::GLOBAL_LEX_UNDECLARED {
+            return None;
+        }
+        Some((cell.val, cell.flags == crate::gc::GLOBAL_LEX_CONST))
+    }
+
     pub fn define_global_lex(&mut self, name: SymId, val: JsValue, is_const: bool) {
         if name == crate::intern::SYM_MATH {
             self.fast_math_valid = 0;
-            self.math_intact = false;
+            if self.vm_active_lex.is_none() {
+                self.math_intact = false;
+            }
         }
-        self.global_lex.insert(name, (val, is_const));
+        if let Some(ref mut vm_lex) = self.vm_active_lex {
+            vm_lex.insert(name, (val, is_const));
+            return;
+        }
+        let idx = self.ensure_global_lex_cell(name) as usize;
+        self.global_lex_cells[idx] = crate::gc::GlobalLexCell {
+            val,
+            flags: if is_const {
+                crate::gc::GLOBAL_LEX_CONST
+            } else {
+                crate::gc::GLOBAL_LEX_LET
+            },
+        };
     }
 
     pub fn get_global_binding(&mut self, name: SymId) -> JsResult<JsValue> {
-        if !self.global_lex.is_empty()
-            && let Some(&(val, _)) = self.global_lex.get(&name)
-        {
+        if let Some((val, _)) = self.get_global_lex_entry(name) {
             if val.is_empty() {
                 let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
@@ -2807,19 +2866,41 @@ impl Runtime {
     }
 
     pub fn set_global_binding(&mut self, name: SymId, val: JsValue, strict: bool) -> JsResult<()> {
-        if let Some(entry) = self.global_lex.get_mut(&name) {
-            if entry.0.is_empty() {
-                let s = self.interner.get(name).into_owned();
-                self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
-                return Err(JsThrow);
+        if let Some(ref mut vm_lex) = self.vm_active_lex {
+            if let Some(entry) = vm_lex.get_mut(&name) {
+                if entry.0.is_empty() {
+                    let s = self.interner.get(name).into_owned();
+                    self.throw_reference_error(&format!(
+                        "Cannot access '{s}' before initialization"
+                    ));
+                    return Err(JsThrow);
+                }
+                if entry.1 {
+                    let s = self.interner.get(name).into_owned();
+                    self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
+                    return Err(JsThrow);
+                }
+                entry.0 = val;
+                return Ok(());
             }
-            if entry.1 {
-                let s = self.interner.get(name).into_owned();
-                self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
-                return Err(JsThrow);
+        } else if let Some(&idx) = self.global_lex_idx.get(&name) {
+            let cell = &mut self.global_lex_cells[idx as usize];
+            if cell.flags != crate::gc::GLOBAL_LEX_UNDECLARED {
+                if cell.val.is_empty() {
+                    let s = self.interner.get(name).into_owned();
+                    self.throw_reference_error(&format!(
+                        "Cannot access '{s}' before initialization"
+                    ));
+                    return Err(JsThrow);
+                }
+                if cell.flags == crate::gc::GLOBAL_LEX_CONST {
+                    let s = self.interner.get(name).into_owned();
+                    self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
+                    return Err(JsThrow);
+                }
+                cell.val = val;
+                return Ok(());
             }
-            entry.0 = val;
-            return Ok(());
         }
         if strict && !self.has_property_sym(self.global_obj, name) {
             let s = self.interner.get(name).into_owned();

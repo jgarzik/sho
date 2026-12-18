@@ -630,10 +630,16 @@ pub struct Runtime {
     pub fast_set_proto: u32,
     /// Holds `intrinsics.promise_proto.0` while `Promise`, `Promise.prototype`,
     /// and `Object.prototype` remain unmutated, else `FAST_BUILTIN_INVALID`
-    /// (offset 52 = `RT_OFF_FAST_PROMISE_PROTO`, keeping `heap` 8-byte aligned at 56).
+    /// (offset 52 = `RT_OFF_FAST_PROMISE_PROTO`).
     pub fast_promise_proto: u32,
-    /// Kept at offset 56 (`RT_OFF_OBJECTS_PTR` = 56, `RT_OFF_ENVS_PTR` = 88,
-    /// `RT_OFF_STRINGS_PTR` = 120) so inline property ICs, array ops, `JsEnv`,
+    /// Raw `wasm32` pointer to `global_lex_cells.as_ptr()` (`0` during
+    /// `vm.runInContext`, offset 56 = `RT_OFF_GLOBAL_LEX_PTR`).
+    pub global_lex_ptr: u32,
+    /// Number of entries in `global_lex_cells` (`0` during `vm.runInContext`,
+    /// offset 60 = `RT_OFF_GLOBAL_LEX_LEN`, keeping `heap` 8-byte aligned at 64).
+    pub global_lex_len: u32,
+    /// Kept at offset 64 (`RT_OFF_OBJECTS_PTR` = 64, `RT_OFF_ENVS_PTR` = 96,
+    /// `RT_OFF_STRINGS_PTR` = 128) so inline property ICs, array ops, `JsEnv`,
     /// `String`, and `call_indirect` fast paths index GC arenas directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
@@ -649,9 +655,14 @@ pub struct Runtime {
     /// Global symbol registry (`Symbol.for` / `Symbol.keyFor`).
     pub symbol_registry: HashMap<String, u32>,
     pub symbol_registry_rev: HashMap<u32, String>,
-    /// Global lexical bindings (`let` / `const` / `class` declared at top-level
-    /// script scope, distinct from `var` properties on `globalThis`).
-    pub global_lex: HashMap<SymId, (JsValue, bool)>,
+    /// Direct-indexed cells for main-realm top-level script lexical bindings
+    /// (`let` / `const` / `class`), distinct from `var` properties on `globalThis`.
+    pub global_lex_cells: Vec<crate::gc::GlobalLexCell>,
+    /// Symbol -> cell index map into `global_lex_cells`.
+    pub global_lex_idx: HashMap<SymId, u32>,
+    /// Active sandbox lexical environment while executing inside `vm.runInContext`
+    /// (disables direct `global_lex_cells` fast paths until restored).
+    pub vm_active_lex: Option<HashMap<SymId, (JsValue, bool)>>,
     /// FIFO ECMAScript Promise microtask job queue.
     pub microtasks: VecDeque<Microtask>,
     /// Active macrotask timers scheduled by `setTimeout` / `setInterval` (GC-rooted).
@@ -795,7 +806,17 @@ const _: () = {
     assert!(
         offset_of!(Runtime, fast_promise_proto) == crate::gc::RT_OFF_FAST_PROMISE_PROTO as usize
     );
+    assert!(offset_of!(Runtime, global_lex_ptr) == crate::gc::RT_OFF_GLOBAL_LEX_PTR as usize);
+    assert!(offset_of!(Runtime, global_lex_len) == crate::gc::RT_OFF_GLOBAL_LEX_LEN as usize);
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
+    assert!(
+        std::mem::size_of::<crate::gc::GlobalLexCell>()
+            == crate::gc::GLOBAL_LEX_CELL_STRIDE as usize
+    );
+    assert!(offset_of!(crate::gc::GlobalLexCell, val) == crate::gc::GLOBAL_LEX_OFF_VAL as usize);
+    assert!(
+        offset_of!(crate::gc::GlobalLexCell, flags) == crate::gc::GLOBAL_LEX_OFF_FLAGS as usize
+    );
     assert!(std::mem::size_of::<FastIcEntry>() == crate::gc::FAST_IC_ENTRY_STRIDE as usize);
     assert!(std::mem::size_of::<FastIc>() == crate::gc::FAST_IC_STRIDE as usize);
     assert!(offset_of!(FastIcEntry, shape) == crate::gc::FAST_IC_OFF_SHAPE as usize);
@@ -1148,6 +1169,8 @@ impl Runtime {
             fast_map_proto: crate::gc::FAST_BUILTIN_INVALID,
             fast_set_proto: crate::gc::FAST_BUILTIN_INVALID,
             fast_promise_proto: crate::gc::FAST_BUILTIN_INVALID,
+            global_lex_ptr: 0,
+            global_lex_len: 0,
             heap,
             shapes,
             interner,
@@ -1158,7 +1181,9 @@ impl Runtime {
             symbol_descriptions,
             symbol_registry: HashMap::default(),
             symbol_registry_rev: HashMap::default(),
-            global_lex: HashMap::default(),
+            global_lex_cells: Vec::new(),
+            global_lex_idx: HashMap::default(),
+            vm_active_lex: None,
             microtasks: VecDeque::new(),
             timers: Vec::new(),
             next_timer_id: 1,
@@ -1594,7 +1619,12 @@ impl Runtime {
         extra_refs: &[GcRoot],
     ) -> usize {
         let mut roots = Vec::with_capacity(
-            self.shadow.sp() + self.global_lex.len() + extra_vals.len() + extra_refs.len() + 128,
+            self.shadow.sp()
+                + self.global_lex_cells.len()
+                + self.vm_active_lex.as_ref().map_or(0, HashMap::len)
+                + extra_vals.len()
+                + extra_refs.len()
+                + 128,
         );
         roots.push(GcRoot::Object(self.global_obj));
         self.intrinsics.trace_roots(&mut roots);
@@ -1606,9 +1636,16 @@ impl Runtime {
                 roots.push(r);
             }
         });
-        for &(v, _) in self.global_lex.values() {
-            if let Some(r) = v.as_gc_root() {
+        for cell in &self.global_lex_cells {
+            if let Some(r) = cell.val.as_gc_root() {
                 roots.push(r);
+            }
+        }
+        if let Some(ref vm_lex) = self.vm_active_lex {
+            for &(v, _) in vm_lex.values() {
+                if let Some(r) = v.as_gc_root() {
+                    roots.push(r);
+                }
             }
         }
         for script in self.scripts.iter().flatten() {

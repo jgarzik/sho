@@ -74,10 +74,14 @@ pub(super) fn b_vm_run_in_context(
         rt.root(JsValue::from_object(p))?;
     }
     let saved_lex_vals: Vec<JsValue> = rt
-        .global_lex
-        .values()
-        .filter_map(|&(v, _)| v.as_gc_root().map(|_| v))
-        .collect();
+        .vm_active_lex
+        .as_ref()
+        .map(|m| {
+            m.values()
+                .filter_map(|&(v, _)| v.as_gc_root().map(|_| v))
+                .collect()
+        })
+        .unwrap_or_default();
     for v in saved_lex_vals {
         rt.root(v)?;
     }
@@ -167,7 +171,7 @@ pub(super) fn b_vm_run_in_context(
         }
     }
 
-    let saved_lex = std::mem::take(&mut rt.global_lex);
+    let saved_lex = rt.vm_active_lex.take();
     let ctx_lex = rt
         .node
         .as_mut()
@@ -176,14 +180,16 @@ pub(super) fn b_vm_run_in_context(
 
     rt.set_object_proto(sandbox_ref, Some(bridge));
     rt.global_obj = sandbox_ref;
-    rt.global_lex = ctx_lex;
+    rt.vm_active_lex = Some(ctx_lex);
+    rt.sync_global_lex_header();
     let saved_fast_math = rt.fast_math_valid;
     rt.fast_math_valid = 0;
     let res = crate::compiler::eval_script_source(&mut rt, &src, false);
     if saved_fast_math != 0 && rt.math_intact {
         rt.fast_math_valid = 1;
     }
-    let updated_lex = std::mem::replace(&mut rt.global_lex, saved_lex);
+    let updated_lex = std::mem::replace(&mut rt.vm_active_lex, saved_lex).unwrap_or_default();
+    rt.sync_global_lex_header();
     rt.global_obj = saved_global;
     rt.set_object_proto(sandbox_ref, orig_proto);
     if let Some(node) = rt.node.as_mut() {
