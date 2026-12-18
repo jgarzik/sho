@@ -31,6 +31,7 @@ pub(crate) mod runtime;
 pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
+pub(crate) mod wx_arena;
 pub(crate) mod x64;
 
 pub use binary::{
@@ -74,6 +75,7 @@ pub use kernel::{
     WASM_CTL_OPTIMIZE_MODULE, WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW, WASM_CTL_TABLE_NEW,
     WASM_CTL_TABLE_SET, WASM_CTL_TABLE_SIZE,
 };
+pub use memory::{CodeArena, CodeOffset, MemoryError};
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
     HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, RawVal,
@@ -84,6 +86,10 @@ pub use types::{
     CanonArrayType, CanonCompositeType, CanonFieldType, CanonFuncType, CanonHeapType,
     CanonRecGroup, CanonRefType, CanonStorageType, CanonStructType, CanonSubType, CanonValType,
     CanonicalTypeEntry, CanonicalTypeId, CompositeKind, TypeRegistry, TypeRegistryError,
+};
+pub use wx_arena::{
+    WX_DEFAULT_MAX_RETAINED_FREE_SLABS, WX_DEFAULT_RECLAIM_BATCH_PAGES, WX_MAX_POOLED_BYTES,
+    WX_SLAB_BYTES, WxArenaConfig, WxArenaPool, WxArenaStats, WxPageState,
 };
 
 /// Reusable WebAssembly compilation engine holding decode and compile limits.
@@ -138,6 +144,18 @@ impl Engine {
         // SAFETY: Preconditions forwarded to `Module::from_static`.
         unsafe { Module::from_static(data) }
     }
+}
+
+/// Returns a diagnostic snapshot of the process-wide strict single-mapping W^X
+/// 2 MiB slab pool (fragmentation, VMA run count, syscall counters, quarantines).
+pub fn wx_arena_stats() -> WxArenaStats {
+    wx_arena::global_wx_pool().stats()
+}
+
+/// Reclaims all retired pages in the process-wide W^X slab pool via coalesced
+/// `mprotect(RW)` transitions and unmaps excess idle slabs.
+pub fn wx_arena_reclaim_retired() {
+    wx_arena::global_wx_pool().reclaim_retired();
 }
 
 /// Returns the crate version string.

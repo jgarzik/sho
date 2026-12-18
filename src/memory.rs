@@ -233,6 +233,42 @@ impl MmapRegion {
         Ok(())
     }
 
+    /// Updates page protections on a disjoint page range `[offset, offset + len)`
+    /// inside an immutable address-stable mapping (used by `WxSlab` under its
+    /// explicit page-state ownership protocol).
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive ownership of `[offset, offset + len)`
+    /// (no concurrent readers, writers, or executors on those pages) and that
+    /// `offset` and `len` are page-aligned.
+    pub(crate) unsafe fn protect_disjoint(
+        &self,
+        offset: usize,
+        len: usize,
+        prot: Prot,
+    ) -> Result<(), MemoryError> {
+        let end = offset.checked_add(len).ok_or(MemoryError::LimitExceeded)?;
+        if end > self.len {
+            return Err(MemoryError::LimitExceeded);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `[self.base + offset, self.base + end)` lies inside the mapping
+        // and caller guarantees exclusive ownership of those disjoint pages.
+        let rc = unsafe {
+            libc::mprotect(
+                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+                len,
+                prot.to_libc(),
+            )
+        };
+        if rc != 0 {
+            return Err(MemoryError::MprotectFailed(last_errno()));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn as_ptr(&self) -> *mut u8 {
         self.base.as_ptr()
@@ -286,6 +322,11 @@ impl Drop for MmapRegion {
 
 enum CodeBacking {
     Mmap(MmapRegion),
+    /// Page-aligned slice inside a 2 MiB strict single-mapping W^X slab.
+    Slab {
+        slice: Arc<crate::wx_arena::WxSlabSlice>,
+        offset: usize,
+    },
     /// Immutable executable machine code linked directly into an ELF `.text`
     /// section (zero `mmap`/`mprotect`, OS-shared across processes).
     Static(*const u8),
@@ -298,15 +339,29 @@ pub struct CodeArena {
     code_len: usize,
 }
 
-// SAFETY: Both `MmapRegion` (published `PROT_READ | PROT_EXEC`) and `Static`
-// (immutable `'static` ELF `.text`) are safe to move and execute concurrently
-// across threads.
+// SAFETY: `MmapRegion` (published `PROT_READ | PROT_EXEC`), `WxSlabSlice`
+// (strictly immutable `Executable` slab slice), and `Static` (`'static` ELF
+// `.text`) are safe to move and execute concurrently across threads.
 unsafe impl Send for CodeArena {}
 unsafe impl Sync for CodeArena {}
 
 impl CodeArena {
-    /// Copies `code` into a fresh anonymous mapping and switches it to `PROT_READ | PROT_EXEC`.
+    /// Publishes `code` into strict single-mapping W^X (`PROT_READ | PROT_EXEC`)
+    /// memory via the global 2 MiB slab pool (or a dedicated `mmap` for payloads
+    /// exceeding `WX_MAX_POOLED_BYTES`).
     pub fn publish(code: &[u8]) -> Result<Self, MemoryError> {
+        crate::wx_arena::global_wx_pool().publish(code)
+    }
+
+    /// Packs multiple related machine-code units into a single contiguous W^X
+    /// publication span with one `mprotect(RX)` transition.
+    pub fn publish_batch(units: &[&[u8]]) -> Result<Vec<Self>, MemoryError> {
+        crate::wx_arena::global_wx_pool().publish_batch(units)
+    }
+
+    /// Allocates a dedicated anonymous mapping for a single code payload and
+    /// switches it to `PROT_READ | PROT_EXEC` (used for oversized `> 1 MiB` units).
+    pub(crate) fn publish_dedicated(code: &[u8]) -> Result<Self, MemoryError> {
         let mapped_len = round_up_page(code.len().max(1))?;
         let mut region = MmapRegion::new(mapped_len, Prot::ReadWrite, MapKind::PrivateAnon)?;
 
@@ -314,6 +369,11 @@ impl CodeArena {
             // SAFETY: `region` was just mapped `Prot::ReadWrite` for `mapped_len >= code.len()`.
             let dst = unsafe { region.as_mut_slice(0, code.len()) };
             dst.copy_from_slice(code);
+        }
+        if mapped_len > code.len() {
+            // SAFETY: Trailing bytes in the freshly allocated RW page are padded with `int3`.
+            let pad = unsafe { region.as_mut_slice(code.len(), mapped_len - code.len()) };
+            pad.fill(0xcc);
         }
 
         // Enforce W^X: transition pages from RW to RX before exposing the arena.
@@ -324,6 +384,18 @@ impl CodeArena {
             backing: CodeBacking::Mmap(region),
             code_len: code.len(),
         })
+    }
+
+    #[inline]
+    pub(crate) fn from_slab_slice(
+        slice: Arc<crate::wx_arena::WxSlabSlice>,
+        offset: usize,
+        code_len: usize,
+    ) -> Self {
+        Self {
+            backing: CodeBacking::Slab { slice, offset },
+            code_len,
+        }
     }
 
     /// Wraps an already-mapped immutable `'static` executable `.text` range.
@@ -344,6 +416,10 @@ impl CodeArena {
     pub fn base(&self) -> *const u8 {
         match &self.backing {
             CodeBacking::Mmap(r) => r.as_ptr(),
+            CodeBacking::Slab { slice, offset } => {
+                // SAFETY: `offset` was validated inside `slice` at publication time.
+                unsafe { slice.base_ptr().add(*offset) }
+            }
             CodeBacking::Static(base) => *base,
         }
     }
