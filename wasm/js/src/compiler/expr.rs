@@ -2928,17 +2928,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i32_const(argc as i32);
                 self.emit_abs_slot(dst);
                 self.body.call(f);
+                self.emit_check_throw();
             }
-            InvokeKind::Call | InvokeKind::SuperCall => {
-                let name = if matches!(kind, InvokeKind::SuperCall) {
-                    "js_rt_super_call"
+            InvokeKind::SuperCall => {
+                self.emit_call_helper(
+                    "js_rt_super_call",
+                    callee_slot,
+                    this_slot,
+                    args_base,
+                    argc,
+                    dst,
+                );
+                self.emit_check_throw();
+            }
+            InvokeKind::Call => {
+                if !self.is_suspendable() {
+                    self.emit_call_fast(callee_slot, this_slot, args_base, argc, dst);
                 } else {
-                    "js_rt_call"
-                };
-                self.emit_call_helper(name, callee_slot, this_slot, args_base, argc, dst);
+                    self.emit_call_helper(
+                        "js_rt_call",
+                        callee_slot,
+                        this_slot,
+                        args_base,
+                        argc,
+                        dst,
+                    );
+                    self.emit_check_throw();
+                }
             }
         }
-        self.emit_check_throw();
         Ok(())
     }
 }

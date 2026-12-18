@@ -948,22 +948,74 @@ pub struct WasmExportFnData {
     pub sig: crate::wasm_api::WasmFuncSig,
 }
 
+/// Fixed-layout C-ABI payload for [`JsFunction::Compiled`], read directly by
+/// inline compiled JS-to-WASM `call_indirect` fast paths.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledFnData {
+    pub script_id: u32,
+    pub table_slot: u32,
+    /// Raw `GcRef.0` for captured lexical environment, or `u32::MAX` if `None`.
+    pub env_raw: u32,
+    pub arity: u32,
+    pub name: SymId,
+    pub flags: u8,
+}
+
+impl CompiledFnData {
+    pub const FLAG_STRICT: u8 = 1 << 0;
+    pub const FLAG_ARROW: u8 = 1 << 1;
+    pub const FLAG_GENERATOR: u8 = 1 << 2;
+    pub const FLAG_ASYNC: u8 = 1 << 3;
+    pub const FLAG_CONSTRUCTOR: u8 = 1 << 4;
+    pub const FLAG_HAS_DIRECT_EVAL: u8 = 1 << 5;
+    /// Bitmask of flags that disqualify a function from the inline `call_indirect` fast path.
+    pub const FLAG_SLOW_CALL_MASK: u8 =
+        Self::FLAG_GENERATOR | Self::FLAG_ASYNC | Self::FLAG_HAS_DIRECT_EVAL;
+
+    #[inline]
+    pub fn env(self) -> Option<GcRef> {
+        if self.env_raw == u32::MAX {
+            None
+        } else {
+            Some(GcRef(self.env_raw))
+        }
+    }
+
+    #[inline]
+    pub fn is_strict(self) -> bool {
+        (self.flags & Self::FLAG_STRICT) != 0
+    }
+
+    #[inline]
+    pub fn is_arrow(self) -> bool {
+        (self.flags & Self::FLAG_ARROW) != 0
+    }
+
+    #[inline]
+    pub fn is_generator(self) -> bool {
+        (self.flags & Self::FLAG_GENERATOR) != 0
+    }
+
+    #[inline]
+    pub fn is_async(self) -> bool {
+        (self.flags & Self::FLAG_ASYNC) != 0
+    }
+
+    #[inline]
+    pub fn is_constructor(self) -> bool {
+        (self.flags & Self::FLAG_CONSTRUCTOR) != 0
+    }
+}
+
 /// Callable function backing stored inside [`ObjectKind::Function`].
+/// `#[repr(C, u8)]` guarantees tag byte `0` for `Compiled` and payload at
+/// `align_of::<JsFunction>()`, enabling inline compiled JS `call_indirect`.
+#[repr(C, u8)]
 #[derive(Clone, Debug)]
 pub enum JsFunction {
     /// Compiled JS-to-WASM function registered in `__indirect_function_table`.
-    Compiled {
-        script_id: u32,
-        table_slot: u32,
-        arity: u32,
-        env: Option<GcRef>,
-        is_arrow: bool,
-        is_constructor: bool,
-        is_strict: bool,
-        is_generator: bool,
-        is_async: bool,
-        name: SymId,
-    },
+    Compiled(CompiledFnData) = 0,
     /// Built-in native runtime function.
     Native {
         func: NativeFn,
@@ -1681,7 +1733,7 @@ impl<'a> IntoIterator for &'a JsArray {
 pub enum ObjectKind {
     Ordinary = 0,
     Array(JsArray) = 1,
-    Function(JsFunction),
+    Function(JsFunction) = 2,
     Error {
         name: SymId,
     },
@@ -1743,11 +1795,15 @@ const _: () = {
 };
 
 /// Compile-time `wasm32` layout constants shared with compiled JS-to-WASM
-/// inline monomorphic property IC, dense array, and `Math` fast paths
-/// (verified below by `const assert!`).
+/// inline monomorphic property IC, dense array, `Math`, `JsEnv`, and
+/// `call_indirect` fast paths (verified below by `const assert!`).
 pub const RT_OFF_IC_TABLE_PTR: u32 = 12;
 pub const RT_OFF_FAST_MATH_VALID: u32 = 16;
-pub const RT_OFF_OBJECTS_PTR: u32 = 24;
+pub const RT_OFF_CALL_DEPTH: u32 = 20;
+pub const RT_OFF_FAST_CALL_DISABLED: u32 = 24;
+pub const RT_OFF_GLOBAL_OBJ: u32 = 28;
+pub const RT_OFF_OBJECTS_PTR: u32 = 32;
+pub const RT_OFF_ENVS_PTR: u32 = 64;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;
@@ -1756,8 +1812,17 @@ pub const OBJ_OFF_SLOTS_HEAP_PTR: u32 = 8;
 pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
 pub const OBJ_OFF_KIND_TAG: u32 = 64;
 pub const OBJ_KIND_ARRAY: u32 = 1;
+pub const OBJ_KIND_FUNCTION: u32 = 2;
 pub const OBJ_OFF_ARRAY_PTR: u32 = 72;
 pub const OBJ_OFF_ARRAY_LEN: u32 = 76;
+pub const OBJ_OFF_FUNC_TAG: u32 = 72;
+pub const FUNC_TAG_COMPILED: u32 = 0;
+pub const OBJ_OFF_FN_SCRIPT_ID: u32 = 80;
+pub const OBJ_OFF_FN_TABLE_SLOT: u32 = 84;
+pub const OBJ_OFF_FN_ENV_RAW: u32 = 88;
+pub const OBJ_OFF_FN_FLAGS: u32 = 100;
+pub const ENV_SLOT_SHIFT: u32 = 6; // 64-byte EnvArenaSlot stride
+pub const ENV_OFF_SLOTS_PTR: u32 = 0;
 
 /// Maximum own property slots stored inline inside [`JsObject`] without a
 /// separate heap allocation. Covers small object literals (`{ a, b, c }`,
@@ -2024,10 +2089,22 @@ const _: () = {
         offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, len)
             == OBJ_OFF_ARRAY_LEN as usize
     );
+    assert!(align_of::<JsFunction>() == 8);
+    assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_FUNC_TAG as usize);
+    let fn_base = offset_of!(JsObject, kind) + align_of::<ObjectKind>() + align_of::<JsFunction>();
+    assert!(fn_base + offset_of!(CompiledFnData, script_id) == OBJ_OFF_FN_SCRIPT_ID as usize);
+    assert!(fn_base + offset_of!(CompiledFnData, table_slot) == OBJ_OFF_FN_TABLE_SLOT as usize);
+    assert!(fn_base + offset_of!(CompiledFnData, env_raw) == OBJ_OFF_FN_ENV_RAW as usize);
+    assert!(fn_base + offset_of!(CompiledFnData, flags) == OBJ_OFF_FN_FLAGS as usize);
     assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));
     assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));
+    assert!(size_of::<JsEnv>() <= (1usize << ENV_SLOT_SHIFT));
+    assert!(size_of::<EnvArenaSlot>() == (1usize << ENV_SLOT_SHIFT));
+    assert!(offset_of!(JsEnv, slots) + offset_of!(JsArray, ptr) == ENV_OFF_SLOTS_PTR as usize);
     assert!(offset_of!(Heap, objects) == 0);
     assert!(offset_of!(ObjectArena, fast_ptr) == 0);
+    assert!(offset_of!(Heap, envs) == (RT_OFF_ENVS_PTR - RT_OFF_OBJECTS_PTR) as usize);
+    assert!(offset_of!(EnvArena, fast_ptr) == 0);
 };
 
 impl JsObject {
@@ -2174,12 +2251,151 @@ impl JsObject {
 
 /// GC-managed closure capture environment holding indexed lexical cells.
 /// `names` is populated only for scopes containing direct `eval(...)`.
+/// `#[repr(C)]` keeps `slots.ptr` at offset 0 (`ENV_OFF_SLOTS_PTR`) so compiled
+/// JS-to-WASM code inlines `hops == 0` closure reads/writes directly in memory.
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct JsEnv {
+    pub slots: JsArray,
     pub parent: Option<GcRef>,
-    pub slots: Vec<JsValue>,
     pub names: Vec<(SymId, bool)>,
     pub is_var_env: bool,
+    pub(crate) gc_live: bool,
+    pub(crate) gc_marked: bool,
+}
+
+impl JsEnv {
+    #[inline]
+    pub fn new(parent: Option<GcRef>, slots: Vec<JsValue>) -> Self {
+        Self {
+            slots: JsArray::from(slots),
+            parent,
+            names: Vec::new(),
+            is_var_env: false,
+            gc_live: false,
+            gc_marked: false,
+        }
+    }
+
+    #[inline]
+    fn dead_empty() -> Self {
+        Self {
+            slots: JsArray::new(),
+            parent: None,
+            names: Vec::new(),
+            is_var_env: false,
+            gc_live: false,
+            gc_marked: false,
+        }
+    }
+}
+
+/// 64-byte-aligned environment slot on `wasm32` so compiled JS-to-WASM inlines
+/// `envs_ptr + (id << 6)` directly in linear memory with zero helper calls.
+#[cfg_attr(target_arch = "wasm32", repr(C, align(64)))]
+#[cfg_attr(not(target_arch = "wasm32"), repr(C))]
+struct EnvArenaSlot {
+    val: JsEnv,
+}
+
+/// Dense `JsEnv` arena keeping `fast_ptr` at offset 0 for direct linear-memory
+/// closure reads/writes from compiled JS-to-WASM code.
+#[repr(C)]
+struct EnvArena {
+    fast_ptr: u32,
+    slots: Vec<EnvArenaSlot>,
+    free: Vec<u32>,
+    live_count: usize,
+}
+
+impl EnvArena {
+    fn with_capacity(cap: usize) -> Self {
+        let slots = Vec::with_capacity(cap);
+        let fast_ptr = slots.as_ptr() as usize as u32;
+        Self {
+            fast_ptr,
+            slots,
+            free: Vec::new(),
+            live_count: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc(&mut self, mut val: JsEnv) -> GcRef {
+        val.gc_live = true;
+        val.gc_marked = false;
+        self.live_count += 1;
+        if let Some(id) = self.free.pop() {
+            self.slots[id as usize].val = val;
+            GcRef(id)
+        } else {
+            let id = self.slots.len() as u32;
+            self.slots.push(EnvArenaSlot { val });
+            self.fast_ptr = self.slots.as_ptr() as usize as u32;
+            GcRef(id)
+        }
+    }
+
+    #[inline]
+    fn get(&self, r: GcRef) -> &JsEnv {
+        let env = &self.slots[r.0 as usize].val;
+        debug_assert!(env.gc_live, "dangling JsEnv GcRef");
+        env
+    }
+
+    #[inline]
+    fn get_mut(&mut self, r: GcRef) -> &mut JsEnv {
+        let env = &mut self.slots[r.0 as usize].val;
+        debug_assert!(env.gc_live, "dangling JsEnv GcRef");
+        env
+    }
+
+    #[inline]
+    fn get_opt(&self, r: GcRef) -> Option<&JsEnv> {
+        let env = &self.slots.get(r.0 as usize)?.val;
+        env.gc_live.then_some(env)
+    }
+
+    #[inline]
+    fn is_live(&self, r: GcRef) -> bool {
+        self.slots.get(r.0 as usize).is_some_and(|s| s.val.gc_live)
+    }
+
+    #[inline]
+    fn is_marked(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.val.gc_live && s.val.gc_marked)
+    }
+
+    #[inline]
+    fn mark(&mut self, r: GcRef) -> bool {
+        if let Some(slot) = self.slots.get_mut(r.0 as usize)
+            && slot.val.gc_live
+            && !slot.val.gc_marked
+        {
+            slot.val.gc_marked = true;
+            return true;
+        }
+        false
+    }
+
+    fn sweep(&mut self) -> usize {
+        let mut freed = 0usize;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.val.gc_live {
+                if slot.val.gc_marked {
+                    slot.val.gc_marked = false;
+                } else {
+                    slot.val = JsEnv::dead_empty();
+                    self.free.push(idx as u32);
+                    self.live_count -= 1;
+                    freed += 1;
+                }
+            }
+        }
+        freed
+    }
 }
 
 /// 128-byte-aligned object slot on `wasm32` so compiled JS-to-WASM inline ICs
@@ -2329,11 +2545,6 @@ impl<T> TypedArena<T> {
             .as_mut()
             .expect("dangling GcRef")
             .val
-    }
-
-    #[inline]
-    fn get_opt(&self, r: GcRef) -> Option<&T> {
-        self.slots.get(r.0 as usize)?.as_ref().map(|s| &s.val)
     }
 
     #[inline]
@@ -2491,8 +2702,8 @@ const GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
 #[repr(C)]
 pub struct Heap {
     objects: ObjectArena,
+    envs: EnvArena,
     strings: TypedArena<JsString>,
-    envs: TypedArena<JsEnv>,
     bigints: TypedArena<JsBigInt>,
     accessors: TypedArena<(JsValue, JsValue)>,
     gc_threshold: usize,
@@ -2531,8 +2742,8 @@ impl Heap {
     pub fn new() -> Self {
         Self {
             objects: ObjectArena::with_capacity(256),
+            envs: EnvArena::with_capacity(64),
             strings: TypedArena::with_capacity(128),
-            envs: TypedArena::with_capacity(64),
             bigints: TypedArena::with_capacity(16),
             accessors: TypedArena::with_capacity(32),
             gc_threshold: INITIAL_GC_THRESHOLD,
@@ -3082,8 +3293,8 @@ impl Heap {
                 continue;
             }
             match &slot.val.kind {
-                ObjectKind::Function(JsFunction::Compiled { script_id, .. }) => {
-                    out.push(*script_id);
+                ObjectKind::Function(JsFunction::Compiled(cf)) => {
+                    out.push(cf.script_id);
                 }
                 ObjectKind::Generator(g) if g.status != GenStatus::Completed => {
                     out.push(g.script_id);
@@ -3122,11 +3333,12 @@ fn trace_object_kind(
             }
         }
         ObjectKind::Function(func) => match func {
-            JsFunction::Compiled { env: Some(e), .. } => {
-                children.push(GcRoot::Env(*e));
+            JsFunction::Compiled(cf) => {
+                if let Some(e) = cf.env() {
+                    children.push(GcRoot::Env(e));
+                }
             }
-            JsFunction::Compiled { env: None, .. }
-            | JsFunction::Native { .. }
+            JsFunction::Native { .. }
             | JsFunction::HostExt { .. }
             | JsFunction::AsyncFromSyncContinuation { .. }
             | JsFunction::ParentRealmFn { .. } => {}

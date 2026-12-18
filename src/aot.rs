@@ -245,6 +245,7 @@ pub struct StaticFuncType {
 pub enum StaticImportDesc {
     Func(u32),
     Memory(MemType),
+    Table(TableType),
 }
 
 /// Static `.rodata` representation of a WebAssembly import.
@@ -463,6 +464,13 @@ fn fold_aot_module(validated: &ValidatedModule) -> Result<FoldedAotModule<'_>, A
                     imp.module.as_str(),
                     imp.name.as_str(),
                     StaticImportDesc::Memory(mt),
+                ));
+            }
+            ImportDesc::Table(tt) => {
+                static_imports.push((
+                    imp.module.as_str(),
+                    imp.name.as_str(),
+                    StaticImportDesc::Table(tt),
                 ));
             }
             _ => {
@@ -694,6 +702,17 @@ fn emit_metadata_tables(
                     src,
                     "    ::shoken::aot::StaticImport {{ module: {m:?}, name: {n:?}, desc: ::shoken::aot::StaticImportDesc::Memory(::shoken::binary::MemType {{ limits: ::shoken::binary::Limits {{ is_64: {}, min: {}u64, max: {:?} }} }}) }},",
                     mt.limits.is_64, mt.limits.min, mt.limits.max
+                )
+                .unwrap();
+            }
+            StaticImportDesc::Table(tt) => {
+                writeln!(
+                    src,
+                    "    ::shoken::aot::StaticImport {{ module: {m:?}, name: {n:?}, desc: ::shoken::aot::StaticImportDesc::Table(::shoken::binary::TableType {{ elem_type: {}, limits: ::shoken::binary::Limits {{ is_64: {}, min: {}u64, max: {:?} }} }}) }},",
+                    fmt_ref_type(tt.elem_type),
+                    tt.limits.is_64,
+                    tt.limits.min,
+                    tt.limits.max
                 )
                 .unwrap();
             }

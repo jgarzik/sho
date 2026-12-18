@@ -9,8 +9,8 @@
 
 use crate::ast::{AssignOp, AssignTarget, BinOp, CallArg, Expr, LogicOp, MemberProp, UnaryOp};
 use crate::value::{
-    JsValue, TAG_OBJECT, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL,
-    V_TAG_BASE,
+    JsValue, TAG_OBJECT, TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO,
+    V_NULL, V_TAG_BASE,
 };
 
 use super::capture::is_anonymous_fn_def;
@@ -76,15 +76,26 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Ident(name) => {
-                if let Some(VarStorage::Local {
-                    slot,
-                    wasm_local: Some(loc),
-                    tdz,
-                    ..
-                }) = self.resolve_var(name)
-                {
-                    self.emit_read_local_to_stack(name, slot, Some(loc), tdz);
-                    return Ok(());
+                if let Some(storage) = self.resolve_var(name) {
+                    match storage {
+                        VarStorage::Local {
+                            slot,
+                            wasm_local: Some(loc),
+                            tdz,
+                            ..
+                        } => {
+                            self.emit_read_local_to_stack(name, slot, Some(loc), tdz);
+                            return Ok(());
+                        }
+                        VarStorage::Env { env_idx, slot, .. } if self.env_hops(env_idx) == 0 => {
+                            let res_loc = self.alloc_i64_temp();
+                            self.emit_env_get_hop0_val(slot, res_loc);
+                            self.body.local_get(res_loc);
+                            self.free_i64_temp(res_loc);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                 }
                 let mark = self.save_temps();
                 let tmp = self.alloc_slot();
@@ -501,23 +512,39 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 left: AssignTarget::Ident(name),
                 right,
             } if !is_anonymous_fn_def(right) => {
-                if let Some(VarStorage::Local {
-                    slot,
-                    wasm_local: Some(loc),
-                    is_const: false,
-                    tdz,
-                }) = self.resolve_var(name)
-                {
-                    let val_loc = self.alloc_i64_temp();
-                    self.compile_expr_i64(right)?;
-                    self.body.local_set(val_loc);
-                    if tdz {
-                        self.emit_tdz_check_local(name, loc);
+                if let Some(storage) = self.resolve_var(name) {
+                    match storage {
+                        VarStorage::Local {
+                            slot,
+                            wasm_local: Some(loc),
+                            is_const: false,
+                            tdz,
+                        } => {
+                            let val_loc = self.alloc_i64_temp();
+                            self.compile_expr_i64(right)?;
+                            self.body.local_set(val_loc);
+                            if tdz {
+                                self.emit_tdz_check_local(name, loc);
+                            }
+                            self.body.local_get(val_loc);
+                            self.emit_write_local_from_stack(slot, Some(loc));
+                            self.free_i64_temp(val_loc);
+                            return Ok(());
+                        }
+                        VarStorage::Env {
+                            env_idx,
+                            slot,
+                            is_const: false,
+                        } if self.env_hops(env_idx) == 0 => {
+                            let val_loc = self.alloc_i64_temp();
+                            self.compile_expr_i64(right)?;
+                            self.body.local_set(val_loc);
+                            self.emit_env_set_hop0_val(slot, val_loc);
+                            self.free_i64_temp(val_loc);
+                            return Ok(());
+                        }
+                        _ => {}
                     }
-                    self.body.local_get(val_loc);
-                    self.emit_write_local_from_stack(slot, Some(loc));
-                    self.free_i64_temp(val_loc);
-                    return Ok(());
                 }
             }
             Expr::Assign {
@@ -526,35 +553,66 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 right,
             } => {
                 if let Some(bin_op) = compound_fast_binop(*op)
-                    && let Some(VarStorage::Local {
-                        slot,
-                        wasm_local: Some(loc),
-                        is_const: false,
-                        tdz,
-                    }) = self.resolve_var(name)
+                    && let Some(storage) = self.resolve_var(name)
                 {
-                    let mark = self.save_temps();
-                    let cur_val = self.alloc_i64_temp();
-                    let rhs_val = self.alloc_i64_temp();
-                    let res_loc = self.alloc_i64_temp();
-                    self.emit_read_local_to_stack(name, slot, Some(loc), tdz);
-                    self.body.local_set(cur_val);
-                    if !self.expr_cannot_gc(right) {
-                        let root = self.alloc_slot();
-                        self.body.local_get(self.l_faddr);
-                        self.body.local_get(cur_val);
-                        self.body.i64_store(3, root * 8);
+                    match storage {
+                        VarStorage::Local {
+                            slot,
+                            wasm_local: Some(loc),
+                            is_const: false,
+                            tdz,
+                        } => {
+                            let mark = self.save_temps();
+                            let cur_val = self.alloc_i64_temp();
+                            let rhs_val = self.alloc_i64_temp();
+                            let res_loc = self.alloc_i64_temp();
+                            self.emit_read_local_to_stack(name, slot, Some(loc), tdz);
+                            self.body.local_set(cur_val);
+                            if !self.expr_cannot_gc(right) {
+                                let root = self.alloc_slot();
+                                self.body.local_get(self.l_faddr);
+                                self.body.local_get(cur_val);
+                                self.body.i64_store(3, root * 8);
+                            }
+                            self.compile_expr_i64(right)?;
+                            self.body.local_set(rhs_val);
+                            self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
+                            self.body.local_get(res_loc);
+                            self.emit_write_local_from_stack(slot, Some(loc));
+                            self.free_i64_temp(res_loc);
+                            self.free_i64_temp(rhs_val);
+                            self.free_i64_temp(cur_val);
+                            self.restore_temps(mark);
+                            return Ok(());
+                        }
+                        VarStorage::Env {
+                            env_idx,
+                            slot,
+                            is_const: false,
+                        } if self.env_hops(env_idx) == 0 => {
+                            let mark = self.save_temps();
+                            let cur_val = self.alloc_i64_temp();
+                            let rhs_val = self.alloc_i64_temp();
+                            let res_loc = self.alloc_i64_temp();
+                            self.emit_env_get_hop0_val(slot, cur_val);
+                            if !self.expr_cannot_gc(right) {
+                                let root = self.alloc_slot();
+                                self.body.local_get(self.l_faddr);
+                                self.body.local_get(cur_val);
+                                self.body.i64_store(3, root * 8);
+                            }
+                            self.compile_expr_i64(right)?;
+                            self.body.local_set(rhs_val);
+                            self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
+                            self.emit_env_set_hop0_val(slot, res_loc);
+                            self.free_i64_temp(res_loc);
+                            self.free_i64_temp(rhs_val);
+                            self.free_i64_temp(cur_val);
+                            self.restore_temps(mark);
+                            return Ok(());
+                        }
+                        _ => {}
                     }
-                    self.compile_expr_i64(right)?;
-                    self.body.local_set(rhs_val);
-                    self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
-                    self.body.local_get(res_loc);
-                    self.emit_write_local_from_stack(slot, Some(loc));
-                    self.free_i64_temp(res_loc);
-                    self.free_i64_temp(rhs_val);
-                    self.free_i64_temp(cur_val);
-                    self.restore_temps(mark);
-                    return Ok(());
                 }
             }
             Expr::Assign {
@@ -677,6 +735,283 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.compile_expr(expr, tmp)?;
         self.restore_temps(mark);
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Inline `JsEnv` (hops == 0) and Same-Script `call_indirect` Fast Paths
+    // -----------------------------------------------------------------------
+
+    /// Inlines a `hops == 0` closure cell read (`envs[l_cur_env].slots[slot]`)
+    /// directly in linear memory, falling back to `js_rt_env_get` only on TDZ
+    /// (`V_EMPTY`) or null environment.
+    pub(super) fn emit_env_get_hop0_val(&mut self, slot: u32, res_loc: u32) {
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(-1);
+        self.body.i32_ne();
+        self.body.if_void();
+        // `env_ptr = *(u32*)(P_RT + RT_OFF_ENVS_PTR) + (l_cur_env << ENV_SLOT_SHIFT)`
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_ENVS_PTR);
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(crate::gc::ENV_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.i32_load(2, crate::gc::ENV_OFF_SLOTS_PTR);
+        self.body.i64_load(3, slot * 8);
+        self.body.local_tee(res_loc);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.br_if(1); // exits if (0), $done (1)!
+        self.body.end();
+
+        // Cold fallback (TDZ ReferenceError).
+        let mark = self.save_temps();
+        let dst_slot = self.alloc_slot();
+        let f = self.mc.import_fn("js_rt_env_get", 5, true);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(0);
+        self.body.i32_const(slot as i32);
+        self.emit_abs_slot(dst_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, dst_slot * 8);
+        self.body.local_set(res_loc);
+        self.restore_temps(mark);
+
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    /// Inlines a mutable `hops == 0` closure cell write (`envs[l_cur_env].slots[slot] = val`),
+    /// falling back to `js_rt_env_set` only on TDZ (`V_EMPTY`) or null environment.
+    pub(super) fn emit_env_set_hop0_val(&mut self, slot: u32, val_loc: u32) {
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(-1);
+        self.body.i32_ne();
+        self.body.if_void();
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_ENVS_PTR);
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(crate::gc::ENV_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.i32_load(2, crate::gc::ENV_OFF_SLOTS_PTR);
+        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.i64_load(3, slot * 8);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.if_void();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(val_loc);
+        self.body.i64_store(3, slot * 8);
+        self.body.br(2);
+        self.body.end();
+        self.body.end();
+
+        // Cold fallback (TDZ ReferenceError).
+        let mark = self.save_temps();
+        let src_slot = self.alloc_slot();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(val_loc);
+        self.body.i64_store(3, src_slot * 8);
+        let f = self.mc.import_fn_sig(
+            "js_rt_env_set",
+            &[
+                crate::wasm_emit::WasmType::I32,
+                crate::wasm_emit::WasmType::I32,
+                crate::wasm_emit::WasmType::I64,
+                crate::wasm_emit::WasmType::I32,
+                crate::wasm_emit::WasmType::I32,
+            ],
+            true,
+        );
+        let hops_slot = u64::from(slot) << 32;
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_cur_env);
+        self.body.i64_const(hops_slot as i64);
+        self.emit_abs_slot(src_slot);
+        self.body.i32_const(0);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.restore_temps(mark);
+
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    /// Emits an inline `call_indirect` fast path for same-script compiled JS
+    /// functions (zero `js_rt_call` ABI overhead), falling back to `js_rt_call`
+    /// while dynamic scripts await Tier-2 promotion, inside `new` constructors,
+    /// for cross-script/native/generator/async/direct-eval callees, or on
+    /// sloppy primitive `this` boxing.
+    pub(super) fn emit_call_fast(
+        &mut self,
+        callee_slot: u32,
+        this_slot: u32,
+        args_base: u32,
+        argc: u32,
+        dst: u32,
+    ) {
+        debug_assert!(
+            dst != callee_slot
+                && dst != this_slot
+                && (dst < args_base || dst >= args_base.wrapping_add(argc)),
+            "emit_call_fast requires dst not to alias callee, this, or args"
+        );
+        self.mc.wasm.enable_table_import();
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        // 1. Check `rt.fast_call_disabled == 0 && rt.call_depth < MAX_CALL_DEPTH && hi32(callee) == TAG_OBJECT`.
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_FAST_CALL_DISABLED);
+        self.body.i32_eqz();
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_CALL_DEPTH);
+        self.body.local_tee(self.l_tmp_i32_b);
+        self.body.i32_const(crate::runtime::MAX_CALL_DEPTH as i32);
+        self.body.i32_lt_u();
+        self.body.i32_and();
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, callee_slot * 8 + 4);
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + (lo32 << OBJ_SLOT_SHIFT)`.
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, callee_slot * 8);
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        // 3. Check `kind_tag == FUNCTION && func_tag == COMPILED && script_id == MY_SCRIPT && (flags & SLOW_CALL_MASK) == 0`.
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.i32_const(crate::gc::OBJ_KIND_FUNCTION as i32);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FUNC_TAG);
+        self.body.i32_eqz();
+        self.body.i32_and();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
+        self.body.i32_const(self.mc.script_id as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
+        self.body
+            .i32_const(crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK as i32);
+        self.body.i32_and();
+        self.body.i32_eqz();
+        self.body.i32_and();
+        // Also ensure sloppy non-arrow doesn't need primitive `this` boxing:
+        // allowed iff `(flags & (STRICT|ARROW)) != 0 || hi32(this) == TAG_OBJECT || (hi32(this) - TAG_UNDEFINED) <u 2`.
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
+        self.body.i32_const(
+            (crate::gc::CompiledFnData::FLAG_STRICT | crate::gc::CompiledFnData::FLAG_ARROW) as i32,
+        );
+        self.body.i32_and();
+        self.body.i32_const(0);
+        self.body.i32_ne();
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, this_slot * 8 + 4);
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.i32_or();
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, this_slot * 8 + 4);
+        self.body.i32_const(TAG_UNDEFINED as i32);
+        self.body.i32_sub();
+        self.body.i32_const(2);
+        self.body.i32_lt_u();
+        self.body.i32_or();
+        self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        // 4. For sloppy non-arrow with nullish `this`, box to `rt.global_obj`.
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
+        self.body.i32_const(
+            (crate::gc::CompiledFnData::FLAG_STRICT | crate::gc::CompiledFnData::FLAG_ARROW) as i32,
+        );
+        self.body.i32_and();
+        self.body.i32_eqz();
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, this_slot * 8 + 4);
+        self.body.i32_const(TAG_UNDEFINED as i32);
+        self.body.i32_sub();
+        self.body.i32_const(2);
+        self.body.i32_lt_u();
+        self.body.i32_and();
+        self.body.if_void();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_OBJ);
+        self.body.i64_extend_i32_u();
+        self.body.i64_const(((TAG_OBJECT as u64) << 32) as i64);
+        self.body.i64_or();
+        self.body.i64_store(3, this_slot * 8);
+        self.body.end();
+
+        // 5. Initialize `shadow[dst] = V_UNDEFINED` and bump `rt.call_depth`.
+        self.emit_store_undefined(dst);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_tmp_i32_b);
+        self.body.i32_const(1);
+        self.body.i32_add();
+        self.body.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
+
+        // 6. Direct `call_indirect` into `"env"."__indirect_function_table"`!
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(dst);
+        self.body.i64_extend_i32_u();
+        self.emit_abs_slot(this_slot);
+        self.body.i64_extend_i32_u();
+        self.body.i64_const(32);
+        self.body.i64_shl();
+        self.body.i64_or();
+        self.emit_abs_slot(args_base);
+        self.body.i32_const(argc as i32);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_TABLE_SLOT);
+        self.body.call_indirect(self.mc.js_fn_type, 0);
+
+        // 7. Restore `rt.call_depth = old_depth`, check throw, and exit `$done`.
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_tmp_i32_b);
+        self.body.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
+        self.emit_check_throw();
+        self.body.br(2);
+
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 8. Cold fallback: `js_rt_call`.
+        self.emit_call_helper("js_rt_call", callee_slot, this_slot, args_base, argc, dst);
+        self.emit_check_throw();
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
     }
 
     // -----------------------------------------------------------------------

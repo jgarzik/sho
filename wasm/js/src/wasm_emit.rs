@@ -105,6 +105,12 @@ impl FuncBody {
         push_uleb32(&mut self.code, func_idx);
     }
 
+    pub fn call_indirect(&mut self, type_idx: u32, table_idx: u32) {
+        self.op(0x11);
+        push_uleb32(&mut self.code, type_idx);
+        push_uleb32(&mut self.code, table_idx);
+    }
+
     pub fn select(&mut self) {
         self.op(0x1B);
     }
@@ -413,6 +419,7 @@ pub struct WasmModuleBuilder {
     types: Vec<FuncSig>,
     import_funcs: Vec<(String, u32)>, // (name, type_idx)
     defined_funcs: Vec<(String, u32, Option<FuncBody>)>, // (export_name, type_idx, body)
+    import_table: bool,
 }
 
 impl WasmModuleBuilder {
@@ -421,7 +428,14 @@ impl WasmModuleBuilder {
             types: Vec::new(),
             import_funcs: Vec::new(),
             defined_funcs: Vec::new(),
+            import_table: false,
         }
+    }
+
+    /// Requests importing `"env"."__indirect_function_table"` (table 0) so
+    /// compiled JS functions can emit inline `call_indirect` fast paths.
+    pub fn enable_table_import(&mut self) {
+        self.import_table = true;
     }
 
     pub fn intern_type(&mut self, sig: FuncSig) -> u32 {
@@ -475,15 +489,25 @@ impl WasmModuleBuilder {
         }
         push_section(&mut out, 1, &sec);
 
-        // Section 2: Import (memory + imported runtime helpers)
+        // Section 2: Import (memory + optional indirect table + imported runtime helpers)
         sec.clear();
-        push_uleb32(&mut sec, (1 + self.import_funcs.len()) as u32);
+        let extra_imports = 1 + usize::from(self.import_table);
+        push_uleb32(&mut sec, (extra_imports + self.import_funcs.len()) as u32);
         // Import `"env"."memory"` with min = 1 page, unbounded max (matches caller linear memory)
         push_str(&mut sec, "env");
         push_str(&mut sec, "memory");
         sec.push(0x02); // memory import
         sec.push(0x00); // flags: min only
         push_uleb32(&mut sec, 1);
+        if self.import_table {
+            // Import `"env"."__indirect_function_table"` with min = 0, unbounded max (funcref = 0x70)
+            push_str(&mut sec, "env");
+            push_str(&mut sec, "__indirect_function_table");
+            sec.push(0x01); // table import
+            sec.push(0x70); // funcref
+            sec.push(0x00); // flags: min only
+            push_uleb32(&mut sec, 0);
+        }
         for (name, type_idx) in &self.import_funcs {
             push_str(&mut sec, "env");
             push_str(&mut sec, name);

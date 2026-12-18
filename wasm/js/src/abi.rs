@@ -2653,23 +2653,16 @@ pub extern "C" fn js_rt_call(
         let callee = rt.shadow.get(callee_slot as usize);
         let this_arg = rt.shadow.get(this_slot as usize);
         if let Some(fn_ref) = callee.as_object_ref()
-            && let ObjectKind::Function(JsFunction::Compiled {
-                script_id,
-                table_slot,
-                env,
-                is_strict,
-                is_arrow,
-                is_generator: false,
-                is_async: false,
-                ..
-            }) = rt.heap.get_object(fn_ref).kind
+            && let ObjectKind::Function(JsFunction::Compiled(cf)) = rt.heap.get_object(fn_ref).kind
+            && !cf.is_generator()
+            && !cf.is_async()
         {
             return rt.call_compiled_from_shadow(
-                script_id,
-                table_slot,
-                env,
-                is_strict,
-                is_arrow,
+                cf.script_id,
+                cf.table_slot,
+                cf.env(),
+                cf.is_strict(),
+                cf.is_arrow(),
                 callee_slot,
                 this_slot,
                 this_arg,

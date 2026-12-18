@@ -2091,35 +2091,7 @@ pub(super) fn to_object_for_array_method(rt: &mut Runtime, val: JsValue) -> JsRe
         rt.throw_type_error("Cannot convert undefined or null to object");
         return Err(JsThrow);
     }
-    if val.is_object() {
-        return Ok(val);
-    }
-    let proto = if val.is_number() {
-        rt.intrinsics.number_proto
-    } else if val.is_string() {
-        rt.intrinsics.string_proto
-    } else if val.is_bool() {
-        rt.intrinsics.boolean_proto
-    } else if val.is_symbol() {
-        rt.intrinsics.symbol_proto
-    } else if val.is_bigint() {
-        rt.intrinsics.bigint_proto
-    } else {
-        rt.intrinsics.object_proto
-    };
-    let mut boxed = JsObject::new_ordinary(Some(proto));
-    boxed.kind = ObjectKind::BoxedPrimitive(val);
-    let obj_ref = rt.heap.alloc_object(boxed);
-    if let Some(s_ref) = val.as_string_ref() {
-        let u16_len = rt.heap.get_string(s_ref).utf16_len();
-        rt.define_own_data_property(
-            obj_ref,
-            SYM_LENGTH,
-            JsValue::from_number(u16_len as f64),
-            PropertyAttrs::CONST_HIDDEN,
-        );
-    }
-    Ok(JsValue::from_object(obj_ref))
+    Ok(rt.box_primitive_object(val))
 }
 
 pub(super) fn extract_array_elems(rt: &Runtime, val: JsValue) -> Vec<JsValue> {

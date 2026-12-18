@@ -2349,3 +2349,148 @@ console.log('T5C_FAST_VAL_OK');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5C_FAST_VAL_OK\n");
 }
+
+#[test]
+fn track5d_inline_call_indirect_and_env_invariants() {
+    let dir = TempDir::new("shojs_t5d");
+    let script = dir.path().join("t5d_call_env.js");
+    fs::write(
+        &script,
+        r#"
+const assert = require('node:assert');
+
+// 1. Self-recursion, mutual recursion, MAX_CALL_DEPTH RangeError, and depth recovery on throw.
+function fib(n) {
+  if (n <= 1) return n;
+  return fib(n - 1) + fib(n - 2);
+}
+assert.strictEqual(fib(16), 987);
+
+function isEven(n) { return n === 0 ? true : isOdd(n - 1); }
+function isOdd(n) { return n === 0 ? false : isEven(n - 1); }
+assert.strictEqual(isEven(40), true);
+assert.strictEqual(isOdd(41), true);
+
+function infinite(n) { return infinite(n + 1); }
+assert.throws(() => infinite(0), RangeError);
+// Depth counter must be completely restored after RangeError unwind.
+assert.strictEqual(fib(12), 144);
+
+function deepThrow(n) {
+  if (n === 0) throw new Error('boom_' + n);
+  return deepThrow(n - 1);
+}
+for (let i = 0; i < 200; i++) {
+  assert.throws(() => deepThrow(30), /boom_0/);
+}
+assert.strictEqual(fib(10), 55);
+
+// 2. Inline hops==0 JsEnv reads/writes, TDZ ReferenceError, and const TypeError.
+function makeCounter(start) {
+  let count = start;
+  const step = 3;
+  return {
+    inc() { count += step; return count; },
+    get() { return count; },
+    tryMutateConst() { step = 99; },
+  };
+}
+const c = makeCounter(10);
+assert.strictEqual(c.inc(), 13);
+assert.strictEqual(c.inc(), 16);
+assert.strictEqual(c.get(), 16);
+assert.throws(() => c.tryMutateConst(), TypeError);
+
+function tdzReadBeforeInit() {
+  const reader = () => captured;
+  assert.throws(() => reader(), ReferenceError);
+  let captured = 42;
+  return reader();
+}
+assert.strictEqual(tdzReadBeforeInit(), 42);
+
+function tdzWriteBeforeInit() {
+  const writer = (v) => { captured = v; };
+  assert.throws(() => writer(7), ReferenceError);
+  let captured = 1;
+  writer(99);
+  return captured;
+}
+assert.strictEqual(tdzWriteBeforeInit(), 99);
+
+// 3. Sloppy vs strict vs arrow `this` binding, including primitive `this` boxing.
+function sloppyThis() { return this; }
+function strictThis() { 'use strict'; return this; }
+const objThis = {
+  val: 7,
+  sloppy() { return this.val; },
+  strict() { 'use strict'; return this; },
+};
+assert.strictEqual(sloppyThis(), globalThis);
+assert.strictEqual(strictThis(), undefined);
+assert.strictEqual(objThis.sloppy(), 7);
+assert.strictEqual(objThis.strict(), objThis);
+const detachedSloppy = objThis.sloppy;
+globalThis.val = 123;
+assert.strictEqual(detachedSloppy(), 123);
+delete globalThis.val;
+
+Number.prototype.sloppySelf = function () { return [typeof this, this instanceof Number, this.valueOf()]; };
+Number.prototype.strictSelf = function () { 'use strict'; return [typeof this, this]; };
+assert.deepStrictEqual((42).sloppySelf(), ['object', true, 42]);
+assert.deepStrictEqual((42).strictSelf(), ['number', 42]);
+delete Number.prototype.sloppySelf;
+delete Number.prototype.strictSelf;
+
+// 4. `new.target` must NOT leak from `new Ctor()` into nested helper calls.
+function readNewTarget() { return new.target; }
+function CtorWithHelper() {
+  this.outer = new.target;
+  this.inner = readNewTarget();
+  const arrow = () => new.target;
+  this.arrow = arrow();
+}
+const inst = new CtorWithHelper();
+assert.strictEqual(inst.outer, CtorWithHelper);
+assert.strictEqual(inst.inner, undefined);
+assert.strictEqual(inst.arrow, CtorWithHelper);
+// After `new` returns, fast calls still see `undefined` for `new.target`.
+assert.strictEqual(readNewTarget(), undefined);
+
+// 5. Direct `eval("new.target")` inside compiled function (falls back via FLAG_HAS_DIRECT_EVAL).
+function evalNewTarget() {
+  return eval('new.target');
+}
+assert.strictEqual(evalNewTarget(), undefined);
+assert.strictEqual(new evalNewTarget(), evalNewTarget);
+
+// 6. Cross-script calls (`eval` <-> main script), generators, async, natives, and Proxy callees.
+const crossAdd = eval('(function(a, b) { return a + b; })');
+assert.strictEqual(crossAdd(19, 23), 42);
+const callOuter = eval('(function(fn, x) { return fn(x); })');
+assert.strictEqual(callOuter(fib, 10), 55);
+
+function* gen3(a) { yield a; yield a + 1; yield a + 2; }
+assert.deepStrictEqual([...gen3(5)], [5, 6, 7]);
+
+const proxyFn = new Proxy(fib, {
+  apply(target, thisArg, argList) {
+    return target.apply(thisArg, argList) * 2;
+  },
+});
+assert.strictEqual(proxyFn(10), 110);
+
+console.log('T5D_CALL_ENV_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5d_inline_call_indirect_and_env_invariants failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5D_CALL_ENV_OK\n");
+}

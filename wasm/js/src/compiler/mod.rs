@@ -66,6 +66,7 @@ pub struct PendingFuncMeta {
     pub is_strict: bool,
     pub is_generator: bool,
     pub is_async: bool,
+    pub has_direct_eval: bool,
     pub name: String,
 }
 
@@ -162,6 +163,7 @@ fn instantiate_and_run_compiled(
                 is_strict: m.is_strict,
                 is_generator: m.is_generator,
                 is_async: m.is_async,
+                has_direct_eval: m.has_direct_eval,
                 name_sym,
                 name_str,
             }
@@ -227,7 +229,7 @@ fn instantiate_and_run_compiled(
     let (hotness, tier_up_threshold) = if single_func_only {
         (u32::MAX, u32::MAX)
     } else {
-        rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
+        rt.inc_unoptimized_scripts();
         (
             0,
             compute_tier_up_threshold(funcs.len(), compiled.wasm.len()),
@@ -347,6 +349,7 @@ pub fn eval_precompiled_script(
                 is_strict: m.is_strict,
                 is_generator: m.is_generator,
                 is_async: m.is_async,
+                has_direct_eval: m.has_direct_eval,
                 name_sym,
                 name_str,
             }
@@ -410,7 +413,7 @@ pub fn eval_precompiled_script(
 
     if let Some(prev) = rt.unregister_script(script_id) {
         if prev.hotness < prev.tier_up_threshold {
-            rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_sub(1);
+            rt.dec_unoptimized_scripts();
         }
         let _ = host_module_unload(prev.mod_id);
     }
@@ -605,6 +608,7 @@ pub fn compile_and_instantiate_module(
                 is_strict: m.is_strict,
                 is_generator: m.is_generator,
                 is_async: m.is_async,
+                has_direct_eval: m.has_direct_eval,
                 name_sym,
                 name_str,
             }
@@ -646,7 +650,7 @@ pub fn compile_and_instantiate_module(
     let entry_slot = funcs[1].table_slot;
     let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
     let tier_up_threshold = compute_tier_up_threshold(funcs.len(), compiled.wasm.len());
-    rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
+    rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
     rt.register_script(
         script_id,
@@ -897,6 +901,7 @@ impl<'a> ModuleCompiler<'a> {
             is_strict: prog.strict,
             is_generator: false,
             is_async: false,
+            has_direct_eval: false,
             name: String::new(),
         });
         let slot_idx = self
@@ -931,6 +936,7 @@ impl<'a> ModuleCompiler<'a> {
             is_strict: prog.strict,
             is_generator: false,
             is_async: false,
+            has_direct_eval: false,
             name: String::new(),
         });
         let slot_idx = self
@@ -966,6 +972,7 @@ impl<'a> ModuleCompiler<'a> {
             is_strict: true,
             is_generator: false,
             is_async: false,
+            has_direct_eval: false,
             name: String::new(),
         });
         let init_slot_idx = self
@@ -980,6 +987,7 @@ impl<'a> ModuleCompiler<'a> {
             is_strict: true,
             is_generator: false,
             is_async: false,
+            has_direct_eval: false,
             name: String::new(),
         });
         let entry_slot_idx = self
@@ -1151,6 +1159,7 @@ impl<'a> ModuleCompiler<'a> {
             is_strict: func.is_strict,
             is_generator: func.is_generator,
             is_async: func.is_async,
+            has_direct_eval: false,
             name: func.name.clone().unwrap_or_default(),
         });
         let slot_idx = self
@@ -1195,6 +1204,7 @@ impl<'a> ModuleCompiler<'a> {
             is_strict: true,
             is_generator: false,
             is_async: false,
+            has_direct_eval: false,
             name: String::new(),
         });
         let slot_idx = self
@@ -1214,6 +1224,7 @@ impl<'a> ModuleCompiler<'a> {
         let has_direct_eval = instance_fields
             .iter()
             .any(|&(_, _, init, _)| init.is_some_and(expr_has_direct_eval));
+        self.funcs[fn_idx as usize].has_direct_eval = has_direct_eval;
 
         let mut fc = FuncCompiler::new(
             self,
@@ -1347,6 +1358,7 @@ impl<'a> ModuleCompiler<'a> {
         flags.has_direct_eval = params.iter().any(pattern_has_direct_eval)
             || rest.is_some_and(pattern_has_direct_eval)
             || stmts_have_direct_eval(stmts);
+        self.funcs[fn_idx as usize].has_direct_eval = flags.has_direct_eval;
         let uses_arguments = !flags.is_arrow
             && !flags.is_script
             && !flags.is_direct_eval
@@ -2883,14 +2895,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 VarStorage::Env { env_idx, slot, .. } => {
                     let hops = self.env_hops(env_idx);
-                    let f = self.mc.import_fn("js_rt_env_get", 5, true);
-                    self.body.local_get(P_RT);
-                    self.body.local_get(self.l_cur_env);
-                    self.body.i32_const(hops as i32);
-                    self.body.i32_const(slot as i32);
-                    self.emit_abs_slot(dst_rel);
-                    self.body.call(f);
-                    self.emit_check_throw();
+                    if hops == 0 && !self.is_suspendable() {
+                        let res_loc = self.alloc_i64_temp();
+                        self.emit_env_get_hop0_val(slot, res_loc);
+                        self.body.local_get(self.l_faddr);
+                        self.body.local_get(res_loc);
+                        self.body.i64_store(3, dst_rel * 8);
+                        self.free_i64_temp(res_loc);
+                    } else {
+                        let f = self.mc.import_fn("js_rt_env_get", 5, true);
+                        self.body.local_get(P_RT);
+                        self.body.local_get(self.l_cur_env);
+                        self.body.i32_const(hops as i32);
+                        self.body.i32_const(slot as i32);
+                        self.emit_abs_slot(dst_rel);
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    }
                 }
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_get", 3, true);
@@ -2988,25 +3009,34 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     is_const,
                 } => {
                     let hops = self.env_hops(env_idx);
-                    let f = self.mc.import_fn_sig(
-                        "js_rt_env_set",
-                        &[
-                            WasmType::I32,
-                            WasmType::I32,
-                            WasmType::I64,
-                            WasmType::I32,
-                            WasmType::I32,
-                        ],
-                        true,
-                    );
-                    let hops_slot = u64::from(hops) | (u64::from(slot) << 32);
-                    self.body.local_get(P_RT);
-                    self.body.local_get(self.l_cur_env);
-                    self.body.i64_const(hops_slot as i64);
-                    self.emit_abs_slot(src_rel);
-                    self.body.i32_const(i32::from(is_const));
-                    self.body.call(f);
-                    self.emit_check_throw();
+                    if hops == 0 && !is_const && !self.is_suspendable() {
+                        let val_loc = self.alloc_i64_temp();
+                        self.body.local_get(self.l_faddr);
+                        self.body.i64_load(3, src_rel * 8);
+                        self.body.local_set(val_loc);
+                        self.emit_env_set_hop0_val(slot, val_loc);
+                        self.free_i64_temp(val_loc);
+                    } else {
+                        let f = self.mc.import_fn_sig(
+                            "js_rt_env_set",
+                            &[
+                                WasmType::I32,
+                                WasmType::I32,
+                                WasmType::I64,
+                                WasmType::I32,
+                                WasmType::I32,
+                            ],
+                            true,
+                        );
+                        let hops_slot = u64::from(hops) | (u64::from(slot) << 32);
+                        self.body.local_get(P_RT);
+                        self.body.local_get(self.l_cur_env);
+                        self.body.i64_const(hops_slot as i64);
+                        self.emit_abs_slot(src_rel);
+                        self.body.i32_const(i32::from(is_const));
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    }
                 }
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_set", 4, true);
