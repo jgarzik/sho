@@ -233,6 +233,10 @@ const fn freeze_or_seal_attrs(attrs: PropertyAttrs, freeze: bool) -> PropertyAtt
 /// Arena of immutable object [`Shape`]s with cached transition edges.
 pub struct ShapeTable {
     shapes: Vec<Shape>,
+    /// O(1) first-property transition map from [`Self::EMPTY`] (`ShapeId(0)`).
+    /// Avoids the 32-edge linear cap on the shared root shape so distinct classes
+    /// and object literals never leak uncached duplicate shape chains.
+    root_transitions: FxHashMap<(SymId, PropertyAttrs), ShapeId>,
 }
 
 impl Default for ShapeTable {
@@ -246,6 +250,10 @@ impl ShapeTable {
     pub const EMPTY: ShapeId = ShapeId(0);
     /// Sentinel shape assigned to dictionary-mode objects (`JsObject::dict.is_some()`).
     pub const DICT: ShapeId = ShapeId(1);
+    /// Hard cap on distinct root-shape transitions before falling back to dict mode.
+    const MAX_ROOT_TRANSITIONS: usize = 4_096;
+    /// Hard cap on transition fan-out for non-root shapes before falling back to dict mode.
+    const MAX_CHILD_TRANSITIONS: usize = 32;
 
     pub fn new() -> Self {
         Self {
@@ -263,6 +271,7 @@ impl ShapeTable {
                     transitions: Vec::new(),
                 },
             ],
+            root_transitions: FxHashMap::default(),
         }
     }
 
@@ -286,13 +295,36 @@ impl ShapeTable {
     }
 
     /// Follows or creates a cached hidden-class transition adding `key` with `attrs`.
-    /// Returns `(new_shape_id, slot_index)`.
-    pub fn transition_add(
+    /// Returns `None` if `from` has already reached its transition fan-out cap so the
+    /// caller can fall back to dictionary mode without leaking uncached duplicate shapes.
+    pub fn try_transition_add(
         &mut self,
         from: ShapeId,
         key: SymId,
         attrs: PropertyAttrs,
-    ) -> (ShapeId, usize) {
+    ) -> Option<(ShapeId, usize)> {
+        if from == Self::EMPTY {
+            if let Some(&target) = self.root_transitions.get(&(key, attrs)) {
+                return Some((target, 0));
+            }
+            if self.root_transitions.len() >= Self::MAX_ROOT_TRANSITIONS {
+                return None;
+            }
+            let new_id = ShapeId(self.shapes.len() as u32);
+            self.shapes.push(Shape {
+                props: vec![ShapeProp {
+                    key,
+                    slot: 0,
+                    attrs,
+                }],
+                next_slot: 1,
+                has_index_props: 0,
+                transitions: Vec::new(),
+            });
+            self.root_transitions.insert((key, attrs), new_id);
+            return Some((new_id, 0));
+        }
+
         if let Some(&(_, _, target)) = self.shapes[from.0 as usize]
             .transitions
             .iter()
@@ -303,7 +335,11 @@ impl ShapeTable {
                 .last()
                 .expect("transition target non-empty")
                 .slot as usize;
-            return (target, slot);
+            return Some((target, slot));
+        }
+
+        if self.shapes[from.0 as usize].transitions.len() >= Self::MAX_CHILD_TRANSITIONS {
+            return None;
         }
 
         let slot = self.shapes[from.0 as usize].next_slot;
@@ -316,12 +352,33 @@ impl ShapeTable {
             has_index_props: 0,
             transitions: Vec::new(),
         });
-        // Cap transition fan-out on dictionary-like shapes to keep shape table bounded.
-        if self.shapes[from.0 as usize].transitions.len() < 32 {
-            self.shapes[from.0 as usize]
-                .transitions
-                .push((key, attrs, new_id));
+        self.shapes[from.0 as usize]
+            .transitions
+            .push((key, attrs, new_id));
+        Some((new_id, slot as usize))
+    }
+
+    /// Follows or creates a hidden-class transition adding `key` with `attrs`
+    /// (used for bounded compile-time object-literal templates and bootstrap shapes).
+    pub fn transition_add(
+        &mut self,
+        from: ShapeId,
+        key: SymId,
+        attrs: PropertyAttrs,
+    ) -> (ShapeId, usize) {
+        if let Some(res) = self.try_transition_add(from, key, attrs) {
+            return res;
         }
+        let slot = self.shapes[from.0 as usize].next_slot;
+        let mut props = self.shapes[from.0 as usize].props.clone();
+        props.push(ShapeProp { key, slot, attrs });
+        let new_id = ShapeId(self.shapes.len() as u32);
+        self.shapes.push(Shape {
+            props,
+            next_slot: slot + 1,
+            has_index_props: 0,
+            transitions: Vec::new(),
+        });
         (new_id, slot as usize)
     }
 

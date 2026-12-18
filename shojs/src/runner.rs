@@ -99,6 +99,7 @@ impl NodeDomain {
         let (evt_tx, evt_rx) = cfg.kernel.create_channel(64, 16 * 1024 * 1024);
 
         let mut caps = CapTable::new();
+        caps.set_max_open_fds(4_096);
         let dirs = cfg
             .policy
             .apply_to_caps(&mut caps, cfg.argv, cfg.attach_stdio)

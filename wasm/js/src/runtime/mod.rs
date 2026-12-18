@@ -1948,15 +1948,19 @@ impl Runtime {
     }
 
     /// Updates `obj_ref`'s prototype pointer, marks `proto` as a prototype, and
-    /// bumps `proto_epoch` so cached prototype ICs never observe stale chains.
+    /// bumps `proto_epoch` when `obj_ref` itself is already on a prototype chain
+    /// (so constructing subclasses like `new Buffer(...)` never invalidates global ICs).
     #[inline]
     pub fn set_object_proto(&mut self, obj_ref: GcRef, proto: Option<GcRef>) {
         self.note_obj_mutated(obj_ref, None);
+        let was_proto = self.heap.get_object(obj_ref).is_proto;
         if let Some(p) = proto {
             self.heap.get_object_mut(p).is_proto = true;
         }
         self.heap.get_object_mut(obj_ref).set_proto_raw(proto);
-        self.bump_proto_epoch();
+        if was_proto {
+            self.bump_proto_epoch();
+        }
     }
 
     pub fn alloc_object_with_proto(&mut self, proto: Option<GcRef>) -> GcRef {

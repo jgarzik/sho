@@ -80,7 +80,9 @@
       this.readableEnded = true;
       this.readable = false;
       this.emit('end');
-      this.emit('close');
+      if (!(this instanceof Duplex) || this.writableFinished) {
+        this.emit('close');
+      }
     }
     read() {
       if (this._buf.length === 0 && !this._ended && !this._reading) {
@@ -251,7 +253,9 @@
         this.writableFinished = true;
         this.writable = false;
         this.emit('finish');
-        this.emit('close');
+        if (!(this instanceof Duplex) || this.readableEnded) {
+          this.emit('close');
+        }
       });
     }
     destroy(err) {

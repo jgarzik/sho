@@ -3312,3 +3312,102 @@ fn large_script_exceeding_1mib_dynamic_wasm_compiles_and_runs() {
     // Each f_i returns (10 + 20 + 1 + 3 + i) = 34 + i; sum_{i=0..499} (34 + i) = 500*34 + 499*500/2 = 141750.
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "141750\n");
 }
+
+#[test]
+fn io_phase0_shape_leak_proto_epoch_duplex_close_and_fd_cap_regressions() {
+    let dir = TempDir::new("shojs_io_p0");
+    let script = dir.path().join("p0.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const { Duplex } = require('node:stream');
+
+// 1. Constructing non-prototype subclasses (`new Buffer(...)`) interleaved with
+//    multi-property class constructors must not leak uncached Shape chains or OOM.
+for (let i = 0; i < 6000; i++) {
+  new Duplex();
+  Buffer.from('ok');
+}
+
+// 2. Real prototype mutation (`Object.setPrototypeOf` on a prototype object) MUST
+//    still invalidate prototype-chain ICs.
+const grandProtoA = { tag: 'A' };
+const grandProtoB = { tag: 'B' };
+const midProto = Object.create(grandProtoA);
+const leaf = Object.create(midProto);
+function readTag(o) { return o.tag; }
+assert.strictEqual(readTag(leaf), 'A');
+assert.strictEqual(readTag(leaf), 'A');
+Object.setPrototypeOf(midProto, grandProtoB);
+assert.strictEqual(readTag(leaf), 'B');
+
+// 3. Duplex must not emit `close` when only writable side finishes while readable is open.
+const events = [];
+const dup = new Duplex({
+  read() {},
+  write(chunk, enc, cb) { cb(); },
+});
+dup.on('finish', () => events.push('finish'));
+dup.on('end', () => events.push('end'));
+dup.on('close', () => events.push('close'));
+dup.end('hi');
+assert.deepStrictEqual(events, ['finish']);
+dup.resume();
+dup.push(null);
+
+// 4. Open >256 simultaneous fds (exercises shojs CapTable max_open_fds = 4096).
+const fpath = path.join(process.argv[2], 'fdcap.txt');
+fs.writeFileSync(fpath, 'x');
+const fds = [];
+for (let i = 0; i < 300; i++) fds.push(fs.openSync(fpath, 'r'));
+assert.strictEqual(fds.length, 300);
+for (const fd of fds) fs.closeSync(fd);
+
+// 5. >1600 HTTP keep-alive requests must complete without hitting 64 MiB linear-memory OOM.
+(async () => {
+  const srv = http.createServer((req, res) => {
+    const body = JSON.stringify({ ok: true, url: req.url });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    res.end(body);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  function reqOnce(i) {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, path: '/p/' + i, method: 'GET', headers: { Connection: 'keep-alive' } }, (res) => {
+        let n = 0;
+        res.on('data', (c) => { n += c.length; });
+        res.on('end', () => resolve(n));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+  let total = 0;
+  for (let i = 0; i < 1800; i++) total += await reqOnce(i);
+  await new Promise((r) => srv.close(r));
+  assert.ok(total > 40000, 'expected > 40000 bytes, got ' + total);
+  assert.deepStrictEqual(events, ['finish', 'end', 'close']);
+  console.log('IO_PHASE0_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(
+        &[script.to_str().unwrap(), dir.path().to_str().unwrap()],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "io_phase0_shape_leak_proto_epoch_duplex_close_and_fd_cap_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE0_OK\n");
+}
