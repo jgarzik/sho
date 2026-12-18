@@ -1945,3 +1945,139 @@ console.log('T4D_REV_OK');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D_REV_OK\n");
 }
+
+#[test]
+fn track5a_inline_monomorphic_prop_ic_invariants() {
+    let tmp = TempDir::new("track5a-mono-ic");
+    let script = tmp.path().join("t5a_mono_ic.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+
+// 1. Inline (<=4 slots) AND heap-spilled (>4 slots) hot monomorphic GET + SET.
+function stepSmall(o, k) {
+  let s = 0;
+  for (let i = 0; i < k; i++) {
+    o.a = o.a + o.b;
+    o.c = o.c + o.d;
+    s += o.a + o.c;
+  }
+  return s;
+}
+const small = { a: 1, b: 2, c: 3, d: 4 };
+assert.strictEqual(stepSmall(small, 200), 121400);
+
+function stepLarge(b, k) {
+  for (let i = 0; i < k; i++) {
+    b.x += b.vx;
+    b.y += b.vy;
+    b.z += b.vz;
+    b.vx += b.mass * 0.5;
+  }
+  return b.x + b.y + b.z;
+}
+const large = { x: 1, y: 2, z: 3, vx: 0.5, vy: 1.0, vz: 1.5, mass: 2.0 };
+const largeRes = stepLarge(large, 100);
+assert.ok(Math.abs(largeRes - 5256) < 1e-6, `unexpected largeRes=${largeRes}`);
+
+// 2. Shape invalidation on frozen / read-only / accessor / deleted objects.
+function getX(o) { return o.x; }
+function setX(o, v) { o.x = v; }
+const a = { x: 1, y: 2 };
+for (let i = 0; i < 20; i++) {
+  setX(a, i);
+  assert.strictEqual(getX(a), i);
+}
+// Freeze invalidates inline SET IC (must throw in strict mode).
+const frozen = Object.freeze({ x: 7, y: 8 });
+assert.strictEqual(getX(frozen), 7);
+assert.throws(() => setX(frozen, 99), TypeError);
+assert.strictEqual(frozen.x, 7);
+
+// Reconfiguring to read-only invalidates inline SET IC.
+const ro = { x: 10, y: 20 };
+setX(ro, 11);
+Object.defineProperty(ro, 'x', { writable: false });
+assert.throws(() => setX(ro, 12), TypeError);
+assert.strictEqual(getX(ro), 11);
+
+// Reconfiguring to getter/setter invalidates both inline GET and SET ICs.
+let accBacking = 50;
+const acc = { x: 1, y: 2 };
+assert.strictEqual(getX(acc), 1);
+Object.defineProperty(acc, 'x', {
+  get() { return accBacking * 2; },
+  set(v) { accBacking = v + 1; },
+  configurable: true,
+});
+assert.strictEqual(getX(acc), 100);
+setX(acc, 60);
+assert.strictEqual(accBacking, 61);
+assert.strictEqual(getX(acc), 122);
+
+// Delete -> dictionary mode invalidates inline GET/SET ICs.
+const del = { x: 5, y: 6 };
+assert.strictEqual(getX(del), 5);
+delete del.x;
+assert.strictEqual(getX(del), undefined);
+setX(del, 88);
+assert.strictEqual(getX(del), 88);
+
+// 3. Becoming a prototype invalidates inline SET IC (`is_proto == 1`) so
+//    prototype mutations bump `proto_epoch` for inheriting children.
+const protoObj = { x: 10, y: 20 };
+setX(protoObj, 15);
+const child = Object.create(protoObj);
+function readChildX(c) { return c.x; }
+for (let i = 0; i < 10; i++) assert.strictEqual(readChildX(child), 15);
+setX(protoObj, 999);
+assert.strictEqual(readChildX(child), 999);
+
+// 4. Non-ordinary receivers (Array, Function, Proxy) fall back cleanly.
+const arr = [1, 2, 3];
+arr.x = 42;
+assert.strictEqual(getX(arr), 42);
+setX(arr, 43);
+assert.strictEqual(arr.x, 43);
+let proxyHits = 0;
+const prox = new Proxy({ x: 5 }, {
+  get(t, k) { proxyHits++; return t[k]; },
+  set(t, k, v) { proxyHits++; t[k] = v; return true; },
+});
+assert.strictEqual(getX(prox), 5);
+setX(prox, 6);
+assert.strictEqual(proxyHits, 2);
+
+// 5. Self-aliasing `cur = cur.next` and dynamic `eval` growing `script_ic_ptrs`.
+let head = { next: null, v: 0 };
+for (let i = 1; i <= 10; i++) head = { next: head, v: i };
+function walkAndEval(node) {
+  let sum = 0;
+  let cur = node;
+  while (cur) {
+    sum += cur.v;
+    if (cur.v === 5) {
+      for (let e = 0; e < 20; e++) eval(`(function f${e}(o){ return o.v; })({ v: ${e} })`);
+    }
+    cur = cur.next;
+  }
+  return sum;
+}
+assert.strictEqual(walkAndEval(head), 55);
+
+console.log('T5A_MONO_IC_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5a_inline_monomorphic_prop_ic_invariants failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5A_MONO_IC_OK\n");
+}

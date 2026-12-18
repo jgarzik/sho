@@ -105,6 +105,10 @@ impl FuncBody {
         push_uleb32(&mut self.code, func_idx);
     }
 
+    pub fn select(&mut self) {
+        self.op(0x1B);
+    }
+
     pub fn local_get(&mut self, idx: u32) {
         self.op(0x20);
         push_uleb32(&mut self.code, idx);
@@ -122,6 +126,12 @@ impl FuncBody {
 
     pub fn i32_load(&mut self, align: u32, offset: u32) {
         self.op(0x28);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i32_load8_u(&mut self, align: u32, offset: u32) {
+        self.op(0x2D);
         push_uleb32(&mut self.code, align);
         push_uleb32(&mut self.code, offset);
     }

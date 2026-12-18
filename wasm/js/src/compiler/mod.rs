@@ -36,8 +36,9 @@ use crate::js_string::JsString;
 use crate::parser::{parse_eval_program, parse_program};
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime, TemplateSiteEntry};
 use crate::value::{
-    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_UNDEFINED,
-    V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE, V_UNDEFINED,
+    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_OBJECT,
+    TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE,
+    V_UNDEFINED,
 };
 use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
 
@@ -110,10 +111,10 @@ struct ScriptModuleContext {
 }
 
 fn compute_tier_up_threshold(num_funcs: usize, wasm_bytes: usize) -> u32 {
-    if num_funcs <= 8 && wasm_bytes <= 32 * 1024 {
+    if num_funcs <= 8 && wasm_bytes <= 64 * 1024 {
         262_144
     } else {
-        let scale = (num_funcs / 8).max(wasm_bytes / (32 * 1024)).max(1) as u32;
+        let scale = (num_funcs / 8).max(wasm_bytes / (64 * 1024)).max(1) as u32;
         scale.saturating_mul(262_144)
     }
 }
@@ -232,26 +233,31 @@ fn instantiate_and_run_compiled(
         )
     };
     let entry_slot = funcs[0].table_slot;
-    rt.scripts[script_id as usize] = Some(CompiledScript {
-        mod_id,
-        funcs,
-        const_strings,
-        const_syms,
-        const_shapes,
-        prop_ics: vec![crate::runtime::PropIc::default(); compiled.prop_ic_count as usize],
-        const_bigints,
-        template_sites,
-        env_metas,
-        import_cells: mod_ctx.import_cells,
-        import_names: mod_ctx.import_names,
-        import_namespaces: mod_ctx.import_namespaces,
-        import_ns_names: mod_ctx.import_ns_names,
-        module_meta: mod_ctx.module_meta,
-        module_specifier: mod_ctx.module_specifier,
-        hotness,
-        tier_up_threshold,
-        wasm_bytes,
-    });
+    let ic_count = compiled.prop_ic_count as usize;
+    rt.register_script(
+        script_id,
+        CompiledScript {
+            mod_id,
+            funcs,
+            const_strings,
+            const_syms,
+            const_shapes,
+            prop_ics: vec![crate::runtime::PropIc::default(); ic_count],
+            mono_ics: vec![crate::runtime::MonoIc::default(); ic_count],
+            const_bigints,
+            template_sites,
+            env_metas,
+            import_cells: mod_ctx.import_cells,
+            import_names: mod_ctx.import_names,
+            import_namespaces: mod_ctx.import_namespaces,
+            import_ns_names: mod_ctx.import_ns_names,
+            module_meta: mod_ctx.module_meta,
+            module_specifier: mod_ctx.module_specifier,
+            hotness,
+            tier_up_threshold,
+            wasm_bytes,
+        },
+    );
 
     let res = rt.invoke_compiled(script_id, entry_slot, this_val, &[], env);
 
@@ -259,7 +265,7 @@ fn instantiate_and_run_compiled(
     // can never escape; unload immediately to recycle table slots & quotas.
     if single_func_only {
         let _ = host_module_unload(mod_id);
-        rt.scripts[script_id as usize] = None;
+        let _ = rt.unregister_script(script_id);
     }
 
     res
@@ -401,37 +407,38 @@ pub fn eval_precompiled_script(
         })
         .collect();
 
-    let needed = (script_id as usize) + 1;
-    if rt.scripts.len() < needed {
-        rt.scripts.resize(needed, None);
-    }
-    if let Some(prev) = rt.scripts[script_id as usize].take() {
+    if let Some(prev) = rt.unregister_script(script_id) {
         if prev.hotness < prev.tier_up_threshold {
             rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_sub(1);
         }
         let _ = host_module_unload(prev.mod_id);
     }
     let entry_slot = funcs[0].table_slot;
-    rt.scripts[script_id as usize] = Some(CompiledScript {
-        mod_id,
-        funcs,
-        const_strings,
-        const_syms,
-        const_shapes,
-        prop_ics: vec![crate::runtime::PropIc::default(); meta.prop_ic_count as usize],
-        const_bigints,
-        template_sites,
-        env_metas,
-        import_cells: Vec::new(),
-        import_names: Vec::new(),
-        import_namespaces: Vec::new(),
-        import_ns_names: Vec::new(),
-        module_meta: None,
-        module_specifier: None,
-        hotness: u32::MAX,
-        tier_up_threshold: u32::MAX,
-        wasm_bytes: 0,
-    });
+    let ic_count = meta.prop_ic_count as usize;
+    rt.register_script(
+        script_id,
+        CompiledScript {
+            mod_id,
+            funcs,
+            const_strings,
+            const_syms,
+            const_shapes,
+            prop_ics: vec![crate::runtime::PropIc::default(); ic_count],
+            mono_ics: vec![crate::runtime::MonoIc::default(); ic_count],
+            const_bigints,
+            template_sites,
+            env_metas,
+            import_cells: Vec::new(),
+            import_names: Vec::new(),
+            import_namespaces: Vec::new(),
+            import_ns_names: Vec::new(),
+            module_meta: None,
+            module_specifier: None,
+            hotness: u32::MAX,
+            tier_up_threshold: u32::MAX,
+            wasm_bytes: 0,
+        },
+    );
 
     let global_this = JsValue::from_object(rt.global_obj);
     rt.invoke_compiled(script_id, entry_slot, global_this, &[], None)
@@ -639,29 +646,34 @@ pub fn compile_and_instantiate_module(
     let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
     let tier_up_threshold = compute_tier_up_threshold(funcs.len(), compiled.wasm.len());
     rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
-    rt.scripts[script_id as usize] = Some(CompiledScript {
-        mod_id,
-        funcs,
-        const_strings,
-        const_syms: Vec::new(),
-        const_shapes: Vec::new(),
-        prop_ics: vec![crate::runtime::PropIc::default(); compiled.prop_ic_count as usize],
-        const_bigints,
-        template_sites,
-        env_metas,
-        import_cells: live_imports
-            .iter()
-            .map(|i| (i.target_env, i.target_slot))
-            .collect(),
-        import_names: live_imports.iter().map(|i| i.local_name.clone()).collect(),
-        import_namespaces: ns_imports.iter().map(|i| i.ns_obj).collect(),
-        import_ns_names: ns_imports.iter().map(|i| i.local_name.clone()).collect(),
-        module_meta: meta_obj,
-        module_specifier: Some(specifier.to_owned()),
-        hotness: 0,
-        tier_up_threshold,
-        wasm_bytes,
-    });
+    let ic_count = compiled.prop_ic_count as usize;
+    rt.register_script(
+        script_id,
+        CompiledScript {
+            mod_id,
+            funcs,
+            const_strings,
+            const_syms: Vec::new(),
+            const_shapes: Vec::new(),
+            prop_ics: vec![crate::runtime::PropIc::default(); ic_count],
+            mono_ics: vec![crate::runtime::MonoIc::default(); ic_count],
+            const_bigints,
+            template_sites,
+            env_metas,
+            import_cells: live_imports
+                .iter()
+                .map(|i| (i.target_env, i.target_slot))
+                .collect(),
+            import_names: live_imports.iter().map(|i| i.local_name.clone()).collect(),
+            import_namespaces: ns_imports.iter().map(|i| i.ns_obj).collect(),
+            import_ns_names: ns_imports.iter().map(|i| i.local_name.clone()).collect(),
+            module_meta: meta_obj,
+            module_specifier: Some(specifier.to_owned()),
+            hotness: 0,
+            tier_up_threshold,
+            wasm_bytes,
+        },
+    );
     Ok((script_id, init_slot, entry_slot))
 }
 
@@ -1497,6 +1509,8 @@ struct FuncCompiler<'a, 'b> {
     l_tmp_f64_a: u32,
     l_gen_pc: u32,
     l_gen_num_slots: u32,
+    l_ic_base: u32,
+    used_prop_ic: bool,
 
     // Shadow-stack slot allocator (linear bump within function frame; peak size patched in prologue)
     next_slot: u32,
@@ -1558,6 +1572,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let l_tmp_f64_a = body.add_local(JS_PARAM_COUNT, WasmType::F64);
         let l_gen_pc = body.add_local(JS_PARAM_COUNT, WasmType::I32);
         let l_gen_num_slots = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_ic_base = body.add_local(JS_PARAM_COUNT, WasmType::I32);
         let is_suspendable = flags.is_generator || flags.is_async;
 
         Self {
@@ -1587,6 +1602,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_tmp_f64_a,
             l_gen_pc,
             l_gen_num_slots,
+            l_ic_base,
+            used_prop_ic: false,
             next_slot: 0,
             max_slots: 0,
             ret_tmp_slot: 0,
@@ -2229,10 +2246,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
-    /// Emits a 5-parameter `js_rt_get_prop_ic(rt, (script_id<<32)|ic, obj, sym, dst)` call
-    /// so every argument stays in x86-64 GP registers with zero stack spills.
+    /// Emits an inline monomorphic own-data-property GET fast path directly in
+    /// WASM, falling back to `js_rt_get_prop_ic` only on cache miss, exotic
+    /// receiver, or prototype-chain lookup.
     pub(super) fn emit_get_prop_ic(&mut self, obj_slot: u32, sym: SymRef, dst_slot: u32) {
         let ic = self.mc.alloc_prop_ic();
+        self.used_prop_ic = true;
+        let ic_off = ic * 8;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
         let f = self.mc.import_fn_sig(
             "js_rt_get_prop_ic",
@@ -2245,6 +2265,61 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             ],
             true,
         );
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        // 1. Tag check: `hi32(shadow[obj_slot]) == TAG_OBJECT`.
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, obj_slot * 8 + 4);
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.if_void();
+
+        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + (lo32 << OBJ_SLOT_SHIFT)`.
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, obj_slot * 8);
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        // 3. `obj.shape == mono_ic[ic].shape && obj.kind_tag == 0 (Ordinary)`.
+        self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+        self.body.local_get(self.l_ic_base);
+        self.body.i32_load(2, ic_off);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.i32_eqz();
+        self.body.i32_and();
+        self.body.if_void();
+
+        // 4. Hit: select inline vs heap slot base and load `slots[mono_ic[ic].slot]`.
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        self.body.local_tee(self.l_tmp_i32_b);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
+        self.body.i32_add();
+        self.body.local_get(self.l_tmp_i32_b);
+        self.body.select();
+        self.body.local_get(self.l_ic_base);
+        self.body.i32_load(2, ic_off + 4);
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.i64_load(3, 0);
+        self.body.i64_store(3, dst_slot * 8);
+        self.body.br(2);
+
+        self.body.end(); // inner if
+        self.body.end(); // outer if
+
+        // 5. Cold miss path.
         self.body.local_get(P_RT);
         self.body.i64_const(ic_packed as i64);
         self.emit_abs_slot(obj_slot);
@@ -2252,12 +2327,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_abs_slot(dst_slot);
         self.body.call(f);
         self.emit_check_throw();
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
     }
 
-    /// Emits a 5-parameter `js_rt_set_prop_ic(rt, (script_id<<32)|ic, obj, sym|(strict<<32), val)` call
-    /// so every argument stays in x86-64 GP registers with zero stack spills.
+    /// Emits an inline monomorphic own-writable-data-property SET fast path
+    /// directly in WASM, falling back to `js_rt_set_prop_ic` on cache miss,
+    /// shape transition, prototype object mutation, or non-ordinary receiver.
     pub(super) fn emit_set_prop_ic(&mut self, obj_slot: u32, sym: SymRef, val_slot: u32) {
         let ic = self.mc.alloc_prop_ic();
+        self.used_prop_ic = true;
+        let ic_off = ic * 8;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
         let strict_hi = if self.is_strict { 1u64 << 32 } else { 0u64 };
         let f = self.mc.import_fn_sig(
@@ -2271,6 +2352,64 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             ],
             true,
         );
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        // 1. Tag check: `hi32(shadow[obj_slot]) == TAG_OBJECT`.
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, obj_slot * 8 + 4);
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.if_void();
+
+        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + (lo32 << OBJ_SLOT_SHIFT)`.
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, obj_slot * 8);
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        // 3. `obj.shape == mono_ic[ic].shape && (obj.kind_tag | obj.is_proto) == 0`.
+        self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+        self.body.local_get(self.l_ic_base);
+        self.body.i32_load(2, ic_off);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_IS_PROTO);
+        self.body.i32_or();
+        self.body.i32_eqz();
+        self.body.i32_and();
+        self.body.if_void();
+
+        // 4. Hit: select inline vs heap slot base and store `shadow[val_slot]`.
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        self.body.local_tee(self.l_tmp_i32_b);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
+        self.body.i32_add();
+        self.body.local_get(self.l_tmp_i32_b);
+        self.body.select();
+        self.body.local_get(self.l_ic_base);
+        self.body.i32_load(2, ic_off + 4);
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, val_slot * 8);
+        self.body.i64_store(3, 0);
+        self.body.br(2);
+
+        self.body.end(); // inner if
+        self.body.end(); // outer if
+
+        // 5. Cold miss path.
         self.body.local_get(P_RT);
         self.body.i64_const(ic_packed as i64);
         self.emit_abs_slot(obj_slot);
@@ -2294,6 +2433,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_abs_slot(val_slot);
         self.body.call(f);
         self.emit_check_throw();
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
     }
 
     fn env_hops(&self, env_idx: usize) -> u32 {
@@ -3021,6 +3163,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let _l_tmp_f64_a = full.add_local(JS_PARAM_COUNT, WasmType::F64);
         let _l_gen_pc = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_gen_num_slots = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_ic_base = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         // Any extra i32 locals added during body compilation:
         let body_encoded = self.body.encode();
 
@@ -3036,6 +3179,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_tmp_i32_a,
             l_tmp_i32_b,
         );
+        if self.used_prop_ic {
+            full.local_get(P_RT);
+            full.i32_load(2, crate::gc::RT_OFF_IC_TABLE_PTR);
+            full.i32_load(2, self.mc.script_id * 4);
+            full.local_set(l_ic_base);
+        }
 
         // Splice prologue before `self.body` preserving all extra locals from `self.body`.
         Ok(splice_prologue_and_body(full, body_encoded))
@@ -3070,6 +3219,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.l_tmp_i32_a,
             self.l_tmp_i32_b,
         );
+        if self.used_prop_ic {
+            self.body.local_get(P_RT);
+            self.body.i32_load(2, crate::gc::RT_OFF_IC_TABLE_PTR);
+            self.body.i32_load(2, self.mc.script_id * 4);
+            self.body.local_set(self.l_ic_base);
+        }
 
         // pc = js_rt_gen_enter(rt, gen_slot, f_base, num_slots)
         self.body.local_get(P_RT);

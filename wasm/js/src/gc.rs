@@ -1484,9 +1484,12 @@ pub struct PrivateStorage {
 ///
 /// Cold payloads are boxed so `ObjectKind` stays compact (<= 40 bytes), keeping
 /// ordinary objects, arrays, and functions dense in [`Heap`]'s object arena.
+/// `#[repr(u8)]` guarantees tag byte `0` at offset 0 iff `ObjectKind::Ordinary`,
+/// enabling inline WASM monomorphic property IC checks with a single byte load.
+#[repr(u8)]
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
-    Ordinary,
+    Ordinary = 0,
     Array(Vec<JsValue>),
     Function(JsFunction),
     Error {
@@ -1549,94 +1552,188 @@ const _: () = {
     assert!(std::mem::size_of::<ObjectKind>() <= 40);
 };
 
+/// Compile-time `wasm32` layout constants shared with compiled JS-to-WASM
+/// inline monomorphic property IC fast paths (verified below by `const assert!`).
+pub const RT_OFF_IC_TABLE_PTR: u32 = 12;
+pub const RT_OFF_OBJECTS_PTR: u32 = 16;
+pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
+pub const OBJ_OFF_SHAPE: u32 = 0;
+pub const OBJ_OFF_IS_PROTO: u32 = 4;
+pub const OBJ_OFF_SLOTS_HEAP_PTR: u32 = 8;
+pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
+pub const OBJ_OFF_KIND_TAG: u32 = 64;
+
 /// Maximum own property slots stored inline inside [`JsObject`] without a
 /// separate heap allocation. Covers small object literals (`{ a, b, c }`,
 /// `{ value, done }`), closures (`{ length, name, prototype }`), and errors.
 pub const INLINE_PROP_SLOTS: usize = 4;
 
-/// Compact small-object property slot storage: up to [`INLINE_PROP_SLOTS`]
-/// values live inline inside `JsObject` (zero `dlmalloc` overhead and better
-/// cache locality for inline caches), spilling to a heap `Vec` only when >4
-/// own properties are stored.
-#[derive(Clone, Debug)]
-pub enum PropSlots {
-    Inline {
-        len: u8,
-        data: [JsValue; INLINE_PROP_SLOTS],
-    },
-    Heap(Vec<JsValue>),
+/// Compact `#[repr(C)]` small-object property slot storage: up to
+/// [`INLINE_PROP_SLOTS`] values live inline inside `JsObject` (`heap_ptr == 0`),
+/// spilling to a heap `Vec` (`heap_ptr == heap.as_ptr() as u32`) at >4 slots.
+/// Compiled JS-to-WASM monomorphic ICs select between `heap_ptr` and
+/// `obj_ptr + OBJ_OFF_SLOTS_INLINE` with a single `select` (`cmov`) instruction.
+#[repr(C)]
+#[derive(Debug)]
+pub struct PropSlots {
+    pub heap_ptr: u32,
+    pub len: u32,
+    pub inline: [JsValue; INLINE_PROP_SLOTS],
+    heap: Vec<JsValue>,
+}
+
+impl Clone for PropSlots {
+    fn clone(&self) -> Self {
+        if self.heap_ptr == 0 {
+            Self {
+                heap_ptr: 0,
+                len: self.len,
+                inline: self.inline,
+                heap: Vec::new(),
+            }
+        } else {
+            let heap = self.heap.clone();
+            let heap_ptr = if heap.is_empty() {
+                0
+            } else {
+                heap.as_ptr() as usize as u32
+            };
+            Self {
+                heap_ptr,
+                len: heap.len() as u32,
+                inline: [JsValue::EMPTY; INLINE_PROP_SLOTS],
+                heap,
+            }
+        }
+    }
 }
 
 impl PropSlots {
     #[inline]
     pub const fn new() -> Self {
-        Self::Inline {
+        Self {
+            heap_ptr: 0,
             len: 0,
-            data: [JsValue::EMPTY; INLINE_PROP_SLOTS],
+            inline: [JsValue::EMPTY; INLINE_PROP_SLOTS],
+            heap: Vec::new(),
         }
     }
 
     #[inline]
     pub const fn from_inline1(v0: JsValue) -> Self {
-        Self::Inline {
+        Self {
+            heap_ptr: 0,
             len: 1,
-            data: [v0, JsValue::EMPTY, JsValue::EMPTY, JsValue::EMPTY],
+            inline: [v0, JsValue::EMPTY, JsValue::EMPTY, JsValue::EMPTY],
+            heap: Vec::new(),
         }
     }
 
     #[inline]
     pub const fn from_inline2(v0: JsValue, v1: JsValue) -> Self {
-        Self::Inline {
+        Self {
+            heap_ptr: 0,
             len: 2,
-            data: [v0, v1, JsValue::EMPTY, JsValue::EMPTY],
+            inline: [v0, v1, JsValue::EMPTY, JsValue::EMPTY],
+            heap: Vec::new(),
         }
     }
 
     #[inline]
     pub const fn from_inline3(v0: JsValue, v1: JsValue, v2: JsValue) -> Self {
-        Self::Inline {
+        Self {
+            heap_ptr: 0,
             len: 3,
-            data: [v0, v1, v2, JsValue::EMPTY],
+            inline: [v0, v1, v2, JsValue::EMPTY],
+            heap: Vec::new(),
         }
     }
 
     #[inline]
-    pub fn push(&mut self, val: JsValue) {
-        match self {
-            Self::Inline { len, data } => {
-                let n = usize::from(*len);
-                if n < INLINE_PROP_SLOTS {
-                    data[n] = val;
-                    *len = (n + 1) as u8;
-                } else {
-                    let mut v = Vec::with_capacity(INLINE_PROP_SLOTS * 2);
-                    v.extend_from_slice(&data[..INLINE_PROP_SLOTS]);
-                    v.push(val);
-                    *self = Self::Heap(v);
-                }
+    pub const fn from_inline_array(len: u32, data: [JsValue; INLINE_PROP_SLOTS]) -> Self {
+        Self {
+            heap_ptr: 0,
+            len,
+            inline: data,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(heap: Vec<JsValue>) -> Self {
+        if heap.len() <= INLINE_PROP_SLOTS {
+            let mut inline = [JsValue::EMPTY; INLINE_PROP_SLOTS];
+            inline[..heap.len()].copy_from_slice(&heap);
+            Self {
+                heap_ptr: 0,
+                len: heap.len() as u32,
+                inline,
+                heap: Vec::new(),
             }
-            Self::Heap(v) => v.push(val),
+        } else {
+            let heap_ptr = heap.as_ptr() as usize as u32;
+            let len = heap.len() as u32;
+            Self {
+                heap_ptr,
+                len,
+                inline: [JsValue::EMPTY; INLINE_PROP_SLOTS],
+                heap,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        self.heap_ptr == 0
+    }
+
+    #[inline]
+    pub fn push(&mut self, val: JsValue) {
+        if self.heap_ptr == 0 {
+            let n = self.len as usize;
+            if n < INLINE_PROP_SLOTS {
+                self.inline[n] = val;
+                self.len = (n + 1) as u32;
+                return;
+            }
+            let mut v = Vec::with_capacity(INLINE_PROP_SLOTS * 2);
+            v.extend_from_slice(&self.inline[..INLINE_PROP_SLOTS]);
+            v.push(val);
+            self.heap_ptr = v.as_ptr() as usize as u32;
+            self.len = v.len() as u32;
+            self.heap = v;
+        } else {
+            self.heap.push(val);
+            self.heap_ptr = self.heap.as_ptr() as usize as u32;
+            self.len = self.heap.len() as u32;
         }
     }
 
     #[inline]
     pub fn resize(&mut self, new_len: usize, fill: JsValue) {
-        match self {
-            Self::Inline { len, data } => {
-                let cur = usize::from(*len);
-                if new_len <= INLINE_PROP_SLOTS {
-                    if new_len > cur {
-                        data[cur..new_len].fill(fill);
-                    }
-                    *len = new_len as u8;
-                } else {
-                    let mut v = Vec::with_capacity(new_len);
-                    v.extend_from_slice(&data[..cur]);
-                    v.resize(new_len, fill);
-                    *self = Self::Heap(v);
+        if self.heap_ptr == 0 {
+            let cur = self.len as usize;
+            if new_len <= INLINE_PROP_SLOTS {
+                if new_len > cur {
+                    self.inline[cur..new_len].fill(fill);
                 }
+                self.len = new_len as u32;
+                return;
             }
-            Self::Heap(v) => v.resize(new_len, fill),
+            let mut v = Vec::with_capacity(new_len);
+            v.extend_from_slice(&self.inline[..cur]);
+            v.resize(new_len, fill);
+            self.heap_ptr = v.as_ptr() as usize as u32;
+            self.len = v.len() as u32;
+            self.heap = v;
+        } else if new_len == 0 {
+            self.heap.clear();
+            self.heap_ptr = 0;
+            self.len = 0;
+        } else {
+            self.heap.resize(new_len, fill);
+            self.heap_ptr = self.heap.as_ptr() as usize as u32;
+            self.len = self.heap.len() as u32;
         }
     }
 }
@@ -1653,9 +1750,10 @@ impl std::ops::Deref for PropSlots {
 
     #[inline]
     fn deref(&self) -> &[JsValue] {
-        match self {
-            Self::Inline { len, data } => &data[..usize::from(*len)],
-            Self::Heap(v) => v.as_slice(),
+        if self.heap_ptr == 0 {
+            &self.inline[..self.len as usize]
+        } else {
+            self.heap.as_slice()
         }
     }
 }
@@ -1663,9 +1761,10 @@ impl std::ops::Deref for PropSlots {
 impl std::ops::DerefMut for PropSlots {
     #[inline]
     fn deref_mut(&mut self) -> &mut [JsValue] {
-        match self {
-            Self::Inline { len, data } => &mut data[..usize::from(*len)],
-            Self::Heap(v) => v.as_mut_slice(),
+        if self.heap_ptr == 0 {
+            &mut self.inline[..self.len as usize]
+        } else {
+            self.heap.as_mut_slice()
         }
     }
 }
@@ -1684,74 +1783,99 @@ impl<'a> IntoIterator for &'a PropSlots {
 /// mode via `dict`), prototype link, compact 8-byte property slots (`JsValue`,
 /// with `JsValue::EMPTY` for deleted properties and `TAG_ACCESSOR` pointing to
 /// a GC-boxed accessor pair), extensibility flag, and optional specialized payload.
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct JsObject {
     pub shape: ShapeId,
-    pub proto: Option<GcRef>,
-    pub slots: PropSlots,
-    pub dict: Option<Box<DictProps>>,
-    pub extensible: bool,
-    pub sealed_elements: bool,
-    pub frozen_elements: bool,
-    /// True once any canonical array-index property has been defined on this object.
-    pub has_index_props: bool,
     /// True once this object has been installed as the prototype of any other object;
     /// mutations to such objects bump `Runtime::proto_epoch` to invalidate prototype ICs.
     pub is_proto: bool,
+    pub extensible: bool,
+    pub sealed_elements: bool,
+    pub frozen_elements: bool,
+    pub slots: PropSlots,
     pub kind: ObjectKind,
+    pub proto: Option<GcRef>,
+    pub dict: Option<Box<DictProps>>,
     pub private_slots: Option<Box<PrivateStorage>>,
+    /// True once any canonical array-index property has been defined on this object.
+    pub has_index_props: bool,
+    pub(crate) gc_live: bool,
+    pub(crate) gc_marked: bool,
 }
 
+#[cfg(target_arch = "wasm32")]
 const _: () = {
-    assert!(std::mem::size_of::<JsObject>() <= 128);
+    use std::mem::{offset_of, size_of};
+    assert!(offset_of!(JsObject, shape) == OBJ_OFF_SHAPE as usize);
+    assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_IS_PROTO as usize);
+    assert!(
+        offset_of!(JsObject, slots) + offset_of!(PropSlots, heap_ptr)
+            == OBJ_OFF_SLOTS_HEAP_PTR as usize
+    );
+    assert!(
+        offset_of!(JsObject, slots) + offset_of!(PropSlots, inline)
+            == OBJ_OFF_SLOTS_INLINE as usize
+    );
+    assert!(offset_of!(JsObject, kind) == OBJ_OFF_KIND_TAG as usize);
+    assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));
+    assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));
+    assert!(offset_of!(Heap, objects) == 0);
+    assert!(offset_of!(ObjectArena, fast_ptr) == 0);
 };
 
 impl JsObject {
     pub fn new_ordinary(proto: Option<GcRef>) -> Self {
         Self {
             shape: ShapeTable::EMPTY,
-            proto,
-            slots: PropSlots::new(),
-            dict: None,
+            is_proto: false,
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
-            has_index_props: false,
-            is_proto: false,
+            slots: PropSlots::new(),
             kind: ObjectKind::Ordinary,
+            proto,
+            dict: None,
             private_slots: None,
+            has_index_props: false,
+            gc_live: false,
+            gc_marked: false,
         }
     }
 
     pub fn new_array(proto: Option<GcRef>, elems: Vec<JsValue>) -> Self {
         Self {
             shape: ShapeTable::EMPTY,
-            proto,
-            slots: PropSlots::new(),
-            dict: None,
+            is_proto: false,
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
-            has_index_props: false,
-            is_proto: false,
+            slots: PropSlots::new(),
             kind: ObjectKind::Array(elems),
+            proto,
+            dict: None,
             private_slots: None,
+            has_index_props: false,
+            gc_live: false,
+            gc_marked: false,
         }
     }
 
     pub fn new_function(proto: Option<GcRef>, func: JsFunction) -> Self {
         Self {
             shape: ShapeTable::EMPTY,
-            proto,
-            slots: PropSlots::new(),
-            dict: None,
+            is_proto: false,
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
-            has_index_props: false,
-            is_proto: false,
+            slots: PropSlots::new(),
             kind: ObjectKind::Function(func),
+            proto,
+            dict: None,
             private_slots: None,
+            has_index_props: false,
+            gc_live: false,
+            gc_marked: false,
         }
     }
 
@@ -1850,6 +1974,103 @@ pub struct JsEnv {
     pub slots: Vec<JsValue>,
     pub names: Vec<(SymId, bool)>,
     pub is_var_env: bool,
+}
+
+/// 128-byte-aligned object slot on `wasm32` so compiled JS-to-WASM inline ICs
+/// index `objects_ptr + (id << 7)` directly in linear memory with zero helper call.
+#[cfg_attr(target_arch = "wasm32", repr(C, align(128)))]
+#[cfg_attr(not(target_arch = "wasm32"), repr(C))]
+struct ObjectArenaSlot {
+    val: JsObject,
+}
+
+/// Specialized dense object arena keeping `fast_ptr` at offset 0 for direct
+/// linear-memory reads from compiled JS-to-WASM inline property caches.
+#[repr(C)]
+struct ObjectArena {
+    fast_ptr: u32,
+    slots: Vec<ObjectArenaSlot>,
+    free: Vec<u32>,
+    live_count: usize,
+}
+
+impl ObjectArena {
+    fn with_capacity(cap: usize) -> Self {
+        let slots = Vec::with_capacity(cap);
+        let fast_ptr = slots.as_ptr() as usize as u32;
+        Self {
+            fast_ptr,
+            slots,
+            free: Vec::new(),
+            live_count: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc(&mut self, mut val: JsObject) -> GcRef {
+        val.gc_live = true;
+        val.gc_marked = false;
+        self.live_count += 1;
+        if let Some(id) = self.free.pop() {
+            self.slots[id as usize].val = val;
+            GcRef(id)
+        } else {
+            let id = self.slots.len() as u32;
+            self.slots.push(ObjectArenaSlot { val });
+            self.fast_ptr = self.slots.as_ptr() as usize as u32;
+            GcRef(id)
+        }
+    }
+
+    #[inline]
+    fn get(&self, r: GcRef) -> &JsObject {
+        let obj = &self.slots[r.0 as usize].val;
+        debug_assert!(obj.gc_live, "dangling GcRef");
+        obj
+    }
+
+    #[inline]
+    fn get_mut(&mut self, r: GcRef) -> &mut JsObject {
+        let obj = &mut self.slots[r.0 as usize].val;
+        debug_assert!(obj.gc_live, "dangling GcRef");
+        obj
+    }
+
+    #[inline]
+    fn get_opt(&self, r: GcRef) -> Option<&JsObject> {
+        let obj = &self.slots.get(r.0 as usize)?.val;
+        obj.gc_live.then_some(obj)
+    }
+
+    #[inline]
+    fn get_opt_mut(&mut self, r: GcRef) -> Option<&mut JsObject> {
+        let obj = &mut self.slots.get_mut(r.0 as usize)?.val;
+        obj.gc_live.then_some(obj)
+    }
+
+    #[inline]
+    fn is_live(&self, r: GcRef) -> bool {
+        self.slots.get(r.0 as usize).is_some_and(|s| s.val.gc_live)
+    }
+
+    #[inline]
+    fn is_marked(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.val.gc_live && s.val.gc_marked)
+    }
+
+    #[inline]
+    fn mark(&mut self, r: GcRef) -> bool {
+        if let Some(slot) = self.slots.get_mut(r.0 as usize)
+            && slot.val.gc_live
+            && !slot.val.gc_marked
+        {
+            slot.val.gc_marked = true;
+            return true;
+        }
+        false
+    }
 }
 
 struct ArenaSlot<T> {
@@ -2061,8 +2282,9 @@ impl ShadowStack {
 const GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
 
 /// Dense typed-arena tracing mark-sweep garbage collector.
+#[repr(C)]
 pub struct Heap {
-    objects: TypedArena<JsObject>,
+    objects: ObjectArena,
     strings: TypedArena<JsString>,
     envs: TypedArena<JsEnv>,
     bigints: TypedArena<JsBigInt>,
@@ -2102,7 +2324,7 @@ enum MarkWork {
 impl Heap {
     pub fn new() -> Self {
         Self {
-            objects: TypedArena::with_capacity(256),
+            objects: ObjectArena::with_capacity(256),
             strings: TypedArena::with_capacity(128),
             envs: TypedArena::with_capacity(64),
             bigints: TypedArena::with_capacity(16),
@@ -2271,8 +2493,10 @@ impl Heap {
     /// Returns all currently live `HostObjectData` entries in the heap (used on `Runtime::drop`).
     pub fn collect_live_host_objects(&self) -> Vec<crate::ext::HostObjectData> {
         let mut out = Vec::new();
-        for slot in self.objects.slots.iter().flatten() {
-            if let ObjectKind::HostObject(data) = slot.val.kind {
+        for slot in &self.objects.slots {
+            if slot.val.gc_live
+                && let ObjectKind::HostObject(data) = slot.val.kind
+            {
                 out.push(data);
             }
         }
@@ -2447,8 +2671,8 @@ impl Heap {
                 }
             }
             for (wm_ref, dead_keys) in dead_wm {
-                if let Some(Some(slot)) = self.objects.slots.get_mut(wm_ref.0 as usize)
-                    && let ObjectKind::WeakMap(entries) = &mut slot.val.kind
+                if let Some(obj) = self.objects.get_opt_mut(wm_ref)
+                    && let ObjectKind::WeakMap(entries) = &mut obj.kind
                 {
                     for k in dead_keys {
                         entries.remove(&k);
@@ -2476,8 +2700,8 @@ impl Heap {
                 }
             }
             for (ws_ref, dead_keys) in dead_ws {
-                if let Some(Some(slot)) = self.objects.slots.get_mut(ws_ref.0 as usize)
-                    && let ObjectKind::WeakSet(entries) = &mut slot.val.kind
+                if let Some(obj) = self.objects.get_opt_mut(ws_ref)
+                    && let ObjectKind::WeakSet(entries) = &mut obj.kind
                 {
                     for k in dead_keys {
                         entries.remove(&k);
@@ -2498,8 +2722,8 @@ impl Heap {
                 }
             }
             for wr_ref in dead_wrs {
-                if let Some(Some(slot)) = self.objects.slots.get_mut(wr_ref.0 as usize)
-                    && let ObjectKind::WeakRef(target) = &mut slot.val.kind
+                if let Some(obj) = self.objects.get_opt_mut(wr_ref)
+                    && let ObjectKind::WeakRef(target) = &mut obj.kind
                 {
                     *target = None;
                 }
@@ -2534,8 +2758,8 @@ impl Heap {
             }
             for (fr_ref, dead_targets, dead_tokens) in updates {
                 let has_dead_target = !dead_targets.is_empty();
-                if let Some(Some(slot)) = self.objects.slots.get_mut(fr_ref.0 as usize)
-                    && let ObjectKind::FinalizationRegistry(fr) = &mut slot.val.kind
+                if let Some(obj) = self.objects.get_opt_mut(fr_ref)
+                    && let ObjectKind::FinalizationRegistry(fr) = &mut obj.kind
                 {
                     for idx in dead_targets {
                         fr.cells[idx].target = None;
@@ -2562,10 +2786,10 @@ impl Heap {
         // Sweep objects arena, compacting Map/Set tombstones on live collections and
         // running resource finalizers on unreachable objects.
         for (idx, slot) in self.objects.slots.iter_mut().enumerate() {
-            if let Some(s) = slot {
-                if s.marked {
-                    s.marked = false;
-                    match &mut s.val.kind {
+            if slot.val.gc_live {
+                if slot.val.gc_marked {
+                    slot.val.gc_marked = false;
+                    match &mut slot.val.kind {
                         ObjectKind::Map(m)
                             if m.iter_depth == 0
                                 && m.entries.len() > m.live_len.saturating_mul(2) + 16
@@ -2587,7 +2811,7 @@ impl Heap {
                         _ => {}
                     }
                 } else {
-                    match &s.val.kind {
+                    match &slot.val.kind {
                         ObjectKind::RegExp(re) => self.regexp.free(re.handle),
                         ObjectKind::WasmModule(wm) => {
                             let _ = crate::host::host_module_unload(wm.mod_id);
@@ -2629,7 +2853,9 @@ impl Heap {
                         }
                         _ => {}
                     }
-                    *slot = None;
+                    // Reset to empty dead ordinary object (`shape == 0`, `gc_live == false`)
+                    // dropping owned buffers/boxes without any allocation.
+                    slot.val = JsObject::new_ordinary(None);
                     self.objects.free.push(idx as u32);
                     self.objects.live_count -= 1;
                     freed += 1;
@@ -2645,7 +2871,10 @@ impl Heap {
     /// Collects all `script_id`s still referenced by live compiled closures or generators.
     pub fn collect_live_script_ids(&self, out: &mut Vec<u32>) {
         out.clear();
-        for slot in self.objects.slots.iter().flatten() {
+        for slot in &self.objects.slots {
+            if !slot.val.gc_live {
+                continue;
+            }
             match &slot.val.kind {
                 ObjectKind::Function(JsFunction::Compiled { script_id, .. }) => {
                     out.push(*script_id);
@@ -3035,7 +3264,10 @@ fn trace_generator_data(g: &GeneratorData, children: &mut Vec<GcRoot>) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        for slot in self.objects.slots.iter().flatten() {
+        for slot in &self.objects.slots {
+            if !slot.val.gc_live {
+                continue;
+            }
             match &slot.val.kind {
                 ObjectKind::RegExp(re) => self.regexp.free(re.handle),
                 ObjectKind::WasmModule(wm) => {
@@ -3069,32 +3301,36 @@ mod tests {
     #[test]
     fn prop_slots_inline_spill_and_resize_invariants() {
         let mut s = PropSlots::new();
-        assert!(matches!(s, PropSlots::Inline { len: 0, .. }));
+        assert!(s.is_inline());
         assert_eq!(s.len(), 0);
 
         for i in 0..INLINE_PROP_SLOTS {
             s.push(JsValue::from_number(i as f64));
         }
-        assert!(matches!(s, PropSlots::Inline { len: 4, .. }));
+        assert!(s.is_inline());
         assert_eq!(s.len(), 4);
         assert_eq!(s[3].as_number(), Some(3.0));
 
         // 5th push spills cleanly to heap preserving all existing slots.
         s.push(JsValue::from_number(4.0));
-        assert!(matches!(s, PropSlots::Heap(_)));
+        assert!(!s.is_inline());
         assert_eq!(s.len(), 5);
         for i in 0..5 {
             assert_eq!(s[i].as_number(), Some(i as f64));
         }
+        let cloned = s.clone();
+        assert!(!cloned.is_inline());
+        assert_ne!(cloned.heap_ptr, s.heap_ptr);
+        assert_eq!(cloned[4].as_number(), Some(4.0));
 
         // Resize within inline stays inline; resize past 4 spills cleanly.
         let mut r = PropSlots::from_inline1(JsValue::from_number(9.0));
         r.resize(4, JsValue::EMPTY);
-        assert!(matches!(r, PropSlots::Inline { len: 4, .. }));
+        assert!(r.is_inline());
         assert_eq!(r[0].as_number(), Some(9.0));
         assert!(r[3].is_empty());
         r.resize(6, JsValue::UNDEFINED);
-        assert!(matches!(r, PropSlots::Heap(_)));
+        assert!(!r.is_inline());
         assert_eq!(r.len(), 6);
         assert_eq!(r[0].as_number(), Some(9.0));
         assert!(r[3].is_empty());

@@ -891,13 +891,13 @@ pub extern "C" fn js_rt_new_object_shape(
             for (i, dst_slot) in data.iter_mut().enumerate().take(n) {
                 *dst_slot = rt.shadow.get(base + i);
             }
-            crate::gc::PropSlots::Inline { len: n as u8, data }
+            crate::gc::PropSlots::from_inline_array(n as u32, data)
         } else {
             let mut v = Vec::with_capacity(n);
             for i in 0..n {
                 v.push(rt.shadow.get(base + i));
             }
-            crate::gc::PropSlots::Heap(v)
+            crate::gc::PropSlots::from_vec(v)
         };
         let shape = ShapeId(shape_id);
         let cached = rt.shapes.get(shape).has_index_props;
@@ -912,19 +912,11 @@ pub extern "C" fn js_rt_new_object_shape(
             rt.shapes.get_mut(shape).has_index_props = if has { 2 } else { 1 };
             has
         };
-        let r = rt.heap.alloc_object(JsObject {
-            shape,
-            proto: Some(rt.intrinsics.object_proto),
-            slots,
-            dict: None,
-            extensible: true,
-            sealed_elements: false,
-            frozen_elements: false,
-            has_index_props,
-            is_proto: false,
-            kind: ObjectKind::Ordinary,
-            private_slots: None,
-        });
+        let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.object_proto));
+        obj.shape = shape;
+        obj.slots = slots;
+        obj.has_index_props = has_index_props;
+        let r = rt.heap.alloc_object(obj);
         rt.shadow.set(dst as usize, JsValue::from_object(r));
     });
 }
@@ -1132,11 +1124,12 @@ fn js_rt_get_prop_ic_slow(
                             proto_ref: crate::runtime::PROP_IC_NO_PROTO,
                             proto_epoch: 0,
                         };
-                        rt.scripts[script_id]
-                            .as_mut()
-                            .expect("script registered")
-                            .prop_ics[ic_idx]
-                            .insert(entry);
+                        let script = rt.scripts[script_id].as_mut().expect("script registered");
+                        script.prop_ics[ic_idx].insert(entry);
+                        script.mono_ics[ic_idx] = crate::runtime::MonoIc {
+                            shape: shape_id,
+                            slot: prop.slot,
+                        };
                     }
                     return 0;
                 }
@@ -1330,11 +1323,12 @@ fn js_rt_set_prop_ic_slow(
                             proto_ref: crate::runtime::PROP_IC_NO_PROTO,
                             proto_epoch: 0,
                         };
-                        rt.scripts[script_id]
-                            .as_mut()
-                            .expect("script registered")
-                            .prop_ics[ic_idx]
-                            .insert(entry);
+                        let script = rt.scripts[script_id].as_mut().expect("script registered");
+                        script.prop_ics[ic_idx].insert(entry);
+                        script.mono_ics[ic_idx] = crate::runtime::MonoIc {
+                            shape: new_shape,
+                            slot: prop.slot,
+                        };
                     } else if extensible
                         && cur_proto.map_or(crate::runtime::PROP_IC_NO_PROTO, |p| p.0) == proto_raw
                         && !rt

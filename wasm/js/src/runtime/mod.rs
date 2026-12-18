@@ -141,6 +141,25 @@ impl PropIc {
     }
 }
 
+/// Compact 8-byte monomorphic property inline cache entry read directly by
+/// inline compiled JS-to-WASM property GET/SET fast paths.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MonoIc {
+    pub shape: u32,
+    pub slot: u32,
+}
+
+impl Default for MonoIc {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            shape: PROP_IC_EMPTY_SHAPE,
+            slot: 0,
+        }
+    }
+}
+
 /// Active dynamically compiled JS-to-WASM script registered in this realm.
 #[derive(Clone, Debug)]
 pub struct CompiledScript {
@@ -154,6 +173,9 @@ pub struct CompiledScript {
     pub const_shapes: Vec<crate::value::ShapeId>,
     /// Per-site 4-way polymorphic property inline caches.
     pub prop_ics: Vec<PropIc>,
+    /// Fixed-address per-site monomorphic fast-path ICs indexed directly from
+    /// compiled JS-to-WASM code (allocated once per script, never resized).
+    pub mono_ics: Vec<MonoIc>,
     /// Per-script GC-rooted BigInt literal pool (released automatically on unload).
     pub const_bigints: Vec<GcRef>,
     /// Per-script GC-rooted tagged template literal sites (cached frozen objects).
@@ -454,6 +476,12 @@ pub struct Runtime {
     /// Kept at offset 0 (`sp` +0, `cap` +4, `ptr` +8) so compiled JS-to-WASM
     /// functions inline shadow-stack frame bumps and pops directly off `P_RT`.
     pub shadow: ShadowStack,
+    /// Raw `wasm32` pointer to `self.script_ic_ptrs.as_ptr()` at offset 12
+    /// (`RT_OFF_IC_TABLE_PTR`), allowing compiled JS prologues to load their
+    /// script's `mono_ics` base address in two instructions.
+    pub fast_ic_ptrs: u32,
+    /// Kept at offset 16 (`RT_OFF_OBJECTS_PTR`) with `objects.fast_ptr` at +0
+    /// so inline monomorphic property ICs index `JsObject` slots directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
     pub interner: Interner,
@@ -481,6 +509,9 @@ pub struct Runtime {
     pub direct_eval_compiler: Option<DirectEvalCompilerFn>,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
     pub scripts: Vec<Option<CompiledScript>>,
+    /// Parallel `wasm32` pointer table (`script_id -> script.mono_ics.as_ptr() as u32`)
+    /// mirrored into `Runtime::fast_ic_ptrs` for inline compiled JS IC prologues.
+    pub script_ic_ptrs: Vec<u32>,
     /// Number of currently loaded dynamic user scripts eligible for Tier-1 -> Cranelift Tier-2 promotion.
     pub unoptimized_scripts: u32,
     /// Low-overhead sampling counter for intra-script tier-up accounting.
@@ -592,6 +623,16 @@ impl Drop for Runtime {
 
 const _: () = {
     assert!(std::mem::offset_of!(Runtime, shadow) == 0);
+};
+
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(Runtime, fast_ic_ptrs) == crate::gc::RT_OFF_IC_TABLE_PTR as usize);
+    assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
+    assert!(std::mem::size_of::<MonoIc>() == 8);
+    assert!(offset_of!(MonoIc, shape) == 0);
+    assert!(offset_of!(MonoIc, slot) == 4);
 };
 
 /// RAII guard that restores `Runtime::shadow` to its entry stack pointer on drop,
@@ -924,10 +965,11 @@ impl Runtime {
         }
 
         let mut rt = Self {
+            shadow,
+            fast_ic_ptrs: 0,
             heap,
             shapes,
             interner,
-            shadow,
             intrinsics,
             global_obj,
             pending_exception: JsValue::UNDEFINED,
@@ -943,6 +985,7 @@ impl Runtime {
             eval_compiler: None,
             direct_eval_compiler: None,
             scripts: Vec::new(),
+            script_ic_ptrs: Vec::new(),
             unoptimized_scripts: 0,
             tier_up_sample: 0,
             active_scripts: Vec::new(),
@@ -1621,6 +1664,35 @@ impl Runtime {
         freed
     }
 
+    /// Installs `script` at `script_id` and updates `script_ic_ptrs` /
+    /// `fast_ic_ptrs` so inline compiled JS property ICs resolve its `mono_ics`.
+    pub fn register_script(&mut self, script_id: u32, script: CompiledScript) {
+        let idx = script_id as usize;
+        if self.scripts.len() <= idx {
+            self.scripts.resize(idx + 1, None);
+        }
+        if self.script_ic_ptrs.len() <= idx {
+            self.script_ic_ptrs.resize(idx + 1, 0);
+        }
+        let ic_ptr = if script.mono_ics.is_empty() {
+            0
+        } else {
+            script.mono_ics.as_ptr() as usize as u32
+        };
+        self.scripts[idx] = Some(script);
+        self.script_ic_ptrs[idx] = ic_ptr;
+        self.fast_ic_ptrs = self.script_ic_ptrs.as_ptr() as usize as u32;
+    }
+
+    /// Clears `script_id` from `scripts` and zeroes its `script_ic_ptrs` entry.
+    pub fn unregister_script(&mut self, script_id: u32) -> Option<CompiledScript> {
+        let idx = script_id as usize;
+        if idx < self.script_ic_ptrs.len() {
+            self.script_ic_ptrs[idx] = 0;
+        }
+        self.scripts.get_mut(idx).and_then(Option::take)
+    }
+
     /// Unloads dynamically compiled script modules that are neither on the active
     /// call stack nor referenced by any live compiled JS closure.
     pub fn unload_dead_scripts(&mut self) {
@@ -1643,6 +1715,9 @@ impl Runtime {
                 }
                 let _ = host_module_unload(script.mod_id);
                 *slot = None;
+                if idx < self.script_ic_ptrs.len() {
+                    self.script_ic_ptrs[idx] = 0;
+                }
             }
         }
     }
@@ -3874,7 +3949,7 @@ impl Runtime {
             return;
         }
         let weight = if is_cross_entry {
-            if script.funcs.len() <= 8 && script.wasm_bytes <= 32 * 1024 {
+            if script.funcs.len() <= 8 && script.wasm_bytes <= 64 * 1024 {
                 65_536
             } else {
                 256
