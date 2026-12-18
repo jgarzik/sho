@@ -328,32 +328,40 @@ impl Store {
         // Phase 2: Pre-check memory and table aggregate limits and perform ALL
         // fallible allocations (memories + table buffers) BEFORE mutating `self`
         // so Phase 3 is completely infallible.
-        let mut local_table_mins: Vec<usize> = Vec::new();
+        let mut local_table_specs: Vec<(usize, bool)> = Vec::new();
         let (local_mem_types, local_table_count, local_table_min_sum) = match compiled.backing() {
             CompiledBacking::Dynamic(d) => {
                 let m = d.validated.module();
                 let mut sum: u32 = 0;
-                local_table_mins.reserve_exact(m.tables.len());
+                local_table_specs.reserve_exact(m.tables.len());
                 for td in &m.tables {
                     let min = u32::try_from(td.ty.limits.min)
                         .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
                     sum = sum
                         .checked_add(min)
                         .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-                    local_table_mins.push(min as usize);
+                    let canon_elem = self
+                        .types
+                        .resolve_ref_type(td.ty.elem_type, &store_type_ids)
+                        .expect("validated table elem type");
+                    local_table_specs.push((min as usize, self.is_func_ref_table(canon_elem)));
                 }
                 (m.memories.as_slice(), m.tables.len(), sum)
             }
             CompiledBacking::Static(s) => {
                 let mut sum: u32 = 0;
-                local_table_mins.reserve_exact(s.tables.len());
+                local_table_specs.reserve_exact(s.tables.len());
                 for td in s.tables {
                     let min = u32::try_from(td.ty.limits.min)
                         .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
                     sum = sum
                         .checked_add(min)
                         .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-                    local_table_mins.push(min as usize);
+                    let canon_elem = self
+                        .types
+                        .resolve_ref_type(td.ty.elem_type, &store_type_ids)
+                        .expect("static table elem type");
+                    local_table_specs.push((min as usize, self.is_func_ref_table(canon_elem)));
                 }
                 (s.memories, s.tables.len(), sum)
             }
@@ -381,13 +389,20 @@ impl Store {
             return Err(LinkError::Memory(MemoryError::LimitExceeded));
         }
 
-        let mut new_table_bufs: Vec<Vec<RawVal>> = Vec::with_capacity(local_table_count);
-        for &min_len in &local_table_mins {
+        let mut new_table_bufs: Vec<(Vec<RawVal>, Vec<IndirectDispatchEntry>, bool)> =
+            Vec::with_capacity(local_table_count);
+        for &(min_len, has_dispatch) in &local_table_specs {
             let mut elems = Vec::new();
             elems
                 .try_reserve_exact(min_len)
                 .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-            new_table_bufs.push(elems);
+            let mut dispatch = Vec::new();
+            if has_dispatch {
+                dispatch
+                    .try_reserve_exact(min_len)
+                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+            }
+            new_table_bufs.push((elems, dispatch, has_dispatch));
         }
 
         let mut new_memories: Vec<Box<MemoryEntity>> = Vec::with_capacity(local_mem_types.len());
@@ -631,7 +646,7 @@ impl Store {
                     let table_len = if is_imported {
                         self.tables[*t_addr].elems.len()
                     } else {
-                        local_table_mins[*t_addr - base_tables]
+                        local_table_specs[*t_addr - base_tables].0
                     };
                     let ok = usize::try_from(*off)
                         .ok()
@@ -672,7 +687,7 @@ impl Store {
                     let table_len = if is_imported {
                         self.tables[imported_tables[t_idx] as usize].elems.len()
                     } else {
-                        local_table_mins[t_idx - imported_tables.len()]
+                        local_table_specs[t_idx - imported_tables.len()].0
                     };
                     let ok = usize::try_from(seg.offset)
                         .ok()
@@ -917,10 +932,15 @@ impl Store {
                         .resolve_ref_type(td.ty.elem_type, &store_type_ids)
                         .expect("validated table elem type");
                     let len = td.ty.limits.min as usize;
-                    let mut elems = new_table_bufs
+                    let (mut elems, mut dispatch, has_dispatch) = new_table_bufs
                         .next()
                         .expect("pre-allocated local table buffer");
                     elems.resize(len, init_val);
+                    if has_dispatch {
+                        let ent =
+                            IndirectDispatchEntry::from_func_table(&self.func_entries, init_val);
+                        dispatch.resize(len, ent);
+                    }
                     let addr = self.tables.len() as u32;
                     self.tables.push(Table::new(
                         td.ty.elem_type,
@@ -928,6 +948,8 @@ impl Store {
                         td.ty.limits.is_64,
                         td.ty.limits.max,
                         elems,
+                        has_dispatch,
+                        dispatch,
                     ));
                     table_ids.push(addr);
                 }
@@ -1052,10 +1074,15 @@ impl Store {
                         .resolve_ref_type(td.ty.elem_type, &store_type_ids)
                         .expect("static table elem type");
                     let len = td.ty.limits.min as usize;
-                    let mut elems = new_table_bufs
+                    let (mut elems, mut dispatch, has_dispatch) = new_table_bufs
                         .next()
                         .expect("pre-allocated local table buffer");
                     elems.resize(len, init_val);
+                    if has_dispatch {
+                        let ent =
+                            IndirectDispatchEntry::from_func_table(&self.func_entries, init_val);
+                        dispatch.resize(len, ent);
+                    }
                     let addr = self.tables.len() as u32;
                     self.tables.push(Table::new(
                         td.ty.elem_type,
@@ -1063,6 +1090,8 @@ impl Store {
                         td.ty.limits.is_64,
                         td.ty.limits.max,
                         elems,
+                        has_dispatch,
+                        dispatch,
                     ));
                     table_ids.push(addr);
                 }
@@ -1169,7 +1198,7 @@ impl Store {
 
         // Phase 4: Apply active element segments in spec order.
         for (t_addr, off, values) in active_elems_to_apply {
-            apply_active_elem(&mut self.tables[t_addr], off, &values)?;
+            apply_active_elem(&mut self.tables[t_addr], off, &values, &self.func_entries)?;
         }
 
         // Phase 5: Apply active data segments in spec order.
@@ -1236,6 +1265,7 @@ pub(super) fn apply_active_elem(
     tab: &mut Table,
     off: u64,
     values: &[RawVal],
+    func_entries: &[FuncTableEntry],
 ) -> Result<(), LinkError> {
     let off = usize::try_from(off).map_err(|_| LinkError::Trap(Trap::UndefinedElement))?;
     let end = off
@@ -1244,7 +1274,7 @@ pub(super) fn apply_active_elem(
     if end > tab.elems.len() {
         return Err(LinkError::Trap(Trap::UndefinedElement));
     }
-    tab.elems[off..end].copy_from_slice(values);
+    tab.copy_elems_from(off, values, func_entries);
     Ok(())
 }
 

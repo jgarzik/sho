@@ -23,8 +23,8 @@ use crate::cranelift::can_compile_with_cranelift;
 use crate::gc::{TAG_GC_OBJ, TAG_HOST_EXTERN, TAG_I31, TAG_MASK};
 pub use crate::runtime::ValSlot;
 use crate::runtime::{
-    FuncTableEntry, MemoryView, RawVal, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView,
-    VmCtx, eval_const_expr_slot,
+    FuncTableEntry, IndirectDispatchEntry, MemoryView, RawVal, ResolvedFunc, RuntimeHelpers,
+    StoreRuntime, TableView, VmCtx, eval_const_expr_slot,
 };
 use crate::trap::TrapCode;
 pub use crate::trap::TrapSite;
@@ -75,6 +75,13 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, size_of::<TableView>() as u64);
     h = fnv_mix(h, offset_of!(TableView, ptr) as u64);
     h = fnv_mix(h, offset_of!(TableView, len) as u64);
+    h = fnv_mix(h, offset_of!(TableView, dispatch_ptr) as u64);
+    h = fnv_mix(h, size_of::<IndirectDispatchEntry>() as u64);
+    h = fnv_mix(h, offset_of!(IndirectDispatchEntry, clif_entry_ptr) as u64);
+    h = fnv_mix(h, offset_of!(IndirectDispatchEntry, vmctx) as u64);
+    h = fnv_mix(h, offset_of!(IndirectDispatchEntry, clif_type_id) as u64);
+    h = fnv_mix(h, offset_of!(IndirectDispatchEntry, t1_type_id) as u64);
+    h = fnv_mix(h, offset_of!(IndirectDispatchEntry, entry_ptr) as u64);
     h = fnv_mix(h, size_of::<FuncTableEntry>() as u64);
     h = fnv_mix(h, offset_of!(FuncTableEntry, entry_ptr) as u64);
     h = fnv_mix(h, offset_of!(FuncTableEntry, vmctx) as u64);

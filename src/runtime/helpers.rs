@@ -915,16 +915,14 @@ pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, id
             let inst_id = (*ctx).instance_id as usize;
             let store = VmCtx::store_mut(ctx);
             let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
-            match usize::try_from(idx)
-                .ok()
-                .and_then(|i| store.tables[t_addr].elems.get_mut(i))
-            {
-                Some(slot) => {
-                    *slot = RawVal(val);
-                    Ok(())
-                }
-                None => Err(TrapCode::UndefinedElement),
+            let Ok(i) = usize::try_from(idx) else {
+                return Err(TrapCode::UndefinedElement);
+            };
+            if i >= store.tables[t_addr].elems.len() {
+                return Err(TrapCode::UndefinedElement);
             }
+            store.tables[t_addr].set_elem(i, RawVal(val), &store.func_entries);
+            Ok(())
         });
     }
 }
@@ -979,11 +977,10 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
             consume_fuel_units(ctx, fuel_units)?;
             let store = VmCtx::store_mut(ctx);
             let tab = &mut store.tables[t_addr];
-            if tab.elems.try_reserve_exact(delta as usize).is_err() {
+            if tab.try_reserve_elems(delta as usize, true).is_err() {
                 return Ok(-1);
             }
-            tab.elems.resize(new_len as usize, RawVal(init_val));
-            tab.sync_view();
+            tab.resize_elems(new_len as usize, RawVal(init_val), &store.func_entries);
             store.total_table_elements = new_total;
             Ok(old as i64)
         })
@@ -1016,7 +1013,11 @@ pub(crate) unsafe extern "C" fn rt_table_fill(
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
                 let store = VmCtx::store_mut(ctx);
                 let tab = &mut store.tables[t_addr];
-                tab.elems[start + done..start + done + chunk].fill(RawVal(val));
+                tab.fill_elems(
+                    start + done..start + done + chunk,
+                    RawVal(val),
+                    &store.func_entries,
+                );
                 done += chunk;
             }
             Ok(())
@@ -1064,8 +1065,7 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
                     let off = rem - chunk;
                     let store = VmCtx::store_mut(ctx);
                     store.tables[d_addr]
-                        .elems
-                        .copy_within(s_start + off..s_start + rem, d_start + off);
+                        .copy_elems_within(s_start + off..s_start + rem, d_start + off);
                     rem = off;
                 }
             } else {
@@ -1078,13 +1078,27 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
                     let ss = s_start + done;
                     let se = ss + chunk;
                     if d_addr == s_addr {
-                        store.tables[d_addr].elems.copy_within(ss..se, ds);
+                        store.tables[d_addr].copy_elems_within(ss..se, ds);
                     } else if d_addr < s_addr {
                         let (left, right) = store.tables.split_at_mut(s_addr);
-                        left[d_addr].elems[ds..de].copy_from_slice(&right[0].elems[ss..se]);
+                        left[d_addr].copy_elems_from_table(
+                            ds,
+                            de,
+                            &right[0],
+                            ss,
+                            se,
+                            &store.func_entries,
+                        );
                     } else {
                         let (left, right) = store.tables.split_at_mut(d_addr);
-                        right[0].elems[ds..de].copy_from_slice(&left[s_addr].elems[ss..se]);
+                        right[0].copy_elems_from_table(
+                            ds,
+                            de,
+                            &left[s_addr],
+                            ss,
+                            se,
+                            &store.func_entries,
+                        );
                     }
                     done += chunk;
                 }
@@ -1135,8 +1149,11 @@ pub(crate) unsafe extern "C" fn rt_table_init(
                     .as_deref()
                     .unwrap_or(&[]);
                 let tab = &mut store.tables[t_addr];
-                tab.elems[d_start + done..d_start + done + chunk]
-                    .copy_from_slice(&seg[s_start + done..s_start + done + chunk]);
+                tab.copy_elems_from(
+                    d_start + done,
+                    &seg[s_start + done..s_start + done + chunk],
+                    &store.func_entries,
+                );
                 done += chunk;
             }
             Ok(())

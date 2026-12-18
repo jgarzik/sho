@@ -18,7 +18,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 use crate::binary::{BlockType, FuncType, Instr, MemArg, ValType};
 use crate::runtime::{
-    FuncTableEntry, MemoryView, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView, VmCtx,
+    IndirectDispatchEntry, MemoryView, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView, VmCtx,
 };
 use crate::trap::TrapCode;
 use crate::validate::ValidatedModule;
@@ -52,7 +52,7 @@ impl Mf {
 const VAL_SLOT_BYTES: i32 = std::mem::size_of::<crate::runtime::ValSlot>() as i32;
 const _: () = assert!(std::mem::size_of::<crate::runtime::ValSlot>() == 16);
 const _: () = assert!(std::mem::size_of::<crate::runtime::RawVal>() == 8);
-const _: () = assert!(std::mem::size_of::<FuncTableEntry>() == 32);
+const _: () = assert!(std::mem::size_of::<IndirectDispatchEntry>() == 32);
 
 /// Converts a scalar WebAssembly [`ValType`] into its Cranelift [`Type`].
 #[inline]
@@ -516,6 +516,12 @@ struct Translator<'a> {
     func_refs: HashMap<u32, FuncRef>,
     tail_sigs: HashMap<u32, SigRef>,
     helper_sigs: HashMap<usize, SigRef>,
+    /// Hoisted immutable `TableView` pointers (`vmctx->tables[table_idx]`) for
+    /// functions containing `call_indirect`, eliminating redundant loop reloads.
+    cached_table_views: HashMap<u32, Value>,
+    /// Hoisted immutable canonical type IDs (`vmctx->type_ids[type_idx]`) for
+    /// functions containing `call_indirect`.
+    cached_type_ids: HashMap<u32, Value>,
 }
 
 /// Pre-scans `body` to check whether the function makes any calls (requiring a
@@ -640,6 +646,58 @@ pub(super) fn translate_function(
         builder.append_block_param(ret_block, clif_type(r));
     }
 
+    // Pre-hoist up to 4 distinct `TableView` pointers and canonical `type_ids`
+    // referenced by `call_indirect`/`return_call_indirect` into the entry block
+    // so inner loops avoid reloading immutable `VmCtx` metadata across calls.
+    let mut cached_table_views: HashMap<u32, Value> = HashMap::new();
+    let mut cached_type_ids: HashMap<u32, Value> = HashMap::new();
+    if non_leaf {
+        let mut tables_seen: Vec<u32> = Vec::new();
+        let mut types_seen: Vec<u32> = Vec::new();
+        for instr in &body.body {
+            if let Instr::CallIndirect {
+                type_idx,
+                table_idx,
+            }
+            | Instr::ReturnCallIndirect {
+                type_idx,
+                table_idx,
+            } = *instr
+            {
+                if tables_seen.len() < 4 && !tables_seen.contains(&table_idx) {
+                    tables_seen.push(table_idx);
+                }
+                if types_seen.len() < 4 && !types_seen.contains(&type_idx) {
+                    types_seen.push(type_idx);
+                }
+            }
+        }
+        if !tables_seen.is_empty() {
+            let tables_ptr =
+                builder
+                    .ins()
+                    .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, tables) as i32);
+            for tidx in tables_seen {
+                let tv = builder
+                    .ins()
+                    .load(I64, mf.readonly, tables_ptr, (tidx as i32) * 8);
+                cached_table_views.insert(tidx, tv);
+            }
+        }
+        if !types_seen.is_empty() {
+            let type_ids_ptr =
+                builder
+                    .ins()
+                    .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, type_ids) as i32);
+            for ty_idx in types_seen {
+                let tid = builder
+                    .ins()
+                    .load(I32, mf.readonly, type_ids_ptr, (ty_idx as i32) * 4);
+                cached_type_ids.insert(ty_idx, tid);
+            }
+        }
+    }
+
     let mut tr = Translator {
         validated,
         builder,
@@ -668,6 +726,8 @@ pub(super) fn translate_function(
         func_refs: HashMap::new(),
         tail_sigs: HashMap::new(),
         helper_sigs: HashMap::new(),
+        cached_table_views,
+        cached_type_ids,
     };
 
     if non_leaf {
@@ -968,18 +1028,24 @@ impl<'a> Translator<'a> {
         let wasm_args = self.pop_n(ft.params.len());
         let tail_sig_ref = self.get_tail_sig(type_idx);
 
-        // Inline fast path: check table bounds, func_addr bounds, exact store_type_id,
-        // and `clif_delta != 0` for direct `CallConv::Tail` dispatch.
-        let tables_ptr = self.builder.ins().load(
-            I64,
-            self.mf.readonly,
-            self.vmctx,
-            offset_of!(VmCtx, tables) as i32,
-        );
-        let table_view =
+        // Inline fast path via per-table direct dispatch array (`TableView::dispatch_ptr`):
+        // 1. Check `elem_idx < table_view.len` (`UndefinedElement` on OOB).
+        // 2. Index 32-byte `IndirectDispatchEntry` (`shl 5`).
+        // 3. Single compare `slot.clif_type_id == exp_tid` proves non-null, exact
+        //    canonical type match, and non-null `clif_entry_ptr` simultaneously.
+        let table_view = if let Some(&tv) = self.cached_table_views.get(&table_idx) {
+            tv
+        } else {
+            let tables_ptr = self.builder.ins().load(
+                I64,
+                self.mf.readonly,
+                self.vmctx,
+                offset_of!(VmCtx, tables) as i32,
+            );
             self.builder
                 .ins()
-                .load(I64, self.mf.readonly, tables_ptr, (table_idx as i32) * 8);
+                .load(I64, self.mf.readonly, tables_ptr, (table_idx as i32) * 8)
+        };
         let table_len = self.builder.ins().load(
             I64,
             self.mf.trusted,
@@ -995,58 +1061,36 @@ impl<'a> Translator<'a> {
             .ins()
             .trapz(in_bounds, user_trap(TrapCode::UndefinedElement));
 
-        let table_ptr = self.builder.ins().load(
+        let dispatch_ptr = self.builder.ins().load(
             I64,
             self.mf.trusted,
             table_view,
-            offset_of!(TableView, ptr) as i32,
+            offset_of!(TableView, dispatch_ptr) as i32,
         );
-        let elem_off = self.builder.ins().ishl_imm_u(elem_u64, 3);
-        let elem_addr = self.builder.ins().iadd(table_ptr, elem_off);
-        let func_addr = self.builder.ins().load(I64, self.mf.trusted, elem_addr, 0);
-
-        let funcs_len = self.builder.ins().load(
-            I64,
-            self.mf.trusted,
-            self.store_rt,
-            offset_of!(StoreRuntime, funcs_len) as i32,
-        );
-        let valid_fn = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, func_addr, funcs_len);
-        self.builder
-            .ins()
-            .trapz(valid_fn, user_trap(TrapCode::UninitializedElement));
-
-        let funcs_ptr = self.builder.ins().load(
-            I64,
-            self.mf.trusted,
-            self.store_rt,
-            offset_of!(StoreRuntime, funcs_ptr) as i32,
-        );
-        // `size_of::<FuncTableEntry>() == 32` (`shl 5`).
-        let entry_off = self.builder.ins().ishl_imm_u(func_addr, 5);
-        let entry_ptr_addr = self.builder.ins().iadd(funcs_ptr, entry_off);
+        // `size_of::<IndirectDispatchEntry>() == 32` (`shl 5`).
+        let slot_off = self.builder.ins().ishl_imm_u(elem_u64, 5);
+        let slot_addr = self.builder.ins().iadd(dispatch_ptr, slot_off);
 
         let got_tid = self.builder.ins().load(
             I32,
             self.mf.trusted,
-            entry_ptr_addr,
-            offset_of!(FuncTableEntry, store_type_id) as i32,
+            slot_addr,
+            offset_of!(IndirectDispatchEntry, clif_type_id) as i32,
         );
-        let type_ids_ptr = self.builder.ins().load(
-            I64,
-            self.mf.readonly,
-            self.vmctx,
-            offset_of!(VmCtx, type_ids) as i32,
-        );
-        let exp_tid =
+        let exp_tid = if let Some(&tid) = self.cached_type_ids.get(&type_idx) {
+            tid
+        } else {
+            let type_ids_ptr = self.builder.ins().load(
+                I64,
+                self.mf.readonly,
+                self.vmctx,
+                offset_of!(VmCtx, type_ids) as i32,
+            );
             self.builder
                 .ins()
-                .load(I32, self.mf.readonly, type_ids_ptr, (type_idx as i32) * 4);
+                .load(I32, self.mf.readonly, type_ids_ptr, (type_idx as i32) * 4)
+        };
         let tid_eq = self.builder.ins().icmp(IntCC::Equal, got_tid, exp_tid);
-        let check_clif_blk = self.builder.create_block();
         let fast_blk = self.builder.create_block();
         let slow_blk = self.builder.create_block();
         let merge_blk = self.builder.create_block();
@@ -1059,40 +1103,22 @@ impl<'a> Translator<'a> {
         debug_assert!(self.fuel_var.is_none());
         self.builder
             .ins()
-            .brif(tid_eq, check_clif_blk, &[], slow_blk, &[]);
-
-        self.builder.switch_to_block(check_clif_blk);
-        self.builder.seal_block(check_clif_blk);
-        let clif_delta = self.builder.ins().load(
-            I32,
-            self.mf.trusted,
-            entry_ptr_addr,
-            offset_of!(FuncTableEntry, clif_delta) as i32,
-        );
-        let is_clif = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::NotEqual, clif_delta, 0);
-        self.builder
-            .ins()
-            .brif(is_clif, fast_blk, &[], slow_blk, &[]);
+            .brif(tid_eq, fast_blk, &[], slow_blk, &[]);
 
         // Fast path: Cranelift -> Cranelift direct `call_indirect` / `return_call_indirect`.
         self.builder.switch_to_block(fast_blk);
         self.builder.seal_block(fast_blk);
-        let t1_entry = self.builder.ins().load(
+        let target_clif = self.builder.ins().load(
             I64,
             self.mf.trusted,
-            entry_ptr_addr,
-            offset_of!(FuncTableEntry, entry_ptr) as i32,
+            slot_addr,
+            offset_of!(IndirectDispatchEntry, clif_entry_ptr) as i32,
         );
-        let delta_ext = self.builder.ins().sextend(I64, clif_delta);
-        let target_clif = self.builder.ins().iadd(t1_entry, delta_ext);
         let callee_vmctx = self.builder.ins().load(
             I64,
             self.mf.trusted,
-            entry_ptr_addr,
-            offset_of!(FuncTableEntry, vmctx) as i32,
+            slot_addr,
+            offset_of!(IndirectDispatchEntry, vmctx) as i32,
         );
         let mut fast_args = Vec::with_capacity(wasm_args.len() + 1);
         fast_args.push(callee_vmctx);

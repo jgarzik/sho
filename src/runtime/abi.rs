@@ -1,12 +1,71 @@
 use super::*;
 
-/// ABI-stable per-table element pointer/length descriptor exposed to JIT code
-/// for inline `call_indirect` bounds and element checks.
+/// ABI-stable 32-byte direct dispatch entry stored in a parallel per-table
+/// array ([`TableView::dispatch_ptr`]) for single-hop `call_indirect` dispatch.
+///
+/// Maintained by [`Store`] on every table mutation and Tier-2 promotion:
+/// - `clif_type_id == store_type_id` iff `clif_entry_ptr != null` (Cranelift
+///   `CallConv::Tail` callee); otherwise `u32::MAX` (never matches any valid
+///   `VmCtx::type_ids[type_idx]`).
+/// - `t1_type_id == store_type_id` iff `vmctx != null` (WASM callee); otherwise
+///   `u32::MAX` (routes null/host entries to the slow path).
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndirectDispatchEntry {
+    pub clif_entry_ptr: *const u8,
+    pub vmctx: *mut VmCtx,
+    pub clif_type_id: u32,
+    pub t1_type_id: u32,
+    pub entry_ptr: *const u8,
+}
+
+impl IndirectDispatchEntry {
+    pub(crate) const EMPTY: Self = Self {
+        clif_entry_ptr: ptr::null(),
+        vmctx: ptr::null_mut(),
+        clif_type_id: u32::MAX,
+        t1_type_id: u32::MAX,
+        entry_ptr: ptr::null(),
+    };
+
+    #[inline]
+    pub(crate) fn from_func_table(func_entries: &[FuncTableEntry], raw: RawVal) -> Self {
+        if raw == RawVal::NULL_REF {
+            return Self::EMPTY;
+        }
+        let Some(fe) = func_entries.get(raw.as_u64() as usize) else {
+            return Self::EMPTY;
+        };
+        if fe.vmctx.is_null() {
+            return Self::EMPTY;
+        }
+        debug_assert_ne!(fe.store_type_id, u32::MAX);
+        let (clif_entry_ptr, clif_type_id) = if fe.clif_delta != 0 {
+            (
+                fe.entry_ptr.wrapping_offset(fe.clif_delta as isize),
+                fe.store_type_id,
+            )
+        } else {
+            (ptr::null(), u32::MAX)
+        };
+        Self {
+            clif_entry_ptr,
+            vmctx: fe.vmctx,
+            clif_type_id,
+            t1_type_id: fe.store_type_id,
+            entry_ptr: fe.entry_ptr,
+        }
+    }
+}
+
+/// ABI-stable per-table element pointer/length/dispatch descriptor exposed to
+/// JIT code for inline `call_indirect` bounds checks and direct dispatch.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TableView {
     pub ptr: *const RawVal,
     pub len: usize,
+    pub dispatch_ptr: *const IndirectDispatchEntry,
 }
 
 /// ABI-stable 32-byte store function entry exposed to JIT code for inline
@@ -28,7 +87,9 @@ pub(crate) const FRAME_OFF_VMCTX: u64 = 8;
 pub(crate) const FRAME_OFF_MEM0: u64 = 16;
 
 const _: () = {
-    assert!(std::mem::size_of::<TableView>() == 16);
+    assert!(std::mem::size_of::<IndirectDispatchEntry>() == 32);
+    assert!(std::mem::align_of::<IndirectDispatchEntry>() == 32);
+    assert!(std::mem::size_of::<TableView>() == 24);
     assert!(std::mem::size_of::<MemoryView>() == 16);
     assert!(std::mem::size_of::<FuncTableEntry>() == 32);
     assert!(std::mem::size_of::<ResolvedFunc>() == 40);
@@ -43,7 +104,10 @@ pub struct Table {
     pub is_64: bool,
     pub max: Option<u64>,
     pub elems: Vec<RawVal>,
-    /// Address-stable descriptor synced whenever `elems` is allocated or grown.
+    /// Parallel direct-dispatch array populated for function-hierarchy tables.
+    pub(crate) dispatch: Vec<IndirectDispatchEntry>,
+    pub(crate) has_dispatch: bool,
+    /// Address-stable descriptor synced whenever `elems`/`dispatch` is allocated or grown.
     pub(crate) view: Box<TableView>,
     /// Tombstone set once released via `release_dynamic_table`.
     pub(crate) released: bool,
@@ -56,10 +120,19 @@ impl Table {
         is_64: bool,
         max: Option<u64>,
         elems: Vec<RawVal>,
+        has_dispatch: bool,
+        dispatch: Vec<IndirectDispatchEntry>,
     ) -> Self {
+        debug_assert!(!has_dispatch || dispatch.len() == elems.len());
+        let dispatch_ptr = if has_dispatch {
+            dispatch.as_ptr()
+        } else {
+            ptr::null()
+        };
         let view = Box::new(TableView {
             ptr: elems.as_ptr(),
             len: elems.len(),
+            dispatch_ptr,
         });
         Self {
             elem_type,
@@ -67,6 +140,8 @@ impl Table {
             is_64,
             max,
             elems,
+            dispatch,
+            has_dispatch,
             view,
             released: false,
         }
@@ -76,6 +151,141 @@ impl Table {
     pub(super) fn sync_view(&mut self) {
         self.view.ptr = self.elems.as_ptr();
         self.view.len = self.elems.len();
+        self.view.dispatch_ptr = if self.has_dispatch {
+            debug_assert_eq!(self.dispatch.len(), self.elems.len());
+            self.dispatch.as_ptr()
+        } else {
+            ptr::null()
+        };
+    }
+
+    #[inline]
+    pub(super) fn set_elem(&mut self, idx: usize, raw: RawVal, func_entries: &[FuncTableEntry]) {
+        self.elems[idx] = raw;
+        if self.has_dispatch {
+            self.dispatch[idx] = IndirectDispatchEntry::from_func_table(func_entries, raw);
+        }
+    }
+
+    #[inline]
+    pub(super) fn fill_elems(
+        &mut self,
+        range: std::ops::Range<usize>,
+        raw: RawVal,
+        func_entries: &[FuncTableEntry],
+    ) {
+        self.elems[range.clone()].fill(raw);
+        if self.has_dispatch {
+            let ent = IndirectDispatchEntry::from_func_table(func_entries, raw);
+            self.dispatch[range].fill(ent);
+        }
+    }
+
+    #[inline]
+    pub(super) fn copy_elems_from(
+        &mut self,
+        dst_start: usize,
+        src: &[RawVal],
+        func_entries: &[FuncTableEntry],
+    ) {
+        let dst_end = dst_start + src.len();
+        self.elems[dst_start..dst_end].copy_from_slice(src);
+        if self.has_dispatch {
+            for (slot, &raw) in self.dispatch[dst_start..dst_end].iter_mut().zip(src.iter()) {
+                *slot = IndirectDispatchEntry::from_func_table(func_entries, raw);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn copy_elems_within(&mut self, src: std::ops::Range<usize>, dst: usize) {
+        self.elems.copy_within(src.clone(), dst);
+        if self.has_dispatch {
+            self.dispatch.copy_within(src, dst);
+        }
+    }
+
+    #[inline]
+    pub(super) fn copy_elems_from_table(
+        &mut self,
+        ds: usize,
+        de: usize,
+        src: &Table,
+        ss: usize,
+        se: usize,
+        func_entries: &[FuncTableEntry],
+    ) {
+        self.elems[ds..de].copy_from_slice(&src.elems[ss..se]);
+        if self.has_dispatch {
+            if src.has_dispatch {
+                self.dispatch[ds..de].copy_from_slice(&src.dispatch[ss..se]);
+            } else {
+                for (slot, &raw) in self.dispatch[ds..de]
+                    .iter_mut()
+                    .zip(src.elems[ss..se].iter())
+                {
+                    *slot = IndirectDispatchEntry::from_func_table(func_entries, raw);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_elem(&mut self, raw: RawVal, func_entries: &[FuncTableEntry]) {
+        self.elems.push(raw);
+        if self.has_dispatch {
+            self.dispatch
+                .push(IndirectDispatchEntry::from_func_table(func_entries, raw));
+        }
+    }
+
+    pub(super) fn try_reserve_elems(
+        &mut self,
+        additional: usize,
+        exact: bool,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if exact {
+            self.elems.try_reserve_exact(additional)?;
+            if self.has_dispatch {
+                self.dispatch.try_reserve_exact(additional)?;
+            }
+        } else {
+            self.elems.try_reserve(additional)?;
+            if self.has_dispatch {
+                self.dispatch.try_reserve(additional)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn resize_elems(
+        &mut self,
+        new_len: usize,
+        raw: RawVal,
+        func_entries: &[FuncTableEntry],
+    ) {
+        self.elems.resize(new_len, raw);
+        if self.has_dispatch {
+            let ent = IndirectDispatchEntry::from_func_table(func_entries, raw);
+            self.dispatch.resize(new_len, ent);
+        }
+        self.sync_view();
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.elems = Vec::new();
+        self.dispatch = Vec::new();
+        self.sync_view();
+    }
+
+    pub(super) fn refresh_dispatch(&mut self, func_entries: &[FuncTableEntry]) {
+        if !self.has_dispatch {
+            return;
+        }
+        debug_assert_eq!(self.dispatch.len(), self.elems.len());
+        for (slot, &raw) in self.dispatch.iter_mut().zip(self.elems.iter()) {
+            *slot = IndirectDispatchEntry::from_func_table(func_entries, raw);
+        }
     }
 }
 

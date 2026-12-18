@@ -1077,4 +1077,175 @@ mod tests {
             vec![Val::I32(30)]
         );
     }
+
+    #[test]
+    fn indirect_dispatch_table_syncs_across_table_ops_and_tier_up() {
+        let mod_wat = r#"
+        (module
+          (type $f (func (param i32) (result i32)))
+          (import "t1" "inc" (func $t1_inc (type $f)))
+          (import "host" "mul3" (func $host_mul3 (type $f)))
+          (table $t1 4 funcref)
+          (table $t2 4 funcref)
+          (func $clif_add10 (type $f) (i32.add (local.get 0) (i32.const 10)))
+          (func $clif_add20 (type $f) (i32.add (local.get 0) (i32.const 20)))
+          (elem (table $t1) (i32.const 0) func $clif_add10 $t1_inc $host_mul3)
+          (elem $passive func $clif_add20 $clif_add10)
+          (func (export "call1") (param i32 i32) (result i32)
+            (call_indirect $t1 (type $f) (local.get 1) (local.get 0)))
+          (func (export "call2") (param i32 i32) (result i32)
+            (call_indirect $t2 (type $f) (local.get 1) (local.get 0)))
+          (func (export "set_null") (param i32)
+            (table.set $t1 (local.get 0) (ref.null func)))
+          (func (export "copy_to_t2")
+            (table.copy $t2 $t1 (i32.const 0) (i32.const 0) (i32.const 4)))
+          (func (export "copy_within_t1")
+            (table.copy $t1 $t1 (i32.const 1) (i32.const 0) (i32.const 2)))
+          (func (export "init_t2")
+            (table.init $t2 $passive (i32.const 2) (i32.const 0) (i32.const 2)))
+          (func (export "fill_t1") (param i32)
+            (table.fill $t1 (i32.const 0) (table.get $t2 (local.get 0)) (i32.const 2)))
+          (func (export "grow_t1") (result i32)
+            (table.grow $t1 (table.get $t2 (i32.const 2)) (i32.const 2))))
+        "#;
+        let t1_wat = r#"
+        (module
+          (func (export "inc") (param i32) (result i32)
+            (i32.add (local.get 0) (i32.const 1))))
+        "#;
+        let t1_bytes = wat_bytes(t1_wat);
+        let t1_mod =
+            CompiledModule::compile(validate_module(decode_module(&t1_bytes).unwrap()).unwrap())
+                .unwrap();
+        let t1_opt = CompiledModule::compile_optimized_with_config(
+            validate_module(decode_module(&t1_bytes).unwrap()).unwrap(),
+            CompileConfig::default(),
+        )
+        .unwrap();
+        let main_mod = CompiledModule::compile_optimized_with_config(
+            validate_module(decode_module(&wat_bytes(mod_wat)).unwrap()).unwrap(),
+            CompileConfig::default(),
+        )
+        .unwrap();
+
+        let mut store = Store::new(InstanceConfig::default());
+        let t1_id = store.instantiate(t1_mod, &Imports::new()).unwrap();
+        let mut imps = Imports::new();
+        imps.add_instance("t1", &store, t1_id);
+        imps.add_func(
+            "host",
+            "mul3",
+            vec![ValType::I32],
+            vec![ValType::I32],
+            |_ctx, args, rets| {
+                rets[0] = Val::I32(args[0].as_i32().unwrap() * 3);
+                Ok(())
+            },
+        );
+        let id = store.instantiate(main_mod, &imps).unwrap();
+
+        // Active elem: slot 0 = clif_add10, slot 1 = t1_inc, slot 2 = host_mul3, slot 3 = null.
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(0), Val::I32(5)])
+                .unwrap(),
+            vec![Val::I32(15)]
+        );
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(1), Val::I32(5)])
+                .unwrap(),
+            vec![Val::I32(6)]
+        );
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(2), Val::I32(5)])
+                .unwrap(),
+            vec![Val::I32(15)]
+        );
+        assert_eq!(
+            store.call(id, "call1", &[Val::I32(3), Val::I32(5)]),
+            Err(crate::runtime::LinkError::Trap(Trap::UninitializedElement))
+        );
+
+        // Tier-2 upgrade of `t1_id` must refresh `Table::dispatch` so slot 1 dispatches cleanly.
+        store.upgrade_instance_code(t1_id, t1_opt).unwrap();
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(1), Val::I32(41)])
+                .unwrap(),
+            vec![Val::I32(42)]
+        );
+
+        // Cross-table copy, table.init, overlapping copy_within, table.fill, table.grow, table.set null.
+        store.call(id, "copy_to_t2", &[]).unwrap();
+        assert_eq!(
+            store
+                .call(id, "call2", &[Val::I32(0), Val::I32(7)])
+                .unwrap(),
+            vec![Val::I32(17)]
+        );
+        assert_eq!(
+            store
+                .call(id, "call2", &[Val::I32(2), Val::I32(7)])
+                .unwrap(),
+            vec![Val::I32(21)]
+        );
+
+        store.call(id, "init_t2", &[]).unwrap();
+        assert_eq!(
+            store
+                .call(id, "call2", &[Val::I32(2), Val::I32(7)])
+                .unwrap(),
+            vec![Val::I32(27)]
+        );
+        assert_eq!(
+            store
+                .call(id, "call2", &[Val::I32(3), Val::I32(7)])
+                .unwrap(),
+            vec![Val::I32(17)]
+        );
+
+        store.call(id, "copy_within_t1", &[]).unwrap();
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(1), Val::I32(5)])
+                .unwrap(),
+            vec![Val::I32(15)]
+        );
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(2), Val::I32(5)])
+                .unwrap(),
+            vec![Val::I32(6)]
+        );
+
+        store.call(id, "fill_t1", &[Val::I32(2)]).unwrap();
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(0), Val::I32(5)])
+                .unwrap(),
+            vec![Val::I32(25)]
+        );
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(1), Val::I32(5)])
+                .unwrap(),
+            vec![Val::I32(25)]
+        );
+
+        assert_eq!(store.call(id, "grow_t1", &[]).unwrap(), vec![Val::I32(4)]);
+        assert_eq!(
+            store
+                .call(id, "call1", &[Val::I32(5), Val::I32(5)])
+                .unwrap(),
+            vec![Val::I32(25)]
+        );
+
+        store.call(id, "set_null", &[Val::I32(5)]).unwrap();
+        assert_eq!(
+            store.call(id, "call1", &[Val::I32(5), Val::I32(5)]),
+            Err(crate::runtime::LinkError::Trap(Trap::UninitializedElement))
+        );
+    }
 }

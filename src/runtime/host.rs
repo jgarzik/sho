@@ -280,15 +280,16 @@ impl<'a> HostCaller<'a> {
     ) {
         for &(table_addr, slot_idx) in slots {
             if let Some(tab) = self.store.tables.get_mut(table_addr as usize)
-                && let Some(elem) = tab.elems.get_mut(slot_idx as usize)
+                && (slot_idx as usize) < tab.elems.len()
             {
-                if *elem != RawVal::NULL_REF {
-                    let func_addr = elem.0 as u32;
+                let prev = tab.elems[slot_idx as usize];
+                if prev != RawVal::NULL_REF {
+                    let func_addr = prev.0 as u32;
                     if funcref_slot_cache.get(&(table_addr, func_addr)) == Some(&slot_idx) {
                         funcref_slot_cache.remove(&(table_addr, func_addr));
                     }
                 }
-                *elem = RawVal::NULL_REF;
+                tab.set_elem(slot_idx as usize, RawVal::NULL_REF, &[]);
             }
         }
     }
@@ -451,7 +452,7 @@ impl<'a> HostCaller<'a> {
         let slot = if let Some(pos) = free_slots.iter().rposition(|&(t, _)| t == table_addr) {
             let (_, reused) = free_slots.swap_remove(pos);
             let tab = &mut self.store.tables[table_addr as usize];
-            tab.elems[reused as usize] = target_raw;
+            tab.set_elem(reused as usize, target_raw, &self.store.func_entries);
             tab.sync_view();
             reused
         } else {
@@ -691,7 +692,7 @@ impl<'a> HostCaller<'a> {
         )?;
         let raw = self.store.val_to_slot_checked(val)?.as_raw();
         let tab = &mut self.store.tables[h.id as usize];
-        tab.elems[idx as usize] = raw;
+        tab.set_elem(idx as usize, raw, &self.store.func_entries);
         Ok(())
     }
 
@@ -845,9 +846,8 @@ impl<'a> HostCaller<'a> {
             return;
         }
         let elems = tab.elems.len() as u32;
-        tab.elems = Vec::new();
         tab.released = true;
-        tab.sync_view();
+        tab.clear_all();
         self.store.total_table_elements = self.store.total_table_elements.saturating_sub(elems);
         self.store.sync_runtime_pointers();
     }
@@ -916,8 +916,7 @@ impl<'a> HostCaller<'a> {
                 if new_total > self.store.max_table_elements {
                     return Err(LinkError::Memory(MemoryError::LimitExceeded));
                 }
-                tab.elems
-                    .try_reserve(growth_needed)
+                tab.try_reserve_elems(growth_needed, false)
                     .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
             }
             Some(addr)
@@ -965,8 +964,7 @@ impl<'a> HostCaller<'a> {
                 if new_total > self.store.max_table_elements {
                     return Err(LinkError::Memory(MemoryError::LimitExceeded));
                 }
-                tab.elems
-                    .try_reserve(growth_needed)
+                tab.try_reserve_elems(growth_needed, false)
                     .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
             }
             let tab = &mut self.store.tables[table_addr as usize];
@@ -977,11 +975,15 @@ impl<'a> HostCaller<'a> {
                             free_slots.iter().rposition(|&(t, _)| t == table_addr)
                         {
                             let (_, slot_idx) = free_slots.swap_remove(pos);
-                            tab.elems[slot_idx as usize] = RawVal(u64::from(h.id));
+                            tab.set_elem(
+                                slot_idx as usize,
+                                RawVal(u64::from(h.id)),
+                                &self.store.func_entries,
+                            );
                             slot_idx
                         } else {
                             let slot_idx = tab.elems.len() as u32;
-                            tab.elems.push(RawVal(u64::from(h.id)));
+                            tab.push_elem(RawVal(u64::from(h.id)), &self.store.func_entries);
                             self.store.total_table_elements += 1;
                             slot_idx
                         };
