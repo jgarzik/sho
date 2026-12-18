@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 pub mod aot;
 pub mod binary;
+pub mod cache;
 pub mod types;
 pub mod validate;
 
@@ -31,6 +32,7 @@ pub(crate) mod runtime;
 pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
+pub(crate) mod wx_arena;
 pub(crate) mod x64;
 
 pub use binary::{
@@ -38,6 +40,7 @@ pub use binary::{
     FuncType, GcInstr, GlobalType, HeapType, Limits, MemType, PackedType, RecGroup, RefType,
     SimdInstr, StorageType, StructType, SubType, TableDef, TableType, TagType, ValType,
 };
+pub use cache::{CodeCache, CodeCacheKey};
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use gc::{DEFAULT_MAX_GC_BYTES, DEFAULT_MAX_GC_OBJECTS, GcRef, I31};
 pub use ipc::{
@@ -74,6 +77,7 @@ pub use kernel::{
     WASM_CTL_OPTIMIZE_MODULE, WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW, WASM_CTL_TABLE_NEW,
     WASM_CTL_TABLE_SET, WASM_CTL_TABLE_SIZE,
 };
+pub use memory::{CodeArena, CodeOffset, MemoryError};
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
     HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, RawVal,
@@ -85,11 +89,26 @@ pub use types::{
     CanonRecGroup, CanonRefType, CanonStorageType, CanonStructType, CanonSubType, CanonValType,
     CanonicalTypeEntry, CanonicalTypeId, CompositeKind, TypeRegistry, TypeRegistryError,
 };
+pub use wx_arena::{
+    WX_DEFAULT_MAX_RETAINED_FREE_SLABS, WX_DEFAULT_RECLAIM_BATCH_PAGES, WX_MAX_POOLED_BYTES,
+    WX_SLAB_BYTES, WxArenaConfig, WxArenaPool, WxArenaStats, WxPageState,
+};
 
-/// Reusable WebAssembly compilation engine holding decode and compile limits.
-#[derive(Clone, Debug, Default)]
+/// Reusable WebAssembly compilation engine holding decode/compile limits and
+/// an optional authenticated [`CodeCache`] for Cranelift Tier-2 artifacts.
+#[derive(Clone, Default)]
 pub struct Engine {
     config: CompileConfig,
+    code_cache: Option<Arc<dyn CodeCache>>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("config", &self.config)
+            .field("has_code_cache", &self.code_cache.is_some())
+            .finish()
+    }
 }
 
 impl Engine {
@@ -100,7 +119,16 @@ impl Engine {
 
     /// Creates a new engine with explicit decode and compile limits.
     pub fn with_config(config: CompileConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            code_cache: None,
+        }
+    }
+
+    /// Attaches an authenticated [`CodeCache`] used by [`Engine::compile_optimized`].
+    pub fn with_code_cache(mut self, cache: Arc<dyn CodeCache>) -> Self {
+        self.code_cache = Some(cache);
+        self
     }
 
     /// Returns the configured decode and JIT compilation limits.
@@ -115,8 +143,10 @@ impl Engine {
 
     /// Decodes, validates, and compiles a WebAssembly binary with Cranelift
     /// (`opt_level=speed`, x86-64-v3) when eligible, falling back to baseline T1.
+    /// When a [`CodeCache`] is attached, Cranelift artifacts are loaded/stored
+    /// fail-open through the cache.
     pub fn compile_optimized(&self, wasm: &[u8]) -> Result<Arc<Module>, CompileError> {
-        Module::from_bytes_optimized_with_config(wasm, self.config)
+        Module::from_bytes_optimized_with_cache(wasm, self.config, self.code_cache.as_deref())
     }
 
     /// JIT-compiles a pre-validated WebAssembly module.
@@ -138,6 +168,18 @@ impl Engine {
         // SAFETY: Preconditions forwarded to `Module::from_static`.
         unsafe { Module::from_static(data) }
     }
+}
+
+/// Returns a diagnostic snapshot of the process-wide strict single-mapping W^X
+/// 2 MiB slab pool (fragmentation, VMA run count, syscall counters, quarantines).
+pub fn wx_arena_stats() -> WxArenaStats {
+    wx_arena::global_wx_pool().stats()
+}
+
+/// Reclaims all retired pages in the process-wide W^X slab pool via coalesced
+/// `mprotect(RW)` transitions and unmaps excess idle slabs.
+pub fn wx_arena_reclaim_retired() {
+    wx_arena::global_wx_pool().reclaim_retired();
 }
 
 /// Returns the crate version string.

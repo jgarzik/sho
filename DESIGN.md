@@ -10,11 +10,12 @@ isolated WebAssembly components.
 
 Four deliverables share one native engine and one guest completion-ring ABI:
 
-- **`shoken` (root crate `shoken`):** Reusable x86-64-v3 Linux 6.1+
-  WebAssembly Core 3.0 JIT/AOT engine and `io_uring` microkernel. Keeps
+- **`shoken` (root crate `shoken`):** Reusable `>= x86-64-v3` WebAssembly
+  Core 3.0 JIT/AOT engine and high-performance native async I/O microkernel
+  (Linux 6.1+ `io_uring` today, Windows `IOCP + RIO` planned). Keeps
   hardware- and OS-coupled primitives (baseline T1 JIT, Cranelift AOT/T2, SMP
-  fibers, `io_uring`, capability enforcement) native rather than extracting
-  them into guest WASM. Pure Rust (`libc` + `cranelift-codegen`/
+  fibers, native async I/O, capability enforcement) native rather than
+  extracting them into guest WASM. Pure Rust (`libc` + `cranelift-codegen`/
   `cranelift-frontend`), default-deny on all capabilities.
 - **`shomado` (`wasm/`):** Collection of modular `.wasm` components
   (`shomado-unicode`, `shomado-regexp`, `shomado-js`, `shomado-dom`,
@@ -56,11 +57,11 @@ Four deliverables share one native engine and one guest completion-ring ABI:
    |   (OP_LOG, OP_IPC_*, OP_TIMEOUT/CANCEL, OP_MODULE_*, CTL)   |
    |                             |                               |
    |  +-------------------------------------------------------+  |
-   |  | shoken kernel (pure-Rust x86-64-v3 Linux 6.1+)        |  |
+   |  | shoken kernel (pure-Rust >= x86-64-v3)                 |  |
    |  |   Core 3.0 decoder & validator -> 100% PIC x86-64-v3  |  |
    |  |   Dynamic W^X JIT | Static ELF `.text`/`.rodata` AOT  |  |
    |  |   8 GiB / Memory64 guard slabs | EH unwind | traps    |  |
-   |  |   Per-core SMP workers | fibers | Linux `io_uring`    |  |
+   |  |   Per-core SMP workers | fibers | io_uring / IOCP+RIO |  |
    |  +-------------------------------------------------------+  |
    +-------------------------------------------------------------+
 ```

@@ -214,6 +214,8 @@ impl<'a> FuncCompiler<'a> {
         }
         let base = self.vstack.len() - num_params;
 
+        // Fast-path WASM dispatch (zero Rust host exit).
+        let it_off = offset_of!(StoreRuntime, indirect_target) as i32;
         if let Some(tidx) = table_idx {
             // 1. tab_view = VmCtx.tables[tidx]; if elem_idx >= tab_view.len -> slow_lbl
             self.asm
@@ -223,111 +225,178 @@ impl<'a> FuncCompiler<'a> {
                 .load64(Reg::Rcx, Reg::R10, offset_of!(TableView, len) as i32);
             self.asm.cmp_rr64(Reg::Rsi, Reg::Rcx);
             self.asm.jcc(Cc::Ae, slow_lbl);
-            // 2. func_addr = tab_view.ptr[elem_idx]
-            self.asm
-                .load64(Reg::R10, Reg::R10, offset_of!(TableView, ptr) as i32);
-            self.asm.load64_scaled8(Reg::Rax, Reg::R10, Reg::Rsi);
-        }
-
-        // Check `func_addr < store_rt.funcs_len` (catches NULL_REF = u64::MAX too).
-        self.asm
-            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
-        self.asm.load64(
-            Reg::Rcx,
-            Reg::R10,
-            offset_of!(StoreRuntime, funcs_len) as i32,
-        );
-        self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
-        self.asm.jcc(Cc::Ae, slow_lbl);
-        // entry = &store_rt.funcs_ptr[func_addr] (32-byte FuncTableEntry -> shl 5)
-        self.asm.shl_ri64(Reg::Rax, 5);
-        self.asm.load64(
-            Reg::Rcx,
-            Reg::R10,
-            offset_of!(StoreRuntime, funcs_ptr) as i32,
-        );
-        self.asm.add_rr64(Reg::Rax, Reg::Rcx);
-
-        if table_idx.is_some() {
-            // Verify canonical store_type_id == VmCtx.type_ids[type_idx]
+            // 2. slot = &tab_view.dispatch_ptr[elem_idx] (32-byte IndirectDispatchEntry -> shl 5)
+            self.asm.load64(
+                Reg::R10,
+                Reg::R10,
+                offset_of!(TableView, dispatch_ptr) as i32,
+            );
+            self.asm.mov_rr64(Reg::Rax, Reg::Rsi);
+            self.asm.shl_ri64(Reg::Rax, 5);
+            self.asm.add_rr64(Reg::Rax, Reg::R10);
+            // 3. Single check: `slot.t1_type_id == VmCtx.type_ids[type_idx]` proves
+            //    non-null, valid WASM callee (`vmctx != null`), and exact canonical type.
             self.asm
                 .load64(Reg::R11, VMCTX, offset_of!(VmCtx, type_ids) as i32);
             self.asm.load32(Reg::Rdx, Reg::R11, (type_idx as i32) * 4);
             self.asm.load32(
                 Reg::Rcx,
                 Reg::Rax,
-                offset_of!(FuncTableEntry, store_type_id) as i32,
+                offset_of!(IndirectDispatchEntry, t1_type_id) as i32,
             );
             self.asm.cmp_rr32(Reg::Rcx, Reg::Rdx);
             self.asm.jcc(Cc::Ne, slow_lbl);
-        }
 
-        // Check WASM target (`entry.vmctx != null`); host targets route to `slow_lbl`.
-        self.asm
-            .load64(Reg::R11, Reg::Rax, offset_of!(FuncTableEntry, vmctx) as i32);
-        self.asm.test_rr64(Reg::R11, Reg::R11);
-        self.asm.jcc(Cc::E, slow_lbl);
-
-        // Fast-path WASM dispatch (zero Rust host exit).
-        let it_off = offset_of!(StoreRuntime, indirect_target) as i32;
-        if needs_call_args {
-            // `load_call_args_from` clobbers `r10`, so stage target into `store_rt.indirect_target`.
-            self.asm.store64(
-                Reg::R10,
-                it_off + offset_of!(ResolvedFunc, vmctx) as i32,
-                Reg::R11,
-            );
-            self.asm.load64(
-                Reg::Rcx,
-                Reg::Rax,
-                offset_of!(FuncTableEntry, entry_ptr) as i32,
-            );
-            self.asm.store64(
-                Reg::R10,
-                it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
-                Reg::Rcx,
-            );
-            self.asm.load64(
-                Reg::Rcx,
-                Reg::Rax,
-                offset_of!(FuncTableEntry, mem0_base) as i32,
-            );
-            self.asm.store64(
-                Reg::R10,
-                it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
-                Reg::Rcx,
-            );
-            self.load_call_args_from(base, param_tys);
+            if needs_call_args {
+                self.asm
+                    .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+                self.asm.load64(
+                    Reg::R11,
+                    Reg::Rax,
+                    offset_of!(IndirectDispatchEntry, vmctx) as i32,
+                );
+                self.asm.store64(
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, vmctx) as i32,
+                    Reg::R11,
+                );
+                self.asm.load64(
+                    Reg::Rcx,
+                    Reg::Rax,
+                    offset_of!(IndirectDispatchEntry, entry_ptr) as i32,
+                );
+                self.asm.store64(
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+                    Reg::Rcx,
+                );
+                self.asm
+                    .load64(Reg::Rcx, Reg::R11, offset_of!(VmCtx, mem0_base) as i32);
+                self.asm.store64(
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+                    Reg::Rcx,
+                );
+                self.load_call_args_from(base, param_tys);
+                self.asm
+                    .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+                self.asm.load64(
+                    Reg::R11,
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+                );
+                self.asm.load64(
+                    MEM0,
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+                );
+                self.asm.load64(
+                    VMCTX,
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, vmctx) as i32,
+                );
+            } else {
+                // `load_call_args_from` only touches ARG_REGS (`rdi..r9`); `r10` survives intact.
+                self.asm.mov_rr64(Reg::R10, Reg::Rax);
+                self.load_call_args_from(base, param_tys);
+                self.asm.load64(
+                    Reg::R11,
+                    Reg::R10,
+                    offset_of!(IndirectDispatchEntry, entry_ptr) as i32,
+                );
+                self.asm.load64(
+                    VMCTX,
+                    Reg::R10,
+                    offset_of!(IndirectDispatchEntry, vmctx) as i32,
+                );
+                self.asm
+                    .load64(MEM0, VMCTX, offset_of!(VmCtx, mem0_base) as i32);
+            }
+        } else {
+            // `call_ref`: `rax` holds `func_addr`; validate against `store_rt.funcs_len`.
             self.asm
                 .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
             self.asm.load64(
-                Reg::R11,
+                Reg::Rcx,
                 Reg::R10,
-                it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+                offset_of!(StoreRuntime, funcs_len) as i32,
             );
+            self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
+            self.asm.jcc(Cc::Ae, slow_lbl);
+            // entry = &store_rt.funcs_ptr[func_addr] (32-byte FuncTableEntry -> shl 5)
+            self.asm.shl_ri64(Reg::Rax, 5);
             self.asm.load64(
-                MEM0,
+                Reg::Rcx,
                 Reg::R10,
-                it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+                offset_of!(StoreRuntime, funcs_ptr) as i32,
             );
-            self.asm.load64(
-                VMCTX,
-                Reg::R10,
-                it_off + offset_of!(ResolvedFunc, vmctx) as i32,
-            );
-        } else {
-            // `load_call_args_from` only touches ARG_REGS (`rdi..r9`); `r10` survives intact.
-            self.asm.mov_rr64(Reg::R10, Reg::Rax);
-            self.load_call_args_from(base, param_tys);
-            self.asm.load64(
-                Reg::R11,
-                Reg::R10,
-                offset_of!(FuncTableEntry, entry_ptr) as i32,
-            );
+            self.asm.add_rr64(Reg::Rax, Reg::Rcx);
+
+            // Check WASM target (`entry.vmctx != null`); host targets route to `slow_lbl`.
             self.asm
-                .load64(MEM0, Reg::R10, offset_of!(FuncTableEntry, mem0_base) as i32);
-            self.asm
-                .load64(VMCTX, Reg::R10, offset_of!(FuncTableEntry, vmctx) as i32);
+                .load64(Reg::R11, Reg::Rax, offset_of!(FuncTableEntry, vmctx) as i32);
+            self.asm.test_rr64(Reg::R11, Reg::R11);
+            self.asm.jcc(Cc::E, slow_lbl);
+
+            if needs_call_args {
+                // `load_call_args_from` clobbers `r10`, so stage target into `store_rt.indirect_target`.
+                self.asm.store64(
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, vmctx) as i32,
+                    Reg::R11,
+                );
+                self.asm.load64(
+                    Reg::Rcx,
+                    Reg::Rax,
+                    offset_of!(FuncTableEntry, entry_ptr) as i32,
+                );
+                self.asm.store64(
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+                    Reg::Rcx,
+                );
+                self.asm.load64(
+                    Reg::Rcx,
+                    Reg::Rax,
+                    offset_of!(FuncTableEntry, mem0_base) as i32,
+                );
+                self.asm.store64(
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+                    Reg::Rcx,
+                );
+                self.load_call_args_from(base, param_tys);
+                self.asm
+                    .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+                self.asm.load64(
+                    Reg::R11,
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+                );
+                self.asm.load64(
+                    MEM0,
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+                );
+                self.asm.load64(
+                    VMCTX,
+                    Reg::R10,
+                    it_off + offset_of!(ResolvedFunc, vmctx) as i32,
+                );
+            } else {
+                // `load_call_args_from` only touches ARG_REGS (`rdi..r9`); `r10` survives intact.
+                self.asm.mov_rr64(Reg::R10, Reg::Rax);
+                self.load_call_args_from(base, param_tys);
+                self.asm.load64(
+                    Reg::R11,
+                    Reg::R10,
+                    offset_of!(FuncTableEntry, entry_ptr) as i32,
+                );
+                self.asm
+                    .load64(MEM0, Reg::R10, offset_of!(FuncTableEntry, mem0_base) as i32);
+                self.asm
+                    .load64(VMCTX, Reg::R10, offset_of!(FuncTableEntry, vmctx) as i32);
+            }
         }
         if let Some(done) = done_lbl {
             let after_fast = self.asm.label();

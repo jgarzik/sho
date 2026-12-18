@@ -507,6 +507,9 @@ pub struct DomainSpec {
     pub max_dynamic_instances: usize,
     /// Maximum cumulative dynamic instantiation heap footprint (default: 16 MiB).
     pub max_dynamic_instance_bytes: usize,
+    /// Optional authenticated code cache used for dynamic Cranelift Tier-2
+    /// compilation (`MODULE_COMPILE_OPTIMIZE` and `WASM_CTL_OPTIMIZE_MODULE`).
+    pub code_cache: Option<Arc<dyn crate::cache::CodeCache>>,
 }
 
 impl DomainSpec {
@@ -530,7 +533,15 @@ impl DomainSpec {
             max_dynamic_code_bytes: DEFAULT_MAX_DYNAMIC_CODE_BYTES,
             max_dynamic_instances: DEFAULT_MAX_DYNAMIC_INSTANCES,
             max_dynamic_instance_bytes: DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES,
+            code_cache: None,
         }
+    }
+
+    /// Attaches an authenticated [`crate::cache::CodeCache`] used for dynamic
+    /// Cranelift Tier-2 compilations inside this domain.
+    pub fn with_code_cache(mut self, cache: Arc<dyn crate::cache::CodeCache>) -> Self {
+        self.code_cache = Some(cache);
+        self
     }
 
     /// Appends a same-`Store` library module whose exports are exposed to
@@ -585,6 +596,9 @@ pub(super) struct DynamicModuleEntry {
     pub(super) allocated_slots: Vec<(u32, u32)>,
     pub(super) instances: Vec<crate::runtime::InstanceId>,
     pub(super) opt_state: DynamicOptState,
+    /// Optional cryptographic hash of the original dynamic `.wasm` bytes used
+    /// to key Cranelift Tier-2 code-cache lookups on `WASM_CTL_OPTIMIZE_MODULE`.
+    pub(super) wasm_hash: Option<[u8; 32]>,
 }
 
 /// Minimum mapped W^X page granularity charged per dynamic module compile
@@ -630,6 +644,7 @@ pub(super) struct DomainDynamicCodeState {
     pub(super) compile_ns: u64,
     pub(super) instantiate_ns: u64,
     pub(super) unload_ns: u64,
+    pub(super) code_cache: Option<Arc<dyn crate::cache::CodeCache>>,
 }
 
 impl DomainDynamicCodeState {
@@ -640,6 +655,7 @@ impl DomainDynamicCodeState {
         max_instances: usize,
         max_instance_bytes: usize,
         precompiled_modules: Vec<(u32, PrecompiledModule, &'static [u8])>,
+        code_cache: Option<Arc<dyn crate::cache::CodeCache>>,
     ) -> Self {
         let mut precompiled = HashMap::with_capacity(precompiled_modules.len());
         for (id, m, meta) in precompiled_modules {
@@ -673,6 +689,7 @@ impl DomainDynamicCodeState {
             compile_ns: 0,
             instantiate_ns: 0,
             unload_ns: 0,
+            code_cache,
         }
     }
 

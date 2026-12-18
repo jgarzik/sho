@@ -546,13 +546,6 @@ impl Asm {
         self.modrm_sib(dst.lo(), base, index, Scale::X4, 0);
     }
 
-    /// `mov dst, qword ptr [base + index*8]` (for table element lookup).
-    pub fn load64_scaled8(&mut self, dst: Reg, base: Reg, index: Reg) {
-        self.rex(true, dst.hi(), index.hi(), base.hi());
-        self.u8(0x8b);
-        self.modrm_sib(dst.lo(), base, index, Scale::X8, 0);
-    }
-
     // Indexed linear-memory loads/stores `[base + index + disp]`
 
     pub fn load64_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {

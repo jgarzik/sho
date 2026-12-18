@@ -114,6 +114,7 @@ pub(crate) struct WorkerSpawnCtx {
     pub(crate) conditions: Vec<String>,
     /// Process-wide active worker counter shared across the entire worker tree.
     pub(crate) active_workers: Arc<AtomicUsize>,
+    pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
 }
 
 impl HostServiceBroker {

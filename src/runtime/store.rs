@@ -228,7 +228,7 @@ impl Store {
                 &self.types,
                 CanonStorageType::Val(CanonValType::Ref(tab.canon_elem_type)),
             ) {
-                for &raw in &tab.elems {
+                for &raw in tab.elems() {
                     self.gc.mark_raw(raw);
                 }
             }
@@ -351,7 +351,7 @@ impl Store {
             .get(table_addr as usize)
             .filter(|t| !t.released)
             .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-        let old_len = tab.elems.len();
+        let old_len = tab.elems().len();
         let new_len = (old_len as u64)
             .checked_add(u64::from(delta))
             .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
@@ -366,14 +366,32 @@ impl Store {
             return Err(LinkError::Memory(MemoryError::LimitExceeded));
         }
         let tab = &mut self.tables[table_addr as usize];
-        tab.elems
-            .try_reserve(delta as usize)
+        tab.try_reserve_elems(delta as usize, false)
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-        tab.elems.resize(new_len as usize, fill);
-        tab.sync_view();
+        tab.resize_elems(new_len as usize, fill, &self.func_entries);
         self.total_table_elements = new_total;
         self.sync_runtime_pointers();
         Ok(old_len as u32)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reserve_table_capacity(
+        &mut self,
+        th: TableHandle,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.tables[th.id as usize].try_reserve_elems(additional, false)
+    }
+
+    #[inline]
+    pub(super) fn is_func_ref_table(&self, canon: CanonRefType) -> bool {
+        match canon.heap {
+            CanonHeapType::Func | CanonHeapType::NoFunc => true,
+            CanonHeapType::Canonical(cid) => {
+                self.types.get(cid).is_some_and(|e| e.as_func().is_some())
+            }
+            _ => false,
+        }
     }
 
     /// Walks a native x86-64 JIT frame pointer chain from `(cur_rbp, cur_ret_pc)`
@@ -857,10 +875,19 @@ impl Store {
         }
         let init_raw = self.val_to_slot_checked(init)?.as_raw();
         let len = min_elems as usize;
+        let has_dispatch = self.is_func_ref_table(canon_rt);
         let mut elems = Vec::new();
         elems
             .try_reserve_exact(len)
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        let mut dispatch = Vec::new();
+        if has_dispatch {
+            dispatch
+                .try_reserve_exact(len)
+                .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+            let ent = IndirectDispatchEntry::from_func_table(&self.func_entries, init_raw);
+            dispatch.resize(len, ent);
+        }
         elems.resize(len, init_raw);
         let addr = self.tables.len() as u32;
         self.tables.push(Table::new(
@@ -869,6 +896,8 @@ impl Store {
             ty.limits.is_64,
             ty.limits.max,
             elems,
+            has_dispatch,
+            dispatch,
         ));
         self.total_table_elements = new_total;
         Ok(TableHandle {
@@ -1106,7 +1135,8 @@ impl Store {
             upgraded_any = true;
         }
 
-        // Refresh cross-instance import caches in O(1) per target via `self.funcs`.
+        // Refresh cross-instance import caches and table direct-dispatch arrays
+        // in O(1) per entry via `self.funcs` / `self.func_entries`.
         if upgraded_any {
             let funcs = &self.funcs;
             for other in &mut self.instances {
@@ -1121,6 +1151,11 @@ impl Store {
                         target.entry_ptr = entry_ptr;
                         target.clif_entry_ptr = clif_entry_ptr;
                     }
+                }
+            }
+            for tab in &mut self.tables {
+                if !tab.released && tab.has_dispatch {
+                    tab.refresh_dispatch(&self.func_entries);
                 }
             }
         }

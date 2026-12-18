@@ -16,8 +16,8 @@ use crate::binary::{
 use crate::gc::{TAG_I31, storage_may_hold_gc_ref};
 use crate::memory::{CodeArena, CodeOffset, MemoryError};
 use crate::runtime::{
-    FuncTableEntry, MemoryView, NULL_REF, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView,
-    ValSlot, VmCtx, encode_heap_type_imm,
+    FuncTableEntry, IndirectDispatchEntry, MemoryView, NULL_REF, ResolvedFunc, RuntimeHelpers,
+    StoreRuntime, TableView, ValSlot, VmCtx, encode_heap_type_imm,
 };
 use crate::simd::{SimdBinOp, SimdShiftOp, SimdUnOp};
 use crate::trap::{TrapCode, TrapSite};
