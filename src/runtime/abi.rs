@@ -23,8 +23,17 @@ pub(crate) struct FuncTableEntry {
     pub clif_delta: i32,
 }
 
+/// Stack-frame negative byte offsets saved by every T1 baseline prologue.
+pub(crate) const FRAME_OFF_VMCTX: u64 = 8;
+pub(crate) const FRAME_OFF_MEM0: u64 = 16;
+
 const _: () = {
+    assert!(std::mem::size_of::<TableView>() == 16);
+    assert!(std::mem::size_of::<MemoryView>() == 16);
     assert!(std::mem::size_of::<FuncTableEntry>() == 32);
+    assert!(std::mem::size_of::<ResolvedFunc>() == 40);
+    assert!(std::mem::size_of::<ValSlot>() == 16);
+    assert!(std::mem::size_of::<RawVal>() == 8);
 };
 
 /// Runtime table storage for a single WebAssembly table.
@@ -36,6 +45,8 @@ pub struct Table {
     pub elems: Vec<RawVal>,
     /// Address-stable descriptor synced whenever `elems` is allocated or grown.
     pub(crate) view: Box<TableView>,
+    /// Tombstone set once released via `release_dynamic_table`.
+    pub(crate) released: bool,
 }
 
 impl Table {
@@ -57,6 +68,7 @@ impl Table {
             max,
             elems,
             view,
+            released: false,
         }
     }
 
@@ -83,6 +95,7 @@ pub(super) struct MemoryEntity {
     pub(super) mem: LinearMemory,
     pub(super) is_64: bool,
     pub(super) declared_max: Option<u64>,
+    pub(super) released: bool,
 }
 
 /// Store-owned global variable at a stable heap address so `*mut ValSlot`
@@ -92,6 +105,7 @@ pub(super) struct GlobalEntity {
     pub(super) val: ValSlot,
     pub(super) ty: GlobalType,
     pub(super) canon_val_type: CanonValType,
+    pub(super) released: bool,
 }
 
 /// Resolved cross-instance or host call target stored in `VmCtx::import_targets`
@@ -320,13 +334,6 @@ pub(crate) struct VmCtx {
 
 impl VmCtx {
     /// # Safety
-    /// `ctx` must point to a live [`VmCtx`] whose `store_rt` has exclusive access.
-    #[inline]
-    pub(super) unsafe fn store_rt_mut<'a>(ctx: *mut Self) -> &'a mut StoreRuntime {
-        unsafe { &mut *(*ctx).store_rt }
-    }
-
-    /// # Safety
     /// `ctx` must point to a live [`VmCtx`] whose owning [`Store`] has no conflicting `&mut`.
     #[inline]
     pub(super) unsafe fn store<'a>(ctx: *mut Self) -> &'a Store {
@@ -461,19 +468,27 @@ pub(super) fn next_store_id() -> u64 {
 }
 
 pub(super) struct InstanceState {
+    /// Declared first so `ctx` drops before the backing slices it points to.
+    pub(super) ctx: Box<VmCtx>,
     pub(super) compiled: Arc<CompiledModule>,
     pub(super) memory_ids: Box<[u32]>,
-    pub(super) _memory_ptrs: Box<[*mut MemoryView]>,
+    /// Backing storage pointed to by `ctx.memories` (kept alive for `ctx`).
+    #[allow(dead_code)]
+    pub(super) memory_ptrs: Box<[*mut MemoryView]>,
     pub(super) table_ids: Box<[u32]>,
-    pub(super) _table_ptrs: Box<[*const TableView]>,
+    /// Backing storage pointed to by `ctx.tables` (kept alive for `ctx`).
+    #[allow(dead_code)]
+    pub(super) table_ptrs: Box<[*const TableView]>,
     pub(super) store_type_ids: Box<[u32]>,
     pub(super) global_ids: Box<[u32]>,
-    pub(super) _global_ptrs: Box<[*mut ValSlot]>,
+    /// Backing storage pointed to by `ctx.globals` (kept alive for `ctx`).
+    #[allow(dead_code)]
+    pub(super) global_ptrs: Box<[*mut ValSlot]>,
     pub(super) tag_ids: Box<[u32]>,
     pub(super) func_addrs: Box<[u32]>,
-    pub(super) _import_targets: Box<[ResolvedFunc]>,
+    /// Backing storage pointed to by `ctx.import_targets` (mutated on Tier-2 upgrades).
+    pub(super) import_targets: Box<[ResolvedFunc]>,
     pub(super) data_segments: Vec<Option<Cow<'static, [u8]>>>,
     pub(super) elem_segments: Vec<Option<Cow<'static, [RawVal]>>>,
-    pub(super) ctx: Box<VmCtx>,
     pub(super) start_executed: bool,
 }

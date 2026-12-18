@@ -1002,7 +1002,7 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
         _ => return err(RING_EINVAL, 0),
     };
 
-    let Some(js_inst_id) = caller.caller_instance_id() else {
+    let Some(js_inst_id) = caller.caller_instance() else {
         return err(RING_EINVAL, 0);
     };
     let alloc_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_alloc");

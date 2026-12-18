@@ -34,74 +34,79 @@ pub(crate) unsafe extern "C" fn rt_trap(ctx: *mut VmCtx, code: u64) -> ! {
     unsafe { trap_now(ctx, TrapCode::from_u64(code)) }
 }
 
-/// Refills `rt.fuel_remaining` from `rt.fuel_budget`, invoking the scheduler
-/// preemption hook between slices. Returns `Err(TrapCode::Cancelled)` if the
-/// hosting kernel cancelled the domain, or `Err(TrapCode::OutOfFuel)` when
-/// exhausted.
+/// Refills `(*rt).fuel_remaining` from `(*rt).fuel_budget`, invoking the
+/// scheduler preemption hook between slices.
+///
+/// Takes raw `*mut StoreRuntime` so no `&mut StoreRuntime` reference is alive
+/// across `hook(hook_ctx)` (which aliases `(*hook_ctx).store_rt`).
 pub(super) unsafe fn refill_fuel_slice_rt(
-    rt: &mut StoreRuntime,
+    rt: *mut StoreRuntime,
     hook_ctx: *mut VmCtx,
 ) -> Result<u64, TrapCode> {
-    rt.fuel_remaining = 0;
-    if rt.is_cancelled() {
-        return Err(TrapCode::Cancelled);
+    unsafe {
+        (*rt).fuel_remaining = 0;
+        if (*rt).is_cancelled() {
+            return Err(TrapCode::Cancelled);
+        }
+        if (*rt).fuel_budget == 0 {
+            return Err(TrapCode::OutOfFuel);
+        }
+        if let Some(hook) = (*rt).fuel_yield_hook
+            && !hook_ctx.is_null()
+        {
+            // Yield back to the per-core SMP scheduler so sibling domains run fairly.
+            hook(hook_ctx);
+        }
+        if (*rt).is_cancelled() {
+            (*rt).fuel_remaining = 0;
+            return Err(TrapCode::Cancelled);
+        }
+        if (*rt).fuel_budget == 0 {
+            (*rt).fuel_remaining = 0;
+            return Err(TrapCode::OutOfFuel);
+        }
+        let slice = (*rt).fuel_slice.clamp(1, i64::MAX as u64);
+        let grant = if (*rt).fuel_budget == u64::MAX {
+            slice
+        } else {
+            let g = (*rt).fuel_budget.min(slice);
+            (*rt).fuel_budget -= g;
+            g
+        };
+        (*rt).fuel_granted = (*rt).fuel_granted.saturating_add(grant);
+        (*rt).fuel_remaining = grant;
+        Ok(grant)
     }
-    if rt.fuel_budget == 0 {
-        return Err(TrapCode::OutOfFuel);
-    }
-    if let Some(hook) = rt.fuel_yield_hook {
-        // Yield back to the per-core SMP scheduler so sibling domains run fairly.
-        unsafe { hook(hook_ctx) };
-    }
-    if rt.is_cancelled() {
-        rt.fuel_remaining = 0;
-        return Err(TrapCode::Cancelled);
-    }
-    if rt.fuel_budget == 0 {
-        rt.fuel_remaining = 0;
-        return Err(TrapCode::OutOfFuel);
-    }
-    let slice = rt.fuel_slice.clamp(1, i64::MAX as u64);
-    let grant = if rt.fuel_budget == u64::MAX {
-        slice
-    } else {
-        let g = rt.fuel_budget.min(slice);
-        rt.fuel_budget -= g;
-        g
-    };
-    rt.fuel_granted = rt.fuel_granted.saturating_add(grant);
-    rt.fuel_remaining = grant;
-    Ok(grant)
 }
 
 pub(super) unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
-    let rt = unsafe { VmCtx::store_rt_mut(ctx) };
-    unsafe { refill_fuel_slice_rt(rt, ctx) }
+    unsafe { refill_fuel_slice_rt((*ctx).store_rt, ctx) }
 }
 
-/// Consumes `units` of fuel across one or more preemption slices using an
-/// exclusively borrowed [`StoreRuntime`].
+/// Consumes `units` of fuel across one or more preemption slices via raw
+/// `*mut StoreRuntime` (never aliasing across `fuel_yield_hook`).
 pub(super) unsafe fn consume_fuel_units_rt(
-    rt: &mut StoreRuntime,
+    rt: *mut StoreRuntime,
     hook_ctx: *mut VmCtx,
     mut units: u64,
 ) -> Result<(), TrapCode> {
-    while units > 0 {
-        if rt.fuel_remaining == 0 {
-            unsafe { refill_fuel_slice_rt(rt, hook_ctx)? };
-            continue;
+    unsafe {
+        while units > 0 {
+            if (*rt).fuel_remaining == 0 {
+                refill_fuel_slice_rt(rt, hook_ctx)?;
+                continue;
+            }
+            let take = units.min((*rt).fuel_remaining);
+            (*rt).fuel_remaining -= take;
+            units -= take;
         }
-        let take = units.min(rt.fuel_remaining);
-        rt.fuel_remaining -= take;
-        units -= take;
     }
     Ok(())
 }
 
 /// Consumes `units` of fuel across one or more preemption slices.
 pub(super) unsafe fn consume_fuel_units(ctx: *mut VmCtx, units: u64) -> Result<(), TrapCode> {
-    let rt = unsafe { VmCtx::store_rt_mut(ctx) };
-    unsafe { consume_fuel_units_rt(rt, ctx, units) }
+    unsafe { consume_fuel_units_rt((*ctx).store_rt, ctx, units) }
 }
 
 /// Called when the register fuel counter `r13` underflows from `0` to `-1`.
@@ -164,7 +169,9 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                         stack_args[i] = store.slot_to_val(ty, store.call_args[i]);
                     }
                 } else {
-                    heap_args.reserve_exact(np);
+                    if heap_args.try_reserve_exact(np).is_err() {
+                        return Err(TrapCode::HostError);
+                    }
                     for (i, &ty) in entry.canon_ty.params.iter().enumerate() {
                         heap_args.push(store.slot_to_val(ty, store.call_args[i]));
                     }
@@ -174,7 +181,9 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                         stack_rets[i] = Val::default_for(ty);
                     }
                 } else {
-                    heap_rets.reserve_exact(nr);
+                    if heap_rets.try_reserve_exact(nr).is_err() {
+                        return Err(TrapCode::HostError);
+                    }
                     for &ty in entry.ty.results.iter() {
                         heap_rets.push(Val::default_for(ty));
                     }
@@ -298,11 +307,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                             }
                         }
                         None => {
-                            if let Some(fatal @ (TrapCode::OutOfFuel | TrapCode::Cancelled)) =
-                                store.pending_trap
-                            {
-                                Err(fatal)
-                            } else if store.store_rt.is_cancelled() {
+                            if store.store_rt.is_cancelled() {
                                 Err(TrapCode::Cancelled)
                             } else {
                                 store.last_host_error = Some(err.into_string());
@@ -446,17 +451,16 @@ pub(super) unsafe fn unwind_exception(
             cur_pc = cur_pc.wrapping_sub(1);
         }
 
-        // Cranelift AOT/T2 frames (`fuel_in_r13 == 0`) do not store a T1 `VmCtx`
-        // slot at `[rbp - 8]` and carry no EH catch tables in Phase 1; skip them
-        // cleanly along the preserved frame-pointer chain.
-        let is_cranelift_frame = {
+        // Resolve the compiled module owning `cur_pc` via binary search over
+        // BOTH live and retired arenas (so active T1 frames whose instance was
+        // upgraded in-place to Tier-2 still locate their T1 `try_table` handlers).
+        let pc_info = {
             let store = unsafe { &*store_ptr };
             store
-                .code_ranges
-                .iter()
-                .any(|r| r.fuel_in_r13 == 0 && cur_pc >= r.start && cur_pc < r.end)
+                .find_code_module(cur_pc)
+                .map(|(start, compiled)| (start, compiled.fuel_in_r13()))
         };
-        if is_cranelift_frame {
+        if matches!(pc_info, Some((_, false))) {
             if let Err(code) = unsafe { consume_fuel_units(ctx, 1) } {
                 if reclaim_if_unref {
                     unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };
@@ -471,26 +475,22 @@ pub(super) unsafe fn unwind_exception(
             continue;
         }
 
-        // Every T1 compiled WASM frame saves its own `VMCTX` at `[rbp - 8]` and `MEM0` at `[rbp - 16]`.
-        let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
-        let frame_mem0 = unsafe { *(cur_rbp.wrapping_sub(16) as *const *mut u8) };
+        // Every T1 compiled WASM frame saves `VMCTX` at `[rbp - FRAME_OFF_VMCTX]`
+        // and `MEM0` at `[rbp - FRAME_OFF_MEM0]`.
+        let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(FRAME_OFF_VMCTX) as *const *mut VmCtx) };
+        let frame_mem0 = unsafe { *(cur_rbp.wrapping_sub(FRAME_OFF_MEM0) as *const *mut u8) };
         // Dereference `frame_vmctx` BEFORE borrowing `store` to avoid aliasing `Box<VmCtx>`.
         let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
 
         let (matched_catch, work_units, code_base) = {
             let store = unsafe { &*store_ptr };
             let inst = &store.instances[inst_id];
-            let code_base = inst.compiled.arena().base() as u64;
-            let code_len = inst.compiled.arena().code_len() as u64;
-
-            if cur_pc >= code_base && cur_pc < code_base.wrapping_add(code_len) {
+            if let Some((code_base, compiled)) = store.find_code_module(cur_pc) {
                 let rel_pc = (cur_pc - code_base) as u32;
-                let (found, work) = inst
-                    .compiled
-                    .find_catch(rel_pc, &inst.tag_ids, exn_tag_addr);
+                let (found, work) = compiled.find_catch(rel_pc, &inst.tag_ids, exn_tag_addr);
                 (found, work, code_base)
             } else {
-                (None, 1, code_base)
+                (None, 1, inst.compiled.arena().base() as u64)
             }
         };
 
@@ -590,15 +590,7 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
                         };
                         let expected_cid =
                             CanonicalTypeId(caller_inst.store_type_ids[expected_type_idx as usize]);
-                        let type_ok = store
-                            .types
-                            .is_subtype_id(callee.canon_type_id, expected_cid)
-                            || (callee.is_standalone_host
-                                && store.types.is_standalone_structural_match(
-                                    &callee.canon_ty,
-                                    expected_cid,
-                                ));
-                        if !type_ok {
+                        if !store.func_matches_type(callee, expected_cid) {
                             return Err(TrapCode::IndirectCallTypeMismatch);
                         }
                         match callee.kind {
@@ -882,8 +874,9 @@ pub(crate) unsafe extern "C" fn rt_memory_init(
                     .as_deref()
                     .unwrap_or(&[]);
                 let mem = &mut store.memories[m_addr].mem;
-                mem.as_mut_slice()[d_start + done..d_start + done + chunk]
-                    .copy_from_slice(&seg[s_start + done..s_start + done + chunk]);
+                if !mem.write_raw(d_start + done, &seg[s_start + done..s_start + done + chunk]) {
+                    return Err(TrapCode::MemoryOutOfBounds);
+                }
                 done += chunk;
             }
             Ok(())

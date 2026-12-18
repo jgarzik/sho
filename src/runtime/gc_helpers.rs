@@ -57,10 +57,20 @@ pub(super) fn gc_err_to_trap(store: &mut Store, _err: GcAllocError) -> TrapCode 
     TrapCode::HostError
 }
 
-#[inline]
-pub(super) fn clear_safepoint(store: &mut Store) {
-    store.store_rt.gc_safepoint_rbp = 0;
-    store.store_rt.gc_safepoint_pc = 0;
+/// RAII guard that unconditionally clears `store_rt.gc_safepoint_{rbp,pc}` on
+/// scope exit (including early `?` error returns before `run_or_trap` traps).
+struct SafepointGuard(*mut VmCtx);
+
+impl Drop for SafepointGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a live `VmCtx` whose `store_rt` outlives the helper.
+        unsafe {
+            let rt = (*self.0).store_rt;
+            (*rt).gc_safepoint_rbp = 0;
+            (*rt).gc_safepoint_pc = 0;
+        }
+    }
 }
 
 /// Resolves a `call_ref` / `return_call_ref` target into `store_rt.indirect_target`,
@@ -110,30 +120,30 @@ pub(crate) unsafe extern "C" fn rt_resolve_call_ref(ctx: *mut VmCtx, raw_ref: u6
 pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
+            let _sp = SafepointGuard(ctx);
             let inst_id = (*ctx).instance_id as usize;
             let (cid, num_fields) = {
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let Some(st) = store.types.get(cid).and_then(|e| e.as_struct()) else {
-                    clear_safepoint(VmCtx::store_mut(ctx));
-                    return Err(TrapCode::Unreachable);
-                };
+                let st = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .ok_or(TrapCode::Unreachable)?;
                 (cid, st.fields.len())
             };
             let fuel_cost = 1u64.saturating_add((num_fields as u64).div_ceil(8));
-            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
-                clear_safepoint(VmCtx::store_mut(ctx));
-                return Err(code);
-            }
+            consume_fuel_units(ctx, fuel_cost)?;
             let store = VmCtx::store_mut(ctx);
             let incoming = GcHeap::struct_bytes(num_fields);
             if store.gc.should_collect(incoming) {
                 let base = store.active_temp_roots.len();
-                let Some(st) = store.types.get(cid).and_then(|e| e.as_struct()) else {
-                    clear_safepoint(store);
-                    return Err(TrapCode::Unreachable);
-                };
+                let st = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .ok_or(TrapCode::Unreachable)?;
                 for (i, f) in st.fields.iter().enumerate() {
                     if storage_may_hold_gc_ref(&store.types, f.storage) {
                         store.active_temp_roots.push(store.call_args[i].as_raw());
@@ -143,21 +153,18 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32)
                 store.active_temp_roots.truncate(base);
             }
             if let Err(e) = store.gc.check_quota(incoming) {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, e));
             }
             let mut fields = Vec::new();
             if fields.try_reserve_exact(num_fields).is_err() {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, GcAllocError::Oom));
             }
             fields.extend_from_slice(&store.call_args[..num_fields]);
-            let res = store
+            store
                 .gc
                 .alloc_struct(cid, fields.into_boxed_slice())
-                .map_err(|e| gc_err_to_trap(store, e));
-            clear_safepoint(store);
-            res.map(RawVal::as_u64)
+                .map_err(|e| gc_err_to_trap(store, e))
+                .map(RawVal::as_u64)
         })
     }
 }
@@ -166,51 +173,48 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32)
 pub(crate) unsafe extern "C" fn rt_gc_struct_new_default(ctx: *mut VmCtx, type_idx: u32) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
+            let _sp = SafepointGuard(ctx);
             let inst_id = (*ctx).instance_id as usize;
             let (cid, num_fields) = {
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let Some(st) = store.types.get(cid).and_then(|e| e.as_struct()) else {
-                    clear_safepoint(VmCtx::store_mut(ctx));
-                    return Err(TrapCode::Unreachable);
-                };
+                let st = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .ok_or(TrapCode::Unreachable)?;
                 (cid, st.fields.len())
             };
             let fuel_cost = 1u64.saturating_add((num_fields as u64).div_ceil(8));
-            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
-                clear_safepoint(VmCtx::store_mut(ctx));
-                return Err(code);
-            }
+            consume_fuel_units(ctx, fuel_cost)?;
             let store = VmCtx::store_mut(ctx);
             let incoming = GcHeap::struct_bytes(num_fields);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
             }
             if let Err(e) = store.gc.check_quota(incoming) {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, e));
             }
             let mut fields = Vec::new();
             if fields.try_reserve_exact(num_fields).is_err() {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, GcAllocError::Oom));
             }
             {
-                let Some(st) = store.types.get(cid).and_then(|e| e.as_struct()) else {
-                    clear_safepoint(store);
-                    return Err(TrapCode::Unreachable);
-                };
+                let st = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .ok_or(TrapCode::Unreachable)?;
                 for f in st.fields.iter() {
                     fields.push(default_slot_for_storage(f.storage));
                 }
             }
-            let res = store
+            store
                 .gc
                 .alloc_struct(cid, fields.into_boxed_slice())
-                .map_err(|e| gc_err_to_trap(store, e));
-            clear_safepoint(store);
-            res.map(RawVal::as_u64)
+                .map_err(|e| gc_err_to_trap(store, e))
+                .map(RawVal::as_u64)
         })
     }
 }
@@ -364,16 +368,18 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_set(
 pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, len: u32) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
+            let _sp = SafepointGuard(ctx);
             let inst_id = (*ctx).instance_id as usize;
             let len_usize = len as usize;
             let (cid, storage, trace_refs, incoming, max_bytes) = {
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
-                    clear_safepoint(VmCtx::store_mut(ctx));
-                    return Err(TrapCode::Unreachable);
-                };
+                let arr_ty = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .ok_or(TrapCode::Unreachable)?;
                 let storage = arr_ty.element.storage;
                 let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
                 let incoming = GcHeap::array_bytes(storage, len_usize);
@@ -383,15 +389,11 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, 
             // charging element-proportional fuel.
             if incoming > max_bytes {
                 let store = VmCtx::store_mut(ctx);
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, GcAllocError::QuotaExceeded));
             }
             let fuel_cost =
                 1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
-            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
-                clear_safepoint(VmCtx::store_mut(ctx));
-                return Err(code);
-            }
+            consume_fuel_units(ctx, fuel_cost)?;
             let store = VmCtx::store_mut(ctx);
             let init = store.call_args[0];
             if store.gc.should_collect(incoming) {
@@ -403,14 +405,12 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, 
                 store.active_temp_roots.truncate(base);
             }
             if let Err(e) = store.gc.check_quota(incoming) {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, e));
             }
-            let res = GcArrayData::new_filled(storage, len_usize, init, trace_refs)
+            GcArrayData::new_filled(storage, len_usize, init, trace_refs)
                 .and_then(|data| store.gc.alloc_array(cid, data))
-                .map_err(|e| gc_err_to_trap(store, e));
-            clear_safepoint(store);
-            res.map(RawVal::as_u64)
+                .map_err(|e| gc_err_to_trap(store, e))
+                .map(RawVal::as_u64)
         })
     }
 }
@@ -423,16 +423,18 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_default(
 ) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
+            let _sp = SafepointGuard(ctx);
             let inst_id = (*ctx).instance_id as usize;
             let len_usize = len as usize;
             let (cid, storage, trace_refs, incoming, max_bytes) = {
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
-                    clear_safepoint(VmCtx::store_mut(ctx));
-                    return Err(TrapCode::Unreachable);
-                };
+                let arr_ty = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .ok_or(TrapCode::Unreachable)?;
                 let storage = arr_ty.element.storage;
                 let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
                 let incoming = GcHeap::array_bytes(storage, len_usize);
@@ -440,29 +442,23 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_default(
             };
             if incoming > max_bytes {
                 let store = VmCtx::store_mut(ctx);
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, GcAllocError::QuotaExceeded));
             }
             let fuel_cost =
                 1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
-            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
-                clear_safepoint(VmCtx::store_mut(ctx));
-                return Err(code);
-            }
+            consume_fuel_units(ctx, fuel_cost)?;
             let store = VmCtx::store_mut(ctx);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
             }
             if let Err(e) = store.gc.check_quota(incoming) {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, e));
             }
             let init = default_slot_for_storage(storage);
-            let res = GcArrayData::new_filled(storage, len_usize, init, trace_refs)
+            GcArrayData::new_filled(storage, len_usize, init, trace_refs)
                 .and_then(|data| store.gc.alloc_array(cid, data))
-                .map_err(|e| gc_err_to_trap(store, e));
-            clear_safepoint(store);
-            res.map(RawVal::as_u64)
+                .map_err(|e| gc_err_to_trap(store, e))
+                .map(RawVal::as_u64)
         })
     }
 }
@@ -475,26 +471,25 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_fixed(
 ) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
+            let _sp = SafepointGuard(ctx);
             let inst_id = (*ctx).instance_id as usize;
             let len_usize = len as usize;
             let (cid, storage, trace_refs) = {
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
-                    clear_safepoint(VmCtx::store_mut(ctx));
-                    return Err(TrapCode::Unreachable);
-                };
+                let arr_ty = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .ok_or(TrapCode::Unreachable)?;
                 let storage = arr_ty.element.storage;
                 let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
                 (cid, storage, trace_refs)
             };
             let fuel_cost =
                 1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
-            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
-                clear_safepoint(VmCtx::store_mut(ctx));
-                return Err(code);
-            }
+            consume_fuel_units(ctx, fuel_cost)?;
             let store = VmCtx::store_mut(ctx);
             let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
@@ -508,19 +503,17 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_fixed(
                 store.active_temp_roots.truncate(base);
             }
             if let Err(e) = store.gc.check_quota(incoming) {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, e));
             }
-            let res = GcArrayData::new_filled(storage, len_usize, ValSlot::ZERO, trace_refs)
+            GcArrayData::new_filled(storage, len_usize, ValSlot::ZERO, trace_refs)
                 .and_then(|mut data| {
                     for (i, &slot) in store.call_args.iter().enumerate().take(len_usize) {
                         data.set_slot(i, slot);
                     }
                     store.gc.alloc_array(cid, data)
                 })
-                .map_err(|e| gc_err_to_trap(store, e));
-            clear_safepoint(store);
-            res.map(RawVal::as_u64)
+                .map_err(|e| gc_err_to_trap(store, e))
+                .map(RawVal::as_u64)
         })
     }
 }
@@ -535,6 +528,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
 ) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
+            let _sp = SafepointGuard(ctx);
             let inst_id = (*ctx).instance_id as usize;
             let len_usize = len as usize;
             let off_usize = data_off as usize;
@@ -542,10 +536,11 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
-                    clear_safepoint(VmCtx::store_mut(ctx));
-                    return Err(TrapCode::Unreachable);
-                };
+                let arr_ty = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .ok_or(TrapCode::Unreachable)?;
                 let storage = arr_ty.element.storage;
                 let width = match storage {
                     CanonStorageType::Packed(PackedType::I8) => 1usize,
@@ -554,7 +549,6 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
                     CanonStorageType::Val(CanonValType::I64 | CanonValType::F64) => 8,
                     CanonStorageType::Val(CanonValType::V128) => 16,
                     CanonStorageType::Val(CanonValType::Ref(_)) => {
-                        clear_safepoint(VmCtx::store_mut(ctx));
                         return Err(TrapCode::Unreachable);
                     }
                 };
@@ -566,7 +560,6 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
                     .and_then(|bl| off_usize.checked_add(bl))
                     .is_some_and(|end| end <= seg_len);
                 if !ok {
-                    clear_safepoint(VmCtx::store_mut(ctx));
                     return Err(TrapCode::MemoryOutOfBounds);
                 }
                 (cid, storage, width)
@@ -574,26 +567,17 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
             let fuel_cost = 1u64.saturating_add(
                 ((len_usize * elem_width) as u64).div_ceil(FUEL_BYTES_PER_UNIT as u64),
             );
-            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
-                clear_safepoint(VmCtx::store_mut(ctx));
-                return Err(code);
-            }
+            consume_fuel_units(ctx, fuel_cost)?;
             let store = VmCtx::store_mut(ctx);
             let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
             }
             if let Err(e) = store.gc.check_quota(incoming) {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, e));
             }
-            let mut data = match GcArrayData::new_filled(storage, len_usize, ValSlot::ZERO, false) {
-                Ok(d) => d,
-                Err(e) => {
-                    clear_safepoint(store);
-                    return Err(gc_err_to_trap(store, e));
-                }
-            };
+            let mut data = GcArrayData::new_filled(storage, len_usize, ValSlot::ZERO, false)
+                .map_err(|e| gc_err_to_trap(store, e))?;
             {
                 let seg: &[u8] = store.instances[inst_id].data_segments[data_idx as usize]
                     .as_deref()
@@ -603,16 +587,14 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
                     .init_from_bytes(0, len_usize, &seg[off_usize..off_usize + byte_len])
                     .is_none()
                 {
-                    clear_safepoint(store);
                     return Err(TrapCode::MemoryOutOfBounds);
                 }
             }
-            let res = store
+            store
                 .gc
                 .alloc_array(cid, data)
-                .map_err(|e| gc_err_to_trap(store, e));
-            clear_safepoint(store);
-            res.map(RawVal::as_u64)
+                .map_err(|e| gc_err_to_trap(store, e))
+                .map(RawVal::as_u64)
         })
     }
 }
@@ -627,6 +609,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_elem(
 ) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
+            let _sp = SafepointGuard(ctx);
             let inst_id = (*ctx).instance_id as usize;
             let len_usize = len as usize;
             let off_usize = elem_off as usize;
@@ -634,10 +617,11 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_elem(
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
-                    clear_safepoint(VmCtx::store_mut(ctx));
-                    return Err(TrapCode::Unreachable);
-                };
+                let arr_ty = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .ok_or(TrapCode::Unreachable)?;
                 let storage = arr_ty.element.storage;
                 let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
                 let seg_len = store.instances[inst_id].elem_segments[elem_idx as usize]
@@ -647,29 +631,23 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_elem(
                     .checked_add(len_usize)
                     .is_some_and(|e| e <= seg_len)
                 {
-                    clear_safepoint(VmCtx::store_mut(ctx));
                     return Err(TrapCode::UndefinedElement);
                 }
                 (cid, storage, trace_refs)
             };
             let fuel_cost =
                 1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
-            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
-                clear_safepoint(VmCtx::store_mut(ctx));
-                return Err(code);
-            }
+            consume_fuel_units(ctx, fuel_cost)?;
             let store = VmCtx::store_mut(ctx);
             let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
             }
             if let Err(e) = store.gc.check_quota(incoming) {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, e));
             }
             let mut elems = Vec::new();
             if elems.try_reserve_exact(len_usize).is_err() {
-                clear_safepoint(store);
                 return Err(gc_err_to_trap(store, GcAllocError::Oom));
             }
             {
@@ -682,12 +660,11 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_elem(
                 elems: elems.into_boxed_slice(),
                 trace_refs,
             };
-            let res = store
+            store
                 .gc
                 .alloc_array(cid, data)
-                .map_err(|e| gc_err_to_trap(store, e));
-            clear_safepoint(store);
-            res.map(RawVal::as_u64)
+                .map_err(|e| gc_err_to_trap(store, e))
+                .map(RawVal::as_u64)
         })
     }
 }
@@ -1123,7 +1100,7 @@ pub(crate) unsafe extern "C" fn rt_gc_ref_test(
                         store
                             .funcs
                             .get(func_addr)
-                            .is_some_and(|f| store.types.is_subtype_id(f.canon_type_id, target_cid))
+                            .is_some_and(|f| store.func_matches_type(f, target_cid))
                     }
                     Some(
                         crate::types::CompositeKind::Struct | crate::types::CompositeKind::Array,

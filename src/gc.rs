@@ -20,7 +20,7 @@
 //! precise, tracing globals, tables, exception payloads, active host roots,
 //! and live native JIT frames via PC-indexed [`StackMapEntry`] side tables.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::binary::PackedType;
 use crate::runtime::{RawVal, ValSlot};
@@ -35,17 +35,21 @@ pub const DEFAULT_MAX_GC_BYTES: usize = 64 * 1024 * 1024;
 /// Initial automatic GC trigger threshold in live heap bytes (256 KiB).
 const INITIAL_GC_THRESHOLD_BYTES: usize = 256 * 1024;
 
-/// Mask covering the 16-bit tag inside an internal tagged [`RawVal`].
-pub(crate) const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+/// Mask covering the 4-bit tag in bits `60..64` of an internal tagged [`RawVal`].
+/// Leaving bits `32..60` for a 28-bit generation (268M reuses/slot).
+pub(crate) const TAG_MASK: u64 = 0xF000_0000_0000_0000;
+
+/// Maximum 28-bit generation counter before a slot is permanently retired.
+const MAX_GC_GEN: u32 = 0x0FFF_FFFF;
 
 /// Tag for unboxed 31-bit [`I31`] values (`TAG_I31 | (u31)`).
-pub(crate) const TAG_I31: u64 = 0x0001_0000_0000_0000;
+pub(crate) const TAG_I31: u64 = 0x1000_0000_0000_0000;
 
 /// Tag for heap-allocated WasmGC `struct` and `array` objects.
-pub(crate) const TAG_GC_OBJ: u64 = 0x0002_0000_0000_0000;
+pub(crate) const TAG_GC_OBJ: u64 = 0x2000_0000_0000_0000;
 
 /// Tag for heap-boxed host `externref` values (`HostExtern(u64)`).
-pub(crate) const TAG_HOST_EXTERN: u64 = 0x0003_0000_0000_0000;
+pub(crate) const TAG_HOST_EXTERN: u64 = 0x3000_0000_0000_0000;
 
 /// Unboxed 31-bit WebAssembly `i31ref` integer value.
 ///
@@ -165,16 +169,16 @@ pub(crate) const fn decode_i31(raw: RawVal) -> Option<I31> {
 
 /// Encodes a GC heap object `(slot, generation)` into a tagged [`RawVal`].
 #[inline]
-pub(crate) const fn encode_gc_obj(slot: u32, generation: u16) -> RawVal {
+pub(crate) const fn encode_gc_obj(slot: u32, generation: u32) -> RawVal {
     RawVal(TAG_GC_OBJ | ((generation as u64) << 32) | (slot as u64))
 }
 
 /// Decodes a [`TAG_GC_OBJ`] tagged [`RawVal`] into `(slot, generation)`.
 #[inline]
-pub(crate) const fn decode_gc_obj(raw: RawVal) -> Option<(u32, u16)> {
+pub(crate) const fn decode_gc_obj(raw: RawVal) -> Option<(u32, u32)> {
     let bits = raw.as_u64();
     if (bits & TAG_MASK) == TAG_GC_OBJ {
-        Some((bits as u32, (bits >> 32) as u16))
+        Some((bits as u32, ((bits >> 32) as u32) & MAX_GC_GEN))
     } else {
         None
     }
@@ -182,17 +186,17 @@ pub(crate) const fn decode_gc_obj(raw: RawVal) -> Option<(u32, u16)> {
 
 /// Encodes a boxed host `externref` `(slot, generation)` into a tagged [`RawVal`].
 #[inline]
-pub(crate) const fn encode_host_extern(slot: u32, generation: u16) -> RawVal {
+pub(crate) const fn encode_host_extern(slot: u32, generation: u32) -> RawVal {
     RawVal(TAG_HOST_EXTERN | ((generation as u64) << 32) | (slot as u64))
 }
 
 /// Decodes either [`TAG_GC_OBJ`] or [`TAG_HOST_EXTERN`] into `(slot, generation)`.
 #[inline]
-pub(crate) const fn decode_heap_handle(raw: RawVal) -> Option<(u32, u16)> {
+pub(crate) const fn decode_heap_handle(raw: RawVal) -> Option<(u32, u32)> {
     let bits = raw.as_u64();
     let tag = bits & TAG_MASK;
     if tag == TAG_GC_OBJ || tag == TAG_HOST_EXTERN {
-        Some((bits as u32, (bits >> 32) as u16))
+        Some((bits as u32, ((bits >> 32) as u32) & MAX_GC_GEN))
     } else {
         None
     }
@@ -495,7 +499,7 @@ pub(crate) struct GcObject {
 const HOST_EXTERN_TYPE_ID: CanonicalTypeId = CanonicalTypeId(u32::MAX);
 
 /// Fixed per-object header overhead charged against `max_gc_bytes`.
-const OBJECT_HEADER_BYTES: usize = 32;
+pub(crate) const OBJECT_HEADER_BYTES: usize = 32;
 
 /// Errors returned by [`GcHeap`] allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,9 +510,9 @@ pub(crate) enum GcAllocError {
 
 #[derive(Clone, Debug)]
 struct GcSlot {
-    /// Non-zero generation counter (`1..=u16::MAX`). A slot whose generation
-    /// reaches `u16::MAX` is permanently retired after sweeping to avoid ABA.
-    generation: u16,
+    /// Non-zero 28-bit generation counter (`1..=MAX_GC_GEN`). A slot whose
+    /// generation reaches `MAX_GC_GEN` is permanently retired to prevent ABA.
+    generation: u32,
     marked: bool,
     obj: Option<GcObject>,
 }
@@ -517,7 +521,8 @@ struct GcSlot {
 #[derive(Debug)]
 pub(crate) struct GcHeap {
     slots: Vec<GcSlot>,
-    free_list: Vec<u32>,
+    /// FIFO free list so slot generation wear is amortized across the arena.
+    free_list: VecDeque<u32>,
     live_objects: usize,
     live_bytes: usize,
     max_objects: usize,
@@ -528,13 +533,15 @@ pub(crate) struct GcHeap {
     host_roots: HashMap<u64, u32>,
     /// Reusable iterative DFS mark stack (never recurses on the Rust stack).
     mark_worklist: Vec<u32>,
+    /// Reusable per-node child scratch buffer (avoids per-GC heap allocation).
+    mark_child_buf: Vec<RawVal>,
 }
 
 impl GcHeap {
     pub(crate) fn new(max_objects: usize, max_bytes: usize) -> Self {
         Self {
             slots: Vec::new(),
-            free_list: Vec::new(),
+            free_list: VecDeque::new(),
             live_objects: 0,
             live_bytes: 0,
             max_objects,
@@ -543,6 +550,7 @@ impl GcHeap {
             gc_cycles: 0,
             host_roots: HashMap::new(),
             mark_worklist: Vec::new(),
+            mark_child_buf: Vec::new(),
         }
     }
 
@@ -618,19 +626,11 @@ impl GcHeap {
     }
 
     fn alloc_raw(&mut self, obj: GcObject, is_host_extern: bool) -> Result<RawVal, GcAllocError> {
-        let next_objs = self
-            .live_objects
-            .checked_add(1)
-            .ok_or(GcAllocError::QuotaExceeded)?;
-        let next_bytes = self
-            .live_bytes
-            .checked_add(obj.bytes)
-            .ok_or(GcAllocError::QuotaExceeded)?;
-        if next_objs > self.max_objects || next_bytes > self.max_bytes {
-            return Err(GcAllocError::QuotaExceeded);
-        }
+        self.check_quota(obj.bytes)?;
+        let next_objs = self.live_objects + 1;
+        let next_bytes = self.live_bytes + obj.bytes;
 
-        let (slot_idx, generation) = if let Some(idx) = self.free_list.pop() {
+        let (slot_idx, generation) = if let Some(idx) = self.free_list.pop_front() {
             let slot = &mut self.slots[idx as usize];
             debug_assert!(slot.obj.is_none());
             slot.marked = false;
@@ -851,7 +851,11 @@ impl GcHeap {
         if self.get(raw).is_none() {
             return false;
         }
-        *self.host_roots.entry(raw.as_u64()).or_insert(0) += 1;
+        let entry = self.host_roots.entry(raw.as_u64()).or_insert(0);
+        let Some(next) = entry.checked_add(1) else {
+            return false;
+        };
+        *entry = next;
         true
     }
 
@@ -872,24 +876,12 @@ impl GcHeap {
         true
     }
 
-    /// Begins a mark phase by clearing worklist and marking all explicit host roots.
-    pub(crate) fn begin_mark(&mut self) {
-        self.mark_worklist.clear();
-        // Collect keys first to avoid borrowing `self` across `mark_raw`.
-        let root_keys: Vec<u64> = self.host_roots.keys().copied().collect();
-        for bits in root_keys {
-            self.mark_raw(RawVal(bits));
-        }
-    }
-
-    /// Marks the GC heap object referenced by `raw`, if any, pushing its slot
-    /// onto the iterative tracing worklist.
     #[inline]
-    pub(crate) fn mark_raw(&mut self, raw: RawVal) {
+    fn mark_slot(slots: &mut [GcSlot], mark_worklist: &mut Vec<u32>, raw: RawVal) {
         let Some((slot_idx, generation)) = decode_heap_handle(raw) else {
             return;
         };
-        let Some(slot) = self.slots.get_mut(slot_idx as usize) else {
+        let Some(slot) = slots.get_mut(slot_idx as usize) else {
             return;
         };
         if slot.generation != generation || slot.marked {
@@ -902,24 +894,38 @@ impl GcHeap {
                 return;
             }
             slot.marked = true;
-            self.mark_worklist.push(slot_idx);
+            mark_worklist.push(slot_idx);
         }
+    }
+
+    /// Begins a mark phase by clearing worklist and marking all explicit host roots.
+    pub(crate) fn begin_mark(&mut self) {
+        self.mark_worklist.clear();
+        for &bits in self.host_roots.keys() {
+            Self::mark_slot(&mut self.slots, &mut self.mark_worklist, RawVal(bits));
+        }
+    }
+
+    /// Marks the GC heap object referenced by `raw`, if any, pushing its slot
+    /// onto the iterative tracing worklist.
+    #[inline]
+    pub(crate) fn mark_raw(&mut self, raw: RawVal) {
+        Self::mark_slot(&mut self.slots, &mut self.mark_worklist, raw);
     }
 
     /// Drains the iterative mark worklist, tracing all reachable child
     /// references using `registry`, then sweeps unreachable objects and updates
     /// the adaptive collection threshold.
     pub(crate) fn finish_mark_and_sweep(&mut self, registry: &TypeRegistry) {
-        let mut child_buf: Vec<RawVal> = Vec::new();
         while let Some(slot_idx) = self.mark_worklist.pop() {
-            child_buf.clear();
+            self.mark_child_buf.clear();
             if let Some(obj) = self.slots[slot_idx as usize].obj.as_ref() {
                 match &obj.kind {
                     GcObjKind::Struct(fields) => {
                         if let Some(st) = registry.get(obj.type_id).and_then(|e| e.as_struct()) {
                             for (field_def, slot_val) in st.fields.iter().zip(fields.iter()) {
                                 if storage_may_hold_gc_ref(registry, field_def.storage) {
-                                    child_buf.push(slot_val.as_raw());
+                                    self.mark_child_buf.push(slot_val.as_raw());
                                 }
                             }
                         }
@@ -928,15 +934,16 @@ impl GcHeap {
                         elems,
                         trace_refs: true,
                     }) => {
-                        child_buf.extend_from_slice(elems);
+                        self.mark_child_buf.extend_from_slice(elems);
                     }
                     GcObjKind::Array(_) | GcObjKind::HostExtern(_) => {}
                 }
             }
-            for raw in child_buf.drain(..) {
-                self.mark_raw(raw);
+            for &raw in &self.mark_child_buf {
+                Self::mark_slot(&mut self.slots, &mut self.mark_worklist, raw);
             }
         }
+        self.mark_child_buf.clear();
 
         // Sweep phase: clear marks on live slots, reclaim unmarked slots.
         for (idx, slot) in self.slots.iter_mut().enumerate() {
@@ -947,12 +954,12 @@ impl GcHeap {
             if let Some(dead) = slot.obj.take() {
                 self.live_objects -= 1;
                 self.live_bytes -= dead.bytes;
-                if slot.generation < u16::MAX {
+                if slot.generation < MAX_GC_GEN {
                     slot.generation += 1;
-                    self.free_list.push(idx as u32);
+                    self.free_list.push_back(idx as u32);
                 } else {
                     // Generation exhausted: retire slot permanently to guarantee ABA safety.
-                    slot.generation = u16::MAX;
+                    slot.generation = MAX_GC_GEN;
                 }
             }
         }

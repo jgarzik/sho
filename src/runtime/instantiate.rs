@@ -1,7 +1,191 @@
 use super::*;
 
+enum PendingFuncImport {
+    Existing(u32),
+    NewHost(FuncType, CanonicalTypeId, CanonFuncType, HostCallback),
+}
+
 impl Store {
-    /// without executing the module's `start` function yet.
+    fn resolve_func_import(
+        &self,
+        entry: &ImportEntry,
+        expected_cid: CanonicalTypeId,
+        module: &str,
+        name: &str,
+    ) -> Result<PendingFuncImport, LinkError> {
+        let mismatch = || LinkError::ImportTypeMismatch {
+            module: module.to_owned(),
+            name: name.to_owned(),
+        };
+        match entry {
+            ImportEntry::HostFunc(got_ty, cb) => {
+                let got_cft = self
+                    .types
+                    .resolve_standalone_func_type(got_ty)
+                    .map_err(|_| mismatch())?;
+                if self.types.get(expected_cid).and_then(|e| e.as_func()) != Some(&got_cft) {
+                    return Err(mismatch());
+                }
+                // Adopt the import's canonical type ID so host functions
+                // satisfy open `(sub (func ...))` declarations, `call_ref`,
+                // and `call_indirect` seamlessly.
+                Ok(PendingFuncImport::NewHost(
+                    got_ty.clone(),
+                    expected_cid,
+                    got_cft,
+                    Arc::clone(cb),
+                ))
+            }
+            ImportEntry::Extern(ExternVal::Func(h)) => {
+                if h.store_id != self.id {
+                    return Err(mismatch());
+                }
+                let f = self.funcs.get(h.id as usize).ok_or_else(mismatch)?;
+                if !self.func_matches_type(f, expected_cid) {
+                    return Err(mismatch());
+                }
+                Ok(PendingFuncImport::Existing(h.id))
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn resolve_memory_import(
+        &self,
+        entry: &ImportEntry,
+        expected_mt: MemType,
+        module: &str,
+        name: &str,
+    ) -> Result<u32, LinkError> {
+        let mismatch = || LinkError::ImportTypeMismatch {
+            module: module.to_owned(),
+            name: name.to_owned(),
+        };
+        let ImportEntry::Extern(ExternVal::Memory(h)) = entry else {
+            return Err(mismatch());
+        };
+        if h.store_id != self.id {
+            return Err(mismatch());
+        }
+        let m = self
+            .memories
+            .get(h.id as usize)
+            .filter(|m| !m.released)
+            .ok_or_else(mismatch)?;
+        if !limits_match(m.is_64, m.mem.pages(), m.declared_max, expected_mt.limits) {
+            return Err(mismatch());
+        }
+        Ok(h.id)
+    }
+
+    fn resolve_table_import(
+        &self,
+        entry: &ImportEntry,
+        expected_tt: TableType,
+        store_type_ids: &[CanonicalTypeId],
+        module: &str,
+        name: &str,
+    ) -> Result<u32, LinkError> {
+        let mismatch = || LinkError::ImportTypeMismatch {
+            module: module.to_owned(),
+            name: name.to_owned(),
+        };
+        let ImportEntry::Extern(ExternVal::Table(h)) = entry else {
+            return Err(mismatch());
+        };
+        if h.store_id != self.id {
+            return Err(mismatch());
+        }
+        let t = self
+            .tables
+            .get(h.id as usize)
+            .filter(|t| !t.released)
+            .ok_or_else(mismatch)?;
+        let expected_crt = self
+            .types
+            .resolve_ref_type(expected_tt.elem_type, store_type_ids)
+            .expect("validated table import elem type");
+        if t.canon_elem_type != expected_crt
+            || !limits_match(t.is_64, t.elems.len() as u64, t.max, expected_tt.limits)
+        {
+            return Err(mismatch());
+        }
+        Ok(h.id)
+    }
+
+    fn resolve_global_import(
+        &self,
+        entry: &ImportEntry,
+        expected_gt: GlobalType,
+        store_type_ids: &[CanonicalTypeId],
+        module: &str,
+        name: &str,
+    ) -> Result<u32, LinkError> {
+        let mismatch = || LinkError::ImportTypeMismatch {
+            module: module.to_owned(),
+            name: name.to_owned(),
+        };
+        let ImportEntry::Extern(ExternVal::Global(h)) = entry else {
+            return Err(mismatch());
+        };
+        if h.store_id != self.id {
+            return Err(mismatch());
+        }
+        let g = self
+            .globals
+            .get(h.id as usize)
+            .filter(|g| !g.released)
+            .ok_or_else(mismatch)?;
+        let expected_cvt = self
+            .types
+            .resolve_val_type(expected_gt.val_type, store_type_ids)
+            .expect("validated global import val type");
+        let type_ok = if expected_gt.mutable {
+            g.ty.mutable && g.canon_val_type == expected_cvt
+        } else {
+            !g.ty.mutable && self.types.is_subtype_val(g.canon_val_type, expected_cvt)
+        };
+        if !type_ok {
+            return Err(mismatch());
+        }
+        Ok(h.id)
+    }
+
+    fn resolve_tag_import(
+        &self,
+        entry: &ImportEntry,
+        expected_cid: CanonicalTypeId,
+        module: &str,
+        name: &str,
+    ) -> Result<u32, LinkError> {
+        let mismatch = || LinkError::ImportTypeMismatch {
+            module: module.to_owned(),
+            name: name.to_owned(),
+        };
+        let ImportEntry::Extern(ExternVal::Tag(h)) = entry else {
+            return Err(mismatch());
+        };
+        if h.store_id != self.id {
+            return Err(mismatch());
+        }
+        let t = self.tags.get(h.id as usize).ok_or_else(mismatch)?;
+        let ok = t.canon_type_id == expected_cid
+            || (t.is_standalone_host && {
+                let host_ft = CanonFuncType {
+                    params: t.canon_params.clone(),
+                    results: Box::new([]),
+                };
+                self.types
+                    .is_standalone_structural_match(&host_ft, expected_cid)
+            });
+        if !ok {
+            return Err(mismatch());
+        }
+        Ok(h.id)
+    }
+
+    /// Instantiates `compiled` into `self` with all linking, allocation, and
+    /// active-segment initialization, without executing the `start` function yet.
     pub(crate) fn instantiate_unstarted(
         &mut self,
         compiled: Arc<CompiledModule>,
@@ -37,11 +221,6 @@ impl Store {
         };
 
         // Phase 1: Validate & resolve all imports BEFORE mutating the store.
-        enum PendingFuncImport {
-            Existing(u32),
-            NewHost(FuncType, CanonicalTypeId, CanonFuncType, HostCallback),
-        }
-
         let mut pending_funcs: Vec<PendingFuncImport> = Vec::new();
         let mut imported_mems: Vec<u32> = Vec::new();
         let mut imported_tables: Vec<u32> = Vec::new();
@@ -61,222 +240,48 @@ impl Store {
                     match imp.desc {
                         ImportDesc::Func(ty_idx) => {
                             let expected_cid = store_type_ids[ty_idx as usize];
-                            match entry {
-                                ImportEntry::HostFunc(got_ty, cb) => {
-                                    let Ok(got_cft) =
-                                        self.types.resolve_standalone_func_type(got_ty)
-                                    else {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.clone(),
-                                            name: imp.name.clone(),
-                                        });
-                                    };
-                                    let expected_ft =
-                                        self.types.get(expected_cid).and_then(|e| e.as_func());
-                                    if expected_ft != Some(&got_cft) {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.clone(),
-                                            name: imp.name.clone(),
-                                        });
-                                    }
-                                    // Adopt the import's canonical type ID so host functions
-                                    // satisfy open `(sub (func ...))` declarations, `call_ref`,
-                                    // and `call_indirect` seamlessly.
-                                    pending_funcs.push(PendingFuncImport::NewHost(
-                                        got_ty.clone(),
-                                        expected_cid,
-                                        got_cft,
-                                        Arc::clone(cb),
-                                    ));
-                                }
-                                ImportEntry::Extern(ExternVal::Func(h)) => {
-                                    if h.store_id != self.id {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.clone(),
-                                            name: imp.name.clone(),
-                                        });
-                                    }
-                                    let Some(f) = self.funcs.get(h.id as usize) else {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.clone(),
-                                            name: imp.name.clone(),
-                                        });
-                                    };
-                                    let ok =
-                                        self.types.is_subtype_id(f.canon_type_id, expected_cid)
-                                            || (f.is_standalone_host
-                                                && self.types.is_standalone_structural_match(
-                                                    &f.canon_ty,
-                                                    expected_cid,
-                                                ));
-                                    if !ok {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.clone(),
-                                            name: imp.name.clone(),
-                                        });
-                                    }
-                                    pending_funcs.push(PendingFuncImport::Existing(h.id));
-                                }
-                                _ => {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                            }
+                            pending_funcs.push(self.resolve_func_import(
+                                entry,
+                                expected_cid,
+                                &imp.module,
+                                &imp.name,
+                            )?);
                         }
-                        ImportDesc::Memory(expected_mt) => match entry {
-                            ImportEntry::Extern(ExternVal::Memory(h)) => {
-                                if h.store_id != self.id {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                                let Some(m) = self.memories.get(h.id as usize) else {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                };
-                                if !limits_match(
-                                    m.is_64,
-                                    m.mem.pages(),
-                                    m.declared_max,
-                                    expected_mt.limits,
-                                ) {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                                imported_mems.push(h.id);
-                            }
-                            _ => {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.clone(),
-                                    name: imp.name.clone(),
-                                });
-                            }
-                        },
-                        ImportDesc::Table(expected_tt) => match entry {
-                            ImportEntry::Extern(ExternVal::Table(h)) => {
-                                if h.store_id != self.id {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                                let Some(t) = self.tables.get(h.id as usize) else {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                };
-                                let expected_crt = self
-                                    .types
-                                    .resolve_ref_type(expected_tt.elem_type, &store_type_ids)
-                                    .expect("validated table import elem type");
-                                if t.canon_elem_type != expected_crt
-                                    || !limits_match(
-                                        t.is_64,
-                                        t.elems.len() as u64,
-                                        t.max,
-                                        expected_tt.limits,
-                                    )
-                                {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                                imported_tables.push(h.id);
-                            }
-                            _ => {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.clone(),
-                                    name: imp.name.clone(),
-                                });
-                            }
-                        },
-                        ImportDesc::Global(expected_gt) => match entry {
-                            ImportEntry::Extern(ExternVal::Global(h)) => {
-                                if h.store_id != self.id {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                                let Some(g) = self.globals.get(h.id as usize) else {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                };
-                                let expected_cvt = self
-                                    .types
-                                    .resolve_val_type(expected_gt.val_type, &store_type_ids)
-                                    .expect("validated global import val type");
-                                let type_ok = if expected_gt.mutable {
-                                    g.ty.mutable && g.canon_val_type == expected_cvt
-                                } else {
-                                    !g.ty.mutable
-                                        && self.types.is_subtype_val(g.canon_val_type, expected_cvt)
-                                };
-                                if !type_ok {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                                imported_globals.push(h.id);
-                            }
-                            _ => {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.clone(),
-                                    name: imp.name.clone(),
-                                });
-                            }
-                        },
-                        ImportDesc::Tag(expected_tag) => match entry {
-                            ImportEntry::Extern(ExternVal::Tag(h)) => {
-                                if h.store_id != self.id {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                                let Some(t) = self.tags.get(h.id as usize) else {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                };
-                                let expected_cid = store_type_ids[expected_tag.type_idx as usize];
-                                let ok = t.canon_type_id == expected_cid
-                                    || (t.is_standalone_host && {
-                                        let host_ft = CanonFuncType {
-                                            params: t.canon_params.clone(),
-                                            results: Box::new([]),
-                                        };
-                                        self.types
-                                            .is_standalone_structural_match(&host_ft, expected_cid)
-                                    });
-                                if !ok {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.clone(),
-                                        name: imp.name.clone(),
-                                    });
-                                }
-                                imported_tags.push(h.id);
-                            }
-                            _ => {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.clone(),
-                                    name: imp.name.clone(),
-                                });
-                            }
-                        },
+                        ImportDesc::Memory(expected_mt) => {
+                            imported_mems.push(self.resolve_memory_import(
+                                entry,
+                                expected_mt,
+                                &imp.module,
+                                &imp.name,
+                            )?);
+                        }
+                        ImportDesc::Table(expected_tt) => {
+                            imported_tables.push(self.resolve_table_import(
+                                entry,
+                                expected_tt,
+                                &store_type_ids,
+                                &imp.module,
+                                &imp.name,
+                            )?);
+                        }
+                        ImportDesc::Global(expected_gt) => {
+                            imported_globals.push(self.resolve_global_import(
+                                entry,
+                                expected_gt,
+                                &store_type_ids,
+                                &imp.module,
+                                &imp.name,
+                            )?);
+                        }
+                        ImportDesc::Tag(expected_tag) => {
+                            let expected_cid = store_type_ids[expected_tag.type_idx as usize];
+                            imported_tags.push(self.resolve_tag_import(
+                                entry,
+                                expected_cid,
+                                &imp.module,
+                                &imp.name,
+                            )?);
+                        }
                     }
                 }
             }
@@ -291,141 +296,30 @@ impl Store {
                     match imp.desc {
                         crate::aot::StaticImportDesc::Func(type_idx) => {
                             let expected_cid = store_type_ids[type_idx as usize];
-                            match entry {
-                                ImportEntry::HostFunc(got_ty, cb) => {
-                                    let Ok(got_cft) =
-                                        self.types.resolve_standalone_func_type(got_ty)
-                                    else {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.to_owned(),
-                                            name: imp.name.to_owned(),
-                                        });
-                                    };
-                                    if self.types.get(expected_cid).and_then(|e| e.as_func())
-                                        != Some(&got_cft)
-                                    {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.to_owned(),
-                                            name: imp.name.to_owned(),
-                                        });
-                                    }
-                                    pending_funcs.push(PendingFuncImport::NewHost(
-                                        got_ty.clone(),
-                                        expected_cid,
-                                        got_cft,
-                                        Arc::clone(cb),
-                                    ));
-                                }
-                                ImportEntry::Extern(ExternVal::Func(h)) => {
-                                    if h.store_id != self.id {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.to_owned(),
-                                            name: imp.name.to_owned(),
-                                        });
-                                    }
-                                    let Some(f) = self.funcs.get(h.id as usize) else {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.to_owned(),
-                                            name: imp.name.to_owned(),
-                                        });
-                                    };
-                                    let ok =
-                                        self.types.is_subtype_id(f.canon_type_id, expected_cid)
-                                            || (f.is_standalone_host
-                                                && self.types.is_standalone_structural_match(
-                                                    &f.canon_ty,
-                                                    expected_cid,
-                                                ));
-                                    if !ok {
-                                        return Err(LinkError::ImportTypeMismatch {
-                                            module: imp.module.to_owned(),
-                                            name: imp.name.to_owned(),
-                                        });
-                                    }
-                                    pending_funcs.push(PendingFuncImport::Existing(h.id));
-                                }
-                                _ => {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.to_owned(),
-                                        name: imp.name.to_owned(),
-                                    });
-                                }
-                            }
+                            pending_funcs.push(self.resolve_func_import(
+                                entry,
+                                expected_cid,
+                                imp.module,
+                                imp.name,
+                            )?);
                         }
-                        crate::aot::StaticImportDesc::Memory(expected_mt) => match entry {
-                            ImportEntry::Extern(ExternVal::Memory(h)) => {
-                                if h.store_id != self.id {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.to_owned(),
-                                        name: imp.name.to_owned(),
-                                    });
-                                }
-                                let Some(m) = self.memories.get(h.id as usize) else {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.to_owned(),
-                                        name: imp.name.to_owned(),
-                                    });
-                                };
-                                if !limits_match(
-                                    m.is_64,
-                                    m.mem.pages(),
-                                    m.declared_max,
-                                    expected_mt.limits,
-                                ) {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.to_owned(),
-                                        name: imp.name.to_owned(),
-                                    });
-                                }
-                                imported_mems.push(h.id);
-                            }
-                            _ => {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.to_owned(),
-                                    name: imp.name.to_owned(),
-                                });
-                            }
-                        },
-                        crate::aot::StaticImportDesc::Table(expected_tt) => match entry {
-                            ImportEntry::Extern(ExternVal::Table(h)) => {
-                                if h.store_id != self.id {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.to_owned(),
-                                        name: imp.name.to_owned(),
-                                    });
-                                }
-                                let Some(t) = self.tables.get(h.id as usize) else {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.to_owned(),
-                                        name: imp.name.to_owned(),
-                                    });
-                                };
-                                let expected_crt = self
-                                    .types
-                                    .resolve_ref_type(expected_tt.elem_type, &store_type_ids)
-                                    .expect("validated static table import elem type");
-                                if t.canon_elem_type != expected_crt
-                                    || !limits_match(
-                                        t.is_64,
-                                        t.elems.len() as u64,
-                                        t.max,
-                                        expected_tt.limits,
-                                    )
-                                {
-                                    return Err(LinkError::ImportTypeMismatch {
-                                        module: imp.module.to_owned(),
-                                        name: imp.name.to_owned(),
-                                    });
-                                }
-                                imported_tables.push(h.id);
-                            }
-                            _ => {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.to_owned(),
-                                    name: imp.name.to_owned(),
-                                });
-                            }
-                        },
+                        crate::aot::StaticImportDesc::Memory(expected_mt) => {
+                            imported_mems.push(self.resolve_memory_import(
+                                entry,
+                                expected_mt,
+                                imp.module,
+                                imp.name,
+                            )?);
+                        }
+                        crate::aot::StaticImportDesc::Table(expected_tt) => {
+                            imported_tables.push(self.resolve_table_import(
+                                entry,
+                                expected_tt,
+                                &store_type_ids,
+                                imp.module,
+                                imp.name,
+                            )?);
+                        }
                     }
                 }
             }
@@ -488,7 +382,7 @@ impl Store {
         }
 
         let mut new_table_bufs: Vec<Vec<RawVal>> = Vec::with_capacity(local_table_count);
-        for min_len in local_table_mins {
+        for &min_len in &local_table_mins {
             let mut elems = Vec::new();
             elems
                 .try_reserve_exact(min_len)
@@ -514,6 +408,7 @@ impl Store {
                 mem,
                 is_64: mt.limits.is_64,
                 declared_max: mt.limits.max,
+                released: false,
             }));
         }
 
@@ -720,6 +615,106 @@ impl Store {
             CompiledBacking::Static(_) => None,
         };
 
+        // Phase 2c (fallible, pre-commit): Pre-validate active segment bounds in
+        // spec order up to the first non-empty write to an imported table or
+        // memory. OOB failures before any externally visible imported write trap
+        // here without mutating `Store` or leaking local memories/tables/quotas,
+        // while preserving exact Core 2.0+ partial-write semantics on imports.
+        let prevalidate_res = (|| -> Result<(), LinkError> {
+            let base_tables = self.tables.len();
+            let base_mems = self.memories.len();
+            let mut hit_imported_write = false;
+
+            if let Some(ref prepared) = prepared_dynamic {
+                for (t_addr, off, values) in &prepared.active_elems {
+                    let is_imported = *t_addr < base_tables;
+                    let table_len = if is_imported {
+                        self.tables[*t_addr].elems.len()
+                    } else {
+                        local_table_mins[*t_addr - base_tables]
+                    };
+                    let ok = usize::try_from(*off)
+                        .ok()
+                        .and_then(|o| o.checked_add(values.len()))
+                        .is_some_and(|end| end <= table_len);
+                    if !ok {
+                        return Err(LinkError::Trap(Trap::UndefinedElement));
+                    }
+                    if is_imported && !values.is_empty() {
+                        hit_imported_write = true;
+                        break;
+                    }
+                }
+                if !hit_imported_write {
+                    for (m_addr, off, data) in &prepared.active_data {
+                        let is_imported = *m_addr < base_mems;
+                        let mem_len = if is_imported {
+                            self.memories[*m_addr].mem.byte_len()
+                        } else {
+                            new_memories[*m_addr - base_mems].mem.byte_len()
+                        };
+                        let ok = usize::try_from(*off)
+                            .ok()
+                            .and_then(|o| o.checked_add(data.len()))
+                            .is_some_and(|end| end <= mem_len);
+                        if !ok {
+                            return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
+                        }
+                        if is_imported && !data.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            } else if let CompiledBacking::Static(s) = compiled.backing() {
+                for seg in s.active_elems {
+                    let t_idx = seg.table_idx as usize;
+                    let is_imported = t_idx < imported_tables.len();
+                    let table_len = if is_imported {
+                        self.tables[imported_tables[t_idx] as usize].elems.len()
+                    } else {
+                        local_table_mins[t_idx - imported_tables.len()]
+                    };
+                    let ok = usize::try_from(seg.offset)
+                        .ok()
+                        .and_then(|o| o.checked_add(seg.values.len()))
+                        .is_some_and(|end| end <= table_len);
+                    if !ok {
+                        return Err(LinkError::Trap(Trap::UndefinedElement));
+                    }
+                    if is_imported && !seg.values.is_empty() {
+                        hit_imported_write = true;
+                        break;
+                    }
+                }
+                if !hit_imported_write {
+                    for seg in s.active_data {
+                        let m_idx = seg.mem_idx as usize;
+                        let is_imported = m_idx < imported_mems.len();
+                        let mem_len = if is_imported {
+                            self.memories[imported_mems[m_idx] as usize].mem.byte_len()
+                        } else {
+                            new_memories[m_idx - imported_mems.len()].mem.byte_len()
+                        };
+                        let ok = usize::try_from(seg.offset)
+                            .ok()
+                            .and_then(|o| o.checked_add(seg.range.len))
+                            .is_some_and(|end| end <= mem_len);
+                        if !ok {
+                            return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
+                        }
+                        if is_imported && seg.range.len != 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = prevalidate_res {
+            self.active_temp_roots.truncate(temp_root_base);
+            return Err(e);
+        }
+
         // Phase 3 (infallible): Commit imports, memories, functions, globals,
         // tables, and `VmCtx`. Zero `?` may appear below until `self.instances.push`.
         let instance_id = self.instances.len() as u32;
@@ -839,23 +834,8 @@ impl Store {
             func_addrs.push(addr);
         }
 
-        // Register this module's code arena in `self.code_ranges` (deduped).
-        let traps = compiled.traps();
-        let code_range = CodeRange {
-            start: compiled.arena().base() as u64,
-            end: compiled.arena().end() as u64,
-            trap_table: if traps.is_empty() {
-                ptr::null()
-            } else {
-                traps.as_ptr()
-            },
-            trap_count: traps.len(),
-            fuel_in_r13: u8::from(compiled.fuel_in_r13()),
-            _pad: [0; 7],
-        };
-        if !self.code_ranges.contains(&code_range) {
-            self.code_ranges.push(code_range);
-        }
+        // Register this module's code arena in `self.code_ranges` and sorted `self.code_modules`.
+        self.register_code_module(&compiled);
 
         // Commit pre-evaluated globals, allocate local tables, and attach segments.
         debug_assert_eq!(func_addrs, predicted_func_addrs);
@@ -890,6 +870,7 @@ impl Store {
                         val,
                         ty: g.ty,
                         canon_val_type,
+                        released: false,
                     }));
                     global_ids.push(addr);
                 }
@@ -1002,8 +983,10 @@ impl Store {
                 let remap_funcref = |raw: RawVal| -> RawVal {
                     if raw.is_null_ref() || is_identity_funcs {
                         raw
+                    } else if let Some(&addr) = func_addrs.get(raw.as_u64() as usize) {
+                        RawVal(u64::from(addr))
                     } else {
-                        RawVal(u64::from(func_addrs[raw.as_u64() as usize]))
+                        raw
                     }
                 };
 
@@ -1025,6 +1008,7 @@ impl Store {
                             mutable: g.mutable,
                         },
                         canon_val_type,
+                        released: false,
                     }));
                     global_ids.push(addr);
                 }
@@ -1162,20 +1146,20 @@ impl Store {
         vmctx.import_targets = import_targets.as_ptr();
 
         self.instances.push(InstanceState {
+            ctx: vmctx,
             compiled,
             memory_ids: memory_ids.into_boxed_slice(),
-            _memory_ptrs: memory_ptrs,
+            memory_ptrs,
             table_ids: table_ids.into_boxed_slice(),
-            _table_ptrs: table_ptrs,
+            table_ptrs,
             store_type_ids: type_ids,
             global_ids: global_ids.into_boxed_slice(),
-            _global_ptrs: global_ptrs,
+            global_ptrs,
             tag_ids: tag_ids.into_boxed_slice(),
             func_addrs,
-            _import_targets: import_targets,
+            import_targets,
             data_segments,
             elem_segments,
-            ctx: vmctx,
             start_executed: false,
         });
 
@@ -1270,13 +1254,9 @@ pub(super) fn apply_active_data(
     data: &[u8],
 ) -> Result<(), LinkError> {
     let off = usize::try_from(off).map_err(|_| LinkError::Trap(Trap::MemoryOutOfBounds))?;
-    let end = off
-        .checked_add(data.len())
-        .ok_or(LinkError::Trap(Trap::MemoryOutOfBounds))?;
-    if end > mem.byte_len() {
+    if !mem.write_raw(off, data) {
         return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
     }
-    mem.as_mut_slice()[off..end].copy_from_slice(data);
     Ok(())
 }
 
