@@ -71,6 +71,45 @@ impl SandboxPolicy {
         }
     }
 
+    /// Returns `true` if any sandbox restriction (deny or explicit allow-list) is active.
+    pub(crate) fn is_sandboxed(&self) -> bool {
+        self.deny_fs
+            || self.deny_net
+            || self.deny_run
+            || self.deny_env
+            || !self.allow_read.is_empty()
+            || !self.allow_write.is_empty()
+            || !self.allow_net.is_empty()
+            || !self.allow_run.is_empty()
+            || !self.allow_env.is_empty()
+    }
+
+    /// Returns `true` if guest filesystem capabilities overlap `dir` (either an
+    /// allowed root contains `dir`, `dir` contains an allowed root, or `/` is
+    /// preopened unrestricted).
+    pub(crate) fn fs_overlaps_dir(&self, dir: &Path) -> bool {
+        if self.deny_fs {
+            return false;
+        }
+        if self.allow_read.is_empty() && self.allow_write.is_empty() {
+            return true;
+        }
+        let lex = normalize_lexical_path(dir);
+        let canon = resolve_canonical_prefix(dir);
+        let overlaps = |root: &Path| {
+            canon.starts_with(root)
+                || root.starts_with(&canon)
+                || lex.starts_with(root)
+                || root.starts_with(&lex)
+        };
+        self.allow_read.iter().any(|r| overlaps(r))
+            || self.allow_write.iter().any(|r| overlaps(r))
+            || self
+                .allow_read_aliases
+                .iter()
+                .any(|(l, c)| overlaps(l) || overlaps(c))
+    }
+
     /// Returns `true` if reading environment variable `key` is permitted.
     pub(crate) fn allows_env(&self, key: &str) -> bool {
         if self.deny_env {
@@ -394,4 +433,29 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Canonicalizes the longest existing ancestor of `path` and reattaches any
+/// non-existent trailing components so symlinked parents are resolved even
+/// before a directory (such as the code cache) has been created.
+fn resolve_canonical_prefix(path: &Path) -> PathBuf {
+    let lex = normalize_lexical_path(path);
+    let mut cur = lex.as_path();
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for comp in suffix.into_iter().rev() {
+                out.push(comp);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name);
+                cur = parent;
+            }
+            _ => return lex,
+        }
+    }
 }

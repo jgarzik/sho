@@ -31,12 +31,8 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<u8, CliError> {
     let builtins = BuiltinRegistry::from_cli(&cli);
     let policy = SandboxPolicy::from_cli(&cli);
-    let code_cache = DiskCodeCache::from_cli(
-        cli.no_code_cache,
-        cli.deny_all,
-        cli.deny_fs,
-        cli.code_cache_dir.as_deref(),
-    );
+    let code_cache =
+        DiskCodeCache::from_cli(cli.no_code_cache, &policy, cli.code_cache_dir.as_deref());
     let fuel = cli.fuel.unwrap_or(u64::MAX);
 
     // 1. `-e` / `--eval` or `-p` / `--print` inline JavaScript evaluation.

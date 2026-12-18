@@ -74,18 +74,25 @@ impl DiskCodeCache {
     }
 
     /// Resolves the default cache directory from `--code-cache-dir`,
-    /// `SHO_CODE_CACHE_DIR`, `XDG_CACHE_HOME`, or `HOME`. Returns `None` when
-    /// disabled by `--no-code-cache` or filesystem-denying sandbox flags.
+    /// `SHO_CODE_CACHE_DIR`, `XDG_CACHE_HOME`, or `HOME`.
+    ///
+    /// Returns `None` when disabled by `--no-code-cache`, when filesystem
+    /// access is denied (`policy.deny_fs`), or when ANY sandbox restriction is
+    /// active and guest filesystem capabilities overlap the cache directory
+    /// (preventing untrusted guest JS from reading `<cache_dir>/key` or forging
+    /// authenticated `.shocache` machine code to escape the sandbox).
     pub(crate) fn from_cli(
         no_code_cache: bool,
-        deny_all: bool,
-        deny_fs: bool,
+        policy: &crate::sandbox::SandboxPolicy,
         override_dir: Option<&Path>,
     ) -> Option<Arc<dyn CodeCache>> {
-        if no_code_cache || deny_all || deny_fs {
+        if no_code_cache || policy.deny_fs {
             return None;
         }
         let dir = resolve_cache_dir(override_dir)?;
+        if policy.is_sandboxed() && policy.fs_overlaps_dir(&dir) {
+            return None;
+        }
         Some(Self::new(dir))
     }
 
@@ -601,9 +608,63 @@ mod tests {
 
     #[test]
     fn disk_cache_enforces_entry_cap_and_cli_sandbox_disabling() {
-        assert!(DiskCodeCache::from_cli(true, false, false, Some(Path::new("/tmp"))).is_none());
-        assert!(DiskCodeCache::from_cli(false, true, false, Some(Path::new("/tmp"))).is_none());
-        assert!(DiskCodeCache::from_cli(false, false, true, Some(Path::new("/tmp"))).is_none());
+        use crate::sandbox::SandboxPolicy;
+
+        let unsandboxed = SandboxPolicy::default();
+        assert!(
+            DiskCodeCache::from_cli(true, &unsandboxed, Some(Path::new("/tmp/sho_cc"))).is_none()
+        );
+        assert!(
+            DiskCodeCache::from_cli(false, &unsandboxed, Some(Path::new("/tmp/sho_cc"))).is_some()
+        );
+
+        let deny_fs = SandboxPolicy {
+            deny_fs: true,
+            ..SandboxPolicy::default()
+        };
+        assert!(DiskCodeCache::from_cli(false, &deny_fs, Some(Path::new("/tmp/sho_cc"))).is_none());
+
+        // Sandboxed (`--deny-run --deny-net`) with implicit `/` RW overlaps every cache dir -> disabled.
+        let deny_run_net = SandboxPolicy {
+            deny_run: true,
+            deny_net: true,
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            DiskCodeCache::from_cli(false, &deny_run_net, Some(Path::new("/tmp/sho_cc"))).is_none()
+        );
+
+        // Explicit `--allow-write` overlapping `<cache_dir>` -> disabled.
+        let overlap_write = SandboxPolicy {
+            deny_run: true,
+            allow_read: vec![PathBuf::from("/tmp/sho_cc_parent")],
+            allow_write: vec![PathBuf::from("/tmp/sho_cc_parent")],
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            DiskCodeCache::from_cli(
+                false,
+                &overlap_write,
+                Some(Path::new("/tmp/sho_cc_parent/cache"))
+            )
+            .is_none()
+        );
+
+        // Disjoint `--allow-read` with sandboxed policy -> enabled.
+        let disjoint_read = SandboxPolicy {
+            deny_run: true,
+            deny_net: true,
+            allow_read: vec![PathBuf::from("/tmp/sho_work_only")],
+            ..SandboxPolicy::default()
+        };
+        assert!(
+            DiskCodeCache::from_cli(
+                false,
+                &disjoint_read,
+                Some(Path::new("/tmp/sho_disjoint_cache"))
+            )
+            .is_some()
+        );
 
         let dir = temp_cache_dir("evict");
         let cache = DiskCodeCache::with_limits(dir.clone(), 1024 * 1024, 2);
