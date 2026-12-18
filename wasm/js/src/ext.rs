@@ -612,7 +612,7 @@ mod tests {
             let custom_proto = rt.alloc_ordinary_object().as_object_ref().unwrap();
             rt.heap.charge_bytes(16 * 1024 * 1024);
             let h = rt.alloc_host_object(class_id, 1000 + i, Some(custom_proto));
-            assert_eq!(rt.heap.get_object(h).proto, Some(custom_proto));
+            assert_eq!(rt.heap.get_object(h).proto(), Some(custom_proto));
             rt.heap.charge_bytes(16 * 1024 * 1024);
             let f = rt.alloc_host_fn("gcHostFn", ctor_id, 0, false);
             assert!(rt.is_callable(JsValue::from_object(f)));

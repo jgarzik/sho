@@ -24,7 +24,7 @@ enum InvokeKind {
     SuperCall,
 }
 
-fn binop_code(op: BinOp) -> u32 {
+pub(super) fn binop_code(op: BinOp) -> u32 {
     match op {
         BinOp::Add => BINOP_ADD,
         BinOp::Sub => BINOP_SUB,
@@ -109,6 +109,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::This => {
                 if self.uses_captured_this {
                     self.emit_var_get("$this", dst)
+                } else if self.is_fast_reg {
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(super::P_FAST_THIS);
+                    self.body.i64_store(3, dst * 8);
+                    Ok(())
                 } else if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, dst);
                     Ok(())
@@ -494,9 +499,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Function(func) => {
                 let env_snap = self.all_envs_snapshot();
-                let child = self
-                    .mc
-                    .compile_nested_function(func, &env_snap, true, true)?;
+                let direct_snap = self.all_direct_fns_snapshot();
+                let child = self.mc.compile_nested_function_full(
+                    func,
+                    &env_snap,
+                    &direct_snap,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    None,
+                )?;
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
@@ -508,13 +522,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Arrow(func) => {
                 let env_snap = self.all_envs_snapshot();
-                let child = self.mc.compile_nested_function_ex(
+                let direct_snap = self.all_direct_fns_snapshot();
+                let child = self.mc.compile_nested_function_full(
                     func,
                     &env_snap,
+                    &direct_snap,
                     false,
                     false,
                     self.in_static_class_member,
                     false,
+                    false,
+                    None,
                 )?;
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
@@ -529,6 +547,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::Unary(op, arg) => self.compile_unary(*op, arg, dst),
             Expr::Update { op, prefix, target } => self.compile_update(*op, *prefix, target, dst),
             Expr::Binary(op, lhs, rhs) => {
+                if !self.is_suspendable() && super::fast_val::is_fast_binop(*op) {
+                    self.compile_expr_i64(expr)?;
+                    self.body.local_set(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_store(3, dst * 8);
+                    return Ok(());
+                }
                 let l = self.alloc_slot();
                 let r = self.alloc_slot();
                 self.compile_expr(lhs, l)?;
@@ -614,9 +640,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Assign { op, left, right } => self.compile_assign(*op, left, right, dst),
             Expr::Conditional { test, cons, alt } => {
-                let c = self.alloc_slot();
-                self.compile_expr(test, c)?;
                 if self.is_suspendable() {
+                    let c = self.alloc_slot();
+                    self.compile_expr(test, c)?;
                     let then_bb = self.new_gen_block();
                     let else_bb = self.new_gen_block();
                     let join_bb = self.new_gen_block();
@@ -640,7 +666,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.switch_gen_block(join_bb);
                     return Ok(());
                 }
-                self.emit_to_bool_i32(c);
+                self.compile_cond_i32(test)?;
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.compile_expr(cons, dst)?;
@@ -661,6 +687,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 prop,
                 optional,
             } => {
+                if !*optional
+                    && !self.is_suspendable()
+                    && matches!(prop, MemberProp::Named(_) | MemberProp::Computed(_))
+                {
+                    self.compile_expr_i64(expr)?;
+                    self.body.local_set(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_store(3, dst * 8);
+                    return Ok(());
+                }
                 let obj_slot = self.alloc_slot();
                 self.compile_expr(obj, obj_slot)?;
                 if *optional {
@@ -1301,13 +1338,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             &default_ctor
         };
         let env_snap = self.all_envs_snapshot();
-        let ctor_idx = self.mc.compile_nested_function_ex(
+        let direct_snap = self.all_direct_fns_snapshot();
+        let ctor_idx = self.mc.compile_nested_function_full(
             ctor_node,
             &env_snap,
+            &direct_snap,
             true,
             false,
             false,
             !has_super && needs_instance_init,
+            true,
+            None,
         )?;
         let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
         self.body.local_get(P_RT);
@@ -1587,13 +1628,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             MemberProp::Computed(key_expr) => {
                 let key_slot = self.alloc_slot();
                 self.compile_expr(key_expr, key_slot)?;
-                let f = self.mc.import_fn("js_rt_get_elem", 4, true);
-                self.body.local_get(P_RT);
-                self.emit_abs_slot(obj_slot);
-                self.emit_abs_slot(key_slot);
-                self.emit_abs_slot(dst);
-                self.body.call(f);
-                self.emit_check_throw();
+                self.emit_get_elem_fast(obj_slot, key_slot, dst);
                 Ok(())
             }
             MemberProp::Private(name) => {
@@ -2208,24 +2243,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let key_slot = self.alloc_slot();
                         self.compile_expr(key_expr, key_slot)?;
 
-                        let f_get = self.mc.import_fn("js_rt_get_elem", 4, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(obj_slot);
-                        self.emit_abs_slot(key_slot);
-                        self.emit_abs_slot(old_num);
-                        self.body.call(f_get);
-                        self.emit_check_throw();
+                        self.emit_get_elem_fast(obj_slot, key_slot, old_num);
 
                         self.emit_to_number_and_add(old_num, new_num, delta);
 
-                        let f_set = self.mc.import_fn("js_rt_set_elem", 5, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(obj_slot);
-                        self.emit_abs_slot(key_slot);
-                        self.emit_abs_slot(new_num);
-                        self.body.i32_const(i32::from(self.is_strict));
-                        self.body.call(f_set);
-                        self.emit_check_throw();
+                        self.emit_set_elem_fast(obj_slot, key_slot, new_num);
                     }
                     MemberProp::Private(name) => {
                         let priv_slot = self.alloc_slot();
@@ -2339,14 +2361,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             let key_slot = self.alloc_slot();
                             self.compile_expr(key_expr, key_slot)?;
                             self.compile_expr(right, dst)?;
-                            let f = self.mc.import_fn("js_rt_set_elem", 5, true);
-                            self.body.local_get(P_RT);
-                            self.emit_abs_slot(obj_slot);
-                            self.emit_abs_slot(key_slot);
-                            self.emit_abs_slot(dst);
-                            self.body.i32_const(i32::from(self.is_strict));
-                            self.body.call(f);
-                            self.emit_check_throw();
+                            self.emit_set_elem_fast(obj_slot, key_slot, dst);
                         }
                         MemberProp::Private(name) => {
                             let priv_slot = self.alloc_slot();
@@ -2399,13 +2414,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     MemberProp::Computed(key_expr) => {
                         let key_slot = self.alloc_slot();
                         self.compile_expr(key_expr, key_slot)?;
-                        let f_get = self.mc.import_fn("js_rt_get_elem", 4, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(obj_slot);
-                        self.emit_abs_slot(key_slot);
-                        self.emit_abs_slot(cur_slot);
-                        self.body.call(f_get);
-                        self.emit_check_throw();
+                        self.emit_get_elem_fast(obj_slot, key_slot, cur_slot);
 
                         self.emit_compound_rhs(
                             op,
@@ -2414,14 +2423,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             rhs_slot,
                             dst,
                             |this, val_slot| {
-                                let f_set = this.mc.import_fn("js_rt_set_elem", 5, true);
-                                this.body.local_get(P_RT);
-                                this.emit_abs_slot(obj_slot);
-                                this.emit_abs_slot(key_slot);
-                                this.emit_abs_slot(val_slot);
-                                this.body.i32_const(i32::from(this.is_strict));
-                                this.body.call(f_set);
-                                this.emit_check_throw();
+                                this.emit_set_elem_fast(obj_slot, key_slot, val_slot);
                                 Ok(())
                             },
                         )?;
@@ -2574,14 +2576,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     MemberProp::Computed(key_expr) => {
                         let key_slot = self.alloc_slot();
                         self.compile_expr(key_expr, key_slot)?;
-                        let f = self.mc.import_fn("js_rt_set_elem", 5, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(obj_slot);
-                        self.emit_abs_slot(key_slot);
-                        self.emit_abs_slot(src);
-                        self.body.i32_const(i32::from(self.is_strict));
-                        self.body.call(f);
-                        self.emit_check_throw();
+                        self.emit_set_elem_fast(obj_slot, key_slot, src);
                     }
                     MemberProp::Private(name) => {
                         let priv_slot = self.alloc_slot();
@@ -2607,6 +2602,96 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         optional: bool,
         dst: u32,
     ) -> Result<(), String> {
+        // Inline unary intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)` fast path
+        // guarded by `rt.fast_math_valid` (cleared on any mutation of `Math` or
+        // `globalThis.Math` and disabled inside `vm.runInContext`).
+        if !optional
+            && !self.is_suspendable()
+            && !self.has_direct_eval
+            && !self.is_direct_eval
+            && self.resolve_var("Math").is_none()
+            && let [CallArg::Expr(arg_expr)] = args
+            && let Expr::Member {
+                obj,
+                prop: prop @ MemberProp::Named(method),
+                optional: false,
+            } = callee
+            && matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
+            && let Some(math_op) = match method.as_str() {
+                "sqrt" => Some(crate::abi::MATH_UNOP_SQRT),
+                "abs" => Some(crate::abi::MATH_UNOP_ABS),
+                "floor" => Some(crate::abi::MATH_UNOP_FLOOR),
+                "ceil" => Some(crate::abi::MATH_UNOP_CEIL),
+                "trunc" => Some(crate::abi::MATH_UNOP_TRUNC),
+                _ => None,
+            }
+        {
+            self.body.local_get(P_RT);
+            self.body.i32_load(2, crate::gc::RT_OFF_FAST_MATH_VALID);
+            self.body.if_void();
+            self.wasm_depth += 1;
+
+            let mark = self.save_temps();
+            let arg_slot = self.alloc_slot();
+            self.compile_expr(arg_expr, arg_slot)?;
+
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, arg_slot * 8);
+            self.body.local_tee(self.l_tmp_i64_a);
+            self.body.i64_const(V_TAG_BASE as i64);
+            self.body.i64_lt_u();
+            self.body.if_void();
+            // Fast path 1: f64
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(self.l_tmp_i64_a);
+            self.body.f64_reinterpret_i64();
+            emit_math_unary_f64_op(&mut self.body, math_op);
+            self.body.i64_reinterpret_f64();
+            self.body.i64_store(3, dst * 8);
+            self.body.else_op();
+            self.body.local_get(self.l_tmp_i64_a);
+            self.body.i64_const(V_INT_LO as i64);
+            self.body.i64_ge_u();
+            self.body.if_void();
+            // Fast path 2: Int50 -> f64
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(self.l_tmp_i64_a);
+            self.body.i64_const(V_INT_BIAS as i64);
+            self.body.i64_sub();
+            self.body.f64_convert_i64_s();
+            emit_math_unary_f64_op(&mut self.body, math_op);
+            self.body.i64_reinterpret_f64();
+            self.body.i64_store(3, dst * 8);
+            self.body.else_op();
+            // Non-numeric arg: invoke original intrinsic Math.<op> (handles ToNumber / valueOf).
+            self.wasm_depth += 2;
+            let f_math = self.mc.import_fn("js_rt_math_unary", 4, true);
+            self.body.local_get(P_RT);
+            self.body.i32_const(math_op as i32);
+            self.emit_abs_slot(arg_slot);
+            self.emit_abs_slot(dst);
+            self.body.call(f_math);
+            self.emit_check_throw();
+            self.wasm_depth -= 2;
+            self.body.end();
+            self.body.end();
+            self.restore_temps(mark);
+
+            self.body.else_op();
+            // Cold fallback when `Math` or `Math.<op>` was mutated.
+            let mark_slow = self.save_temps();
+            let callee_slot = self.alloc_slot();
+            let this_slot = self.alloc_slot();
+            self.compile_expr(obj, this_slot)?;
+            self.emit_member_get(this_slot, prop, callee_slot)?;
+            self.emit_invoke_maybe_optional(callee_slot, this_slot, args, optional, dst)?;
+            self.restore_temps(mark_slow);
+
+            self.body.end();
+            self.wasm_depth -= 1;
+            return Ok(());
+        }
+
         let callee_slot = self.alloc_slot();
         let this_slot = self.alloc_slot();
 
@@ -2865,17 +2950,46 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i32_const(argc as i32);
                 self.emit_abs_slot(dst);
                 self.body.call(f);
+                self.emit_check_throw();
             }
-            InvokeKind::Call | InvokeKind::SuperCall => {
-                let name = if matches!(kind, InvokeKind::SuperCall) {
-                    "js_rt_super_call"
+            InvokeKind::SuperCall => {
+                self.emit_call_helper(
+                    "js_rt_super_call",
+                    callee_slot,
+                    this_slot,
+                    args_base,
+                    argc,
+                    dst,
+                );
+                self.emit_check_throw();
+            }
+            InvokeKind::Call => {
+                if !self.is_suspendable() {
+                    self.emit_call_fast(callee_slot, this_slot, args_base, argc, dst);
                 } else {
-                    "js_rt_call"
-                };
-                self.emit_call_helper(name, callee_slot, this_slot, args_base, argc, dst);
+                    self.emit_call_helper(
+                        "js_rt_call",
+                        callee_slot,
+                        this_slot,
+                        args_base,
+                        argc,
+                        dst,
+                    );
+                    self.emit_check_throw();
+                }
             }
         }
-        self.emit_check_throw();
         Ok(())
+    }
+}
+
+pub(super) fn emit_math_unary_f64_op(body: &mut crate::wasm_emit::FuncBody, op: u32) {
+    match op {
+        crate::abi::MATH_UNOP_SQRT => body.f64_sqrt(),
+        crate::abi::MATH_UNOP_ABS => body.f64_abs(),
+        crate::abi::MATH_UNOP_FLOOR => body.f64_floor(),
+        crate::abi::MATH_UNOP_CEIL => body.f64_ceil(),
+        crate::abi::MATH_UNOP_TRUNC => body.f64_trunc(),
+        _ => unreachable!("unknown inline Math unary op"),
     }
 }

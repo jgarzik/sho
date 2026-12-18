@@ -173,7 +173,7 @@ pub(super) fn call_function_symbol_native(
                             .map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v })
                             .collect();
                         if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(args_ref).kind {
-                            *dst = cloned;
+                            *dst = cloned.into();
                         }
                     } else {
                         let len_val = match rt.get_property_sym(arg_arr, crate::intern::SYM_LENGTH)

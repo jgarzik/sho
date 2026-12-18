@@ -1033,8 +1033,8 @@ pub(super) fn collect_hoisted_vars(
     }
 }
 
-pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool)> {
-    // Returns (name, is_const, is_func_decl)
+pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool, Option<usize>)> {
+    // Returns (name, is_const, is_func_decl, optional_decl_id_for_ident_declarator)
     let mut out = Vec::new();
     for s in stmts {
         match s {
@@ -1043,10 +1043,19 @@ pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool
                 decls,
             } => {
                 for d in decls {
-                    let mut names = Vec::new();
-                    collect_pattern_names(&d.pat, &mut names);
-                    for n in names {
-                        out.push((n, false, false));
+                    if let Pattern::Ident(n) = &d.pat {
+                        out.push((
+                            n.clone(),
+                            false,
+                            false,
+                            Some(super::num_analysis::decl_id(d)),
+                        ));
+                    } else {
+                        let mut names = Vec::new();
+                        collect_pattern_names(&d.pat, &mut names);
+                        for n in names {
+                            out.push((n, false, false, None));
+                        }
                     }
                 }
             }
@@ -1055,25 +1064,831 @@ pub(super) fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool
                 decls,
             } => {
                 for d in decls {
-                    let mut names = Vec::new();
-                    collect_pattern_names(&d.pat, &mut names);
-                    for n in names {
-                        out.push((n, true, false));
+                    if let Pattern::Ident(n) = &d.pat {
+                        out.push((
+                            n.clone(),
+                            true,
+                            false,
+                            Some(super::num_analysis::decl_id(d)),
+                        ));
+                    } else {
+                        let mut names = Vec::new();
+                        collect_pattern_names(&d.pat, &mut names);
+                        for n in names {
+                            out.push((n, true, false, None));
+                        }
                     }
                 }
             }
             Stmt::ClassDecl(c) => {
                 if let Some(name) = &c.name {
-                    out.push((name.clone(), false, false));
+                    out.push((name.clone(), false, false, None));
                 }
             }
             Stmt::FuncDecl(f) => {
                 if let Some(name) = &f.name {
-                    out.push((name.clone(), false, true));
+                    out.push((name.clone(), false, true, None));
                 }
             }
             _ => {}
         }
     }
     out
+}
+
+/// Static summary of a function body used to determine fast register-ABI
+/// eligibility, leaf `call_depth` elision, and lazy `ShadowStack` frame mode.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FastFuncAnalysis {
+    pub uses_this: bool,
+    pub this_ref_count: u32,
+    pub uses_new_target_or_super: bool,
+    pub has_calls: bool,
+    pub has_loop: bool,
+    pub member_access_count: u32,
+    pub sole_member_obj_is_this: bool,
+    pub has_try: bool,
+    pub has_boxed_local_or_nested_fn: bool,
+}
+
+pub(super) fn analyze_fast_func(
+    stmts: &[Stmt],
+    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+) -> FastFuncAnalysis {
+    let mut out = FastFuncAnalysis::default();
+    for s in stmts {
+        analyze_fast_stmt(s, unboxed_locals, false, &mut out);
+    }
+    out
+}
+
+fn analyze_fast_stmt(
+    stmt: &Stmt,
+    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    in_arrow: bool,
+    out: &mut FastFuncAnalysis,
+) {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::Expr(e) | Stmt::Throw(e) => analyze_fast_expr(e, unboxed_locals, in_arrow, out),
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        Stmt::Block(list) => {
+            for s in list {
+                analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+            }
+        }
+        Stmt::VarDecl { decls, .. } => {
+            for d in decls {
+                if !in_arrow {
+                    let id = super::num_analysis::decl_id(d);
+                    if !matches!(d.pat, Pattern::Ident(_)) || !unboxed_locals.contains_key(&id) {
+                        out.has_boxed_local_or_nested_fn = true;
+                    }
+                }
+                analyze_fast_pattern(&d.pat, unboxed_locals, in_arrow, out);
+                if let Some(init) = &d.init {
+                    analyze_fast_expr(init, unboxed_locals, in_arrow, out);
+                }
+            }
+        }
+        Stmt::If { test, cons, alt } => {
+            analyze_fast_expr(test, unboxed_locals, in_arrow, out);
+            analyze_fast_stmt(cons, unboxed_locals, in_arrow, out);
+            if let Some(a) = alt {
+                analyze_fast_stmt(a, unboxed_locals, in_arrow, out);
+            }
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            if !in_arrow {
+                out.has_loop = true;
+            }
+            analyze_fast_expr(test, unboxed_locals, in_arrow, out);
+            analyze_fast_stmt(body, unboxed_locals, in_arrow, out);
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if !in_arrow {
+                out.has_loop = true;
+            }
+            if let Some(init) = init {
+                match init.as_ref() {
+                    ForInit::Var(_, decls) => {
+                        for d in decls {
+                            if !in_arrow {
+                                let id = super::num_analysis::decl_id(d);
+                                if !matches!(d.pat, Pattern::Ident(_))
+                                    || !unboxed_locals.contains_key(&id)
+                                {
+                                    out.has_boxed_local_or_nested_fn = true;
+                                }
+                            }
+                            analyze_fast_pattern(&d.pat, unboxed_locals, in_arrow, out);
+                            if let Some(e) = &d.init {
+                                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => analyze_fast_expr(e, unboxed_locals, in_arrow, out),
+                }
+            }
+            if let Some(t) = test {
+                analyze_fast_expr(t, unboxed_locals, in_arrow, out);
+            }
+            if let Some(u) = update {
+                analyze_fast_expr(u, unboxed_locals, in_arrow, out);
+            }
+            analyze_fast_stmt(body, unboxed_locals, in_arrow, out);
+        }
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            if !in_arrow {
+                out.has_calls = true;
+                out.has_boxed_local_or_nested_fn = true;
+            }
+            match left {
+                ForEachLeft::Var(_, p) => analyze_fast_pattern(p, unboxed_locals, in_arrow, out),
+                ForEachLeft::Target(t) => analyze_fast_target(t, unboxed_locals, in_arrow, out),
+            }
+            analyze_fast_expr(right, unboxed_locals, in_arrow, out);
+            analyze_fast_stmt(body, unboxed_locals, in_arrow, out);
+        }
+        Stmt::Switch { disc, cases } => {
+            analyze_fast_expr(disc, unboxed_locals, in_arrow, out);
+            for c in cases {
+                if let Some(t) = &c.test {
+                    analyze_fast_expr(t, unboxed_locals, in_arrow, out);
+                }
+                for s in &c.body {
+                    analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+                }
+            }
+        }
+        Stmt::Labeled { body, .. } => analyze_fast_stmt(body, unboxed_locals, in_arrow, out),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            if !in_arrow {
+                out.has_try = true;
+            }
+            for s in body {
+                analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+            }
+            if let Some((pat, cbody)) = catch {
+                if let Some(p) = pat {
+                    if !in_arrow {
+                        out.has_boxed_local_or_nested_fn = true;
+                    }
+                    analyze_fast_pattern(p, unboxed_locals, in_arrow, out);
+                }
+                for s in cbody {
+                    analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+                }
+            }
+            if let Some(fbody) = finally {
+                for s in fbody {
+                    analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+                }
+            }
+        }
+        Stmt::FuncDecl(_) => {
+            if !in_arrow {
+                out.has_boxed_local_or_nested_fn = true;
+            }
+        }
+        Stmt::ClassDecl(c) => {
+            if !in_arrow {
+                out.has_boxed_local_or_nested_fn = true;
+            }
+            if let Some(sc) = &c.super_class {
+                analyze_fast_expr(sc, unboxed_locals, in_arrow, out);
+            }
+            for elem in &c.elems {
+                match elem {
+                    ClassElem::Method { key, .. } => {
+                        analyze_fast_prop_key(key, unboxed_locals, in_arrow, out);
+                    }
+                    ClassElem::Field { key, .. } => {
+                        analyze_fast_prop_key(key, unboxed_locals, in_arrow, out);
+                    }
+                    ClassElem::StaticBlock(_) => {}
+                }
+            }
+        }
+        Stmt::ImportDecl { .. }
+        | Stmt::ExportNamed { .. }
+        | Stmt::ExportDefault(_)
+        | Stmt::ExportAll { .. } => {
+            if !in_arrow {
+                out.has_boxed_local_or_nested_fn = true;
+            }
+        }
+    }
+}
+
+fn analyze_fast_prop_key(
+    key: &PropKey,
+    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    in_arrow: bool,
+    out: &mut FastFuncAnalysis,
+) {
+    if let PropKey::Computed(e) = key {
+        analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+    }
+}
+
+fn analyze_fast_pattern(
+    pat: &Pattern,
+    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    in_arrow: bool,
+    out: &mut FastFuncAnalysis,
+) {
+    match pat {
+        Pattern::Ident(_) => {}
+        Pattern::Member { obj, prop } => {
+            analyze_fast_expr(obj, unboxed_locals, in_arrow, out);
+            if let MemberProp::Computed(e) = prop {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        Pattern::Array { elems, rest } => {
+            for e in elems.iter().flatten() {
+                analyze_fast_pattern(e, unboxed_locals, in_arrow, out);
+            }
+            if let Some(r) = rest {
+                analyze_fast_pattern(r, unboxed_locals, in_arrow, out);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (k, p) in props {
+                analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
+                analyze_fast_pattern(p, unboxed_locals, in_arrow, out);
+            }
+            if let Some(r) = rest {
+                analyze_fast_pattern(r, unboxed_locals, in_arrow, out);
+            }
+        }
+        Pattern::Default { pat, default } => {
+            analyze_fast_pattern(pat, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(default, unboxed_locals, in_arrow, out);
+        }
+    }
+}
+
+fn analyze_fast_target(
+    target: &AssignTarget,
+    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    in_arrow: bool,
+    out: &mut FastFuncAnalysis,
+) {
+    match target {
+        AssignTarget::Ident(_) => {}
+        AssignTarget::Member { obj, prop } => {
+            if !in_arrow {
+                out.member_access_count = out.member_access_count.saturating_add(1);
+                out.sole_member_obj_is_this = false;
+            }
+            analyze_fast_expr(obj, unboxed_locals, in_arrow, out);
+            if let MemberProp::Computed(e) = prop {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        AssignTarget::Pattern(p) => analyze_fast_pattern(p, unboxed_locals, in_arrow, out),
+    }
+}
+
+fn analyze_fast_expr(
+    expr: &Expr,
+    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    in_arrow: bool,
+    out: &mut FastFuncAnalysis,
+) {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::RegExp { .. }
+        | Expr::ImportMeta
+        | Expr::Ident(_) => {}
+        Expr::This => {
+            out.uses_this = true;
+            out.this_ref_count = out.this_ref_count.saturating_add(1);
+        }
+        Expr::NewTarget => out.uses_new_target_or_super = true,
+        Expr::SuperCall(args) => {
+            out.uses_new_target_or_super = true;
+            if !in_arrow {
+                out.has_calls = true;
+            }
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => {
+                        analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                    }
+                }
+            }
+        }
+        Expr::SuperMember(prop) => {
+            out.uses_new_target_or_super = true;
+            if let MemberProp::Computed(e) = prop {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        Expr::DynamicImport(e) | Expr::Await(e) => {
+            if !in_arrow {
+                out.has_calls = true;
+            }
+            analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+        }
+        Expr::Yield { arg, .. } => {
+            if !in_arrow {
+                out.has_calls = true;
+            }
+            if let Some(e) = arg {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        Expr::Array(elems) => {
+            for e in elems {
+                match e {
+                    ArrayElem::Expr(x) | ArrayElem::Spread(x) => {
+                        analyze_fast_expr(x, unboxed_locals, in_arrow, out);
+                    }
+                    ArrayElem::Hole => {}
+                }
+            }
+        }
+        Expr::Object(props) => {
+            for p in props {
+                match p {
+                    ObjProp::Prop(k, v) => {
+                        analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
+                        analyze_fast_expr(v, unboxed_locals, in_arrow, out);
+                    }
+                    ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
+                        if !in_arrow {
+                            out.has_boxed_local_or_nested_fn = true;
+                        }
+                        analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
+                    }
+                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
+                        analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                    }
+                }
+            }
+        }
+        Expr::Template { exprs, .. } => {
+            for e in exprs {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        Expr::TaggedTemplate { tag, exprs, .. } => {
+            if !in_arrow {
+                out.has_calls = true;
+            }
+            analyze_fast_expr(tag, unboxed_locals, in_arrow, out);
+            for e in exprs {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        Expr::Function(_) => {
+            if !in_arrow {
+                out.has_boxed_local_or_nested_fn = true;
+            }
+        }
+        Expr::Arrow(f) => {
+            if !in_arrow {
+                out.has_boxed_local_or_nested_fn = true;
+            }
+            for p in &f.params {
+                analyze_fast_pattern(p, unboxed_locals, true, out);
+            }
+            if let Some(r) = &f.rest {
+                analyze_fast_pattern(r, unboxed_locals, true, out);
+            }
+            for s in &f.body {
+                analyze_fast_stmt(s, unboxed_locals, true, out);
+            }
+        }
+        Expr::Class(c) => {
+            if !in_arrow {
+                out.has_boxed_local_or_nested_fn = true;
+            }
+            if let Some(sc) = &c.super_class {
+                analyze_fast_expr(sc, unboxed_locals, in_arrow, out);
+            }
+            for elem in &c.elems {
+                match elem {
+                    ClassElem::Method { key, .. } | ClassElem::Field { key, .. } => {
+                        analyze_fast_prop_key(key, unboxed_locals, in_arrow, out);
+                    }
+                    ClassElem::StaticBlock(_) => {}
+                }
+            }
+        }
+        Expr::Unary(_, e) => analyze_fast_expr(e, unboxed_locals, in_arrow, out),
+        Expr::Update { target, .. } => analyze_fast_target(target, unboxed_locals, in_arrow, out),
+        Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+            analyze_fast_expr(l, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(r, unboxed_locals, in_arrow, out);
+        }
+        Expr::PrivateIn { rhs, .. } => analyze_fast_expr(rhs, unboxed_locals, in_arrow, out),
+        Expr::Assign { left, right, .. } => {
+            analyze_fast_target(left, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(right, unboxed_locals, in_arrow, out);
+        }
+        Expr::Conditional { test, cons, alt } => {
+            analyze_fast_expr(test, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(cons, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(alt, unboxed_locals, in_arrow, out);
+        }
+        Expr::Sequence(list) => {
+            for e in list {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        Expr::Member { obj, prop, .. } => {
+            if !in_arrow {
+                out.member_access_count = out.member_access_count.saturating_add(1);
+                out.sole_member_obj_is_this = out.member_access_count == 1
+                    && matches!(obj.as_ref(), Expr::This)
+                    && matches!(prop, MemberProp::Named(_));
+            }
+            analyze_fast_expr(obj, unboxed_locals, in_arrow, out);
+            if let MemberProp::Computed(e) = prop {
+                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            }
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            if !in_arrow {
+                out.has_calls = true;
+            }
+            analyze_fast_expr(callee, unboxed_locals, in_arrow, out);
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => {
+                        analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects every identifier name written by assignment, update, `for-in`/`for-of`,
+/// or destructuring anywhere in `stmts` (including nested functions/classes).
+pub(super) fn collect_mutated_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        collect_mutated_in_stmt(s, out);
+    }
+}
+
+fn collect_mutated_in_func(f: &FuncNode, out: &mut HashSet<String>) {
+    for p in &f.params {
+        collect_mutated_in_pattern_exprs(p, out);
+    }
+    if let Some(r) = &f.rest {
+        collect_mutated_in_pattern_exprs(r, out);
+    }
+    for s in &f.body {
+        collect_mutated_in_stmt(s, out);
+    }
+}
+
+fn collect_mutated_in_class(c: &ClassNode, out: &mut HashSet<String>) {
+    if let Some(sc) = &c.super_class {
+        collect_mutated_in_expr(sc, out);
+    }
+    if let Some(ctor) = &c.constructor {
+        collect_mutated_in_func(ctor, out);
+    }
+    for elem in &c.elems {
+        match elem {
+            ClassElem::Method { key, func, .. } => {
+                if let PropKey::Computed(e) = key {
+                    collect_mutated_in_expr(e, out);
+                }
+                collect_mutated_in_func(func, out);
+            }
+            ClassElem::Field { key, init, .. } => {
+                if let PropKey::Computed(e) = key {
+                    collect_mutated_in_expr(e, out);
+                }
+                if let Some(e) = init {
+                    collect_mutated_in_expr(e, out);
+                }
+            }
+            ClassElem::StaticBlock(body) => collect_mutated_idents(body, out),
+        }
+    }
+}
+
+fn collect_mutated_in_pattern_exprs(pat: &Pattern, out: &mut HashSet<String>) {
+    match pat {
+        Pattern::Ident(_) => {}
+        Pattern::Member { obj, prop } => {
+            collect_mutated_in_expr(obj, out);
+            if let MemberProp::Computed(e) = prop {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        Pattern::Array { elems, rest } => {
+            for e in elems.iter().flatten() {
+                collect_mutated_in_pattern_exprs(e, out);
+            }
+            if let Some(r) = rest {
+                collect_mutated_in_pattern_exprs(r, out);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (k, p) in props {
+                if let PropKey::Computed(e) = k {
+                    collect_mutated_in_expr(e, out);
+                }
+                collect_mutated_in_pattern_exprs(p, out);
+            }
+            if let Some(r) = rest {
+                collect_mutated_in_pattern_exprs(r, out);
+            }
+        }
+        Pattern::Default { pat, default } => {
+            collect_mutated_in_pattern_exprs(pat, out);
+            collect_mutated_in_expr(default, out);
+        }
+    }
+}
+
+fn collect_mutated_in_target(target: &AssignTarget, out: &mut HashSet<String>) {
+    match target {
+        AssignTarget::Ident(name) => {
+            out.insert(name.clone());
+        }
+        AssignTarget::Member { obj, prop } => {
+            collect_mutated_in_expr(obj, out);
+            if let MemberProp::Computed(e) = prop {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        AssignTarget::Pattern(p) => {
+            let mut names = Vec::new();
+            collect_pattern_names(p, &mut names);
+            out.extend(names);
+            collect_mutated_in_pattern_exprs(p, out);
+        }
+    }
+}
+
+fn collect_mutated_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Empty
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::ImportDecl { .. }
+        | Stmt::ExportAll { .. } => {}
+        Stmt::Expr(e) | Stmt::Throw(e) => collect_mutated_in_expr(e, out),
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        Stmt::Block(list) => collect_mutated_idents(list, out),
+        Stmt::VarDecl { kind, decls } => {
+            for d in decls {
+                if *kind == VarKind::Var && d.init.is_some() {
+                    let mut names = Vec::new();
+                    collect_pattern_names(&d.pat, &mut names);
+                    out.extend(names);
+                }
+                collect_mutated_in_pattern_exprs(&d.pat, out);
+                if let Some(init) = &d.init {
+                    collect_mutated_in_expr(init, out);
+                }
+            }
+        }
+        Stmt::If { test, cons, alt } => {
+            collect_mutated_in_expr(test, out);
+            collect_mutated_in_stmt(cons, out);
+            if let Some(a) = alt {
+                collect_mutated_in_stmt(a, out);
+            }
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            collect_mutated_in_expr(test, out);
+            collect_mutated_in_stmt(body, out);
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(init) = init {
+                match init.as_ref() {
+                    ForInit::Var(kind, decls) => {
+                        for d in decls {
+                            if *kind == VarKind::Var && d.init.is_some() {
+                                let mut names = Vec::new();
+                                collect_pattern_names(&d.pat, &mut names);
+                                out.extend(names);
+                            }
+                            collect_mutated_in_pattern_exprs(&d.pat, out);
+                            if let Some(e) = &d.init {
+                                collect_mutated_in_expr(e, out);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => collect_mutated_in_expr(e, out),
+                }
+            }
+            if let Some(t) = test {
+                collect_mutated_in_expr(t, out);
+            }
+            if let Some(u) = update {
+                collect_mutated_in_expr(u, out);
+            }
+            collect_mutated_in_stmt(body, out);
+        }
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            match left {
+                ForEachLeft::Var(kind, p) => {
+                    if *kind == VarKind::Var {
+                        let mut names = Vec::new();
+                        collect_pattern_names(p, &mut names);
+                        out.extend(names);
+                    }
+                    collect_mutated_in_pattern_exprs(p, out);
+                }
+                ForEachLeft::Target(t) => collect_mutated_in_target(t, out),
+            }
+            collect_mutated_in_expr(right, out);
+            collect_mutated_in_stmt(body, out);
+        }
+        Stmt::Switch { disc, cases } => {
+            collect_mutated_in_expr(disc, out);
+            for c in cases {
+                if let Some(t) = &c.test {
+                    collect_mutated_in_expr(t, out);
+                }
+                collect_mutated_idents(&c.body, out);
+            }
+        }
+        Stmt::Labeled { body, .. } => collect_mutated_in_stmt(body, out),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            collect_mutated_idents(body, out);
+            if let Some((pat, cbody)) = catch {
+                if let Some(p) = pat {
+                    collect_mutated_in_pattern_exprs(p, out);
+                }
+                collect_mutated_idents(cbody, out);
+            }
+            if let Some(fbody) = finally {
+                collect_mutated_idents(fbody, out);
+            }
+        }
+        Stmt::FuncDecl(f) => collect_mutated_in_func(f, out),
+        Stmt::ClassDecl(c) => collect_mutated_in_class(c, out),
+        Stmt::ExportNamed { decl, .. } => {
+            if let Some(d) = decl {
+                collect_mutated_in_stmt(d, out);
+            }
+        }
+        Stmt::ExportDefault(kind) => match kind.as_ref() {
+            ExportDefaultKind::Func(f) => collect_mutated_in_func(f, out),
+            ExportDefaultKind::Class(c) => collect_mutated_in_class(c, out),
+            ExportDefaultKind::Expr(e) => collect_mutated_in_expr(e, out),
+        },
+    }
+}
+
+fn collect_mutated_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::RegExp { .. }
+        | Expr::This
+        | Expr::NewTarget
+        | Expr::ImportMeta
+        | Expr::Ident(_) => {}
+        Expr::DynamicImport(e)
+        | Expr::Await(e)
+        | Expr::Unary(_, e)
+        | Expr::PrivateIn { rhs: e, .. } => {
+            collect_mutated_in_expr(e, out);
+        }
+        Expr::Yield { arg, .. } => {
+            if let Some(e) = arg {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        Expr::Array(elems) => {
+            for e in elems {
+                match e {
+                    ArrayElem::Expr(x) | ArrayElem::Spread(x) => collect_mutated_in_expr(x, out),
+                    ArrayElem::Hole => {}
+                }
+            }
+        }
+        Expr::Object(props) => {
+            for p in props {
+                match p {
+                    ObjProp::Prop(k, v) => {
+                        if let PropKey::Computed(e) = k {
+                            collect_mutated_in_expr(e, out);
+                        }
+                        collect_mutated_in_expr(v, out);
+                    }
+                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                        if let PropKey::Computed(e) = k {
+                            collect_mutated_in_expr(e, out);
+                        }
+                        collect_mutated_in_func(f, out);
+                    }
+                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
+                        collect_mutated_in_expr(e, out)
+                    }
+                }
+            }
+        }
+        Expr::Template { exprs, .. } => {
+            for e in exprs {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        Expr::TaggedTemplate { tag, exprs, .. } => {
+            collect_mutated_in_expr(tag, out);
+            for e in exprs {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        Expr::Function(f) | Expr::Arrow(f) => collect_mutated_in_func(f, out),
+        Expr::Class(c) => collect_mutated_in_class(c, out),
+        Expr::Update { target, .. } => collect_mutated_in_target(target, out),
+        Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+            collect_mutated_in_expr(l, out);
+            collect_mutated_in_expr(r, out);
+        }
+        Expr::Assign { left, right, .. } => {
+            collect_mutated_in_target(left, out);
+            collect_mutated_in_expr(right, out);
+        }
+        Expr::Conditional { test, cons, alt } => {
+            collect_mutated_in_expr(test, out);
+            collect_mutated_in_expr(cons, out);
+            collect_mutated_in_expr(alt, out);
+        }
+        Expr::Sequence(list) => {
+            for e in list {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        Expr::Member { obj, prop, .. } => {
+            collect_mutated_in_expr(obj, out);
+            if let MemberProp::Computed(e) = prop {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            collect_mutated_in_expr(callee, out);
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => collect_mutated_in_expr(e, out),
+                }
+            }
+        }
+        Expr::SuperCall(args) => {
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => collect_mutated_in_expr(e, out),
+                }
+            }
+        }
+        Expr::SuperMember(prop) => {
+            if let MemberProp::Computed(e) = prop {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+    }
 }

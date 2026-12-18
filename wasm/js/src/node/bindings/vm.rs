@@ -64,7 +64,7 @@ pub(super) fn b_vm_run_in_context(
 
     let mut rt = rt.shadow_scope();
     let saved_global = rt.global_obj;
-    let orig_proto = rt.heap.get_object(sandbox_ref).proto;
+    let orig_proto = rt.heap.get_object(sandbox_ref).proto();
     // Root `sandbox_val`, `saved_global`, `orig_proto`, and every GC-managed
     // binding in both `saved_lex` and `ctx_lex` BEFORE any allocation or swap
     // so GC cannot collect them while `global_obj`/`global_lex`/`proto` change.
@@ -177,7 +177,12 @@ pub(super) fn b_vm_run_in_context(
     rt.set_object_proto(sandbox_ref, Some(bridge));
     rt.global_obj = sandbox_ref;
     rt.global_lex = ctx_lex;
+    let saved_fast_math = rt.fast_math_valid;
+    rt.fast_math_valid = 0;
     let res = crate::compiler::eval_script_source(&mut rt, &src, false);
+    if saved_fast_math != 0 && rt.math_intact {
+        rt.fast_math_valid = 1;
+    }
     let updated_lex = std::mem::replace(&mut rt.global_lex, saved_lex);
     rt.global_obj = saved_global;
     rt.set_object_proto(sandbox_ref, orig_proto);

@@ -1137,7 +1137,7 @@ fn b_set_timer(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
         && let Some(r) = arr_v.as_object_ref()
         && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
     {
-        elems.clone()
+        elems.to_vec()
     } else {
         Vec::new()
     };
@@ -1198,7 +1198,7 @@ fn b_set_immediate(
         && let Some(r) = arr_v.as_object_ref()
         && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
     {
-        elems.clone()
+        elems.to_vec()
     } else {
         Vec::new()
     };

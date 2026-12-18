@@ -32,8 +32,8 @@ pub(super) const MAX_DOMAIN_BLOCKING_OPS: usize = 8;
 /// Default maximum number of concurrently loaded dynamic WASM modules per domain.
 pub const DEFAULT_MAX_DYNAMIC_MODULES: usize = 256;
 
-/// Default maximum byte length of one dynamically submitted `.wasm` binary (1 MiB).
-pub const DEFAULT_MAX_DYNAMIC_MODULE_BYTES: usize = 1024 * 1024;
+/// Default maximum byte length of one dynamically submitted `.wasm` binary (8 MiB).
+pub const DEFAULT_MAX_DYNAMIC_MODULE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default maximum cumulative native W^X code bytes compiled dynamically per domain (16 MiB).
 pub const DEFAULT_MAX_DYNAMIC_CODE_BYTES: usize = 16 * 1024 * 1024;
@@ -499,7 +499,7 @@ pub struct DomainSpec {
     pub log_sink: Option<LogSink>,
     /// Maximum concurrently active dynamically compiled modules (default: 256).
     pub max_dynamic_modules: usize,
-    /// Maximum byte length of a single dynamic `.wasm` binary (default: 1 MiB).
+    /// Maximum byte length of a single dynamic `.wasm` binary (default: 8 MiB).
     pub max_dynamic_module_bytes: usize,
     /// Maximum cumulative native W^X code bytes compiled dynamically (default: 16 MiB).
     pub max_dynamic_code_bytes: usize,

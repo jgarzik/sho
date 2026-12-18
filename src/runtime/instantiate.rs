@@ -386,6 +386,46 @@ impl Store {
                                 });
                             }
                         },
+                        crate::aot::StaticImportDesc::Table(expected_tt) => match entry {
+                            ImportEntry::Extern(ExternVal::Table(h)) => {
+                                if h.store_id != self.id {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.to_owned(),
+                                        name: imp.name.to_owned(),
+                                    });
+                                }
+                                let Some(t) = self.tables.get(h.id as usize) else {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.to_owned(),
+                                        name: imp.name.to_owned(),
+                                    });
+                                };
+                                let expected_crt = self
+                                    .types
+                                    .resolve_ref_type(expected_tt.elem_type, &store_type_ids)
+                                    .expect("validated static table import elem type");
+                                if t.canon_elem_type != expected_crt
+                                    || !limits_match(
+                                        t.is_64,
+                                        t.elems.len() as u64,
+                                        t.max,
+                                        expected_tt.limits,
+                                    )
+                                {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.to_owned(),
+                                        name: imp.name.to_owned(),
+                                    });
+                                }
+                                imported_tables.push(h.id);
+                            }
+                            _ => {
+                                return Err(LinkError::ImportTypeMismatch {
+                                    module: imp.module.to_owned(),
+                                    name: imp.name.to_owned(),
+                                });
+                            }
+                        },
                     }
                 }
             }

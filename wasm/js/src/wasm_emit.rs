@@ -19,6 +19,9 @@ pub struct FuncSig {
 pub struct FuncBody {
     locals: Vec<WasmType>,
     code: Vec<u8>,
+    /// Patch sites `(code_offset, defined_func_idx)` for module-internal calls
+    /// resolved once the final import count (`base_func_idx`) is known in `finish()`.
+    defined_call_patches: Vec<(usize, u32)>,
 }
 
 impl FuncBody {
@@ -26,6 +29,7 @@ impl FuncBody {
         Self {
             locals: Vec::new(),
             code: Vec::with_capacity(256),
+            defined_call_patches: Vec::new(),
         }
     }
 
@@ -46,7 +50,33 @@ impl FuncBody {
     }
 
     pub fn swap_code(&mut self, other: &mut Vec<u8>) {
+        debug_assert!(
+            self.defined_call_patches.is_empty(),
+            "swap_code must not be used on a FuncBody with defined_call_patches"
+        );
         std::mem::swap(&mut self.code, other);
+    }
+
+    /// Prepends `prologue`'s instructions before `body`'s instructions while
+    /// keeping `body`'s full local declarations and shifting `body`'s
+    /// `defined_call_patches` offsets by `prologue.code.len()`.
+    pub fn prepend_prologue(prologue: FuncBody, body: FuncBody) -> FuncBody {
+        let shift = prologue.code.len();
+        let mut code = Vec::with_capacity(shift + body.code.len());
+        code.extend_from_slice(&prologue.code);
+        code.extend_from_slice(&body.code);
+        let mut patches = Vec::with_capacity(
+            prologue.defined_call_patches.len() + body.defined_call_patches.len(),
+        );
+        patches.extend_from_slice(&prologue.defined_call_patches);
+        for (off, def_idx) in body.defined_call_patches {
+            patches.push((off + shift, def_idx));
+        }
+        FuncBody {
+            locals: body.locals,
+            code,
+            defined_call_patches: patches,
+        }
     }
 
     pub fn block_void(&mut self) {
@@ -105,6 +135,28 @@ impl FuncBody {
         push_uleb32(&mut self.code, func_idx);
     }
 
+    /// Calls a module-defined function (`defined_idx` returned by
+    /// `WasmModuleBuilder::reserve_defined_func`), patched with the final
+    /// `import_count + defined_idx` when the module is finalized.
+    pub fn call_defined(&mut self, defined_idx: usize) {
+        self.op(0x10);
+        let patch_off = self.code.len();
+        self.defined_call_patches
+            .push((patch_off, defined_idx as u32));
+        // Reserve 5-byte fixed-width padded ULEB32 placeholder.
+        self.code.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x00]);
+    }
+
+    pub fn call_indirect(&mut self, type_idx: u32, table_idx: u32) {
+        self.op(0x11);
+        push_uleb32(&mut self.code, type_idx);
+        push_uleb32(&mut self.code, table_idx);
+    }
+
+    pub fn select(&mut self) {
+        self.op(0x1B);
+    }
+
     pub fn local_get(&mut self, idx: u32) {
         self.op(0x20);
         push_uleb32(&mut self.code, idx);
@@ -122,6 +174,18 @@ impl FuncBody {
 
     pub fn i32_load(&mut self, align: u32, offset: u32) {
         self.op(0x28);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i32_load8_u(&mut self, align: u32, offset: u32) {
+        self.op(0x2D);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i32_load16_u(&mut self, align: u32, offset: u32) {
+        self.op(0x2F);
         push_uleb32(&mut self.code, align);
         push_uleb32(&mut self.code, offset);
     }
@@ -187,8 +251,16 @@ impl FuncBody {
         self.op(0x49);
     }
 
+    pub fn i32_gt_u(&mut self) {
+        self.op(0x4B);
+    }
+
     pub fn i32_le_u(&mut self) {
         self.op(0x4D);
+    }
+
+    pub fn i32_ge_u(&mut self) {
+        self.op(0x4F);
     }
 
     pub fn i32_add(&mut self) {
@@ -231,16 +303,32 @@ impl FuncBody {
         self.op(0x52);
     }
 
+    pub fn i64_lt_s(&mut self) {
+        self.op(0x53);
+    }
+
     pub fn i64_lt_u(&mut self) {
         self.op(0x54);
+    }
+
+    pub fn i64_gt_s(&mut self) {
+        self.op(0x55);
     }
 
     pub fn i64_gt_u(&mut self) {
         self.op(0x56);
     }
 
+    pub fn i64_le_s(&mut self) {
+        self.op(0x57);
+    }
+
     pub fn i64_le_u(&mut self) {
         self.op(0x58);
+    }
+
+    pub fn i64_ge_s(&mut self) {
+        self.op(0x59);
     }
 
     pub fn i64_ge_u(&mut self) {
@@ -257,6 +345,10 @@ impl FuncBody {
 
     pub fn i64_mul(&mut self) {
         self.op(0x7E);
+    }
+
+    pub fn i64_and(&mut self) {
+        self.op(0x83);
     }
 
     pub fn i64_or(&mut self) {
@@ -311,8 +403,28 @@ impl FuncBody {
         self.op(0x66);
     }
 
+    pub fn f64_abs(&mut self) {
+        self.op(0x99);
+    }
+
     pub fn f64_neg(&mut self) {
         self.op(0x9A);
+    }
+
+    pub fn f64_ceil(&mut self) {
+        self.op(0x9B);
+    }
+
+    pub fn f64_floor(&mut self) {
+        self.op(0x9C);
+    }
+
+    pub fn f64_trunc(&mut self) {
+        self.op(0x9D);
+    }
+
+    pub fn f64_sqrt(&mut self) {
+        self.op(0x9F);
     }
 
     pub fn f64_add(&mut self) {
@@ -336,6 +448,10 @@ impl FuncBody {
         self.op(0x81);
     }
 
+    pub fn i64_reinterpret_f64(&mut self) {
+        self.op(0xBD);
+    }
+
     pub fn f64_reinterpret_i64(&mut self) {
         self.op(0xBF);
     }
@@ -344,7 +460,7 @@ impl FuncBody {
         self.op(0xA3);
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode_with_base(&self, base_func_idx: u32) -> Vec<u8> {
         // Compress contiguous local types into (count, type) runs.
         let mut runs: Vec<(u32, WasmType)> = Vec::new();
         for &ty in &self.locals {
@@ -362,7 +478,17 @@ impl FuncBody {
             push_uleb32(&mut body, count);
             body.push(ty as u8);
         }
+        let code_start = body.len();
         body.extend_from_slice(&self.code);
+        for &(patch_off, def_idx) in &self.defined_call_patches {
+            let abs_idx = base_func_idx + def_idx;
+            let dst = &mut body[code_start + patch_off..code_start + patch_off + 5];
+            dst[0] = ((abs_idx & 0x7F) as u8) | 0x80;
+            dst[1] = (((abs_idx >> 7) & 0x7F) as u8) | 0x80;
+            dst[2] = (((abs_idx >> 14) & 0x7F) as u8) | 0x80;
+            dst[3] = (((abs_idx >> 21) & 0x7F) as u8) | 0x80;
+            dst[4] = ((abs_idx >> 28) & 0x0F) as u8;
+        }
         body.push(0x0B); // function `end`
         body
     }
@@ -379,6 +505,7 @@ pub struct WasmModuleBuilder {
     types: Vec<FuncSig>,
     import_funcs: Vec<(String, u32)>, // (name, type_idx)
     defined_funcs: Vec<(String, u32, Option<FuncBody>)>, // (export_name, type_idx, body)
+    import_table: bool,
 }
 
 impl WasmModuleBuilder {
@@ -387,7 +514,14 @@ impl WasmModuleBuilder {
             types: Vec::new(),
             import_funcs: Vec::new(),
             defined_funcs: Vec::new(),
+            import_table: false,
         }
+    }
+
+    /// Requests importing `"env"."__indirect_function_table"` (table 0) so
+    /// compiled JS functions can emit inline `call_indirect` fast paths.
+    pub fn enable_table_import(&mut self) {
+        self.import_table = true;
     }
 
     pub fn intern_type(&mut self, sig: FuncSig) -> u32 {
@@ -408,6 +542,13 @@ impl WasmModuleBuilder {
         let idx = self.import_funcs.len() as u32;
         self.import_funcs.push((name.to_owned(), type_idx));
         idx
+    }
+
+    pub fn export_count(&self) -> u32 {
+        self.defined_funcs
+            .iter()
+            .filter(|(name, _, _)| !name.is_empty())
+            .count() as u32
     }
 
     pub fn reserve_defined_func(&mut self, export_name: String, type_idx: u32) -> usize {
@@ -441,15 +582,25 @@ impl WasmModuleBuilder {
         }
         push_section(&mut out, 1, &sec);
 
-        // Section 2: Import (memory + imported runtime helpers)
+        // Section 2: Import (memory + optional indirect table + imported runtime helpers)
         sec.clear();
-        push_uleb32(&mut sec, (1 + self.import_funcs.len()) as u32);
+        let extra_imports = 1 + usize::from(self.import_table);
+        push_uleb32(&mut sec, (extra_imports + self.import_funcs.len()) as u32);
         // Import `"env"."memory"` with min = 1 page, unbounded max (matches caller linear memory)
         push_str(&mut sec, "env");
         push_str(&mut sec, "memory");
         sec.push(0x02); // memory import
         sec.push(0x00); // flags: min only
         push_uleb32(&mut sec, 1);
+        if self.import_table {
+            // Import `"env"."__indirect_function_table"` with min = 0, unbounded max (funcref = 0x70)
+            push_str(&mut sec, "env");
+            push_str(&mut sec, "__indirect_function_table");
+            sec.push(0x01); // table import
+            sec.push(0x70); // funcref
+            sec.push(0x00); // flags: min only
+            push_uleb32(&mut sec, 0);
+        }
         for (name, type_idx) in &self.import_funcs {
             push_str(&mut sec, "env");
             push_str(&mut sec, name);
@@ -466,11 +617,19 @@ impl WasmModuleBuilder {
         }
         push_section(&mut out, 3, &sec);
 
-        // Section 7: Export
+        // Section 7: Export (skip internal non-exported helpers with empty name)
         sec.clear();
         let base_func_idx = self.import_funcs.len() as u32;
-        push_uleb32(&mut sec, self.defined_funcs.len() as u32);
+        let export_count = self
+            .defined_funcs
+            .iter()
+            .filter(|(name, _, _)| !name.is_empty())
+            .count() as u32;
+        push_uleb32(&mut sec, export_count);
         for (i, (name, _, _)) in self.defined_funcs.iter().enumerate() {
+            if name.is_empty() {
+                continue;
+            }
             push_str(&mut sec, name);
             sec.push(0x00); // func export
             push_uleb32(&mut sec, base_func_idx + i as u32);
@@ -481,7 +640,10 @@ impl WasmModuleBuilder {
         sec.clear();
         push_uleb32(&mut sec, self.defined_funcs.len() as u32);
         for (_, _, body) in &self.defined_funcs {
-            let encoded = body.as_ref().expect("defined function body set").encode();
+            let encoded = body
+                .as_ref()
+                .expect("defined function body set")
+                .encode_with_base(base_func_idx);
             push_uleb32(&mut sec, encoded.len() as u32);
             sec.extend_from_slice(&encoded);
         }

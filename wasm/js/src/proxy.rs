@@ -186,7 +186,7 @@ pub fn is_array_checked(rt: &mut Runtime, val: JsValue) -> JsResult<bool> {
 /// `O.[[GetPrototypeOf]]()`
 pub fn mop_get_prototype_of(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Option<GcRef>> {
     if !matches!(rt.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
-        return Ok(rt.heap.get_object(obj_ref).proto);
+        return Ok(rt.heap.get_object(obj_ref).proto());
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
     let saved = rt.shadow.sp();
@@ -227,7 +227,7 @@ pub fn mop_set_prototype_of(
     proto: Option<GcRef>,
 ) -> JsResult<bool> {
     if !matches!(rt.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
-        if rt.heap.get_object(obj_ref).proto == proto {
+        if rt.heap.get_object(obj_ref).proto() == proto {
             return Ok(true);
         }
         if !rt.heap.get_object(obj_ref).extensible {
@@ -697,7 +697,7 @@ pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResul
         if rt.has_own_property(obj_ref, key) {
             return Ok(true);
         }
-        if let Some(proto) = rt.heap.get_object(obj_ref).proto {
+        if let Some(proto) = rt.heap.get_object(obj_ref).proto() {
             return mop_has_property(rt, proto, key);
         }
         return Ok(false);

@@ -151,6 +151,62 @@ impl JsString {
         }
     }
 
+    /// Returns `(data_ptr, utf16_len, is_utf16)` for `#[repr(C)] StringArenaSlot`
+    /// inline `String.length` and `String.prototype.charCodeAt` fast paths.
+    #[inline]
+    pub fn raw_header(&self) -> (u32, u32, u8) {
+        match self {
+            Self::Ascii(s) => (s.as_ptr() as usize as u32, s.len() as u32, 0),
+            Self::Utf16(u) => (u.as_ptr() as usize as u32, u.len() as u32, 1),
+        }
+    }
+
+    /// Concatenates an ASCII `&str` suffix without allocating a temporary `JsString`.
+    #[inline]
+    pub fn concat_ascii_str(&self, rhs: &str) -> Self {
+        debug_assert!(rhs.is_ascii());
+        if rhs.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::Ascii(a) => {
+                let mut out = String::with_capacity(a.len() + rhs.len());
+                out.push_str(a);
+                out.push_str(rhs);
+                Self::Ascii(out)
+            }
+            Self::Utf16(u) => {
+                let mut out = Vec::with_capacity(u.len() + rhs.len());
+                out.extend_from_slice(u);
+                out.extend(rhs.bytes().map(u16::from));
+                Self::Utf16(out)
+            }
+        }
+    }
+
+    /// Prepends an ASCII `&str` prefix without allocating a temporary `JsString`.
+    #[inline]
+    pub fn prepend_ascii_str(lhs: &str, rhs: &Self) -> Self {
+        debug_assert!(lhs.is_ascii());
+        if lhs.is_empty() {
+            return rhs.clone();
+        }
+        match rhs {
+            Self::Ascii(b) => {
+                let mut out = String::with_capacity(lhs.len() + b.len());
+                out.push_str(lhs);
+                out.push_str(b);
+                Self::Ascii(out)
+            }
+            Self::Utf16(u) => {
+                let mut out = Vec::with_capacity(lhs.len() + u.len());
+                out.extend(lhs.bytes().map(u16::from));
+                out.extend_from_slice(u);
+                Self::Utf16(out)
+            }
+        }
+    }
+
     pub fn concat(&self, other: &Self) -> Self {
         if self.is_empty() {
             return other.clone();

@@ -20,6 +20,13 @@ pub const UNOP_BIT_NOT: u32 = 3;
 pub const UNOP_TYPEOF: u32 = 4;
 pub const UNOP_VOID: u32 = 5;
 
+/// Shared intrinsic unary `Math.*` operator tags between `compiler` and `abi.rs`.
+pub const MATH_UNOP_SQRT: u32 = 0;
+pub const MATH_UNOP_ABS: u32 = 1;
+pub const MATH_UNOP_FLOOR: u32 = 2;
+pub const MATH_UNOP_CEIL: u32 = 3;
+pub const MATH_UNOP_TRUNC: u32 = 4;
+
 /// Shared binary operator tags between `compiler.rs` and `abi.rs`.
 pub const BINOP_ADD: u32 = 0;
 pub const BINOP_SUB: u32 = 1;
@@ -331,7 +338,7 @@ pub extern "C" fn js_rt_direct_eval(
         let args: Vec<JsValue> = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems.clone()
+            elems.to_vec()
         } else {
             Vec::new()
         };
@@ -891,13 +898,13 @@ pub extern "C" fn js_rt_new_object_shape(
             for (i, dst_slot) in data.iter_mut().enumerate().take(n) {
                 *dst_slot = rt.shadow.get(base + i);
             }
-            crate::gc::PropSlots::Inline { len: n as u8, data }
+            crate::gc::PropSlots::from_inline_array(n as u32, data)
         } else {
             let mut v = Vec::with_capacity(n);
             for i in 0..n {
                 v.push(rt.shadow.get(base + i));
             }
-            crate::gc::PropSlots::Heap(v)
+            crate::gc::PropSlots::from_vec(v)
         };
         let shape = ShapeId(shape_id);
         let cached = rt.shapes.get(shape).has_index_props;
@@ -912,19 +919,11 @@ pub extern "C" fn js_rt_new_object_shape(
             rt.shapes.get_mut(shape).has_index_props = if has { 2 } else { 1 };
             has
         };
-        let r = rt.heap.alloc_object(JsObject {
-            shape,
-            proto: Some(rt.intrinsics.object_proto),
-            slots,
-            dict: None,
-            extensible: true,
-            sealed_elements: false,
-            frozen_elements: false,
-            has_index_props,
-            is_proto: false,
-            kind: ObjectKind::Ordinary,
-            private_slots: None,
-        });
+        let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.object_proto));
+        obj.shape = shape;
+        obj.slots = slots;
+        obj.has_index_props = has_index_props;
+        let r = rt.heap.alloc_object(obj);
         rt.shadow.set(dst as usize, JsValue::from_object(r));
     });
 }
@@ -968,9 +967,159 @@ pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
         if let Some(r) = arr.as_object_ref()
             && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
         {
-            elems.push(JsValue::UNDEFINED);
+            elems.push(JsValue::EMPTY);
         }
     });
+}
+
+/// Intrinsic `Array.prototype.push` single-argument helper invoked by the inline
+/// `arr.push(x)` fast path on capacity growth or post-arg array freeze/seal.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_array_push_intrinsic(
+    rt_ptr: u32,
+    arr_slot: u32,
+    val_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.shadow.get(arr_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        if let Some(r) = arr.as_object_ref() {
+            let obj = rt.heap.get_object_mut(r);
+            if obj.extensible
+                && !obj.is_proto
+                && !obj.sealed_elements
+                && !obj.frozen_elements
+                && obj.shape == crate::gc::ShapeTable::EMPTY
+                && obj.proto_raw == rt.fast_array_proto
+                && let ObjectKind::Array(elems) = &mut obj.kind
+            {
+                elems.push(val);
+                rt.shadow
+                    .set(dst as usize, JsValue::from_number(elems.len() as f64));
+                return 0;
+            }
+        }
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::ArrayProtoPush,
+            arr,
+            &[val],
+            false,
+        ) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Intrinsic `String.prototype.charCodeAt` fallback for out-of-bounds or
+/// non-integer indices on string primitives.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_str_char_code_at(rt_ptr: u32, s_slot: u32, idx_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let s = rt.shadow.get(s_slot as usize);
+        let idx = rt.shadow.get(idx_slot as usize);
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::StringProtoCharCodeAt,
+            s,
+            &[idx],
+            false,
+        ) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Direct intrinsic `String.prototype.slice(start, end)` helper bypassing
+/// property lookup and `call_value` overhead when `String.prototype` is intact.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_str_slice(
+    rt_ptr: u32,
+    s_slot: u32,
+    start_slot: u32,
+    end_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let s = rt.shadow.get(s_slot as usize);
+        let start = rt.shadow.get(start_slot as usize);
+        let end = rt.shadow.get(end_slot as usize);
+        if let (Some(s_ref), Some(a_i), Some(b_i)) =
+            (s.as_string_ref(), start.as_int(), end.as_int())
+        {
+            let js_str = rt.heap.get_string(s_ref);
+            let len = js_str.utf16_len() as i64;
+            let norm = |idx: i64| -> usize {
+                if idx < 0 {
+                    (len + idx).max(0) as usize
+                } else {
+                    idx.min(len) as usize
+                }
+            };
+            let a = norm(a_i);
+            let b = norm(b_i);
+            let sliced = js_str.slice_u16(a, b);
+            let out = rt.alloc_string(sliced);
+            rt.shadow.set(dst as usize, out);
+            return 0;
+        }
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::StringProtoSlice,
+            s,
+            &[start, end],
+            false,
+        ) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Direct intrinsic `String.prototype.indexOf(needle)` helper bypassing
+/// property lookup and `call_value` overhead when `String.prototype` is intact.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_str_index_of(rt_ptr: u32, s_slot: u32, needle_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let s = rt.shadow.get(s_slot as usize);
+        let needle = rt.shadow.get(needle_slot as usize);
+        if let (Some(s_ref), Some(n_ref)) = (s.as_string_ref(), needle.as_string_ref()) {
+            let pos = rt
+                .heap
+                .get_string(s_ref)
+                .index_of_u16(rt.heap.get_string(n_ref), 0);
+            rt.shadow.set(
+                dst as usize,
+                JsValue::from_i64(pos.map_or(-1, |i| i as i64)),
+            );
+            return 0;
+        }
+        match crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::StringProtoIndexOf,
+            s,
+            &[needle],
+            false,
+        ) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
 }
 
 /// Appends all elements of `iter_val` directly into the GC-rooted destination
@@ -1132,11 +1281,9 @@ fn js_rt_get_prop_ic_slow(
                             proto_ref: crate::runtime::PROP_IC_NO_PROTO,
                             proto_epoch: 0,
                         };
-                        rt.scripts[script_id]
-                            .as_mut()
-                            .expect("script registered")
-                            .prop_ics[ic_idx]
-                            .insert(entry);
+                        let script = rt.scripts[script_id].as_mut().expect("script registered");
+                        script.prop_ics[ic_idx].insert(entry);
+                        script.fast_ics[ic_idx].insert_own(shape_id, prop.slot);
                     }
                     return 0;
                 }
@@ -1156,7 +1303,7 @@ fn js_rt_get_prop_ic_slow(
                 if proto_cacheable_kind
                     && !obj.is_dict()
                     && obj.lookup_prop(&rt.shapes, key).is_none()
-                    && let Some(first_proto) = obj.proto
+                    && let Some(first_proto) = obj.proto()
                 {
                     let mut cur = Some(first_proto);
                     let mut hops = 0usize;
@@ -1181,23 +1328,59 @@ fn js_rt_get_prop_ic_slow(
                             break;
                         }
                         if let Some(prop) = pobj.lookup_prop(&rt.shapes, key) {
-                            if !prop.attrs.is_accessor() && !pobj.is_dict() {
-                                let entry = crate::runtime::PropIcEntry {
-                                    shape_id,
-                                    slot: prop.slot,
-                                    holder_ref: p_ref.0,
-                                    proto_ref: first_proto.0,
-                                    proto_epoch: rt.proto_epoch,
-                                };
-                                rt.scripts[script_id]
-                                    .as_mut()
-                                    .expect("script registered")
-                                    .prop_ics[ic_idx]
-                                    .insert(entry);
+                            if !pobj.is_dict() {
+                                if !prop.attrs.is_accessor() {
+                                    let entry = crate::runtime::PropIcEntry {
+                                        shape_id,
+                                        slot: prop.slot,
+                                        holder_ref: p_ref.0,
+                                        proto_ref: first_proto.0,
+                                        proto_epoch: rt.proto_epoch,
+                                    };
+                                    let epoch = rt.proto_epoch;
+                                    let script =
+                                        rt.scripts[script_id].as_mut().expect("script registered");
+                                    script.prop_ics[ic_idx].insert(entry);
+                                    if prop.slot <= u16::MAX as u32 {
+                                        script.fast_ics[ic_idx].insert_proto(
+                                            epoch,
+                                            shape_id,
+                                            first_proto.0,
+                                            p_ref.0,
+                                            (crate::gc::FAST_IC_KIND_PROTO_DATA << 16) | prop.slot,
+                                        );
+                                    }
+                                } else {
+                                    let acc_opt = pobj.slots[prop.slot as usize].as_accessor_ref();
+                                    if let Some(acc_ref) = acc_opt {
+                                        let getter_val = rt.heap.get_accessor(acc_ref).0;
+                                        if let Some(getter_ref) = getter_val.as_object_ref()
+                                            && let ObjectKind::Function(JsFunction::Compiled(cf)) =
+                                                rt.heap.get_object(getter_ref).kind
+                                            && cf.script_id == script_id as u32
+                                            && (cf.flags
+                                                & crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK)
+                                                == 0
+                                        {
+                                            let epoch = rt.proto_epoch;
+                                            rt.scripts[script_id]
+                                                .as_mut()
+                                                .expect("script registered")
+                                                .fast_ics[ic_idx]
+                                                .insert_proto(
+                                                    epoch,
+                                                    shape_id,
+                                                    first_proto.0,
+                                                    getter_ref.0,
+                                                    crate::gc::FAST_IC_KIND_PROTO_GETTER << 16,
+                                                );
+                                        }
+                                    }
+                                }
                             }
                             break;
                         }
-                        cur = pobj.proto;
+                        cur = pobj.proto();
                     }
                 }
             }
@@ -1260,7 +1443,7 @@ pub extern "C" fn js_rt_get_prop_ic(
                         | ObjectKind::Set(_)
                         | ObjectKind::Promise(_)
                         | ObjectKind::Function(_)
-                ) && let Some(proto_ref) = obj.proto
+                ) && let Some(proto_ref) = obj.proto()
                 {
                     let cur_epoch = rt.proto_epoch;
                     let proto_raw = proto_ref.0;
@@ -1303,7 +1486,7 @@ fn js_rt_set_prop_ic_slow(
             matches!(o.kind, ObjectKind::Ordinary),
             o.is_proto,
             o.extensible,
-            o.proto.map_or(crate::runtime::PROP_IC_NO_PROTO, |p| p.0),
+            o.proto_raw,
         )
     });
     match rt.set_property_sym(obj_val, key, val, strict) {
@@ -1315,7 +1498,7 @@ fn js_rt_set_prop_ic_slow(
             {
                 let (new_shape, cur_proto, cur_shape_id) = {
                     let obj = rt.heap.get_object(obj_ref);
-                    (obj.shape.0, obj.proto, obj.shape)
+                    (obj.shape.0, obj.proto(), obj.shape)
                 };
                 if new_shape >= 2
                     && let Some(prop) = rt.shapes.lookup(cur_shape_id, key)
@@ -1330,11 +1513,9 @@ fn js_rt_set_prop_ic_slow(
                             proto_ref: crate::runtime::PROP_IC_NO_PROTO,
                             proto_epoch: 0,
                         };
-                        rt.scripts[script_id]
-                            .as_mut()
-                            .expect("script registered")
-                            .prop_ics[ic_idx]
-                            .insert(entry);
+                        let script = rt.scripts[script_id].as_mut().expect("script registered");
+                        script.prop_ics[ic_idx].insert(entry);
+                        script.fast_ics[ic_idx].insert_own(new_shape, prop.slot);
                     } else if extensible
                         && cur_proto.map_or(crate::runtime::PROP_IC_NO_PROTO, |p| p.0) == proto_raw
                         && !rt
@@ -1378,7 +1559,7 @@ fn js_rt_set_prop_ic_slow(
                                 chain_safe = false;
                                 break;
                             }
-                            cur = pobj.proto;
+                            cur = pobj.proto();
                         }
                         if chain_safe {
                             let entry = crate::runtime::PropIcEntry {
@@ -1427,7 +1608,7 @@ pub extern "C" fn js_rt_set_prop_ic(
                     matches!(obj.kind, ObjectKind::Ordinary),
                     obj.is_proto,
                     obj.extensible,
-                    obj.proto.map_or(crate::runtime::PROP_IC_NO_PROTO, |p| p.0),
+                    obj.proto_raw,
                 )
             };
             if is_ordinary && !is_proto {
@@ -1519,6 +1700,28 @@ pub extern "C" fn js_rt_set_prop(
             rt.set_property_sym(obj, SymId(sym), val, strict != 0)
                 .map(|_| ()),
         )
+    })
+}
+
+/// Cold fallback for inline intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)`
+/// when `arg` is non-numeric (e.g. string, object with `valueOf`, or `Symbol`).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_math_unary(rt_ptr: u32, op: u32, arg_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let arg = rt.shadow.get(arg_slot as usize);
+        let Ok(n) = rt.to_number(arg) else {
+            return 1;
+        };
+        let out = match op {
+            MATH_UNOP_SQRT => n.sqrt(),
+            MATH_UNOP_ABS => n.abs(),
+            MATH_UNOP_FLOOR => n.floor(),
+            MATH_UNOP_CEIL => n.ceil(),
+            MATH_UNOP_TRUNC => n.trunc(),
+            _ => f64::NAN,
+        };
+        rt.shadow.set(dst as usize, JsValue::from_number(out));
+        0
     })
 }
 
@@ -2551,7 +2754,7 @@ pub extern "C" fn js_rt_object_rest(
         if let Some(er) = excl.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(er).kind
         {
-            let elems_copy = elems.clone();
+            let elems_copy = elems.to_vec();
             for e in elems_copy {
                 if let Ok(sym) = rt.to_property_key(e) {
                     excluded_syms.push(sym);
@@ -2630,23 +2833,16 @@ pub extern "C" fn js_rt_call(
         let callee = rt.shadow.get(callee_slot as usize);
         let this_arg = rt.shadow.get(this_slot as usize);
         if let Some(fn_ref) = callee.as_object_ref()
-            && let ObjectKind::Function(JsFunction::Compiled {
-                script_id,
-                table_slot,
-                env,
-                is_strict,
-                is_arrow,
-                is_generator: false,
-                is_async: false,
-                ..
-            }) = rt.heap.get_object(fn_ref).kind
+            && let ObjectKind::Function(JsFunction::Compiled(cf)) = rt.heap.get_object(fn_ref).kind
+            && !cf.is_generator()
+            && !cf.is_async()
         {
             return rt.call_compiled_from_shadow(
-                script_id,
-                table_slot,
-                env,
-                is_strict,
-                is_arrow,
+                cf.script_id,
+                cf.table_slot,
+                cf.env(),
+                cf.is_strict(),
+                cf.is_arrow(),
                 callee_slot,
                 this_slot,
                 this_arg,
@@ -2674,7 +2870,7 @@ pub extern "C" fn js_rt_call_spread(
         let args = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems.clone()
+            elems.to_vec()
         } else {
             Vec::new()
         };
@@ -2744,7 +2940,7 @@ pub extern "C" fn js_rt_super_call_spread(
         let args = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems.clone()
+            elems.to_vec()
         } else {
             Vec::new()
         };
@@ -2812,7 +3008,7 @@ pub extern "C" fn js_rt_construct_spread(
         let args = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems.clone()
+            elems.to_vec()
         } else {
             Vec::new()
         };

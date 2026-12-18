@@ -58,18 +58,22 @@ faster and `<1.0x` means `shojs` is slower.
 
 Captured on an idle Intel Core Ultra 9 285K (pinned to P-core `cpu2`,
 `scaling_governor=powersave`), Linux `6.8.0-155-generic` (`x86-64-v3`), Node.js
-`v26.15.0`, at `sho` commit `fec63c9`:
+`v26.15.0`, at `sho` commit `598a1ea`:
 
 - **Node.js workload suite (`scripts/bench_vs_node.py`):** `shojs` beats
-  Node.js on all 5 of 5 workloads (`1.64x`–`4.71x` faster, 100% byte-exact
+  Node.js on all 5 of 5 workloads (`1.85x`–`4.49x` faster, 100% byte-exact
   output match).
 - **Cold CLI (`tools/bench-js`):** `shojs` beats Node.js on all 18 of 18 cases
-  (geomean `2.51x` faster than Node, `16.7 MiB` vs `45–57 MiB` RSS).
-- **Steady JS (`tools/bench-js`):** Dynamic Tier-1 -> Cranelift Tier-2
-  promotion (`WASM_CTL_OPTIMIZE_MODULE`), 5-parameter register-only JS call/IC
-  ABIs, 4-way polymorphic property ICs, and 4-slot inline `JsObject` storage
-  bring exception handling to `0.93x` of V8, JSON/AST workloads to `0.26x`–
-  `0.29x` of V8, and numeric/call/string workloads to `0.09x`–`0.15x` of V8.
+  (geomean `2.75x` faster than Node, `16.7–20.1 MiB` vs `45–56 MiB` RSS).
+- **Steady JS (`tools/bench-js`):** Inline 4-way polymorphic/proto/getter
+  property ICs, WASM SSA register locals with static unboxed `i64`/`f64`
+  lowering, fast register-ABI entry points with direct static calls and lazy
+  `ShadowStack` frames, inline dense array/`Math`/string fast paths, and
+  dynamic Tier-1 -> Cranelift Tier-2 promotion (`WASM_CTL_OPTIMIZE_MODULE`)
+  bring exception handling to `1.62x` faster than V8, `recursive_fib_24` to
+  `0.68x` of V8, `numeric_loop_1m` to `0.46x` of V8, `macro_sieve_50k` to
+  `0.43x` of V8 (`1.03x` on warm eval), and string/array/AST workloads to
+  `0.33x`–`0.37x` of V8 (overall steady geomean `0.15x`, up from `0.06x`).
 - **Layer-A raw WASM:** Tight loop and memory kernels run at `0.82x`–`0.83x` of
   V8 TurboFan while keeping exact fuel metering and zero-branch guard-page SFI.
 
@@ -80,35 +84,35 @@ x86-64-v3 Linux host (`shojs` release vs `node v26.15.0`):
 
 | Workload | `shojs` (ms) | `node` (ms) | `node / shojs` |
 | :--- | ---: | ---: | ---: |
-| Cold startup (`print ok`) | 3.83 | 18.04 | 4.71x |
-| JS compute + JSON (5k objects) | 7.95 | 23.70 | 2.98x |
-| FS sync write/read/rm (100 files) | 12.50 | 20.52 | 1.64x |
-| Crypto SHA-256 + Zlib gzip (50x) | 10.84 | 22.90 | 2.11x |
-| HTTP/1.1 loopback server + `fetch` (50 reqs) | 27.37 | 66.10 | 2.42x |
+| Cold startup (`print ok`) | 4.50 | 20.21 | 4.49x |
+| JS compute + JSON (5k objects) | 8.27 | 25.78 | 3.12x |
+| FS sync write/read/rm (100 files) | 10.99 | 20.33 | 1.85x |
+| Crypto SHA-256 + Zlib gzip (50x) | 9.01 | 25.00 | 2.77x |
+| HTTP/1.1 loopback server + `fetch` (50 reqs) | 31.31 | 70.09 | 2.24x |
 
 ### Cold CLI and steady JS
 
 | Benchmark | Cold `sho` | Cold `node/sho` | Steady `sho` | Steady `node/sho` | Dyn x64 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `cold_expr_1_plus_2` | 3.61 ms | 4.70x | 0.0000 ms | 0.04x | 2,300 B |
-| `numeric_loop_1m` | 8.33 ms | 2.62x | 3.98 ms | 0.11x | 2,642 B |
-| `recursive_fib_24` | 7.84 ms | 2.23x | 2.54 ms | 0.15x | 3,090 B |
-| `object_shapes_100k` | 5.54 ms | 3.22x | 2.15 ms | 0.02x | 3,149 B |
-| `array_map_filter_20k` | 5.58 ms | 3.15x | 1.87 ms | 0.04x | 3,259 B |
-| `closure_calls_100k` | 6.64 ms | 2.53x | 2.24 ms | 0.03x | 3,223 B |
-| `cyclic_gc_10k` | 4.70 ms | 3.79x | 0.95 ms | 0.002x | 2,783 B |
-| `eval_compile_unload_200` | 11.56 ms | 1.37x | 7.32 ms | 0.003x | 1,436 B |
-| `poly_proto_access_50k` | 8.51 ms | 1.94x | 4.37 ms | 0.04x | 4,815 B |
-| `string_concat_slice_20k` | 9.09 ms | 2.06x | 5.30 ms | 0.13x | 3,418 B |
-| `json_roundtrip_500` | 4.77 ms | 3.36x | 1.01 ms | 0.26x | 3,768 B |
-| `map_set_churn_20k` | 6.62 ms | 2.62x | 2.79 ms | 0.09x | 3,769 B |
-| `gen_iter_for_of_20k` | 9.06 ms | 2.26x | 4.24 ms | 0.03x | 3,763 B |
-| `promise_microtask_5k` | 7.77 ms | 2.47x | 2.21 ms | 0.14x | 1,536 B |
-| `try_catch_hot_and_throw` | 4.17 ms | 4.34x | 0.51 ms | 0.93x | 3,433 B |
-| `macro_nbody_f64` | 17.55 ms | 1.19x | 11.91 ms | 0.02x | 13,502 B |
-| `macro_json_tree_transform` | 5.59 ms | 2.99x | 1.40 ms | 0.29x | 5,733 B |
-| `macro_sieve_50k` | 7.26 ms | 2.65x | 3.24 ms | 0.09x | 4,626 B |
-| **Geomean (excl. startup)** | — | **2.51x** | — | **0.06x** | — |
+| `cold_expr_1_plus_2` | 3.96 ms | 3.58x | 0.0000 ms | 0.29x | 3,727 B |
+| `numeric_loop_1m` | 6.53 ms | 3.16x | 0.95 ms | 0.46x | 3,526 B |
+| `recursive_fib_24` | 7.87 ms | 2.03x | 0.52 ms | 0.68x | 7,070 B |
+| `object_shapes_100k` | 4.57 ms | 3.81x | 0.73 ms | 0.15x | 5,587 B |
+| `array_map_filter_20k` | 4.66 ms | 4.10x | 0.53 ms | 0.34x | 7,239 B |
+| `closure_calls_100k` | 5.95 ms | 2.88x | 0.69 ms | 0.13x | 5,915 B |
+| `cyclic_gc_10k` | 4.81 ms | 3.53x | 0.63 ms | 0.14x | 4,859 B |
+| `eval_compile_unload_200` | 12.61 ms | 1.26x | 7.93 ms | 0.002x | 1,535 B |
+| `poly_proto_access_50k` | 9.48 ms | 1.75x | 1.76 ms | 0.04x | 8,848 B |
+| `string_concat_slice_20k` | 5.56 ms | 3.38x | 1.91 ms | 0.37x | 7,121 B |
+| `json_roundtrip_500` | 4.94 ms | 2.79x | 1.02 ms | 0.25x | 7,772 B |
+| `map_set_churn_20k` | 6.17 ms | 2.70x | 2.77 ms | 0.11x | 8,908 B |
+| `gen_iter_for_of_20k` | 8.64 ms | 1.99x | 4.02 ms | 0.04x | 6,008 B |
+| `promise_microtask_5k` | 7.72 ms | 2.21x | 2.42 ms | 0.09x | 3,776 B |
+| `try_catch_hot_and_throw` | 4.13 ms | 4.08x | 0.27 ms | 1.62x | 4,506 B |
+| `macro_nbody_f64` | 8.41 ms | 2.63x | 3.61 ms | 0.05x | 22,170 B |
+| `macro_json_tree_transform` | 6.25 ms | 2.56x | 1.23 ms | 0.33x | 15,504 B |
+| `macro_sieve_50k` | 4.39 ms | 4.15x | 0.57 ms | 0.43x | 5,974 B |
+| **Geomean (excl. startup)** | — | **2.75x** | — | **0.15x** | — |
 
 ### Layer-A raw WASM
 

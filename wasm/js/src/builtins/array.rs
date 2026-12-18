@@ -166,7 +166,9 @@ pub(super) fn call_array_native(
         }
         NativeFn::ArrayProtoPush => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            if let Some(r) = is_plain_array(rt, obj) {
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+            {
                 let (frozen, extensible) = {
                     let o = rt.heap.get_object(r);
                     (o.frozen_elements, o.extensible)
@@ -304,7 +306,9 @@ pub(super) fn call_array_native(
         }
         NativeFn::ArrayProtoUnshift => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            if let Some(r) = is_plain_array(rt, obj) {
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+            {
                 let (frozen, extensible) = {
                     let o = rt.heap.get_object(r);
                     (o.frozen_elements, o.extensible)
@@ -441,9 +445,10 @@ pub(super) fn call_array_native(
                             return Err(JsThrow);
                         }
                         if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                            let removed: Vec<JsValue> = elems
-                                .splice(start..start + del_count, inserts.iter().copied())
-                                .collect();
+                            let removed: Vec<JsValue> = elems.with_vec_mut(|v| {
+                                v.splice(start..start + del_count, inserts.iter().copied())
+                                    .collect()
+                            });
                             return Ok(rt.alloc_array(removed));
                         }
                     }
@@ -859,14 +864,26 @@ pub(super) fn call_array_native(
                     return Err(JsThrow);
                 }
                 let cb_this = arg(1);
-                for i in 0..len {
-                    if !array_like_has_index(rt, obj, i)? {
-                        continue;
+                let handled = if let Some(arr_ref) = obj.as_object_ref() {
+                    rt.try_dense_array_compiled_loop(arr_ref, len, cb, cb_this, |rt, i, _, v| {
+                        array_set(rt, out_ref, i, v);
+                    })?
+                } else {
+                    false
+                };
+                if !handled {
+                    for i in 0..len {
+                        if !array_like_has_index(rt, obj, i)? {
+                            continue;
+                        }
+                        let item = array_like_get_index(rt, obj, i)?;
+                        let v = rt.call_value(
+                            cb,
+                            cb_this,
+                            &[item, JsValue::from_number(i as f64), obj],
+                        )?;
+                        array_set(rt, out_ref, i, v);
                     }
-                    let item = array_like_get_index(rt, obj, i)?;
-                    let v =
-                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
-                    array_set(rt, out_ref, i, v);
                 }
                 Ok(out_val)
             })();
@@ -890,15 +907,35 @@ pub(super) fn call_array_native(
                     return Err(JsThrow);
                 }
                 let cb_this = arg(1);
-                for i in 0..len {
-                    if !array_like_has_index(rt, obj, i)? {
-                        continue;
-                    }
-                    let item = array_like_get_index(rt, obj, i)?;
-                    let keep =
-                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
-                    if rt.to_boolean(keep) {
-                        push_array_elem(rt, out_ref, item);
+                let handled = if let Some(arr_ref) = obj.as_object_ref() {
+                    rt.try_dense_array_compiled_loop(
+                        arr_ref,
+                        len,
+                        cb,
+                        cb_this,
+                        |rt, _, item, keep| {
+                            if rt.to_boolean(keep) {
+                                push_array_elem(rt, out_ref, item);
+                            }
+                        },
+                    )?
+                } else {
+                    false
+                };
+                if !handled {
+                    for i in 0..len {
+                        if !array_like_has_index(rt, obj, i)? {
+                            continue;
+                        }
+                        let item = array_like_get_index(rt, obj, i)?;
+                        let keep = rt.call_value(
+                            cb,
+                            cb_this,
+                            &[item, JsValue::from_number(i as f64), obj],
+                        )?;
+                        if rt.to_boolean(keep) {
+                            push_array_elem(rt, out_ref, item);
+                        }
                     }
                 }
                 Ok(out_val)
@@ -1565,7 +1602,7 @@ fn length_of_array_like(rt: &mut Runtime, obj: JsValue) -> JsResult<usize> {
 /// chains this completes in two pointer dereferences with zero allocations.
 #[inline]
 fn proto_chain_has_indexed_or_exotic(rt: &Runtime, obj_ref: GcRef) -> bool {
-    let mut cur = rt.heap.get_object(obj_ref).proto;
+    let mut cur = rt.heap.get_object(obj_ref).proto();
     let mut hops = 0usize;
     while let Some(r) = cur {
         if hops > 512 {
@@ -1584,7 +1621,7 @@ fn proto_chain_has_indexed_or_exotic(rt: &Runtime, obj_ref: GcRef) -> bool {
             ObjectKind::BoxedPrimitive(inner) if inner.is_string() => return true,
             _ => {}
         }
-        cur = o.proto;
+        cur = o.proto();
     }
     false
 }
@@ -1593,7 +1630,7 @@ fn proto_chain_has_indexed_or_exotic(rt: &Runtime, obj_ref: GcRef) -> bool {
 /// (which could intercept `HasProperty` for keys never yet interned).
 #[inline]
 fn proto_chain_has_proxy_or_host(rt: &Runtime, obj_ref: GcRef) -> bool {
-    let mut cur = rt.heap.get_object(obj_ref).proto;
+    let mut cur = rt.heap.get_object(obj_ref).proto();
     let mut hops = 0usize;
     while let Some(r) = cur {
         if hops > 512 {
@@ -1604,7 +1641,7 @@ fn proto_chain_has_proxy_or_host(rt: &Runtime, obj_ref: GcRef) -> bool {
         if matches!(o.kind, ObjectKind::Proxy(_) | ObjectKind::HostObject(_)) {
             return true;
         }
-        cur = o.proto;
+        cur = o.proto();
     }
     false
 }

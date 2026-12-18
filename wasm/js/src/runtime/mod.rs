@@ -31,7 +31,7 @@ use crate::value::{
     parse_array_index_str, string_to_number, to_int32, to_uint32,
 };
 
-const MAX_CALL_DEPTH: usize = 128;
+pub const MAX_CALL_DEPTH: u32 = 128;
 pub(super) const MAX_MICROTASKS_PER_TURN: usize = 100_000;
 pub const MAX_ITER_ELEMS: usize = 1_000_000;
 
@@ -48,12 +48,15 @@ pub type DirectEvalCompilerFn =
 #[derive(Clone, Copy, Debug)]
 pub struct CompiledFuncMeta {
     pub table_slot: u32,
+    pub fast_table_slot: u32,
+    pub fast_arity: u8,
     pub arity: u32,
     pub is_arrow: bool,
     pub is_constructor: bool,
     pub is_strict: bool,
     pub is_generator: bool,
     pub is_async: bool,
+    pub has_direct_eval: bool,
     pub name_sym: SymId,
     pub name_str: GcRef,
 }
@@ -141,6 +144,134 @@ impl PropIc {
     }
 }
 
+/// Single 16-byte entry in a 4-way inline property cache read directly by
+/// compiled JS-to-WASM property GET/SET fast paths and `$__ic_{get,set}_poly`.
+///
+/// `slot_kind` encodes `(kind << 16) | slot`:
+/// - `FAST_IC_KIND_OWN_DATA` (`0`): own non-accessor data property on
+///   `ObjectKind::Ordinary` receiver matching `shape` (for SET, also `!is_proto`).
+/// - `FAST_IC_KIND_PROTO_DATA` (`1`): inherited non-accessor data property on
+///   `GcRef(holder_ref)` at `holder.slots[slot]` when `ic.proto_epoch == rt.proto_epoch`,
+///   `obj.kind_tag <= OBJ_KIND_MAX_PROTO_CACHEABLE`, `obj.shape == shape`, and
+///   `obj.proto_raw == proto_ref`.
+/// - `FAST_IC_KIND_PROTO_GETTER` (`2`): inherited compiled JS getter function
+///   `GcRef(holder_ref)` with the same receiver/prototype/epoch guard.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FastIcEntry {
+    pub shape: u32,
+    pub proto_ref: u32,
+    pub holder_ref: u32,
+    pub slot_kind: u32,
+}
+
+impl Default for FastIcEntry {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            shape: PROP_IC_EMPTY_SHAPE,
+            proto_ref: PROP_IC_NO_PROTO,
+            holder_ref: PROP_IC_NO_HOLDER,
+            slot_kind: 0,
+        }
+    }
+}
+
+/// Fixed-address 72-byte 4-way inline property cache site indexed directly
+/// from compiled JS-to-WASM code (allocated once per script, never resized).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FastIc {
+    pub entries: [FastIcEntry; 4],
+    pub proto_epoch: u32,
+    pub next_evict: u32,
+}
+
+impl Default for FastIc {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            entries: [FastIcEntry::default(); 4],
+            proto_epoch: 0,
+            next_evict: 0,
+        }
+    }
+}
+
+impl FastIc {
+    #[inline]
+    pub fn insert_own(&mut self, shape: u32, slot: u32) {
+        if slot > u16::MAX as u32 || (shape & crate::gc::FAST_IC_SHAPE_PROTO_BIT) != 0 {
+            return;
+        }
+        let entry = FastIcEntry {
+            shape,
+            proto_ref: PROP_IC_NO_PROTO,
+            holder_ref: PROP_IC_NO_HOLDER,
+            slot_kind: slot,
+        };
+        for e in &mut self.entries {
+            if e.shape == shape {
+                *e = entry;
+                return;
+            }
+        }
+        for e in &mut self.entries {
+            if e.shape == PROP_IC_EMPTY_SHAPE {
+                *e = entry;
+                return;
+            }
+        }
+        let idx = (self.next_evict & 3) as usize;
+        self.entries[idx] = entry;
+        self.next_evict = self.next_evict.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn insert_proto(
+        &mut self,
+        epoch: u32,
+        shape: u32,
+        proto_ref: u32,
+        holder_ref: u32,
+        slot_kind: u32,
+    ) {
+        if (shape & crate::gc::FAST_IC_SHAPE_PROTO_BIT) != 0 {
+            return;
+        }
+        if self.proto_epoch != epoch {
+            for e in &mut self.entries {
+                if (e.shape & crate::gc::FAST_IC_SHAPE_PROTO_BIT) != 0 {
+                    *e = FastIcEntry::default();
+                }
+            }
+            self.proto_epoch = epoch;
+        }
+        let tagged_shape = shape | crate::gc::FAST_IC_SHAPE_PROTO_BIT;
+        let entry = FastIcEntry {
+            shape: tagged_shape,
+            proto_ref,
+            holder_ref,
+            slot_kind,
+        };
+        for e in &mut self.entries {
+            if e.shape == tagged_shape && e.proto_ref == proto_ref {
+                *e = entry;
+                return;
+            }
+        }
+        for e in &mut self.entries {
+            if e.shape == PROP_IC_EMPTY_SHAPE {
+                *e = entry;
+                return;
+            }
+        }
+        let idx = (self.next_evict & 3) as usize;
+        self.entries[idx] = entry;
+        self.next_evict = self.next_evict.wrapping_add(1);
+    }
+}
+
 /// Active dynamically compiled JS-to-WASM script registered in this realm.
 #[derive(Clone, Debug)]
 pub struct CompiledScript {
@@ -154,6 +285,9 @@ pub struct CompiledScript {
     pub const_shapes: Vec<crate::value::ShapeId>,
     /// Per-site 4-way polymorphic property inline caches.
     pub prop_ics: Vec<PropIc>,
+    /// Fixed-address per-site 4-way fast-path ICs indexed directly from
+    /// compiled JS-to-WASM code (allocated once per script, never resized).
+    pub fast_ics: Vec<FastIc>,
     /// Per-script GC-rooted BigInt literal pool (released automatically on unload).
     pub const_bigints: Vec<GcRef>,
     /// Per-script GC-rooted tagged template literal sites (cached frozen objects).
@@ -326,6 +460,7 @@ pub struct Intrinsics {
     pub regexp_string_iterator_proto: GcRef,
     pub array_proto_values: GcRef,
     pub eval_fn: GcRef,
+    pub math_obj: GcRef,
     pub shadow_realm_proto: GcRef,
     pub wasm_compile_error_proto: GcRef,
     pub wasm_link_error_proto: GcRef,
@@ -414,6 +549,7 @@ impl Intrinsics {
             self.regexp_string_iterator_proto,
             self.array_proto_values,
             self.eval_fn,
+            self.math_obj,
             self.shadow_realm_proto,
             self.wasm_compile_error_proto,
             self.wasm_link_error_proto,
@@ -454,13 +590,44 @@ pub struct Runtime {
     /// Kept at offset 0 (`sp` +0, `cap` +4, `ptr` +8) so compiled JS-to-WASM
     /// functions inline shadow-stack frame bumps and pops directly off `P_RT`.
     pub shadow: ShadowStack,
+    /// Raw `wasm32` pointer to `self.script_ic_ptrs.as_ptr()` at offset 12
+    /// (`RT_OFF_IC_TABLE_PTR`), allowing compiled JS prologues to load their
+    /// script's `mono_ics` base address in two instructions.
+    pub fast_ic_ptrs: u32,
+    /// Non-zero while `globalThis.Math` and all intrinsic `Math.*` methods
+    /// remain unmutated (offset 16 = `RT_OFF_FAST_MATH_VALID` on `wasm32`).
+    pub fast_math_valid: u32,
+    /// Active JS call nesting depth (offset 20 = `RT_OFF_CALL_DEPTH` on `wasm32`).
+    pub call_depth: u32,
+    /// Non-zero whenever any dynamic script is awaiting Tier-2 promotion OR a
+    /// constructor `new.target` frame is active (offset 24 = `RT_OFF_FAST_CALL_DISABLED`).
+    pub fast_call_disabled: u32,
+    /// Global object reference (offset 28 = `RT_OFF_GLOBAL_OBJ` on `wasm32`).
+    pub global_obj: GcRef,
+    /// Monotonic epoch bumped on prototype mutations, `setPrototypeOf`, and GC
+    /// sweeps to invalidate prototype-chain and shape-transition property ICs
+    /// (offset 32 = `RT_OFF_PROTO_EPOCH` on `wasm32`).
+    pub proto_epoch: u32,
+    /// Holds `intrinsics.array_proto.0` while `Array.prototype` & `Object.prototype`
+    /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 36 = `RT_OFF_FAST_ARRAY_PROTO`).
+    pub fast_array_proto: u32,
+    /// Non-zero while `String.prototype` & `Object.prototype` remain unmutated
+    /// (offset 40 = `RT_OFF_FAST_STRING_VALID` on `wasm32`).
+    pub fast_string_valid: u32,
+    /// Alignment pad keeping `heap` 8-byte aligned at offset 48 on `wasm32`.
+    _hdr_pad: u32,
+    /// Kept at offset 48 (`RT_OFF_OBJECTS_PTR` = 48, `RT_OFF_ENVS_PTR` = 80,
+    /// `RT_OFF_STRINGS_PTR` = 112) so inline property ICs, array ops, `JsEnv`,
+    /// `String`, and `call_indirect` fast paths index GC arenas directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
     pub interner: Interner,
     pub intrinsics: Intrinsics,
-    pub global_obj: GcRef,
     pub pending_exception: JsValue,
-    pub call_depth: usize,
+    /// Permanently cleared if `intrinsics.math_obj` or main `globalThis.Math`
+    /// is ever mutated, so temporary `vm.runInContext` global swaps know whether
+    /// `fast_math_valid` is still safe to re-enable on exit.
+    pub math_intact: bool,
     pub next_symbol_id: u32,
     pub symbol_descriptions: Vec<Option<String>>,
     /// Global symbol registry (`Symbol.for` / `Symbol.keyFor`).
@@ -481,6 +648,9 @@ pub struct Runtime {
     pub direct_eval_compiler: Option<DirectEvalCompilerFn>,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
     pub scripts: Vec<Option<CompiledScript>>,
+    /// Parallel `wasm32` pointer table (`script_id -> script.mono_ics.as_ptr() as u32`)
+    /// mirrored into `Runtime::fast_ic_ptrs` for inline compiled JS IC prologues.
+    pub script_ic_ptrs: Vec<u32>,
     /// Number of currently loaded dynamic user scripts eligible for Tier-1 -> Cranelift Tier-2 promotion.
     pub unoptimized_scripts: u32,
     /// Low-overhead sampling counter for intra-script tier-up accounting.
@@ -520,9 +690,6 @@ pub struct Runtime {
     gc_inhibit: u32,
     /// Monotonic counter allocating unique ES2022 class private brand IDs.
     pub next_private_brand: u32,
-    /// Monotonic epoch bumped on prototype mutations, `setPrototypeOf`, and GC
-    /// sweeps to invalidate prototype-chain and shape-transition property ICs.
-    pub proto_epoch: u32,
     /// ECMA-262 `[[KeptAlive]]` weak-ref targets kept strongly alive for the current turn.
     pub kept_objects: Vec<WeakKey>,
     /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
@@ -592,6 +759,29 @@ impl Drop for Runtime {
 
 const _: () = {
     assert!(std::mem::offset_of!(Runtime, shadow) == 0);
+};
+
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(Runtime, fast_ic_ptrs) == crate::gc::RT_OFF_IC_TABLE_PTR as usize);
+    assert!(offset_of!(Runtime, fast_math_valid) == crate::gc::RT_OFF_FAST_MATH_VALID as usize);
+    assert!(offset_of!(Runtime, call_depth) == crate::gc::RT_OFF_CALL_DEPTH as usize);
+    assert!(
+        offset_of!(Runtime, fast_call_disabled) == crate::gc::RT_OFF_FAST_CALL_DISABLED as usize
+    );
+    assert!(offset_of!(Runtime, global_obj) == crate::gc::RT_OFF_GLOBAL_OBJ as usize);
+    assert!(offset_of!(Runtime, proto_epoch) == crate::gc::RT_OFF_PROTO_EPOCH as usize);
+    assert!(offset_of!(Runtime, fast_array_proto) == crate::gc::RT_OFF_FAST_ARRAY_PROTO as usize);
+    assert!(offset_of!(Runtime, fast_string_valid) == crate::gc::RT_OFF_FAST_STRING_VALID as usize);
+    assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
+    assert!(std::mem::size_of::<FastIcEntry>() == crate::gc::FAST_IC_ENTRY_STRIDE as usize);
+    assert!(std::mem::size_of::<FastIc>() == crate::gc::FAST_IC_STRIDE as usize);
+    assert!(offset_of!(FastIcEntry, shape) == crate::gc::FAST_IC_OFF_SHAPE as usize);
+    assert!(offset_of!(FastIcEntry, proto_ref) == crate::gc::FAST_IC_OFF_PROTO_REF as usize);
+    assert!(offset_of!(FastIcEntry, holder_ref) == crate::gc::FAST_IC_OFF_HOLDER_REF as usize);
+    assert!(offset_of!(FastIcEntry, slot_kind) == crate::gc::FAST_IC_OFF_SLOT_KIND as usize);
+    assert!(offset_of!(FastIc, proto_epoch) == crate::gc::FAST_IC_OFF_PROTO_EPOCH as usize);
 };
 
 /// RAII guard that restores `Runtime::shadow` to its entry stack pointer on drop,
@@ -886,6 +1076,7 @@ impl Runtime {
             regexp_string_iterator_proto,
             array_proto_values: object_proto,
             eval_fn: object_proto,
+            math_obj: object_proto,
             shadow_realm_proto,
             wasm_compile_error_proto,
             wasm_link_error_proto,
@@ -924,14 +1115,22 @@ impl Runtime {
         }
 
         let mut rt = Self {
+            shadow,
+            fast_ic_ptrs: 0,
+            fast_math_valid: 0,
+            call_depth: 0,
+            fast_call_disabled: 0,
+            global_obj,
+            proto_epoch: 1,
+            fast_array_proto: crate::gc::FAST_BUILTIN_INVALID,
+            fast_string_valid: 0,
+            _hdr_pad: 0,
             heap,
             shapes,
             interner,
-            shadow,
             intrinsics,
-            global_obj,
             pending_exception: JsValue::UNDEFINED,
-            call_depth: 0,
+            math_intact: false,
             next_symbol_id: FIRST_USER_SYMBOL_ID,
             symbol_descriptions,
             symbol_registry: HashMap::default(),
@@ -943,6 +1142,7 @@ impl Runtime {
             eval_compiler: None,
             direct_eval_compiler: None,
             scripts: Vec::new(),
+            script_ic_ptrs: Vec::new(),
             unoptimized_scripts: 0,
             tier_up_sample: 0,
             active_scripts: Vec::new(),
@@ -961,7 +1161,6 @@ impl Runtime {
             reentrant_shadow_realms: Vec::new(),
             gc_inhibit: 0,
             next_private_brand: 1,
-            proto_epoch: 1,
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
             wasm_externrefs: Vec::new(),
@@ -1621,6 +1820,51 @@ impl Runtime {
         freed
     }
 
+    /// Installs `script` at `script_id` and updates `script_ic_ptrs` /
+    /// `fast_ic_ptrs` so inline compiled JS property ICs resolve its `fast_ics`.
+    pub fn register_script(&mut self, script_id: u32, script: CompiledScript) {
+        let idx = script_id as usize;
+        if self.scripts.len() <= idx {
+            self.scripts.resize(idx + 1, None);
+        }
+        if self.script_ic_ptrs.len() <= idx {
+            self.script_ic_ptrs.resize(idx + 1, 0);
+        }
+        let ic_ptr = if script.fast_ics.is_empty() {
+            0
+        } else {
+            script.fast_ics.as_ptr() as usize as u32
+        };
+        self.scripts[idx] = Some(script);
+        self.script_ic_ptrs[idx] = ic_ptr;
+        self.fast_ic_ptrs = self.script_ic_ptrs.as_ptr() as usize as u32;
+    }
+
+    /// Clears `script_id` from `scripts` and zeroes its `script_ic_ptrs` entry.
+    pub fn unregister_script(&mut self, script_id: u32) -> Option<CompiledScript> {
+        let idx = script_id as usize;
+        if idx < self.script_ic_ptrs.len() {
+            self.script_ic_ptrs[idx] = 0;
+        }
+        self.scripts.get_mut(idx).and_then(Option::take)
+    }
+
+    /// Registers one dynamic script awaiting Tier-2 Cranelift promotion.
+    #[inline]
+    pub fn inc_unoptimized_scripts(&mut self) {
+        self.unoptimized_scripts = self.unoptimized_scripts.saturating_add(1);
+        self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
+    }
+
+    /// Marks one dynamic script as promoted or unloaded.
+    #[inline]
+    pub fn dec_unoptimized_scripts(&mut self) {
+        if self.unoptimized_scripts > 0 {
+            self.unoptimized_scripts -= 1;
+            self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
+        }
+    }
+
     /// Unloads dynamically compiled script modules that are neither on the active
     /// call stack nor referenced by any live compiled JS closure.
     pub fn unload_dead_scripts(&mut self) {
@@ -1633,17 +1877,24 @@ impl Runtime {
         live_ids.sort_unstable();
         live_ids.dedup();
 
+        let mut unloaded_unopt = 0u32;
         for (idx, slot) in self.scripts.iter_mut().enumerate() {
             let sid = idx as u32;
             if let Some(script) = slot
                 && live_ids.binary_search(&sid).is_err()
             {
                 if script.hotness < script.tier_up_threshold {
-                    self.unoptimized_scripts = self.unoptimized_scripts.saturating_sub(1);
+                    unloaded_unopt = unloaded_unopt.saturating_add(1);
                 }
                 let _ = host_module_unload(script.mod_id);
                 *slot = None;
+                if idx < self.script_ic_ptrs.len() {
+                    self.script_ic_ptrs[idx] = 0;
+                }
             }
+        }
+        for _ in 0..unloaded_unopt {
+            self.dec_unoptimized_scripts();
         }
     }
 
@@ -1677,14 +1928,34 @@ impl Runtime {
         }
     }
 
+    /// Clears `fast_math_valid` whenever `Math` or `globalThis.Math` (or their
+    /// prototype chain) is mutated, deleted, or redefined.
+    #[inline]
+    pub fn note_obj_mutated(&mut self, obj_ref: GcRef, key: Option<SymId>) {
+        if self.math_intact
+            && (obj_ref == self.intrinsics.math_obj
+                || (obj_ref == self.global_obj && key.is_none_or(|k| k == crate::intern::SYM_MATH)))
+        {
+            self.fast_math_valid = 0;
+            self.math_intact = false;
+        }
+        if obj_ref == self.intrinsics.array_proto || obj_ref == self.intrinsics.object_proto {
+            self.fast_array_proto = crate::gc::FAST_BUILTIN_INVALID;
+        }
+        if obj_ref == self.intrinsics.string_proto || obj_ref == self.intrinsics.object_proto {
+            self.fast_string_valid = 0;
+        }
+    }
+
     /// Updates `obj_ref`'s prototype pointer, marks `proto` as a prototype, and
     /// bumps `proto_epoch` so cached prototype ICs never observe stale chains.
     #[inline]
     pub fn set_object_proto(&mut self, obj_ref: GcRef, proto: Option<GcRef>) {
+        self.note_obj_mutated(obj_ref, None);
         if let Some(p) = proto {
             self.heap.get_object_mut(p).is_proto = true;
         }
-        self.heap.get_object_mut(obj_ref).proto = proto;
+        self.heap.get_object_mut(obj_ref).set_proto_raw(proto);
         self.bump_proto_epoch();
     }
 
@@ -1716,12 +1987,8 @@ impl Runtime {
         } else {
             self.maybe_gc();
         }
-        self.heap.alloc_env(JsEnv {
-            parent,
-            slots: vec![JsValue::EMPTY; count],
-            names: Vec::new(),
-            is_var_env: false,
-        })
+        self.heap
+            .alloc_env(JsEnv::new(parent, vec![JsValue::EMPTY; count]))
     }
 
     pub fn alloc_native_fn(
@@ -1780,20 +2047,37 @@ impl Runtime {
         };
         let len_val = JsValue::from_number(f64::from(meta.arity));
         let name_val = JsValue::from_string(meta.name_str);
+        let mut flags = 0u8;
+        if meta.is_strict {
+            flags |= crate::gc::CompiledFnData::FLAG_STRICT;
+        }
+        if meta.is_arrow {
+            flags |= crate::gc::CompiledFnData::FLAG_ARROW;
+        }
+        if meta.is_generator {
+            flags |= crate::gc::CompiledFnData::FLAG_GENERATOR;
+        }
+        if meta.is_async {
+            flags |= crate::gc::CompiledFnData::FLAG_ASYNC;
+        }
+        if meta.is_constructor && !meta.is_generator && !meta.is_async {
+            flags |= crate::gc::CompiledFnData::FLAG_CONSTRUCTOR;
+        }
+        if meta.has_direct_eval {
+            flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
+        }
         let mut fn_obj = JsObject::new_function(
             Some(fn_proto),
-            JsFunction::Compiled {
+            JsFunction::Compiled(crate::gc::CompiledFnData {
                 script_id,
                 table_slot: meta.table_slot,
-                arity: meta.arity,
-                env,
-                is_arrow: meta.is_arrow,
-                is_constructor: meta.is_constructor && !meta.is_generator && !meta.is_async,
-                is_strict: meta.is_strict,
-                is_generator: meta.is_generator,
-                is_async: meta.is_async,
+                env_raw: env.map_or(u32::MAX, |r| r.0),
+                fast_table_slot: meta.fast_table_slot,
+                arity: meta.arity.min(u32::from(u16::MAX)) as u16,
+                fast_arity: meta.fast_arity,
+                flags,
                 name: meta.name_sym,
-            },
+            }),
         );
         if meta.is_generator {
             let gen_proto_base = if meta.is_async {
@@ -1852,12 +2136,15 @@ impl Runtime {
         let name_str = self.heap.alloc_string(name.to_owned());
         let meta = CompiledFuncMeta {
             table_slot,
+            fast_table_slot: u32::MAX,
+            fast_arity: 0xFF,
             arity,
             is_arrow,
             is_constructor,
             is_strict,
             is_generator,
             is_async,
+            has_direct_eval: false,
             name_sym,
             name_str,
         };
@@ -1963,8 +2250,8 @@ impl Runtime {
             return false;
         };
         match &self.heap.get_object(r).kind {
-            ObjectKind::Function(JsFunction::Compiled { is_constructor, .. })
-            | ObjectKind::Function(JsFunction::Native { is_constructor, .. })
+            ObjectKind::Function(JsFunction::Compiled(cf)) => cf.is_constructor(),
+            ObjectKind::Function(JsFunction::Native { is_constructor, .. })
             | ObjectKind::Function(JsFunction::HostExt { is_constructor, .. }) => *is_constructor,
             ObjectKind::Function(JsFunction::Bound(b)) => {
                 self.is_constructor(JsValue::from_object(b.target))
@@ -2398,17 +2685,14 @@ impl Runtime {
         if let (Some(ls_ref), Some(ri)) = (lhs.as_string_ref(), rhs.as_int()) {
             let mut buf = [0u8; 24];
             let num_s = fmt_i64_stack(ri, &mut buf);
-            let out = self
-                .heap
-                .get_string(ls_ref)
-                .concat(&crate::js_string::JsString::Ascii(num_s.to_owned()));
+            let out = self.heap.get_string(ls_ref).concat_ascii_str(num_s);
             return Ok(self.alloc_string(out));
         }
         if let (Some(li), Some(rs_ref)) = (lhs.as_int(), rhs.as_string_ref()) {
             let mut buf = [0u8; 24];
             let num_s = fmt_i64_stack(li, &mut buf);
-            let out = crate::js_string::JsString::Ascii(num_s.to_owned())
-                .concat(self.heap.get_string(rs_ref));
+            let out =
+                crate::js_string::JsString::prepend_ascii_str(num_s, self.heap.get_string(rs_ref));
             return Ok(self.alloc_string(out));
         }
         let saved_sp = self.shadow.sp();
@@ -2846,18 +3130,16 @@ impl Runtime {
                 combined.extend_from_slice(args);
                 self.call_value(JsValue::from_object(b.target), b.bound_this, &combined)
             }
-            JsFunction::Compiled {
-                script_id,
-                table_slot,
-                env,
-                is_arrow,
-                is_strict,
-                is_generator,
-                is_async,
-                ..
-            } => {
-                let effective_this = if !is_strict && this_arg.is_nullish() {
-                    JsValue::from_object(self.global_obj)
+            JsFunction::Compiled(cf) => {
+                let script_id = cf.script_id;
+                let table_slot = cf.table_slot;
+                let env = cf.env();
+                let is_arrow = cf.is_arrow();
+                let is_strict = cf.is_strict();
+                let is_generator = cf.is_generator();
+                let is_async = cf.is_async();
+                let effective_this = if !is_strict && !is_arrow && !this_arg.is_object() {
+                    self.bind_sloppy_this(this_arg)
                 } else {
                     this_arg
                 };
@@ -2988,7 +3270,7 @@ impl Runtime {
                         }
                     }
                 } else {
-                    if !is_strict && this_arg.is_nullish() {
+                    if !is_strict && !is_arrow && !this_arg.is_object() {
                         self.shadow.set(this_slot, effective_this);
                     }
                     self.invoke_compiled_rooted(
@@ -3333,10 +3615,12 @@ impl Runtime {
                     let pushed_nt = new_target.to_bits() != callee.to_bits();
                     if pushed_nt {
                         self.new_target_stack.push(new_target);
+                        self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
                     }
                     let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
                     if pushed_nt {
                         self.new_target_stack.pop();
+                        self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
                     }
                     // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`),
                     // propagating any abrupt completion from reading `newTarget.prototype`.
@@ -3376,8 +3660,10 @@ impl Runtime {
                 } else if let Some(&cb) = self.host_fns.get(fn_id.0 as usize) {
                     let custom_nt = new_target.to_bits() != callee.to_bits();
                     self.new_target_stack.push(new_target);
+                    self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
                     let res = cb(self, JsValue::UNDEFINED, args, true);
                     self.new_target_stack.pop();
+                    self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
                     if let Ok(v) = res {
                         if custom_nt && let Some(obj_ref) = v.as_object_ref() {
                             if self.shadow.push(v).is_none() {
@@ -3417,18 +3703,12 @@ impl Runtime {
                 };
                 self.construct_value_with_new_target(target_val, &combined, next_nt)
             }
-            JsFunction::Compiled {
-                script_id,
-                table_slot,
-                env,
-                is_constructor,
-                ..
-            } => self.construct_compiled(
+            JsFunction::Compiled(cf) => self.construct_compiled(
                 new_target,
-                script_id,
-                table_slot,
-                env,
-                is_constructor,
+                cf.script_id,
+                cf.table_slot,
+                cf.env(),
+                cf.is_constructor(),
                 args,
             ),
             JsFunction::PromiseResolve { .. }
@@ -3502,6 +3782,7 @@ impl Runtime {
             }
         }
         self.new_target_stack.push(callee);
+        self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
         let ret = self.invoke_compiled_rooted(
             script_id,
             table_slot,
@@ -3511,6 +3792,7 @@ impl Runtime {
             env,
         );
         self.new_target_stack.pop();
+        self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
         let final_this = self.shadow.get(inst_slot);
         self.shadow.pop_to(saved_sp);
         match ret {
@@ -3874,7 +4156,7 @@ impl Runtime {
             return;
         }
         let weight = if is_cross_entry {
-            if script.funcs.len() <= 8 && script.wasm_bytes <= 32 * 1024 {
+            if script.funcs.len() <= 8 && script.wasm_bytes <= 64 * 1024 {
                 65_536
             } else {
                 256
@@ -3886,7 +4168,7 @@ impl Runtime {
         if script.hotness >= script.tier_up_threshold {
             script.hotness = u32::MAX;
             let mod_id = script.mod_id;
-            self.unoptimized_scripts = self.unoptimized_scripts.saturating_sub(1);
+            self.dec_unoptimized_scripts();
             let _ = crate::host::host_module_optimize(mod_id);
         }
     }
@@ -3948,6 +4230,224 @@ impl Runtime {
         }
     }
 
+    /// Boxes a non-nullish primitive value into its wrapper object (`ToObject`),
+    /// returning `val` unchanged if it is already an object.
+    pub fn box_primitive_object(&mut self, val: JsValue) -> JsValue {
+        if val.is_object() {
+            return val;
+        }
+        let proto = if val.is_number() {
+            self.intrinsics.number_proto
+        } else if val.is_string() {
+            self.intrinsics.string_proto
+        } else if val.is_bool() {
+            self.intrinsics.boolean_proto
+        } else if val.is_symbol() {
+            self.intrinsics.symbol_proto
+        } else if val.is_bigint() {
+            self.intrinsics.bigint_proto
+        } else {
+            self.intrinsics.object_proto
+        };
+        let mut boxed = JsObject::new_ordinary(Some(proto));
+        boxed.kind = ObjectKind::BoxedPrimitive(val);
+        let obj_ref = self.heap.alloc_object(boxed);
+        if let Some(s_ref) = val.as_string_ref() {
+            let u16_len = self.heap.get_string(s_ref).utf16_len();
+            self.define_own_data_property(
+                obj_ref,
+                SYM_LENGTH,
+                JsValue::from_number(u16_len as f64),
+                PropertyAttrs::CONST_HIDDEN,
+            );
+        }
+        JsValue::from_object(obj_ref)
+    }
+
+    /// ECMA-262 `OrdinaryCallBindThis` step 6 for non-strict, non-arrow functions
+    /// when `this_arg` is not already an object: maps nullish to `global_obj` and
+    /// boxes primitives via `ToObject`.
+    #[inline]
+    fn bind_sloppy_this(&mut self, this_arg: JsValue) -> JsValue {
+        if this_arg.is_nullish() {
+            JsValue::from_object(self.global_obj)
+        } else {
+            self.box_primitive_object(this_arg)
+        }
+    }
+
+    /// Runs a dense-array callback loop (`map`/`filter`) with a single pre-rooted
+    /// `ShadowStack` frame and hoisted `call_depth`/`new_target_stack`/`active_scripts`
+    /// bookkeeping when `cb` is a compiled synchronous JS function and `arr_ref`
+    /// is a plain dense `Array`. Returns `Ok(true)` if handled on the fast path,
+    /// `Ok(false)` to fall back to generic iteration.
+    pub fn try_dense_array_compiled_loop(
+        &mut self,
+        arr_ref: GcRef,
+        len: usize,
+        cb: JsValue,
+        cb_this: JsValue,
+        mut on_result: impl FnMut(&mut Self, usize, JsValue, JsValue),
+    ) -> JsResult<bool> {
+        let Some(cb_ref) = cb.as_object_ref() else {
+            return Ok(false);
+        };
+        let ObjectKind::Function(JsFunction::Compiled(cf)) = self.heap.get_object(cb_ref).kind
+        else {
+            return Ok(false);
+        };
+        if cf.is_generator() || cf.is_async() {
+            return Ok(false);
+        }
+        // Sloppy non-arrow callbacks with a non-nullish primitive `thisArg` must
+        // receive a fresh `ToObject(thisArg)` wrapper on each iteration.
+        if !cf.is_strict() && !cf.is_arrow() && !cb_this.is_object() && !cb_this.is_nullish() {
+            return Ok(false);
+        }
+        {
+            let o = self.heap.get_object(arr_ref);
+            if !matches!(o.kind, ObjectKind::Array(_))
+                || o.shape != crate::gc::ShapeTable::EMPTY
+                || o.proto_raw != self.fast_array_proto
+            {
+                return Ok(false);
+            }
+        }
+        if self.call_depth >= MAX_CALL_DEPTH {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let saved_sp = self.shadow.sp();
+        let eff_this = if !cf.is_strict() && !cf.is_arrow() && !cb_this.is_object() {
+            self.bind_sloppy_this(cb_this)
+        } else {
+            cb_this
+        };
+        let arr_val = JsValue::from_object(arr_ref);
+        let Some(this_slot) = self.shadow.push(eff_this) else {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        };
+        let Some(arg0_slot) = self.shadow.push(JsValue::UNDEFINED) else {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        };
+        let Some(arg1_slot) = self.shadow.push(JsValue::UNDEFINED) else {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        };
+        let Some(_arg2_slot) = self.shadow.push(arr_val) else {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        };
+        let Some(ret_slot) = self.shadow.push(JsValue::UNDEFINED) else {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        };
+        if self.shadow.push(cb).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        if let Some(env_ref) = cf.env()
+            && self.shadow.push(JsValue::from_env(env_ref)).is_none()
+        {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+
+        let pushed_nt = !cf.is_arrow();
+        if pushed_nt {
+            self.new_target_stack.push(JsValue::UNDEFINED);
+        }
+        self.active_scripts.push(cf.script_id);
+        self.call_depth += 1;
+        let env_raw = cf.env_raw;
+        let script_id = cf.script_id;
+        let table_slot = cf.table_slot;
+        let mut status = 0i32;
+
+        for i in 0..len {
+            if self.is_exiting() {
+                self.pending_exception = JsValue::UNDEFINED;
+                status = 1;
+                break;
+            }
+            // Fast dense read; if array mutated to sparse/exotic/shrunk, use generic lookup.
+            let item_opt = {
+                let o = self.heap.get_object(arr_ref);
+                if o.shape == crate::gc::ShapeTable::EMPTY
+                    && o.proto_raw == self.fast_array_proto
+                    && let ObjectKind::Array(elems) = &o.kind
+                {
+                    if i < elems.len() {
+                        let v = elems[i];
+                        if v.is_empty() { None } else { Some(Ok(v)) }
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(Err(()))
+                }
+            };
+            let item = match item_opt {
+                None => continue,
+                Some(Ok(v)) => v,
+                Some(Err(())) => {
+                    let key = self.interner.intern(&i.to_string());
+                    if !self.has_property_sym(arr_ref, key) {
+                        continue;
+                    }
+                    match self.get_property_sym(arr_val, key) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            status = 1;
+                            break;
+                        }
+                    }
+                }
+            };
+            if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
+                self.maybe_tier_up_script(script_id, false, 1);
+            }
+            self.shadow.set(arg0_slot, item);
+            self.shadow.set(arg1_slot, JsValue::from_i64(i as i64));
+            self.shadow.set(ret_slot, JsValue::UNDEFINED);
+            let rt_ptr = (self as *mut Runtime) as usize as u32;
+            // SAFETY: `rt_ptr` points to this dormant `Runtime`, `table_slot` is a
+            // validated compiled JS function, and all args/this/ret/cb/env are rooted.
+            status = unsafe {
+                call_compiled_js(
+                    table_slot,
+                    rt_ptr,
+                    ret_slot as u32,
+                    this_slot as u32,
+                    arg0_slot as u32,
+                    3,
+                    env_raw,
+                )
+            };
+            if status != 0 {
+                break;
+            }
+            let out_v = self.shadow.get(ret_slot);
+            on_result(self, i, item, out_v);
+        }
+
+        self.call_depth -= 1;
+        self.active_scripts.pop();
+        if pushed_nt {
+            self.new_target_stack.pop();
+        }
+        self.shadow.pop_to(saved_sp);
+        if status == 0 { Ok(true) } else { Err(JsThrow) }
+    }
+
     /// Direct zero-alloc fast path used by `js_rt_call` when the callee is a
     /// non-generator compiled JS function whose `callee`, `this`, and `args`
     /// already reside in the caller's rooted `ShadowStack` frame.
@@ -3988,8 +4488,9 @@ impl Runtime {
             }
         }
         let saved_sp = self.shadow.sp();
-        let eff_this_slot = if !is_strict && this_arg.is_nullish() {
-            let Some(s) = self.shadow.push(JsValue::from_object(self.global_obj)) else {
+        let eff_this_slot = if !is_strict && !is_arrow && !this_arg.is_object() {
+            let boxed_this = self.bind_sloppy_this(this_arg);
+            let Some(s) = self.shadow.push(boxed_this) else {
                 self.throw_range_error("Maximum call stack size exceeded");
                 return 1;
             };

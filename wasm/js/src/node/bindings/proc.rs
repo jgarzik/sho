@@ -26,7 +26,7 @@ fn encode_nul_string_array(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> 
         return Ok(out);
     };
     let elems: Vec<JsValue> = match &rt.heap.get_object(r).kind {
-        ObjectKind::Array(v) => v.clone(),
+        ObjectKind::Array(v) => v.to_vec(),
         _ => return Ok(out),
     };
     for e in elems {

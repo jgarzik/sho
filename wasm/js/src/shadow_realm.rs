@@ -282,7 +282,7 @@ fn is_syntax_error_val(rt: &Runtime, exc: JsValue) -> bool {
         if obj_ref == rt.intrinsics.syntax_error_proto {
             return true;
         }
-        cur = rt.heap.get_object(obj_ref).proto;
+        cur = rt.heap.get_object(obj_ref).proto();
     }
     false
 }

@@ -28,6 +28,7 @@ impl Runtime {
         val: JsValue,
         attrs: PropertyAttrs,
     ) {
+        self.note_obj_mutated(obj_ref, Some(key));
         let is_index = self
             .interner
             .try_get(key)
@@ -103,6 +104,7 @@ impl Runtime {
         setter: JsValue,
         attrs: PropertyAttrs,
     ) {
+        self.note_obj_mutated(obj_ref, Some(key));
         let is_index = self
             .interner
             .try_get(key)
@@ -465,7 +467,7 @@ impl Runtime {
             }
             let (prop_opt, proto) = {
                 let o = self.heap.get_object(obj_ref);
-                (o.lookup_prop(&self.shapes, key), o.proto)
+                (o.lookup_prop(&self.shapes, key), o.proto())
             };
             if let Some(prop) = prop_opt {
                 let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
@@ -484,7 +486,7 @@ impl Runtime {
                 return Ok(match self.prototype_for_value(receiver) {
                     Some(p) => {
                         if let Some(recv_ref) = receiver.as_object_ref() {
-                            match self.heap.get_object(recv_ref).proto {
+                            match self.heap.get_object(recv_ref).proto() {
                                 Some(rp) => JsValue::from_object(rp),
                                 None => JsValue::NULL,
                             }
@@ -761,6 +763,7 @@ impl Runtime {
                     return Ok(false);
                 }
                 if same_receiver {
+                    self.note_obj_mutated(obj_ref, Some(key));
                     let is_proto = self.heap.get_object(obj_ref).is_proto;
                     self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] = new_val;
                     if is_proto {
@@ -788,7 +791,7 @@ impl Runtime {
         }
 
         // Check prototype chain for inherited setters, Proxy traps, or non-writable data properties.
-        let mut cur = self.heap.get_object(obj_ref).proto;
+        let mut cur = self.heap.get_object(obj_ref).proto();
         let mut hops = 0usize;
         while let Some(proto_ref) = cur {
             if hops > 512 {
@@ -847,7 +850,7 @@ impl Runtime {
             }
             let (prop_opt, next_proto) = {
                 let o = self.heap.get_object(proto_ref);
-                (o.lookup_prop(&self.shapes, key), o.proto)
+                (o.lookup_prop(&self.shapes, key), o.proto())
             };
             if let Some(prop) = prop_opt {
                 let slot = self.heap.get_object(proto_ref).slots[prop.slot as usize];
@@ -956,6 +959,10 @@ impl Runtime {
                 }
                 return Ok(false);
             }
+            self.note_obj_mutated(recv_ref, Some(key));
+            if self.heap.get_object(recv_ref).is_proto {
+                self.bump_proto_epoch();
+            }
             self.heap.get_object_mut(recv_ref).slots[prop.slot as usize] = new_val;
             return Ok(true);
         }
@@ -980,10 +987,120 @@ impl Runtime {
         new_val: JsValue,
         strict: bool,
     ) -> JsResult<bool> {
-        let (extensible, frozen_elements) = {
+        let (extensible, frozen_elements, proto, needs_proto_check) = {
             let o = self.heap.get_object(obj_ref);
-            (o.extensible, o.frozen_elements)
+            let missing = match &o.kind {
+                ObjectKind::Array(elems) => idx >= elems.len() || elems[idx].is_empty(),
+                _ => false,
+            };
+            (
+                o.extensible,
+                o.frozen_elements,
+                o.proto(),
+                missing && o.proto_raw != self.fast_array_proto,
+            )
         };
+        if needs_proto_check {
+            let mut has_indexed_proto = false;
+            let mut scan = proto;
+            let mut hops = 0usize;
+            while let Some(p_ref) = scan {
+                hops += 1;
+                if hops > 256 {
+                    break;
+                }
+                let p = self.heap.get_object(p_ref);
+                if p.has_index_props
+                    || matches!(
+                        p.kind,
+                        ObjectKind::Proxy(_)
+                            | ObjectKind::HostObject(_)
+                            | ObjectKind::Array(_)
+                            | ObjectKind::BoxedPrimitive(_)
+                    )
+                {
+                    has_indexed_proto = true;
+                    break;
+                }
+                scan = p.proto();
+            }
+            if has_indexed_proto {
+                let key = self.interner.intern(&idx.to_string());
+                let recv = JsValue::from_object(obj_ref);
+                let mut cur = proto;
+                let mut steps = 0usize;
+                while let Some(p_ref) = cur {
+                    steps += 1;
+                    if steps > 256 {
+                        break;
+                    }
+                    if matches!(self.heap.get_object(p_ref).kind, ObjectKind::Proxy(_)) {
+                        let ok = crate::proxy::proxy_set(self, p_ref, key, new_val, recv)?;
+                        if !ok && strict {
+                            self.throw_type_error(&format!(
+                                "'set' on proxy: trap returned falsish for property '{idx}'"
+                            ));
+                            return Err(JsThrow);
+                        }
+                        return Ok(ok);
+                    }
+                    let (readonly_exotic, found, next_proto) = {
+                        let p = self.heap.get_object(p_ref);
+                        let readonly_exotic = match &p.kind {
+                            ObjectKind::Array(elems) => {
+                                p.frozen_elements && idx < elems.len() && !elems[idx].is_empty()
+                            }
+                            ObjectKind::BoxedPrimitive(v) => v
+                                .as_string_ref()
+                                .is_some_and(|sr| idx < self.heap.get_string(sr).utf16_len()),
+                            _ => false,
+                        };
+                        let found = p
+                            .lookup_prop(&self.shapes, key)
+                            .map(|prop| (prop.attrs, p.slots[prop.slot as usize]));
+                        (readonly_exotic, found, p.proto())
+                    };
+                    if readonly_exotic {
+                        if strict {
+                            self.throw_type_error(&format!(
+                                "Cannot assign to read only property '{idx}'"
+                            ));
+                            return Err(JsThrow);
+                        }
+                        return Ok(false);
+                    }
+                    if let Some((attrs, slot)) = found {
+                        if slot.as_accessor_ref().is_none() {
+                            if !attrs.writable() {
+                                if strict {
+                                    self.throw_type_error(&format!(
+                                        "Cannot assign to read only property '{idx}'"
+                                    ));
+                                    return Err(JsThrow);
+                                }
+                                return Ok(false);
+                            }
+                            break;
+                        }
+                        if let Some(acc_ref) = slot.as_accessor_ref() {
+                            let (_, setter) = self.heap.get_accessor(acc_ref);
+                            if setter.is_undefined() {
+                                if strict {
+                                    self.throw_type_error(&format!(
+                                        "Cannot set property '{idx}' which has only a getter"
+                                    ));
+                                    return Err(JsThrow);
+                                }
+                                return Ok(false);
+                            }
+                            self.call_value(setter, recv, &[new_val])?;
+                            return Ok(true);
+                        }
+                    }
+                    cur = next_proto;
+                }
+            }
+        }
         if frozen_elements {
             if strict {
                 self.throw_type_error(&format!(
@@ -1141,6 +1258,7 @@ impl Runtime {
             }
             return Ok(false);
         }
+        self.note_obj_mutated(obj_ref, Some(key));
         let is_proto = self.heap.get_object(obj_ref).is_proto;
         let obj = self.heap.get_object_mut(obj_ref);
         let deleted_slot = obj.to_dict_mode(&self.shapes).delete(key);
@@ -1205,7 +1323,7 @@ impl Runtime {
             if self.has_own_property(r, key) {
                 return true;
             }
-            cur = self.heap.get_object(r).proto;
+            cur = self.heap.get_object(r).proto();
         }
         false
     }
@@ -1448,7 +1566,7 @@ impl Runtime {
             self.throw_type_error("Function has non-object prototype in instanceof check");
             return Err(JsThrow);
         };
-        let mut cur = self.heap.get_object(lhs_ref).proto;
+        let mut cur = self.heap.get_object(lhs_ref).proto();
         let mut hops = 0usize;
         while let Some(p) = cur {
             if p == target_proto {
@@ -1458,7 +1576,7 @@ impl Runtime {
                 break;
             }
             hops += 1;
-            cur = self.heap.get_object(p).proto;
+            cur = self.heap.get_object(p).proto();
         }
         Ok(false)
     }
@@ -1506,7 +1624,7 @@ impl Runtime {
                 return false;
             }
             hops += 1;
-            cur = self.heap.get_object(p).proto;
+            cur = self.heap.get_object(p).proto();
         }
         false
     }
@@ -1522,7 +1640,7 @@ impl Runtime {
                 return true;
             }
             hops += 1;
-            cur = self.heap.get_object(p).proto;
+            cur = self.heap.get_object(p).proto();
         }
         false
     }
@@ -2528,6 +2646,10 @@ impl Runtime {
     // -----------------------------------------------------------------------
 
     pub fn define_global_lex(&mut self, name: SymId, val: JsValue, is_const: bool) {
+        if name == crate::intern::SYM_MATH {
+            self.fast_math_valid = 0;
+            self.math_intact = false;
+        }
         self.global_lex.insert(name, (val, is_const));
     }
 

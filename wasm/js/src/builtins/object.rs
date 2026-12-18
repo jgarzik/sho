@@ -465,7 +465,7 @@ pub(super) fn call_object_native(
             };
             let Some(mut cur) = arg(0)
                 .as_object_ref()
-                .and_then(|r| rt.heap.get_object(r).proto)
+                .and_then(|r| rt.heap.get_object(r).proto())
             else {
                 return Ok(JsValue::FALSE);
             };
@@ -473,7 +473,7 @@ pub(super) fn call_object_native(
                 if cur == target {
                     return Ok(JsValue::TRUE);
                 }
-                let Some(next) = rt.heap.get_object(cur).proto else {
+                let Some(next) = rt.heap.get_object(cur).proto() else {
                     break;
                 };
                 cur = next;
