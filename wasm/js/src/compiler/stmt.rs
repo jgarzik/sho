@@ -66,6 +66,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(self.l_cur_env);
                 self.body.local_set(saved_env);
 
+                let cse_mark = self.enter_loop_prop_cse(Some(test), None, body);
                 self.body.block_void(); // break target
                 self.wasm_depth += 1;
                 let break_depth = self.wasm_depth;
@@ -103,6 +104,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.wasm_depth -= 1;
                 self.body.end(); // break block
                 self.wasm_depth -= 1;
+                self.exit_prop_cse(cse_mark);
 
                 self.body.local_get(saved_env);
                 self.body.local_set(self.l_cur_env);
@@ -116,6 +118,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(self.l_cur_env);
                 self.body.local_set(saved_env);
 
+                let cse_mark = self.enter_loop_prop_cse(Some(test), None, body);
                 self.body.block_void();
                 self.wasm_depth += 1;
                 let break_depth = self.wasm_depth;
@@ -151,6 +154,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.wasm_depth -= 1;
                 self.body.end();
                 self.wasm_depth -= 1;
+                self.exit_prop_cse(cse_mark);
 
                 self.body.local_get(saved_env);
                 self.body.local_set(self.l_cur_env);
@@ -349,11 +353,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
 
-        for s in stmts {
-            self.compile_stmt(s)?;
-        }
+        let cse_mark = self.enter_block_prop_cse(stmts);
+        let res = (|| -> Result<(), String> {
+            for s in stmts {
+                self.compile_stmt(s)?;
+            }
+            Ok(())
+        })();
+        self.exit_prop_cse(cse_mark);
         self.pop_scope();
-        Ok(())
+        res
     }
 
     pub(super) fn compile_var_decl(
@@ -493,6 +502,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_cur_env);
         self.body.local_set(saved_loop_env);
 
+        let cse_mark = self.enter_loop_prop_cse(test, update, body);
         self.body.block_void();
         self.wasm_depth += 1;
         let break_depth = self.wasm_depth;
@@ -553,6 +563,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
         self.body.end();
         self.wasm_depth -= 1;
+        self.exit_prop_cse(cse_mark);
 
         self.body.local_get(saved_loop_env);
         self.body.local_set(self.l_cur_env);

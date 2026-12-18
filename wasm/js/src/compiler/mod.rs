@@ -18,6 +18,7 @@ mod fast_val;
 mod gen_cfg;
 mod num_analysis;
 mod pattern;
+mod prop_cse;
 mod stmt;
 
 pub use aot_meta::{DecodedProgramMeta, decode_program_meta, encode_program_meta};
@@ -39,7 +40,7 @@ use crate::parser::{parse_eval_program, parse_program};
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime, TemplateSiteEntry};
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_OBJECT, TAG_STRING,
-    TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE,
+    TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_TAG_BASE,
     V_UNDEFINED,
 };
 use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
@@ -1420,6 +1421,16 @@ impl<'a> ModuleCompiler<'a> {
         )
     }
 
+    fn import_fn_sig_ret(&mut self, name: &str, params: &[WasmType], results: &[WasmType]) -> u32 {
+        self.wasm.import_func(
+            name,
+            FuncSig {
+                params: params.to_vec(),
+                results: results.to_vec(),
+            },
+        )
+    }
+
     fn intern_portable_sym(&mut self, s: &JsString) -> u32 {
         if let Some(&idx) = self.const_syms_map.get(s) {
             return idx;
@@ -1448,6 +1459,22 @@ impl<'a> ModuleCompiler<'a> {
         } else {
             SymRef::Portable(self.intern_portable_sym(s))
         }
+    }
+
+    fn ensure_global_lex_cell(&mut self, sym: SymRef) -> Option<u32> {
+        if let (Some(rt), SymRef::Direct(sym_id)) = (self.rt.as_deref_mut(), sym) {
+            let idx = rt.ensure_global_lex_cell(crate::value::SymId(sym_id));
+            (idx < (1 << 24)).then_some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn lookup_global_lex_cell(&self, name: &str) -> Option<(SymRef, u32)> {
+        let rt = self.rt.as_deref()?;
+        let sym_id = rt.interner.lookup(name)?;
+        let idx = rt.lookup_global_lex_cell_idx(sym_id)?;
+        (idx < (1 << 24)).then_some((SymRef::Direct(sym_id.0), idx))
     }
 
     fn intern_str_const(&mut self, s: &str) -> u32 {
@@ -2259,8 +2286,12 @@ enum VarStorage {
         slot: u32,
         is_const: bool,
     },
-    /// Top-level script lexical binding (`Runtime::global_lex`).
-    GlobalLex { sym: SymRef, is_const: bool },
+    /// Top-level script lexical binding (`Runtime::global_lex_cells`).
+    GlobalLex {
+        sym: SymRef,
+        cell_idx: Option<u32>,
+        is_const: bool,
+    },
     /// Top-level script `var` / hoisted function on `globalThis`.
     GlobalVar { sym: SymRef },
     /// Live ES module import binding (`CompiledScript::import_cells[idx]`).
@@ -2403,10 +2434,14 @@ struct FuncCompiler<'a, 'b> {
     l_gen_num_slots: u32,
     l_ic_base: u32,
     used_prop_ic: bool,
+    /// Pool of reusable scratch WASM `i32` locals for address/shape CSE lowering.
+    free_i32_locals: Vec<u32>,
     /// Pool of reusable scratch WASM `i64` locals for register-based value lowering.
     free_i64_locals: Vec<u32>,
     /// Pool of reusable scratch WASM `f64` locals for unboxed FP expression lowering.
     free_f64_locals: Vec<u32>,
+    /// Active loop-invariant and basic-block property-shape/slot caches keyed by `var_local`.
+    prop_cse: HashMap<u32, prop_cse::CachedObjInfo>,
     /// Statically inferred unboxed numeric locals keyed by `VarDeclarator` AST pointer.
     unboxed_locals: HashMap<usize, num_analysis::LocalNumKind>,
 
@@ -2582,8 +2617,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_gen_num_slots,
             l_ic_base,
             used_prop_ic: false,
+            free_i32_locals: Vec::new(),
             free_i64_locals: Vec::new(),
             free_f64_locals: Vec::new(),
+            prop_cse: HashMap::default(),
             unboxed_locals: HashMap::default(),
             next_slot: 0,
             max_slots: 0,
@@ -2843,6 +2880,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.add_local(self.param_count, WasmType::I32)
     }
 
+    pub(super) fn alloc_i32_temp(&mut self) -> u32 {
+        if let Some(loc) = self.free_i32_locals.pop() {
+            loc
+        } else {
+            self.body.add_local(self.param_count, WasmType::I32)
+        }
+    }
+
+    pub(super) fn free_i32_temp(&mut self, loc: u32) {
+        self.free_i32_locals.push(loc);
+    }
+
     pub(super) fn alloc_i64_temp(&mut self) -> u32 {
         if let Some(loc) = self.free_i64_locals.pop() {
             loc
@@ -3051,12 +3100,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_store_empty(&mut self, rel_slot: u32) {
         self.body.local_get(self.l_faddr);
         self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_store(3, rel_slot * 8);
-    }
-
-    fn emit_store_null(&mut self, rel_slot: u32) {
-        self.body.local_get(self.l_faddr);
-        self.body.i64_const(V_NULL as i64);
         self.body.i64_store(3, rel_slot * 8);
     }
 
@@ -3828,24 +3871,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         self.body.if_void();
 
-        // 4. Load element and check `!= V_EMPTY` (non-hole).
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
-        self.body.local_get(self.l_tmp_i64_a);
-        self.body.i32_wrap_i64();
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.i64_load(3, 0);
-        self.body.local_tee(self.l_tmp_i64_b);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_ne();
-        self.body.if_void();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(self.l_tmp_i64_b);
-        self.body.i64_store(3, dst_slot * 8);
-        self.body.br(3);
-        self.body.end();
+        // 4. Load element (`ARRAY_ELEM_I32` 4-byte or `BOXED`/`F64` 8-byte + non-hole check).
+        self.emit_dense_array_get_body(self.l_tmp_i64_a, None, Some(dst_slot));
 
         self.body.end();
         self.body.end();
@@ -3916,25 +3943,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         self.body.if_void();
 
-        // 4. Compute element address and store iff existing slot `!= V_EMPTY`.
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
-        self.body.local_get(self.l_tmp_i64_a);
-        self.body.i32_wrap_i64();
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_b);
-        self.body.i64_load(3, 0);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_ne();
-        self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_b);
+        // 4. Store element (`ARRAY_ELEM_I32`, `BOXED`, or `F64`), falling back on holes/transitions.
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, val_slot * 8);
-        self.body.i64_store(3, 0);
-        self.body.br(3);
-        self.body.end();
+        self.body.local_set(self.l_tmp_i64_b);
+        self.emit_dense_array_set_body(self.l_tmp_i64_a, self.l_tmp_i64_b);
 
         self.body.end();
         self.body.end();
@@ -4046,7 +4059,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_check_throw();
                 }
             }
-            VarStorage::GlobalLex { sym, is_const } => {
+            VarStorage::GlobalLex { sym, is_const, .. } => {
                 let f = self.mc.import_fn("js_rt_global_lex_init", 4, false);
                 self.body.local_get(P_RT);
                 self.emit_sym_ref(sym);
@@ -4146,6 +4159,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_check_throw();
                     }
                 }
+                VarStorage::GlobalLex {
+                    sym,
+                    cell_idx: Some(idx),
+                    ..
+                } if !self.is_suspendable() => {
+                    let res_loc = self.alloc_i64_temp();
+                    self.emit_global_lex_get_val(sym, idx, res_loc);
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(res_loc);
+                    self.body.i64_store(3, dst_rel * 8);
+                    self.free_i64_temp(res_loc);
+                }
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_get", 3, true);
                     self.body.local_get(P_RT);
@@ -4182,6 +4207,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_abs_slot(dst_rel);
                 self.body.call(f);
                 self.emit_check_throw();
+            } else if !self.is_suspendable()
+                && let Some((lex_sym, idx)) = self.mc.lookup_global_lex_cell(name)
+            {
+                let res_loc = self.alloc_i64_temp();
+                self.emit_global_lex_get_val(lex_sym, idx, res_loc);
+                self.body.local_get(self.l_faddr);
+                self.body.local_get(res_loc);
+                self.body.i64_store(3, dst_rel * 8);
+                self.free_i64_temp(res_loc);
             } else {
                 let f = self.mc.import_fn("js_rt_global_get", 3, true);
                 self.body.local_get(P_RT);
@@ -4314,6 +4348,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_check_throw();
                     }
                 }
+                VarStorage::GlobalLex {
+                    sym,
+                    cell_idx: Some(idx),
+                    is_const: false,
+                } if !self.is_suspendable() => {
+                    let val_loc = self.alloc_i64_temp();
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_load(3, src_rel * 8);
+                    self.body.local_set(val_loc);
+                    self.emit_global_lex_set_val(sym, idx, val_loc);
+                    self.free_i64_temp(val_loc);
+                }
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_set", 4, true);
                     self.body.local_get(P_RT);
@@ -4341,6 +4387,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i32_const(i32::from(self.is_strict));
                 self.body.call(f);
                 self.emit_check_throw();
+            } else if !self.is_suspendable()
+                && let Some((lex_sym, idx)) = self.mc.lookup_global_lex_cell(name)
+            {
+                let val_loc = self.alloc_i64_temp();
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, src_rel * 8);
+                self.body.local_set(val_loc);
+                self.emit_global_lex_set_val(lex_sym, idx, val_loc);
+                self.free_i64_temp(val_loc);
             } else {
                 let f = self.mc.import_fn("js_rt_global_set", 4, true);
                 self.body.local_get(P_RT);
@@ -4652,6 +4707,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             if self.is_script {
                 let sym = self.mc.intern_sym(n);
+                let cell_idx = self.mc.ensure_global_lex_cell(sym);
                 let f = self.mc.import_fn("js_rt_global_lex_decl", 3, true);
                 self.body.local_get(P_RT);
                 self.emit_sym_ref(sym);
@@ -4662,6 +4718,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     n.clone(),
                     VarStorage::GlobalLex {
                         sym,
+                        cell_idx,
                         is_const: *is_const,
                     },
                 );
@@ -5066,8 +5123,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         let f_overflow = self.mc.import_fn("js_rt_stack_overflow", 1, false);
-        let f_gen_enter = self.mc.import_fn("js_rt_gen_enter", 4, true);
-        let f_gen_env = self.mc.import_fn("js_rt_gen_saved_env", 2, true);
+        let f_gen_enter = self.mc.import_fn_sig_ret(
+            "js_rt_gen_enter",
+            &[WasmType::I32, WasmType::I32, WasmType::I32, WasmType::I32],
+            &[WasmType::I64],
+        );
 
         let num_slots = self.max_slots.max(1);
         // Assemble directly into `self.body` (which already carries all local declarations!).
@@ -5092,20 +5152,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_set(self.l_ic_base);
         }
 
-        // pc = js_rt_gen_enter(rt, gen_slot, f_base, num_slots)
+        // packed = js_rt_gen_enter(rt, gen_slot, f_base, num_slots)
+        // lo32 = pc, hi32 = saved_env
         self.body.local_get(P_RT);
         self.emit_p_this();
         self.body.local_get(self.l_frame_base);
         self.body.local_get(self.l_gen_num_slots);
         self.body.call(f_gen_enter);
-        self.body.local_set(self.l_gen_pc);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i32_wrap_i64();
+        self.body.local_tee(self.l_gen_pc);
 
-        // Restore `l_cur_env`: on resume (`pc > 0`) load saved env, on initial start use `P_ENV`.
-        self.body.local_get(self.l_gen_pc);
+        // Restore `l_cur_env`: on resume (`pc > 0`) unpack hi32(packed), on initial start use `P_ENV`.
         self.body.if_void();
-        self.body.local_get(P_RT);
-        self.emit_p_this();
-        self.body.call(f_gen_env);
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(32);
+        self.body.i64_shr_u();
+        self.body.i32_wrap_i64();
         self.body.local_set(self.l_cur_env);
         self.body.else_op();
         self.body.local_get(P_ENV);

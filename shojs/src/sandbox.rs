@@ -71,6 +71,45 @@ impl SandboxPolicy {
         }
     }
 
+    /// Returns `true` if any sandbox restriction (deny or explicit allow-list) is active.
+    pub(crate) fn is_sandboxed(&self) -> bool {
+        self.deny_fs
+            || self.deny_net
+            || self.deny_run
+            || self.deny_env
+            || !self.allow_read.is_empty()
+            || !self.allow_write.is_empty()
+            || !self.allow_net.is_empty()
+            || !self.allow_run.is_empty()
+            || !self.allow_env.is_empty()
+    }
+
+    /// Returns `true` if guest filesystem capabilities overlap `dir` (either an
+    /// allowed root contains `dir`, `dir` contains an allowed root, or `/` is
+    /// preopened unrestricted).
+    pub(crate) fn fs_overlaps_dir(&self, dir: &Path) -> bool {
+        if self.deny_fs {
+            return false;
+        }
+        if self.allow_read.is_empty() && self.allow_write.is_empty() {
+            return true;
+        }
+        let lex = normalize_lexical_path(dir);
+        let canon = resolve_canonical_prefix(dir);
+        let overlaps = |root: &Path| {
+            canon.starts_with(root)
+                || root.starts_with(&canon)
+                || lex.starts_with(root)
+                || root.starts_with(&lex)
+        };
+        self.allow_read.iter().any(|r| overlaps(r))
+            || self.allow_write.iter().any(|r| overlaps(r))
+            || self
+                .allow_read_aliases
+                .iter()
+                .any(|(l, c)| overlaps(l) || overlaps(c))
+    }
+
     /// Returns `true` if reading environment variable `key` is permitted.
     pub(crate) fn allows_env(&self, key: &str) -> bool {
         if self.deny_env {
@@ -394,4 +433,49 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Resolves symlinks component-by-component on the raw path (matching kernel
+/// path resolution so `symlink/..` resolves `symlink` BEFORE applying `..`),
+/// preserving any trailing non-existent components.
+pub(crate) fn resolve_canonical_prefix(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut cur = PathBuf::new();
+    let mut existing = true;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+                existing = true;
+            }
+            Component::CurDir => {}
+            Component::Normal(s) => {
+                cur.push(s);
+                if existing {
+                    if let Ok(canon) = fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else {
+                        existing = false;
+                    }
+                }
+            }
+            Component::ParentDir => {
+                // Because `cur` is canonicalized whenever `existing == true`,
+                // any intermediate symlink was already expanded before popping.
+                cur.pop();
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                    existing = true;
+                }
+            }
+        }
+    }
+    cur
 }

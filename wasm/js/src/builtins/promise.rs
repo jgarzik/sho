@@ -97,11 +97,39 @@ pub(super) fn call_promise_native(
                 rt.throw_type_error("Promise.prototype.then requires a Promise");
                 return Err(JsThrow);
             };
-            if !matches!(rt.heap.get_object(p_ref).kind, ObjectKind::Promise(_)) {
+            let (is_promise, is_fast_builtin) = {
+                let obj = rt.heap.get_object(p_ref);
+                let is_p = matches!(obj.kind, ObjectKind::Promise(_));
+                let fast = is_p
+                    && obj.shape == crate::gc::ShapeTable::EMPTY
+                    && obj.proto_raw == rt.fast_promise_proto;
+                (is_p, fast)
+            };
+            if !is_promise {
                 rt.throw_type_error("Promise.prototype.then requires a Promise");
                 return Err(JsThrow);
             }
+            if is_fast_builtin {
+                let child_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
+                rt.perform_promise_then_target(
+                    p_ref,
+                    arg(0),
+                    arg(1),
+                    crate::gc::PromiseTarget::Direct(child_ref),
+                );
+                return Ok(JsValue::from_object(child_ref));
+            }
             let species = rt.species_constructor(this_arg, rt.intrinsics.promise_ctor)?;
+            if species.as_object_ref() == Some(rt.intrinsics.promise_ctor) {
+                let child_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
+                rt.perform_promise_then_target(
+                    p_ref,
+                    arg(0),
+                    arg(1),
+                    crate::gc::PromiseTarget::Direct(child_ref),
+                );
+                return Ok(JsValue::from_object(child_ref));
+            }
             let (child_val, resolve, reject) = rt.new_promise_capability(species)?;
             rt.perform_promise_then(p_ref, arg(0), arg(1), resolve, reject);
             Ok(child_val)

@@ -99,12 +99,39 @@ pub struct ShapeProp {
     pub attrs: PropertyAttrs,
 }
 
+/// Minimum property count on a [`Shape`] before attaching an open-addressed
+/// hash index for O(1) lookup (`ShapeTable::lookup`).
+const SHAPE_HASH_THRESHOLD: usize = 8;
+
+/// Builds a compact power-of-2 open-addressed hash table mapping `SymId` ->
+/// index in `props` (`u16::MAX` = empty slot) for shapes with `>= 8` keys.
+fn build_shape_prop_index(props: &[ShapeProp]) -> Option<Box<[u16]>> {
+    let n = props.len();
+    if n < SHAPE_HASH_THRESHOLD || n >= u16::MAX as usize {
+        return None;
+    }
+    let cap = (n * 2).next_power_of_two().max(16);
+    let mask = cap - 1;
+    let mut table = vec![u16::MAX; cap].into_boxed_slice();
+    for (i, prop) in props.iter().enumerate() {
+        let mut idx = (prop.key.0.wrapping_mul(0x9E37_79B9) as usize) & mask;
+        while table[idx] != u16::MAX {
+            idx = (idx + 1) & mask;
+        }
+        table[idx] = i as u16;
+    }
+    Some(table)
+}
+
 /// Hidden class / object shape describing property insertion order, slot
 /// offsets, and descriptor attributes shared across structurally identical
 /// objects.
 #[derive(Clone, Debug)]
 pub struct Shape {
     pub props: Vec<ShapeProp>,
+    /// Optional open-addressed hash index into `props` for shapes with `>= 8`
+    /// properties, making [`ShapeTable::lookup`] O(1) across medium shapes.
+    prop_index: Option<Box<[u16]>>,
     pub next_slot: u32,
     /// Cached array-index key check: `0` = unchecked, `1` = none, `2` = has index keys.
     pub has_index_props: u8,
@@ -260,12 +287,14 @@ impl ShapeTable {
             shapes: vec![
                 Shape {
                     props: Vec::new(),
+                    prop_index: None,
                     next_slot: 0,
                     has_index_props: 1,
                     transitions: Vec::new(),
                 },
                 Shape {
                     props: Vec::new(),
+                    prop_index: None,
                     next_slot: 0,
                     has_index_props: 0,
                     transitions: Vec::new(),
@@ -287,11 +316,23 @@ impl ShapeTable {
 
     #[inline]
     pub fn lookup(&self, id: ShapeId, key: SymId) -> Option<ShapeProp> {
-        self.shapes[id.0 as usize]
-            .props
-            .iter()
-            .copied()
-            .find(|p| p.key == key)
+        let shape = &self.shapes[id.0 as usize];
+        if let Some(ref table) = shape.prop_index {
+            let mask = table.len() - 1;
+            let mut idx = (key.0.wrapping_mul(0x9E37_79B9) as usize) & mask;
+            loop {
+                let entry = table[idx];
+                if entry == u16::MAX {
+                    return None;
+                }
+                let prop = shape.props[entry as usize];
+                if prop.key == key {
+                    return Some(prop);
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        shape.props.iter().copied().find(|p| p.key == key)
     }
 
     /// Follows or creates a cached hidden-class transition adding `key` with `attrs`.
@@ -317,6 +358,7 @@ impl ShapeTable {
                     slot: 0,
                     attrs,
                 }],
+                prop_index: None,
                 next_slot: 1,
                 has_index_props: 0,
                 transitions: Vec::new(),
@@ -345,9 +387,11 @@ impl ShapeTable {
         let slot = self.shapes[from.0 as usize].next_slot;
         let mut props = self.shapes[from.0 as usize].props.clone();
         props.push(ShapeProp { key, slot, attrs });
+        let prop_index = build_shape_prop_index(&props);
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
+            prop_index,
             next_slot: slot + 1,
             has_index_props: 0,
             transitions: Vec::new(),
@@ -372,9 +416,11 @@ impl ShapeTable {
         let slot = self.shapes[from.0 as usize].next_slot;
         let mut props = self.shapes[from.0 as usize].props.clone();
         props.push(ShapeProp { key, slot, attrs });
+        let prop_index = build_shape_prop_index(&props);
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
+            prop_index,
             next_slot: slot + 1,
             has_index_props: 0,
             transitions: Vec::new(),
@@ -390,6 +436,7 @@ impl ShapeTable {
         new_attrs: PropertyAttrs,
     ) -> ShapeId {
         let mut props = self.shapes[from.0 as usize].props.clone();
+        let prop_index = self.shapes[from.0 as usize].prop_index.clone();
         let next_slot = self.shapes[from.0 as usize].next_slot;
         let has_index_props = self.shapes[from.0 as usize].has_index_props;
         if let Some(p) = props.iter_mut().find(|p| p.key == key) {
@@ -398,6 +445,7 @@ impl ShapeTable {
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
+            prop_index,
             next_slot,
             has_index_props,
             transitions: Vec::new(),
@@ -424,11 +472,13 @@ impl ShapeTable {
         if !changed {
             return from;
         }
+        let prop_index = cur.prop_index.clone();
         let next_slot = cur.next_slot;
         let has_index_props = cur.has_index_props;
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
+            prop_index,
             next_slot,
             has_index_props,
             transitions: Vec::new(),
@@ -1284,26 +1334,69 @@ pub enum PromiseState {
     Rejected,
 }
 
+/// Target capability for a [`PromiseReaction`].
+#[derive(Clone, Copy, Debug)]
+pub enum PromiseTarget {
+    /// Built-in `%Promise%` child whose `resolve`/`reject` closures never escape to JS.
+    Direct(GcRef),
+    /// Custom/subclass capability (or `UNDEFINED` for internal fire-and-forget reactions).
+    Capability { resolve: JsValue, reject: JsValue },
+}
+
 /// Reaction record registered on a `Promise` via `.then()`.
 #[derive(Clone, Copy, Debug)]
 pub struct PromiseReaction {
-    /// Child promise capability `(resolve, reject)`.
-    pub resolve: JsValue,
-    pub reject: JsValue,
+    /// Child promise capability or direct built-in child `Promise`.
+    pub target: PromiseTarget,
     /// `onFulfilled` / `onRejected` callback (`JsValue::UNDEFINED` for identity/thrower).
     pub handler: JsValue,
     pub is_fulfill: bool,
 }
 
 /// Heap-allocated, GC-traced state for an ES6 `Promise` object.
+/// Stores the first fulfill/reject reaction inline to avoid `Vec` allocations
+/// on single-`.then()` promise chains.
 #[derive(Clone, Debug)]
 pub struct PromiseData {
     pub state: PromiseState,
     pub result: JsValue,
+    pub first_fulfill: Option<PromiseReaction>,
+    pub first_reject: Option<PromiseReaction>,
     pub fulfill_reactions: Vec<PromiseReaction>,
     pub reject_reactions: Vec<PromiseReaction>,
     /// True once a rejection handler (or `.then`) has observed this promise.
     pub handled: bool,
+}
+
+impl PromiseData {
+    #[inline]
+    pub fn push_fulfill(&mut self, rx: PromiseReaction) {
+        if self.first_fulfill.is_none() {
+            self.first_fulfill = Some(rx);
+        } else {
+            self.fulfill_reactions.push(rx);
+        }
+    }
+
+    #[inline]
+    pub fn push_reject(&mut self, rx: PromiseReaction) {
+        if self.first_reject.is_none() {
+            self.first_reject = Some(rx);
+        } else {
+            self.reject_reactions.push(rx);
+        }
+    }
+
+    #[inline]
+    pub fn reset_pending(&mut self) {
+        self.state = PromiseState::Pending;
+        self.result = JsValue::UNDEFINED;
+        self.first_fulfill = None;
+        self.first_reject = None;
+        self.fulfill_reactions.clear();
+        self.reject_reactions.clear();
+        self.handled = false;
+    }
 }
 
 /// Empty bucket sentinel in [`MapData::buckets`] / [`SetData::buckets`].
@@ -1593,27 +1686,25 @@ pub struct PrivateStorage {
     pub fields: Vec<(GcRef, JsValue)>,
 }
 
-/// Owned `#[repr(C)]` dense JS array backing buffer with guaranteed `(ptr, len, cap)`
-/// field layout so inline compiled JS-to-WASM element GET/SET and `.length` fast paths
-/// can load `ptr` (+0) and `len` (+4 on `wasm32`) directly without relying on `Vec`'s
-/// unspecified `#[repr(Rust)]` field ordering.
+/// Owned `#[repr(C)]` `JsValue` buffer with guaranteed `(ptr, len, cap)` layout
+/// used by [`JsEnv::slots`] for direct linear-memory closure cell indexing.
 #[repr(C)]
-pub struct JsArray {
+pub struct JsSlotVec {
     ptr: *mut JsValue,
     len: usize,
     cap: usize,
 }
 
-// SAFETY: `JsArray` owns its heap allocation exclusively, identical to `Vec<JsValue>`.
-unsafe impl Send for JsArray {}
-unsafe impl Sync for JsArray {}
+// SAFETY: `JsSlotVec` owns its heap allocation exclusively, identical to `Vec<JsValue>`.
+unsafe impl Send for JsSlotVec {}
+unsafe impl Sync for JsSlotVec {}
 
-struct JsArrayMutGuard<'a> {
-    arr: &'a mut JsArray,
+struct JsSlotVecMutGuard<'a> {
+    arr: &'a mut JsSlotVec,
     vec: std::mem::ManuallyDrop<Vec<JsValue>>,
 }
 
-impl<'a> Drop for JsArrayMutGuard<'a> {
+impl<'a> Drop for JsSlotVecMutGuard<'a> {
     #[inline]
     fn drop(&mut self) {
         self.arr.ptr = self.vec.as_mut_ptr();
@@ -1622,7 +1713,7 @@ impl<'a> Drop for JsArrayMutGuard<'a> {
     }
 }
 
-impl JsArray {
+impl JsSlotVec {
     #[inline]
     pub fn new() -> Self {
         Self::from(Vec::new())
@@ -1635,7 +1726,7 @@ impl JsArray {
         self.ptr = std::ptr::NonNull::dangling().as_ptr();
         self.len = 0;
         self.cap = 0;
-        let mut guard = JsArrayMutGuard {
+        let mut guard = JsSlotVecMutGuard {
             arr: self,
             vec: std::mem::ManuallyDrop::new(vec),
         };
@@ -1644,8 +1735,7 @@ impl JsArray {
 
     #[inline]
     pub fn as_slice(&self) -> &[JsValue] {
-        // SAFETY: `self.ptr` is valid for `self.len` initialized `JsValue` elements
-        // (and non-null dangling when `len == 0`).
+        // SAFETY: `self.ptr` is valid for `self.len` initialized `JsValue` elements.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -1659,69 +1749,16 @@ impl JsArray {
     pub fn push(&mut self, val: JsValue) {
         self.with_vec_mut(|v| v.push(val));
     }
-
-    #[inline]
-    pub fn pop(&mut self) -> Option<JsValue> {
-        self.with_vec_mut(Vec::pop)
-    }
-
-    #[inline]
-    pub fn resize(&mut self, new_len: usize, fill: JsValue) {
-        self.with_vec_mut(|v| v.resize(new_len, fill));
-    }
-
-    #[inline]
-    pub fn truncate(&mut self, new_len: usize) {
-        self.with_vec_mut(|v| v.truncate(new_len));
-    }
-
-    #[inline]
-    pub fn clear(&mut self) {
-        self.with_vec_mut(Vec::clear);
-    }
-
-    #[inline]
-    pub fn reserve(&mut self, additional: usize) {
-        self.with_vec_mut(|v| v.reserve(additional));
-    }
-
-    #[inline]
-    pub fn try_reserve(
-        &mut self,
-        additional: usize,
-    ) -> Result<(), std::collections::TryReserveError> {
-        self.with_vec_mut(|v| v.try_reserve(additional))
-    }
-
-    #[inline]
-    pub fn extend_from_slice(&mut self, other: &[JsValue]) {
-        self.with_vec_mut(|v| v.extend_from_slice(other));
-    }
-
-    #[inline]
-    pub fn insert(&mut self, index: usize, val: JsValue) {
-        self.with_vec_mut(|v| v.insert(index, val));
-    }
-
-    #[inline]
-    pub fn remove(&mut self, index: usize) -> JsValue {
-        self.with_vec_mut(|v| v.remove(index))
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.cap
-    }
 }
 
-impl Default for JsArray {
+impl Default for JsSlotVec {
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl From<Vec<JsValue>> for JsArray {
+impl From<Vec<JsValue>> for JsSlotVec {
     #[inline]
     fn from(vec: Vec<JsValue>) -> Self {
         let mut vec = std::mem::ManuallyDrop::new(vec);
@@ -1733,20 +1770,20 @@ impl From<Vec<JsValue>> for JsArray {
     }
 }
 
-impl Clone for JsArray {
+impl Clone for JsSlotVec {
     #[inline]
     fn clone(&self) -> Self {
         Self::from(self.as_slice().to_vec())
     }
 }
 
-impl std::fmt::Debug for JsArray {
+impl std::fmt::Debug for JsSlotVec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.as_slice().fmt(f)
     }
 }
 
-impl Drop for JsArray {
+impl Drop for JsSlotVec {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: `(self.ptr, self.len, self.cap)` always came from a live `Vec<JsValue>`.
@@ -1756,7 +1793,7 @@ impl Drop for JsArray {
     }
 }
 
-impl std::ops::Deref for JsArray {
+impl std::ops::Deref for JsSlotVec {
     type Target = [JsValue];
 
     #[inline]
@@ -1765,20 +1802,676 @@ impl std::ops::Deref for JsArray {
     }
 }
 
-impl std::ops::DerefMut for JsArray {
+impl std::ops::DerefMut for JsSlotVec {
     #[inline]
     fn deref_mut(&mut self) -> &mut [JsValue] {
         self.as_mut_slice()
     }
 }
 
-impl<'a> IntoIterator for &'a JsArray {
+impl<'a> IntoIterator for &'a JsSlotVec {
     type Item = &'a JsValue;
     type IntoIter = std::slice::Iter<'a, JsValue>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+/// Dense [`JsArray`] backing representation tags stored at `JsArray::elem_kind`.
+pub const ARRAY_ELEM_BOXED: u8 = 0;
+pub const ARRAY_ELEM_I32: u8 = 1;
+pub const ARRAY_ELEM_F64: u8 = 2;
+
+#[inline]
+fn canonical_f64(f: f64) -> f64 {
+    if f.is_nan() {
+        f64::from_bits(0x7ff8_0000_0000_0000)
+    } else {
+        f
+    }
+}
+
+/// Owned `#[repr(C)]` dense JS array backing buffer with guaranteed
+/// `(ptr, len, cap, elem_kind)` layout so inline compiled JS-to-WASM element
+/// GET/SET, `push`, and `.length` fast paths can index dense `i32` (`4 B`),
+/// `f64` (`8 B`), or NaN-boxed `JsValue` (`8 B`) buffers directly.
+///
+/// Empty arrays start in `ARRAY_ELEM_I32` mode and transition monotonically
+/// (`I32 -> F64 -> BOXED`) on non-i32 numeric writes, non-numeric writes, or
+/// hole creation, keeping numeric arrays hole-free and zero-cost for GC tracing.
+#[repr(C)]
+pub struct JsArray {
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
+    elem_kind: u8,
+}
+
+// SAFETY: `JsArray` owns its heap allocation exclusively, identical to `Vec<T>`.
+unsafe impl Send for JsArray {}
+unsafe impl Sync for JsArray {}
+
+struct TypedVecGuard<'a, T> {
+    arr: &'a mut JsArray,
+    vec: std::mem::ManuallyDrop<Vec<T>>,
+}
+
+impl<'a, T> Drop for TypedVecGuard<'a, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.arr.ptr = self.vec.as_mut_ptr().cast::<u8>();
+        self.arr.len = self.vec.len();
+        self.arr.cap = self.vec.capacity();
+    }
+}
+
+impl JsArray {
+    #[inline]
+    pub fn new() -> Self {
+        Self::from_i32_vec(Vec::new())
+    }
+
+    #[inline]
+    pub fn from_i32_vec(vec: Vec<i32>) -> Self {
+        let mut vec = std::mem::ManuallyDrop::new(vec);
+        Self {
+            ptr: vec.as_mut_ptr().cast::<u8>(),
+            len: vec.len(),
+            cap: vec.capacity(),
+            elem_kind: ARRAY_ELEM_I32,
+        }
+    }
+
+    #[inline]
+    pub fn from_f64_vec(vec: Vec<f64>) -> Self {
+        let mut vec = std::mem::ManuallyDrop::new(vec);
+        Self {
+            ptr: vec.as_mut_ptr().cast::<u8>(),
+            len: vec.len(),
+            cap: vec.capacity(),
+            elem_kind: ARRAY_ELEM_F64,
+        }
+    }
+
+    #[inline]
+    pub fn from_boxed_vec(vec: Vec<JsValue>) -> Self {
+        let mut vec = std::mem::ManuallyDrop::new(vec);
+        Self {
+            ptr: vec.as_mut_ptr().cast::<u8>(),
+            len: vec.len(),
+            cap: vec.capacity(),
+            elem_kind: ARRAY_ELEM_BOXED,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub fn elem_kind(&self) -> u8 {
+        self.elem_kind
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        let elem_size = if self.elem_kind == ARRAY_ELEM_I32 {
+            4
+        } else {
+            8
+        };
+        self.cap.saturating_mul(elem_size)
+    }
+
+    #[inline]
+    fn with_i32_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<i32>) -> R) -> R {
+        debug_assert_eq!(self.elem_kind, ARRAY_ELEM_I32);
+        let vec = unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
+        self.ptr = std::ptr::NonNull::<i32>::dangling().as_ptr().cast::<u8>();
+        self.len = 0;
+        self.cap = 0;
+        let mut guard = TypedVecGuard {
+            arr: self,
+            vec: std::mem::ManuallyDrop::new(vec),
+        };
+        f(&mut guard.vec)
+    }
+
+    #[inline]
+    fn with_f64_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<f64>) -> R) -> R {
+        debug_assert_eq!(self.elem_kind, ARRAY_ELEM_F64);
+        let vec = unsafe { Vec::from_raw_parts(self.ptr.cast::<f64>(), self.len, self.cap) };
+        self.ptr = std::ptr::NonNull::<f64>::dangling().as_ptr().cast::<u8>();
+        self.len = 0;
+        self.cap = 0;
+        let mut guard = TypedVecGuard {
+            arr: self,
+            vec: std::mem::ManuallyDrop::new(vec),
+        };
+        f(&mut guard.vec)
+    }
+
+    #[inline]
+    fn with_boxed_raw_mut<R>(&mut self, f: impl FnOnce(&mut Vec<JsValue>) -> R) -> R {
+        debug_assert_eq!(self.elem_kind, ARRAY_ELEM_BOXED);
+        let vec = unsafe { Vec::from_raw_parts(self.ptr.cast::<JsValue>(), self.len, self.cap) };
+        self.ptr = std::ptr::NonNull::<JsValue>::dangling()
+            .as_ptr()
+            .cast::<u8>();
+        self.len = 0;
+        self.cap = 0;
+        let mut guard = TypedVecGuard {
+            arr: self,
+            vec: std::mem::ManuallyDrop::new(vec),
+        };
+        f(&mut guard.vec)
+    }
+
+    /// Transitions `ARRAY_ELEM_I32` -> `ARRAY_ELEM_F64` in place (unwind-safe).
+    #[cold]
+    fn transition_i32_to_f64(&mut self) {
+        debug_assert_eq!(self.elem_kind, ARRAY_ELEM_I32);
+        let old = unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
+        // Clear fields immediately so `JsArray::drop` cannot double-free `old` if
+        // `Vec::with_capacity` unwinds (keep properly aligned dangling ptr for `i32`).
+        self.ptr = std::ptr::NonNull::<i32>::dangling().as_ptr().cast::<u8>();
+        self.len = 0;
+        self.cap = 0;
+        let mut out = Vec::with_capacity(old.capacity().max(old.len()));
+        for x in old {
+            out.push(f64::from(x));
+        }
+        let mut out = std::mem::ManuallyDrop::new(out);
+        self.ptr = out.as_mut_ptr().cast::<u8>();
+        self.len = out.len();
+        self.cap = out.capacity();
+        self.elem_kind = ARRAY_ELEM_F64;
+    }
+
+    /// Transitions `ARRAY_ELEM_I32` or `ARRAY_ELEM_F64` -> `ARRAY_ELEM_BOXED`
+    /// in place (unwind-safe).
+    #[cold]
+    pub fn ensure_boxed_mode(&mut self) {
+        match self.elem_kind {
+            ARRAY_ELEM_BOXED => {}
+            ARRAY_ELEM_I32 => {
+                let old =
+                    unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
+                self.ptr = std::ptr::NonNull::<i32>::dangling().as_ptr().cast::<u8>();
+                self.len = 0;
+                self.cap = 0;
+                let mut out = Vec::with_capacity(old.capacity().max(old.len()));
+                for x in old {
+                    out.push(JsValue::from_i32(x));
+                }
+                let mut out = std::mem::ManuallyDrop::new(out);
+                self.ptr = out.as_mut_ptr().cast::<u8>();
+                self.len = out.len();
+                self.cap = out.capacity();
+                self.elem_kind = ARRAY_ELEM_BOXED;
+            }
+            ARRAY_ELEM_F64 => {
+                let old =
+                    unsafe { Vec::from_raw_parts(self.ptr.cast::<f64>(), self.len, self.cap) };
+                self.ptr = std::ptr::NonNull::<f64>::dangling().as_ptr().cast::<u8>();
+                self.len = 0;
+                self.cap = 0;
+                let mut out = Vec::with_capacity(old.capacity().max(old.len()));
+                for x in old {
+                    out.push(JsValue::from_number(x));
+                }
+                let mut out = std::mem::ManuallyDrop::new(out);
+                self.ptr = out.as_mut_ptr().cast::<u8>();
+                self.len = out.len();
+                self.cap = out.capacity();
+                self.elem_kind = ARRAY_ELEM_BOXED;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Returns `Some(&[JsValue])` iff this array is in boxed mode (`None` for
+    /// unboxed `i32`/`f64` arrays, allowing O(1) GC trace skipping).
+    #[inline]
+    pub fn as_boxed_slice(&self) -> Option<&[JsValue]> {
+        if self.elem_kind == ARRAY_ELEM_BOXED {
+            Some(unsafe { std::slice::from_raw_parts(self.ptr.cast::<JsValue>(), self.len) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn as_i32_slice(&self) -> Option<&[i32]> {
+        if self.elem_kind == ARRAY_ELEM_I32 {
+            Some(unsafe { std::slice::from_raw_parts(self.ptr.cast::<i32>(), self.len) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn as_f64_slice(&self) -> Option<&[f64]> {
+        if self.elem_kind == ARRAY_ELEM_F64 {
+            Some(unsafe { std::slice::from_raw_parts(self.ptr.cast::<f64>(), self.len) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn ensure_boxed_slice_mut(&mut self) -> &mut [JsValue] {
+        self.ensure_boxed_mode();
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<JsValue>(), self.len) }
+    }
+
+    #[inline]
+    pub fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<JsValue>) -> R) -> R {
+        self.ensure_boxed_mode();
+        self.with_boxed_raw_mut(f)
+    }
+
+    #[inline]
+    pub fn get_val(&self, idx: usize) -> Option<JsValue> {
+        if idx >= self.len {
+            return None;
+        }
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => {
+                let v = unsafe { *self.ptr.cast::<i32>().add(idx) };
+                Some(JsValue::from_i32(v))
+            }
+            ARRAY_ELEM_F64 => {
+                let v = unsafe { *self.ptr.cast::<f64>().add(idx) };
+                Some(JsValue::from_bits(v.to_bits()))
+            }
+            ARRAY_ELEM_BOXED => Some(unsafe { *self.ptr.cast::<JsValue>().add(idx) }),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn set_val(&mut self, idx: usize, val: JsValue) {
+        assert!(idx < self.len, "JsArray index out of bounds");
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => {
+                if let Some(n) = val.as_i32_exact() {
+                    unsafe { self.ptr.cast::<i32>().add(idx).write(n) };
+                } else if let Some(f) = val.as_number() {
+                    self.transition_i32_to_f64();
+                    unsafe { self.ptr.cast::<f64>().add(idx).write(canonical_f64(f)) };
+                } else {
+                    self.ensure_boxed_mode();
+                    unsafe { self.ptr.cast::<JsValue>().add(idx).write(val) };
+                }
+            }
+            ARRAY_ELEM_F64 => {
+                if let Some(f) = val.as_number() {
+                    unsafe { self.ptr.cast::<f64>().add(idx).write(canonical_f64(f)) };
+                } else {
+                    self.ensure_boxed_mode();
+                    unsafe { self.ptr.cast::<JsValue>().add(idx).write(val) };
+                }
+            }
+            ARRAY_ELEM_BOXED => {
+                unsafe { self.ptr.cast::<JsValue>().add(idx).write(val) };
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, val: JsValue) {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => {
+                if let Some(n) = val.as_i32_exact() {
+                    if self.len < self.cap {
+                        unsafe { self.ptr.cast::<i32>().add(self.len).write(n) };
+                        self.len += 1;
+                    } else {
+                        self.with_i32_vec_mut(|v| v.push(n));
+                    }
+                } else if let Some(f) = val.as_number() {
+                    self.transition_i32_to_f64();
+                    self.with_f64_vec_mut(|v| v.push(canonical_f64(f)));
+                } else {
+                    self.ensure_boxed_mode();
+                    self.with_boxed_raw_mut(|v| v.push(val));
+                }
+            }
+            ARRAY_ELEM_F64 => {
+                if let Some(f) = val.as_number() {
+                    let cf = canonical_f64(f);
+                    if self.len < self.cap {
+                        unsafe { self.ptr.cast::<f64>().add(self.len).write(cf) };
+                        self.len += 1;
+                    } else {
+                        self.with_f64_vec_mut(|v| v.push(cf));
+                    }
+                } else {
+                    self.ensure_boxed_mode();
+                    self.with_boxed_raw_mut(|v| v.push(val));
+                }
+            }
+            ARRAY_ELEM_BOXED => {
+                if self.len < self.cap {
+                    unsafe { self.ptr.cast::<JsValue>().add(self.len).write(val) };
+                    self.len += 1;
+                } else {
+                    self.with_boxed_raw_mut(|v| v.push(val));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<JsValue> {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => self.with_i32_vec_mut(Vec::pop).map(JsValue::from_i32),
+            ARRAY_ELEM_F64 => self
+                .with_f64_vec_mut(Vec::pop)
+                .map(|f| JsValue::from_bits(f.to_bits())),
+            ARRAY_ELEM_BOXED => self.with_boxed_raw_mut(Vec::pop),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn resize(&mut self, new_len: usize, fill: JsValue) {
+        if new_len <= self.len {
+            self.truncate(new_len);
+            return;
+        }
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => {
+                if let Some(n) = fill.as_i32_exact() {
+                    self.with_i32_vec_mut(|v| v.resize(new_len, n));
+                } else if let Some(f) = fill.as_number() {
+                    self.transition_i32_to_f64();
+                    self.with_f64_vec_mut(|v| v.resize(new_len, canonical_f64(f)));
+                } else {
+                    self.ensure_boxed_mode();
+                    self.with_boxed_raw_mut(|v| v.resize(new_len, fill));
+                }
+            }
+            ARRAY_ELEM_F64 => {
+                if let Some(f) = fill.as_number() {
+                    self.with_f64_vec_mut(|v| v.resize(new_len, canonical_f64(f)));
+                } else {
+                    self.ensure_boxed_mode();
+                    self.with_boxed_raw_mut(|v| v.resize(new_len, fill));
+                }
+            }
+            ARRAY_ELEM_BOXED => {
+                self.with_boxed_raw_mut(|v| v.resize(new_len, fill));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => self.with_i32_vec_mut(|v| v.truncate(new_len)),
+            ARRAY_ELEM_F64 => self.with_f64_vec_mut(|v| v.truncate(new_len)),
+            ARRAY_ELEM_BOXED => self.with_boxed_raw_mut(|v| v.truncate(new_len)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => self.with_i32_vec_mut(Vec::clear),
+            ARRAY_ELEM_F64 => self.with_f64_vec_mut(Vec::clear),
+            ARRAY_ELEM_BOXED => self.with_boxed_raw_mut(Vec::clear),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn reverse(&mut self) {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => unsafe {
+                std::slice::from_raw_parts_mut(self.ptr.cast::<i32>(), self.len).reverse();
+            },
+            ARRAY_ELEM_F64 => unsafe {
+                std::slice::from_raw_parts_mut(self.ptr.cast::<f64>(), self.len).reverse();
+            },
+            ARRAY_ELEM_BOXED => unsafe {
+                std::slice::from_raw_parts_mut(self.ptr.cast::<JsValue>(), self.len).reverse();
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => self.with_i32_vec_mut(|v| v.reserve(additional)),
+            ARRAY_ELEM_F64 => self.with_f64_vec_mut(|v| v.reserve(additional)),
+            ARRAY_ELEM_BOXED => self.with_boxed_raw_mut(|v| v.reserve(additional)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => self.with_i32_vec_mut(|v| v.try_reserve(additional)),
+            ARRAY_ELEM_F64 => self.with_f64_vec_mut(|v| v.try_reserve(additional)),
+            ARRAY_ELEM_BOXED => self.with_boxed_raw_mut(|v| v.try_reserve(additional)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, other: &[JsValue]) {
+        for &v in other {
+            self.push(v);
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, index: usize, val: JsValue) {
+        self.with_vec_mut(|v| v.insert(index, val));
+    }
+
+    #[inline]
+    pub fn remove(&mut self, index: usize) -> JsValue {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => JsValue::from_i32(self.with_i32_vec_mut(|v| v.remove(index))),
+            ARRAY_ELEM_F64 => {
+                let f = self.with_f64_vec_mut(|v| v.remove(index));
+                JsValue::from_bits(f.to_bits())
+            }
+            ARRAY_ELEM_BOXED => self.with_boxed_raw_mut(|v| v.remove(index)),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn to_boxed_vec(&self) -> Vec<JsValue> {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => self
+                .as_i32_slice()
+                .unwrap()
+                .iter()
+                .map(|&x| JsValue::from_i32(x))
+                .collect(),
+            ARRAY_ELEM_F64 => self
+                .as_f64_slice()
+                .unwrap()
+                .iter()
+                .map(|&x| JsValue::from_bits(x.to_bits()))
+                .collect(),
+            ARRAY_ELEM_BOXED => self.as_boxed_slice().unwrap().to_vec(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn with_capacity_i32(cap: usize) -> Self {
+        Self::from_i32_vec(Vec::with_capacity(cap))
+    }
+
+    #[inline]
+    pub fn from_dense_slice(slice: &[JsValue]) -> Self {
+        if slice.is_empty() {
+            return Self::new();
+        }
+        let mut all_i32 = true;
+        let mut all_num = true;
+        for &v in slice {
+            if v.as_i32_exact().is_none() {
+                all_i32 = false;
+                if v.as_number().is_none() {
+                    all_num = false;
+                    break;
+                }
+            }
+        }
+        if all_i32 {
+            let mut out = Vec::with_capacity(slice.len());
+            for &v in slice {
+                out.push(v.as_i32_exact().unwrap());
+            }
+            Self::from_i32_vec(out)
+        } else if all_num {
+            let mut out = Vec::with_capacity(slice.len());
+            for &v in slice {
+                out.push(canonical_f64(v.as_number().unwrap()));
+            }
+            Self::from_f64_vec(out)
+        } else {
+            Self::from_boxed_vec(slice.to_vec())
+        }
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<JsValue> {
+        self.to_boxed_vec()
+    }
+
+    #[inline]
+    pub fn iter_vals(&self) -> JsArrayIter<'_> {
+        JsArrayIter {
+            arr: self,
+            idx: 0,
+            end: self.len,
+        }
+    }
+}
+
+pub struct JsArrayIter<'a> {
+    arr: &'a JsArray,
+    idx: usize,
+    end: usize,
+}
+
+impl Iterator for JsArrayIter<'_> {
+    type Item = JsValue;
+
+    #[inline]
+    fn next(&mut self) -> Option<JsValue> {
+        if self.idx >= self.end {
+            return None;
+        }
+        let v = self.arr.get_val(self.idx);
+        self.idx += 1;
+        v
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.end - self.idx;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for JsArrayIter<'_> {}
+
+impl Default for JsArray {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl From<Vec<JsValue>> for JsArray {
+    #[inline]
+    fn from(vec: Vec<JsValue>) -> Self {
+        if vec.is_empty() {
+            Self::new()
+        } else {
+            Self::from_boxed_vec(vec)
+        }
+    }
+}
+
+impl Clone for JsArray {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self.elem_kind {
+            ARRAY_ELEM_I32 => Self::from_i32_vec(self.as_i32_slice().unwrap().to_vec()),
+            ARRAY_ELEM_F64 => Self::from_f64_vec(self.as_f64_slice().unwrap().to_vec()),
+            ARRAY_ELEM_BOXED => Self::from_boxed_vec(self.as_boxed_slice().unwrap().to_vec()),
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl std::fmt::Debug for JsArray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.to_boxed_vec().fmt(f)
+    }
+}
+
+impl Drop for JsArray {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            match self.elem_kind {
+                ARRAY_ELEM_I32 => {
+                    drop(Vec::from_raw_parts(
+                        self.ptr.cast::<i32>(),
+                        self.len,
+                        self.cap,
+                    ));
+                }
+                ARRAY_ELEM_F64 => {
+                    drop(Vec::from_raw_parts(
+                        self.ptr.cast::<f64>(),
+                        self.len,
+                        self.cap,
+                    ));
+                }
+                ARRAY_ELEM_BOXED => {
+                    drop(Vec::from_raw_parts(
+                        self.ptr.cast::<JsValue>(),
+                        self.len,
+                        self.cap,
+                    ));
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }
 
@@ -1871,9 +2564,44 @@ pub const RT_OFF_FAST_ARRAY_PROTO: u32 = 36;
 pub const FAST_BUILTIN_INVALID: u32 = u32::MAX - 1;
 /// Non-zero while `String.prototype` & `Object.prototype` remain unmutated.
 pub const RT_OFF_FAST_STRING_VALID: u32 = 40;
-pub const RT_OFF_OBJECTS_PTR: u32 = 48;
-pub const RT_OFF_ENVS_PTR: u32 = 80;
-pub const RT_OFF_STRINGS_PTR: u32 = 112;
+/// Holds `intrinsics.map_proto.0` while `Map.prototype` & `Object.prototype`
+/// remain unmutated, else `FAST_BUILTIN_INVALID`.
+pub const RT_OFF_FAST_MAP_PROTO: u32 = 44;
+/// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
+/// remain unmutated, else `FAST_BUILTIN_INVALID`.
+pub const RT_OFF_FAST_SET_PROTO: u32 = 48;
+/// Direct-indexed cell for top-level script lexical bindings (`let`/`const`/`class`).
+///
+/// `#[repr(C)]` 16-byte layout (`val` at +0, `flags` at +8) allows compiled JS
+/// functions to read and write global lexical bindings via direct linear-memory
+/// loads/stores instead of calling `js_rt_global_get`/`js_rt_global_set`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalLexCell {
+    pub val: JsValue,
+    /// `0` = undeclared, `1` = declared mutable `let`, `2` = declared `const`.
+    pub flags: u64,
+}
+
+pub const GLOBAL_LEX_UNDECLARED: u64 = 0;
+pub const GLOBAL_LEX_LET: u64 = 1;
+pub const GLOBAL_LEX_CONST: u64 = 2;
+pub const GLOBAL_LEX_CELL_STRIDE: u32 = 16;
+pub const GLOBAL_LEX_OFF_VAL: u32 = 0;
+pub const GLOBAL_LEX_OFF_FLAGS: u32 = 8;
+
+/// Holds `intrinsics.promise_proto.0` while `Promise`, `Promise.prototype`,
+/// and `Object.prototype` remain unmutated, else `FAST_BUILTIN_INVALID`.
+pub const RT_OFF_FAST_PROMISE_PROTO: u32 = 52;
+/// Raw `wasm32` pointer to `Runtime::global_lex_cells.as_ptr()` (`0` while
+/// inside `vm.runInContext` so compiled fast paths fall back cleanly).
+pub const RT_OFF_GLOBAL_LEX_PTR: u32 = 56;
+/// Number of active cells in `Runtime::global_lex_cells` (`0` while inside
+/// `vm.runInContext`).
+pub const RT_OFF_GLOBAL_LEX_LEN: u32 = 60;
+pub const RT_OFF_OBJECTS_PTR: u32 = 64;
+pub const RT_OFF_ENVS_PTR: u32 = 96;
+pub const RT_OFF_STRINGS_PTR: u32 = 128;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;
@@ -1887,12 +2615,16 @@ pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
 pub const OBJ_OFF_KIND_TAG: u32 = 64;
 pub const OBJ_KIND_ARRAY: u32 = 1;
 pub const OBJ_KIND_FUNCTION: u32 = 2;
+pub const OBJ_KIND_MAP: u32 = 3;
+pub const OBJ_KIND_SET: u32 = 4;
+pub const OBJ_KIND_PROMISE: u32 = 5;
 /// Maximum `ObjectKind` discriminant eligible for prototype-chain property IC
 /// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5`).
 pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 5;
 pub const OBJ_OFF_ARRAY_PTR: u32 = 72;
 pub const OBJ_OFF_ARRAY_LEN: u32 = 76;
 pub const OBJ_OFF_ARRAY_CAP: u32 = 80;
+pub const OBJ_OFF_ARRAY_ELEM_KIND: u32 = 84;
 pub const OBJ_OFF_FUNC_TAG: u32 = 72;
 pub const FUNC_TAG_COMPILED: u32 = 0;
 pub const OBJ_OFF_FN_SCRIPT_ID: u32 = 80;
@@ -2189,6 +2921,7 @@ const _: () = {
     assert!(offset_of!(JsArray, ptr) == 0);
     assert!(offset_of!(JsArray, len) == 4);
     assert!(offset_of!(JsArray, cap) == 8);
+    assert!(offset_of!(JsArray, elem_kind) == 12);
     assert!(
         offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, len)
             == OBJ_OFF_ARRAY_LEN as usize
@@ -2196,6 +2929,10 @@ const _: () = {
     assert!(
         offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, cap)
             == OBJ_OFF_ARRAY_CAP as usize
+    );
+    assert!(
+        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, elem_kind)
+            == OBJ_OFF_ARRAY_ELEM_KIND as usize
     );
     assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_FLAGS_U32 as usize);
     assert!(offset_of!(JsObject, extensible) == OBJ_OFF_FLAGS_U32 as usize + 1);
@@ -2218,7 +2955,7 @@ const _: () = {
     assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));
     assert!(size_of::<JsEnv>() <= (1usize << ENV_SLOT_SHIFT));
     assert!(size_of::<EnvArenaSlot>() == (1usize << ENV_SLOT_SHIFT));
-    assert!(offset_of!(JsEnv, slots) + offset_of!(JsArray, ptr) == ENV_OFF_SLOTS_PTR as usize);
+    assert!(offset_of!(JsEnv, slots) + offset_of!(JsSlotVec, ptr) == ENV_OFF_SLOTS_PTR as usize);
     assert!(offset_of!(Heap, objects) == 0);
     assert!(offset_of!(ObjectArena, fast_ptr) == 0);
     assert!(offset_of!(Heap, envs) == (RT_OFF_ENVS_PTR - RT_OFF_OBJECTS_PTR) as usize);
@@ -2394,7 +3131,7 @@ impl JsObject {
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub struct JsEnv {
-    pub slots: JsArray,
+    pub slots: JsSlotVec,
     pub parent: Option<GcRef>,
     pub names: Vec<(SymId, bool)>,
     pub is_var_env: bool,
@@ -2406,7 +3143,7 @@ impl JsEnv {
     #[inline]
     pub fn new(parent: Option<GcRef>, slots: Vec<JsValue>) -> Self {
         Self {
-            slots: JsArray::from(slots),
+            slots: JsSlotVec::from(slots),
             parent,
             names: Vec::new(),
             is_var_env: false,
@@ -2418,7 +3155,7 @@ impl JsEnv {
     #[inline]
     fn dead_empty() -> Self {
         Self {
-            slots: JsArray::new(),
+            slots: JsSlotVec::new(),
             parent: None,
             names: Vec::new(),
             is_var_env: false,
@@ -2951,6 +3688,37 @@ impl ShadowStack {
         unsafe { self.ptr.as_ptr().add(slot).write(val) };
     }
 
+    /// Copies `len` slots starting at `base` into `dst` (reusing `dst`'s capacity).
+    #[inline]
+    pub fn copy_range_into(&self, base: usize, len: usize, dst: &mut Vec<JsValue>) {
+        assert!(
+            base.checked_add(len)
+                .is_some_and(|end| end <= self.cap as usize),
+            "shadow stack range out of bounds"
+        );
+        dst.clear();
+        dst.reserve(len);
+        // SAFETY: Bounds checked above; `dst`'s heap buffer is disjoint from `self.ptr`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(base), dst.as_mut_ptr(), len);
+            dst.set_len(len);
+        }
+    }
+
+    /// Copies `src` into shadow-stack slots starting at `base`.
+    #[inline]
+    pub fn copy_from_slice(&mut self, base: usize, src: &[JsValue]) {
+        assert!(
+            base.checked_add(src.len())
+                .is_some_and(|end| end <= self.cap as usize),
+            "shadow stack range out of bounds"
+        );
+        // SAFETY: Bounds checked above; `src` is disjoint from `self.ptr`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr().add(base), src.len());
+        }
+    }
+
     /// Visits every active rooted slot via raw reads (never forming a slice reference).
     #[inline]
     pub fn for_each_active(&self, mut f: impl FnMut(JsValue)) {
@@ -2989,6 +3757,10 @@ pub struct Heap {
     pub dead_host_objects: Vec<crate::ext::HostObjectData>,
     /// `cb_id`s for JS import callbacks owned by swept `WebAssembly.Instance`s.
     pub dead_wasm_import_callbacks: Vec<u32>,
+    /// Recycled `Box<PromiseData>` frames reclaimed during GC sweep to avoid
+    /// `dlmalloc` churn on short-lived promise chains.
+    #[allow(clippy::vec_box)]
+    promise_pool: Vec<Box<PromiseData>>,
     /// Per-heap RegExp handle store (ZST on `wasm32`, isolated `RegExpStore` on native).
     pub regexp: crate::regexp_bridge::RegExpEngine,
 }
@@ -3023,7 +3795,26 @@ impl Heap {
             pending_finalization_registries: Vec::new(),
             dead_host_objects: Vec::new(),
             dead_wasm_import_callbacks: Vec::new(),
+            promise_pool: Vec::new(),
             regexp: crate::regexp_bridge::RegExpEngine::new(),
+        }
+    }
+
+    #[inline]
+    pub fn take_promise_data(&mut self) -> Box<PromiseData> {
+        if let Some(mut p) = self.promise_pool.pop() {
+            p.reset_pending();
+            p
+        } else {
+            Box::new(PromiseData {
+                state: PromiseState::Pending,
+                result: JsValue::UNDEFINED,
+                first_fulfill: None,
+                first_reject: None,
+                fulfill_reactions: Vec::new(),
+                reject_reactions: Vec::new(),
+                handled: false,
+            })
         }
     }
 
@@ -3538,8 +4329,14 @@ impl Heap {
                         _ => {}
                     }
                     // Reset to empty dead ordinary object (`shape == 0`, `gc_live == false`)
-                    // dropping owned buffers/boxes without any allocation.
-                    slot.val = JsObject::new_ordinary(None);
+                    // recycling pooled PromiseData boxes and dropping other owned buffers.
+                    let dead = std::mem::replace(&mut slot.val, JsObject::new_ordinary(None));
+                    if let ObjectKind::Promise(mut p) = dead.kind
+                        && self.promise_pool.len() < 1024
+                    {
+                        p.reset_pending();
+                        self.promise_pool.push(p);
+                    }
                     self.objects.free.push(idx as u32);
                     self.objects.live_count -= 1;
                     freed += 1;
@@ -3593,9 +4390,11 @@ fn trace_object_kind(
     match kind {
         ObjectKind::Ordinary | ObjectKind::Arguments | ObjectKind::Error { .. } => {}
         ObjectKind::Array(elems) => {
-            for &v in elems {
-                if let Some(c) = v.as_gc_root() {
-                    children.push(c);
+            if let Some(slice) = elems.as_boxed_slice() {
+                for &v in slice {
+                    if let Some(c) = v.as_gc_root() {
+                        children.push(c);
+                    }
                 }
             }
         }
@@ -3820,12 +4619,23 @@ fn trace_object_kind(
             if let Some(c) = p.result.as_gc_root() {
                 children.push(c);
             }
-            for rx in p.fulfill_reactions.iter().chain(p.reject_reactions.iter()) {
-                if let Some(c) = rx.resolve.as_gc_root() {
-                    children.push(c);
-                }
-                if let Some(c) = rx.reject.as_gc_root() {
-                    children.push(c);
+            for rx in p
+                .first_fulfill
+                .iter()
+                .chain(p.first_reject.iter())
+                .chain(p.fulfill_reactions.iter())
+                .chain(p.reject_reactions.iter())
+            {
+                match rx.target {
+                    PromiseTarget::Direct(child) => children.push(GcRoot::Object(child)),
+                    PromiseTarget::Capability { resolve, reject } => {
+                        if let Some(c) = resolve.as_gc_root() {
+                            children.push(c);
+                        }
+                        if let Some(c) = reject.as_gc_root() {
+                            children.push(c);
+                        }
+                    }
                 }
                 if let Some(c) = rx.handler.as_gc_root() {
                     children.push(c);
@@ -4026,21 +4836,27 @@ mod tests {
     fn js_array_repr_c_and_mutations() {
         let mut a = JsArray::new();
         assert!(a.is_empty());
+        assert_eq!(a.elem_kind(), ARRAY_ELEM_I32);
         a.push(JsValue::from_number(10.0));
         a.push(JsValue::from_number(20.0));
         a.extend_from_slice(&[JsValue::from_number(30.0), JsValue::from_number(40.0)]);
+        assert_eq!(a.elem_kind(), ARRAY_ELEM_I32);
         assert_eq!(a.len(), 4);
-        assert_eq!(a[2].as_number(), Some(30.0));
+        assert_eq!(a.get_val(2).and_then(JsValue::as_number), Some(30.0));
         assert_eq!(a.pop().and_then(JsValue::as_number), Some(40.0));
+        a.push(JsValue::from_number(1.5));
+        assert_eq!(a.elem_kind(), ARRAY_ELEM_F64);
+        assert_eq!(a.pop().and_then(JsValue::as_number), Some(1.5));
         a.insert(1, JsValue::from_number(15.0));
-        assert_eq!(a[1].as_number(), Some(15.0));
+        assert_eq!(a.elem_kind(), ARRAY_ELEM_BOXED);
+        assert_eq!(a.get_val(1).and_then(JsValue::as_number), Some(15.0));
         assert_eq!(a.remove(1).as_number(), Some(15.0));
         let b = a.clone();
         assert_ne!(a.ptr, b.ptr);
         assert_eq!(b.len(), 3);
         a.resize(5, JsValue::EMPTY);
         assert_eq!(a.len(), 5);
-        assert!(a[4].is_empty());
+        assert!(a.get_val(4).unwrap().is_empty());
         a.truncate(2);
         assert_eq!(a.len(), 2);
         a.clear();
@@ -4053,8 +4869,10 @@ mod tests {
         if let ObjectKind::Array(ref arr) = obj.kind {
             let ptr_off = (&raw const arr.ptr).cast::<u8>() as usize - base;
             let len_off = (&raw const arr.len).cast::<u8>() as usize - base;
+            let elem_kind_off = (&raw const arr.elem_kind).cast::<u8>() as usize - base;
             assert_eq!(ptr_off, kind_off + std::mem::align_of::<ObjectKind>());
-            assert_eq!(len_off, ptr_off + std::mem::size_of::<*mut JsValue>());
+            assert_eq!(len_off, ptr_off + std::mem::size_of::<*mut u8>());
+            assert_eq!(elem_kind_off, len_off + 2 * std::mem::size_of::<usize>());
         } else {
             panic!("expected ObjectKind::Array");
         }

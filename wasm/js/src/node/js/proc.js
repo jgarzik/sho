@@ -146,7 +146,7 @@
       }
     };
     const onPipeEof = (r) => {
-      if (r.readableEnded || (!r._flowing && r._buf.length === 0)) {
+      if (r.readableEnded || (!r._flowing && (r._buf === null || r._bufHead >= r._buf.length))) {
         openStreams--;
         maybeClose();
       } else {

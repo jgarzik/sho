@@ -25,21 +25,27 @@ architecture lives in [DESIGN.md](../DESIGN.md).
 Cranelift AOT (`shomado_{unicode,regexp,js}` plus all 13 Node/Web JS runtime
 bundles), dynamic Tier-1 -> Cranelift Tier-2 promotion, per-table direct
 `call_indirect` dispatch, hand-emitted PIC import stubs, a strict single-mapping
-2 MiB `WxArena` slab pool, and an authenticated disk code cache. Remaining work
-targets the steady-state JS gap against V8 TurboFan (see
+2 MiB `WxArena` slab pool, an authenticated disk code cache, loop-invariant
+property-shape/slot CSE, inline `Map`/`Set`/`Promise.then` fast paths, dense
+unboxed `i32`/`f64` arrays, direct global lexical cells, `Shape` property hash
+indexing, small-object slab allocation on `wasm32`, compile-time constant
+folding, and zero-copy HTTP header parsing. Remaining work targets the
+steady-state JS and small-packet I/O gap against V8 TurboFan (see
 [perf-ideas.md](perf-ideas.md)):
 
-- **JavaScript engine steady-state optimizations:**
-  - **Further JS specialization:** Loop-invariant property-shape/slot CSE,
-    inline `Map`/`Set` fast paths, top-level global lexical cells, lazy
-    per-function compilation, dense unboxed numeric arrays, and zero-copy HTTP
-    header parsing.
-  - **Guest Wasm arena allocator:** Replace `dlmalloc` for short-lived AST,
-    IR, Wasm-emit, and compiler scratch allocations in `shomado_js.wasm` with
-    a custom arena/bump allocator.
+- **Lazy per-function compilation:** Parse cold function bodies to source
+  ranges and emit stubs that compile AST -> WASM -> x86-64 on first invocation,
+  avoiding upfront codegen for large modules with unused functions.
+- **Compiler scratch arena allocator:** Use a dedicated bump/arena allocator
+  for short-lived AST, IR, and Wasm-emit scratch allocations in
+  `shomado_js.wasm` (complementing the steady-state small-object slab
+  allocator).
 - **Background/OSR tier-up:** Compile hot dynamic modules on a worker thread
   or at hot loop back-edges so single-call long loops promote mid-loop without
   blocking execution.
+- **TLS/HTTPS and small-packet I/O tuning:** Add a TLS/HTTPS streaming fast
+  path and further reduce per-request JS object overhead on sustained
+  keep-alive HTTP and small-packet TCP ping-pong workloads.
 
 ## 2. Product packaging (`shoken`, `shomado`, `shojs`), Windows I/O, and WASI
 

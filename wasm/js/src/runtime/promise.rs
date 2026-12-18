@@ -1,8 +1,8 @@
 //! ES6 `Promise`, microtask job queue, and host timer scheduling on [`Runtime`].
 
 use crate::gc::{
-    JsFunction, JsObject, ObjectKind, PromiseData, PromiseFinallyThunkData, PromiseReaction,
-    PromiseState, PropertyAttrs, WeakKey,
+    JsFunction, JsObject, ObjectKind, PromiseFinallyThunkData, PromiseReaction, PromiseState,
+    PromiseTarget, PropertyAttrs, WeakKey,
 };
 use crate::intern::{SYM_CONSTRUCTOR, SYM_LENGTH, SYM_THEN, SYM_WK_SPECIES};
 use crate::value::{GcRef, GcRoot, JsResult, JsThrow, JsValue};
@@ -17,13 +17,7 @@ impl Runtime {
     pub fn alloc_promise(&mut self, proto: GcRef) -> GcRef {
         self.maybe_gc_with_extra(&[], &[GcRoot::Object(proto)]);
         let mut obj = JsObject::new_ordinary(Some(proto));
-        obj.kind = ObjectKind::Promise(Box::new(PromiseData {
-            state: PromiseState::Pending,
-            result: JsValue::UNDEFINED,
-            fulfill_reactions: Vec::new(),
-            reject_reactions: Vec::new(),
-            handled: false,
-        }));
+        obj.kind = ObjectKind::Promise(self.heap.take_promise_data());
         self.heap.alloc_object(obj)
     }
 
@@ -103,16 +97,29 @@ impl Runtime {
 
     /// ECMA-262 `FulfillPromise(promise, value)`.
     pub fn fulfill_promise(&mut self, promise: GcRef, value: JsValue) {
-        let reactions = match &mut self.heap.get_object_mut(promise).kind {
+        let (first, rest) = match &mut self.heap.get_object_mut(promise).kind {
             ObjectKind::Promise(p) if p.state == PromiseState::Pending => {
                 p.state = PromiseState::Fulfilled;
                 p.result = value;
+                p.first_reject = None;
                 p.reject_reactions.clear();
-                std::mem::take(&mut p.fulfill_reactions)
+                let first = p.first_fulfill.take();
+                let rest = if p.fulfill_reactions.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut p.fulfill_reactions)
+                };
+                (first, rest)
             }
             _ => return,
         };
-        for reaction in reactions {
+        if let Some(reaction) = first {
+            self.microtasks.push_back(Microtask::Reaction {
+                reaction,
+                argument: value,
+            });
+        }
+        for reaction in rest {
             self.microtasks.push_back(Microtask::Reaction {
                 reaction,
                 argument: value,
@@ -122,16 +129,22 @@ impl Runtime {
 
     /// ECMA-262 `RejectPromise(promise, reason)`.
     pub fn reject_promise(&mut self, promise: GcRef, reason: JsValue) {
-        let (reactions, was_handled) = match &mut self.heap.get_object_mut(promise).kind {
+        let (first, rest, was_handled) = match &mut self.heap.get_object_mut(promise).kind {
             ObjectKind::Promise(p) if p.state == PromiseState::Pending => {
                 p.state = PromiseState::Rejected;
                 p.result = reason;
+                p.first_fulfill = None;
                 p.fulfill_reactions.clear();
-                let rxs = std::mem::take(&mut p.reject_reactions);
-                if !rxs.is_empty() {
+                let first = p.first_reject.take();
+                let rest = if p.reject_reactions.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut p.reject_reactions)
+                };
+                if first.is_some() || !rest.is_empty() {
                     p.handled = true;
                 }
-                (rxs, p.handled)
+                (first, rest, p.handled)
             }
             _ => return,
         };
@@ -141,7 +154,13 @@ impl Runtime {
         {
             node.unhandled_rejections.push_back(promise);
         }
-        for reaction in reactions {
+        if let Some(reaction) = first {
+            self.microtasks.push_back(Microtask::Reaction {
+                reaction,
+                argument: reason,
+            });
+        }
+        for reaction in rest {
             self.microtasks.push_back(Microtask::Reaction {
                 reaction,
                 argument: reason,
@@ -282,7 +301,10 @@ impl Runtime {
             }
         };
         let (resolve, reject) = match &self.heap.get_object(cap_ref).kind {
-            ObjectKind::Array(e) => (e[0], e[1]),
+            ObjectKind::Array(e) => (
+                e.get_val(0).unwrap_or(JsValue::UNDEFINED),
+                e.get_val(1).unwrap_or(JsValue::UNDEFINED),
+            ),
             _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
         };
         self.shadow.pop_to(saved_sp);
@@ -347,6 +369,23 @@ impl Runtime {
         resolve: JsValue,
         reject: JsValue,
     ) {
+        self.perform_promise_then_target(
+            promise_ref,
+            on_fulfilled,
+            on_rejected,
+            PromiseTarget::Capability { resolve, reject },
+        );
+    }
+
+    /// Attaches a fulfillment/rejection reaction pair targeting either a direct
+    /// built-in child `Promise` or a generic `(resolve, reject)` capability.
+    pub fn perform_promise_then_target(
+        &mut self,
+        promise_ref: GcRef,
+        on_fulfilled: JsValue,
+        on_rejected: JsValue,
+        target: PromiseTarget,
+    ) {
         let on_ful = if self.is_callable(on_fulfilled) {
             on_fulfilled
         } else {
@@ -358,22 +397,20 @@ impl Runtime {
             JsValue::UNDEFINED
         };
         let ful_rx = PromiseReaction {
-            resolve,
-            reject,
+            target,
             handler: on_ful,
             is_fulfill: true,
         };
         let rej_rx = PromiseReaction {
-            resolve,
-            reject,
+            target,
             handler: on_rej,
             is_fulfill: false,
         };
         let (state, result) = match &mut self.heap.get_object_mut(promise_ref).kind {
             ObjectKind::Promise(p) => match p.state {
                 PromiseState::Pending => {
-                    p.fulfill_reactions.push(ful_rx);
-                    p.reject_reactions.push(rej_rx);
+                    p.push_fulfill(ful_rx);
+                    p.push_reject(rej_rx);
                     p.handled = true;
                     return;
                 }
@@ -461,8 +498,15 @@ impl Runtime {
                     Microtask::Reaction { reaction, argument } => {
                         let root_ok = self.shadow.push(argument).is_some()
                             && self.shadow.push(reaction.handler).is_some()
-                            && self.shadow.push(reaction.resolve).is_some()
-                            && self.shadow.push(reaction.reject).is_some();
+                            && match reaction.target {
+                                PromiseTarget::Direct(child) => {
+                                    self.shadow.push(JsValue::from_object(child)).is_some()
+                                }
+                                PromiseTarget::Capability { resolve, reject } => {
+                                    self.shadow.push(resolve).is_some()
+                                        && self.shadow.push(reject).is_some()
+                                }
+                            };
                         if !root_ok {
                             self.shadow.pop_to(saved_sp);
                             self.pending_exception = saved_exc;
@@ -486,17 +530,27 @@ impl Runtime {
                                 }
                             }
                         };
-                        if is_reject_out {
-                            if !reaction.reject.is_undefined() {
-                                let _ = self.call_value(
-                                    reaction.reject,
-                                    JsValue::UNDEFINED,
-                                    &[out_val],
-                                );
+                        match reaction.target {
+                            PromiseTarget::Direct(child) => {
+                                if is_reject_out {
+                                    self.reject_promise(child, out_val);
+                                } else if !out_val.is_object() {
+                                    self.fulfill_promise(child, out_val);
+                                } else {
+                                    self.resolve_promise(child, out_val);
+                                }
                             }
-                        } else if !reaction.resolve.is_undefined() {
-                            let _ =
-                                self.call_value(reaction.resolve, JsValue::UNDEFINED, &[out_val]);
+                            PromiseTarget::Capability { resolve, reject } => {
+                                if is_reject_out {
+                                    if !reject.is_undefined() {
+                                        let _ =
+                                            self.call_value(reject, JsValue::UNDEFINED, &[out_val]);
+                                    }
+                                } else if !resolve.is_undefined() {
+                                    let _ =
+                                        self.call_value(resolve, JsValue::UNDEFINED, &[out_val]);
+                                }
+                            }
                         }
                     }
                     Microtask::Callback(cb) => {

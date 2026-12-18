@@ -12,7 +12,76 @@ use crate::ast::{
 };
 use crate::fxhash::FxHashSet as HashSet;
 use crate::gc::{PropertyAttrs, ShapeTable, SuspendKind};
-use crate::value::{SymId, V_BOOL_FALSE, V_INT_BIAS, V_INT_LO, V_TAG_BASE};
+use crate::value::{
+    JsValue, SymId, V_BOOL_FALSE, V_INT_BIAS, V_INT_LO, V_TAG_BASE, to_int32, to_uint32,
+};
+
+/// Maximum recursion depth for compile-time constant folding so deeply nested
+/// left-leaning non-constant chains stay strictly `O(N)` instead of `O(N^2)`.
+const MAX_CONST_EVAL_DEPTH: u32 = 32;
+
+/// Evaluates pure side-effect-free constant literal expressions at compile time
+/// according to exact IEEE-754 / ECMA-262 numeric and boolean semantics.
+pub(super) fn const_eval_expr(expr: &Expr) -> Option<JsValue> {
+    const_eval_expr_depth(expr, 0)
+}
+
+fn const_eval_expr_depth(expr: &Expr, depth: u32) -> Option<JsValue> {
+    if depth >= MAX_CONST_EVAL_DEPTH {
+        return None;
+    }
+    match expr {
+        Expr::Number(n) => Some(JsValue::from_number(*n)),
+        Expr::Bool(b) => Some(JsValue::from_bool(*b)),
+        Expr::Null => Some(JsValue::NULL),
+        Expr::Unary(op, inner) => {
+            let v = const_eval_expr_depth(inner, depth + 1)?;
+            match op {
+                UnaryOp::Neg => v.as_number().map(|n| JsValue::from_number(-n)),
+                UnaryOp::Pos => v.as_number().map(JsValue::from_number),
+                UnaryOp::BitNot => v.as_number().map(|n| JsValue::from_i32(!to_int32(n))),
+                UnaryOp::Not => {
+                    let truthy = if let Some(n) = v.as_number() {
+                        n != 0.0 && !n.is_nan()
+                    } else {
+                        v.as_bool().unwrap_or(false)
+                    };
+                    Some(JsValue::from_bool(!truthy))
+                }
+                UnaryOp::Void => Some(JsValue::UNDEFINED),
+                _ => None,
+            }
+        }
+        Expr::Binary(op, lhs, rhs) => {
+            let x = const_eval_expr_depth(lhs, depth + 1)?.as_number()?;
+            let y = const_eval_expr_depth(rhs, depth + 1)?.as_number()?;
+            let out = match op {
+                BinOp::Add => JsValue::from_number(x + y),
+                BinOp::Sub => JsValue::from_number(x - y),
+                BinOp::Mul => JsValue::from_number(x * y),
+                BinOp::Div => JsValue::from_number(x / y),
+                BinOp::Mod => JsValue::from_number(x % y),
+                BinOp::BitAnd => JsValue::from_i32(to_int32(x) & to_int32(y)),
+                BinOp::BitOr => JsValue::from_i32(to_int32(x) | to_int32(y)),
+                BinOp::BitXor => JsValue::from_i32(to_int32(x) ^ to_int32(y)),
+                BinOp::Shl => JsValue::from_i32(to_int32(x).wrapping_shl(to_uint32(y) & 31)),
+                BinOp::Shr => JsValue::from_i32(to_int32(x).wrapping_shr(to_uint32(y) & 31)),
+                BinOp::UShr => {
+                    JsValue::from_number(f64::from(to_uint32(x).wrapping_shr(to_uint32(y) & 31)))
+                }
+                BinOp::Lt => JsValue::from_bool(x < y),
+                BinOp::Le => JsValue::from_bool(x <= y),
+                BinOp::Gt => JsValue::from_bool(x > y),
+                BinOp::Ge => JsValue::from_bool(x >= y),
+                BinOp::Eq | BinOp::StrictEq => JsValue::from_bool(x == y),
+                BinOp::Neq | BinOp::StrictNeq => JsValue::from_bool(x != y),
+                _ => return None,
+            };
+            Some(out)
+        }
+        _ => None,
+    }
+}
 
 use super::capture::is_anonymous_fn_def;
 use super::{ABRUPT_RETURN, ABRUPT_THROW, FuncCompiler, P_RT};
@@ -64,18 +133,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     pub(super) fn compile_expr_inner(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+        if let Some(val) = const_eval_expr(expr) {
+            self.body.local_get(self.l_faddr);
+            self.body.i64_const(val.to_bits() as i64);
+            self.body.i64_store(3, dst * 8);
+            return Ok(());
+        }
         match expr {
-            Expr::Null => {
-                self.emit_store_null(dst);
-                Ok(())
-            }
-            Expr::Bool(b) => {
-                self.emit_store_bool(dst, *b);
-                Ok(())
-            }
-            Expr::Number(n) => {
-                self.emit_store_number(dst, *n);
-                Ok(())
+            Expr::Null | Expr::Bool(_) | Expr::Number(_) => {
+                unreachable!("handled by const_eval_expr")
             }
             Expr::BigInt(raw) => {
                 let bi = crate::bigint::JsBigInt::parse_literal(raw)

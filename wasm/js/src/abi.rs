@@ -711,7 +711,7 @@ pub extern "C" fn js_rt_global_get(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
 pub extern "C" fn js_rt_global_typeof(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let name = SymId(sym);
-        if let Some(&(val, _)) = rt.global_lex.get(&name) {
+        if let Some((val, _)) = rt.get_global_lex_entry(name) {
             if val.is_empty() {
                 let s = rt.interner.get(name).into_owned();
                 rt.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
@@ -974,6 +974,148 @@ pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
 
 /// Intrinsic `Array.prototype.push` single-argument helper invoked by the inline
 /// `arr.push(x)` fast path on capacity growth or post-arg array freeze/seal.
+/// Direct register-passing fast helpers for `Map.prototype.{get,set,has,delete}`
+/// and `Set.prototype.{add,has,delete}` when the receiver is a plain `Map`/`Set`
+/// inheriting an unmutated intrinsic prototype (zero `ShadowStack` spills).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_map_get_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> u64 {
+    with_rt(rt_ptr, |rt| {
+        crate::builtins::map_get(rt, GcRef(obj_ref), JsValue::from_bits(key_bits))
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_bits()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_map_set_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64, val_bits: u64) {
+    with_rt(rt_ptr, |rt| {
+        crate::builtins::map_set(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+            JsValue::from_bits(val_bits),
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_map_has_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        i32::from(crate::builtins::map_has(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_map_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        i32::from(crate::builtins::map_delete(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_add_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) {
+    with_rt(rt_ptr, |rt| {
+        crate::builtins::set_add(rt, GcRef(obj_ref), JsValue::from_bits(key_bits));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_has_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        i32::from(crate::builtins::set_has(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        i32::from(crate::builtins::set_delete(
+            rt,
+            GcRef(obj_ref),
+            JsValue::from_bits(key_bits),
+        ))
+    })
+}
+
+/// Direct register-passing fast helper for `Promise.prototype.then(onFul, onRej)`
+/// when receiver is a plain `%Promise%` inheriting an intact prototype.
+/// Returns the child `Promise` `JsValue` bits, or `V_EMPTY` on pending exception.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_promise_then_fast(
+    rt_ptr: u32,
+    p_ref: u32,
+    on_ful_bits: u64,
+    on_rej_bits: u64,
+) -> u64 {
+    with_rt(rt_ptr, |rt| {
+        let p_ref = GcRef(p_ref);
+        let on_ful = JsValue::from_bits(on_ful_bits);
+        let on_rej = JsValue::from_bits(on_rej_bits);
+        let is_fast = {
+            let obj = rt.heap.get_object(p_ref);
+            matches!(obj.kind, ObjectKind::Promise(_))
+                && obj.shape == crate::gc::ShapeTable::EMPTY
+                && obj.proto_raw == rt.fast_promise_proto
+        };
+        if is_fast {
+            let proto = rt.intrinsics.promise_proto;
+            rt.maybe_gc_with_extra(
+                &[on_ful, on_rej],
+                &[
+                    crate::value::GcRoot::Object(p_ref),
+                    crate::value::GcRoot::Object(proto),
+                ],
+            );
+            let mut obj = JsObject::new_ordinary(Some(proto));
+            obj.kind = ObjectKind::Promise(rt.heap.take_promise_data());
+            let child_ref = rt.heap.alloc_object(obj);
+            rt.perform_promise_then_target(
+                p_ref,
+                on_ful,
+                on_rej,
+                crate::gc::PromiseTarget::Direct(child_ref),
+            );
+            return JsValue::from_object(child_ref).to_bits();
+        }
+        // Root receiver and both callbacks across the fallback `call_native`,
+        // which may invoke user `Symbol.species` / subclass constructors and GC.
+        let saved_sp = rt.shadow.sp();
+        let p_val = JsValue::from_object(p_ref);
+        if rt.shadow.push(p_val).is_none()
+            || rt.shadow.push(on_ful).is_none()
+            || rt.shadow.push(on_rej).is_none()
+        {
+            rt.shadow.pop_to(saved_sp);
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return crate::value::V_EMPTY;
+        }
+        let res = crate::builtins::call_native(
+            rt,
+            crate::gc::NativeFn::PromiseProtoThen,
+            p_val,
+            &[on_ful, on_rej],
+            false,
+        );
+        rt.shadow.pop_to(saved_sp);
+        match res {
+            Ok(v) => v.to_bits(),
+            Err(JsThrow) => crate::value::V_EMPTY,
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_array_push_intrinsic(
     rt_ptr: u32,
@@ -1734,12 +1876,11 @@ pub extern "C" fn js_rt_get_elem(rt_ptr: u32, obj_slot: u32, key_slot: u32, dst:
             && let Some(obj_ref) = obj.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(obj_ref).kind
             && (i as u64) < (elems.len() as u64)
+            && let Some(v) = elems.get_val(i as usize)
+            && !v.is_empty()
         {
-            let v = elems[i as usize];
-            if !v.is_empty() {
-                rt.shadow.set(dst as usize, v);
-                return 0;
-            }
+            rt.shadow.set(dst as usize, v);
+            return 0;
         }
         match rt.get_property_val(obj, key) {
             Ok(v) => {
@@ -1771,12 +1912,10 @@ pub extern "C" fn js_rt_set_elem(
                 && !o.is_proto
                 && let ObjectKind::Array(elems) = &mut o.kind
                 && (i as u64) < (elems.len() as u64)
+                && elems.get_val(i as usize).is_some_and(|v| !v.is_empty())
             {
-                let slot = &mut elems[i as usize];
-                if !slot.is_empty() {
-                    *slot = val;
-                    return 0;
-                }
+                elems.set_val(i as usize, val);
+                return 0;
             }
         }
         to_status(rt.set_property_val(obj, key, val, strict != 0).map(|_| ()))
@@ -2253,41 +2392,34 @@ pub extern "C" fn js_rt_iter_close(rt_ptr: u32, iter_slot: u32, is_throw: u32) -
 
 /// Enters or resumes a compiled ES6 Generator state machine.
 ///
-/// Returns the next basic-block PC (`0` on initial start; `>= 1` on resume).
-/// When `pc > 0`, restores the generator's saved shadow-stack frame into
-/// `shadow[f_base .. f_base + num_slots]`.
+/// Returns packed `u64`: `lo32 = next basic-block PC` (`0` on initial start;
+/// `>= 1` on resume), `hi32 = saved JsEnv GcRef.0` (`u32::MAX` if `None`).
+/// When `pc > 0`, restores the generator's saved shadow-stack frame directly
+/// into `shadow[f_base .. f_base + num_slots]` without intermediate allocation.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_slots: u32) -> i32 {
+pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_slots: u32) -> u64 {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
         let Some(gen_ref) = gen_val.as_object_ref() else {
-            return 0;
+            return (u64::from(u32::MAX)) << 32;
         };
-        let (pc, saved) = match rt.gen_data(gen_ref) {
-            Some(g) => (g.pc, g.saved_slots.clone()),
-            None => return 0,
+        let gen_data = match &rt.heap.get_object(gen_ref).kind {
+            ObjectKind::Generator(g) => Some(g.as_ref()),
+            ObjectKind::AsyncFrame(f) => Some(&f.frame),
+            ObjectKind::AsyncGenerator(ag) => Some(&ag.frame),
+            _ => None,
         };
+        let Some(g) = gen_data else {
+            return (u64::from(u32::MAX)) << 32;
+        };
+        let pc = g.pc;
+        let saved_env = g.saved_env.map_or(u32::MAX, |r| r.0);
         if pc > 0 {
-            let n = saved.len().min(num_slots as usize);
-            for (i, &v) in saved.iter().take(n).enumerate() {
-                rt.shadow.set(f_base as usize + i, v);
-            }
+            let n = g.saved_slots.len().min(num_slots as usize);
+            rt.shadow
+                .copy_from_slice(f_base as usize, &g.saved_slots[..n]);
         }
-        pc as i32
-    })
-}
-
-/// Returns the saved `JsEnv` `GcRef.0` (`u32::MAX` if `None`) for a resuming state machine.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gen_saved_env(rt_ptr: u32, gen_slot: u32) -> u32 {
-    with_rt(rt_ptr, |rt| {
-        let gen_val = rt.shadow.get(gen_slot as usize);
-        let Some(gen_ref) = gen_val.as_object_ref() else {
-            return u32::MAX;
-        };
-        rt.gen_data(gen_ref)
-            .and_then(|g| g.saved_env)
-            .map_or(u32::MAX, |r| r.0)
+        u64::from(pc) | (u64::from(saved_env) << 32)
     })
 }
 
@@ -2325,18 +2457,23 @@ pub extern "C" fn js_rt_gen_yield(
         let Some(gen_ref) = gen_val.as_object_ref() else {
             return;
         };
-        let mut snapshot = Vec::with_capacity(num_slots as usize);
-        for i in 0..num_slots as usize {
-            snapshot.push(rt.shadow.get(f_base as usize + i));
-        }
         let saved_env = if cur_env == u32::MAX {
             None
         } else {
             Some(GcRef(cur_env))
         };
-        if let Some(g) = rt.gen_data_mut(gen_ref) {
+        // Snapshot the shadow-stack range directly into `g.saved_slots` in place,
+        // reusing its existing capacity across repeated `yield` suspensions.
+        let shadow = &rt.shadow;
+        let gen_data = match &mut rt.heap.get_object_mut(gen_ref).kind {
+            ObjectKind::Generator(g) => Some(&mut **g),
+            ObjectKind::AsyncFrame(f) => Some(&mut f.frame),
+            ObjectKind::AsyncGenerator(ag) => Some(&mut ag.frame),
+            _ => None,
+        };
+        if let Some(g) = gen_data {
             g.pc = resume_pc;
-            g.saved_slots = snapshot;
+            shadow.copy_range_into(f_base as usize, num_slots as usize, &mut g.saved_slots);
             g.saved_env = saved_env;
             g.yield_val = yield_val;
             g.did_yield = true;
@@ -2725,10 +2862,7 @@ pub extern "C" fn js_rt_array_get_unchecked(rt_ptr: u32, arr_slot: u32, idx: u32
         let val = if let Some(r) = arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems
-                .get(idx as usize)
-                .copied()
-                .unwrap_or(JsValue::UNDEFINED)
+            elems.get_val(idx as usize).unwrap_or(JsValue::UNDEFINED)
         } else {
             JsValue::UNDEFINED
         };

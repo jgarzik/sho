@@ -1148,7 +1148,7 @@ fn construct_typed_array(
         let _ = items_val;
         for i in 0..len {
             let v = match &rt.heap.get_object(items_ref).kind {
-                ObjectKind::Array(e) => e[i],
+                ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
                 _ => JsValue::UNDEFINED,
             };
             write_typed_array_elem(rt, ta_ref, i, v)?;
@@ -1682,7 +1682,7 @@ pub fn call_typed_array_native(
                 let (out_ref, _) = require_typed_array(rt, out)?;
                 for i in 0..len {
                     let raw = match &rt.heap.get_object(items_ref).kind {
-                        ObjectKind::Array(e) => e[i],
+                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
                         _ => JsValue::UNDEFINED,
                     };
                     let val = if has_map {
@@ -2000,7 +2000,7 @@ pub fn call_typed_array_native(
                 rt.root_push(out_val)?;
                 for i in 0..klen {
                     let v = match &rt.heap.get_object(kept_ref).kind {
-                        ObjectKind::Array(e) => e[i],
+                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
                         _ => JsValue::UNDEFINED,
                     };
                     write_typed_array_elem(rt, out_ref, i, v)?;
@@ -2313,13 +2313,13 @@ pub fn call_typed_array_native(
                 let n = ta.length;
                 for i in 1..n {
                     let key = match &rt.heap.get_object(snap_ref).kind {
-                        ObjectKind::Array(e) => e[i],
+                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
                         _ => JsValue::UNDEFINED,
                     };
                     let mut j = i;
                     while j > 0 {
                         let prev = match &rt.heap.get_object(snap_ref).kind {
-                            ObjectKind::Array(e) => e[j - 1],
+                            ObjectKind::Array(e) => e.get_val(j - 1).unwrap_or(JsValue::UNDEFINED),
                             _ => JsValue::UNDEFINED,
                         };
                         let ord_v = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[prev, key])?;
@@ -2327,7 +2327,7 @@ pub fn call_typed_array_native(
                         if ord > 0.0 {
                             if let ObjectKind::Array(e) = &mut rt.heap.get_object_mut(snap_ref).kind
                             {
-                                e[j] = prev;
+                                e.set_val(j, prev);
                             }
                             j -= 1;
                         } else {
@@ -2335,12 +2335,12 @@ pub fn call_typed_array_native(
                         }
                     }
                     if let ObjectKind::Array(e) = &mut rt.heap.get_object_mut(snap_ref).kind {
-                        e[j] = key;
+                        e.set_val(j, key);
                     }
                 }
                 for i in 0..n {
                     let v = match &rt.heap.get_object(snap_ref).kind {
-                        ObjectKind::Array(e) => e[i],
+                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
                         _ => JsValue::UNDEFINED,
                     };
                     write_typed_array_elem(rt, ta_ref, i, v)?;

@@ -4109,3 +4109,203 @@ const cp = require('node:child_process');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "EXT_REV_1218_OK\n");
 }
+
+#[test]
+fn layer_b_http_security_and_opts_snapshot_regressions() {
+    let dir = std::env::temp_dir().join(format!("shojs_layer_b_http_sec_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("test.js");
+    fs::write(
+        &script,
+        r#"
+const assert = require('node:assert');
+const http = require('node:http');
+const net = require('node:net');
+
+(async () => {
+  // 1. Synthesized Host header with CRLF must be rejected (Finding #15).
+  assert.throws(() => {
+    http.request({ host: '127.0.0.1\r\nX-Injected: 1', port: 80, path: '/' });
+  }, TypeError);
+
+  // 2. Duplicate Transfer-Encoding: chunked on a request must be rejected with 400 (Finding #6).
+  let reqCount = 0;
+  const srv = http.createServer((req, res) => {
+    reqCount++;
+    res.end('ok:' + req.url);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  const rawResp = await new Promise((resolve, reject) => {
+    let buf = '';
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write(
+        'POST /smuggle HTTP/1.1\r\nHost: 127.0.0.1\r\n' +
+        'Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n'
+      );
+    });
+    sock.on('data', (d) => { buf += d.toString(); });
+    sock.on('end', () => resolve(buf));
+    sock.on('error', reject);
+  });
+  assert.ok(rawResp.startsWith('HTTP/1.1 400'), 'expected 400 for duplicate chunked TE, got: ' + rawResp);
+  assert.strictEqual(reqCount, 0);
+
+  // 3. Request with > 2000 headers must be rejected with 400 (Finding #6 DoS cap).
+  const manyHeaders = 'GET /many HTTP/1.1\r\nHost: 127.0.0.1\r\n' +
+    Array.from({ length: 2005 }, (_, i) => `X-H${i}: 1\r\n`).join('') + '\r\n';
+  const manyResp = await new Promise((resolve, reject) => {
+    let buf = '';
+    const sock = net.connect(port, '127.0.0.1', () => { sock.write(manyHeaders); });
+    sock.on('data', (d) => { buf += d.toString(); });
+    sock.on('end', () => resolve(buf));
+    sock.on('error', reject);
+  });
+  assert.ok(manyResp.startsWith('HTTP/1.1 400'), 'expected 400 for >2000 headers, got: ' + manyResp);
+  assert.strictEqual(reqCount, 0);
+
+  // 4. Caller mutating `opts` after `http.request(opts)` must not alter snapshotted request (Finding #8).
+  const sharedOpts = { hostname: '127.0.0.1', port, path: '/first', agent: false };
+  const req = http.request(sharedOpts);
+  sharedOpts.agent = undefined;
+  sharedOpts.family = 6;
+  sharedOpts.lookup = () => { throw new Error('mutated lookup must not run'); };
+  const body = await new Promise((resolve, reject) => {
+    req.on('response', (res) => {
+      let b = '';
+      res.on('data', (c) => { b += c.toString(); });
+      res.on('end', () => resolve(b));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.strictEqual(body, 'ok:/first');
+
+  // 5. Mutated Array header value containing CRLF must be rejected in b_http_format_head fallback.
+  await assert.rejects(async () => {
+    const arrVal = ['ok'];
+    const badReq = http.request({ hostname: '127.0.0.1', port, path: '/hdr-split', agent: false });
+    badReq.setHeader('X-Mutated', arrVal);
+    arrVal[0] = 'ok\r\nX-Injected: 1';
+    await new Promise((resolve, reject) => {
+      badReq.on('error', reject);
+      badReq.on('response', resolve);
+      badReq.end();
+    });
+  }, TypeError);
+
+  await new Promise((r) => srv.close(r));
+  console.log('LAYER_B_HTTP_SEC_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "layer_b_http_security_and_opts_snapshot_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "LAYER_B_HTTP_SEC_OK\n"
+    );
+}
+
+#[test]
+fn code_cache_disabled_when_sandbox_overlaps_cache_dir() {
+    let base = std::env::temp_dir().join(format!(
+        "shojs_cc_sandbox_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir_default_fs = base.join("cache_default_fs");
+    let dir_overlap_parent = base.join("shared_root");
+    let dir_overlap_cache = dir_overlap_parent.join("cache");
+    let dir_disjoint_work = base.join("work_only");
+    let dir_disjoint_cache = base.join("cache_disjoint");
+    fs::create_dir_all(&dir_overlap_parent).unwrap();
+    fs::create_dir_all(&dir_disjoint_work).unwrap();
+
+    // Hot loop forces Cranelift Tier-2 compilation + DiskCodeCache store when enabled.
+    let hot_js =
+        "function f(x){return (x+1)|0;} let s=0; for(let i=0;i<300000;i++) s=f(s); console.log(s);";
+
+    // 1. `--deny-run --deny-net` with implicit `/` RW overlaps `<cache_dir>`: cache MUST stay disabled.
+    let out1 = run_shojs(
+        &[
+            "--deny-run",
+            "--deny-net",
+            "--code-cache-dir",
+            dir_default_fs.to_str().unwrap(),
+            "-e",
+            hot_js,
+        ],
+        None,
+    );
+    assert!(
+        out1.status.success(),
+        "case 1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        !dir_default_fs.join("key").exists(),
+        "DiskCodeCache MUST be disabled when --deny-run/--deny-net has implicit / FS access"
+    );
+
+    // 2. `--deny-all --allow-write=<parent>` overlapping `<cache_dir>`: cache MUST stay disabled.
+    let allow_write_arg = format!("--allow-write={}", dir_overlap_parent.display());
+    let out2 = run_shojs(
+        &[
+            "--deny-all",
+            &allow_write_arg,
+            "--code-cache-dir",
+            dir_overlap_cache.to_str().unwrap(),
+            "-e",
+            hot_js,
+        ],
+        None,
+    );
+    assert!(
+        out2.status.success(),
+        "case 2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        !dir_overlap_cache.join("key").exists(),
+        "DiskCodeCache MUST be disabled when --allow-write overlaps cache_dir"
+    );
+
+    // 3. `--deny-all --allow-read=<disjoint>` with non-overlapping `<cache_dir>`: cache stays enabled.
+    let allow_read_arg = format!("--allow-read={}", dir_disjoint_work.display());
+    let out3 = run_shojs(
+        &[
+            "--deny-all",
+            &allow_read_arg,
+            "--code-cache-dir",
+            dir_disjoint_cache.to_str().unwrap(),
+            "-e",
+            hot_js,
+        ],
+        None,
+    );
+    assert!(
+        out3.status.success(),
+        "case 3 failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    assert!(
+        dir_disjoint_cache.join("key").exists(),
+        "DiskCodeCache should remain enabled when sandbox FS roots do not overlap cache_dir"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -136,6 +136,10 @@
       this._recvUd = 0;
       this._recvSize = 16384;
       this._onRecv = null;
+      this._onSendDone = null;
+      this._sendBuf = null;
+      this._sendOff = 0;
+      this._sendCb = null;
       this._refed = true;
       this._connecting = false;
       this._closed = false;
@@ -232,7 +236,7 @@
           } else if (status < 16384 && this._recvSize > 16384) {
             this._recvSize = 16384;
           }
-          this._resetTimeout();
+          if (this._timeoutMs > 0) this._resetTimeout();
           this.bytesRead += status;
           this.push(data);
           if (!this._closed && !this.destroyed && !this._ended) {
@@ -361,17 +365,41 @@
       }
       return this;
     }
-    _sendRest(buf, off, cb) {
-      if (!this._fd || this._closed) { cb(new Error('Socket closed during write')); return; }
-      b.netSend(this._fd, buf.subarray(off), (status, osErrno) => {
-        if (status < 0) { cb(makeRingError(status, 'write', osErrno)); return; }
-        if (this._timeoutMs > 0) this._resetTimeout();
-        this.bytesWritten += status;
-        const nextOff = off + status;
-        if (nextOff < buf.length && status > 0) this._sendRest(buf, nextOff, cb);
-        else if (nextOff < buf.length) cb(makeRingError(-10, 'write'));
-        else cb();
-      });
+    _getSendDone() {
+      let fn = this._onSendDone;
+      if (!fn) {
+        fn = (status, osErrno) => {
+          const buf = this._sendBuf;
+          const off = this._sendOff;
+          const cb = this._sendCb;
+          if (status < 0) {
+            this._sendBuf = null;
+            this._sendCb = null;
+            cb(makeRingError(status, 'write', osErrno));
+            return;
+          }
+          if (this._timeoutMs > 0) this._resetTimeout();
+          this.bytesWritten += status;
+          const nextOff = off + status;
+          if (nextOff < buf.length && status > 0) {
+            if (!this._fd || this._closed) {
+              this._sendBuf = null;
+              this._sendCb = null;
+              cb(new Error('Socket closed during write'));
+              return;
+            }
+            this._sendOff = nextOff;
+            b.netSend(this._fd, buf.subarray(nextOff), fn);
+            return;
+          }
+          this._sendBuf = null;
+          this._sendCb = null;
+          if (nextOff < buf.length) cb(makeRingError(-10, 'write'));
+          else cb();
+        };
+        this._onSendDone = fn;
+      }
+      return fn;
     }
     _write(chunk, encoding, cb) {
       if (this._connecting) {
@@ -381,14 +409,10 @@
       if (!this._fd || this._closed) { cb(new Error('Socket is closed')); return; }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8');
       if (buf.length === 0) { cb(); return; }
-      b.netSend(this._fd, buf, (status, osErrno) => {
-        if (status < 0) { cb(makeRingError(status, 'write', osErrno)); return; }
-        if (this._timeoutMs > 0) this._resetTimeout();
-        this.bytesWritten += status;
-        if (status < buf.length && status > 0) this._sendRest(buf, status, cb);
-        else if (status < buf.length) cb(makeRingError(-10, 'write'));
-        else cb();
-      });
+      this._sendBuf = buf;
+      this._sendOff = 0;
+      this._sendCb = cb;
+      b.netSend(this._fd, buf, this._getSendDone());
     }
     _writev(batch, cb) {
       if (this._connecting) {

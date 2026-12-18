@@ -1394,6 +1394,90 @@ pub unsafe fn call_compiled_js(
     1
 }
 
+#[cfg(target_arch = "wasm32")]
+type CompiledJsFast0 = extern "C" fn(u32, u32, u64) -> u64;
+#[cfg(target_arch = "wasm32")]
+type CompiledJsFast1 = extern "C" fn(u32, u32, u64, u64) -> u64;
+#[cfg(target_arch = "wasm32")]
+type CompiledJsFast2 = extern "C" fn(u32, u32, u64, u64, u64) -> u64;
+#[cfg(target_arch = "wasm32")]
+type CompiledJsFast3 = extern "C" fn(u32, u32, u64, u64, u64, u64) -> u64;
+
+/// Invokes a register-ABI compiled JS function (`fast_arity` in `0..=3`) directly
+/// through `__indirect_function_table` without `ShadowStack` argument/return marshaling.
+///
+/// # Safety
+/// - `rt_ptr` must be the valid linear-memory address of the active `Runtime`.
+/// - `fast_table_slot` must reference a validated compiled JS fast entry point matching `arity`.
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn call_compiled_fast(
+    fast_table_slot: u32,
+    arity: u8,
+    rt_ptr: u32,
+    env_ref: u32,
+    this_bits: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 {
+    match arity {
+        0 => {
+            let Some(f): Option<CompiledJsFast0> =
+                (unsafe { std::mem::transmute(fast_table_slot as usize) })
+            else {
+                return crate::value::V_EMPTY;
+            };
+            f(rt_ptr, env_ref, this_bits)
+        }
+        1 => {
+            let Some(f): Option<CompiledJsFast1> =
+                (unsafe { std::mem::transmute(fast_table_slot as usize) })
+            else {
+                return crate::value::V_EMPTY;
+            };
+            f(rt_ptr, env_ref, this_bits, a0)
+        }
+        2 => {
+            let Some(f): Option<CompiledJsFast2> =
+                (unsafe { std::mem::transmute(fast_table_slot as usize) })
+            else {
+                return crate::value::V_EMPTY;
+            };
+            f(rt_ptr, env_ref, this_bits, a0, a1)
+        }
+        3 => {
+            let Some(f): Option<CompiledJsFast3> =
+                (unsafe { std::mem::transmute(fast_table_slot as usize) })
+            else {
+                return crate::value::V_EMPTY;
+            };
+            f(rt_ptr, env_ref, this_bits, a0, a1, a2)
+        }
+        _ => crate::value::V_EMPTY,
+    }
+}
+
+/// Host-target stub for [`call_compiled_fast`].
+///
+/// # Safety
+/// Matches the `wasm32` signature; never invokes indirect code on host targets.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn call_compiled_fast(
+    _fast_table_slot: u32,
+    _arity: u8,
+    _rt_ptr: u32,
+    _env_ref: u32,
+    _this_bits: u64,
+    _a0: u64,
+    _a1: u64,
+    _a2: u64,
+) -> u64 {
+    crate::value::V_EMPTY
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

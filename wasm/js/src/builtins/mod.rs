@@ -9,7 +9,7 @@ mod promise;
 mod string;
 
 pub(crate) use array::{alloc_rooted_empty_array, push_array_elem};
-pub(crate) use collections::{map_get, map_set, set_add, set_delete, set_has};
+pub(crate) use collections::{map_delete, map_get, map_has, map_set, set_add, set_delete, set_has};
 
 pub(super) const MAX_SAFE_ARRAY_LENGTH: u64 = (1u64 << 53) - 1;
 pub(super) const MAX_ARRAY_ALLOC_LEN: usize = 2_097_152;
@@ -1358,6 +1358,9 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     rt.heap.get_object_mut(rt.intrinsics.string_proto).is_proto = true;
     rt.fast_array_proto = rt.intrinsics.array_proto.0;
     rt.fast_string_valid = 1;
+    rt.fast_map_proto = rt.intrinsics.map_proto.0;
+    rt.fast_set_proto = rt.intrinsics.set_proto.0;
+    rt.fast_promise_proto = rt.intrinsics.promise_proto.0;
 }
 
 pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {

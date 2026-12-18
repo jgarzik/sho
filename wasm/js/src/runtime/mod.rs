@@ -35,6 +35,14 @@ pub const MAX_CALL_DEPTH: u32 = 128;
 pub(super) const MAX_MICROTASKS_PER_TURN: usize = 100_000;
 pub const MAX_ITER_ELEMS: usize = 1_000_000;
 
+/// Outcome of stepping an ES6 Generator without allocating `{ value, done }`.
+pub(crate) enum GenStepOutcome {
+    Yielded(JsValue),
+    Done(JsValue),
+    /// Raw inner iterator result object delegated via `yield*`.
+    RawResult(JsValue),
+}
+
 /// Callback invoked by indirect `eval(...)` and `Function(...)` to compile and
 /// execute JavaScript source dynamically via `sho.ring_enter`.
 pub type EvalCompilerFn = fn(&mut Runtime, &str, bool) -> JsResult<JsValue>;
@@ -614,10 +622,24 @@ pub struct Runtime {
     /// Non-zero while `String.prototype` & `Object.prototype` remain unmutated
     /// (offset 40 = `RT_OFF_FAST_STRING_VALID` on `wasm32`).
     pub fast_string_valid: u32,
-    /// Alignment pad keeping `heap` 8-byte aligned at offset 48 on `wasm32`.
-    _hdr_pad: u32,
-    /// Kept at offset 48 (`RT_OFF_OBJECTS_PTR` = 48, `RT_OFF_ENVS_PTR` = 80,
-    /// `RT_OFF_STRINGS_PTR` = 112) so inline property ICs, array ops, `JsEnv`,
+    /// Holds `intrinsics.map_proto.0` while `Map.prototype` & `Object.prototype`
+    /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 44 = `RT_OFF_FAST_MAP_PROTO`).
+    pub fast_map_proto: u32,
+    /// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
+    /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 48 = `RT_OFF_FAST_SET_PROTO`).
+    pub fast_set_proto: u32,
+    /// Holds `intrinsics.promise_proto.0` while `Promise`, `Promise.prototype`,
+    /// and `Object.prototype` remain unmutated, else `FAST_BUILTIN_INVALID`
+    /// (offset 52 = `RT_OFF_FAST_PROMISE_PROTO`).
+    pub fast_promise_proto: u32,
+    /// Raw `wasm32` pointer to `global_lex_cells.as_ptr()` (`0` during
+    /// `vm.runInContext`, offset 56 = `RT_OFF_GLOBAL_LEX_PTR`).
+    pub global_lex_ptr: u32,
+    /// Number of entries in `global_lex_cells` (`0` during `vm.runInContext`,
+    /// offset 60 = `RT_OFF_GLOBAL_LEX_LEN`, keeping `heap` 8-byte aligned at 64).
+    pub global_lex_len: u32,
+    /// Kept at offset 64 (`RT_OFF_OBJECTS_PTR` = 64, `RT_OFF_ENVS_PTR` = 96,
+    /// `RT_OFF_STRINGS_PTR` = 128) so inline property ICs, array ops, `JsEnv`,
     /// `String`, and `call_indirect` fast paths index GC arenas directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
@@ -633,9 +655,14 @@ pub struct Runtime {
     /// Global symbol registry (`Symbol.for` / `Symbol.keyFor`).
     pub symbol_registry: HashMap<String, u32>,
     pub symbol_registry_rev: HashMap<u32, String>,
-    /// Global lexical bindings (`let` / `const` / `class` declared at top-level
-    /// script scope, distinct from `var` properties on `globalThis`).
-    pub global_lex: HashMap<SymId, (JsValue, bool)>,
+    /// Direct-indexed cells for main-realm top-level script lexical bindings
+    /// (`let` / `const` / `class`), distinct from `var` properties on `globalThis`.
+    pub global_lex_cells: Vec<crate::gc::GlobalLexCell>,
+    /// Symbol -> cell index map into `global_lex_cells`.
+    pub global_lex_idx: HashMap<SymId, u32>,
+    /// Active sandbox lexical environment while executing inside `vm.runInContext`
+    /// (disables direct `global_lex_cells` fast paths until restored).
+    pub vm_active_lex: Option<HashMap<SymId, (JsValue, bool)>>,
     /// FIFO ECMAScript Promise microtask job queue.
     pub microtasks: VecDeque<Microtask>,
     /// Active macrotask timers scheduled by `setTimeout` / `setInterval` (GC-rooted).
@@ -774,7 +801,22 @@ const _: () = {
     assert!(offset_of!(Runtime, proto_epoch) == crate::gc::RT_OFF_PROTO_EPOCH as usize);
     assert!(offset_of!(Runtime, fast_array_proto) == crate::gc::RT_OFF_FAST_ARRAY_PROTO as usize);
     assert!(offset_of!(Runtime, fast_string_valid) == crate::gc::RT_OFF_FAST_STRING_VALID as usize);
+    assert!(offset_of!(Runtime, fast_map_proto) == crate::gc::RT_OFF_FAST_MAP_PROTO as usize);
+    assert!(offset_of!(Runtime, fast_set_proto) == crate::gc::RT_OFF_FAST_SET_PROTO as usize);
+    assert!(
+        offset_of!(Runtime, fast_promise_proto) == crate::gc::RT_OFF_FAST_PROMISE_PROTO as usize
+    );
+    assert!(offset_of!(Runtime, global_lex_ptr) == crate::gc::RT_OFF_GLOBAL_LEX_PTR as usize);
+    assert!(offset_of!(Runtime, global_lex_len) == crate::gc::RT_OFF_GLOBAL_LEX_LEN as usize);
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
+    assert!(
+        std::mem::size_of::<crate::gc::GlobalLexCell>()
+            == crate::gc::GLOBAL_LEX_CELL_STRIDE as usize
+    );
+    assert!(offset_of!(crate::gc::GlobalLexCell, val) == crate::gc::GLOBAL_LEX_OFF_VAL as usize);
+    assert!(
+        offset_of!(crate::gc::GlobalLexCell, flags) == crate::gc::GLOBAL_LEX_OFF_FLAGS as usize
+    );
     assert!(std::mem::size_of::<FastIcEntry>() == crate::gc::FAST_IC_ENTRY_STRIDE as usize);
     assert!(std::mem::size_of::<FastIc>() == crate::gc::FAST_IC_STRIDE as usize);
     assert!(offset_of!(FastIcEntry, shape) == crate::gc::FAST_IC_OFF_SHAPE as usize);
@@ -1124,7 +1166,11 @@ impl Runtime {
             proto_epoch: 1,
             fast_array_proto: crate::gc::FAST_BUILTIN_INVALID,
             fast_string_valid: 0,
-            _hdr_pad: 0,
+            fast_map_proto: crate::gc::FAST_BUILTIN_INVALID,
+            fast_set_proto: crate::gc::FAST_BUILTIN_INVALID,
+            fast_promise_proto: crate::gc::FAST_BUILTIN_INVALID,
+            global_lex_ptr: 0,
+            global_lex_len: 0,
             heap,
             shapes,
             interner,
@@ -1135,7 +1181,9 @@ impl Runtime {
             symbol_descriptions,
             symbol_registry: HashMap::default(),
             symbol_registry_rev: HashMap::default(),
-            global_lex: HashMap::default(),
+            global_lex_cells: Vec::new(),
+            global_lex_idx: HashMap::default(),
+            vm_active_lex: None,
             microtasks: VecDeque::new(),
             timers: Vec::new(),
             next_timer_id: 1,
@@ -1571,7 +1619,12 @@ impl Runtime {
         extra_refs: &[GcRoot],
     ) -> usize {
         let mut roots = Vec::with_capacity(
-            self.shadow.sp() + self.global_lex.len() + extra_vals.len() + extra_refs.len() + 128,
+            self.shadow.sp()
+                + self.global_lex_cells.len()
+                + self.vm_active_lex.as_ref().map_or(0, HashMap::len)
+                + extra_vals.len()
+                + extra_refs.len()
+                + 128,
         );
         roots.push(GcRoot::Object(self.global_obj));
         self.intrinsics.trace_roots(&mut roots);
@@ -1583,9 +1636,16 @@ impl Runtime {
                 roots.push(r);
             }
         });
-        for &(v, _) in self.global_lex.values() {
-            if let Some(r) = v.as_gc_root() {
+        for cell in &self.global_lex_cells {
+            if let Some(r) = cell.val.as_gc_root() {
                 roots.push(r);
+            }
+        }
+        if let Some(ref vm_lex) = self.vm_active_lex {
+            for &(v, _) in vm_lex.values() {
+                if let Some(r) = v.as_gc_root() {
+                    roots.push(r);
+                }
             }
         }
         for script in self.scripts.iter().flatten() {
@@ -1660,11 +1720,18 @@ impl Runtime {
         for job in &self.microtasks {
             match job {
                 Microtask::Reaction { reaction, argument } => {
-                    if let Some(r) = reaction.resolve.as_gc_root() {
-                        roots.push(r);
-                    }
-                    if let Some(r) = reaction.reject.as_gc_root() {
-                        roots.push(r);
+                    match reaction.target {
+                        crate::gc::PromiseTarget::Direct(child) => {
+                            roots.push(GcRoot::Object(child));
+                        }
+                        crate::gc::PromiseTarget::Capability { resolve, reject } => {
+                            if let Some(r) = resolve.as_gc_root() {
+                                roots.push(r);
+                            }
+                            if let Some(r) = reject.as_gc_root() {
+                                roots.push(r);
+                            }
+                        }
                     }
                     if let Some(r) = reaction.handler.as_gc_root() {
                         roots.push(r);
@@ -1945,6 +2012,18 @@ impl Runtime {
         if obj_ref == self.intrinsics.string_proto || obj_ref == self.intrinsics.object_proto {
             self.fast_string_valid = 0;
         }
+        if obj_ref == self.intrinsics.map_proto || obj_ref == self.intrinsics.object_proto {
+            self.fast_map_proto = crate::gc::FAST_BUILTIN_INVALID;
+        }
+        if obj_ref == self.intrinsics.set_proto || obj_ref == self.intrinsics.object_proto {
+            self.fast_set_proto = crate::gc::FAST_BUILTIN_INVALID;
+        }
+        if obj_ref == self.intrinsics.promise_proto
+            || obj_ref == self.intrinsics.promise_ctor
+            || obj_ref == self.intrinsics.object_proto
+        {
+            self.fast_promise_proto = crate::gc::FAST_BUILTIN_INVALID;
+        }
     }
 
     /// Updates `obj_ref`'s prototype pointer, marks `proto` as a prototype, and
@@ -1983,6 +2062,17 @@ impl Runtime {
             Some(self.intrinsics.array_proto),
             elems,
         ))
+    }
+
+    /// Allocates an empty boxed-mode JS `Array` pre-reserved for `cap` non-numeric
+    /// elements (such as strings), avoiding an `i32 -> boxed` mode transition.
+    pub fn alloc_boxed_array_with_capacity(&mut self, cap: usize) -> JsValue {
+        self.maybe_gc();
+        let mut obj = JsObject::new_array(Some(self.intrinsics.array_proto), Vec::new());
+        obj.kind = ObjectKind::Array(crate::gc::JsArray::from_boxed_vec(Vec::with_capacity(cap)));
+        let r = self.heap.alloc_object(obj);
+        self.heap.charge_bytes(cap.saturating_mul(8));
+        JsValue::from_object(r)
     }
 
     pub fn alloc_env(&mut self, parent: Option<GcRef>, count: usize) -> GcRef {
@@ -2565,7 +2655,11 @@ impl Runtime {
         self.strict_eq(a, b)
     }
 
+    #[inline]
     pub fn same_value_zero(&self, a: JsValue, b: JsValue) -> bool {
+        if a.to_bits() == b.to_bits() {
+            return true;
+        }
         if a.is_number() && b.is_number() {
             if a.is_int() && b.is_int() {
                 return a.to_bits() == b.to_bits();
@@ -3086,6 +3180,59 @@ impl Runtime {
             self.call_depth -= 1;
             return res;
         }
+        // Direct register-ABI fast path for compiled JS callbacks invoked from
+        // native builtins (e.g. `Array.prototype.{map,filter,forEach,reduce}`,
+        // `Promise` microtask reactions) once Tier-2 promotion has completed.
+        #[cfg(target_arch = "wasm32")]
+        if self.fast_call_disabled == 0
+            && self.call_depth < MAX_CALL_DEPTH
+            && let ObjectKind::Function(JsFunction::Compiled(cf)) =
+                &self.heap.get_object(fn_ref).kind
+            && cf.fast_table_slot != u32::MAX
+            && cf.fast_arity <= 3
+        {
+            let script_id = cf.script_id;
+            let fast_table_slot = cf.fast_table_slot;
+            let fast_arity = cf.fast_arity;
+            let env_raw = cf.env_raw;
+            let saved_sp = self.shadow.sp();
+            if self.shadow.push(callee).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let a0 = args
+                .first()
+                .copied()
+                .unwrap_or(JsValue::UNDEFINED)
+                .to_bits();
+            let a1 = args.get(1).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
+            let a2 = args.get(2).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
+            self.active_scripts.push(script_id);
+            self.call_depth += 1;
+            let rt_ptr = self as *mut Runtime as usize as u32;
+            // SAFETY: `fast_table_slot` was produced by the compiler for `fast_arity`,
+            // `script_id` is pinned on `active_scripts`, `callee` is rooted on
+            // `shadow`, and `rt_ptr` points to this live `Runtime`.
+            let raw = unsafe {
+                crate::host::call_compiled_fast(
+                    fast_table_slot,
+                    fast_arity,
+                    rt_ptr,
+                    env_raw,
+                    this_arg.to_bits(),
+                    a0,
+                    a1,
+                    a2,
+                )
+            };
+            self.call_depth -= 1;
+            self.active_scripts.pop();
+            self.shadow.pop_to(saved_sp);
+            if raw == crate::value::V_EMPTY {
+                return Err(JsThrow);
+            }
+            return Ok(JsValue::from_bits(raw));
+        }
         let func = match &self.heap.get_object(fn_ref).kind {
             ObjectKind::Function(f) => f.clone(),
             _ => {
@@ -3385,7 +3532,7 @@ impl Runtime {
                         if index >= elems.len() {
                             elems.resize(index + 1, JsValue::UNDEFINED);
                         }
-                        elems[index] = stored_val;
+                        elems.set_val(index, stored_val);
                     }
                     let rem = match &mut self.heap.get_object_mut(remaining_cell).kind {
                         ObjectKind::PromiseAllCounter(c) => {
@@ -3475,7 +3622,10 @@ impl Runtime {
                 let res_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 let rej_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
                 let already_set = match &self.heap.get_object(cap_arr).kind {
-                    ObjectKind::Array(e) => !e[0].is_undefined() || !e[1].is_undefined(),
+                    ObjectKind::Array(e) => {
+                        !e.get_val(0).unwrap_or(JsValue::UNDEFINED).is_undefined()
+                            || !e.get_val(1).unwrap_or(JsValue::UNDEFINED).is_undefined()
+                    }
                     _ => true,
                 };
                 if already_set {
@@ -3483,8 +3633,8 @@ impl Runtime {
                     Err(JsThrow)
                 } else {
                     if let ObjectKind::Array(e) = &mut self.heap.get_object_mut(cap_arr).kind {
-                        e[0] = res_arg;
-                        e[1] = rej_arg;
+                        e.set_val(0, res_arg);
+                        e.set_val(1, rej_arg);
                     }
                     Ok(JsValue::UNDEFINED)
                 }
@@ -4095,7 +4245,15 @@ impl Runtime {
                 return Err(JsThrow);
             }
             if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
-                if idx >= elems.len() {
+                if idx == elems.len() {
+                    if elems.try_reserve(1).is_err() {
+                        self.throw_range_error("Invalid array length");
+                        return Err(JsThrow);
+                    }
+                    elems.push(val);
+                    return Ok(());
+                }
+                if idx > elems.len() {
                     let add = (idx + 1) - elems.len();
                     if elems.try_reserve(add).is_err() {
                         self.throw_range_error("Invalid array length");
@@ -4103,7 +4261,7 @@ impl Runtime {
                     }
                     elems.resize(idx + 1, JsValue::EMPTY);
                 }
-                elems[idx] = val;
+                elems.set_val(idx, val);
             }
             return Ok(());
         }
@@ -4374,6 +4532,10 @@ impl Runtime {
         let env_raw = cf.env_raw;
         let script_id = cf.script_id;
         let table_slot = cf.table_slot;
+        let fast_table_slot = cf.fast_table_slot;
+        let fast_arity = cf.fast_arity;
+        let eff_this_bits = eff_this.to_bits();
+        let arr_val_bits = arr_val.to_bits();
         let mut status = 0i32;
 
         for i in 0..len {
@@ -4389,8 +4551,7 @@ impl Runtime {
                     && o.proto_raw == self.fast_array_proto
                     && let ObjectKind::Array(elems) = &o.kind
                 {
-                    if i < elems.len() {
-                        let v = elems[i];
+                    if let Some(v) = elems.get_val(i) {
                         if v.is_empty() { None } else { Some(Ok(v)) }
                     } else {
                         None
@@ -4419,6 +4580,33 @@ impl Runtime {
             if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
                 self.maybe_tier_up_script(script_id, false, 1);
             }
+            #[cfg(target_arch = "wasm32")]
+            if self.fast_call_disabled == 0 && fast_table_slot != u32::MAX && fast_arity <= 3 {
+                if item.as_gc_root().is_some() {
+                    self.shadow.set(arg0_slot, item);
+                }
+                let rt_ptr = (self as *mut Runtime) as usize as u32;
+                let raw = unsafe {
+                    crate::host::call_compiled_fast(
+                        fast_table_slot,
+                        fast_arity,
+                        rt_ptr,
+                        env_raw,
+                        eff_this_bits,
+                        item.to_bits(),
+                        JsValue::from_i64(i as i64).to_bits(),
+                        arr_val_bits,
+                    )
+                };
+                if raw == crate::value::V_EMPTY {
+                    status = 1;
+                    break;
+                }
+                on_result(self, i, item, JsValue::from_bits(raw));
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = (fast_table_slot, fast_arity, eff_this_bits, arr_val_bits);
             self.shadow.set(arg0_slot, item);
             self.shadow.set(arg1_slot, JsValue::from_i64(i as i64));
             self.shadow.set(ret_slot, JsValue::UNDEFINED);
@@ -4631,16 +4819,15 @@ impl Runtime {
     }
 
     /// Resumes an ES6 Generator instance via `.next(v)`, `.return(v)`, or `.throw(e)`.
-    pub fn resume_generator(
+    /// Direct result of stepping an ES6 Generator state machine without
+    /// allocating an intermediate `{ value, done }` iterator result object.
+    pub(crate) fn resume_generator_step(
         &mut self,
+        gen_ref: GcRef,
         gen_val: JsValue,
         kind: GenResumeKind,
         arg_val: JsValue,
-    ) -> JsResult<JsValue> {
-        let Some(gen_ref) = gen_val.as_object_ref() else {
-            self.throw_type_error("Generator.prototype method requires a Generator");
-            return Err(JsThrow);
-        };
+    ) -> JsResult<GenStepOutcome> {
         let (status, script_id, table_slot, outer_env, init_args) =
             match &self.heap.get_object(gen_ref).kind {
                 ObjectKind::Generator(g) => (
@@ -4648,10 +4835,10 @@ impl Runtime {
                     g.script_id,
                     g.table_slot,
                     g.outer_env,
-                    if g.status == GenStatus::SuspendedStart {
-                        g.args.clone()
+                    if g.status == GenStatus::SuspendedStart && !g.args.is_empty() {
+                        Some(g.args.clone())
                     } else {
-                        Vec::new()
+                        None
                     },
                 ),
                 _ => {
@@ -4667,8 +4854,8 @@ impl Runtime {
             }
             GenStatus::Completed => {
                 return match kind {
-                    GenResumeKind::Next => self.alloc_iter_result(JsValue::UNDEFINED, true),
-                    GenResumeKind::Return => self.alloc_iter_result(arg_val, true),
+                    GenResumeKind::Next => Ok(GenStepOutcome::Done(JsValue::UNDEFINED)),
+                    GenResumeKind::Return => Ok(GenStepOutcome::Done(arg_val)),
                     GenResumeKind::Throw => {
                         self.pending_exception = arg_val;
                         Err(JsThrow)
@@ -4680,7 +4867,7 @@ impl Runtime {
                     if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
                         Self::complete_generator(g);
                     }
-                    return self.alloc_iter_result(arg_val, true);
+                    return Ok(GenStepOutcome::Done(arg_val));
                 }
                 if kind == GenResumeKind::Throw {
                     if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
@@ -4702,8 +4889,9 @@ impl Runtime {
             g.yield_val = JsValue::UNDEFINED;
         }
 
+        let args_slice: &[JsValue] = init_args.as_deref().unwrap_or(&[]);
         self.new_target_stack.push(JsValue::UNDEFINED);
-        let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &init_args, outer_env);
+        let call_res = self.invoke_compiled(script_id, table_slot, gen_val, args_slice, outer_env);
         self.new_target_stack.pop();
         match call_res {
             Err(JsThrow) => {
@@ -4719,7 +4907,9 @@ impl Runtime {
                             let dy = g.did_yield;
                             let raw = g.suspend_kind == SuspendKind::YieldRaw;
                             let val = g.yield_val;
-                            g.args.clear();
+                            if !g.args.is_empty() {
+                                g.args.clear();
+                            }
                             g.resume_val = JsValue::UNDEFINED;
                             g.yield_val = JsValue::UNDEFINED;
                             g.suspend_kind = SuspendKind::Yield;
@@ -4733,11 +4923,30 @@ impl Runtime {
                         _ => unreachable!(),
                     };
                 if did_yield && yield_raw {
-                    Ok(out_val)
+                    Ok(GenStepOutcome::RawResult(out_val))
+                } else if did_yield {
+                    Ok(GenStepOutcome::Yielded(out_val))
                 } else {
-                    self.alloc_iter_result(out_val, !did_yield)
+                    Ok(GenStepOutcome::Done(out_val))
                 }
             }
+        }
+    }
+
+    pub fn resume_generator(
+        &mut self,
+        gen_val: JsValue,
+        kind: GenResumeKind,
+        arg_val: JsValue,
+    ) -> JsResult<JsValue> {
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            self.throw_type_error("Generator.prototype method requires a Generator");
+            return Err(JsThrow);
+        };
+        match self.resume_generator_step(gen_ref, gen_val, kind, arg_val)? {
+            GenStepOutcome::Yielded(v) => self.alloc_iter_result(v, false),
+            GenStepOutcome::Done(v) => self.alloc_iter_result(v, true),
+            GenStepOutcome::RawResult(obj) => Ok(obj),
         }
     }
 

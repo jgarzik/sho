@@ -356,7 +356,7 @@ impl Runtime {
                     }
                     if let Some(key_str) = self.interner.try_get(key)
                         && let Some(idx) = parse_array_index_str(key_str)
-                        && let Some(&elem) = elems.get(idx)
+                        && let Some(elem) = elems.get_val(idx)
                         && !elem.is_empty()
                     {
                         return Ok(elem);
@@ -430,7 +430,7 @@ impl Runtime {
                         }
                         if let Some(key_str) = self.interner.try_get(key)
                             && let Some(idx) = parse_array_index_str(key_str)
-                            && let Some(&elem) = elems.get(idx)
+                            && let Some(elem) = elems.get_val(idx)
                             && !elem.is_empty()
                         {
                             return Ok(elem);
@@ -535,7 +535,7 @@ impl Runtime {
             if let Some(obj_ref) = val.as_object_ref() {
                 match &self.heap.get_object(obj_ref).kind {
                     ObjectKind::Array(elems) => {
-                        if let Some(&v) = elems.get(idx)
+                        if let Some(v) = elems.get_val(idx)
                             && !v.is_empty()
                         {
                             return Ok(v);
@@ -734,10 +734,13 @@ impl Runtime {
                     if new_len < elems.len() {
                         if sealed_elements {
                             // Cannot delete non-configurable elements on a sealed array.
-                            let min_len = elems
-                                .iter()
-                                .rposition(|v| !v.is_empty())
-                                .map_or(0, |last| last + 1);
+                            let min_len = match elems.as_boxed_slice() {
+                                Some(slice) => slice
+                                    .iter()
+                                    .rposition(|v| !v.is_empty())
+                                    .map_or(0, |last| last + 1),
+                                None => elems.len(),
+                            };
                             if new_len < min_len {
                                 elems.truncate(min_len);
                                 if strict {
@@ -764,7 +767,13 @@ impl Runtime {
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
             {
-                return self.set_array_element(obj_ref, idx, new_val, strict);
+                let has_own_desc = {
+                    let o = self.heap.get_object(obj_ref);
+                    o.has_index_props && o.lookup_prop(&self.shapes, key).is_some()
+                };
+                if !has_own_desc {
+                    return self.set_array_element(obj_ref, idx, new_val, strict);
+                }
             }
         }
 
@@ -1010,7 +1019,7 @@ impl Runtime {
         let (extensible, frozen_elements, proto, needs_proto_check) = {
             let o = self.heap.get_object(obj_ref);
             let missing = match &o.kind {
-                ObjectKind::Array(elems) => idx >= elems.len() || elems[idx].is_empty(),
+                ObjectKind::Array(elems) => elems.get_val(idx).is_none_or(JsValue::is_empty),
                 _ => false,
             };
             (
@@ -1068,7 +1077,8 @@ impl Runtime {
                         let p = self.heap.get_object(p_ref);
                         let readonly_exotic = match &p.kind {
                             ObjectKind::Array(elems) => {
-                                p.frozen_elements && idx < elems.len() && !elems[idx].is_empty()
+                                p.frozen_elements
+                                    && elems.get_val(idx).is_some_and(|v| !v.is_empty())
                             }
                             ObjectKind::BoxedPrimitive(v) => v
                                 .as_string_ref()
@@ -1131,7 +1141,22 @@ impl Runtime {
             return Ok(false);
         }
         if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
-            if idx >= elems.len() {
+            if idx == elems.len() {
+                if !extensible {
+                    if strict {
+                        self.throw_type_error("Cannot add element to non-extensible array");
+                        return Err(JsThrow);
+                    }
+                    return Ok(false);
+                }
+                if elems.try_reserve(1).is_err() {
+                    self.throw_range_error("Invalid array length");
+                    return Err(JsThrow);
+                }
+                elems.push(new_val);
+                return Ok(true);
+            }
+            if idx > elems.len() {
                 if !extensible {
                     if strict {
                         self.throw_type_error("Cannot add element to non-extensible array");
@@ -1145,14 +1170,14 @@ impl Runtime {
                     return Err(JsThrow);
                 }
                 elems.resize(idx + 1, JsValue::EMPTY);
-            } else if elems[idx].is_empty() && !extensible {
+            } else if elems.get_val(idx).is_some_and(JsValue::is_empty) && !extensible {
                 if strict {
                     self.throw_type_error("Cannot add element to non-extensible array");
                     return Err(JsThrow);
                 }
                 return Ok(false);
             }
-            elems[idx] = new_val;
+            elems.set_val(idx, new_val);
         }
         Ok(true)
     }
@@ -1168,7 +1193,8 @@ impl Runtime {
             && let Some(idx) = number_to_array_index(n)
             && let Some(obj_ref) = val.as_object_ref()
         {
-            if self.heap.get_object(obj_ref).is_array() {
+            let obj = self.heap.get_object(obj_ref);
+            if obj.is_array() && !obj.has_index_props {
                 return self.set_array_element(obj_ref, idx, new_val, strict);
             }
             if matches!(
@@ -1250,8 +1276,7 @@ impl Runtime {
                     o.frozen_elements || o.sealed_elements
                 };
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
-                    && idx < elems.len()
-                    && !elems[idx].is_empty()
+                    && elems.get_val(idx).is_some_and(|v| !v.is_empty())
                 {
                     if non_configurable {
                         if strict {
@@ -1262,7 +1287,7 @@ impl Runtime {
                         }
                         return Ok(false);
                     }
-                    elems[idx] = JsValue::EMPTY;
+                    elems.set_val(idx, JsValue::EMPTY);
                 }
                 return Ok(true);
             }
@@ -1309,7 +1334,7 @@ impl Runtime {
             }
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && elems.get(idx).is_some_and(|v| !v.is_empty())
+                && elems.get_val(idx).is_some_and(|v| !v.is_empty())
             {
                 return true;
             }
@@ -1462,6 +1487,81 @@ impl Runtime {
         iter: JsValue,
         next_method: JsValue,
     ) -> JsResult<Option<JsValue>> {
+        // Fast path: stepping an intrinsic ES6 Generator directly avoids
+        // allocating a throwaway `{ value, done }` object and two property
+        // lookups on every `for...of` / destructuring / spread step.
+        if let Some(gen_ref) = iter.as_object_ref()
+            && let Some(fn_ref) = next_method.as_object_ref()
+            && matches!(
+                self.heap.get_object(fn_ref).kind,
+                ObjectKind::Function(JsFunction::Native {
+                    func: crate::gc::NativeFn::GeneratorProtoNext,
+                    ..
+                })
+            )
+            && matches!(self.heap.get_object(gen_ref).kind, ObjectKind::Generator(_))
+        {
+            let saved_sp = self.shadow.sp();
+            if self.shadow.push(iter).is_none() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let step = self.resume_generator_step(
+                gen_ref,
+                iter,
+                crate::gc::GenResumeKind::Next,
+                JsValue::UNDEFINED,
+            );
+            match step {
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+                Ok(super::GenStepOutcome::Yielded(v)) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(Some(v));
+                }
+                Ok(super::GenStepOutcome::Done(_)) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(None);
+                }
+                Ok(super::GenStepOutcome::RawResult(result)) => {
+                    // `yield*` delegated a raw inner iterator result object;
+                    // inspect `.done` and `.value` via full property semantics.
+                    if !result.is_object() {
+                        self.shadow.pop_to(saved_sp);
+                        self.throw_type_error("Iterator result is not an object");
+                        return Err(JsThrow);
+                    }
+                    if self.shadow.push(result).is_none() {
+                        self.shadow.pop_to(saved_sp);
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let done_val = match self.get_property_sym(result, SYM_DONE) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            self.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    if self.to_boolean(done_val) {
+                        self.shadow.pop_to(saved_sp);
+                        return Ok(None);
+                    }
+                    let value = match self.get_property_sym(result, SYM_VALUE) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            self.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(Some(value));
+                }
+            }
+        }
         let saved_sp = self.shadow.sp();
         if self.shadow.push(iter).is_none() || self.shadow.push(next_method).is_none() {
             self.shadow.pop_to(saved_sp);
@@ -1675,10 +1775,14 @@ impl Runtime {
         match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
                 is_array = true;
-                for (i, v) in elems.iter().enumerate() {
-                    if !v.is_empty() {
-                        array_indices.push(i);
+                if let Some(slice) = elems.as_boxed_slice() {
+                    for (i, v) in slice.iter().enumerate() {
+                        if !v.is_empty() {
+                            array_indices.push(i);
+                        }
                     }
+                } else {
+                    array_indices.extend(0..elems.len());
                 }
             }
             ObjectKind::TypedArray(ta) => {
@@ -1810,7 +1914,7 @@ impl Runtime {
         let mut host_syms = Vec::new();
         match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
-                for (i, v) in elems.iter().enumerate() {
+                for (i, v) in elems.iter_vals().enumerate() {
                     if !v.is_empty() {
                         idx_keys.push((i, JsString::from(i.to_string())));
                     }
@@ -1940,11 +2044,17 @@ impl Runtime {
         let mut idx_keys: Vec<(usize, SymId)> = Vec::new();
         let mut host_syms = Vec::new();
         let live_indices: Vec<usize> = match &self.heap.get_object(obj_ref).kind {
-            ObjectKind::Array(elems) => elems
-                .iter()
-                .enumerate()
-                .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
-                .collect(),
+            ObjectKind::Array(elems) => {
+                if let Some(slice) = elems.as_boxed_slice() {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
+                        .collect()
+                } else {
+                    (0..elems.len()).collect()
+                }
+            }
             ObjectKind::TypedArray(ta) => {
                 (0..crate::typed_array::typed_array_effective_len(&self.heap, **ta)).collect()
             }
@@ -2219,8 +2329,7 @@ impl Runtime {
                 } else {
                     match &self.heap.get_object(obj_ref).kind {
                         ObjectKind::Array(elems) => elems
-                            .get(idx)
-                            .copied()
+                            .get_val(idx)
                             .filter(|v| !v.is_empty())
                             .unwrap_or(JsValue::UNDEFINED),
                         _ => JsValue::UNDEFINED,
@@ -2409,7 +2518,7 @@ impl Runtime {
                 }
                 if let Some(key_str) = self.interner.try_get(key)
                     && let Some(idx) = parse_array_index_str(key_str)
-                    && let Some(&val) = elems.get(idx)
+                    && let Some(val) = elems.get_val(idx)
                     && !val.is_empty()
                 {
                     let d = self.alloc_ordinary_object();
@@ -2665,18 +2774,77 @@ impl Runtime {
     // Global lexical bindings (`let` / `const`)
     // -----------------------------------------------------------------------
 
+    #[inline]
+    pub fn sync_global_lex_header(&mut self) {
+        if self.vm_active_lex.is_some() {
+            self.global_lex_ptr = 0;
+            self.global_lex_len = 0;
+        } else {
+            self.global_lex_ptr = self.global_lex_cells.as_ptr() as usize as u32;
+            self.global_lex_len = self.global_lex_cells.len() as u32;
+        }
+    }
+
+    /// Allocates or returns the stable direct cell index for a top-level
+    /// global lexical binding in the main realm. Newly reserved cells start
+    /// undeclared (`flags == GLOBAL_LEX_UNDECLARED`, `val == V_EMPTY`) until
+    /// `define_global_lex` runs.
+    pub fn ensure_global_lex_cell(&mut self, name: SymId) -> u32 {
+        if let Some(&idx) = self.global_lex_idx.get(&name) {
+            return idx;
+        }
+        let idx = self.global_lex_cells.len() as u32;
+        self.global_lex_cells.push(crate::gc::GlobalLexCell {
+            val: JsValue::EMPTY,
+            flags: crate::gc::GLOBAL_LEX_UNDECLARED,
+        });
+        self.global_lex_idx.insert(name, idx);
+        self.sync_global_lex_header();
+        idx
+    }
+
+    #[inline]
+    pub fn lookup_global_lex_cell_idx(&self, name: SymId) -> Option<u32> {
+        self.global_lex_idx.get(&name).copied()
+    }
+
+    #[inline]
+    pub fn get_global_lex_entry(&self, name: SymId) -> Option<(JsValue, bool)> {
+        if let Some(ref vm_lex) = self.vm_active_lex {
+            return vm_lex.get(&name).copied();
+        }
+        let &idx = self.global_lex_idx.get(&name)?;
+        let cell = self.global_lex_cells[idx as usize];
+        if cell.flags == crate::gc::GLOBAL_LEX_UNDECLARED {
+            return None;
+        }
+        Some((cell.val, cell.flags == crate::gc::GLOBAL_LEX_CONST))
+    }
+
     pub fn define_global_lex(&mut self, name: SymId, val: JsValue, is_const: bool) {
         if name == crate::intern::SYM_MATH {
             self.fast_math_valid = 0;
-            self.math_intact = false;
+            if self.vm_active_lex.is_none() {
+                self.math_intact = false;
+            }
         }
-        self.global_lex.insert(name, (val, is_const));
+        if let Some(ref mut vm_lex) = self.vm_active_lex {
+            vm_lex.insert(name, (val, is_const));
+            return;
+        }
+        let idx = self.ensure_global_lex_cell(name) as usize;
+        self.global_lex_cells[idx] = crate::gc::GlobalLexCell {
+            val,
+            flags: if is_const {
+                crate::gc::GLOBAL_LEX_CONST
+            } else {
+                crate::gc::GLOBAL_LEX_LET
+            },
+        };
     }
 
     pub fn get_global_binding(&mut self, name: SymId) -> JsResult<JsValue> {
-        if !self.global_lex.is_empty()
-            && let Some(&(val, _)) = self.global_lex.get(&name)
-        {
+        if let Some((val, _)) = self.get_global_lex_entry(name) {
             if val.is_empty() {
                 let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
@@ -2705,19 +2873,41 @@ impl Runtime {
     }
 
     pub fn set_global_binding(&mut self, name: SymId, val: JsValue, strict: bool) -> JsResult<()> {
-        if let Some(entry) = self.global_lex.get_mut(&name) {
-            if entry.0.is_empty() {
-                let s = self.interner.get(name).into_owned();
-                self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
-                return Err(JsThrow);
+        if let Some(ref mut vm_lex) = self.vm_active_lex {
+            if let Some(entry) = vm_lex.get_mut(&name) {
+                if entry.0.is_empty() {
+                    let s = self.interner.get(name).into_owned();
+                    self.throw_reference_error(&format!(
+                        "Cannot access '{s}' before initialization"
+                    ));
+                    return Err(JsThrow);
+                }
+                if entry.1 {
+                    let s = self.interner.get(name).into_owned();
+                    self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
+                    return Err(JsThrow);
+                }
+                entry.0 = val;
+                return Ok(());
             }
-            if entry.1 {
-                let s = self.interner.get(name).into_owned();
-                self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
-                return Err(JsThrow);
+        } else if let Some(&idx) = self.global_lex_idx.get(&name) {
+            let cell = &mut self.global_lex_cells[idx as usize];
+            if cell.flags != crate::gc::GLOBAL_LEX_UNDECLARED {
+                if cell.val.is_empty() {
+                    let s = self.interner.get(name).into_owned();
+                    self.throw_reference_error(&format!(
+                        "Cannot access '{s}' before initialization"
+                    ));
+                    return Err(JsThrow);
+                }
+                if cell.flags == crate::gc::GLOBAL_LEX_CONST {
+                    let s = self.interner.get(name).into_owned();
+                    self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
+                    return Err(JsThrow);
+                }
+                cell.val = val;
+                return Ok(());
             }
-            entry.0 = val;
-            return Ok(());
         }
         if strict && !self.has_property_sym(self.global_obj, name) {
             let s = self.interner.get(name).into_owned();

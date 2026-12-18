@@ -395,7 +395,7 @@ pub(super) fn call_object_native(
             if let ObjectKind::Array(elems) = &obj.kind
                 && !obj.sealed_elements
                 && !obj.frozen_elements
-                && elems.iter().any(|v| !v.is_empty())
+                && elems.iter_vals().any(|v| !v.is_empty())
             {
                 return Ok(JsValue::FALSE);
             }
@@ -494,7 +494,7 @@ pub(super) fn call_object_native(
                     }
                     if let Some(ks) = rt.interner.try_get(sym)
                         && let Some(idx) = crate::value::parse_array_index_str(ks)
-                        && elems.get(idx).is_some_and(|v| !v.is_empty())
+                        && elems.get_val(idx).is_some_and(|v| !v.is_empty())
                     {
                         return Ok(JsValue::TRUE);
                     }

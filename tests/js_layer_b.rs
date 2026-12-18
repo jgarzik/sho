@@ -1,0 +1,708 @@
+//! Layer B (`wasm/js`) steady-state optimization compliance and regression tests.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+
+fn build_wasm(rel_dir: &str, wasm_name: &str) -> Arc<Module> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wasm_dir = root.join(rel_dir);
+    let manifest = wasm_dir.join("Cargo.toml");
+    let output = Command::new("cargo")
+        .current_dir(&wasm_dir)
+        .args([
+            "build",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--locked",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("build {rel_dir}: {e}"));
+    assert!(
+        output.status.success(),
+        "building {rel_dir} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wasm_path = wasm_dir
+        .join("target/wasm32-unknown-unknown/release")
+        .join(wasm_name);
+    let bytes = std::fs::read(&wasm_path).expect("read wasm");
+    Engine::new().compile(&bytes).expect("compile wasm")
+}
+
+fn js_wasm_module() -> Arc<Module> {
+    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(JS_MOD.get_or_init(|| build_wasm("wasm/js", "shomado_js.wasm")))
+}
+
+fn regexp_wasm_module() -> Arc<Module> {
+    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(REGEXP_MOD.get_or_init(|| build_wasm("wasm/regexp", "shomado_regexp.wasm")))
+}
+
+fn unicode_wasm_module() -> Arc<Module> {
+    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(UNICODE_MOD.get_or_init(|| build_wasm("wasm/unicode", "shomado_unicode.wasm")))
+}
+
+fn eval_batch(scripts: &[&str]) -> Vec<String> {
+    let kernel = Kernel::new(1);
+    let compiled = js_wasm_module();
+    let (in_tx, in_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_log(true);
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
+        .with_linked_module("regexp", regexp_wasm_module());
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    spec.config = InstanceConfig {
+        max_memory_pages: 1024,
+        ..InstanceConfig::default()
+    };
+
+    let handle = kernel.spawn(spec).unwrap();
+    for s in scripts {
+        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
+    }
+    drop(in_tx);
+
+    let outcome = handle.join();
+    assert_eq!(
+        outcome.result,
+        Ok(vec![Val::I32(0)]),
+        "domain trapped: {:?}",
+        outcome.result
+    );
+    let mut replies = Vec::new();
+    while let Ok(msg) = out_rx.recv_host() {
+        replies.push(String::from_utf8(msg).unwrap());
+    }
+    replies
+}
+
+fn eval_one(script: &str) -> String {
+    eval_batch(&[script]).into_iter().next().unwrap()
+}
+
+#[test]
+fn prop_cse_invalidation_freeze_delete_proto_and_rhs_rebind() {
+    let out = eval_one(
+        r#"
+        (function() {
+            // 1. Freeze mid-loop must invalidate cached writable slot address.
+            function testFreeze() {
+                "use strict";
+                const o = { a: 1, b: 2 };
+                let sum = 0;
+                let threw = false;
+                for (let i = 0; i < 6; i++) {
+                    if (i === 3) Object.freeze(o);
+                    try {
+                        o.a = i;
+                    } catch (e) {
+                        threw = e instanceof TypeError;
+                    }
+                    sum += o.a + o.b;
+                }
+                return [sum, o.a, threw];
+            }
+
+            // 2. Delete mid-loop transitions to dict mode and invalidates cache.
+            function testDelete() {
+                const o = { x: 10, y: 20 };
+                let out = [];
+                for (let i = 0; i < 5; i++) {
+                    if (i === 2) delete o.x;
+                    out.push(o.x);
+                    o.y += 1;
+                }
+                return [out.join(","), o.y];
+            }
+
+            // 3. Compound assign RHS rebinding object variable must still update old object!
+            function testRhsRebind() {
+                let o = { x: 10 };
+                let o2 = { x: 100 };
+                for (let i = 0; i < 4; i++) {
+                    if (i === 2) {
+                        o.x += (o = o2, 5);
+                    } else {
+                        o.x += 1;
+                    }
+                }
+                return [o.x, o2.x];
+            }
+
+            // 4. Compound assign RHS freezing receiver must throw in strict mode.
+            function testCompoundFreezeInRhs() {
+                "use strict";
+                const o = { x: 1 };
+                let threw = false;
+                for (let i = 0; i < 4; i++) {
+                    try {
+                        o.x += (i === 2 ? (Object.freeze(o), 5) : 1);
+                    } catch (e) {
+                        threw = e instanceof TypeError;
+                    }
+                }
+                return [o.x, threw];
+            }
+
+            // 5. Prototype mutation mid-loop (`is_proto` set) must invalidate proto IC.
+            function testBecomeProto() {
+                const p = { k: 1 };
+                let child = null;
+                let vals = [];
+                for (let i = 0; i < 5; i++) {
+                    p.k = i;
+                    if (i === 2) child = Object.create(p);
+                    vals.push(child ? child.k : -1);
+                }
+                return vals.join(",");
+            }
+
+            // 6. Non-writable property in sloppy mode silently ignores compound write.
+            function testNonWritable() {
+                const o = {};
+                Object.defineProperty(o, "v", { value: 7, writable: false });
+                let s = 0;
+                for (let i = 0; i < 4; i++) {
+                    o.v += 1;
+                    s += o.v;
+                }
+                return [o.v, s];
+            }
+
+            // 7. Accessor getter/setter on cached local inside loop.
+            function testAccessor() {
+                let backing = 0;
+                const o = {
+                    get v() { return backing; },
+                    set v(x) { backing = x * 2; }
+                };
+                for (let i = 0; i < 4; i++) {
+                    o.v += 1;
+                }
+                return backing;
+            }
+
+            return JSON.stringify({
+                freeze: testFreeze(),
+                del: testDelete(),
+                rebind: testRhsRebind(),
+                cfreeze: testCompoundFreezeInRhs(),
+                proto: testBecomeProto(),
+                nw: testNonWritable(),
+                acc: testAccessor(),
+            });
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"freeze":[21,2,true],"del":["10,10,,,",25],"rebind":[101,101],"cfreeze":[3,true],"proto":"-1,-1,2,3,4","nw":[7,28],"acc":30}"#
+    );
+}
+
+#[test]
+fn map_set_fast_paths_respect_proto_mutation_shadowing_and_arg_order() {
+    let out = eval_one(
+        r#"
+        (function() {
+            // 1. -0/+0 and NaN SameValueZero semantics on fast paths.
+            const m = new Map();
+            const s = new Set();
+            m.set(-0, "zero");
+            m.set(NaN, "nan");
+            s.add(-0);
+            s.add(NaN);
+            const svz = [m.get(0), m.has(NaN), m.get(NaN), s.has(0), s.has(NaN), m.delete(-0), s.delete(NaN), m.size, s.size];
+
+            // 2. Own shadowed property on Map/Set must bypass fast path.
+            const m2 = new Map();
+            let shadowCalls = 0;
+            m2.set = function(k, v) { shadowCalls++; return Map.prototype.set.call(this, k, v * 10); };
+            m2.set(1, 5);
+            const shadowOk = [shadowCalls, m2.get(1)];
+
+            // 3. Arg mutating Map.prototype.set mid-call: callee was resolved BEFORE arg eval!
+            const origSet = Map.prototype.set;
+            const m3 = new Map();
+            let patchedCalls = 0;
+            m3.set("a", (Map.prototype.set = function() { patchedCalls++; return this; }, 42));
+            m3.set("b", 99);
+            Map.prototype.set = origSet;
+            const orderOk = [m3.get("a"), m3.get("b") === undefined, patchedCalls];
+
+            // 4. Custom non-Map object with .get/.set/.has/.delete/.add still works.
+            const custom = {
+                v: 0,
+                get(k) { return k + 1; },
+                set(k, v) { this.v = k + v; return this; },
+                has(k) { return k === this.v; },
+                delete(k) { return k === 9; },
+                add(k) { this.v += k; return this; },
+            };
+            custom.set(3, 4).add(2);
+            const customOk = [custom.get(5), custom.has(9), custom.delete(9)];
+
+            return JSON.stringify({ svz, shadowOk, orderOk, customOk });
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"svz":["zero",true,"nan",true,true,true,true,1,1],"shadowOk":[1,50],"orderOk":[42,true,1],"customOk":[6,true,true]}"#
+    );
+}
+
+#[test]
+fn promise_direct_then_respects_species_subclass_multi_listeners_and_rejection() {
+    let replies = eval_batch(&[
+        r#"
+        (function() {
+            globalThis.__prom_out = [];
+
+            // 1. Multiple .then() listeners on a single pending promise (inline + overflow).
+            let res1;
+            const p1 = new Promise(r => { res1 = r; });
+            p1.then(v => globalThis.__prom_out.push("a:" + v));
+            p1.then(v => globalThis.__prom_out.push("b:" + (v + 1)));
+            p1.then(v => globalThis.__prom_out.push("c:" + (v + 2)));
+            res1(10);
+
+            // 2. Chained direct promises with rejection + recovery.
+            Promise.resolve(1)
+                .then(v => v + 2)
+                .then(() => { throw new Error("boom"); })
+                .then(() => 999, e => e.message + ":ok")
+                .then(v => globalThis.__prom_out.push(v));
+
+            // 3. Subclass with Symbol.species must use custom constructor.
+            let speciesCalls = 0;
+            class MyPromise extends Promise {
+                static get [Symbol.species]() {
+                    speciesCalls++;
+                    return MyPromise;
+                }
+            }
+            const mp = MyPromise.resolve(7).then(v => v * 3);
+            globalThis.__prom_out.push("isMy:" + (mp instanceof MyPromise));
+            globalThis.__prom_out.push("sp:" + speciesCalls);
+            mp.then(v => globalThis.__prom_out.push("mp:" + v));
+
+            return "scheduled";
+        })()
+        "#,
+        "JSON.stringify(globalThis.__prom_out)",
+    ]);
+    assert_eq!(replies[0], "scheduled");
+    assert_eq!(
+        replies[1],
+        r#"["isMy:true","sp:1","a:10","b:11","c:12","mp:21","boom:ok"]"#
+    );
+}
+
+#[test]
+fn dense_unboxed_numeric_arrays_transitions_and_edge_cases() {
+    let out = eval_one(
+        r#"
+        (function() {
+            // 1. I32 push, read, write, truthiness (`if (a[i])`), boundaries.
+            const a = [];
+            a.push(0);
+            a.push(1);
+            a.push(-2147483648);
+            a.push(2147483647);
+            let truthyCount = 0;
+            for (let i = 0; i < a.length; i++) {
+                if (a[i]) truthyCount++;
+            }
+            const i32Bounds = [a[0], a[1], a[2], a[3], truthyCount];
+
+            // 2. I32 -> F64 transition on -0.0, i32 overflow, NaN, float.
+            const b = [];
+            for (let i = 0; i < 4; i++) b.push(i);
+            b[1] = -0;
+            b.push(2147483648); // i32::MAX + 1
+            b.push(-2147483649); // i32::MIN - 1
+            b.push(NaN);
+            b.push(3.5);
+            b[0] = 7; // Int50 write into F64 array
+            let bTruthy = 0;
+            for (let i = 0; i < b.length; i++) {
+                if (b[i]) bTruthy++;
+            }
+            const f64Ok = [
+                b[0],
+                Object.is(b[1], -0),
+                b[4] === 2147483648,
+                b[5] === -2147483649,
+                Number.isNaN(b[6]),
+                b[7],
+                bTruthy,
+            ];
+
+            // 3. F64 -> BOXED transition + hole deletion + sparse write.
+            b.push("hello");
+            delete b[2];
+            const holeCheck = [2 in b, b[2] === undefined, b[8]];
+
+            // 4. Sparse map preserves holes, dense numeric map stays exact.
+            const sparse = [1, , 3];
+            const mappedSparse = sparse.map(x => x * 10);
+            const sparseOk = [0 in mappedSparse, 1 in mappedSparse, 2 in mappedSparse, mappedSparse[0], mappedSparse[2]];
+            const denseMap = [1, 2, 3, 4].filter(x => (x & 1) === 0).map(x => x * 2.5);
+
+            // 5. fill() on fresh array + frozen numeric array rejects writes.
+            const filled = new Array(5).fill(9);
+            filled[2] = 0;
+            Object.freeze(filled);
+            let frozeThrew = false;
+            try {
+                (function() {
+                    "use strict";
+                    filled[0] = 99;
+                })();
+            } catch (e) {
+                frozeThrew = e instanceof TypeError;
+            }
+
+            return JSON.stringify({ i32Bounds, f64Ok, holeCheck, sparseOk, denseMap, filled, frozeThrew });
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"i32Bounds":[0,1,-2147483648,2147483647,3],"f64Ok":[7,true,true,true,true,3.5,6],"holeCheck":[false,true,"hello"],"sparseOk":[true,false,true,10,30],"denseMap":[5,10],"filled":[9,9,0,9,9],"frozeThrew":true}"#
+    );
+}
+
+#[test]
+fn global_lex_cells_and_medium_shape_hash_index() {
+    let replies = eval_batch(&[
+        // 1. Top-level let/const accessed across functions & scripts, plus TDZ & const errors.
+        r#"
+        const __gConst = { base: 100 };
+        let __gLet = 5;
+        function readBoth() { return __gConst.base + __gLet; }
+        function bumpLet(d) { __gLet = __gLet + d; return __gLet; }
+        function tryWriteConst() {
+            try { __gConst = 1; return "no-throw"; }
+            catch (e) { return e.name; }
+        }
+        JSON.stringify([readBoth(), bumpLet(7), readBoth(), tryWriteConst()])
+        "#,
+        // 2. Cross-script reads & writes hitting the same direct global lexical cells.
+        r#"
+        function crossReadWrite() {
+            __gLet = __gLet * 2;
+            return __gConst.base + __gLet;
+        }
+        JSON.stringify([crossReadWrite(), typeof __gLet, typeof __undeclared_var])
+        "#,
+        // 3. TDZ ReferenceError must still trigger when accessing an uninitialized global lexical.
+        r#"
+        (function() {
+            let tdzErr = "";
+            try {
+                eval("function f() { return __tdz_x; } f(); let __tdz_x = 1;");
+            } catch (e) {
+                tdzErr = e.name;
+            }
+            // 4. Medium shape-mode objects (24 keys, >= SHAPE_HASH_THRESHOLD=8 and < DICT_MODE_THRESHOLD=64)
+            //    including lookup, hit/miss, reconfigure, freeze, and delete.
+            const o = {};
+            for (let i = 0; i < 24; i++) {
+                o["k" + i] = i * 3;
+            }
+            let sum = 0;
+            for (let i = 0; i < 24; i++) {
+                sum += o["k" + i];
+            }
+            const miss = o.not_present === undefined;
+            Object.defineProperty(o, "k12", { value: 999, writable: false, enumerable: true, configurable: true });
+            const afterReconf = o.k12;
+            const frozen = Object.freeze({ ...o });
+            let frozenThrew = false;
+            try {
+                (function() { "use strict"; frozen.k15 = 1; })();
+            } catch (e) {
+                frozenThrew = e instanceof TypeError;
+            }
+            delete o.k5;
+            const afterDelete = [o.k5 === undefined, o.k6, o.k23];
+            return JSON.stringify({ tdzErr, sum, miss, afterReconf, frozenK15: frozen.k15, frozenThrew, afterDelete });
+        })()
+        "#,
+    ]);
+    assert_eq!(replies[0], r#"[105,12,112,"TypeError"]"#);
+    assert_eq!(replies[1], r#"[124,"number","undefined"]"#);
+    assert_eq!(
+        replies[2],
+        r#"{"tdzErr":"ReferenceError","sum":828,"miss":true,"afterReconf":999,"frozenK15":45,"frozenThrew":true,"afterDelete":[true,18,69]}"#
+    );
+}
+
+#[test]
+fn constant_folding_preserves_ieee754_and_ecma262_edge_cases() {
+    let out = eval_one(
+        r#"
+        (function() {
+            const negZero = Object.is(-0, -0) && Object.is(-1 * 0, -0) && Object.is(0 / -1, -0);
+            const nanOps = [
+                Number.isNaN(0 / 0),
+                Number.isNaN(1 % 0),
+                (0 / 0) === (0 / 0),
+                (0 / 0) !== (0 / 0),
+                (0 / 0) < 1,
+            ];
+            const infOps = [1 / 0 === Infinity, -1 / 0 === -Infinity];
+            const bitOps = [~0, ~5, -1 >>> 0, 1 << 31, (-1) >> 1, 0xff & 0x0f, 0xf0 | 0x0a, 0xff ^ 0xaa];
+            const boolOps = [!0, !1, !null, !false, !true, void 0 === undefined, (2 + 3 * 4) === 14];
+            return JSON.stringify({ negZero, nanOps, infOps, bitOps, boolOps });
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"negZero":true,"nanOps":[true,true,false,true,false],"infOps":[true,true],"bitOps":[-1,-6,4294967295,-2147483648,-1,15,250,85],"boolOps":[true,false,true,true,false,true,true]}"#
+    );
+}
+
+#[test]
+fn layer_b_fresh_eyes_review_regressions() {
+    let replies = eval_batch(&[
+        r#"
+        (function() {
+            "use strict";
+            // Finding #1a: compound member assign with slot-buffer realloc + GET re-populating shape_loc.
+            let a = { x: 10, p1: 1, p2: 2, p3: 3, p4: 4 };
+            // Warm up IC + CSE cache.
+            for (let i = 0; i < 4; i++) a.x += 1;
+            // Grow `a` past inline/heap capacity inside RHS, then read `a.x` to re-populate `shape_loc`.
+            a.x += (a.p5 = 5, a.p6 = 6, a.p7 = 7, a.p8 = 8, a.p9 = 9, a.p10 = 10, a.x);
+            const reallocOk = a.x === 28 && a.p10 === 10;
+
+            // Finding #1b: compound member assign where RHS freezes `a` then reads `a.x` (must throw TypeError).
+            let f = { x: 7, y: 1 };
+            for (let i = 0; i < 4; i++) f.x += 1;
+            let freezeThrew = false;
+            try {
+                f.x += (Object.freeze(f), f.x);
+            } catch (e) {
+                freezeThrew = e instanceof TypeError;
+            }
+            const freezeOk = freezeThrew && f.x === 11;
+
+            // Finding #1c: compound member assign where RHS deletes `a.x` then reads `a.y`.
+            let d = { x: 5, y: 2 };
+            for (let i = 0; i < 4; i++) d.x += 1;
+            d.x += (delete d.x, d.y);
+            const deleteOk = d.x === 11 && Object.prototype.hasOwnProperty.call(d, "x");
+
+            // Finding #2a: `a.x = (a = b, a.x + 10)` must write old_a.x, NOT b.x!
+            let o1 = { x: 1 };
+            let o2 = { x: 100 };
+            let cur = o1;
+            // Warm CSE for `cur`
+            const warm = cur.x + cur.x;
+            cur.x = (cur = o2, cur.x + 10);
+            const crossObjOk = warm === 2 && o1.x === 110 && o2.x === 100 && cur === o2;
+
+            // Finding #2b: `a.x = (a = b, 99); a.x` must NOT poison `a`'s CSE cache with `old_a`.
+            let p1 = { x: 1 };
+            let p2 = { y: 2 };
+            let q = p1;
+            const w2 = q.x;
+            q.x = (q = p2, 99);
+            const noPoisonOther = w2 === 1 && p1.x === 99 && q.x === undefined;
+
+            let qNull = { x: 1 };
+            const w3 = qNull.x;
+            let nullThrew = false;
+            qNull.x = (qNull = null, 77);
+            try {
+                void qNull.x;
+            } catch (e) {
+                nullThrew = e instanceof TypeError;
+            }
+            const noPoisonNull = w3 === 1 && nullThrew;
+
+            // Finding #4: Array.prototype.fill must respect non-extensible/sealed sparse arrays and own setters.
+            let peThrew = false;
+            try {
+                const sp = [1, , 3];
+                Object.preventExtensions(sp);
+                sp.fill(0);
+            } catch (e) {
+                peThrew = e instanceof TypeError;
+            }
+            let sealThrew = false;
+            try {
+                const sp2 = [1, , 3];
+                Object.seal(sp2);
+                sp2.fill(0);
+            } catch (e) {
+                sealThrew = e instanceof TypeError;
+            }
+            let setterHits = [];
+            const arrSet = [1, 2, 3];
+            Object.defineProperty(arrSet, 1, {
+                set(v) { setterHits.push(v); },
+                get() { return 99; },
+                configurable: true,
+            });
+            arrSet.fill(42);
+            const fillOk = peThrew && sealThrew && setterHits.length === 1 && setterHits[0] === 42 && arrSet[0] === 42 && arrSet[2] === 42;
+
+            // Finding #3: Promise.prototype.then fast fallback roots receiver & callbacks across species GC.
+            globalThis.__species_res = null;
+            let speciesRan = false;
+            const origSpecies = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+            const pr = Promise.resolve(5);
+            const child = pr.then(
+                (Object.defineProperty(Promise, Symbol.species, {
+                    configurable: true,
+                    get() {
+                        speciesRan = true;
+                        // Trigger allocations/GC while `onFul` is only live in `js_rt_promise_then_fast`.
+                        const junk = [];
+                        for (let i = 0; i < 4000; i++) junk.push({ i });
+                        return Promise;
+                    },
+                }), (v) => { globalThis.__species_res = v * 10; return v * 10; })
+            );
+            Object.defineProperty(Promise, Symbol.species, origSpecies);
+
+            return JSON.stringify({
+                reallocOk,
+                freezeOk,
+                deleteOk,
+                crossObjOk,
+                noPoisonOther,
+                noPoisonNull,
+                fillOk,
+                speciesRan,
+                childIsPromise: child instanceof Promise,
+            });
+        })()
+        "#,
+        "String(globalThis.__species_res)",
+    ]);
+    assert_eq!(
+        replies[0],
+        r#"{"reallocOk":true,"freezeOk":true,"deleteOk":true,"crossObjOk":true,"noPoisonOther":true,"noPoisonNull":true,"fillOk":true,"speciesRan":true,"childIsPromise":true}"#
+    );
+    assert_eq!(replies[1], "50");
+}
+
+#[test]
+fn eval_self_deleting_getter_survives_gc_on_fast_call_value() {
+    let out = eval_one(
+        r#"
+        (function() {
+            // Warm the outer script past the intra-script Tier-2 threshold (262,144 calls)
+            // so `unoptimized_scripts` drops to 0 (`fast_call_disabled == 0`).
+            function spin(x) { return (x + 1) | 0; }
+            let acc = 0;
+            for (let i = 0; i < 270000; i++) acc = spin(acc);
+
+            const results = [];
+            for (let round = 0; round < 5; round++) {
+                // Eval a strict script with a hot warmup fn + a lazy self-deleting getter.
+                // After `warm()` promotes this eval script to Tier-2, `fast_call_disabled`
+                // returns to 0, so `holder.x` takes `Runtime::call_value`'s `call_compiled_fast`
+                // path. Inside `get x()`, deleting `this.x` drops the last reference to the
+                // script; the subsequent GC MUST NOT unload the running script!
+                const holder = eval(`
+                    "use strict";
+                    ({
+                        warm(x) { return (x + 1) | 0; },
+                        get x() {
+                            delete this.x;
+                            for (let i = 0; i < 20000; i++) ({ a: i, b: "s" + i });
+                            const box = { v: "alive_literal_" + ${round} };
+                            return box.v + ":ok";
+                        }
+                    })
+                `);
+                for (let j = 0; j < 6; j++) holder.warm(j);
+                delete holder.warm;
+                results.push(holder.x);
+            }
+            return results.join("|");
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        "alive_literal_0:ok|alive_literal_1:ok|alive_literal_2:ok|alive_literal_3:ok|alive_literal_4:ok"
+    );
+}
+
+#[test]
+fn array_map_gc_accounting_bounded_across_widening() {
+    let out = eval_one(
+        r#"
+        (function() {
+            const f = x => x + 0.5;
+            let a = new Array(20000).fill(0);
+            for (let i = 0; i < 400; i++) {
+                a = a.map(f);
+            }
+            return a.length + ":" + a[0] + ":" + a[19999];
+        })()
+        "#,
+    );
+    assert_eq!(out, "20000:200:200");
+}
+
+#[test]
+fn nested_then_and_map_set_compile_linearly() {
+    // 16 nested `.then(() => ...)` levels would compile 2^16 = 65536 times if
+    // `emit_promise_then_fast_val` duplicated its argument expressions.
+    let mut nested = String::from("Promise.resolve(v + 1)");
+    for _ in 0..16 {
+        nested = format!("Promise.resolve(v).then(v => {nested})");
+    }
+    let src = format!(
+        r#"
+        (function() {{
+            globalThis.__nest_out = null;
+            const v = 0;
+            {nested}.then(res => {{ globalThis.__nest_out = res; }});
+            // Also verify 16 nested Map.set calls + exact arg eval order on non-Promise thenable.
+            const m = new Map();
+            let k = 0;
+            const r = m.set(1, m.set(2, m.set(3, m.set(4, m.set(5, m.set(6,
+                      m.set(7, m.set(8, m.set(9, m.set(10, m.set(11, m.set(12,
+                      m.set(13, m.set(14, m.set(15, m.set(16, 42)))))))))))))))) === m;
+            let evalCount = 0;
+            const thenable = {{
+                then(a) {{ return "argc:" + arguments.length + ":" + a(); }}
+            }};
+            const tRes = thenable.then((evalCount++, () => "ok"));
+            return JSON.stringify({{ mapOk: r && m.size === 16, evalCount, tRes }});
+        }})()
+        "#
+    );
+    let replies = eval_batch(&[&src, "String(globalThis.__nest_out)"]);
+    assert_eq!(
+        replies[0],
+        r#"{"mapOk":true,"evalCount":1,"tRes":"argc:1:ok"}"#
+    );
+    assert_eq!(replies[1], "1");
+}
