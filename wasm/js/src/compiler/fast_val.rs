@@ -552,15 +552,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 prop: MemberProp::Named(name),
                 optional: false,
             } => {
-                let obj_val = self.alloc_i64_temp();
                 let res_loc = self.alloc_i64_temp();
-                self.compile_expr_i64(obj)?;
-                self.body.local_set(obj_val);
-                let sym = self.mc.intern_sym(name);
-                self.emit_get_prop_ic_val(obj_val, sym, res_loc);
+                self.emit_get_prop_ic_val_cse(obj, name, res_loc)?;
                 self.body.local_get(res_loc);
                 self.free_i64_temp(res_loc);
-                self.free_i64_temp(obj_val);
                 Ok(())
             }
             Expr::Member {
@@ -1281,6 +1276,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let mark = self.save_temps();
                 let obj_val = self.alloc_i64_temp();
                 let val_loc = self.alloc_i64_temp();
+                let cse = self
+                    .resolve_prop_cse_var(obj)
+                    .and_then(|v| self.lookup_prop_cse(v, name))
+                    .map(|(s, b, _, sa)| (s, b, sa));
                 self.compile_expr_i64(obj)?;
                 self.body.local_set(obj_val);
                 if !self.expr_cannot_gc(right) && !self.expr_is_const_local(obj) {
@@ -1292,7 +1291,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.compile_expr_i64(right)?;
                 self.body.local_set(val_loc);
                 let sym = self.mc.intern_sym(name);
-                self.emit_set_prop_ic_val(obj_val, sym, val_loc);
+                self.emit_set_prop_ic_val_cse(obj_val, cse, sym, val_loc);
                 self.free_i64_temp(val_loc);
                 self.free_i64_temp(obj_val);
                 self.restore_temps(mark);
@@ -1308,6 +1307,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 right,
             } => {
                 if let Some(bin_op) = compound_fast_binop(*op) {
+                    let cse = self.resolve_prop_cse_var(obj).and_then(|v| {
+                        self.lookup_prop_cse(v, name)
+                            .map(|(s, b, _, sa)| (v, s, b, sa))
+                    });
+                    if let Some((var_loc, shape_loc, slots_base_loc, set_addr)) = cse {
+                        self.emit_compound_member_assign_cse(
+                            obj,
+                            name,
+                            bin_op,
+                            right,
+                            var_loc,
+                            shape_loc,
+                            slots_base_loc,
+                            set_addr,
+                        )?;
+                        return Ok(());
+                    }
                     let mark = self.save_temps();
                     let obj_val = self.alloc_i64_temp();
                     let cur_val = self.alloc_i64_temp();
@@ -2586,9 +2602,96 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
+    fn emit_get_prop_ic_val_cse(
+        &mut self,
+        obj: &Expr,
+        name: &str,
+        res_loc: u32,
+    ) -> Result<(), String> {
+        let cse = self
+            .resolve_prop_cse_var(obj)
+            .and_then(|v| self.lookup_prop_cse(v, name));
+        let sym = self.mc.intern_sym(name);
+        let Some((shape_loc, slots_base_loc, get_addr, set_addr)) = cse else {
+            let obj_val = self.alloc_i64_temp();
+            self.compile_expr_i64(obj)?;
+            self.body.local_set(obj_val);
+            self.emit_get_prop_ic_val(obj_val, sym, res_loc);
+            self.free_i64_temp(obj_val);
+            return Ok(());
+        };
+
+        let ic = self.mc.alloc_prop_ic();
+        self.used_prop_ic = true;
+        let ic_off = ic * crate::gc::FAST_IC_STRIDE;
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        // Fast path 0a: direct loop-invariant slot address (zero tag/shape/IC checks).
+        if let Some(addr_loc) = set_addr.or(get_addr) {
+            self.body.local_get(addr_loc);
+            self.body.if_void();
+            self.body.local_get(addr_loc);
+            self.body.i64_load(3, 0);
+            self.body.local_set(res_loc);
+            self.body.br(1);
+            self.body.end();
+        }
+
+        // Fast path 0b: cached object shape + slots_base (`shape_loc == 0` never matches `ic.shape >= 2`).
+        self.body.local_get(shape_loc);
+        self.body.local_get(self.l_ic_base);
+        self.body.i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SHAPE);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.body.local_get(slots_base_loc);
+        self.body.local_get(self.l_ic_base);
+        self.body
+            .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        if let Some(ga) = get_addr {
+            self.body.local_tee(ga);
+        }
+        self.body.i64_load(3, 0);
+        self.body.local_set(res_loc);
+        self.body.br(1);
+        self.body.end();
+
+        // Cache-miss / populate path.
+        let obj_val = self.alloc_i64_temp();
+        self.compile_expr_i64(obj)?;
+        self.body.local_set(obj_val);
+        self.emit_get_prop_ic_val_inner(
+            obj_val,
+            sym,
+            res_loc,
+            ic,
+            Some((shape_loc, slots_base_loc, get_addr)),
+        );
+        self.free_i64_temp(obj_val);
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+        Ok(())
+    }
+
     pub(super) fn emit_get_prop_ic_val(&mut self, obj_val: u32, sym: SymRef, res_loc: u32) {
         let ic = self.mc.alloc_prop_ic();
         self.used_prop_ic = true;
+        self.emit_get_prop_ic_val_inner(obj_val, sym, res_loc, ic, None);
+    }
+
+    fn emit_get_prop_ic_val_inner(
+        &mut self,
+        obj_val: u32,
+        sym: SymRef,
+        res_loc: u32,
+        ic: u32,
+        populate_cse: Option<(u32, u32, Option<u32>)>,
+    ) {
         let ic_off = ic * crate::gc::FAST_IC_STRIDE;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
         let f = self.mc.import_fn_sig(
@@ -2681,7 +2784,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         self.body.if_void();
 
-        // 4. Hit: load `slots[slot]` straight into `res_loc`.
+        // 4. Hit: load `slots[slot]` straight into `res_loc` and optionally populate CSE cache.
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
         self.body.local_tee(self.l_tmp_i32_b);
@@ -2690,14 +2793,45 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_add();
         self.body.local_get(self.l_tmp_i32_b);
         self.body.select();
-        self.body.local_get(self.l_ic_base);
-        self.body
-            .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.i64_load(3, 0);
-        self.body.local_set(res_loc);
+        if let Some((shape_loc, slots_base_loc, get_addr)) = populate_cse {
+            self.body.local_tee(self.l_tmp_i32_b);
+            self.body.local_get(self.l_ic_base);
+            self.body
+                .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
+            self.body.i32_const(3);
+            self.body.i32_shl();
+            self.body.i32_add();
+            let slot_addr_tmp = self.alloc_i32_temp();
+            self.body.local_tee(slot_addr_tmp);
+            self.body.i64_load(3, 0);
+            self.body.local_set(res_loc);
+            // Populate CSE only when `obj.is_proto == 0` so cached `shape_loc != 0`
+            // guarantees non-prototype Ordinary status for subsequent SETs too.
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load8_u(0, crate::gc::OBJ_OFF_IS_PROTO);
+            self.body.i32_eqz();
+            self.body.if_void();
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+            self.body.local_set(shape_loc);
+            self.body.local_get(self.l_tmp_i32_b);
+            self.body.local_set(slots_base_loc);
+            if let Some(ga) = get_addr {
+                self.body.local_get(slot_addr_tmp);
+                self.body.local_set(ga);
+            }
+            self.body.end();
+            self.free_i32_temp(slot_addr_tmp);
+        } else {
+            self.body.local_get(self.l_ic_base);
+            self.body
+                .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
+            self.body.i32_const(3);
+            self.body.i32_shl();
+            self.body.i32_add();
+            self.body.i64_load(3, 0);
+            self.body.local_set(res_loc);
+        }
         self.body.br(2);
         self.body.end();
 
@@ -2747,9 +2881,281 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
+    fn emit_set_prop_ic_val_cse(
+        &mut self,
+        obj_val: u32,
+        cse: Option<(u32, u32, Option<u32>)>,
+        sym: SymRef,
+        val_loc: u32,
+    ) {
+        let Some((shape_loc, slots_base_loc, set_addr)) = cse else {
+            self.emit_set_prop_ic_val(obj_val, sym, val_loc);
+            return;
+        };
+
+        let ic = self.mc.alloc_prop_ic();
+        self.used_prop_ic = true;
+        let ic_off = ic * crate::gc::FAST_IC_STRIDE;
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        // Fast path 0a: direct loop-invariant writable slot address.
+        if let Some(addr_loc) = set_addr {
+            self.body.local_get(addr_loc);
+            self.body.if_void();
+            self.body.local_get(addr_loc);
+            self.body.local_get(val_loc);
+            self.body.i64_store(3, 0);
+            self.body.br(1);
+            self.body.end();
+        }
+
+        // Fast path 0b: cached shape + slots_base (already verified Ordinary && !is_proto).
+        self.body.local_get(shape_loc);
+        self.body.local_get(self.l_ic_base);
+        self.body.i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SHAPE);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.body.local_get(slots_base_loc);
+        self.body.local_get(self.l_ic_base);
+        self.body
+            .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        if let Some(sa) = set_addr {
+            self.body.local_tee(sa);
+        }
+        self.body.local_get(val_loc);
+        self.body.i64_store(3, 0);
+        self.body.br(1);
+        self.body.end();
+
+        self.emit_set_prop_ic_val_inner(
+            obj_val,
+            sym,
+            val_loc,
+            ic,
+            Some((shape_loc, slots_base_loc, set_addr)),
+        );
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_compound_member_assign_cse(
+        &mut self,
+        obj: &Expr,
+        name: &str,
+        bin_op: BinOp,
+        right: &Expr,
+        var_loc: u32,
+        shape_loc: u32,
+        slots_base_loc: u32,
+        set_addr: Option<u32>,
+    ) -> Result<(), String> {
+        let mark = self.save_temps();
+        let obj_val = self.alloc_i64_temp();
+        let cur_val = self.alloc_i64_temp();
+        let rhs_val = self.alloc_i64_temp();
+        let res_loc = self.alloc_i64_temp();
+        let slot_addr_tmp = self.alloc_i32_temp();
+        let sym = self.mc.intern_sym(name);
+
+        let set_ic = self.mc.alloc_prop_ic();
+        self.used_prop_ic = true;
+        let set_ic_off = set_ic * crate::gc::FAST_IC_STRIDE;
+
+        // 1. Resolve writable own-data `slot_addr_tmp` BEFORE evaluating `right`.
+        self.body.i32_const(0);
+        self.body.local_set(slot_addr_tmp);
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        if let Some(sa) = set_addr {
+            self.body.local_get(sa);
+            self.body.if_void();
+            self.body.local_get(sa);
+            self.body.local_set(slot_addr_tmp);
+            self.body.local_get(var_loc);
+            self.body.local_set(obj_val);
+            self.body.br(1);
+            self.body.end();
+        }
+
+        self.body.local_get(shape_loc);
+        self.body.local_get(self.l_ic_base);
+        self.body
+            .i32_load(2, set_ic_off + crate::gc::FAST_IC_OFF_SHAPE);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.body.local_get(slots_base_loc);
+        self.body.local_get(self.l_ic_base);
+        self.body
+            .i32_load(2, set_ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_set(slot_addr_tmp);
+        if let Some(sa) = set_addr {
+            self.body.local_get(slot_addr_tmp);
+            self.body.local_set(sa);
+        }
+        self.body.local_get(var_loc);
+        self.body.local_set(obj_val);
+        self.body.br(1);
+        self.body.end();
+
+        // Populate check against `set_ic` Entry 0.
+        self.compile_expr_i64(obj)?;
+        self.body.local_set(obj_val);
+        self.body.local_get(obj_val);
+        self.body.i64_const(32);
+        self.body.i64_shr_u();
+        self.body.i32_wrap_i64();
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(obj_val);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+        self.body.local_get(self.l_ic_base);
+        self.body
+            .i32_load(2, set_ic_off + crate::gc::FAST_IC_OFF_SHAPE);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_IS_PROTO);
+        self.body.i32_or();
+        self.body.i32_eqz();
+        self.body.i32_and();
+        self.body.if_void();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        self.body.local_tee(self.l_tmp_i32_b);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
+        self.body.i32_add();
+        self.body.local_get(self.l_tmp_i32_b);
+        self.body.select();
+        self.body.local_tee(slots_base_loc);
+        self.body.local_get(self.l_ic_base);
+        self.body
+            .i32_load(2, set_ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
+        self.body.i32_const(3);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_set(slot_addr_tmp);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+        self.body.local_set(shape_loc);
+        if let Some(sa) = set_addr {
+            self.body.local_get(slot_addr_tmp);
+            self.body.local_set(sa);
+        }
+        self.body.end();
+        self.body.end();
+
+        self.body.end(); // $resolved
+        self.wasm_depth -= 1;
+
+        // 2. Read current value via direct slot address when resolved, else fallback GET IC.
+        self.body.local_get(slot_addr_tmp);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(slot_addr_tmp);
+        self.body.i64_load(3, 0);
+        self.body.local_set(cur_val);
+        self.body.else_op();
+        if !self.expr_is_const_local(obj) {
+            let root = self.alloc_slot();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(obj_val);
+            self.body.i64_store(3, root * 8);
+        }
+        self.emit_get_prop_ic_val(obj_val, sym, cur_val);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 3. Shared RHS evaluation and binary op (emitted once to avoid code bloat).
+        if !self.expr_cannot_gc(right) {
+            if !self.expr_is_const_local(obj) {
+                let root = self.alloc_slot();
+                self.body.local_get(self.l_faddr);
+                self.body.local_get(obj_val);
+                self.body.i64_store(3, root * 8);
+            }
+            let root = self.alloc_slot();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(cur_val);
+            self.body.i64_store(3, root * 8);
+        }
+        if matches!(bin_op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+            && self.expr_prefers_f64(right)
+        {
+            let rhs_f = self.alloc_f64_temp();
+            self.compile_expr_f64(right)?;
+            self.body.local_set(rhs_f);
+            self.emit_binop_any_f64(bin_op, cur_val, rhs_f, res_loc);
+            self.free_f64_temp(rhs_f);
+        } else {
+            self.compile_expr_i64(right)?;
+            self.body.local_set(rhs_val);
+            self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
+        }
+
+        // 4. Write directly when `slot_addr_tmp != 0 && shape_loc != 0` (proving no
+        //    call, GC, IC miss, or reassignment of `obj` occurred during RHS/binop).
+        self.body.local_get(slot_addr_tmp);
+        self.body.i32_const(0);
+        self.body.i32_ne();
+        self.body.local_get(shape_loc);
+        self.body.i32_const(0);
+        self.body.i32_ne();
+        self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(slot_addr_tmp);
+        self.body.local_get(res_loc);
+        self.body.i64_store(3, 0);
+        self.body.else_op();
+        self.emit_set_prop_ic_val_inner(obj_val, sym, res_loc, set_ic, None);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        self.free_i32_temp(slot_addr_tmp);
+        self.free_i64_temp(res_loc);
+        self.free_i64_temp(rhs_val);
+        self.free_i64_temp(cur_val);
+        self.free_i64_temp(obj_val);
+        self.restore_temps(mark);
+        Ok(())
+    }
+
     pub(super) fn emit_set_prop_ic_val(&mut self, obj_val: u32, sym: SymRef, val_loc: u32) {
         let ic = self.mc.alloc_prop_ic();
         self.used_prop_ic = true;
+        self.emit_set_prop_ic_val_inner(obj_val, sym, val_loc, ic, None);
+    }
+
+    fn emit_set_prop_ic_val_inner(
+        &mut self,
+        obj_val: u32,
+        sym: SymRef,
+        val_loc: u32,
+        ic: u32,
+        populate_cse: Option<(u32, u32, Option<u32>)>,
+    ) {
         let ic_off = ic * crate::gc::FAST_IC_STRIDE;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
         let strict_hi = if self.is_strict { 1u64 << 32 } else { 0u64 };
@@ -2802,7 +3208,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         self.body.if_void();
 
-        // 4. Hit: store `val_loc` straight into `slots[slot]`.
+        // 4. Hit: store `val_loc` straight into `slots[slot]` and optionally populate CSE cache.
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
         self.body.local_tee(self.l_tmp_i32_b);
@@ -2811,14 +3217,32 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_add();
         self.body.local_get(self.l_tmp_i32_b);
         self.body.select();
-        self.body.local_get(self.l_ic_base);
-        self.body
-            .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_get(val_loc);
-        self.body.i64_store(3, 0);
+        if let Some((shape_loc, slots_base_loc, set_addr)) = populate_cse {
+            self.body.local_tee(slots_base_loc);
+            self.body.local_get(self.l_ic_base);
+            self.body
+                .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
+            self.body.i32_const(3);
+            self.body.i32_shl();
+            self.body.i32_add();
+            if let Some(sa) = set_addr {
+                self.body.local_tee(sa);
+            }
+            self.body.local_get(val_loc);
+            self.body.i64_store(3, 0);
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+            self.body.local_set(shape_loc);
+        } else {
+            self.body.local_get(self.l_ic_base);
+            self.body
+                .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
+            self.body.i32_const(3);
+            self.body.i32_shl();
+            self.body.i32_add();
+            self.body.local_get(val_loc);
+            self.body.i64_store(3, 0);
+        }
         self.body.br(2);
         self.body.end();
 

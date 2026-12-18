@@ -18,6 +18,7 @@ mod fast_val;
 mod gen_cfg;
 mod num_analysis;
 mod pattern;
+mod prop_cse;
 mod stmt;
 
 pub use aot_meta::{DecodedProgramMeta, decode_program_meta, encode_program_meta};
@@ -2403,10 +2404,14 @@ struct FuncCompiler<'a, 'b> {
     l_gen_num_slots: u32,
     l_ic_base: u32,
     used_prop_ic: bool,
+    /// Pool of reusable scratch WASM `i32` locals for address/shape CSE lowering.
+    free_i32_locals: Vec<u32>,
     /// Pool of reusable scratch WASM `i64` locals for register-based value lowering.
     free_i64_locals: Vec<u32>,
     /// Pool of reusable scratch WASM `f64` locals for unboxed FP expression lowering.
     free_f64_locals: Vec<u32>,
+    /// Active loop-invariant and basic-block property-shape/slot caches keyed by `var_local`.
+    prop_cse: HashMap<u32, prop_cse::CachedObjInfo>,
     /// Statically inferred unboxed numeric locals keyed by `VarDeclarator` AST pointer.
     unboxed_locals: HashMap<usize, num_analysis::LocalNumKind>,
 
@@ -2582,8 +2587,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_gen_num_slots,
             l_ic_base,
             used_prop_ic: false,
+            free_i32_locals: Vec::new(),
             free_i64_locals: Vec::new(),
             free_f64_locals: Vec::new(),
+            prop_cse: HashMap::default(),
             unboxed_locals: HashMap::default(),
             next_slot: 0,
             max_slots: 0,
@@ -2841,6 +2848,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     fn add_i32_local(&mut self) -> u32 {
         self.body.add_local(self.param_count, WasmType::I32)
+    }
+
+    pub(super) fn alloc_i32_temp(&mut self) -> u32 {
+        if let Some(loc) = self.free_i32_locals.pop() {
+            loc
+        } else {
+            self.body.add_local(self.param_count, WasmType::I32)
+        }
+    }
+
+    pub(super) fn free_i32_temp(&mut self, loc: u32) {
+        self.free_i32_locals.push(loc);
     }
 
     pub(super) fn alloc_i64_temp(&mut self) -> u32 {

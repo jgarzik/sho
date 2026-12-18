@@ -22,6 +22,11 @@ pub struct FuncBody {
     /// Patch sites `(code_offset, defined_func_idx)` for module-internal calls
     /// resolved once the final import count (`base_func_idx`) is known in `finish()`.
     defined_call_patches: Vec<(usize, u32)>,
+    /// Active `i32` property-CSE cache locals automatically zeroed after every `call*`.
+    call_inval_locals: Vec<u32>,
+    /// Active `(var_local, cache_local)` pairs automatically zeroed on `local_set`/`local_tee`
+    /// of `var_local`.
+    var_inval_locals: Vec<(u32, u32)>,
 }
 
 impl FuncBody {
@@ -30,6 +35,51 @@ impl FuncBody {
             locals: Vec::new(),
             code: Vec::with_capacity(256),
             defined_call_patches: Vec::new(),
+            call_inval_locals: Vec::new(),
+            var_inval_locals: Vec::new(),
+        }
+    }
+
+    pub fn save_inval_marks(&self) -> (usize, usize) {
+        (self.call_inval_locals.len(), self.var_inval_locals.len())
+    }
+
+    pub fn restore_inval_marks(&mut self, marks: (usize, usize)) {
+        self.call_inval_locals.truncate(marks.0);
+        self.var_inval_locals.truncate(marks.1);
+    }
+
+    pub fn register_call_inval(&mut self, cache_loc: u32) {
+        self.call_inval_locals.push(cache_loc);
+    }
+
+    pub fn register_var_inval(&mut self, var_loc: u32, cache_loc: u32) {
+        self.var_inval_locals.push((var_loc, cache_loc));
+    }
+
+    #[inline]
+    fn emit_call_invalidations(&mut self) {
+        let len = self.call_inval_locals.len();
+        for i in 0..len {
+            let loc = self.call_inval_locals[i];
+            self.op(0x41);
+            push_sleb32(&mut self.code, 0);
+            self.op(0x21);
+            push_uleb32(&mut self.code, loc);
+        }
+    }
+
+    #[inline]
+    fn emit_var_invalidations(&mut self, idx: u32) {
+        let len = self.var_inval_locals.len();
+        for i in 0..len {
+            let (var_loc, cache_loc) = self.var_inval_locals[i];
+            if var_loc == idx {
+                self.op(0x41);
+                push_sleb32(&mut self.code, 0);
+                self.op(0x21);
+                push_uleb32(&mut self.code, cache_loc);
+            }
         }
     }
 
@@ -76,6 +126,8 @@ impl FuncBody {
             locals: body.locals,
             code,
             defined_call_patches: patches,
+            call_inval_locals: Vec::new(),
+            var_inval_locals: Vec::new(),
         }
     }
 
@@ -133,6 +185,9 @@ impl FuncBody {
     pub fn call(&mut self, func_idx: u32) {
         self.op(0x10);
         push_uleb32(&mut self.code, func_idx);
+        if !self.call_inval_locals.is_empty() {
+            self.emit_call_invalidations();
+        }
     }
 
     /// Calls a module-defined function (`defined_idx` returned by
@@ -145,12 +200,18 @@ impl FuncBody {
             .push((patch_off, defined_idx as u32));
         // Reserve 5-byte fixed-width padded ULEB32 placeholder.
         self.code.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x00]);
+        if !self.call_inval_locals.is_empty() {
+            self.emit_call_invalidations();
+        }
     }
 
     pub fn call_indirect(&mut self, type_idx: u32, table_idx: u32) {
         self.op(0x11);
         push_uleb32(&mut self.code, type_idx);
         push_uleb32(&mut self.code, table_idx);
+        if !self.call_inval_locals.is_empty() {
+            self.emit_call_invalidations();
+        }
     }
 
     pub fn select(&mut self) {
@@ -165,11 +226,17 @@ impl FuncBody {
     pub fn local_set(&mut self, idx: u32) {
         self.op(0x21);
         push_uleb32(&mut self.code, idx);
+        if !self.var_inval_locals.is_empty() {
+            self.emit_var_invalidations(idx);
+        }
     }
 
     pub fn local_tee(&mut self, idx: u32) {
         self.op(0x22);
         push_uleb32(&mut self.code, idx);
+        if !self.var_inval_locals.is_empty() {
+            self.emit_var_invalidations(idx);
+        }
     }
 
     pub fn i32_load(&mut self, align: u32, offset: u32) {

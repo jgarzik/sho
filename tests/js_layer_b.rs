@@ -1,0 +1,207 @@
+//! Layer B (`wasm/js`) steady-state optimization compliance and regression tests.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+
+fn build_wasm(rel_dir: &str, wasm_name: &str) -> Arc<Module> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wasm_dir = root.join(rel_dir);
+    let manifest = wasm_dir.join("Cargo.toml");
+    let output = Command::new("cargo")
+        .current_dir(&wasm_dir)
+        .args([
+            "build",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--locked",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("build {rel_dir}: {e}"));
+    assert!(
+        output.status.success(),
+        "building {rel_dir} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wasm_path = wasm_dir
+        .join("target/wasm32-unknown-unknown/release")
+        .join(wasm_name);
+    let bytes = std::fs::read(&wasm_path).expect("read wasm");
+    Engine::new().compile(&bytes).expect("compile wasm")
+}
+
+fn js_wasm_module() -> Arc<Module> {
+    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(JS_MOD.get_or_init(|| build_wasm("wasm/js", "shomado_js.wasm")))
+}
+
+fn regexp_wasm_module() -> Arc<Module> {
+    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(REGEXP_MOD.get_or_init(|| build_wasm("wasm/regexp", "shomado_regexp.wasm")))
+}
+
+fn unicode_wasm_module() -> Arc<Module> {
+    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(UNICODE_MOD.get_or_init(|| build_wasm("wasm/unicode", "shomado_unicode.wasm")))
+}
+
+fn eval_one(script: &str) -> String {
+    let kernel = Kernel::new(1);
+    let compiled = js_wasm_module();
+    let (in_tx, in_rx) = kernel.create_channel(4, 256 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 256 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_log(true);
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
+        .with_linked_module("regexp", regexp_wasm_module());
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    spec.config = InstanceConfig {
+        max_memory_pages: 1024,
+        ..InstanceConfig::default()
+    };
+
+    let handle = kernel.spawn(spec).unwrap();
+    in_tx.send_host(script.as_bytes().to_vec()).unwrap();
+    drop(in_tx);
+
+    let outcome = handle.join();
+    assert_eq!(
+        outcome.result,
+        Ok(vec![Val::I32(0)]),
+        "domain trapped: {:?}",
+        outcome.result
+    );
+    String::from_utf8(out_rx.recv_host().expect("reply")).unwrap()
+}
+
+#[test]
+fn prop_cse_invalidation_freeze_delete_proto_and_rhs_rebind() {
+    let out = eval_one(
+        r#"
+        (function() {
+            // 1. Freeze mid-loop must invalidate cached writable slot address.
+            function testFreeze() {
+                "use strict";
+                const o = { a: 1, b: 2 };
+                let sum = 0;
+                let threw = false;
+                for (let i = 0; i < 6; i++) {
+                    if (i === 3) Object.freeze(o);
+                    try {
+                        o.a = i;
+                    } catch (e) {
+                        threw = e instanceof TypeError;
+                    }
+                    sum += o.a + o.b;
+                }
+                return [sum, o.a, threw];
+            }
+
+            // 2. Delete mid-loop transitions to dict mode and invalidates cache.
+            function testDelete() {
+                const o = { x: 10, y: 20 };
+                let out = [];
+                for (let i = 0; i < 5; i++) {
+                    if (i === 2) delete o.x;
+                    out.push(o.x);
+                    o.y += 1;
+                }
+                return [out.join(","), o.y];
+            }
+
+            // 3. Compound assign RHS rebinding object variable must still update old object!
+            function testRhsRebind() {
+                let o = { x: 10 };
+                let o2 = { x: 100 };
+                for (let i = 0; i < 4; i++) {
+                    if (i === 2) {
+                        o.x += (o = o2, 5);
+                    } else {
+                        o.x += 1;
+                    }
+                }
+                return [o.x, o2.x];
+            }
+
+            // 4. Compound assign RHS freezing receiver must throw in strict mode.
+            function testCompoundFreezeInRhs() {
+                "use strict";
+                const o = { x: 1 };
+                let threw = false;
+                for (let i = 0; i < 4; i++) {
+                    try {
+                        o.x += (i === 2 ? (Object.freeze(o), 5) : 1);
+                    } catch (e) {
+                        threw = e instanceof TypeError;
+                    }
+                }
+                return [o.x, threw];
+            }
+
+            // 5. Prototype mutation mid-loop (`is_proto` set) must invalidate proto IC.
+            function testBecomeProto() {
+                const p = { k: 1 };
+                let child = null;
+                let vals = [];
+                for (let i = 0; i < 5; i++) {
+                    p.k = i;
+                    if (i === 2) child = Object.create(p);
+                    vals.push(child ? child.k : -1);
+                }
+                return vals.join(",");
+            }
+
+            // 6. Non-writable property in sloppy mode silently ignores compound write.
+            function testNonWritable() {
+                const o = {};
+                Object.defineProperty(o, "v", { value: 7, writable: false });
+                let s = 0;
+                for (let i = 0; i < 4; i++) {
+                    o.v += 1;
+                    s += o.v;
+                }
+                return [o.v, s];
+            }
+
+            // 7. Accessor getter/setter on cached local inside loop.
+            function testAccessor() {
+                let backing = 0;
+                const o = {
+                    get v() { return backing; },
+                    set v(x) { backing = x * 2; }
+                };
+                for (let i = 0; i < 4; i++) {
+                    o.v += 1;
+                }
+                return backing;
+            }
+
+            return JSON.stringify({
+                freeze: testFreeze(),
+                del: testDelete(),
+                rebind: testRhsRebind(),
+                cfreeze: testCompoundFreezeInRhs(),
+                proto: testBecomeProto(),
+                nw: testNonWritable(),
+                acc: testAccessor(),
+            });
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"freeze":[21,2,true],"del":["10,10,,,",25],"rebind":[101,101],"cfreeze":[3,true],"proto":"-1,-1,2,3,4","nw":[7,28],"acc":30}"#
+    );
+}
