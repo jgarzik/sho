@@ -205,23 +205,68 @@ pub(crate) fn kill_and_reap_pidfd(pidfd: RawFd) {
 
 /// Executes `openat2(2)` with `how` and returns the fresh `OwnedFd` or positive Linux errno.
 pub(crate) fn openat2_raw(dir_fd: RawFd, path: &CStr, how: &OpenHow) -> Result<OwnedFd, i32> {
-    // SAFETY: `path` is NUL-terminated and `how` has exact `struct open_how` layout.
-    let fd = unsafe {
-        libc::syscall(
-            SYS_OPENAT2,
-            dir_fd as libc::c_int,
-            path.as_ptr(),
-            (how as *const OpenHow).cast::<libc::c_void>(),
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if fd < 0 {
-        Err(io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO))
-    } else {
+    loop {
+        // SAFETY: `path` is NUL-terminated and `how` has exact `struct open_how` layout.
+        let fd = unsafe {
+            libc::syscall(
+                SYS_OPENAT2,
+                dir_fd as libc::c_int,
+                path.as_ptr(),
+                (how as *const OpenHow).cast::<libc::c_void>(),
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
         // SAFETY: `openat2` returned a valid owned file descriptor.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+        return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
+    }
+}
+
+/// Classification of an open file descriptor from `fstat(2)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FdKind {
+    Regular,
+    Fifo,
+    Other,
+}
+
+/// Classifies `fd` via `fstat(2)` (`S_IFREG`, `S_IFIFO`, or other).
+#[inline]
+pub(crate) fn fd_kind(fd: RawFd) -> FdKind {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is valid writable storage for `fstat`.
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        return FdKind::Other;
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => FdKind::Regular,
+        libc::S_IFIFO => FdKind::Fifo,
+        _ => FdKind::Other,
+    }
+}
+
+/// Returns `true` iff `fd` refers to a regular file (`S_ISREG`).
+#[inline]
+pub(crate) fn fd_is_regular_file(fd: RawFd) -> bool {
+    fd_kind(fd) == FdKind::Regular
+}
+
+/// Clears `O_NONBLOCK` from an open descriptor's status flags.
+pub(crate) fn clear_nonblock(fd: RawFd) {
+    // SAFETY: `fcntl(F_GETFL/F_SETFL)` on a valid open descriptor.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 && (fl & libc::O_NONBLOCK) != 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
+        }
     }
 }
 

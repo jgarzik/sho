@@ -293,10 +293,7 @@ pub(super) fn read_guest_bytes_checked(
     ptr: u32,
     len: usize,
 ) -> Option<Vec<u8>> {
-    let mem = caller.memory(0)?;
-    let start = ptr as usize;
-    let end = start.checked_add(len)?;
-    mem.get(start..end).map(|s| s.to_vec())
+    caller.read_bytes(ptr, len).ok()
 }
 
 pub(super) fn handle_guest_io_close(
@@ -526,17 +523,20 @@ pub(super) fn handle_guest_fs_openat(
     };
 
     let raw_dir_fd = dir_fd.as_raw_fd();
+    let mut force_async_wq = false;
     if sync_direct {
-        return Ok(Some(
-            match crate::io::openat2_raw(raw_dir_fd, &cpath, &how_val) {
-                Ok(owned) => {
+        // Probe with `O_NONBLOCK` so opening a named FIFO never blocks the worker
+        // OS thread. Write-only FIFOs without a reader return `ENXIO` and read-only
+        // FIFOs report `FdKind::Fifo`; both fall back transparently to cancellable
+        // async `io_uring` `push_openat2(..., async_wq = true)` preserving exact
+        // POSIX blocking-open semantics off the worker thread.
+        let mut nb_how = how_val;
+        nb_how.flags |= libc::O_NONBLOCK as u64;
+        match crate::io::openat2_raw(raw_dir_fd, &cpath, &nb_how) {
+            Ok(owned) => {
+                if want_dir {
                     let mut table = lock_unpoisoned(caps);
-                    let res = if want_dir {
-                        table.insert_dir_fd(owned, child_rights)
-                    } else {
-                        table.insert_file_fd(owned, child_rights)
-                    };
-                    match res {
+                    return Ok(Some(match table.insert_dir_fd(owned, child_rights) {
                         Ok(h) => GuestCqe {
                             user_data: sqe.user_data,
                             status: RING_OK,
@@ -547,11 +547,44 @@ pub(super) fn handle_guest_fs_openat(
                             status: cap_err_to_status(e),
                             aux: 0,
                         },
+                    }));
+                }
+                match crate::io::fd_kind(owned.as_raw_fd()) {
+                    crate::io::FdKind::Fifo => {
+                        // Drop the nonblocking FIFO fd and re-open via `io-wq` so
+                        // POSIX read-open blocking semantics remain intact and cancellable.
+                        drop(owned);
+                        force_async_wq = true;
+                    }
+                    kind => {
+                        let is_reg = kind == crate::io::FdKind::Regular;
+                        if !is_reg {
+                            crate::io::clear_nonblock(owned.as_raw_fd());
+                        }
+                        let mut table = lock_unpoisoned(caps);
+                        return Ok(Some(
+                            match table.insert_file_fd_with_reg(owned, child_rights, is_reg) {
+                                Ok(h) => GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_OK,
+                                    aux: h.raw(),
+                                },
+                                Err(e) => GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: cap_err_to_status(e),
+                                    aux: 0,
+                                },
+                            },
+                        ));
                     }
                 }
-                Err(errno) => os_errno_to_cqe(sqe.user_data, errno),
-            },
-        ));
+            }
+            Err(libc::ENXIO) if !want_dir => {
+                // Write-only FIFO with no reader: fall through to `io-wq` `openat2`.
+                force_async_wq = true;
+            }
+            Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
+        }
     }
 
     let how = Box::new(how_val);
@@ -574,7 +607,15 @@ pub(super) fn handle_guest_fs_openat(
                 unreachable!()
             };
             // SAFETY: `_path`, `_how`, and `_dir_fd` stay pinned in `in_flight` until CQE.
-            unsafe { ring.push_openat2(raw_dir_fd, _path.as_ptr(), &raw const **_how, io_id) }
+            unsafe {
+                ring.push_openat2(
+                    raw_dir_fd,
+                    _path.as_ptr(),
+                    &raw const **_how,
+                    force_async_wq,
+                    io_id,
+                )
+            }
         },
     ) {
         Ok(()) => Ok(None),
@@ -668,7 +709,7 @@ pub(super) fn handle_guest_fs_read(
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
             status: n as i32,
-            aux: 0,
+            aux: n as u32,
         }));
     }
     let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
@@ -778,7 +819,7 @@ pub(super) fn handle_guest_fs_write(
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
             status: n as i32,
-            aux: 0,
+            aux: n as u32,
         }));
     }
     let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {

@@ -1925,3 +1925,158 @@ fn host_io_external_review_regressions() {
     // Confirm the streaming readdir + unlink loop left 0 files in `rd/`.
     assert_eq!(fs::read_dir(&readdir_dir).unwrap().count(), 0);
 }
+
+#[test]
+fn solo_wait_cancel_fifo_nonblocking_and_sync_direct_aux_regressions() {
+    let tmp = TempDir::new("solo-cancel-fifo");
+    let fifo_path = tmp.path().join("named.fifo");
+    let fifo_c = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    // SAFETY: Valid NUL-terminated path for `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+    // 1. DomainHandle::cancel() on a 1-worker kernel MUST wake a domain parked in
+    //    `try_solo_wait_current_worker_io` on an idle pipe read (no deadlock).
+    let wat_cancel = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "run") (param $pipe i32) (result i32)
+            (i32.store16 (i32.const 0) (i32.const {OP_FS_READ}))
+            (i32.store16 (i32.const 2) (i32.const 0))
+            (i32.store   (i32.const 4) (local.get $pipe))
+            (i32.store   (i32.const 8) (i32.const 0x1000))
+            (i32.store   (i32.const 12) (i32.const 64))
+            (i64.store   (i32.const 16) (i64.const -1))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x108))
+          )
+        )
+        "#
+    );
+    let mut pfds = [0i32; 2];
+    // SAFETY: Valid 2-element fd array for `pipe2`.
+    assert_eq!(
+        unsafe { libc::pipe2(pfds.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    // SAFETY: Kernel returned two open fds.
+    let rfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[0]) };
+    let _wfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[1]) };
+
+    let kernel = Kernel::new(1);
+    let mut caps = CapTable::new();
+    let pipe_h = caps.insert_pipe_fd(rfd, Rights::FS_READ).unwrap();
+    let mut spec = DomainSpec::new(compile_wat(&wat_cancel), "run");
+    spec.args = vec![Val::I32(pipe_h.raw() as i32)];
+    spec.caps = caps;
+    let handle = kernel.spawn(spec).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    handle.cancel();
+    let outcome = handle
+        .join_timeout(Duration::from_secs(2))
+        .expect("DomainHandle::cancel must wake domain parked in solo wait");
+    assert!(matches!(outcome.result, Err(shoken::Trap::Cancelled)));
+
+    // 2. sync_direct opening a named FIFO for write with no reader must NOT block the
+    //    worker thread (falls back to cancellable io_uring and terminates cleanly on cancel).
+    let open_w = FS_OPEN_WRITE;
+    let wat_fifo = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x200) "named.fifo")
+          (func (export "run") (param $dir i32) (result i32)
+            (i32.store16 (i32.const 0) (i32.const {OP_FS_OPENAT}))
+            (i32.store16 (i32.const 2) (i32.const {open_w}))
+            (i32.store   (i32.const 4) (local.get $dir))
+            (i32.store   (i32.const 8) (i32.const 0x200))
+            (i32.store   (i32.const 12) (i32.const 10))
+            (i64.store   (i32.const 16) (i64.const 0))
+            (i64.store   (i32.const 24) (i64.const 2))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x10c))
+          )
+        )
+        "#
+    );
+    let mut caps2 = CapTable::new();
+    let dir_h = caps2
+        .insert_dir(tmp.path(), Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let mut spec2 = DomainSpec::new(compile_wat(&wat_fifo), "run");
+    spec2.args = vec![Val::I32(dir_h.raw() as i32)];
+    spec2.caps = caps2;
+    let h2 = kernel.spawn(spec2).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    h2.cancel();
+    let out2 = h2
+        .join_timeout(Duration::from_secs(2))
+        .expect("FIFO write open must stay cancellable and not block worker");
+    assert!(
+        matches!(out2.result, Err(shoken::Trap::Cancelled)),
+        "expected Trap::Cancelled, got {:?}",
+        out2.result
+    );
+
+    // 3. sync_direct OP_FS_WRITE and OP_FS_READ return byte count in both status AND aux.
+    let open_rw = FS_OPEN_READ | FS_OPEN_WRITE | FS_OPEN_CREATE | FS_OPEN_TRUNC;
+    let wat_aux = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x200) "aux.txt")
+          (data (i32.const 0x300) "hello")
+          (func $do1 (param $op i32) (param $fl i32) (param $h i32) (param $p i32) (param $l i32) (param $arg i64) (result i32)
+            (i32.store16 (i32.const 0) (local.get $op))
+            (i32.store16 (i32.const 2) (local.get $fl))
+            (i32.store   (i32.const 4) (local.get $h))
+            (i32.store   (i32.const 8) (local.get $p))
+            (i32.store   (i32.const 12) (local.get $l))
+            (i64.store   (i32.const 16) (local.get $arg))
+            (i64.store   (i32.const 24) (i64.const 10))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x108))
+          )
+          (func (export "run") (param $dir i32) (result i32)
+            (local $fd i32)
+            (if (i32.ne (call $do1 (i32.const {OP_FS_OPENAT}) (i32.const {open_rw}) (local.get $dir)
+                (i32.const 0x200) (i32.const 7) (i64.const 420)) (i32.const {RING_OK}))
+              (then (return (i32.const -1))))
+            (local.set $fd (i32.load (i32.const 0x10c)))
+            (if (i32.ne (call $do1 (i32.const {OP_FS_WRITE}) (i32.const 0) (local.get $fd)
+                (i32.const 0x300) (i32.const 5) (i64.const 0)) (i32.const 5))
+              (then (return (i32.const -2))))
+            (if (i32.ne (i32.load (i32.const 0x10c)) (i32.const 5))
+              (then (return (i32.const -3))))
+            (if (i32.ne (call $do1 (i32.const {OP_FS_READ}) (i32.const 0) (local.get $fd)
+                (i32.const 0x400) (i32.const 16) (i64.const 0)) (i32.const 5))
+              (then (return (i32.const -4))))
+            (if (i32.ne (i32.load (i32.const 0x10c)) (i32.const 5))
+              (then (return (i32.const -5))))
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $fd)
+              (i32.const 0) (i32.const 0) (i64.const 0)))
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+    let mut caps3 = CapTable::new();
+    let dir_h3 = caps3
+        .insert_dir(tmp.path(), Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let mut spec3 = DomainSpec::new(compile_wat(&wat_aux), "run");
+    spec3.args = vec![Val::I32(dir_h3.raw() as i32)];
+    spec3.caps = caps3;
+    let out3 = kernel
+        .spawn(spec3)
+        .unwrap()
+        .join_timeout(Duration::from_secs(2))
+        .expect("sync_direct aux check finished");
+    assert_eq!(out3.result, Ok(vec![Val::I32(1)]));
+}

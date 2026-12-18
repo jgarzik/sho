@@ -5,13 +5,13 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub(super) fn validate_guest_range(caller: &HostCaller<'_>, ptr: u32, len: usize) -> bool {
-    let Some(mem) = caller.memory(0) else {
+    let Some(mem_len) = caller.memory_byte_len() else {
         return false;
     };
     let Some(end) = (ptr as usize).checked_add(len) else {
         return false;
     };
-    end <= mem.len()
+    end <= mem_len
 }
 
 pub(super) fn handle_guest_log(
@@ -53,9 +53,13 @@ pub(super) fn handle_guest_log(
     }
     let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
     caller.consume_fuel(fuel_units)?;
-    let owned = match caller.read_str(sqe.ptr, sqe.len) {
-        Ok(msg) => msg.to_owned(),
-        Err(_) => {
+    let owned = match caller
+        .read_bytes(sqe.ptr, byte_len)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    {
+        Some(msg) => msg,
+        None => {
             return Ok(GuestCqe {
                 user_data: sqe.user_data,
                 status: RING_EFAULT,
@@ -326,27 +330,13 @@ pub(super) fn register_kernel_abi(
                             rets[0] = Val::I32(RING_ECLOSED);
                             return Ok(());
                         }
-                        let payload = {
-                            let Some(mem) = caller.memory(0) else {
-                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                    user_data: sqe.user_data,
-                                    status: RING_EFAULT,
-                                    aux: 0,
-                                });
-                                continue;
-                            };
-                            let start = sqe.ptr as usize;
-                            match mem.get(start..start + byte_len) {
-                                Some(slice) => slice.to_vec(),
-                                None => {
-                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
-                                        user_data: sqe.user_data,
-                                        status: RING_EFAULT,
-                                        aux: 0,
-                                    });
-                                    continue;
-                                }
-                            }
+                        let Ok(payload) = caller.read_bytes(sqe.ptr, byte_len) else {
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EFAULT,
+                                aux: 0,
+                            });
+                            continue;
                         };
                         match ch.try_send(payload, None) {
                             Ok(()) => {
@@ -644,9 +634,7 @@ pub(super) fn register_kernel_abi(
                                 Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
                                 Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
                             };
-                            if let Some(mem) = caller.memory_mut(0) {
-                                let start = sqe.ptr as usize;
-                                mem[start..start + 8].copy_from_slice(&ms.to_le_bytes());
+                            if caller.write_bytes(sqe.ptr, &ms.to_le_bytes()).is_ok() {
                                 GuestCqe {
                                     user_data: sqe.user_data,
                                     status: RING_OK,

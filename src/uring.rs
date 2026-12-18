@@ -28,6 +28,9 @@ const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 // `io_uring_enter` flags.
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 
+// `io_uring_sqe.flags`.
+const IOSQE_ASYNC: u8 = 1 << 4;
+
 // `sq_ring->flags`.
 const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 const IORING_SQ_TASKRUN: u32 = 1 << 2;
@@ -538,6 +541,9 @@ impl IoUring {
     }
 
     /// Enqueues an `IORING_OP_OPENAT2` opening `path` beneath `dir_fd` with `how`.
+    /// When `async_wq` is `true`, sets `IOSQE_ASYNC` so Linux dispatches the
+    /// open directly to `io-wq` (blocking off the worker thread with full POSIX
+    /// FIFO semantics while remaining cancellable via `IORING_OP_ASYNC_CANCEL`).
     ///
     /// # Safety
     /// `path` and `how` must remain valid at stable addresses until the CQE is reaped.
@@ -546,10 +552,12 @@ impl IoUring {
         dir_fd: RawFd,
         path: *const libc::c_char,
         how: *const crate::io::OpenHow,
+        async_wq: bool,
         user_data: u64,
     ) -> Result<(), RingFull> {
         self.push_sqe(IoUringSqe {
             opcode: IORING_OP_OPENAT2,
+            flags: if async_wq { IOSQE_ASYNC } else { 0 },
             fd: dir_fd,
             addr: path as u64,
             len: std::mem::size_of::<crate::io::OpenHow>() as u32,

@@ -37,6 +37,15 @@ impl<'a> HostCaller<'a> {
         Some(self.store.memories[addr].mem.as_mut_slice())
     }
 
+    /// Returns the committed byte length of linear memory `0` without forming a
+    /// whole-memory `&[u8]` slice (safe alongside concurrent pinned `io_uring` DMA).
+    #[inline]
+    pub(crate) fn memory_byte_len(&self) -> Option<usize> {
+        let inst_id = self.caller_inst_id?;
+        let addr = *self.store.instances.get(inst_id)?.memory_ids.first()? as usize;
+        Some(self.store.memories[addr].mem.byte_len())
+    }
+
     /// Pins `[ptr, ptr + len)` in linear memory `0` for zero-copy `io_uring` DMA,
     /// returning the lifetime-extending `Arc<MmapRegion>` and raw guest address.
     #[inline]

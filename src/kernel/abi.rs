@@ -755,6 +755,9 @@ impl DomainHandle {
         if let (Some(slot), Some(shared)) = (self.slot.upgrade(), self.shared.upgrade()) {
             slot.cancelled.store(true, Ordering::SeqCst);
             shared.wake_domain(&slot);
+            // Also wake any worker sleeping in `try_solo_wait_current_worker_io`
+            // (where `slot` remains in `SchedState::Running`).
+            shared.wake_all_workers();
         }
     }
 
