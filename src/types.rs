@@ -419,13 +419,11 @@ impl TypeRegistry {
         rec_groups: &[RecGroup],
     ) -> Result<Vec<CanonicalTypeId>, TypeRegistryError> {
         let orig_entries_len = self.entries.len();
-        let mut inserted_keys: Vec<CanonRecGroup> = Vec::new();
-        let result = self.register_rec_groups_inner(rec_groups, &mut inserted_keys);
+        let result = self.register_rec_groups_inner(rec_groups);
         if result.is_err() {
             self.entries.truncate(orig_entries_len);
-            for key in inserted_keys {
-                self.groups.remove(&key);
-            }
+            self.groups
+                .retain(|_, base| (base.0 as usize) < orig_entries_len);
         }
         result
     }
@@ -433,7 +431,6 @@ impl TypeRegistry {
     fn register_rec_groups_inner(
         &mut self,
         rec_groups: &[RecGroup],
-        inserted_keys: &mut Vec<CanonRecGroup>,
     ) -> Result<Vec<CanonicalTypeId>, TypeRegistryError> {
         let total: usize = rec_groups.iter().map(|g| g.types.len()).sum();
         let mut module_ids = Vec::with_capacity(total);
@@ -529,7 +526,6 @@ impl TypeRegistry {
                 });
             }
 
-            inserted_keys.push(key.clone());
             self.groups.insert(key, new_base);
             for rel in 0..group.types.len() as u32 {
                 module_ids.push(CanonicalTypeId(new_base_u32 + rel));

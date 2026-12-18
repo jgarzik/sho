@@ -75,22 +75,27 @@ pub struct DecodeConfig {
     pub max_nesting: usize,
 }
 
+impl DecodeConfig {
+    /// Default defensive decode and validation limits.
+    pub const DEFAULT: Self = Self {
+        max_module_bytes: DEFAULT_MAX_MODULE_BYTES,
+        max_vec_len: DEFAULT_MAX_VEC_LEN,
+        max_func_locals: DEFAULT_MAX_FUNC_LOCALS,
+        max_total_locals: DEFAULT_MAX_TOTAL_LOCALS,
+        max_params: DEFAULT_MAX_PARAMS,
+        max_results: DEFAULT_MAX_RESULTS,
+        max_struct_fields: DEFAULT_MAX_STRUCT_FIELDS,
+        max_br_table_targets: DEFAULT_MAX_BR_TABLE_TARGETS,
+        max_memories: DEFAULT_MAX_MEMORIES,
+        max_tables: DEFAULT_MAX_TABLES,
+        max_tags: DEFAULT_MAX_TAGS,
+        max_nesting: DEFAULT_MAX_NESTING,
+    };
+}
+
 impl Default for DecodeConfig {
     fn default() -> Self {
-        Self {
-            max_module_bytes: DEFAULT_MAX_MODULE_BYTES,
-            max_vec_len: DEFAULT_MAX_VEC_LEN,
-            max_func_locals: DEFAULT_MAX_FUNC_LOCALS,
-            max_total_locals: DEFAULT_MAX_TOTAL_LOCALS,
-            max_params: DEFAULT_MAX_PARAMS,
-            max_results: DEFAULT_MAX_RESULTS,
-            max_struct_fields: DEFAULT_MAX_STRUCT_FIELDS,
-            max_br_table_targets: DEFAULT_MAX_BR_TABLE_TARGETS,
-            max_memories: DEFAULT_MAX_MEMORIES,
-            max_tables: DEFAULT_MAX_TABLES,
-            max_tags: DEFAULT_MAX_TAGS,
-            max_nesting: DEFAULT_MAX_NESTING,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -1516,16 +1521,19 @@ impl<'a> Reader<'a> {
         Err(DecodeError::InvalidLeb128("s64"))
     }
 
+    pub fn read_array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let slice = self.read_bytes(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
     pub fn read_f32(&mut self) -> Result<f32, DecodeError> {
-        let b = self.read_bytes(4)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(f32::from_le_bytes(self.read_array::<4>()?))
     }
 
     pub fn read_f64(&mut self) -> Result<f64, DecodeError> {
-        let b = self.read_bytes(8)?;
-        Ok(f64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(f64::from_le_bytes(self.read_array::<8>()?))
     }
 
     pub fn read_name(&mut self) -> Result<String, DecodeError> {
@@ -2280,16 +2288,8 @@ impl<'a> Reader<'a> {
             0x09 => SimdInstr::V128Load32Splat(self.read_memarg()?),
             0x0a => SimdInstr::V128Load64Splat(self.read_memarg()?),
             0x0b => SimdInstr::V128Store(self.read_memarg()?),
-            0x0c => {
-                let b = self.read_bytes(16)?;
-                let arr: [u8; 16] = b.try_into().expect("16 bytes");
-                SimdInstr::V128Const(u128::from_le_bytes(arr))
-            }
-            0x0d => {
-                let b = self.read_bytes(16)?;
-                let arr: [u8; 16] = b.try_into().expect("16 bytes");
-                SimdInstr::I8x16Shuffle(arr)
-            }
+            0x0c => SimdInstr::V128Const(u128::from_le_bytes(self.read_array::<16>()?)),
+            0x0d => SimdInstr::I8x16Shuffle(self.read_array::<16>()?),
             0x0e => SimdInstr::I8x16Swizzle,
             0x0f => SimdInstr::I8x16Splat,
             0x10 => SimdInstr::I16x8Splat,
@@ -2683,17 +2683,11 @@ pub fn decode_module_with_config(
     }
     let mut r = Reader::with_config(bytes, config);
 
-    let magic = r.read_bytes(4)?;
+    let magic = r.read_array::<4>()?;
     if magic != WASM_MAGIC {
         return Err(DecodeError::InvalidMagic);
     }
-    let version_slice = r.read_bytes(4)?;
-    let version = [
-        version_slice[0],
-        version_slice[1],
-        version_slice[2],
-        version_slice[3],
-    ];
+    let version = r.read_array::<4>()?;
     if version != WASM_VERSION {
         return Err(DecodeError::UnsupportedVersion(version));
     }

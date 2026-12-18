@@ -1269,3 +1269,66 @@ fn t1_overlapping_multi_value_branch_under_register_pressure() {
         vec![Val::I32(expected)]
     );
 }
+
+#[test]
+fn compact_array_new_fixed_loop_and_asm_fixup_preservation() {
+    // 1. Asm::try_finish must preserve pending fixups on error so binding
+    //    the missing label and finalizing via try_into_bytes succeeds.
+    let mut a = Asm::with_capacity(32);
+    let target = a.label();
+    a.jmp(target);
+    assert_eq!(a.try_finish(), Err(AsmError::UnboundLabel));
+    assert_eq!(a.fixup_count(), 1);
+    a.bind(target);
+    a.ret();
+    let bytes = a.try_into_bytes().expect("bound fixup finalizes");
+    assert_eq!(bytes.last(), Some(&0xc3));
+
+    // 2. Large `array.new_fixed` (n = 64) uses a compact loop and produces
+    //    exact ordered element values for both scalar i32 and v128 arrays.
+    let mut scalar_items = String::new();
+    for i in 0..64i32 {
+        scalar_items.push_str(&format!("(i32.const {}) ", i * 3 + 7));
+    }
+    let wat = format!(
+        r#"(module
+            (type $a32 (array i32))
+            (type $av128 (array v128))
+            (func (export "get_i32") (param $i i32) (result i32)
+                (array.get $a32
+                    (array.new_fixed $a32 64 {scalar_items})
+                    (local.get $i)))
+            (func (export "get_v128_lane") (param $i i32) (result i32)
+                (i32x4.extract_lane 0
+                    (array.get $av128
+                        (array.new_fixed $av128 8
+                            (v128.const i32x4 10 0 0 0)
+                            (v128.const i32x4 20 0 0 0)
+                            (v128.const i32x4 30 0 0 0)
+                            (v128.const i32x4 40 0 0 0)
+                            (v128.const i32x4 50 0 0 0)
+                            (v128.const i32x4 60 0 0 0)
+                            (v128.const i32x4 70 0 0 0)
+                            (v128.const i32x4 80 0 0 0))
+                        (local.get $i))))
+        )"#
+    );
+    let buf = wast::parser::ParseBuffer::new(&wat).expect("parse buf");
+    let mut ast = wast::parser::parse::<wast::Wat>(&buf).expect("parse wat");
+    let wasm = ast.encode().expect("encode wat");
+    let compiled = CompiledModule::from_bytes(&wasm).expect("compile array_new_fixed");
+    let mut inst =
+        Instance::instantiate(compiled, &Imports::new(), InstanceConfig::default()).unwrap();
+    for i in [0i32, 1, 31, 63] {
+        assert_eq!(
+            inst.call("get_i32", &[Val::I32(i)]).unwrap(),
+            vec![Val::I32(i * 3 + 7)]
+        );
+    }
+    for i in 0..8i32 {
+        assert_eq!(
+            inst.call("get_v128_lane", &[Val::I32(i)]).unwrap(),
+            vec![Val::I32((i + 1) * 10)]
+        );
+    }
+}

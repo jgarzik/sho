@@ -50,7 +50,7 @@ impl<'a> FuncCompiler<'a> {
         }
         let mut srcs = [VSlot::Slot; 6];
         for (i, dst) in srcs.iter_mut().take(num_params).enumerate() {
-            *dst = self.vstack[base + i];
+            *dst = self.vstack.get(base + i);
         }
         self.truncate_stack(base);
         self.reg_in_use = 0;
