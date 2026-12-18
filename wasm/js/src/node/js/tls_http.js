@@ -296,26 +296,26 @@
       }
     }
     _buildHeadBuf(contentLength, initialBody) {
-      this.headersSent = true;
       const hasCL = this._hdrs['content-length'] !== undefined;
       const teEntry = this._hdrs['transfer-encoding'];
       const hasTE = teEntry !== undefined;
+      let nextChunked = this._chunked;
+      let autoCL = null;
+      let autoTE = false;
+      let autoConn = null;
       if (hasTE) {
         const teVal = Array.isArray(teEntry[1]) ? teEntry[1].join(',') : String(teEntry[1]);
         const parts = teVal.split(',');
         const lastTok = parts[parts.length - 1].trim().toLowerCase();
-        if (lastTok === 'chunked') this._chunked = true;
+        if (lastTok === 'chunked') nextChunked = true;
       } else if (contentLength !== null && !hasCL) {
-        this._hdrOrder.push('content-length');
-        this._hdrs['content-length'] = ['Content-Length', String(contentLength)];
+        autoCL = String(contentLength);
       } else if (contentLength === null && !hasCL) {
-        this._hdrOrder.push('transfer-encoding');
-        this._hdrs['transfer-encoding'] = ['Transfer-Encoding', 'chunked'];
-        this._chunked = true;
+        autoTE = true;
+        nextChunked = true;
       }
       if (this._hdrs.connection === undefined) {
-        this._hdrOrder.push('connection');
-        this._hdrs.connection = ['Connection', this._keepAlive ? 'keep-alive' : 'close'];
+        autoConn = this._keepAlive ? 'keep-alive' : 'close';
       }
       const pairs = [];
       for (let i = 0; i < this._hdrOrder.length; i++) {
@@ -324,8 +324,29 @@
           pairs.push(e[0], e[1]);
         }
       }
+      if (autoCL !== null) pairs.push('Content-Length', autoCL);
+      if (autoTE) pairs.push('Transfer-Encoding', 'chunked');
+      if (autoConn !== null) pairs.push('Connection', autoConn);
       const msg = this.statusMessage || STATUS_CODES[this.statusCode] || 'OK';
-      return b.httpFormatHead(false, String(this.statusCode), msg, pairs, initialBody || null);
+      const headBuf = b.httpFormatHead(false, String(this.statusCode), msg, pairs, initialBody || null);
+      // Commit header state ONLY after `httpFormatHead` succeeds so a failed
+      // attempt (e.g. invalid statusMessage or non-Latin1 header) can be
+      // retried cleanly without skipping the response head.
+      if (autoCL !== null) {
+        this._hdrOrder.push('content-length');
+        this._hdrs['content-length'] = ['Content-Length', autoCL];
+      }
+      if (autoTE) {
+        this._hdrOrder.push('transfer-encoding');
+        this._hdrs['transfer-encoding'] = ['Transfer-Encoding', 'chunked'];
+      }
+      if (autoConn !== null) {
+        this._hdrOrder.push('connection');
+        this._hdrs.connection = ['Connection', autoConn];
+      }
+      this._chunked = nextChunked;
+      this.headersSent = true;
+      return headBuf;
     }
     _sendHead(contentLength, initialBody) {
       if (this.headersSent) return;
@@ -350,7 +371,9 @@
       } else if (headBuf) {
         payload = b.bufConcat([headBuf, buf]);
       } else {
-        payload = buf;
+        // Copy caller-owned Buffers before queuing on the corked socket so
+        // refilling the buffer inside `cb()` cannot corrupt queued writes.
+        payload = Buffer.isBuffer(chunk) ? Buffer.from(buf) : buf;
       }
       if (this.socket.write(payload)) {
         cb();
@@ -678,7 +701,7 @@
       }
     }
     _write(chunk, encoding, cb) {
-      this._bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8'));
+      this._bodyChunks.push(Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk, encoding || 'utf8'));
       cb();
     }
     _final(cb) {

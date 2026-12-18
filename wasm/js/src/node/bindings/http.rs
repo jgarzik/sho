@@ -788,7 +788,24 @@ pub(super) fn b_http_parse_chunked(
     Ok(o)
 }
 
-fn push_ascii_or_string_bytes(rt: &mut Runtime, out: &mut Vec<u8>, val: JsValue) -> JsResult<()> {
+fn push_http_latin1_str(rt: &mut Runtime, out: &mut Vec<u8>, s: &str) -> JsResult<()> {
+    if s.is_ascii() {
+        out.extend_from_slice(s.as_bytes());
+        return Ok(());
+    }
+    out.reserve(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        if code > 0xFF {
+            rt.throw_type_error("Invalid character in HTTP header");
+            return Err(JsThrow);
+        }
+        out.push(code as u8);
+    }
+    Ok(())
+}
+
+fn push_http_latin1_val(rt: &mut Runtime, out: &mut Vec<u8>, val: JsValue) -> JsResult<()> {
     if let Some(sref) = val.as_string_ref()
         && let Some(ascii) = rt.heap.get_string(sref).as_ascii_str()
     {
@@ -796,8 +813,7 @@ fn push_ascii_or_string_bytes(rt: &mut Runtime, out: &mut Vec<u8>, val: JsValue)
         return Ok(());
     }
     let s = rt.to_string_rust(val)?;
-    out.extend_from_slice(s.as_bytes());
-    Ok(())
+    push_http_latin1_str(rt, out, &s)
 }
 
 /// Serializes an HTTP/1.1 request or response header block (plus optional
@@ -841,15 +857,15 @@ pub(super) fn b_http_format_head(
 
     let mut out = Vec::with_capacity(256);
     if is_request {
-        out.extend_from_slice(field_a.as_bytes());
+        push_http_latin1_str(rt, &mut out, &field_a)?;
         out.push(b' ');
-        out.extend_from_slice(field_b.as_bytes());
+        push_http_latin1_str(rt, &mut out, &field_b)?;
         out.extend_from_slice(b" HTTP/1.1\r\n");
     } else {
         out.extend_from_slice(b"HTTP/1.1 ");
-        out.extend_from_slice(field_a.as_bytes());
+        push_http_latin1_str(rt, &mut out, &field_a)?;
         out.push(b' ');
-        out.extend_from_slice(field_b.as_bytes());
+        push_http_latin1_str(rt, &mut out, &field_b)?;
         out.extend_from_slice(b"\r\n");
     }
 
@@ -891,9 +907,9 @@ pub(super) fn b_http_format_head(
                             return Err(JsThrow);
                         }
                         let r = (|| {
-                            push_ascii_or_string_bytes(rt, &mut out, k_val)?;
+                            push_http_latin1_val(rt, &mut out, k_val)?;
                             out.extend_from_slice(b": ");
-                            push_ascii_or_string_bytes(rt, &mut out, item)?;
+                            push_http_latin1_val(rt, &mut out, item)?;
                             out.extend_from_slice(b"\r\n");
                             Ok(())
                         })();
@@ -901,9 +917,9 @@ pub(super) fn b_http_format_head(
                         r?;
                     }
                 } else {
-                    push_ascii_or_string_bytes(rt, &mut out, k_val)?;
+                    push_http_latin1_val(rt, &mut out, k_val)?;
                     out.extend_from_slice(b": ");
-                    push_ascii_or_string_bytes(rt, &mut out, v_val)?;
+                    push_http_latin1_val(rt, &mut out, v_val)?;
                     out.extend_from_slice(b"\r\n");
                 }
                 Ok(())

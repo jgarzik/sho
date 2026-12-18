@@ -1134,6 +1134,9 @@ fn b_create_env_proxy(
 
 fn b_exit(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let code = arg_f64(rt, args, 0, 0.0)? as i32;
+    // Flush any queued nonblocking async I/O SQEs (e.g. `socket.write('bye')`
+    // immediately before `process.exit(0)`) before tearing down the event loop.
+    crate::node::flush_queued_sqes_nonblocking(rt);
     if let Some(node) = rt.node.as_mut() {
         node.exit_code = Some(code);
         node.exited = true;

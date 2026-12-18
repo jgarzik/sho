@@ -3810,8 +3810,9 @@ const BIG_DIR = {big_dir:?};
   }});
   assert.strictEqual(cliRmRes, 200);
 
-  // #10: Response splitting via statusMessage rejected.
+  // #10: Response splitting via statusMessage rejected, and retry still emits valid status line.
   const splitRes = await sendRaw('GET /split HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  assert.ok(splitRes.startsWith('HTTP/1.1 200 OK\r\n'), 'retry after failed head must emit status line: ' + JSON.stringify(splitRes));
   assert.ok(!splitRes.includes('X-Injected:'), 'must not inject header: ' + splitRes);
   assert.ok(splitRes.includes('CAUGHT:TypeError'), 'expected TypeError on statusMessage CRLF: ' + splitRes);
 
@@ -3905,4 +3906,206 @@ const BIG_DIR = {big_dir:?};
         String::from_utf8(out.stdout).unwrap(),
         "IO_SELF_REVIEW_OK\n"
     );
+}
+
+#[test]
+fn external_review_2026_12_18_regressions() {
+    let dir = std::env::temp_dir().join(format!("shojs_ext_rev_1218_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("check.js");
+    let exit_child = dir.join("exit_flush_child.js");
+
+    fs::write(
+        &exit_child,
+        r#"
+const net = require('node:net');
+const port = Number(process.argv[2]);
+const s = net.connect({ host: '127.0.0.1', port }, () => {
+  s.write('BYE_BEFORE_EXIT');
+  process.exit(0);
+});
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &script,
+        format!(
+            r#"
+const assert = require('node:assert');
+const http = require('node:http');
+const net = require('node:net');
+const cp = require('node:child_process');
+
+(async () => {{
+  // #9: Buffer.byteLength and buf.indexOf accept null / empty string as UTF-8.
+  assert.strictEqual(Buffer.byteLength('h\u00e9llo', null), 6);
+  assert.strictEqual(Buffer.byteLength('h\u00e9llo', ''), 6);
+  assert.strictEqual(Buffer.byteLength('abc', undefined), 3);
+  const hay = Buffer.from('h\u00e9llo');
+  assert.strictEqual(hay.indexOf('\u00e9', 0, null), 1);
+  assert.strictEqual(hay.indexOf('\u00e9', 0, ''), 1);
+
+  // #2, #7, #8: HTTP buffer-reuse isolation, Latin1 headers & >0xFF rejection,
+  // and failed head retry preserving status line.
+  const srv = http.createServer((req, res) => {{
+    if (req.url === '/reuse') {{
+      res.setHeader('Content-Length', '12');
+      res.setHeader('Connection', 'close');
+      const shared = Buffer.alloc(4);
+      shared.fill('A');
+      res.write(shared);
+      shared.fill('B');
+      res.write(shared);
+      shared.fill('C');
+      res.write(shared);
+      res.end();
+      return;
+    }}
+    if (req.url === '/echo-body') {{
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {{
+        res.setHeader('Connection', 'close');
+        res.end(Buffer.concat(chunks));
+      }});
+      return;
+    }}
+    if (req.url === '/latin1') {{
+      res.setHeader('X-File', 'caf\u00e9.txt');
+      res.setHeader('Connection', 'close');
+      res.end('ok');
+      return;
+    }}
+    if (req.url === '/bad-unicode') {{
+      res.setHeader('X-Bad', 'hello\u2603');
+      let threw = false;
+      try {{
+        res.end('fail');
+      }} catch (e) {{
+        threw = (e instanceof TypeError);
+      }}
+      assert.strictEqual(threw, true);
+      assert.strictEqual(res.headersSent, false);
+      res.removeHeader('X-Bad');
+      res.setHeader('Connection', 'close');
+      res.end('RECOVERED');
+      return;
+    }}
+    res.end('404');
+  }});
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  const sendRawBytes = (raw) => new Promise((resolve, reject) => {{
+    const s = net.connect({{ host: '127.0.0.1', port }}, () => s.write(raw));
+    const chunks = [];
+    s.on('data', (c) => chunks.push(c));
+    s.on('end', () => resolve(Buffer.concat(chunks)));
+    s.on('error', reject);
+  }});
+
+  // #2a: ServerResponse Content-Length reused Buffer must send AAAABBBBCCCC.
+  const reuseWire = (await sendRawBytes('GET /reuse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')).toString('latin1');
+  assert.ok(reuseWire.endsWith('\r\n\r\nAAAABBBBCCCC'), 'expected AAAABBBBCCCC, got: ' + JSON.stringify(reuseWire));
+
+  // #2b: ClientRequest reused Buffer must send 11112222.
+  const cliBody = await new Promise((resolve, reject) => {{
+    const req = http.request({{ host: '127.0.0.1', port, method: 'POST', path: '/echo-body' }}, (res) => {{
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    }});
+    req.on('error', reject);
+    const shared = Buffer.alloc(4);
+    shared.fill('1');
+    req.write(shared);
+    shared.fill('2');
+    req.write(shared);
+    req.end();
+  }});
+  assert.strictEqual(cliBody, '11112222');
+
+  // #7: Non-ASCII Latin1 header encodes as 0xE9 (not UTF-8 0xC3 0xA9), and >0xFF throws TypeError.
+  const latin1Raw = await sendRawBytes('GET /latin1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  assert.ok(latin1Raw.indexOf(Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74])) !== -1, 'expected raw latin1 byte 0xE9');
+  assert.strictEqual(latin1Raw.indexOf(Buffer.from([0xc3, 0xa9])), -1, 'must not UTF-8 encode HTTP header');
+
+  // #8: Failed head due to >0xFF char leaves headersSent=false and retry emits full HTTP head.
+  const recovWire = (await sendRawBytes('GET /bad-unicode HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')).toString('latin1');
+  assert.ok(recovWire.startsWith('HTTP/1.1 200 OK\r\n'), 'recovered response must include HTTP status line: ' + JSON.stringify(recovWire));
+  assert.ok(recovWire.endsWith('\r\n\r\nRECOVERED'));
+
+  // #4: Socket _recvSize grows to 64 KiB on >=16 KiB read and shrinks back to 16 KiB on small read.
+  let observedGrow = 0;
+  let observedShrink = 0;
+  const tcpSrv = net.createServer((sock) => {{
+    let step = 0;
+    let acc = 0;
+    sock.on('data', (chunk) => {{
+      if (step === 0) {{
+        acc += chunk.length;
+        if (sock._recvSize === 65536) observedGrow = 65536;
+        if (acc >= 48 * 1024) {{
+          step = 1;
+          sock.write('GO_SMALL');
+        }}
+      }} else {{
+        observedShrink = sock._recvSize;
+        sock.end('DONE');
+      }}
+    }});
+  }});
+  await new Promise((r) => tcpSrv.listen(0, '127.0.0.1', r));
+  const tcpPort = tcpSrv.address().port;
+  await new Promise((resolve, reject) => {{
+    const cli = net.connect({{ host: '127.0.0.1', port: tcpPort }}, () => {{
+      cli.write(Buffer.alloc(48 * 1024, 0x58));
+    }});
+    cli.on('data', (d) => {{
+      const s = d.toString();
+      if (s.includes('GO_SMALL')) cli.write('hi');
+    }});
+    cli.on('end', resolve);
+    cli.on('error', reject);
+  }});
+  assert.strictEqual(observedGrow, 65536, 'expected _recvSize to grow to 65536 on bulk traffic');
+  assert.strictEqual(observedShrink, 16384, 'expected _recvSize to shrink back to 16384 on small traffic');
+  await new Promise((r) => tcpSrv.close(r));
+
+  // #3: Data written immediately before process.exit(0) is flushed to peer.
+  let exitMsg = '';
+  const exitSrv = net.createServer((sock) => {{
+    sock.on('data', (d) => {{ exitMsg += d.toString(); }});
+  }});
+  await new Promise((r) => exitSrv.listen(0, '127.0.0.1', r));
+  const exitPort = exitSrv.address().port;
+  const child = cp.spawn(process.execPath, [{exit_child:?}, String(exitPort)]);
+  await new Promise((resolve, reject) => {{
+    child.on('exit', (code) => code === 0 ? resolve() : reject(new Error('child exit ' + code)));
+    child.on('error', reject);
+  }});
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(exitMsg, 'BYE_BEFORE_EXIT');
+  await new Promise((r) => exitSrv.close(r));
+
+  await new Promise((r) => srv.close(r));
+  console.log('EXT_REV_1218_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+            exit_child = exit_child.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "external_review_2026_12_18_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "EXT_REV_1218_OK\n");
 }

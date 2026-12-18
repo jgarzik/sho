@@ -207,11 +207,11 @@ pub(super) fn b_byte_length(
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let enc_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let is_utf8 = enc_val.is_undefined()
+        || enc_val.is_null()
         || enc_val.as_string_ref().is_some_and(|sr| {
-            rt.heap
-                .get_string(sr)
-                .as_ascii_str()
-                .is_some_and(|e| e.eq_ignore_ascii_case("utf8") || e.eq_ignore_ascii_case("utf-8"))
+            rt.heap.get_string(sr).as_ascii_str().is_some_and(|e| {
+                e.is_empty() || e.eq_ignore_ascii_case("utf8") || e.eq_ignore_ascii_case("utf-8")
+            })
         });
     if let Some(sref) = val.as_string_ref() {
         let js_str = rt.heap.get_string(sref);
@@ -330,7 +330,16 @@ pub(super) fn b_buf_index_of(
         return Ok(JsValue::from_i32(pos));
     }
     if let Some(sref) = val.as_string_ref() {
-        let enc_is_default = args.get(3).is_none_or(|v| v.is_undefined());
+        let enc_val = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
+        let enc_is_default = enc_val.is_undefined()
+            || enc_val.is_null()
+            || enc_val.as_string_ref().is_some_and(|sr| {
+                rt.heap.get_string(sr).as_ascii_str().is_some_and(|e| {
+                    e.is_empty()
+                        || e.eq_ignore_ascii_case("utf8")
+                        || e.eq_ignore_ascii_case("utf-8")
+                })
+            });
         if enc_is_default && let Some(ascii) = rt.heap.get_string(sref).as_ascii_str() {
             let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target) else {
                 return Ok(JsValue::from_i32(-1));
