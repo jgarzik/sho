@@ -8,7 +8,7 @@ use crate::fxhash::FxHashSet as HashSet;
 
 use super::capture::{collect_block_lex_names, collect_pattern_names};
 use super::{
-    ABRUPT_NORMAL, ABRUPT_RETURN, ABRUPT_THROW, CtrlTarget, FuncCompiler, P_RET, P_RT, VarStorage,
+    ABRUPT_NORMAL, ABRUPT_RETURN, ABRUPT_THROW, CtrlTarget, FuncCompiler, P_RT, VarStorage,
 };
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
@@ -37,7 +37,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let dst = self.alloc_slot();
                 self.compile_expr(expr, dst)?;
                 if self.is_script || self.is_direct_eval {
-                    self.emit_copy_rel_to_abs_param(dst, P_RET);
+                    self.emit_copy_rel_to_ret(dst);
                 }
                 Ok(())
             }

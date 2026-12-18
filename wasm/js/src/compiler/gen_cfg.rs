@@ -6,8 +6,7 @@ use crate::gc::SuspendKind;
 
 use super::capture::{collect_block_lex_names, collect_pattern_names};
 use super::{
-    ABRUPT_NORMAL, ABRUPT_RETURN, ABRUPT_THROW, FuncCompiler, GenCtrlTarget, P_RT, P_THIS,
-    VarStorage,
+    ABRUPT_NORMAL, ABRUPT_RETURN, ABRUPT_THROW, FuncCompiler, GenCtrlTarget, P_RT, VarStorage,
 };
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
@@ -874,7 +873,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.switch_gen_block(await_close_bb);
         let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
         self.body.local_get(P_RT);
-        self.body.local_get(P_THIS);
+        self.emit_p_this();
         self.emit_abs_slot(close_res_slot);
         self.body.call(f_info);
         self.body.local_set(self.l_tmp_i32_a);

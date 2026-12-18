@@ -527,12 +527,13 @@ pub extern "C" fn js_rt_env_get(rt_ptr: u32, env_ref: u32, hops: u32, slot: u32,
 pub extern "C" fn js_rt_env_set(
     rt_ptr: u32,
     env_ref: u32,
-    hops: u32,
-    slot: u32,
+    hops_slot: u64,
     src: u32,
     is_const: u32,
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
+        let hops = hops_slot as u32;
+        let slot = (hops_slot >> 32) as u32;
         let target = walk_env_ref(rt, env_ref, hops);
         let cur = rt.heap.get_env(target).slots[slot as usize];
         if cur.is_empty() {
@@ -561,25 +562,13 @@ pub extern "C" fn js_rt_make_closure(
         let meta = rt.scripts[script_id as usize]
             .as_ref()
             .expect("script registered")
-            .funcs[fn_idx as usize]
-            .clone();
+            .funcs[fn_idx as usize];
         let env = if env_ref == u32::MAX {
             None
         } else {
             Some(GcRef(env_ref))
         };
-        let fn_ref = rt.alloc_compiled_fn(
-            script_id,
-            meta.table_slot,
-            meta.arity,
-            env,
-            meta.is_arrow,
-            meta.is_constructor,
-            meta.is_strict,
-            meta.is_generator,
-            meta.is_async,
-            &meta.name,
-        );
+        let fn_ref = rt.alloc_compiled_fn_meta(script_id, meta, env);
         rt.shadow.set(dst as usize, JsValue::from_object(fn_ref));
     });
 }
@@ -2506,16 +2495,50 @@ pub extern "C" fn js_rt_object_rest(
 // Calls, Constructors, Arguments, Exceptions
 // ---------------------------------------------------------------------------
 
+#[cold]
+#[inline(never)]
+fn js_rt_call_slow(
+    rt: &mut Runtime,
+    callee: JsValue,
+    this_arg: JsValue,
+    args_base: u32,
+    argc: u32,
+    dst: u32,
+) -> i32 {
+    let n = argc as usize;
+    let res = if n <= 8 {
+        let mut stack_args = [JsValue::UNDEFINED; 8];
+        for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+            *slot = rt.shadow.get(args_base as usize + i);
+        }
+        rt.call_value(callee, this_arg, &stack_args[..n])
+    } else {
+        let mut args = Vec::with_capacity(n);
+        for i in 0..n {
+            args.push(rt.shadow.get(args_base as usize + i));
+        }
+        rt.call_value(callee, this_arg, &args)
+    };
+    match res {
+        Ok(v) => {
+            rt.shadow.set(dst as usize, v);
+            0
+        }
+        Err(JsThrow) => 1,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_call(
     rt_ptr: u32,
-    callee_slot: u32,
-    this_slot: u32,
+    callee_this: u64,
     args_base: u32,
     argc: u32,
     dst: u32,
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
+        let callee_slot = callee_this as u32;
+        let this_slot = (callee_this >> 32) as u32;
         let callee = rt.shadow.get(callee_slot as usize);
         let this_arg = rt.shadow.get(this_slot as usize);
         if let Some(fn_ref) = callee.as_object_ref()
@@ -2531,31 +2554,20 @@ pub extern "C" fn js_rt_call(
             }) = rt.heap.get_object(fn_ref).kind
         {
             return rt.call_compiled_from_shadow(
-                script_id, table_slot, env, is_strict, is_arrow, this_slot, this_arg, args_base,
-                argc, dst,
+                script_id,
+                table_slot,
+                env,
+                is_strict,
+                is_arrow,
+                callee_slot,
+                this_slot,
+                this_arg,
+                args_base,
+                argc,
+                dst,
             );
         }
-        let n = argc as usize;
-        let res = if n <= 8 {
-            let mut stack_args = [JsValue::UNDEFINED; 8];
-            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
-                *slot = rt.shadow.get(args_base as usize + i);
-            }
-            rt.call_value(callee, this_arg, &stack_args[..n])
-        } else {
-            let mut args = Vec::with_capacity(n);
-            for i in 0..n {
-                args.push(rt.shadow.get(args_base as usize + i));
-            }
-            rt.call_value(callee, this_arg, &args)
-        };
-        match res {
-            Ok(v) => {
-                rt.shadow.set(dst as usize, v);
-                0
-            }
-            Err(JsThrow) => 1,
-        }
+        js_rt_call_slow(rt, callee, this_arg, args_base, argc, dst)
     })
 }
 
@@ -2591,25 +2603,35 @@ pub extern "C" fn js_rt_call_spread(
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_super_call(
     rt_ptr: u32,
-    callee_slot: u32,
-    new_target_slot: u32,
+    callee_nt: u64,
     args_base: u32,
     argc: u32,
     dst: u32,
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
+        let callee_slot = callee_nt as u32;
+        let new_target_slot = (callee_nt >> 32) as u32;
         let callee = rt.shadow.get(callee_slot as usize);
-        let mut args = Vec::with_capacity(argc as usize);
-        for i in 0..argc {
-            args.push(rt.shadow.get((args_base + i) as usize));
-        }
         let passed_nt = rt.shadow.get(new_target_slot as usize);
         let new_target = if passed_nt.is_undefined() {
             rt.new_target_stack.last().copied().unwrap_or(callee)
         } else {
             passed_nt
         };
-        let res = rt.construct_value_with_new_target(callee, &args, new_target);
+        let n = argc as usize;
+        let res = if n <= 8 {
+            let mut stack_args = [JsValue::UNDEFINED; 8];
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+                *slot = rt.shadow.get(args_base as usize + i);
+            }
+            rt.construct_value_with_new_target(callee, &stack_args[..n], new_target)
+        } else {
+            let mut args = Vec::with_capacity(n);
+            for i in 0..n {
+                args.push(rt.shadow.get(args_base as usize + i));
+            }
+            rt.construct_value_with_new_target(callee, &args, new_target)
+        };
         match res {
             Ok(v) => {
                 rt.shadow.set(dst as usize, v);
@@ -2665,11 +2687,21 @@ pub extern "C" fn js_rt_construct(
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
         let callee = rt.shadow.get(callee_slot as usize);
-        let mut args = Vec::with_capacity(argc as usize);
-        for i in 0..argc {
-            args.push(rt.shadow.get((args_base + i) as usize));
-        }
-        match rt.construct_value(callee, &args) {
+        let n = argc as usize;
+        let res = if n <= 8 {
+            let mut stack_args = [JsValue::UNDEFINED; 8];
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+                *slot = rt.shadow.get(args_base as usize + i);
+            }
+            rt.construct_value(callee, &stack_args[..n])
+        } else {
+            let mut args = Vec::with_capacity(n);
+            for i in 0..n {
+                args.push(rt.shadow.get(args_base as usize + i));
+            }
+            rt.construct_value(callee, &args)
+        };
+        match res {
             Ok(v) => {
                 rt.shadow.set(dst as usize, v);
                 0

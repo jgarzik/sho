@@ -15,7 +15,7 @@ use crate::gc::{PropertyAttrs, ShapeTable, SuspendKind};
 use crate::value::{SymId, V_BOOL_FALSE, V_INT_BIAS, V_INT_LO, V_TAG_BASE};
 
 use super::capture::is_anonymous_fn_def;
-use super::{ABRUPT_RETURN, ABRUPT_THROW, FuncCompiler, P_RT, P_THIS};
+use super::{ABRUPT_RETURN, ABRUPT_THROW, FuncCompiler, P_RT};
 
 #[derive(Clone, Copy)]
 enum InvokeKind {
@@ -113,7 +113,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, dst);
                     Ok(())
                 } else {
-                    self.emit_copy_abs_param_to_rel(P_THIS, dst);
+                    self.emit_copy_this_to_rel(dst);
                     Ok(())
                 }
             }
@@ -444,7 +444,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         } else if self.is_suspendable() {
                             self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
                         } else {
-                            self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                            self.emit_copy_this_to_rel(this_slot);
                         }
                         self.compile_expr(&Expr::SuperMember(prop.clone()), callee_slot)?;
                     }
@@ -720,7 +720,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(dst, self.gen_this_slot);
                 } else {
-                    self.emit_copy_rel_to_abs_param(dst, P_THIS);
+                    self.emit_copy_rel_to_this(dst);
                 }
                 if self.uses_captured_this {
                     self.emit_var_set("$this", dst)?;
@@ -734,14 +734,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.i32_eqz();
                     self.body.if_void();
                     self.wasm_depth += 1;
-                    let f_call = self.mc.import_fn("js_rt_call", 6, true);
-                    self.body.local_get(P_RT);
-                    self.emit_abs_slot(init_fn_slot);
-                    self.emit_abs_slot(dst);
-                    self.emit_abs_slot(dummy_dst);
-                    self.body.i32_const(0);
-                    self.emit_abs_slot(dummy_dst);
-                    self.body.call(f_call);
+                    self.emit_call_helper("js_rt_call", init_fn_slot, dst, dummy_dst, 0, dummy_dst);
                     self.emit_check_throw();
                     self.body.end();
                     self.wasm_depth -= 1;
@@ -783,7 +776,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 } else if self.is_suspendable() {
                     self.emit_abs_slot(self.gen_this_slot);
                 } else {
-                    self.body.local_get(P_THIS);
+                    self.emit_p_this();
                 }
                 self.emit_abs_slot(key_slot);
                 self.emit_abs_slot(dst);
@@ -836,7 +829,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.switch_gen_block(resume_bb);
             let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
             self.body.local_get(P_RT);
-            self.body.local_get(P_THIS);
+            self.emit_p_this();
             self.emit_abs_slot(dst);
             self.body.call(f_info);
             self.body.local_set(self.l_tmp_i32_a);
@@ -866,7 +859,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
                 self.switch_gen_block(check_throw_bb);
                 self.body.local_get(P_RT);
-                self.body.local_get(P_THIS);
+                self.emit_p_this();
                 self.emit_abs_slot(dst);
                 self.body.call(f_info);
                 self.body.i32_const(2);
@@ -987,7 +980,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.switch_gen_block(resume_bb);
         let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
         self.body.local_get(P_RT);
-        self.body.local_get(P_THIS);
+        self.emit_p_this();
         self.emit_abs_slot(send_slot);
         self.body.call(f_info);
         self.body.local_set(self.l_tmp_i32_a);
@@ -1159,7 +1152,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.switch_gen_block(resume_bb);
         let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
         self.body.local_get(P_RT);
-        self.body.local_get(P_THIS);
+        self.emit_p_this();
         self.emit_abs_slot(send_slot);
         self.body.call(f_info);
         self.body.local_set(self.l_tmp_i32_a);
@@ -1514,14 +1507,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_abs_slot(fn_slot);
                         self.body.call(f_mk);
 
-                        let f_call = self.mc.import_fn("js_rt_call", 6, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(fn_slot);
-                        self.emit_abs_slot(dst);
-                        self.emit_abs_slot(dummy_args);
-                        self.body.i32_const(0);
-                        self.emit_abs_slot(val_slot);
-                        self.body.call(f_call);
+                        self.emit_call_helper("js_rt_call", fn_slot, dst, dummy_args, 0, val_slot);
                         self.emit_check_throw();
                     } else {
                         self.emit_store_undefined(val_slot);
@@ -1575,14 +1561,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_abs_slot(fn_slot);
                     self.body.call(f_mk);
 
-                    let f_call = self.mc.import_fn("js_rt_call", 6, true);
-                    self.body.local_get(P_RT);
-                    self.emit_abs_slot(fn_slot);
-                    self.emit_abs_slot(dst);
-                    self.emit_abs_slot(dummy_args);
-                    self.body.i32_const(0);
-                    self.emit_abs_slot(val_slot);
-                    self.body.call(f_call);
+                    self.emit_call_helper("js_rt_call", fn_slot, dst, dummy_args, 0, val_slot);
                     self.emit_check_throw();
                 }
                 _ => {}
@@ -2641,7 +2620,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } else if self.is_suspendable() {
                 self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
             } else {
-                self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                self.emit_copy_this_to_rel(this_slot);
             }
             let arr_slot = self.alloc_slot();
             let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
@@ -2738,7 +2717,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 } else if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
                 } else {
-                    self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                    self.emit_copy_this_to_rel(this_slot);
                 }
                 self.compile_expr(&Expr::SuperMember(prop.clone()), callee_slot)?;
             }
@@ -2893,14 +2872,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 } else {
                     "js_rt_call"
                 };
-                let f = self.mc.import_fn(name, 6, true);
-                self.body.local_get(P_RT);
-                self.emit_abs_slot(callee_slot);
-                self.emit_abs_slot(this_slot);
-                self.emit_abs_slot(args_base);
-                self.body.i32_const(argc as i32);
-                self.emit_abs_slot(dst);
-                self.body.call(f);
+                self.emit_call_helper(name, callee_slot, this_slot, args_base, argc, dst);
             }
         }
         self.emit_check_throw();

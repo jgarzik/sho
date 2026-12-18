@@ -263,6 +263,14 @@ impl FuncBody {
         self.op(0x84);
     }
 
+    pub fn i64_shl(&mut self) {
+        self.op(0x86);
+    }
+
+    pub fn i64_shr_u(&mut self) {
+        self.op(0x88);
+    }
+
     pub fn i32_wrap_i64(&mut self) {
         self.op(0xA7);
     }

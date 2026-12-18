@@ -1313,9 +1313,14 @@ pub fn host_timeout_ns(_ns: u64) -> i32 {
     0
 }
 
-/// Uniform native ABI signature for every JS-to-WASM compiled function:
-/// `(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref) -> status (0 = ok, 1 = throw)`.
-pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32, u32) -> i32;
+/// Uniform 5-parameter register-only native ABI signature for every JS-to-WASM
+/// compiled function:
+/// `(rt_ptr, ret_this, args_base, argc, env_ref) -> status (0 = ok, 1 = throw)`
+/// where `ret_this = (ret_slot as u64) | ((this_slot as u64) << 32)`.
+///
+/// Keeping the parameter count at 5 avoids x86-64 `CallConv::Tail` stack spills
+/// and microcoded callee-pop `ret` instructions on every JS function call.
+pub type CompiledJsFn = extern "C" fn(u32, u64, u32, u32, u32) -> i32;
 
 /// Invokes a dynamically loaded JS-to-WASM function registered in
 /// `__indirect_function_table` at `table_slot` via a single `call_indirect`.
@@ -1326,7 +1331,7 @@ pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32, u32) -> i32;
 /// - `table_slot` must reference a validated compiled JS function with
 ///   signature [`CompiledJsFn`] (or `0`, which returns `1` without calling).
 #[cfg(target_arch = "wasm32")]
-#[inline]
+#[inline(always)]
 pub unsafe fn call_compiled_js(
     table_slot: u32,
     rt_ptr: u32,
@@ -1343,7 +1348,8 @@ pub unsafe fn call_compiled_js(
     else {
         return 1;
     };
-    f(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref)
+    let ret_this = u64::from(ret_slot) | (u64::from(this_slot) << 32);
+    f(rt_ptr, ret_this, args_base, argc, env_ref)
 }
 
 /// Host-target stub for [`call_compiled_js`].
