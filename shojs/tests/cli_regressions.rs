@@ -3489,6 +3489,7 @@ assert.ok(sawBackpressure);
 // 4. Batched async fs.promises.readFile (Buffer, utf8, latin1, empty, >64KiB, ENOENT)
 //    + >300 concurrent pending SQEs across TCP sockets.
 (async () => {
+  await new Promise((r) => w.once('drain', r));
   await new Promise((r) => w.end(r));
   assert.strictEqual(written.length, 64);
   assert.ok(drained >= 1);

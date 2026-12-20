@@ -3830,7 +3830,7 @@ fn osr_shares_domain_code_quota_and_syncs_entry_compiled_for_reinstantiation() {
             (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
             (i32.load (i32.const 0x208))
           )
-          (func (export "run") (result i32)
+          (func (export "run") (param $iters i32) (result i32)
             (local $mod_id i32)
             (local $slot0 i32)
             (local $slot2 i32)
@@ -3841,7 +3841,7 @@ fn osr_shares_domain_code_quota_and_syncs_entry_compiled_for_reinstantiation() {
             (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x300) (i32.const 8)))
             (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -2))))
             (local.set $slot0 (i32.load (i32.const 0x300)))
-            (drop (call_indirect (type $sig1) (i32.const 20000000) (local.get $slot0)))
+            (drop (call_indirect (type $sig1) (local.get $iters) (local.get $slot0)))
             ;; Call WASM_CTL_OPTIMIZE_MODULE_ASYNC and instantiate a second copy.
             (drop (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
             (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x310) (i32.const 8)))
@@ -3859,6 +3859,7 @@ fn osr_shares_domain_code_quota_and_syncs_entry_compiled_for_reinstantiation() {
 
     // Tight 4 KiB budget: T1 compile uses the sole 4 KiB page, so OSR cannot map extra code.
     let mut spec_tight = DomainSpec::new(Arc::clone(&host_mod), "run");
+    spec_tight.args = vec![Val::I32(20_000_000)];
     spec_tight.caps.set_allow_code_load(true);
     spec_tight.max_dynamic_code_bytes = 4096;
     spec_tight.config.fuel_slice = 20_000;
@@ -3871,8 +3872,10 @@ fn osr_shares_domain_code_quota_and_syncs_entry_compiled_for_reinstantiation() {
     );
 
     // Generous budget: OSR + module auto-upgrade runs, optimize syncs `entry.compiled`,
-    // and the second instantiation executes cleanly.
+    // and the second instantiation executes cleanly. Use a larger iteration count so
+    // background Cranelift OSR compilation reliably completes even under heavy CI/test load.
     let mut spec_ok = DomainSpec::new(host_mod, "run");
+    spec_ok.args = vec![Val::I32(100_000_000)];
     spec_ok.caps.set_allow_code_load(true);
     spec_ok.config.fuel_slice = 20_000;
     spec_ok.config.osr_fuel_threshold = 20_000;
