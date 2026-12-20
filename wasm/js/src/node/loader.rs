@@ -43,6 +43,7 @@ pub const BUILTIN_MODULES: &[&str] = &[
     "util",
     "util/types",
     "vm",
+    "wasi",
     "worker_threads",
     "zlib",
 ];

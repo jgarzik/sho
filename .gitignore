@@ -5,3 +5,4 @@
 /wasm/dom/target
 /wasm/html/target
 /wasm/css/target
+/wasm/wasi/target

@@ -285,6 +285,9 @@ pub(super) enum IoOpResources {
     Fsync {
         _fd: Arc<TrackedFd>,
     },
+    PollFd {
+        _fd: Arc<TrackedFd>,
+    },
     Close {
         raw_fd: RawFd,
         _fd_guard: FdQuotaGuard,
@@ -909,6 +912,30 @@ impl WorkerIoCtx {
                         Ok(None) => CompletedIo::Cqe(os_errno_to_cqe(user_data, libc::EAGAIN)),
                         Err(errno) => CompletedIo::Cqe(os_errno_to_cqe(user_data, errno)),
                     }
+                }
+            }
+            IoOpResources::PollFd { .. } => {
+                if res < 0 {
+                    CompletedIo::Cqe(os_errno_to_cqe(user_data, -res))
+                } else {
+                    let revents = res as libc::c_int;
+                    let mut bits = 0u32;
+                    if (revents & libc::POLLIN as libc::c_int) != 0 {
+                        bits |= IO_POLL_IN as u32;
+                    }
+                    if (revents & libc::POLLOUT as libc::c_int) != 0 {
+                        bits |= IO_POLL_OUT as u32;
+                    }
+                    if (revents & libc::POLLERR as libc::c_int) != 0 {
+                        bits |= IO_POLL_ERR as u32;
+                    }
+                    if (revents & libc::POLLHUP as libc::c_int) != 0 {
+                        bits |= IO_POLL_HUP as u32;
+                    }
+                    if (revents & libc::POLLRDHUP as libc::c_int) != 0 {
+                        bits |= IO_POLL_RDHUP as u32;
+                    }
+                    CompletedIo::Cqe(GuestCqe::ok(user_data, bits))
                 }
             }
             IoOpResources::Close { raw_fd, .. } => {

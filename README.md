@@ -30,7 +30,7 @@ sandboxing in a small, auditable codebase.
 | Component | Path | Purpose |
 |---|---|---|
 | `shoken` | root crate | Embeddable WASM Core 3.0 engine and high performance I/O microkernel |
-| `shomado` | `wasm/` | Modular pure-Rust `.wasm` components (JS, RegExp, Unicode, DOM, HTML, CSS) |
+| `shomado` | `wasm/` | Modular pure-Rust `.wasm` components (JS, WASI, RegExp, Unicode, DOM, HTML, CSS) |
 | `shojs` | `shojs/` | Node.js-compatible CLI runtime with CommonJS/ESM, `node:*` APIs, and sandboxing |
 | `websho` | planned | Headless browser assembled from `shoken` + `shomado`, controlled via WebSocket + Protobuf |
 

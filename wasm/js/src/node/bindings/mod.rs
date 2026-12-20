@@ -18,10 +18,13 @@ use encoding::{
     b_random_bytes, b_random_fill,
 };
 use fs::{
-    b_fs_close_sync, b_fs_fstat_sync, b_fs_fsync_sync, b_fs_mkdir_sync, b_fs_open_sync,
-    b_fs_read_async, b_fs_read_file_async, b_fs_read_file_sync, b_fs_read_sync, b_fs_readdir_sync,
-    b_fs_rename_sync, b_fs_stat_async, b_fs_stat_sync, b_fs_unlink_sync, b_fs_write_async,
-    b_fs_write_file_sync, b_fs_write_sync,
+    b_fs_close_sync, b_fs_fstat_sync, b_fs_fsync_sync, b_fs_link_at_sync, b_fs_mkdir_at_sync,
+    b_fs_mkdir_sync, b_fs_open_at_sync, b_fs_open_dir_sync, b_fs_open_sync, b_fs_read_async,
+    b_fs_read_file_async, b_fs_read_file_sync, b_fs_read_sync, b_fs_readdir_fd_sync,
+    b_fs_readdir_sync, b_fs_readlink_at_sync, b_fs_rename_at_sync, b_fs_rename_sync,
+    b_fs_stat_async, b_fs_stat_at_sync, b_fs_stat_sync, b_fs_symlink_at_sync,
+    b_fs_truncate_fd_sync, b_fs_unlink_at_sync, b_fs_unlink_sync, b_fs_utimens_sync,
+    b_fs_write_async, b_fs_write_file_sync, b_fs_write_sync,
 };
 use http::{
     b_http_collect_headers, b_http_format_head, b_http_frame_chunk, b_http_parse_chunked,
@@ -49,9 +52,11 @@ use crate::gc::{
     ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayData, TypedArrayKind,
 };
 use crate::host::{
-    GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_READ, RING_EBUFFER_TOO_SMALL, RING_ECANCELED,
-    RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM,
-    RING_MORE, host_clock_now_ms, host_ring_submit_one,
+    CLOCK_MONOTONIC_NS, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
+    IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, OP_FS_READ, OP_IO_POLL, OP_TIMEOUT, RING_EBUFFER_TOO_SMALL,
+    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT,
+    RING_EPERM, RING_MORE, host_clock_now_ms, host_clock_read_u64, host_poll_sync,
+    host_ring_submit_one,
 };
 use crate::node::{
     EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, ImmediateEntry, PendingAsyncOp, SVC_CHDIR,
@@ -1221,11 +1226,130 @@ fn b_read_stdin_sync(
 }
 
 fn b_hrtime_ns(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
-    let ms = host_clock_now_ms();
-    let ns = i128::from(ms).saturating_mul(1_000_000);
-    let bi = crate::bigint::JsBigInt::from_i128(ns);
+    let ns = host_clock_read_u64(CLOCK_MONOTONIC_NS)
+        .unwrap_or_else(|| (host_clock_now_ms().max(0) as u64).saturating_mul(1_000_000));
+    let bi = crate::bigint::JsBigInt::from_u64(ns);
     let r = rt.heap.alloc_bigint(bi);
     Ok(JsValue::from_bigint(r))
+}
+
+fn b_clock_read_ns(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let flags = arg_u32(rt, args, 0, u32::from(CLOCK_MONOTONIC_NS))? as u16;
+    let Some(ns) = host_clock_read_u64(flags) else {
+        return Err(throw_sys_error(rt, RING_EINVAL, "clock_gettime", None));
+    };
+    let bi = crate::bigint::JsBigInt::from_u64(ns);
+    let r = rt.heap.alloc_bigint(bi);
+    Ok(JsValue::from_bigint(r))
+}
+
+fn b_stdio_handles(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let (h0, h1, h2) = rt.node.as_ref().map_or((0, 0, 0), |n| {
+        (n.stdin_handle, n.stdout_handle, n.stderr_handle)
+    });
+    Ok(rt.alloc_array(vec![
+        JsValue::from_number(f64::from(h0)),
+        JsValue::from_number(f64::from(h1)),
+        JsValue::from_number(f64::from(h2)),
+    ]))
+}
+
+/// Synchronous multiplexed `OP_TIMEOUT` + `OP_IO_POLL` wait for `node:wasi` `poll_oneoff`.
+/// Input: `Array<{ kind: 0|1|2, handle?: u32, relNs?: BigInt|number }>`.
+/// Output: `Array<{ index: number, status: number, aux: number }>`.
+fn b_wasi_poll_oneoff(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let arr_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(arr_ref) = arr_val.as_object_ref() else {
+        return Ok(rt.alloc_array(Vec::new()));
+    };
+    let elems: Vec<JsValue> = match &rt.heap.get_object(arr_ref).kind {
+        ObjectKind::Array(a) => (0..a.len())
+            .map(|i| a.get_val(i).unwrap_or(JsValue::UNDEFINED))
+            .collect(),
+        _ => return Ok(rt.alloc_array(Vec::new())),
+    };
+    let mut sqes = Vec::with_capacity(elems.len());
+    for item in elems {
+        let Some(obj_ref) = item.as_object_ref() else {
+            continue;
+        };
+        let kind_sym = rt.interner.intern("kind");
+        let kind = rt
+            .get_property_sym(JsValue::from_object(obj_ref), kind_sym)
+            .ok()
+            .and_then(|v| rt.to_number(v).ok())
+            .unwrap_or(0.0) as u32;
+        if kind == 0 {
+            let rel_sym = rt.interner.intern("relNs");
+            let rel_v = rt
+                .get_property_sym(JsValue::from_object(obj_ref), rel_sym)
+                .unwrap_or(JsValue::from_i32(0));
+            let rel_ns = if let Some(bi) = rel_v.as_bigint_ref() {
+                rt.heap.get_bigint(bi).to_u64_wrapping()
+            } else {
+                rt.to_number(rel_v).unwrap_or(0.0).max(0.0) as u64
+            };
+            sqes.push(GuestSqe {
+                opcode: OP_TIMEOUT,
+                arg: rel_ns,
+                ..GuestSqe::default()
+            });
+        } else {
+            let h_sym = rt.interner.intern("handle");
+            let handle = rt
+                .get_property_sym(JsValue::from_object(obj_ref), h_sym)
+                .ok()
+                .and_then(|v| rt.to_number(v).ok())
+                .unwrap_or(0.0) as u32;
+            let mask = if kind == 1 {
+                IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR
+            } else {
+                IO_POLL_OUT | IO_POLL_HUP | IO_POLL_ERR
+            };
+            sqes.push(GuestSqe {
+                opcode: OP_IO_POLL,
+                flags: mask,
+                handle,
+                ..GuestSqe::default()
+            });
+        }
+    }
+    let ready = host_poll_sync(&sqes);
+    let mut rt = rt.shadow_scope();
+    let out = rt.alloc_array(Vec::with_capacity(ready.len()));
+    rt.root(out)?;
+    let out_ref = out.as_object_ref().expect("array");
+    for (idx, cqe) in ready {
+        let o_ref = rt.alloc_ordinary_ref();
+        let o = JsValue::from_object(o_ref);
+        if let ObjectKind::Array(a) = &mut rt.heap.get_object_mut(out_ref).kind {
+            a.push(o);
+        }
+        set_prop(&mut rt, o_ref, "index", JsValue::from_i32(idx as i32));
+        set_prop(&mut rt, o_ref, "status", JsValue::from_i32(cqe.status));
+        set_prop(
+            &mut rt,
+            o_ref,
+            "aux",
+            JsValue::from_number(f64::from(cqe.aux)),
+        );
+    }
+    Ok(out)
 }
 
 fn b_perf_now(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
@@ -1447,6 +1571,9 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "writeStdio", b_write_stdio, 2);
     register_binding_fn(rt, r, "readStdinSync", b_read_stdin_sync, 1);
     register_binding_fn(rt, r, "hrtimeNs", b_hrtime_ns, 0);
+    register_binding_fn(rt, r, "clockReadNs", b_clock_read_ns, 1);
+    register_binding_fn(rt, r, "stdioHandles", b_stdio_handles, 0);
+    register_binding_fn(rt, r, "wasiPollOneoff", b_wasi_poll_oneoff, 1);
     register_binding_fn(rt, r, "perfNow", b_perf_now, 0);
     register_binding_fn(rt, r, "timeOrigin", b_time_origin, 0);
     register_binding_fn(rt, r, "nextTick", b_next_tick, 1);
@@ -1482,6 +1609,18 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "fsUnlinkSync", b_fs_unlink_sync, 2);
     register_binding_fn(rt, r, "fsRenameSync", b_fs_rename_sync, 2);
     register_binding_fn(rt, r, "fsFsyncSync", b_fs_fsync_sync, 2);
+    register_binding_fn(rt, r, "fsOpenDirSync", b_fs_open_dir_sync, 1);
+    register_binding_fn(rt, r, "fsOpenAtSync", b_fs_open_at_sync, 4);
+    register_binding_fn(rt, r, "fsStatAtSync", b_fs_stat_at_sync, 3);
+    register_binding_fn(rt, r, "fsReaddirFdSync", b_fs_readdir_fd_sync, 2);
+    register_binding_fn(rt, r, "fsMkdirAtSync", b_fs_mkdir_at_sync, 3);
+    register_binding_fn(rt, r, "fsUnlinkAtSync", b_fs_unlink_at_sync, 3);
+    register_binding_fn(rt, r, "fsRenameAtSync", b_fs_rename_at_sync, 4);
+    register_binding_fn(rt, r, "fsTruncateFdSync", b_fs_truncate_fd_sync, 2);
+    register_binding_fn(rt, r, "fsUtimensSync", b_fs_utimens_sync, 7);
+    register_binding_fn(rt, r, "fsLinkAtSync", b_fs_link_at_sync, 5);
+    register_binding_fn(rt, r, "fsSymlinkAtSync", b_fs_symlink_at_sync, 3);
+    register_binding_fn(rt, r, "fsReadlinkAtSync", b_fs_readlink_at_sync, 3);
     register_binding_fn(rt, r, "fsRealpathSync", b_fs_realpath_sync, 1);
     register_binding_fn(rt, r, "fsIsDirWritable", b_fs_is_dir_writable, 1);
     register_binding_fn(rt, r, "fsReadAsync", b_fs_read_async, 5);

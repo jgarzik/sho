@@ -14,8 +14,7 @@ const OP_MODULE_COMPILE: u16 = 6;
 const OP_MODULE_INSTANTIATE: u16 = 7;
 #[cfg(target_arch = "wasm32")]
 const OP_MODULE_UNLOAD: u16 = 8;
-#[cfg(target_arch = "wasm32")]
-const OP_CLOCK_NOW: u16 = 9;
+pub const OP_CLOCK_NOW: u16 = 9;
 #[cfg(target_arch = "wasm32")]
 const OP_MODULE_CALL: u16 = 10;
 #[cfg(target_arch = "wasm32")]
@@ -46,6 +45,23 @@ pub const OP_PROC_SPAWN: u16 = 34;
 pub const OP_PROC_WAIT: u16 = 35;
 pub const OP_PROC_KILL: u16 = 36;
 pub const OP_IPC_CALL: u16 = 37;
+pub const OP_IO_POLL: u16 = 38;
+pub const OP_FS_TRUNCATE: u16 = 39;
+pub const OP_FS_UTIMENS: u16 = 40;
+pub const OP_FS_LINK: u16 = 41;
+pub const OP_FS_SYMLINK: u16 = 42;
+pub const OP_FS_READLINK: u16 = 43;
+
+pub const CLOCK_REALTIME_NS: u16 = 1;
+pub const CLOCK_MONOTONIC_NS: u16 = 2;
+pub const CLOCK_REALTIME_RES: u16 = 3;
+pub const CLOCK_MONOTONIC_RES: u16 = 4;
+
+pub const IO_POLL_IN: u16 = 1 << 0;
+pub const IO_POLL_OUT: u16 = 1 << 1;
+pub const IO_POLL_ERR: u16 = 1 << 2;
+pub const IO_POLL_HUP: u16 = 1 << 3;
+pub const IO_POLL_RDHUP: u16 = 1 << 4;
 
 pub const IPC_CALL_DRAIN_REPLY: u16 = 1 << 0;
 
@@ -74,6 +90,9 @@ pub const FS_OPEN_NOFOLLOW: u16 = 1 << 7;
 pub const FS_STAT_NOFOLLOW: u16 = 1 << 0;
 pub const FS_UNLINK_DIR: u16 = 1 << 0;
 pub const FS_FSYNC_DATA: u16 = 1 << 0;
+pub const FS_LINK_FOLLOW: u16 = 1 << 0;
+pub const FS_UTIME_NOW: i64 = 0x3fff_ffff;
+pub const FS_UTIME_OMIT: i64 = 0x3fff_fffe;
 pub const FS_STAT_RECORD_SIZE: usize = 88;
 pub const MAX_IO_CHUNK_BYTES: usize = 1024 * 1024;
 pub const MAX_RANDOM_BYTES: usize = 64 * 1024;
@@ -288,6 +307,97 @@ pub fn host_next_sync_ud() -> u64 {
         c.set(n.wrapping_add(1).max(1));
         SYNC_USER_DATA_BIT | n
     })
+}
+
+/// Synchronously submits a batch of `OP_TIMEOUT` / `OP_IO_POLL` SQEs, waits for
+/// at least one of them to complete while stashing any unrelated async CQEs,
+/// cancels and reaps the remaining submitted SQEs, and returns `(slot_idx, cqe)`.
+pub fn host_poll_sync(sqes_in: &[GuestSqe]) -> Vec<(usize, GuestCqe)> {
+    if sqes_in.is_empty() {
+        return Vec::new();
+    }
+    let mut sqes = Vec::with_capacity(sqes_in.len());
+    let mut uds = Vec::with_capacity(sqes_in.len());
+    for &s in sqes_in {
+        let ud = host_next_sync_ud();
+        uds.push(ud);
+        let mut sq = s;
+        sq.user_data = ud;
+        sqes.push(sq);
+    }
+    let mut done = vec![false; sqes.len()];
+    let mut ready = Vec::new();
+    let mut cqes = vec![GuestCqe::default(); (sqes.len() + 8).max(16)];
+    let mut first = true;
+    while ready.is_empty() {
+        let n = if first {
+            first = false;
+            host_ring_enter(&sqes, &mut cqes, 1)
+        } else {
+            host_ring_enter(&[], &mut cqes, 1)
+        };
+        if n <= 0 {
+            break;
+        }
+        let mut unrelated = Vec::new();
+        for &c in &cqes[..n as usize] {
+            if let Some(pos) = uds.iter().position(|&u| u == c.user_data) {
+                if !done[pos] {
+                    done[pos] = true;
+                    ready.push((pos, c));
+                }
+            } else {
+                unrelated.push(c);
+            }
+        }
+        host_stash_cqes(&unrelated);
+    }
+    let mut cancels = Vec::new();
+    let mut cancel_uds = Vec::new();
+    for (slot, &d) in done.iter().enumerate() {
+        if !d {
+            let cud = host_next_sync_ud();
+            cancel_uds.push(cud);
+            cancels.push(GuestSqe {
+                opcode: OP_CANCEL,
+                arg: uds[slot],
+                user_data: cud,
+                ..GuestSqe::default()
+            });
+        }
+    }
+    if !cancels.is_empty() {
+        let mut rem_ops = done.iter().filter(|&&d| !d).count();
+        let mut rem_cancels = cancels.len();
+        let mut drain = vec![GuestCqe::default(); (cancels.len() * 2 + 8).max(16)];
+        let mut sent = false;
+        while rem_ops > 0 || rem_cancels > 0 {
+            let k = if !sent {
+                sent = true;
+                host_ring_enter(&cancels, &mut drain, 1)
+            } else {
+                host_ring_enter(&[], &mut drain, 1)
+            };
+            if k <= 0 {
+                break;
+            }
+            let mut unrelated = Vec::new();
+            for &c in &drain[..k as usize] {
+                if let Some(pos) = uds.iter().position(|&u| u == c.user_data) {
+                    if !done[pos] {
+                        done[pos] = true;
+                        rem_ops = rem_ops.saturating_sub(1);
+                    }
+                } else if cancel_uds.contains(&c.user_data) {
+                    rem_cancels = rem_cancels.saturating_sub(1);
+                } else {
+                    unrelated.push(c);
+                }
+            }
+            host_stash_cqes(&unrelated);
+        }
+    }
+    ready
 }
 
 /// Submits a single synchronous `GuestSqe` with a unique tagged `user_data`
@@ -1343,6 +1453,39 @@ pub fn host_clock_now_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
         Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
+    }
+}
+
+/// Reads a nanosecond wall-clock or monotonic clock / resolution via `OP_CLOCK_NOW`.
+#[cfg(target_arch = "wasm32")]
+pub fn host_clock_read_u64(flags: u16) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_CLOCK_NOW,
+        flags,
+        ptr: buf.as_mut_ptr() as u32,
+        len: 8,
+        ..GuestSqe::default()
+    });
+    (cqe.status == RING_OK).then(|| u64::from_le_bytes(buf))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_clock_read_u64(flags: u16) -> Option<u64> {
+    use std::sync::OnceLock;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    match flags {
+        CLOCK_REALTIME_NS => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_nanos().min(u64::MAX as u128) as u64),
+        CLOCK_MONOTONIC_NS => {
+            static EPOCH: OnceLock<Instant> = OnceLock::new();
+            let start = EPOCH.get_or_init(Instant::now);
+            Some(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+        }
+        CLOCK_REALTIME_RES | CLOCK_MONOTONIC_RES => Some(1),
+        _ => None,
     }
 }
 

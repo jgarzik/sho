@@ -26,6 +26,7 @@ nice cargo fmt --manifest-path wasm/html/Cargo.toml --check
 nice cargo fmt --manifest-path wasm/css/Cargo.toml --check
 nice cargo fmt --manifest-path wasm/unicode/Cargo.toml --check
 nice cargo fmt --manifest-path wasm/regexp/Cargo.toml --check
+nice cargo fmt --manifest-path wasm/wasi/Cargo.toml --check
 nice cargo fmt --manifest-path wasm/js/Cargo.toml --check
 nice cargo clippy --workspace --release --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/dom/Cargo.toml --locked --all-targets -- -D warnings
@@ -38,6 +39,8 @@ nice cargo clippy --manifest-path wasm/unicode/Cargo.toml --locked --all-targets
 nice cargo clippy --manifest-path wasm/unicode/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+nice cargo clippy --manifest-path wasm/wasi/Cargo.toml --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/wasi/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo test --manifest-path wasm/dom/Cargo.toml --locked
@@ -45,6 +48,7 @@ nice cargo test --manifest-path wasm/html/Cargo.toml --locked
 nice cargo test --manifest-path wasm/css/Cargo.toml --locked
 nice cargo test --manifest-path wasm/unicode/Cargo.toml --locked
 nice cargo test --manifest-path wasm/regexp/Cargo.toml --locked
+nice cargo test --manifest-path wasm/wasi/Cargo.toml --locked
 nice cargo test --manifest-path wasm/js/Cargo.toml --locked
 nice cargo test --workspace --locked
 nice cargo test --workspace --release --locked
@@ -68,8 +72,8 @@ nice cargo build --workspace --release --locked
 - End-to-end integration, compiled JS-to-WASM compliance, capability-gated
   async host I/O (`OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`,
   `OP_RANDOM_BYTES`), and SMP `io_uring`/`CompletionRing` stress tests
-  (`tests/integration.rs`, `tests/host_io.rs`, `tests/js_compiled.rs`,
-  `tests/js_layer_b.rs`), plus `shojs` binary CLI tests (`shojs/tests/cli_*.rs`)
+  (`tests/integration.rs`, `tests/host_io.rs`, `tests/wasi.rs`,
+  `tests/js_compiled.rs`, `tests/js_layer_b.rs`), plus `shojs` binary CLI tests (`shojs/tests/cli_*.rs`)
   and side-by-side A/B Node.js parity tests (`shojs/tests/node_ab.rs`).
 - Hash-locked upstream TC39 Test262 ECMAScript suites (`tests/test262.rs`,
   fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;

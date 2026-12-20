@@ -217,6 +217,14 @@ fn main() {
         &manifest_dir,
         &out_dir,
         &cargo,
+        "../wasm/wasi",
+        "shomado_wasi.wasm",
+        "wasi",
+    );
+    build_and_emit_builtin(
+        &manifest_dir,
+        &out_dir,
+        &cargo,
         "../wasm/js",
         "shomado_js.wasm",
         "js",

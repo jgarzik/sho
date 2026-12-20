@@ -18,10 +18,10 @@ Four deliverables share one native engine and one guest completion-ring ABI:
   extracting them into guest WASM. Pure Rust (`libc` + `cranelift-codegen`/
   `cranelift-frontend`), default-deny on all capabilities.
 - **`shomado` (`wasm/`):** Collection of modular `.wasm` components
-  (`shomado-unicode`, `shomado-regexp`, `shomado-js`, `shomado-dom`,
-  `shomado-html`, `shomado-css`, and planned browser/stdlib modules such as
-  `crypto`, `streams`, `fetch`, `layout`, `storage`, `webidl`, and
-  `wasi-adapter`). Decomposition follows efficiency: extract cohesive
+  (`shomado-unicode`, `shomado-regexp`, `shomado-wasi`, `shomado-js`,
+  `shomado-dom`, `shomado-html`, `shomado-css`, and planned browser/stdlib
+  modules such as `crypto`, `streams`, `fetch`, `layout`, `storage`, and
+  `webidl`). Decomposition follows efficiency: extract cohesive
   browser/JS subsystems into separate `.wasm` modules (~80%+ of the browser
   stack) without splitting tight hot loops across linear memories
   unnecessarily. Modules default to zero-dependency pure Rust on
@@ -242,7 +242,8 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_IPC_CALL`, `OP_TIMEOUT`, `OP_CANCEL`,
   `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
   `OP_CLOCK_NOW`, `OP_MODULE_CALL`, `OP_WASM_CTL`, `OP_RANDOM_BYTES`,
-  `OP_IO_CLOSE`, `OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`).
+  `OP_IO_CLOSE`, `OP_IO_POLL`, `OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`,
+  `OP_PROC_*`).
   Pending SQEs persist across calls (up to `MAX_PENDING_GUEST_SQES`), and
   unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`). Security-checked
   metadata (paths, `OpenHow`, `sockaddr`, descriptors) is always copied to
@@ -261,11 +262,13 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required byte length in
   `GuestCqe.aux`; OS syscall failures map to `RING_*` / `RING_EIO` (`-10`)
   with the exact positive Linux `errno` in `GuestCqe.aux`.
-- **Capability-gated host I/O (`OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`,
-  `OP_PROC_*`).** Native Linux 6.1+ filesystem (`OPENAT2` with
-  `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, `READ`, `WRITE`, `STATX`,
-  `READDIR`, `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `FSYNC`, `CLOSE`),
-  TCP/UDP/Unix sockets (`SOCKET`, `BIND`, `LISTEN`, single-shot and
+- **Capability-gated host I/O (`OP_FS_*`, `OP_IO_POLL`, `OP_NET_*`,
+  `OP_DNS_RESOLVE`, `OP_PROC_*`).** Native Linux 6.1+ filesystem (`OPENAT2`
+  with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, `READ`, `WRITE`, `STATX`,
+  `READDIR`, `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `FSYNC`, `TRUNCATE`,
+  `UTIMENS`, `LINK`, `SYMLINK`, `READLINK`, `CLOSE`), async fd readiness
+  polling (`OP_IO_POLL` over `IORING_OP_POLL_ADD`), nanosecond wall/monotonic
+  clocks and resolutions (`OP_CLOCK_NOW`), TCP/UDP/Unix sockets (`SOCKET`, `BIND`, `LISTEN`, single-shot and
   `IORING_ACCEPT_MULTISHOT` `ACCEPT`, `CONNECT`, `SEND`/`SENDMSG` with a
   non-blocking `MSG_DONTWAIT | MSG_NOSIGNAL` fast path and optional
   `NET_SEND_NONBLOCK` when no async send is pending on the socket,
@@ -322,30 +325,41 @@ slots permanently and rejecting handles with bit 31 set).
 Workspace layout avoids hyper-splitting while isolating guest components:
 
 - `shoken` (root library crate): curated top-level WasmKit embedding facade,
-  `shoken::aot`, `binary`, `cache`, `types`, and `validate`; low-level engine
-  and kernel modules remain `pub(crate)`.
+  `shoken::aot`, `binary`, `cache`, `component` (pure-Rust Component Model
+  binary decoder, validator, and compact `SHCP` execution-plan encoder),
+  `types`, and `validate`; low-level engine and kernel modules remain
+  `pub(crate)`.
 - `shojs`: Node-compatible CLI (`shojs [OPTIONS] [ENTRY] [ARGS]...`)
   depending on `shoken` plus audited pure-Rust crypto/TLS/zlib crates (zero
   C/`*-sys` on Linux x86-64). Compiles `wasm/unicode`, `wasm/regexp`,
-  `wasm/js`, and lazy Node/Web JS runtime bundles into Cranelift-optimized
-  ELF `.text`/`.rodata` at build time (attached via
-  `DomainSpec::with_lazy_precompiled_module` and loaded on demand over
-  `WASM_CTL_LOAD_PRECOMPILED`), implements `shoken::cache::CodeCache` with an
-  HMAC-SHA256 authenticated disk cache (`shojs/src/code_cache.rs`, using
-  `dir_fd` `*at` syscalls and disabled automatically when sandbox FS grants
-  overlap the cache directory), runs a pure-Rust `HostServiceBroker`
-  (`shojs/src/service/`) inline via `OP_IPC_CALL` with an in-repo `rustls`
-  `CryptoProvider` (`shojs/src/tls_provider.rs`), cached `ClientConfig`/
-  `ServerConfig` TLS 1.3 session resumption, RustCrypto, `flate2`, OS metadata,
-  and `node:worker_threads` SMP domains, launches all script/module/REPL/worker
-  domains through a unified RAII `NodeDomain` (`shojs/src/runner.rs`), and maps
-  `--deny-*`/`--allow-*`/`--env-file`/`--fuel`/`--no-code-cache`/
-  `--code-cache-dir`/`--no-osr` flags onto `shoken`'s default-deny `CapTable`
-  and domain config (`shojs/src/sandbox.rs`). Supports CommonJS (`require`,
-  `package.json` `exports`/`imports`/`main`/`type`, `node_modules`), ESM
-  (`node:*`, `.json`, `.wasm`, CJS interop), `-r`/`--require`, `--conditions`,
-  shebangs, raw `.wasm`, HTTP/HTTPS keep-alive connection pooling, and an
-  interactive REPL (including `worker_threads`).
+  `wasm/wasi`, `wasm/js`, and 14 lazy Node/Web JS runtime bundles (including
+  `node:wasi`) into Cranelift-optimized ELF `.text`/`.rodata` at build time
+  (attached via `DomainSpec::with_lazy_precompiled_module` and loaded on
+  demand over `WASM_CTL_LOAD_PRECOMPILED`), implements
+  `shoken::cache::CodeCache` with an HMAC-SHA256 authenticated disk cache
+  (`shojs/src/code_cache.rs`, using `dir_fd` `*at` syscalls and disabled
+  automatically when sandbox FS grants overlap the cache directory), runs a
+  pure-Rust `HostServiceBroker` (`shojs/src/service/`) inline via `OP_IPC_CALL`
+  with an in-repo `rustls` `CryptoProvider` (`shojs/src/tls_provider.rs`),
+  cached `ClientConfig`/`ServerConfig` TLS 1.3 session resumption, RustCrypto,
+  `flate2`, OS metadata, and `node:worker_threads` SMP domains, launches all
+  script/module/REPL/worker domains through a unified RAII `NodeDomain`
+  (`shojs/src/runner.rs`), and maps `--deny-*`/`--allow-*`/`--dir`/
+  `--env-file`/`--fuel`/`--no-code-cache`/`--code-cache-dir`/`--no-osr` flags
+  onto `shoken`'s default-deny `CapTable` and domain config
+  (`shojs/src/sandbox.rs`). Auto-detects Component Model, Core WASI 0.1, and
+  plain Core `.wasm` binaries (keeping plain Core `.wasm` execution
+  zero-builtin), and supports CommonJS (`require`, `package.json`
+  `exports`/`imports`/`main`/`type`, `node_modules`), ESM (`node:*`, `.json`,
+  `.wasm`, CJS interop), `-r`/`--require`, `--conditions`, shebangs,
+  HTTP/HTTPS keep-alive connection pooling, and an interactive REPL (including
+  `worker_threads`).
+- `wasm/wasi`: standalone `wasm32-unknown-unknown` zero-dependency pure-Rust
+  WASI 0.1 (`wasi_snapshot_preview1`, all 46 calls) and Component Model
+  Canonical ABI (`SHCP` v1 core-instance linker, `cabi_realloc`, bounded
+  `own`/`borrow` resource handle table, and `wasi:cli`, `wasi:io`,
+  `wasi:clocks`, `wasi:random`) runtime layered directly over
+  `sho.ring_enter` and `OP_WASM_CTL`.
 - `wasm/unicode`: standalone `wasm32-unknown-unknown` zero-dependency
   pure-Rust Unicode 17.0.0 property and simple case-folding component exposing
   Core 1.0 scalar `u_*` exports covering all ECMA-262 binary code-point

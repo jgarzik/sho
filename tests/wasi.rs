@@ -1,0 +1,1334 @@
+//! End-to-end integration tests for `shomado_wasi.wasm` (`wasm/wasi`) running
+//! on `shoken::Kernel`: complete WASI 0.1 (`wasi_snapshot_preview1`) and
+//! Component Model (`shoken::component` + Canonical ABI + `wasi:cli`/`io`/`clocks`/`random`).
+
+use std::fs;
+use std::io::Read;
+use std::os::fd::FromRawFd;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use shoken::component::{COMPONENT_PREAMBLE, decode_component};
+use shoken::{CapTable, DomainSpec, Engine, Kernel, Module, Rights, Val};
+
+static WASI_MODULE: OnceLock<Arc<Module>> = OnceLock::new();
+
+fn build_and_load_wasi_module() -> Arc<Module> {
+    Arc::clone(WASI_MODULE.get_or_init(|| {
+        let wasm_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wasm/wasi");
+        let status = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--locked",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+            ])
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .status()
+            .expect("invoke cargo build for wasm/wasi");
+        assert!(status.success(), "building wasm/wasi failed");
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_wasi.wasm");
+        let bytes = fs::read(&wasm_path).expect("read shomado_wasi.wasm");
+        Engine::new()
+            .compile_optimized(&bytes)
+            .expect("compile shomado_wasi.wasm")
+    }))
+}
+
+fn wat_bytes(src: &str) -> Vec<u8> {
+    let buf = wast::parser::ParseBuffer::new(src).expect("lex wat");
+    let mut wat = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse wat");
+    wat.encode().expect("encode wat")
+}
+
+fn pipe_pair() -> (std::os::fd::OwnedFd, std::fs::File) {
+    let mut fds = [-1i32; 2];
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: fresh pipe descriptors from `pipe2`.
+    let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let writer = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    (writer, reader)
+}
+
+fn encode_wasi_boot(
+    mode: u8,
+    export_name: &str,
+    preopens: &[(u32, bool, &str)],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + payload.len());
+    out.push(mode);
+    out.extend_from_slice(&(export_name.len() as u32).to_le_bytes());
+    out.extend_from_slice(export_name.as_bytes());
+    out.extend_from_slice(&(preopens.len() as u32).to_le_bytes());
+    for &(cap, ro, path) in preopens {
+        out.extend_from_slice(&cap.to_le_bytes());
+        out.push(u8::from(ro));
+        out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        out.extend_from_slice(path.as_bytes());
+    }
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+struct WasiRunCfg<'a> {
+    mode: u8,
+    export_name: &'a str,
+    payload: &'a [u8],
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
+    preopen_dirs: &'a [(&'a Path, bool, &'a str)],
+    allow_random: bool,
+    fuel_budget: Option<u64>,
+}
+
+fn run_wasi_domain(cfg: WasiRunCfg<'_>) -> (Result<i32, String>, String) {
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+    let (stdout_wr, mut stdout_rd) = pipe_pair();
+
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    caps.set_allow_random(cfg.allow_random);
+    caps.set_argv(cfg.argv);
+    caps.set_env(cfg.env);
+    if let Some(c) = cfg.cwd {
+        caps.set_cwd(c);
+    }
+    caps.set_stdout_owned(stdout_wr).unwrap();
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut preopens = Vec::new();
+    for &(host_dir, ro, guest_path) in cfg.preopen_dirs {
+        let rights = if ro {
+            Rights::FS_READ_ONLY
+        } else {
+            Rights::FS_ALL
+        };
+        let dh = caps.insert_dir(host_dir, rights).unwrap().unwrap();
+        preopens.push((dh.raw(), ro, guest_path));
+    }
+
+    let boot = encode_wasi_boot(cfg.mode, cfg.export_name, &preopens, cfg.payload);
+    in_tx.send_blocking(boot).unwrap();
+
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    if let Some(f) = cfg.fuel_budget {
+        spec.config.fuel_budget = f;
+    }
+
+    let dom = kernel.spawn(spec).unwrap();
+    let reply = out_rx.recv_blocking();
+    let outcome = dom.join();
+    drop(in_tx);
+
+    let mut captured = String::new();
+    let _ = stdout_rd.read_to_string(&mut captured);
+
+    let res = match outcome.result {
+        Err(trap) => Err(format!("domain trap: {trap}")),
+        Ok(_) => match reply {
+            Ok(bytes) if bytes.len() >= 5 => {
+                let code = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+                if bytes[0] == 0 {
+                    Ok(code)
+                } else {
+                    Err(String::from_utf8_lossy(&bytes[5..]).into_owned())
+                }
+            }
+            _ => Err("missing reply from shomado_wasi".to_owned()),
+        },
+    };
+    (res, captured)
+}
+
+#[test]
+fn wasi_preview1_stdio_args_env_clocks_random_and_proc_exit() {
+    let guest_wasm = wat_bytes(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "environ_sizes_get" (func $env_sizes_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "environ_get" (func $env_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "clock_time_get" (func $clock_time_get (param i32 i64 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "clock_res_get" (func $clock_res_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "sched_yield" (func $sched_yield (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x100) "HELLO_WASI\n")
+          (func (export "_start")
+            ;; 1. Verify args_sizes_get (2 args: "prog", "arg1")
+            (if (i32.ne (call $args_sizes_get (i32.const 0x200) (i32.const 0x204)) (i32.const 0))
+              (then (call $proc_exit (i32.const 10))))
+            (if (i32.ne (i32.load (i32.const 0x200)) (i32.const 2))
+              (then (call $proc_exit (i32.const 11))))
+            (if (i32.ne (call $args_get (i32.const 0x210) (i32.const 0x240)) (i32.const 0))
+              (then (call $proc_exit (i32.const 12))))
+            ;; Second arg starts with 'a' ("arg1")
+            (if (i32.ne (i32.load8_u (i32.load (i32.const 0x214))) (i32.const 97))
+              (then (call $proc_exit (i32.const 13))))
+
+            ;; 2. Verify environ_sizes_get + environ_get ("K=V")
+            (if (i32.ne (call $env_sizes_get (i32.const 0x208) (i32.const 0x20c)) (i32.const 0))
+              (then (call $proc_exit (i32.const 14))))
+            (if (i32.ne (i32.load (i32.const 0x208)) (i32.const 1))
+              (then (call $proc_exit (i32.const 15))))
+            (if (i32.ne (call $env_get (i32.const 0x220) (i32.const 0x280)) (i32.const 0))
+              (then (call $proc_exit (i32.const 16))))
+            (if (i32.ne (i32.load8_u (i32.load (i32.const 0x220))) (i32.const 75))
+              (then (call $proc_exit (i32.const 17))))
+
+            ;; 3. Clocks (realtime + monotonic + res)
+            (if (i32.ne (call $clock_time_get (i32.const 0) (i64.const 0) (i32.const 0x300)) (i32.const 0))
+              (then (call $proc_exit (i32.const 18))))
+            (if (i64.eq (i64.load (i32.const 0x300)) (i64.const 0))
+              (then (call $proc_exit (i32.const 19))))
+            (if (i32.ne (call $clock_time_get (i32.const 1) (i64.const 0) (i32.const 0x308)) (i32.const 0))
+              (then (call $proc_exit (i32.const 20))))
+            (if (i32.ne (call $clock_res_get (i32.const 1) (i32.const 0x310)) (i32.const 0))
+              (then (call $proc_exit (i32.const 21))))
+            (if (i64.eq (i64.load (i32.const 0x310)) (i64.const 0))
+              (then (call $proc_exit (i32.const 22))))
+
+            ;; 4. random_get (32 bytes) + sched_yield
+            (if (i32.ne (call $random_get (i32.const 0x320) (i32.const 32)) (i32.const 0))
+              (then (call $proc_exit (i32.const 23))))
+            (if (i32.ne (call $sched_yield) (i32.const 0))
+              (then (call $proc_exit (i32.const 24))))
+
+            ;; 5. fd_write("HELLO_WASI\n") to stdout (fd=1)
+            (i32.store (i32.const 0x400) (i32.const 0x100))
+            (i32.store (i32.const 0x404) (i32.const 11))
+            (if (i32.ne (call $fd_write (i32.const 1) (i32.const 0x400) (i32.const 1) (i32.const 0x410)) (i32.const 0))
+              (then (call $proc_exit (i32.const 25))))
+            (if (i32.ne (i32.load (i32.const 0x410)) (i32.const 11))
+              (then (call $proc_exit (i32.const 26))))
+
+            ;; 6. proc_exit(42)
+            (call $proc_exit (i32.const 42))
+          )
+        )"#,
+    );
+
+    let (res, stdout) = run_wasi_domain(WasiRunCfg {
+        mode: 0,
+        export_name: "_start",
+        payload: &guest_wasm,
+        argv: vec!["prog".into(), "arg1".into()],
+        env: vec![("K".into(), "V".into())],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: true,
+        fuel_budget: None,
+    });
+    assert_eq!(res, Ok(42));
+    assert_eq!(stdout, "HELLO_WASI\n");
+}
+
+#[test]
+fn wasi_preview1_filesystem_preopens_sandbox_and_poll_oneoff() {
+    let dir = std::env::temp_dir().join(format!(
+        "shoken_wasi_p1_fs_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let rw_dir = dir.join("rw");
+    let ro_dir = dir.join("ro");
+    fs::create_dir_all(&rw_dir).unwrap();
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("seed.txt"), b"seed").unwrap();
+
+    let guest_wasm = wat_bytes(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $prestat_name (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_seek" (func $fd_seek (param i32 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_tell" (func $fd_tell (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_filestat_set_size" (func $trunc (param i32 i64) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_filestat_get" (func $fstat (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_symlink" (func $symlink (param i32 i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_readlink" (func $readlink (param i32 i32 i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_readdir" (func $readdir (param i32 i32 i32 i64 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x100) "sub")
+          (data (i32.const 0x110) "sub/a.txt")
+          (data (i32.const 0x120) "sub/b.txt")
+          (data (i32.const 0x130) "link.txt")
+          (data (i32.const 0x140) "../escape.txt")
+          (data (i32.const 0x160) "ABCDEFGH")
+          (func (export "_start")
+            (local $fd i32)
+            ;; 1. Verify preopen fd 3 ("/rw") and fd 4 ("/ro"), fd 5 returns BADF (8).
+            (if (i32.ne (call $prestat_get (i32.const 3) (i32.const 0x200)) (i32.const 0))
+              (then (call $proc_exit (i32.const 1))))
+            (if (i32.ne (i32.load (i32.const 0x204)) (i32.const 3))
+              (then (call $proc_exit (i32.const 2))))
+            (if (i32.ne (call $prestat_name (i32.const 3) (i32.const 0x210) (i32.const 3)) (i32.const 0))
+              (then (call $proc_exit (i32.const 3))))
+            (if (i32.ne (i32.load8_u (i32.const 0x211)) (i32.const 114)) ;; 'r'
+              (then (call $proc_exit (i32.const 4))))
+            (if (i32.ne (call $prestat_get (i32.const 5) (i32.const 0x200)) (i32.const 8))
+              (then (call $proc_exit (i32.const 5))))
+
+            ;; 2. mkdir("sub"), open("sub/a.txt", CREAT|TRUNC), write "ABCDEFGH", seek 0, read, truncate 4.
+            (if (i32.ne (call $mkdir (i32.const 3) (i32.const 0x100) (i32.const 3)) (i32.const 0))
+              (then (call $proc_exit (i32.const 6))))
+            (if (i32.ne (call $path_open (i32.const 3) (i32.const 1) (i32.const 0x110) (i32.const 9)
+                          (i32.const 9) (i64.const 0x3fffffff) (i64.const 0x3fffffff) (i32.const 0) (i32.const 0x220)) (i32.const 0))
+              (then (call $proc_exit (i32.const 7))))
+            (local.set $fd (i32.load (i32.const 0x220)))
+            (i32.store (i32.const 0x230) (i32.const 0x160))
+            (i32.store (i32.const 0x234) (i32.const 8))
+            (if (i32.ne (call $fd_write (local.get $fd) (i32.const 0x230) (i32.const 1) (i32.const 0x240)) (i32.const 0))
+              (then (call $proc_exit (i32.const 8))))
+            (if (i32.ne (call $fd_tell (local.get $fd) (i32.const 0x248)) (i32.const 0))
+              (then (call $proc_exit (i32.const 9))))
+            (if (i64.ne (i64.load (i32.const 0x248)) (i64.const 8))
+              (then (call $proc_exit (i32.const 10))))
+            (if (i32.ne (call $trunc (local.get $fd) (i64.const 4)) (i32.const 0))
+              (then (call $proc_exit (i32.const 11))))
+            (if (i32.ne (call $fstat (local.get $fd) (i32.const 0x300)) (i32.const 0))
+              (then (call $proc_exit (i32.const 12))))
+            (if (i64.ne (i64.load (i32.const 0x320)) (i64.const 4))
+              (then (call $proc_exit (i32.const 13))))
+            (if (i32.ne (call $fd_seek (local.get $fd) (i64.const 0) (i32.const 0) (i32.const 0x248)) (i32.const 0))
+              (then (call $proc_exit (i32.const 14))))
+            (i32.store (i32.const 0x230) (i32.const 0x380))
+            (i32.store (i32.const 0x234) (i32.const 16))
+            (if (i32.ne (call $fd_read (local.get $fd) (i32.const 0x230) (i32.const 1) (i32.const 0x240)) (i32.const 0))
+              (then (call $proc_exit (i32.const 15))))
+            (if (i32.ne (i32.load (i32.const 0x240)) (i32.const 4))
+              (then (call $proc_exit (i32.const 16))))
+            (if (i32.ne (i32.load8_u (i32.const 0x383)) (i32.const 68)) ;; 'D'
+              (then (call $proc_exit (i32.const 17))))
+            (if (i32.ne (call $fd_close (local.get $fd)) (i32.const 0))
+              (then (call $proc_exit (i32.const 18))))
+
+            ;; 3. Symlink + readlink + rename + readdir + unlink + rmdir
+            (if (i32.ne (call $symlink (i32.const 0x110) (i32.const 9) (i32.const 3) (i32.const 0x130) (i32.const 8)) (i32.const 0))
+              (then (call $proc_exit (i32.const 19))))
+            (if (i32.ne (call $readlink (i32.const 3) (i32.const 0x130) (i32.const 8) (i32.const 0x400) (i32.const 64) (i32.const 0x450)) (i32.const 0))
+              (then (call $proc_exit (i32.const 20))))
+            (if (i32.ne (i32.load (i32.const 0x450)) (i32.const 9))
+              (then (call $proc_exit (i32.const 21))))
+            (if (i32.ne (call $rename (i32.const 3) (i32.const 0x110) (i32.const 9) (i32.const 3) (i32.const 0x120) (i32.const 9)) (i32.const 0))
+              (then (call $proc_exit (i32.const 22))))
+            (if (i32.ne (call $readdir (i32.const 3) (i32.const 0x500) (i32.const 256) (i64.const 0) (i32.const 0x454)) (i32.const 0))
+              (then (call $proc_exit (i32.const 23))))
+            (if (i32.eq (i32.load (i32.const 0x454)) (i32.const 0))
+              (then (call $proc_exit (i32.const 24))))
+            (if (i32.ne (call $unlink (i32.const 3) (i32.const 0x120) (i32.const 9)) (i32.const 0))
+              (then (call $proc_exit (i32.const 25))))
+            (if (i32.ne (call $rmdir (i32.const 3) (i32.const 0x100) (i32.const 3)) (i32.const 0))
+              (then (call $proc_exit (i32.const 26))))
+
+            ;; 4. Security: "../escape.txt" must be rejected, and write on RO preopen fd 4 must fail (NOTCAPABLE=76).
+            (if (i32.eq (call $path_open (i32.const 3) (i32.const 1) (i32.const 0x140) (i32.const 13)
+                          (i32.const 1) (i64.const 0x3fffffff) (i64.const 0x3fffffff) (i32.const 0) (i32.const 0x220)) (i32.const 0))
+              (then (call $proc_exit (i32.const 27))))
+            (if (i32.ne (call $mkdir (i32.const 4) (i32.const 0x100) (i32.const 3)) (i32.const 76))
+              (then (call $proc_exit (i32.const 28))))
+
+            ;; 5. poll_oneoff monotonic 1ms relative timer subscription.
+            (i64.store (i32.const 0x600) (i64.const 999))  ;; userdata
+            (i32.store8 (i32.const 0x608) (i32.const 0))   ;; EVENTTYPE_CLOCK
+            (i32.store (i32.const 0x610) (i32.const 1))    ;; CLOCKID_MONOTONIC
+            (i64.store (i32.const 0x618) (i64.const 1000000)) ;; 1ms
+            (i32.store16 (i32.const 0x628) (i32.const 0))  ;; relative
+            (if (i32.ne (call $poll (i32.const 0x600) (i32.const 0x680) (i32.const 1) (i32.const 0x6f0)) (i32.const 0))
+              (then (call $proc_exit (i32.const 29))))
+            (if (i32.ne (i32.load (i32.const 0x6f0)) (i32.const 1))
+              (then (call $proc_exit (i32.const 30))))
+            (if (i64.ne (i64.load (i32.const 0x680)) (i64.const 999))
+              (then (call $proc_exit (i32.const 31))))
+          )
+        )"#,
+    );
+
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 0,
+        export_name: "_start",
+        payload: &guest_wasm,
+        argv: vec!["fs_test".into()],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[(&rw_dir, false, "/rw"), (&ro_dir, true, "/ro")],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(res, Ok(0));
+}
+
+// ---------------------------------------------------------------------------
+// Component Model + Canonical ABI + WASI 0.2 (`wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random`)
+// ---------------------------------------------------------------------------
+
+fn push_leb(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn push_sec(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    push_leb(out, payload.len() as u32);
+    out.extend_from_slice(payload);
+}
+
+fn push_str_leb(out: &mut Vec<u8>, s: &str) {
+    push_leb(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+#[test]
+fn component_model_wasi_cli_io_clocks_random_and_guest_resources_end_to_end() {
+    let mem_mod = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x4000))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.and (i32.add (i32.add (local.get $p) (local.get 3)) (i32.const 7)) (i32.const -8)))
+            (local.get $p)
+          )
+          (func (export "dtor") (param i32)
+            (i32.store (i32.const 0x10) (local.get 0))
+          )
+        )"#,
+    );
+    let main_mod = wat_bytes(
+        r#"(module
+          (import "mem" "memory" (memory 1))
+          (import "wasi:cli/environment@0.2.0" "get-arguments" (func $get_args (param i32)))
+          (import "wasi:cli/stdout@0.2.0" "get-stdout" (func $get_stdout (result i32)))
+          (import "wasi:io/streams@0.2.0" "[method]output-stream.blocking-write-and-flush"
+            (func $write_flush (param i32 i32 i32 i32)))
+          (import "wasi:io/streams@0.2.0" "[resource-drop]output-stream" (func $drop_out (param i32)))
+          (import "wasi:clocks/monotonic-clock@0.2.0" "now" (func $mono_now (result i64)))
+          (import "wasi:clocks/monotonic-clock@0.2.0" "subscribe-duration" (func $sub_dur (param i64) (result i32)))
+          (import "wasi:io/poll@0.2.0" "[method]pollable.block" (func $poll_block (param i32)))
+          (import "wasi:io/poll@0.2.0" "[resource-drop]pollable" (func $drop_poll (param i32)))
+          (import "wasi:random/random@0.2.0" "get-random-u64" (func $rand_u64 (result i64)))
+          (import "wasi:cli/exit@0.2.0" "exit-with-code" (func $exit_code (param i32)))
+          (import "res" "new" (func $res_new (param i32) (result i32)))
+          (import "res" "rep" (func $res_rep (param i32) (result i32)))
+          (import "res" "drop" (func $res_drop (param i32)))
+          (data (i32.const 0x100) "COMP:")
+          (func (export "run") (result i32)
+            (local $out i32)
+            (local $t0 i64)
+            (local $t1 i64)
+            (local $poll i32)
+            (local $rh i32)
+            (local $arg_ptr i32)
+            (local $arg_len i32)
+
+            ;; 1. Guest resource new -> rep -> drop (dtor writes 1234 to mem[0x10])
+            (local.set $rh (call $res_new (i32.const 1234)))
+            (if (i32.ne (call $res_rep (local.get $rh)) (i32.const 1234))
+              (then (return (i32.const 1))))
+            (call $res_drop (local.get $rh))
+            (if (i32.ne (i32.load (i32.const 0x10)) (i32.const 1234))
+              (then (return (i32.const 1))))
+
+            ;; 2. Monotonic clock + subscribe-duration(1ms) + pollable.block
+            (local.set $t0 (call $mono_now))
+            (local.set $poll (call $sub_dur (i64.const 1000000)))
+            (call $poll_block (local.get $poll))
+            (call $drop_poll (local.get $poll))
+            (local.set $t1 (call $mono_now))
+            (if (i64.lt_u (local.get $t1) (local.get $t0))
+              (then (return (i32.const 1))))
+
+            ;; 3. Random u64
+            (drop (call $rand_u64))
+
+            ;; 4. Fetch argv via Canonical ABI and write "COMP:<arg0>" to stdout.
+            (call $get_args (i32.const 0x300))
+            (if (i32.lt_u (i32.load (i32.const 0x304)) (i32.const 1))
+              (then (return (i32.const 1))))
+            (local.set $arg_ptr (i32.load (i32.load (i32.const 0x300))))
+            (local.set $arg_len (i32.load (i32.add (i32.load (i32.const 0x300)) (i32.const 4))))
+
+            (local.set $out (call $get_stdout))
+            (call $write_flush (local.get $out) (i32.const 0x100) (i32.const 5) (i32.const 0x400))
+            (if (i32.ne (i32.load8_u (i32.const 0x400)) (i32.const 0))
+              (then (return (i32.const 1))))
+            (call $write_flush (local.get $out) (local.get $arg_ptr) (local.get $arg_len) (i32.const 0x400))
+            (if (i32.ne (i32.load8_u (i32.const 0x400)) (i32.const 0))
+              (then (return (i32.const 1))))
+            (call $drop_out (local.get $out))
+
+            ;; 5. Exit cleanly with explicit code 7.
+            (call $exit_code (i32.const 7))
+            (i32.const 0)
+          )
+        )"#,
+    );
+
+    // Build a valid Component Model binary wiring mem_mod (core mod 0) and main_mod (core mod 1).
+    let mut comp = COMPONENT_PREAMBLE.to_vec();
+
+    // Core modules 0 and 1.
+    push_sec(&mut comp, 1, &mem_mod);
+    push_sec(&mut comp, 1, &main_mod);
+
+    // Core instance 0 = instantiate core module 0 (mem_mod).
+    let mut ci0 = Vec::new();
+    push_leb(&mut ci0, 1);
+    ci0.extend_from_slice(&[0x00, 0, 0]);
+    push_sec(&mut comp, 2, &ci0);
+
+    // Core aliases from core instance 0:
+    //   core memory 0 = "memory"
+    //   core func 0 = "cabi_realloc"
+    //   core func 1 = "dtor"
+    let mut a0 = Vec::new();
+    push_leb(&mut a0, 3);
+    a0.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut a0, "memory");
+    a0.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut a0, "cabi_realloc");
+    a0.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut a0, "dtor");
+    push_sec(&mut comp, 6, &a0);
+
+    // Component types:
+    //   type 0 = instance {} (empty marker for host interface imports)
+    //   type 1 = resource (rep=i32, dtor=core func 1)
+    //   type 2 = result<_, _>
+    //   type 3 = func () -> type 2
+    let mut tys = Vec::new();
+    push_leb(&mut tys, 4);
+    tys.extend_from_slice(&[0x42, 0]); // type 0: instance {}
+    tys.extend_from_slice(&[0x3f, 0x7f, 0x01, 1]); // type 1: resource dtor=1
+    tys.extend_from_slice(&[0x6a, 0x00, 0x00]); // type 2: result
+    tys.extend_from_slice(&[0x40, 0x00, 0x00, 0x02]); // type 3: func() -> type 2
+    push_sec(&mut comp, 7, &tys);
+
+    // Component imports (instances 0..=5):
+    //   0: wasi:cli/environment@0.2.0
+    //   1: wasi:cli/stdout@0.2.0
+    //   2: wasi:io/streams@0.2.0
+    //   3: wasi:clocks/monotonic-clock@0.2.0
+    //   4: wasi:io/poll@0.2.0
+    //   5: wasi:random/random@0.2.0
+    //   6: wasi:cli/exit@0.2.0
+    let ifaces = [
+        "wasi:cli/environment@0.2.0",
+        "wasi:cli/stdout@0.2.0",
+        "wasi:io/streams@0.2.0",
+        "wasi:clocks/monotonic-clock@0.2.0",
+        "wasi:io/poll@0.2.0",
+        "wasi:random/random@0.2.0",
+        "wasi:cli/exit@0.2.0",
+    ];
+    let mut imps = Vec::new();
+    push_leb(&mut imps, ifaces.len() as u32);
+    for iface in ifaces {
+        imps.push(0x01); // interface externname
+        push_str_leb(&mut imps, iface);
+        imps.extend_from_slice(&[0x05, 0]); // instance type 0
+    }
+    push_sec(&mut comp, 10, &imps);
+
+    // Component func aliases from imported instances (component funcs 0..=9):
+    let func_aliases: &[(u32, &str)] = &[
+        (0, "get-arguments"),
+        (1, "get-stdout"),
+        (2, "[method]output-stream.blocking-write-and-flush"),
+        (2, "[resource-drop]output-stream"),
+        (3, "now"),
+        (3, "subscribe-duration"),
+        (4, "[method]pollable.block"),
+        (4, "[resource-drop]pollable"),
+        (5, "get-random-u64"),
+        (6, "exit-with-code"),
+    ];
+    let mut a1 = Vec::new();
+    push_leb(&mut a1, func_aliases.len() as u32);
+    for &(inst_idx, name) in func_aliases {
+        a1.extend_from_slice(&[0x01, 0x00]); // sort: func, target: export
+        push_leb(&mut a1, inst_idx);
+        push_str_leb(&mut a1, name);
+    }
+    push_sec(&mut comp, 6, &a1);
+
+    // Canons:
+    //   core funcs 2..=11: canon lower func 0..=9 with memory 0 + realloc 0
+    //   core func 12: canon resource.new type 1
+    //   core func 13: canon resource.rep type 1
+    //   core func 14: canon resource.drop type 1
+    let mut canons = Vec::new();
+    push_leb(&mut canons, 13);
+    for fidx in 0..10u32 {
+        canons.extend_from_slice(&[0x01, 0x00]); // canon lower
+        push_leb(&mut canons, fidx);
+        push_leb(&mut canons, 2); // 2 opts: memory 0, realloc 0
+        canons.extend_from_slice(&[0x03, 0, 0x04, 0]);
+    }
+    canons.extend_from_slice(&[0x02, 1]); // resource.new type 1 -> core func 12
+    canons.extend_from_slice(&[0x04, 1]); // resource.rep type 1 -> core func 13
+    canons.extend_from_slice(&[0x03, 1]); // resource.drop type 1 -> core func 14
+    push_sec(&mut comp, 8, &canons);
+
+    // Synthetic core instances 1..=8 (FromExports) + core instance 9 (instantiate main_mod).
+    let mut cis = Vec::new();
+    push_leb(&mut cis, 9);
+    // ci 1: environment
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "get-arguments");
+    cis.extend_from_slice(&[0x00, 2]);
+    // ci 2: stdout
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "get-stdout");
+    cis.extend_from_slice(&[0x00, 3]);
+    // ci 3: streams
+    cis.extend_from_slice(&[0x01, 2]);
+    push_str_leb(&mut cis, "[method]output-stream.blocking-write-and-flush");
+    cis.extend_from_slice(&[0x00, 4]);
+    push_str_leb(&mut cis, "[resource-drop]output-stream");
+    cis.extend_from_slice(&[0x00, 5]);
+    // ci 4: monotonic-clock
+    cis.extend_from_slice(&[0x01, 2]);
+    push_str_leb(&mut cis, "now");
+    cis.extend_from_slice(&[0x00, 6]);
+    push_str_leb(&mut cis, "subscribe-duration");
+    cis.extend_from_slice(&[0x00, 7]);
+    // ci 5: poll
+    cis.extend_from_slice(&[0x01, 2]);
+    push_str_leb(&mut cis, "[method]pollable.block");
+    cis.extend_from_slice(&[0x00, 8]);
+    push_str_leb(&mut cis, "[resource-drop]pollable");
+    cis.extend_from_slice(&[0x00, 9]);
+    // ci 6: random
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "get-random-u64");
+    cis.extend_from_slice(&[0x00, 10]);
+    // ci 7: exit
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "exit-with-code");
+    cis.extend_from_slice(&[0x00, 11]);
+    // ci 8: res (guest resource intrinsics)
+    cis.extend_from_slice(&[0x01, 3]);
+    push_str_leb(&mut cis, "new");
+    cis.extend_from_slice(&[0x00, 12]);
+    push_str_leb(&mut cis, "rep");
+    cis.extend_from_slice(&[0x00, 13]);
+    push_str_leb(&mut cis, "drop");
+    cis.extend_from_slice(&[0x00, 14]);
+    // ci 9: instantiate core module 1 (`main_mod`) with args!
+    let inst_args: &[(&str, u32)] = &[
+        ("mem", 0),
+        ("wasi:cli/environment@0.2.0", 1),
+        ("wasi:cli/stdout@0.2.0", 2),
+        ("wasi:io/streams@0.2.0", 3),
+        ("wasi:clocks/monotonic-clock@0.2.0", 4),
+        ("wasi:io/poll@0.2.0", 5),
+        ("wasi:random/random@0.2.0", 6),
+        ("wasi:cli/exit@0.2.0", 7),
+        ("res", 8),
+    ];
+    cis.extend_from_slice(&[0x00, 1]); // instantiate core mod 1
+    push_leb(&mut cis, inst_args.len() as u32);
+    for &(name, ci_idx) in inst_args {
+        push_str_leb(&mut cis, name);
+        cis.push(0x12);
+        push_leb(&mut cis, ci_idx);
+    }
+    push_sec(&mut comp, 2, &cis);
+
+    // Alias core func 15 = ci 9 :: "run"
+    let mut a2 = Vec::new();
+    push_leb(&mut a2, 1);
+    a2.extend_from_slice(&[0x00, 0x00, 0x01, 9]);
+    push_str_leb(&mut a2, "run");
+    push_sec(&mut comp, 6, &a2);
+
+    // Canon lift core func 15 as type 3 -> component func 10
+    let mut lift = Vec::new();
+    push_leb(&mut lift, 1);
+    lift.extend_from_slice(&[0x00, 0x00, 15, 0, 3]);
+    push_sec(&mut comp, 8, &lift);
+
+    // Component instance 7 = FromExports { "run" => func 10 }
+    let mut comp_inst = Vec::new();
+    push_leb(&mut comp_inst, 1);
+    comp_inst.push(0x01); // FromExports
+    push_leb(&mut comp_inst, 1);
+    comp_inst.push(0x00); // kebab name
+    push_str_leb(&mut comp_inst, "run");
+    comp_inst.push(0x01); // sort: func
+    push_leb(&mut comp_inst, 10);
+    push_sec(&mut comp, 5, &comp_inst);
+
+    // Export "wasi:cli/run@0.2.0" = instance 7
+    let mut exps = Vec::new();
+    push_leb(&mut exps, 1);
+    exps.push(0x01); // interface externname
+    push_str_leb(&mut exps, "wasi:cli/run@0.2.0");
+    exps.push(0x05); // sort: instance
+    push_leb(&mut exps, 7);
+    exps.push(0x00);
+    push_sec(&mut comp, 11, &exps);
+
+    let decoded = decode_component(&comp).expect("decode component");
+    let plan = decoded.encode_plan().expect("encode SHCP plan");
+
+    let (res, stdout) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "",
+        payload: &plan,
+        argv: vec!["hello-component".into()],
+        env: vec![("ENV1".into(), "VAL1".into())],
+        cwd: Some("/app".into()),
+        preopen_dirs: &[],
+        allow_random: true,
+        fuel_budget: None,
+    });
+    assert_eq!(res, Ok(7));
+    assert_eq!(stdout, "COMP:hello-component");
+}
+
+#[test]
+fn wasi_preview1_readdir_pagination_dynamic_append_and_poll_clock_validation() {
+    let dir = std::env::temp_dir().join(format!(
+        "sho_wasi_p1_sec_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..80 {
+        fs::write(dir.join(format!("entry_{i:03}.txt")), b"x").unwrap();
+    }
+    fs::write(dir.join("append.txt"), b"HEAD").unwrap();
+
+    let guest = wat_bytes(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_readdir" (func $fd_readdir (param i32 i32 i32 i64 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $set_flags (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+          (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+          (memory (export "memory") 2)
+          (data (i32.const 0x100) "append.txt")
+          (data (i32.const 0x120) "_TAIL")
+          (func (export "_start")
+            (local $cookie i64)
+            (local $used i32)
+            (local $pos i32)
+            (local $namelen i32)
+            (local $count i32)
+            (local $fd i32)
+
+            ;; 1. Paginate fd_readdir with a small 96-byte buffer until EOF; must see >= 80 entries.
+            (block $done
+              (loop $lp
+                (if (i32.ne (call $fd_readdir (i32.const 3) (i32.const 0x200) (i32.const 96) (local.get $cookie) (i32.const 0x180)) (i32.const 0))
+                  (then (call $proc_exit (i32.const 10))))
+                (local.set $used (i32.load (i32.const 0x180)))
+                (br_if $done (i32.eq (local.get $used) (i32.const 0)))
+                (local.set $pos (i32.const 0))
+                (block $inner_done
+                  (loop $inner
+                    (br_if $inner_done (i32.gt_u (i32.add (local.get $pos) (i32.const 24)) (local.get $used)))
+                    (local.set $namelen (i32.load (i32.add (i32.const 0x200) (i32.add (local.get $pos) (i32.const 16)))))
+                    (br_if $inner_done (i32.gt_u (i32.add (i32.add (local.get $pos) (i32.const 24)) (local.get $namelen)) (local.get $used)))
+                    (local.set $cookie (i64.load (i32.add (i32.const 0x200) (local.get $pos))))
+                    (local.set $count (i32.add (local.get $count) (i32.const 1)))
+                    (local.set $pos (i32.add (i32.add (local.get $pos) (i32.const 24)) (local.get $namelen)))
+                    (br $inner)
+                  )
+                )
+                (br_if $done (i32.lt_u (local.get $used) (i32.const 96)))
+                (br $lp)
+              )
+            )
+            (if (i32.lt_u (local.get $count) (i32.const 80))
+              (then (call $proc_exit (i32.const 11))))
+
+            ;; 2. Open append.txt WITHOUT O_APPEND, then dynamically enable FDFLAGS_APPEND (1)
+            ;;    and write "_TAIL" -> file must become "HEAD_TAIL".
+            (if (i32.ne (call $path_open (i32.const 3) (i32.const 0) (i32.const 0x100) (i32.const 10)
+                          (i32.const 0) (i64.const 0x3fffffff) (i64.const 0x3fffffff) (i32.const 0) (i32.const 0x190)) (i32.const 0))
+              (then (call $proc_exit (i32.const 12))))
+            (local.set $fd (i32.load (i32.const 0x190)))
+            (if (i32.ne (call $set_flags (local.get $fd) (i32.const 1)) (i32.const 0))
+              (then (call $proc_exit (i32.const 13))))
+            (i32.store (i32.const 0x1a0) (i32.const 0x120))
+            (i32.store (i32.const 0x1a4) (i32.const 5))
+            (if (i32.ne (call $fd_write (local.get $fd) (i32.const 0x1a0) (i32.const 1) (i32.const 0x1a8)) (i32.const 0))
+              (then (call $proc_exit (i32.const 14))))
+            (drop (call $fd_close (local.get $fd)))
+
+            ;; 3. poll_oneoff with invalid clock_id=99 (relative, flags=0) must return ERRNO_INVAL (28) in event.error.
+            (i64.store (i32.const 0x300) (i64.const 777))
+            (i32.store8 (i32.const 0x308) (i32.const 0)) ;; EVENTTYPE_CLOCK
+            (i32.store (i32.const 0x310) (i32.const 99)) ;; invalid clock_id
+            (i64.store (i32.const 0x318) (i64.const 1000))
+            (i32.store16 (i32.const 0x328) (i32.const 0)) ;; relative (no ABSTIME)
+            (if (i32.ne (call $poll (i32.const 0x300) (i32.const 0x400) (i32.const 1) (i32.const 0x480)) (i32.const 0))
+              (then (call $proc_exit (i32.const 15))))
+            (if (i32.ne (i32.load16_u (i32.const 0x408)) (i32.const 28)) ;; ERRNO_INVAL
+              (then (call $proc_exit (i32.const 16))))
+
+            (call $proc_exit (i32.const 0))
+          )
+        )"#,
+    );
+
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 0,
+        export_name: "_start",
+        payload: &guest,
+        argv: vec!["p1_sec".into()],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[(&dir, false, "/work")],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    let appended = fs::read_to_string(dir.join("append.txt")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(res, Ok(0));
+    assert_eq!(appended, "HEAD_TAIL");
+}
+
+#[test]
+fn component_model_reentrant_dtor_and_resource_type_confusion_rejection() {
+    // Core mod 0: defines memory, exports `dtor` which RE-ENTRANTLY calls `wasi:clocks/monotonic-clock#now`!
+    let dtor_mod = wat_bytes(
+        r#"(module
+          (import "clk" "now" (func $now (result i64)))
+          (memory (export "memory") 1)
+          (func (export "dtor") (param i32)
+            (if (i64.gt_u (call $now) (i64.const 0))
+              (then (i32.store (i32.const 0x20) (local.get 0))))
+          )
+        )"#,
+    );
+    // Core mod 1: exercises re-entrant dtor, then (when `trigger_bad == 1`) tries to drop a stdout handle via guest dtor.
+    let main_mod = |trigger_bad: i32| {
+        wat_bytes(&format!(
+            r#"(module
+              (import "mem" "memory" (memory 1))
+              (import "stdout" "get-stdout" (func $get_stdout (result i32)))
+              (import "res" "new" (func $res_new (param i32) (result i32)))
+              (import "res" "drop" (func $res_drop (param i32)))
+              (func (export "run") (result i32)
+                (local $rh i32)
+                (local $out i32)
+                (local.set $rh (call $res_new (i32.const 99)))
+                (call $res_drop (local.get $rh))
+                (if (i32.ne (i32.load (i32.const 0x20)) (i32.const 99))
+                  (then (return (i32.const 1))))
+                (if (i32.const {trigger_bad})
+                  (then
+                    (local.set $out (call $get_stdout))
+                    ;; Type confusion attempt: pass host output-stream handle to guest resource.drop!
+                    (call $res_drop (local.get $out))
+                  )
+                )
+                (i32.const 0)
+              )
+            )"#
+        ))
+    };
+
+    let build_comp = |trigger_bad: i32| {
+        let mut comp = COMPONENT_PREAMBLE.to_vec();
+        push_sec(&mut comp, 1, &dtor_mod);
+        push_sec(&mut comp, 1, &main_mod(trigger_bad));
+
+        // Types: 0=instance{}, 1=result, 2=func()->result
+        let mut tys = vec![3, 0x42, 0, 0x6a, 0, 0, 0x40, 0, 0, 1];
+        push_sec(&mut comp, 7, &tys);
+        tys.clear();
+
+        // Imports: inst 0 = wasi:clocks/monotonic-clock@0.2.0, inst 1 = wasi:cli/stdout@0.2.0
+        let mut imps = vec![2];
+        for iface in ["wasi:clocks/monotonic-clock@0.2.0", "wasi:cli/stdout@0.2.0"] {
+            imps.push(0x01);
+            push_str_leb(&mut imps, iface);
+            imps.extend_from_slice(&[0x05, 0]);
+        }
+        push_sec(&mut comp, 10, &imps);
+
+        // Component func aliases: func 0 = now, func 1 = get-stdout
+        let mut fa = vec![2, 0x01, 0x00, 0];
+        push_str_leb(&mut fa, "now");
+        fa.extend_from_slice(&[0x01, 0x00, 1]);
+        push_str_leb(&mut fa, "get-stdout");
+        push_sec(&mut comp, 6, &fa);
+
+        // Lower func 0 (now) -> core func 0; lower func 1 (get-stdout) -> core func 1
+        push_sec(&mut comp, 8, &[2, 0x01, 0x00, 0, 0, 0x01, 0x00, 1, 0]);
+
+        // Core instance 0 = { "now" => core func 0 }
+        // Core instance 1 = instantiate mod 0 with { "clk" => ci 0 }
+        let mut ci = vec![2, 0x01, 1];
+        push_str_leb(&mut ci, "now");
+        ci.extend_from_slice(&[0x00, 0]);
+        ci.extend_from_slice(&[0x00, 0, 1]);
+        push_str_leb(&mut ci, "clk");
+        ci.extend_from_slice(&[0x12, 0]);
+        push_sec(&mut comp, 2, &ci);
+
+        // Core alias from ci 1: core func 2 = "dtor"
+        let mut ca = vec![1, 0x00, 0x00, 0x01, 1];
+        push_str_leb(&mut ca, "dtor");
+        push_sec(&mut comp, 6, &ca);
+
+        // Type 3 = resource (rep=i32, dtor=core func 2)
+        push_sec(&mut comp, 7, &[1, 0x3f, 0x7f, 0x01, 2]);
+
+        // Canon resource.new(3) -> core func 3; resource.drop(3) -> core func 4
+        push_sec(&mut comp, 8, &[2, 0x02, 3, 0x03, 3]);
+
+        // Core instance 2 = { "get-stdout" => core func 1 }
+        // Core instance 3 = { "new" => core func 3, "drop" => core func 4 }
+        // Core instance 4 = instantiate mod 1 with { mem=>1, stdout=>2, res=>3 }
+        let mut ci2 = vec![3, 0x01, 1];
+        push_str_leb(&mut ci2, "get-stdout");
+        ci2.extend_from_slice(&[0x00, 1]);
+        ci2.extend_from_slice(&[0x01, 2]);
+        push_str_leb(&mut ci2, "new");
+        ci2.extend_from_slice(&[0x00, 3]);
+        push_str_leb(&mut ci2, "drop");
+        ci2.extend_from_slice(&[0x00, 4]);
+        ci2.extend_from_slice(&[0x00, 1, 3]);
+        for &(n, idx) in &[("mem", 1u8), ("stdout", 2), ("res", 3)] {
+            push_str_leb(&mut ci2, n);
+            ci2.extend_from_slice(&[0x12, idx]);
+        }
+        push_sec(&mut comp, 2, &ci2);
+
+        // Core func 5 = ci 4 :: "run"
+        let mut ca2 = vec![1, 0x00, 0x00, 0x01, 4];
+        push_str_leb(&mut ca2, "run");
+        push_sec(&mut comp, 6, &ca2);
+
+        // Canon lift core func 5 as type 2 -> component func 2
+        push_sec(&mut comp, 8, &[1, 0x00, 0x00, 5, 0, 2]);
+
+        // Export "run" = func 2
+        let mut ex = vec![1, 0x00];
+        push_str_leb(&mut ex, "run");
+        ex.extend_from_slice(&[0x01, 2, 0x00]);
+        push_sec(&mut comp, 11, &ex);
+
+        decode_component(&comp)
+            .expect("decode")
+            .encode_plan()
+            .expect("plan")
+    };
+
+    // 1. Re-entrant guest dtor calling monotonic-clock.now succeeds with zero RefCell conflict!
+    let (ok_res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "run",
+        payload: &build_comp(0),
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert_eq!(ok_res, Ok(0));
+
+    // 2. Dropping a host stdout stream handle through a guest resource.drop MUST fail!
+    let (bad_res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "run",
+        payload: &build_comp(1),
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert!(
+        bad_res.is_err(),
+        "expected resource type mismatch error, got {bad_res:?}"
+    );
+}
+
+#[test]
+fn wasi_preview1_external_review_regressions() {
+    let dir = std::env::temp_dir().join(format!(
+        "sho_wasi_ext_p1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ro = dir.join("ro");
+    let rw = dir.join("rw");
+    fs::create_dir_all(&ro).unwrap();
+    fs::create_dir_all(&rw).unwrap();
+    fs::write(ro.join("data.txt"), b"HELLO_RO").unwrap();
+
+    // 1. Rust File::open-style rights on RO preopen + lstat(".") + abs symlink rejection + DSYNC/RSYNC.
+    let guest = wat_bytes(
+        r#"(module
+          (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_filestat_get" (func $pstat (param i32 i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_symlink" (func $symlink (param i32 i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x100) "data.txt")
+          (data (i32.const 0x110) ".")
+          (data (i32.const 0x120) "/etc/passwd")
+          (data (i32.const 0x140) "abs_sym")
+          (data (i32.const 0x150) "sync.txt")
+          (data (i32.const 0x160) "DURABLE")
+          (func (export "_start")
+            (local $fd i32)
+            ;; fd 3 = /ro (readonly), fd 4 = /rw (writable)
+            ;; 1. Rust File::open passes RIGHT_FD_READ(2) | RIGHT_FD_SYNC(16) | RIGHT_FD_FILESTAT_SET_TIMES(1<<23) on RO preopen!
+            (if (i32.ne (call $open (i32.const 3) (i32.const 1) (i32.const 0x100) (i32.const 8)
+                          (i32.const 0) (i64.const 0x00800012) (i64.const 0) (i32.const 0) (i32.const 0x200)) (i32.const 0))
+              (then (call $exit (i32.const 1))))
+            (local.set $fd (i32.load (i32.const 0x200)))
+            (i32.store (i32.const 0x210) (i32.const 0x300))
+            (i32.store (i32.const 0x214) (i32.const 16))
+            (if (i32.ne (call $read (local.get $fd) (i32.const 0x210) (i32.const 1) (i32.const 0x218)) (i32.const 0))
+              (then (call $exit (i32.const 2))))
+            (if (i32.ne (i32.load (i32.const 0x218)) (i32.const 8))
+              (then (call $exit (i32.const 3))))
+            (drop (call $close (local.get $fd)))
+
+            ;; 2. lstat(".") (lookupflags=0) on preopen root succeeds and returns FILETYPE_DIRECTORY (3).
+            (if (i32.ne (call $pstat (i32.const 3) (i32.const 0) (i32.const 0x110) (i32.const 1) (i32.const 0x340)) (i32.const 0))
+              (then (call $exit (i32.const 4))))
+            (if (i32.ne (i32.load8_u (i32.const 0x350)) (i32.const 3))
+              (then (call $exit (i32.const 5))))
+
+            ;; 3. path_symlink with absolute target MUST fail with ERRNO_NOTCAPABLE (76).
+            (if (i32.ne (call $symlink (i32.const 0x120) (i32.const 11) (i32.const 4) (i32.const 0x140) (i32.const 7)) (i32.const 76))
+              (then (call $exit (i32.const 6))))
+
+            ;; 4. FDFLAGS_RSYNC (8) MUST return ERRNO_NOTSUP (58).
+            (if (i32.ne (call $open (i32.const 4) (i32.const 0) (i32.const 0x150) (i32.const 8)
+                          (i32.const 1) (i64.const 0x3fffffff) (i64.const 0) (i32.const 8) (i32.const 0x200)) (i32.const 58))
+              (then (call $exit (i32.const 7))))
+
+            ;; 5. FDFLAGS_DSYNC (2) opens and flushes write via OP_FS_FSYNC cleanly.
+            (if (i32.ne (call $open (i32.const 4) (i32.const 0) (i32.const 0x150) (i32.const 8)
+                          (i32.const 1) (i64.const 0x3fffffff) (i64.const 0) (i32.const 2) (i32.const 0x200)) (i32.const 0))
+              (then (call $exit (i32.const 8))))
+            (local.set $fd (i32.load (i32.const 0x200)))
+            (i32.store (i32.const 0x210) (i32.const 0x160))
+            (i32.store (i32.const 0x214) (i32.const 7))
+            (if (i32.ne (call $write (local.get $fd) (i32.const 0x210) (i32.const 1) (i32.const 0x218)) (i32.const 0))
+              (then (call $exit (i32.const 9))))
+            (drop (call $close (local.get $fd)))
+            (call $exit (i32.const 0))
+          )
+        )"#,
+    );
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 0,
+        export_name: "_start",
+        payload: &guest,
+        argv: vec!["ext_p1".into()],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[(&ro, true, "/ro"), (&rw, false, "/rw")],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert_eq!(res, Ok(0));
+    assert_eq!(fs::read_to_string(rw.join("sync.txt")).unwrap(), "DURABLE");
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. Reactor module: calling `check` invokes `_initialize` first!
+    let reactor = wat_bytes(
+        r#"(module
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1)
+          (global $inited (mut i32) (i32.const 0))
+          (func (export "_initialize")
+            (global.set $inited (i32.const 1))
+          )
+          (func (export "check")
+            (if (i32.ne (global.get $inited) (i32.const 1))
+              (then (call $exit (i32.const 1))))
+            (call $exit (i32.const 0))
+          )
+        )"#,
+    );
+    let (r_res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 0,
+        export_name: "check",
+        payload: &reactor,
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert_eq!(r_res, Ok(0));
+
+    // 3. WASI 0.1 module whose `(start)` calls `proc_exit(42)` returns Ok(42).
+    let start_mod = wat_bytes(
+        r#"(module
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1)
+          (func $begin (call $exit (i32.const 42)))
+          (start $begin)
+          (func (export "_start"))
+        )"#,
+    );
+    let (s_res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 0,
+        export_name: "_start",
+        payload: &start_mod,
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert_eq!(s_res, Ok(42));
+}
+
+#[test]
+fn component_model_external_review_regressions() {
+    // Tests:
+    // 1. Standard `canon resource.drop` on an imported host `output-stream` type!
+    // 2. `wasi:cli/terminal-stdout#get-terminal-stdout` + `wasi:random/insecure` + `write-zeroes`.
+    // 3. Exporting a non-result `func() -> u32` returning 42 exits Ok(0), not Ok(1).
+    // 4. Misspelled export_name fails instead of falling back to `run`.
+    let mem_mod = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+        )"#,
+    );
+    let main_mod = wat_bytes(
+        r#"(module
+          (import "mem" "memory" (memory 1))
+          (import "stdout" "get-stdout" (func $get_stdout (result i32)))
+          (import "streams" "drop-out" (func $drop_out (param i32)))
+          (import "streams" "write-zeroes" (func $write_zeroes (param i32 i64 i32)))
+          (import "term" "get-terminal-stdout" (func $get_term (param i32)))
+          (import "insec" "get-insecure-random-u64" (func $insec_u64 (result i64)))
+          (func (export "answer") (result i32)
+            (local $out i32)
+            ;; get-terminal-stdout writes None (discriminant 0) at 0x100
+            (i32.store (i32.const 0x100) (i32.const 99))
+            (call $get_term (i32.const 0x100))
+            (if (i32.ne (i32.load8_u (i32.const 0x100)) (i32.const 0))
+              (then (unreachable)))
+            ;; insecure random u64 works
+            (drop (call $insec_u64))
+            ;; get-stdout + write-zeroes(0) + standard `canon resource.drop` on host type!
+            (local.set $out (call $get_stdout))
+            (call $write_zeroes (local.get $out) (i64.const 0) (i32.const 0x120))
+            (if (i32.ne (i32.load8_u (i32.const 0x120)) (i32.const 0))
+              (then (unreachable)))
+            (call $drop_out (local.get $out))
+            (i32.const 42)
+          )
+        )"#,
+    );
+
+    let mut comp = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp, 1, &mem_mod);
+    push_sec(&mut comp, 1, &main_mod);
+
+    // Core instance 0 = instantiate mod 0 (mem_mod)
+    push_sec(&mut comp, 2, &[1, 0x00, 0, 0]);
+
+    // Core memory 0 = ci 0 :: "memory"
+    let mut a0 = vec![1, 0x00, 0x02, 0x01, 0];
+    push_str_leb(&mut a0, "memory");
+    push_sec(&mut comp, 6, &a0);
+
+    // Types: 0=instance{}, 1=func() -> u32 (0x79)
+    push_sec(&mut comp, 7, &[2, 0x42, 0, 0x40, 0x00, 0x00, 0x79]);
+
+    // Imports:
+    //   inst 0: wasi:cli/stdout@0.2.0
+    //   inst 1: wasi:io/streams@0.2.0
+    //   inst 2: wasi:cli/terminal-stdout@0.2.0
+    //   inst 3: wasi:random/insecure@0.2.0
+    let mut imps = vec![4];
+    for iface in [
+        "wasi:cli/stdout@0.2.0",
+        "wasi:io/streams@0.2.0",
+        "wasi:cli/terminal-stdout@0.2.0",
+        "wasi:random/insecure@0.2.0",
+    ] {
+        imps.push(0x01);
+        push_str_leb(&mut imps, iface);
+        imps.extend_from_slice(&[0x05, 0]);
+    }
+    push_sec(&mut comp, 10, &imps);
+
+    // Aliases:
+    //   comp func 0 = inst 0 :: "get-stdout"
+    //   comp func 1 = inst 1 :: "[method]output-stream.write-zeroes"
+    //   comp type 2 = inst 1 :: "output-stream"  <-- standard resource type alias!
+    //   comp func 2 = inst 2 :: "get-terminal-stdout"
+    //   comp func 3 = inst 3 :: "get-insecure-random-u64"
+    let mut a1 = vec![5];
+    a1.extend_from_slice(&[0x01, 0x00, 0]);
+    push_str_leb(&mut a1, "get-stdout");
+    a1.extend_from_slice(&[0x01, 0x00, 1]);
+    push_str_leb(&mut a1, "[method]output-stream.write-zeroes");
+    a1.extend_from_slice(&[0x03, 0x00, 1]);
+    push_str_leb(&mut a1, "output-stream");
+    a1.extend_from_slice(&[0x01, 0x00, 2]);
+    push_str_leb(&mut a1, "get-terminal-stdout");
+    a1.extend_from_slice(&[0x01, 0x00, 3]);
+    push_str_leb(&mut a1, "get-insecure-random-u64");
+    push_sec(&mut comp, 6, &a1);
+
+    // Canons:
+    //   core func 0: lower func 0 (get-stdout)
+    //   core func 1: lower func 1 (write-zeroes) with memory 0
+    //   core func 2: canon resource.drop type 2 (output-stream!)
+    //   core func 3: lower func 2 (get-terminal-stdout) with memory 0
+    //   core func 4: lower func 3 (get-insecure-random-u64)
+    push_sec(
+        &mut comp,
+        8,
+        &[
+            5, 0x01, 0x00, 0, 0, 0x01, 0x00, 1, 1, 0x03, 0, 0x03, 2, 0x01, 0x00, 2, 1, 0x03, 0,
+            0x01, 0x00, 3, 0,
+        ],
+    );
+
+    // Core instances:
+    //   ci 1 = { "get-stdout" => cf 0 }
+    //   ci 2 = { "drop-out" => cf 2, "write-zeroes" => cf 1 }
+    //   ci 3 = { "get-terminal-stdout" => cf 3 }
+    //   ci 4 = { "get-insecure-random-u64" => cf 4 }
+    //   ci 5 = instantiate mod 1
+    let mut cis = vec![5];
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "get-stdout");
+    cis.extend_from_slice(&[0x00, 0]);
+    cis.extend_from_slice(&[0x01, 2]);
+    push_str_leb(&mut cis, "drop-out");
+    cis.extend_from_slice(&[0x00, 2]);
+    push_str_leb(&mut cis, "write-zeroes");
+    cis.extend_from_slice(&[0x00, 1]);
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "get-terminal-stdout");
+    cis.extend_from_slice(&[0x00, 3]);
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "get-insecure-random-u64");
+    cis.extend_from_slice(&[0x00, 4]);
+    cis.extend_from_slice(&[0x00, 1, 5]);
+    for &(n, idx) in &[
+        ("mem", 0u8),
+        ("stdout", 1),
+        ("streams", 2),
+        ("term", 3),
+        ("insec", 4),
+    ] {
+        push_str_leb(&mut cis, n);
+        cis.extend_from_slice(&[0x12, idx]);
+    }
+    push_sec(&mut comp, 2, &cis);
+
+    // Core func 5 = ci 5 :: "answer"
+    let mut a2 = vec![1, 0x00, 0x00, 0x01, 5];
+    push_str_leb(&mut a2, "answer");
+    push_sec(&mut comp, 6, &a2);
+
+    // Canon lift core func 5 as type 1 (func() -> u32) -> comp func 4
+    push_sec(&mut comp, 8, &[1, 0x00, 0x00, 5, 0, 1]);
+
+    // Export "answer" = comp func 4, and "run" = comp func 4
+    let mut exps = vec![2, 0x00];
+    push_str_leb(&mut exps, "answer");
+    exps.extend_from_slice(&[0x01, 4, 0x00, 0x00]);
+    push_str_leb(&mut exps, "run");
+    exps.extend_from_slice(&[0x01, 4, 0x00]);
+    push_sec(&mut comp, 11, &exps);
+
+    let plan = decode_component(&comp)
+        .expect("decode")
+        .encode_plan()
+        .expect("plan");
+
+    // Non-result `answer() -> u32` returning 42 MUST exit Ok(0), not Ok(1)!
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "answer",
+        payload: &plan,
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: true,
+        fuel_budget: None,
+    });
+    assert_eq!(res, Ok(0));
+
+    // Misspelled export_name MUST error instead of silently running `run`!
+    let (bad, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "answre",
+        payload: &plan,
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: true,
+        fuel_budget: None,
+    });
+    assert!(bad.is_err(), "expected missing export error, got {bad:?}");
+}

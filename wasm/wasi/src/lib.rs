@@ -1,0 +1,574 @@
+//! Sandboxed pure-Rust WASI 0.1 (`wasi_snapshot_preview1`) and Component Model
+//! Canonical ABI (`wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random`) guest
+//! runtime component for `shoken` / `shomado`.
+
+pub mod component;
+pub mod core_scan;
+pub mod host;
+pub mod preview1;
+pub mod types;
+
+/// Boot payload mode constants sent over `in_handle` to `wasi_run`.
+pub const BOOT_MODE_PREVIEW1: u8 = 0;
+pub const BOOT_MODE_COMPONENT_PLAN: u8 = 1;
+
+/// Guest ABI entry points and dynamic import trampolines (`wasm32` only).
+#[cfg(target_arch = "wasm32")]
+mod abi {
+    use core::cell::RefCell;
+
+    use crate::component::{
+        COMPONENT_CB_BASE, ComponentRuntime, PlanStep, decode_plan, finish_dispatch_step,
+    };
+    use crate::core_scan::scan_core_module;
+    use crate::host::{
+        CoreVal, ipc_recv_all, ipc_send, module_call, module_compile, module_unload,
+        wasm_ctl_instantiate,
+    };
+    use crate::preview1::{
+        PreopenSpec, Preview1Fn, WasiPreview1Ctx, build_preview1_instantiate_req, read_boot_bytes,
+        read_boot_str, read_boot_u32,
+    };
+    use crate::{BOOT_MODE_COMPONENT_PLAN, BOOT_MODE_PREVIEW1};
+
+    enum ActiveRuntime {
+        None,
+        Preview1(WasiPreview1Ctx),
+        Component(ComponentRuntime),
+    }
+
+    thread_local! {
+        static ACTIVE: RefCell<ActiveRuntime> = const { RefCell::new(ActiveRuntime::None) };
+    }
+
+    fn send_reply(out_handle: u32, status: u8, exit_code: i32, msg: &str) {
+        if out_handle == 0 {
+            return;
+        }
+        let mut out = Vec::with_capacity(5 + msg.len());
+        out.push(status);
+        out.extend_from_slice(&exit_code.to_le_bytes());
+        out.extend_from_slice(msg.as_bytes());
+        let _ = ipc_send(out_handle, &out);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn __sho_wasm_alloc(len: i32) -> i32 {
+        let size = (len as usize).max(1);
+        let Ok(layout) = core::alloc::Layout::from_size_align(size, 8) else {
+            return 0;
+        };
+        // SAFETY: non-zero size with valid 8-byte alignment.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        ptr as i32
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn __sho_wasm_free(ptr: i32, len: i32) {
+        if ptr == 0 {
+            return;
+        }
+        let size = (len as usize).max(1);
+        if let Ok(layout) = core::alloc::Layout::from_size_align(size, 8) {
+            // SAFETY: matches allocation created by `__sho_wasm_alloc`.
+            unsafe { std::alloc::dealloc(ptr as *mut u8, layout) };
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn __sho_wasm_js_import(cb_id: i32, buf_ptr: i32, buf_len: i32) -> i32 {
+        let len = buf_len as usize;
+        if buf_ptr == 0 || len < 8 {
+            return -1;
+        }
+        // SAFETY: `shoken` allocated `[buf_ptr, buf_ptr + len)` via `__sho_wasm_alloc`.
+        let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, len) };
+        let argc = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let retc = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+        if 8 + argc.max(retc) * 16 > len {
+            return -1;
+        }
+
+        let mut args = Vec::with_capacity(argc);
+        for i in 0..argc {
+            let off = 8 + i * 16;
+            let Some(v) = CoreVal::decode_slot(&buf[off..off + 16]) else {
+                return -1;
+            };
+            args.push(v);
+        }
+
+        let id = cb_id as u32;
+        if id < COMPONENT_CB_BASE {
+            let Some(func) = Preview1Fn::from_id(id) else {
+                return -1;
+            };
+            let res = ACTIVE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                match &mut *guard {
+                    ActiveRuntime::Preview1(ctx) => ctx.dispatch(func, &args),
+                    _ => None,
+                }
+            });
+            match res {
+                Some(errno) => {
+                    if retc >= 1 {
+                        CoreVal::I32(i32::from(errno)).encode_slot(&mut buf[8..24]);
+                    }
+                    0
+                }
+                None => 1, // Cleanly aborts guest `_start` on `proc_exit`.
+            }
+        } else {
+            let step = ACTIVE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return Err("re-entrant component runtime borrow".to_owned());
+                };
+                match &mut *guard {
+                    ActiveRuntime::Component(rt) => rt.begin_dispatch_lowered(id, &args),
+                    _ => Err("component runtime unavailable".to_owned()),
+                }
+            });
+            let finished = step.and_then(finish_dispatch_step);
+            match finished {
+                Ok(mut rets) => {
+                    while rets.len() < retc {
+                        rets.push(CoreVal::I32(0));
+                    }
+                    for (i, v) in rets.into_iter().take(retc).enumerate() {
+                        v.encode_slot(&mut buf[8 + i * 16..8 + (i + 1) * 16]);
+                    }
+                    0
+                }
+                Err(msg) => {
+                    ACTIVE.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let ActiveRuntime::Component(rt) = &mut *guard
+                            && rt.exit_code.is_none()
+                        {
+                            rt.trap_error = Some(msg);
+                        }
+                    });
+                    1
+                }
+            }
+        }
+    }
+
+    fn run_preview1(
+        export_name: &str,
+        preopens: &[PreopenSpec],
+        wasm: &[u8],
+    ) -> Result<i32, String> {
+        let meta = scan_core_module(wasm)
+            .ok_or_else(|| "failed to scan WASI 0.1 core module imports/exports".to_owned())?;
+        let req = build_preview1_instantiate_req(&meta)?;
+        let mod_id = module_compile(wasm, true)
+            .map_err(|st| format!("failed to compile WASI 0.1 module (ring status {st})"))?;
+
+        ACTIVE.with(|c| {
+            *c.borrow_mut() = ActiveRuntime::Preview1(WasiPreview1Ctx::new(preopens));
+        });
+
+        let inst_exports = match wasm_ctl_instantiate(mod_id, &req) {
+            Ok(e) => e,
+            Err(cqe) => {
+                let exit_code = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let code = match &*g {
+                        ActiveRuntime::Preview1(ctx) => ctx.exit_code,
+                        _ => None,
+                    };
+                    *g = ActiveRuntime::None;
+                    code
+                });
+                module_unload(mod_id);
+                if let Some(code) = exit_code {
+                    return Ok(code);
+                }
+                return Err(format!(
+                    "failed to instantiate WASI 0.1 module (ring status {}, aux {})",
+                    cqe.status, cqe.aux
+                ));
+            }
+        };
+
+        let mut mem_id = 0u32;
+        let mut entry_slot: Option<u32> = None;
+        let mut init_slot: Option<u32> = None;
+        for (exp_meta, &(kind, id)) in meta.exports.iter().zip(inst_exports.iter()) {
+            if exp_meta.name == "memory" && kind == 1 {
+                mem_id = id;
+            }
+            if exp_meta.name == export_name && kind == 0 {
+                entry_slot = Some(id);
+            }
+            if exp_meta.name == "_initialize" && kind == 0 {
+                init_slot = Some(id);
+            }
+        }
+        let Some(slot) = entry_slot else {
+            ACTIVE.with(|c| *c.borrow_mut() = ActiveRuntime::None);
+            module_unload(mod_id);
+            return Err(format!("WASI 0.1 module missing export `{export_name}`"));
+        };
+
+        ACTIVE.with(|c| {
+            if let ActiveRuntime::Preview1(ctx) = &mut *c.borrow_mut() {
+                ctx.mem_id = mem_id;
+            }
+        });
+
+        // For WASI reactor modules exporting `_initialize`, invoke `_initialize`
+        // once before calling any non-`_start` export.
+        if let Some(init) = init_slot
+            && export_name != "_start"
+            && export_name != "_initialize"
+            && let Err(cqe) = module_call(init, &[])
+        {
+            let exit_code = ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                let code = match &*g {
+                    ActiveRuntime::Preview1(ctx) => ctx.exit_code,
+                    _ => None,
+                };
+                *g = ActiveRuntime::None;
+                code
+            });
+            module_unload(mod_id);
+            if let Some(code) = exit_code {
+                return Ok(code);
+            }
+            return Err(format!(
+                "WASI 0.1 `_initialize` trapped (ring status {}, aux {})",
+                cqe.status, cqe.aux
+            ));
+        }
+
+        let call_res = module_call(slot, &[]);
+        let exit_code = ACTIVE.with(|c| {
+            let mut g = c.borrow_mut();
+            let code = match &*g {
+                ActiveRuntime::Preview1(ctx) => ctx.exit_code,
+                _ => None,
+            };
+            *g = ActiveRuntime::None;
+            code
+        });
+        module_unload(mod_id);
+
+        if let Some(code) = exit_code {
+            return Ok(code);
+        }
+        match call_res {
+            Ok(_) => Ok(0),
+            Err(cqe) => Err(format!(
+                "WASI 0.1 `{export_name}` trapped (ring status {}, aux {})",
+                cqe.status, cqe.aux
+            )),
+        }
+    }
+
+    fn run_component_plan(export_name: &str, plan_bytes: &[u8]) -> Result<i32, String> {
+        let plan = decode_plan(plan_bytes)?;
+        let item_count = plan.item_count();
+        // Install the runtime in `ACTIVE` BEFORE instantiating core modules so
+        // any Core `start` function invoking lowered imports finds an active,
+        // unborrowed runtime.
+        ACTIVE.with(|c| {
+            *c.borrow_mut() = ActiveRuntime::Component(ComponentRuntime::new(plan.clone()))
+        });
+
+        for idx in 0..item_count {
+            let step = ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                match &mut *g {
+                    ActiveRuntime::Component(rt) => rt.step_plan_item(&plan, idx),
+                    _ => Err("component runtime unavailable".to_owned()),
+                }
+            });
+            match step {
+                Ok(PlanStep::Done) => {}
+                Ok(PlanStep::InstantiateCore(prep)) => {
+                    let raw_exports = match wasm_ctl_instantiate(prep.mod_id, &prep.req) {
+                        Ok(exps) => exps,
+                        Err(cqe) => {
+                            let (exit_code, trap_err) = ACTIVE.with(|c| {
+                                let mut g = c.borrow_mut();
+                                let out = match &*g {
+                                    ActiveRuntime::Component(rt) => {
+                                        (rt.exit_code, rt.trap_error.clone())
+                                    }
+                                    _ => (None, None),
+                                };
+                                *g = ActiveRuntime::None;
+                                out
+                            });
+                            if let Some(code) = exit_code {
+                                return Ok(code);
+                            }
+                            if let Some(err) = trap_err {
+                                return Err(err);
+                            }
+                            return Err(format!(
+                                "core module {} instantiate failed ({})",
+                                prep.module_idx, cqe.status
+                            ));
+                        }
+                    };
+                    ACTIVE.with(|c| {
+                        if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                            rt.finish_core_instantiate(&prep.export_names, &raw_exports);
+                        }
+                    });
+                }
+                Err(e) => {
+                    ACTIVE.with(|c| *c.borrow_mut() = ActiveRuntime::None);
+                    return Err(e);
+                }
+            }
+        }
+
+        let (run_slot, post_return_slot, returns_result) = ACTIVE.with(|c| {
+            let g = c.borrow();
+            match &*g {
+                ActiveRuntime::Component(rt) => rt.resolve_run_slots(export_name),
+                _ => Err("component runtime unavailable".to_owned()),
+            }
+        })?;
+
+        let call_res = module_call(run_slot, &[]);
+        if let Some(pr_slot) = post_return_slot
+            && let Ok(ref vals) = call_res
+        {
+            let _ = module_call(pr_slot, vals);
+        }
+
+        let (exit_code, trap_err) = ACTIVE.with(|c| {
+            let mut g = c.borrow_mut();
+            let out = match &*g {
+                ActiveRuntime::Component(rt) => (rt.exit_code, rt.trap_error.clone()),
+                _ => (None, None),
+            };
+            *g = ActiveRuntime::None;
+            out
+        });
+
+        if let Some(code) = exit_code {
+            return Ok(code);
+        }
+        if let Some(err) = trap_err {
+            return Err(err);
+        }
+        match call_res {
+            Ok(vals) => {
+                let code = if returns_result {
+                    match vals.first() {
+                        Some(CoreVal::I32(0)) | None => 0,
+                        Some(CoreVal::I32(_)) => 1,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                Ok(code)
+            }
+            Err(cqe) => Err(format!(
+                "component execution trapped (ring status {}, aux {})",
+                cqe.status, cqe.aux
+            )),
+        }
+    }
+
+    fn ensure_indirect_table() {
+        fn noop() {}
+        let f: fn() = core::hint::black_box(noop);
+        f();
+    }
+
+    /// Main guest entry point executed inside a `shoken` domain.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn wasi_run(in_handle: i32, out_handle: i32) -> i32 {
+        ensure_indirect_table();
+        let in_h = in_handle as u32;
+        let out_h = out_handle as u32;
+        let boot = match ipc_recv_all(in_h) {
+            Ok(b) => b,
+            Err(st) => {
+                send_reply(
+                    out_h,
+                    1,
+                    1,
+                    &format!("failed to receive WASI boot payload ({st})"),
+                );
+                return 1;
+            }
+        };
+        if boot.is_empty() {
+            send_reply(out_h, 1, 1, "empty WASI boot payload");
+            return 1;
+        }
+        let mode = boot[0];
+        let mut pos = 1usize;
+        let Some(export_name) = read_boot_str(&boot, &mut pos) else {
+            send_reply(out_h, 1, 1, "malformed WASI boot export name");
+            return 1;
+        };
+        let Some(preopen_count) = read_boot_u32(&boot, &mut pos) else {
+            send_reply(out_h, 1, 1, "malformed WASI boot preopen count");
+            return 1;
+        };
+        let mut preopens = Vec::with_capacity(preopen_count.min(256) as usize);
+        for _ in 0..preopen_count {
+            let Some(cap_handle) = read_boot_u32(&boot, &mut pos) else {
+                send_reply(out_h, 1, 1, "malformed WASI preopen cap");
+                return 1;
+            };
+            let Some(&ro) = boot.get(pos) else {
+                send_reply(out_h, 1, 1, "malformed WASI preopen readonly flag");
+                return 1;
+            };
+            pos += 1;
+            let Some(guest_path) = read_boot_str(&boot, &mut pos) else {
+                send_reply(out_h, 1, 1, "malformed WASI preopen path");
+                return 1;
+            };
+            preopens.push(PreopenSpec {
+                cap_handle,
+                readonly: ro != 0,
+                guest_path,
+            });
+        }
+        let Some(payload) = read_boot_bytes(&boot, &mut pos) else {
+            send_reply(out_h, 1, 1, "malformed WASI payload bytes");
+            return 1;
+        };
+
+        let result = match mode {
+            BOOT_MODE_PREVIEW1 => run_preview1(&export_name, &preopens, payload),
+            BOOT_MODE_COMPONENT_PLAN => run_component_plan(&export_name, payload),
+            other => Err(format!("unknown WASI boot mode {other}")),
+        };
+        match result {
+            Ok(code) => {
+                send_reply(out_h, 0, code, "");
+                code
+            }
+            Err(msg) => {
+                send_reply(out_h, 1, 1, &msg);
+                1
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::component::{HostResource, ResourceTable, strip_interface_version};
+    use crate::core_scan::scan_core_module;
+    use crate::preview1::Preview1Fn;
+    use crate::types::{
+        ERRNO_BADF, ERRNO_NOENT, ERRNO_NOTCAPABLE, FILETYPE_REGULAR_FILE, linux_errno_to_wasi,
+        stat88_to_wasi_filestat,
+    };
+
+    #[test]
+    fn preview1_fn_roundtrip_all_46_entries() {
+        for id in 1..=46u32 {
+            assert!(Preview1Fn::from_id(id).is_some(), "missing id {id}");
+        }
+        assert!(Preview1Fn::from_id(0).is_none());
+        assert!(Preview1Fn::from_id(47).is_none());
+        assert_eq!(Preview1Fn::from_name("fd_write"), Some(Preview1Fn::FdWrite));
+        assert_eq!(
+            Preview1Fn::from_name("poll_oneoff"),
+            Some(Preview1Fn::PollOneoff)
+        );
+        assert_eq!(
+            Preview1Fn::from_name("sock_accept"),
+            Some(Preview1Fn::SockAccept)
+        );
+    }
+
+    #[test]
+    fn stat88_and_errno_translation() {
+        assert_eq!(linux_errno_to_wasi(2), ERRNO_NOENT);
+        assert_eq!(linux_errno_to_wasi(9), ERRNO_BADF);
+        assert_eq!(
+            crate::types::cqe_to_wasi_errno(crate::host::GuestCqe {
+                user_data: 0,
+                status: crate::host::RING_EPERM,
+                aux: 0
+            }),
+            ERRNO_NOTCAPABLE
+        );
+
+        let mut raw = [0u8; 88];
+        raw[0..8].copy_from_slice(&4096u64.to_le_bytes()); // size
+        raw[8..16].copy_from_slice(&77u64.to_le_bytes()); // ino
+        raw[16..24].copy_from_slice(&99u64.to_le_bytes()); // dev
+        raw[24..28].copy_from_slice(&2u32.to_le_bytes()); // nlink
+        raw[28..32].copy_from_slice(&0o100644u32.to_le_bytes()); // regular file
+        raw[52..60].copy_from_slice(&10i64.to_le_bytes()); // mtime sec
+        raw[60..64].copy_from_slice(&500u32.to_le_bytes()); // mtime nsec
+
+        let st = stat88_to_wasi_filestat(&raw);
+        assert_eq!(u64::from_le_bytes(st[0..8].try_into().unwrap()), 99);
+        assert_eq!(u64::from_le_bytes(st[8..16].try_into().unwrap()), 77);
+        assert_eq!(st[16], FILETYPE_REGULAR_FILE);
+        assert_eq!(u64::from_le_bytes(st[24..32].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(st[32..40].try_into().unwrap()), 4096);
+        assert_eq!(
+            u64::from_le_bytes(st[48..56].try_into().unwrap()),
+            10_000_000_500
+        );
+    }
+
+    #[test]
+    fn resource_table_tracks_borrows_and_prevents_drop_while_borrowed() {
+        let mut tbl = ResourceTable::default();
+        let h = tbl
+            .insert(HostResource::IoError("boom".to_owned()))
+            .expect("insert");
+        assert!(h >= 1);
+        tbl.borrow_enter(h).unwrap();
+        assert!(tbl.drop_handle(h).is_err());
+        tbl.borrow_exit(h);
+        assert!(tbl.drop_handle(h).is_ok());
+        assert!(tbl.drop_handle(h).is_err());
+    }
+
+    #[test]
+    fn strip_interface_version_handles_versioned_and_unversioned() {
+        assert_eq!(
+            strip_interface_version("wasi:cli/stdout@0.2.3"),
+            "wasi:cli/stdout"
+        );
+        assert_eq!(strip_interface_version("wasi:cli/run"), "wasi:cli/run");
+    }
+
+    #[test]
+    fn scan_core_module_reads_imports_and_exports() {
+        // Hand-assembled minimal core module:
+        // import "wasi_snapshot_preview1" "proc_exit" (func (type 0))
+        // export "_start" (func 1)
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x05, 0x01, 0x60, 0x01, 0x7f, 0x00, // type 0: (i32) -> ()
+            0x02, 0x24, 0x01, // import section, 1 import
+            22, b'w', b'a', b's', b'i', b'_', b's', b'n', b'a', b'p', b's', b'h', b'o', b't', b'_',
+            b'p', b'r', b'e', b'v', b'i', b'e', b'w', b'1', // module
+            9, b'p', b'r', b'o', b'c', b'_', b'e', b'x', b'i', b't', // name
+            0x00, 0x00, // func type 0
+            0x07, 0x0a, 0x01, 6, b'_', b's', b't', b'a', b'r', b't', 0x00, 0x01, // export
+        ];
+        let meta = scan_core_module(wasm).expect("scan");
+        assert_eq!(meta.imports.len(), 1);
+        assert_eq!(meta.imports[0].module, "wasi_snapshot_preview1");
+        assert_eq!(meta.imports[0].name, "proc_exit");
+        assert_eq!(meta.exports.len(), 1);
+        assert_eq!(meta.exports[0].name, "_start");
+    }
+}

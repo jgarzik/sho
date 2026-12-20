@@ -4561,3 +4561,424 @@ fn net_send_fast_path_charges_fuel_before_transmitting_bytes() {
         "out-of-fuel OP_NET_SEND leaked {n} bytes onto the wire before trapping"
     );
 }
+
+#[test]
+fn clock_now_ns_monotonic_res_and_io_poll_rights_and_readiness() {
+    use std::os::fd::FromRawFd;
+
+    let mut fds = [-1i32; 2];
+    assert_eq!(
+        unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+                fds.as_mut_ptr(),
+            )
+        },
+        0
+    );
+    let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    let kernel = Kernel::new(2);
+    let op_clk_rt = (OP_CLOCK_NOW as u32) | ((CLOCK_REALTIME_NS as u32) << 16);
+    let op_clk_mono = (OP_CLOCK_NOW as u32) | ((CLOCK_MONOTONIC_NS as u32) << 16);
+    let op_clk_rt_res = (OP_CLOCK_NOW as u32) | ((CLOCK_REALTIME_RES as u32) << 16);
+    let op_clk_mono_res = (OP_CLOCK_NOW as u32) | ((CLOCK_MONOTONIC_RES as u32) << 16);
+    let op_clk_bad = (OP_CLOCK_NOW as u32) | (99u32 << 16);
+    let op_poll_in = (OP_IO_POLL as u32) | ((IO_POLL_IN as u32) << 16);
+    let op_poll_out = (OP_IO_POLL as u32) | ((IO_POLL_OUT as u32) << 16);
+    let op_poll_zero = OP_IO_POLL as u32;
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (func $sub1 (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 42))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (param $ro_sock i32) (result i32)
+            (local $m1 i64)
+            (local $m2 i64)
+            ;; 1. Clocks: realtime ns > 0, monotonic non-decreasing, resolutions > 0, bad flag EINVAL.
+            (if (i32.ne (call $sub1 (i32.const {op_clk_rt}) (i32.const 0) (i32.const 0x300) (i32.const 8)) (i32.const 0))
+              (then (return (i32.const -1))))
+            (if (i64.le_u (i64.load (i32.const 0x300)) (i64.const 1000000000000000000))
+              (then (return (i32.const -2))))
+            (if (i32.ne (call $sub1 (i32.const {op_clk_mono}) (i32.const 0) (i32.const 0x308) (i32.const 8)) (i32.const 0))
+              (then (return (i32.const -3))))
+            (local.set $m1 (i64.load (i32.const 0x308)))
+            (if (i32.ne (call $sub1 (i32.const {op_clk_mono}) (i32.const 0) (i32.const 0x310) (i32.const 8)) (i32.const 0))
+              (then (return (i32.const -4))))
+            (local.set $m2 (i64.load (i32.const 0x310)))
+            (if (i64.lt_u (local.get $m2) (local.get $m1))
+              (then (return (i32.const -5))))
+            (if (i32.ne (call $sub1 (i32.const {op_clk_rt_res}) (i32.const 0) (i32.const 0x318) (i32.const 8)) (i32.const 0))
+              (then (return (i32.const -6))))
+            (if (i64.eq (i64.load (i32.const 0x318)) (i64.const 0))
+              (then (return (i32.const -7))))
+            (if (i32.ne (call $sub1 (i32.const {op_clk_mono_res}) (i32.const 0) (i32.const 0x320) (i32.const 8)) (i32.const 0))
+              (then (return (i32.const -8))))
+            (if (i64.eq (i64.load (i32.const 0x320)) (i64.const 0))
+              (then (return (i32.const -9))))
+            (if (i32.ne (call $sub1 (i32.const {op_clk_bad}) (i32.const 0) (i32.const 0x300) (i32.const 8)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -10))))
+
+            ;; 2. OP_IO_POLL: zero mask -> EINVAL; IO_POLL_OUT on recv-only socket -> EPERM.
+            (if (i32.ne (call $sub1 (i32.const {op_poll_zero}) (local.get $ro_sock) (i32.const 0) (i32.const 0)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -11))))
+            (if (i32.ne (call $sub1 (i32.const {op_poll_out}) (local.get $ro_sock) (i32.const 0) (i32.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -12))))
+
+            ;; 3. OP_IO_POLL(IO_POLL_IN) waits until peer writes a byte, returning IO_POLL_IN in aux.
+            (if (i32.ne (call $sub1 (i32.const {op_poll_in}) (local.get $ro_sock) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -13))))
+            (i32.load (i32.const 0x20c))
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h = spec
+        .caps
+        .insert_socket_fd(guest_fd, libc::AF_UNIX, libc::SOCK_STREAM, Rights::NET_RECV)
+        .unwrap();
+    spec.args = vec![Val::I32(h.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    let byte = *b"x";
+    let n = unsafe {
+        libc::send(
+            peer_fd.as_raw_fd(),
+            byte.as_ptr().cast::<libc::c_void>(),
+            1,
+            0,
+        )
+    };
+    assert_eq!(n, 1);
+    let out = dom.join();
+    assert_eq!(out.result, Ok(vec![Val::I32(IO_POLL_IN as i32)]));
+}
+
+#[test]
+fn fs_truncate_utimens_link_symlink_readlink_and_beneath_confinement() {
+    let dir = std::env::temp_dir().join(format!(
+        "shoken_wasi_fs_ext_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("orig.txt"), b"0123456789").unwrap();
+
+    let kernel = Kernel::new(1);
+    let op_open_rw = (OP_FS_OPENAT as u32) | (((FS_OPEN_READ | FS_OPEN_WRITE) as u32) << 16);
+    let op_trunc = OP_FS_TRUNCATE as u32;
+    let op_utimens = OP_FS_UTIMENS as u32;
+    let op_link = OP_FS_LINK as u32;
+    let op_symlink = OP_FS_SYMLINK as u32;
+    let op_readlink = OP_FS_READLINK as u32;
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (data (i32.const 0x400) "orig.txt")
+          (data (i32.const 0x410) "hard.txt")
+          (data (i32.const 0x420) "sym.txt")
+          (data (i32.const 0x430) "../escape.txt")
+          (func $sub (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (local.get $arg))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (param $rw_dir i32) (param $ro_dir i32) (result i32)
+            (local $f i32)
+            ;; 1. Open orig.txt RW and truncate to 4 bytes.
+            (if (i32.ne (call $sub (i32.const {op_open_rw}) (local.get $rw_dir) (i32.const 0x400) (i32.const 8) (i64.const 0)) (i32.const 0))
+              (then (return (i32.const -1))))
+            (local.set $f (i32.load (i32.const 0x20c)))
+            (if (i32.ne (call $sub (i32.const {op_trunc}) (local.get $f) (i32.const 0) (i32.const 0) (i64.const 4)) (i32.const 0))
+              (then (return (i32.const -2))))
+
+            ;; 2. OP_FS_UTIMENS on open fd: atime=1700000000.123, mtime=1700000001.456.
+            (i64.store (i32.const 0x500) (i64.const 1700000000))
+            (i64.store (i32.const 0x508) (i64.const 123000000))
+            (i64.store (i32.const 0x510) (i64.const 1700000001))
+            (i64.store (i32.const 0x518) (i64.const 456000000))
+            (if (i32.ne (call $sub (i32.const {op_utimens}) (local.get $f) (i32.const 0x500) (i32.const 32) (i64.const 0)) (i32.const 0))
+              (then (return (i32.const -3))))
+
+            ;; 3. OP_FS_LINK orig.txt -> hard.txt (and reject escape ../escape.txt + RO dir).
+            (i32.store (i32.const 0x540) (i32.const 0x400))
+            (i32.store (i32.const 0x544) (i32.const 8))
+            (i32.store (i32.const 0x548) (i32.const 0x410))
+            (i32.store (i32.const 0x54c) (i32.const 8))
+            (if (i32.ne (call $sub (i32.const {op_link}) (local.get $rw_dir) (i32.const 0x540) (i32.const 16) (i64.extend_i32_u (local.get $rw_dir))) (i32.const 0))
+              (then (return (i32.const -4))))
+            (if (i32.ne (call $sub (i32.const {op_link}) (local.get $rw_dir) (i32.const 0x540) (i32.const 16) (i64.extend_i32_u (local.get $ro_dir))) (i32.const {RING_EPERM}))
+              (then (return (i32.const -5))))
+            (i32.store (i32.const 0x548) (i32.const 0x430))
+            (i32.store (i32.const 0x54c) (i32.const 13))
+            (if (i32.eq (call $sub (i32.const {op_link}) (local.get $rw_dir) (i32.const 0x540) (i32.const 16) (i64.extend_i32_u (local.get $rw_dir))) (i32.const 0))
+              (then (return (i32.const -6))))
+
+            ;; 4. OP_FS_SYMLINK orig.txt -> sym.txt + OP_FS_READLINK sym.txt -> "orig.txt" (8 bytes).
+            (i32.store (i32.const 0x550) (i32.const 0x400))
+            (i32.store (i32.const 0x554) (i32.const 8))
+            (i32.store (i32.const 0x558) (i32.const 0x420))
+            (i32.store (i32.const 0x55c) (i32.const 7))
+            (if (i32.ne (call $sub (i32.const {op_symlink}) (local.get $rw_dir) (i32.const 0x550) (i32.const 16) (i64.const 0)) (i32.const 0))
+              (then (return (i32.const -7))))
+            (if (i32.ne (call $sub (i32.const {op_symlink}) (local.get $ro_dir) (i32.const 0x550) (i32.const 16) (i64.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -8))))
+            (i32.store (i32.const 0x560) (i32.const 0x420))
+            (i32.store (i32.const 0x564) (i32.const 7))
+            (i32.store (i32.const 0x568) (i32.const 0x600))
+            (i32.store (i32.const 0x56c) (i32.const 64))
+            (if (i32.ne (call $sub (i32.const {op_readlink}) (local.get $ro_dir) (i32.const 0x560) (i32.const 16) (i64.const 0)) (i32.const 8))
+              (then (return (i32.const -9))))
+            (i32.load8_u (i32.const 0x600))
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h_rw = spec.caps.insert_dir(&dir, Rights::FS_ALL).unwrap().unwrap();
+    let h_ro = spec
+        .caps
+        .insert_dir(&dir, Rights::FS_READ_ONLY)
+        .unwrap()
+        .unwrap();
+    spec.args = vec![Val::I32(h_rw.raw() as i32), Val::I32(h_ro.raw() as i32)];
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(b'o' as i32)]));
+    assert_eq!(std::fs::read(dir.join("orig.txt")).unwrap(), b"0123");
+    assert_eq!(std::fs::read(dir.join("hard.txt")).unwrap(), b"0123");
+    assert_eq!(
+        std::fs::read_link(dir.join("sym.txt")).unwrap(),
+        std::path::PathBuf::from("orig.txt")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ring_fs_utimens_and_link_reject_symlink_escape_and_ro_escalation() {
+    let base = std::env::temp_dir().join(format!(
+        "sho_utimens_link_sec_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sandbox = base.join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let secret = base.join("secret.txt");
+    std::fs::write(&secret, b"OUTSIDE").unwrap();
+    std::fs::write(sandbox.join("inside.txt"), b"INSIDE").unwrap();
+    std::os::unix::fs::symlink("../secret.txt", sandbox.join("esc")).unwrap();
+    std::os::unix::fs::symlink("inside.txt", sandbox.join("in_link")).unwrap();
+
+    let kernel = Kernel::new(1);
+    let op_utimens_follow = OP_FS_UTIMENS as u32;
+    let op_link_follow = (OP_FS_LINK as u32) | ((FS_LINK_FOLLOW as u32) << 16);
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (data (i32.const 0x400) "in_link")
+          (data (i32.const 0x410) "esc")
+          (data (i32.const 0x420) "hard_in.txt")
+          (data (i32.const 0x430) "stolen.txt")
+          (data (i32.const 0x440) "inside.txt")
+          (data (i32.const 0x450) "ro_esc.txt")
+          (func $sub (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (local.get $arg))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (param $rw_dir i32) (param $ro_dir i32) (result i32)
+            ;; 1. OP_FS_UTIMENS follow on in-sandbox symlink `in_link` succeeds.
+            (i64.store (i32.const 0x500) (i64.const 1700000100))
+            (i64.store (i32.const 0x508) (i64.const 0))
+            (i64.store (i32.const 0x510) (i64.const 1700000200))
+            (i64.store (i32.const 0x518) (i64.const 0))
+            (memory.copy (i32.const 0x520) (i32.const 0x400) (i32.const 7))
+            (if (i32.ne (call $sub (i32.const {op_utimens_follow}) (local.get $rw_dir) (i32.const 0x500) (i32.const 39) (i64.const 0)) (i32.const 0))
+              (then (return (i32.const -1))))
+
+            ;; 2. OP_FS_UTIMENS follow on escaping symlink `esc` MUST FAIL.
+            (memory.copy (i32.const 0x520) (i32.const 0x410) (i32.const 3))
+            (if (i32.eq (call $sub (i32.const {op_utimens_follow}) (local.get $rw_dir) (i32.const 0x500) (i32.const 35) (i64.const 0)) (i32.const 0))
+              (then (return (i32.const -2))))
+
+            ;; 3. OP_FS_LINK follow on in-sandbox symlink `in_link` -> `hard_in.txt` succeeds.
+            (i32.store (i32.const 0x600) (i32.const 0x400))
+            (i32.store (i32.const 0x604) (i32.const 7))
+            (i32.store (i32.const 0x608) (i32.const 0x420))
+            (i32.store (i32.const 0x60c) (i32.const 11))
+            (if (i32.ne (call $sub (i32.const {op_link_follow}) (local.get $rw_dir) (i32.const 0x600) (i32.const 16) (i64.extend_i32_u (local.get $rw_dir))) (i32.const 0))
+              (then (return (i32.const -3))))
+
+            ;; 4. OP_FS_LINK follow on escaping symlink `esc` -> `stolen.txt` MUST FAIL.
+            (i32.store (i32.const 0x600) (i32.const 0x410))
+            (i32.store (i32.const 0x604) (i32.const 3))
+            (i32.store (i32.const 0x608) (i32.const 0x430))
+            (i32.store (i32.const 0x60c) (i32.const 10))
+            (if (i32.eq (call $sub (i32.const {op_link_follow}) (local.get $rw_dir) (i32.const 0x600) (i32.const 16) (i64.extend_i32_u (local.get $rw_dir))) (i32.const 0))
+              (then (return (i32.const -4))))
+
+            ;; 5. OP_FS_LINK from RO dir to RW dir MUST return RING_EPERM (anti-escalation).
+            (i32.store (i32.const 0x600) (i32.const 0x440))
+            (i32.store (i32.const 0x604) (i32.const 10))
+            (i32.store (i32.const 0x608) (i32.const 0x450))
+            (i32.store (i32.const 0x60c) (i32.const 10))
+            (if (i32.ne (call $sub (i32.const {op_link_follow}) (local.get $ro_dir) (i32.const 0x600) (i32.const 16) (i64.extend_i32_u (local.get $rw_dir))) (i32.const {RING_EPERM}))
+              (then (return (i32.const -5))))
+
+            ;; 6. OP_FS_LINK with high bits set in sqe.arg MUST return RING_EINVAL.
+            (if (i32.ne (call $sub (i32.const {op_link_follow}) (local.get $rw_dir) (i32.const 0x600) (i32.const 16)
+                          (i64.or (i64.const 0x100000000) (i64.extend_i32_u (local.get $rw_dir)))) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -6))))
+
+            (i32.const 1)
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h_rw = spec
+        .caps
+        .insert_dir(&sandbox, Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let h_ro = spec
+        .caps
+        .insert_dir(&sandbox, Rights::FS_READ_ONLY)
+        .unwrap()
+        .unwrap();
+    spec.args = vec![Val::I32(h_rw.raw() as i32), Val::I32(h_ro.raw() as i32)];
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+    assert!(sandbox.join("hard_in.txt").exists());
+    assert!(!sandbox.join("stolen.txt").exists());
+    assert!(!sandbox.join("ro_esc.txt").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ring_fs_stat_dot_nofollow_leaf_only_and_abs_symlink_rejected() {
+    let base = std::env::temp_dir().join(format!(
+        "sho_fs_ext_rev_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sandbox = base.join("sandbox");
+    let real_dir = sandbox.join("releases/42");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::write(real_dir.join("app.conf"), b"CONF_OK").unwrap();
+    std::fs::write(base.join("secret.txt"), b"OUTSIDE").unwrap();
+    std::os::unix::fs::symlink("releases/42", sandbox.join("current")).unwrap();
+    std::os::unix::fs::symlink("releases/42/app.conf", sandbox.join("leaf_sym")).unwrap();
+    std::os::unix::fs::symlink("..", sandbox.join("esc_dir")).unwrap();
+
+    let kernel = Kernel::new(1);
+    let op_stat_nf = (OP_FS_STAT as u32) | ((FS_STAT_NOFOLLOW as u32) << 16);
+    let op_open_nf = (OP_FS_OPENAT as u32) | (((FS_OPEN_READ | FS_OPEN_NOFOLLOW) as u32) << 16);
+    let op_symlink = OP_FS_SYMLINK as u32;
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (data (i32.const 0x400) ".")
+          (data (i32.const 0x410) "current/app.conf")
+          (data (i32.const 0x430) "leaf_sym")
+          (data (i32.const 0x440) "esc_dir/secret.txt")
+          (data (i32.const 0x460) "/etc/passwd")
+          (data (i32.const 0x480) "bad_link")
+          (func $sub (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (param $dir i32) (result i32)
+            ;; 1. OP_FS_STAT(FS_STAT_NOFOLLOW) on "." succeeds.
+            (i32.store (i32.const 0x500) (i32.const 0x400))
+            (i32.store (i32.const 0x504) (i32.const 1))
+            (i32.store (i32.const 0x508) (i32.const 0x600))
+            (i32.store (i32.const 0x50c) (i32.const 88))
+            (if (i32.ne (call $sub (i32.const {op_stat_nf}) (local.get $dir) (i32.const 0x500) (i32.const 16)) (i32.const 0))
+              (then (return (i32.const -1))))
+
+            ;; 2. OP_FS_OPENAT(FS_OPEN_NOFOLLOW) through in-sandbox parent symlink `current/app.conf` succeeds.
+            (if (i32.ne (call $sub (i32.const {op_open_nf}) (local.get $dir) (i32.const 0x410) (i32.const 16)) (i32.const 0))
+              (then (return (i32.const -2))))
+
+            ;; 3. OP_FS_OPENAT(FS_OPEN_NOFOLLOW) on symlink leaf `leaf_sym` MUST fail (ELOOP=40 in aux).
+            (if (i32.eq (call $sub (i32.const {op_open_nf}) (local.get $dir) (i32.const 0x430) (i32.const 8)) (i32.const 0))
+              (then (return (i32.const -3))))
+            (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 40))
+              (then (return (i32.const -4))))
+
+            ;; 4. OP_FS_OPENAT(FS_OPEN_NOFOLLOW) through escaping parent symlink `esc_dir/secret.txt` MUST fail (EXDEV=18).
+            (if (i32.eq (call $sub (i32.const {op_open_nf}) (local.get $dir) (i32.const 0x440) (i32.const 18)) (i32.const 0))
+              (then (return (i32.const -5))))
+            (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 18))
+              (then (return (i32.const -6))))
+
+            ;; 5. OP_FS_SYMLINK with absolute target `/etc/passwd` under confined dir MUST return RING_EPERM.
+            (i32.store (i32.const 0x520) (i32.const 0x460))
+            (i32.store (i32.const 0x524) (i32.const 11))
+            (i32.store (i32.const 0x528) (i32.const 0x480))
+            (i32.store (i32.const 0x52c) (i32.const 8))
+            (if (i32.ne (call $sub (i32.const {op_symlink}) (local.get $dir) (i32.const 0x520) (i32.const 16)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -7))))
+
+            (i32.const 1)
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h = spec
+        .caps
+        .insert_dir(&sandbox, Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    spec.args = vec![Val::I32(h.raw() as i32)];
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+    assert!(!sandbox.join("bad_link").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
