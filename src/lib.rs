@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 pub mod aot;
 pub mod binary;
 pub mod cache;
+pub mod component;
 pub mod types;
 pub mod validate;
 

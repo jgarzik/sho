@@ -1,0 +1,2164 @@
+//! Pure-Rust WebAssembly Component Model binary decoder, structural validator,
+//! and compact execution-plan encoder.
+//!
+//! Implements the Component Model MVP binary format (`\0asm\x0d\x00\x01\x00`),
+//! decoding all standard sections (custom, core module, core instance, core
+//! type, nested component, component instance, alias, component type, canonical
+//! lift/lower/resource ops, start, import, export) with strict DoS limits and
+//! explicit rejection of unknown or unimplemented post-MVP opcodes.
+
+use std::fmt;
+
+use crate::binary;
+
+/// Component Model binary preamble: `\0asm`, version `0x000d` (13), layer `0x0001` (1).
+pub const COMPONENT_PREAMBLE: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+/// Magic prefix for the compact validated execution plan passed to `shomado-wasi`.
+pub const PLAN_MAGIC: [u8; 4] = *b"SHCP";
+/// Plan binary format version.
+pub const PLAN_VERSION: u32 = 1;
+
+/// Returns `true` when `bytes` begins with the WebAssembly Component Model preamble.
+#[inline]
+pub fn is_component_binary(bytes: &[u8]) -> bool {
+    bytes.len() >= COMPONENT_PREAMBLE.len() && bytes[..8] == COMPONENT_PREAMBLE
+}
+
+/// Returns `true` when `bytes` is a Core WebAssembly module importing from
+/// `"wasi_snapshot_preview1"`.
+pub fn is_core_wasi_preview1(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || bytes[..8] != [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00] {
+        return false;
+    }
+    let Ok(m) = binary::decode_module(bytes) else {
+        return false;
+    };
+    m.imports
+        .iter()
+        .any(|imp| imp.module == "wasi_snapshot_preview1")
+}
+
+/// Configurable DoS limits enforced while decoding a Component Model binary.
+#[derive(Clone, Copy, Debug)]
+pub struct ComponentLimits {
+    pub max_bytes: usize,
+    pub max_nesting_depth: usize,
+    pub max_sections: usize,
+    pub max_core_modules: usize,
+    pub max_core_instances: usize,
+    pub max_core_types: usize,
+    pub max_components: usize,
+    pub max_instances: usize,
+    pub max_types: usize,
+    pub max_aliases: usize,
+    pub max_canons: usize,
+    pub max_imports: usize,
+    pub max_exports: usize,
+    pub max_vec_len: usize,
+    pub max_name_bytes: usize,
+}
+
+impl Default for ComponentLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            max_nesting_depth: 16,
+            max_sections: 4_096,
+            max_core_modules: 256,
+            max_core_instances: 2_048,
+            max_core_types: 4_096,
+            max_components: 128,
+            max_instances: 2_048,
+            max_types: 8_192,
+            max_aliases: 8_192,
+            max_canons: 8_192,
+            max_imports: 2_048,
+            max_exports: 2_048,
+            max_vec_len: 16_384,
+            max_name_bytes: 4_096,
+        }
+    }
+}
+
+/// Error returned while decoding or validating a Component Model binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentError {
+    BadPreamble,
+    UnexpectedEof,
+    InvalidLeb128,
+    InvalidUtf8,
+    TrailingBytes { section_id: u8, remaining: usize },
+    Malformed(String),
+    LimitExceeded(&'static str),
+    UnsupportedFeature(String),
+    InvalidCoreModule(String),
+    InvalidIndex { kind: &'static str, index: u32 },
+}
+
+impl fmt::Display for ComponentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadPreamble => write!(f, "invalid WebAssembly component binary preamble"),
+            Self::UnexpectedEof => write!(f, "unexpected end of component binary"),
+            Self::InvalidLeb128 => write!(f, "invalid LEB128 integer in component binary"),
+            Self::InvalidUtf8 => write!(f, "invalid UTF-8 string in component binary"),
+            Self::TrailingBytes {
+                section_id,
+                remaining,
+            } => write!(
+                f,
+                "trailing {remaining} byte(s) in component section {section_id}"
+            ),
+            Self::Malformed(msg) => write!(f, "malformed component binary: {msg}"),
+            Self::LimitExceeded(what) => write!(f, "component decode limit exceeded: {what}"),
+            Self::UnsupportedFeature(feat) => {
+                write!(f, "unsupported Component Model feature: {feat}")
+            }
+            Self::InvalidCoreModule(msg) => {
+                write!(f, "invalid embedded core module in component: {msg}")
+            }
+            Self::InvalidIndex { kind, index } => {
+                write!(f, "out-of-bounds component {kind} index {index}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ComponentError {}
+
+// ---------------------------------------------------------------------------
+// Component Model AST
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CoreSort {
+    Func = 0x00,
+    Table = 0x01,
+    Memory = 0x02,
+    Global = 0x03,
+    Type = 0x10,
+    Module = 0x11,
+    Instance = 0x12,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort {
+    Core(CoreSort),
+    Func,
+    Value,
+    Type,
+    Component,
+    Instance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PrimValType {
+    Bool = 0x7f,
+    S8 = 0x7e,
+    U8 = 0x7d,
+    S16 = 0x7c,
+    U16 = 0x7b,
+    S32 = 0x7a,
+    U32 = 0x79,
+    S64 = 0x78,
+    U64 = 0x77,
+    F32 = 0x76,
+    F64 = 0x75,
+    Char = 0x74,
+    String = 0x73,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentValType {
+    Primitive(PrimValType),
+    Defined(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefinedType {
+    Primitive(PrimValType),
+    Record(Vec<(String, ComponentValType)>),
+    Variant(Vec<(String, Option<ComponentValType>)>),
+    List(ComponentValType),
+    Tuple(Vec<ComponentValType>),
+    Flags(Vec<String>),
+    Enum(Vec<String>),
+    Option(ComponentValType),
+    Result {
+        ok: Option<ComponentValType>,
+        err: Option<ComponentValType>,
+    },
+    Own(u32),
+    Borrow(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentFuncType {
+    pub params: Vec<(String, ComponentValType)>,
+    pub result: Option<ComponentValType>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeBound {
+    Eq(u32),
+    SubResource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternDesc {
+    CoreModule(u32),
+    Func(u32),
+    Value(ComponentValType),
+    Type(TypeBound),
+    Component(u32),
+    Instance(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstanceDecl {
+    CoreType(CoreType),
+    Type(ComponentType),
+    Alias(Alias),
+    Export { name: String, desc: ExternDesc },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentDecl {
+    CoreType(CoreType),
+    Type(ComponentType),
+    Alias(Alias),
+    Import { name: String, desc: ExternDesc },
+    Export { name: String, desc: ExternDesc },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentType {
+    Defined(DefinedType),
+    Func(ComponentFuncType),
+    Component(Vec<ComponentDecl>),
+    Instance(Vec<InstanceDecl>),
+    Resource { rep: u8, dtor: Option<u32> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreType {
+    Func {
+        params: Vec<u8>,
+        results: Vec<u8>,
+    },
+    Module {
+        imports: Vec<(String, String)>,
+        exports: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreInstance {
+    Instantiate {
+        module_idx: u32,
+        args: Vec<(String, u32)>,
+    },
+    FromExports(Vec<(String, CoreSort, u32)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentInstance {
+    Instantiate {
+        component_idx: u32,
+        args: Vec<(String, Sort, u32)>,
+    },
+    FromExports(Vec<(String, Sort, u32)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AliasTarget {
+    Export { instance_idx: u32, name: String },
+    CoreExport { instance_idx: u32, name: String },
+    Outer { count: u32, index: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alias {
+    pub sort: Sort,
+    pub target: AliasTarget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringEncoding {
+    Utf8,
+    Utf16,
+    Latin1Utf16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanonOpt {
+    Encoding(StringEncoding),
+    Memory(u32),
+    Realloc(u32),
+    PostReturn(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Canon {
+    Lift {
+        core_func_idx: u32,
+        opts: Vec<CanonOpt>,
+        type_idx: u32,
+    },
+    Lower {
+        func_idx: u32,
+        opts: Vec<CanonOpt>,
+    },
+    ResourceNew {
+        type_idx: u32,
+    },
+    ResourceDrop {
+        type_idx: u32,
+    },
+    ResourceRep {
+        type_idx: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentImport {
+    pub name: String,
+    pub desc: ExternDesc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentExport {
+    pub name: String,
+    pub sort: Sort,
+    pub idx: u32,
+    pub desc: Option<ExternDesc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentStart {
+    pub func_idx: u32,
+    pub args: Vec<u32>,
+    pub results: u32,
+}
+
+/// Ordered declaration step preserving section interleaving order for instantiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentItem {
+    CoreModule(u32),
+    CoreInstance(u32),
+    CoreType(u32),
+    NestedComponent(u32),
+    Instance(u32),
+    Alias(u32),
+    Type(u32),
+    Canon(u32),
+    Start,
+    Import(u32),
+    Export(u32),
+}
+
+/// Decoded and structurally validated WebAssembly Component Model module.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Component {
+    pub core_modules: Vec<Vec<u8>>,
+    pub core_instances: Vec<CoreInstance>,
+    pub core_types: Vec<CoreType>,
+    pub components: Vec<Component>,
+    pub instances: Vec<ComponentInstance>,
+    pub aliases: Vec<Alias>,
+    pub types: Vec<ComponentType>,
+    pub canons: Vec<Canon>,
+    pub start: Option<ComponentStart>,
+    pub imports: Vec<ComponentImport>,
+    pub exports: Vec<ComponentExport>,
+    pub items: Vec<ComponentItem>,
+}
+
+/// Decodes and validates a Component Model binary using default [`ComponentLimits`].
+pub fn decode_component(bytes: &[u8]) -> Result<Component, ComponentError> {
+    decode_component_with_limits(bytes, ComponentLimits::default())
+}
+
+/// Decodes and validates a Component Model binary enforcing `limits`.
+pub fn decode_component_with_limits(
+    bytes: &[u8],
+    limits: ComponentLimits,
+) -> Result<Component, ComponentError> {
+    decode_component_inner(bytes, limits, 0)
+}
+
+fn decode_component_inner(
+    bytes: &[u8],
+    limits: ComponentLimits,
+    depth: usize,
+) -> Result<Component, ComponentError> {
+    if depth > limits.max_nesting_depth {
+        return Err(ComponentError::LimitExceeded("component nesting depth"));
+    }
+    if bytes.len() > limits.max_bytes {
+        return Err(ComponentError::LimitExceeded("component binary size"));
+    }
+    if !is_component_binary(bytes) {
+        return Err(ComponentError::BadPreamble);
+    }
+
+    let mut r = Reader::new(&bytes[8..], limits);
+    let mut comp = Component::default();
+    let mut section_count = 0usize;
+
+    while !r.is_eof() {
+        section_count += 1;
+        if section_count > limits.max_sections {
+            return Err(ComponentError::LimitExceeded("component sections"));
+        }
+        let sec_id = r.read_u8()?;
+        let sec_len = r.read_u32()? as usize;
+        let payload = r.read_slice(sec_len)?;
+        let mut sr = Reader::new(payload, limits);
+
+        match sec_id {
+            0 => {
+                // Custom section: validate UTF-8 name, ignore payload.
+                let _name = sr.read_name()?;
+                continue;
+            }
+            1 => {
+                // Core module section: full payload is one Core WebAssembly binary.
+                if comp.core_modules.len() >= limits.max_core_modules {
+                    return Err(ComponentError::LimitExceeded("core modules"));
+                }
+                binary::decode_module(payload)
+                    .map_err(|e| ComponentError::InvalidCoreModule(e.to_string()))?;
+                let idx = comp.core_modules.len() as u32;
+                comp.core_modules.push(payload.to_vec());
+                comp.items.push(ComponentItem::CoreModule(idx));
+                continue;
+            }
+            2 => {
+                let count = sr.read_vec_len()?;
+                for _ in 0..count {
+                    if comp.core_instances.len() >= limits.max_core_instances {
+                        return Err(ComponentError::LimitExceeded("core instances"));
+                    }
+                    let inst = sr.read_core_instance()?;
+                    let idx = comp.core_instances.len() as u32;
+                    comp.core_instances.push(inst);
+                    comp.items.push(ComponentItem::CoreInstance(idx));
+                }
+            }
+            3 => {
+                let count = sr.read_vec_len()?;
+                for _ in 0..count {
+                    if comp.core_types.len() >= limits.max_core_types {
+                        return Err(ComponentError::LimitExceeded("core types"));
+                    }
+                    let ty = sr.read_core_type()?;
+                    let idx = comp.core_types.len() as u32;
+                    comp.core_types.push(ty);
+                    comp.items.push(ComponentItem::CoreType(idx));
+                }
+            }
+            4 => {
+                if comp.components.len() >= limits.max_components {
+                    return Err(ComponentError::LimitExceeded("nested components"));
+                }
+                let nested = decode_component_inner(payload, limits, depth + 1)?;
+                let idx = comp.components.len() as u32;
+                comp.components.push(nested);
+                comp.items.push(ComponentItem::NestedComponent(idx));
+                continue;
+            }
+            5 => {
+                let count = sr.read_vec_len()?;
+                for _ in 0..count {
+                    if comp.instances.len() >= limits.max_instances {
+                        return Err(ComponentError::LimitExceeded("component instances"));
+                    }
+                    let inst = sr.read_component_instance()?;
+                    let idx = comp.instances.len() as u32;
+                    comp.instances.push(inst);
+                    comp.items.push(ComponentItem::Instance(idx));
+                }
+            }
+            6 => {
+                let count = sr.read_vec_len()?;
+                for _ in 0..count {
+                    if comp.aliases.len() >= limits.max_aliases {
+                        return Err(ComponentError::LimitExceeded("aliases"));
+                    }
+                    let alias = sr.read_alias()?;
+                    let idx = comp.aliases.len() as u32;
+                    comp.aliases.push(alias);
+                    comp.items.push(ComponentItem::Alias(idx));
+                }
+            }
+            7 => {
+                let count = sr.read_vec_len()?;
+                for _ in 0..count {
+                    if comp.types.len() >= limits.max_types {
+                        return Err(ComponentError::LimitExceeded("component types"));
+                    }
+                    let ty = sr.read_component_type()?;
+                    let idx = comp.types.len() as u32;
+                    comp.types.push(ty);
+                    comp.items.push(ComponentItem::Type(idx));
+                }
+            }
+            8 => {
+                let count = sr.read_vec_len()?;
+                for _ in 0..count {
+                    if comp.canons.len() >= limits.max_canons {
+                        return Err(ComponentError::LimitExceeded("canonical definitions"));
+                    }
+                    let canon = sr.read_canon()?;
+                    let idx = comp.canons.len() as u32;
+                    comp.canons.push(canon);
+                    comp.items.push(ComponentItem::Canon(idx));
+                }
+            }
+            9 => {
+                if comp.start.is_some() {
+                    return Err(ComponentError::Malformed(
+                        "duplicate component start section".to_owned(),
+                    ));
+                }
+                let func_idx = sr.read_u32()?;
+                let n_args = sr.read_vec_len()?;
+                let mut args = Vec::with_capacity(n_args);
+                for _ in 0..n_args {
+                    args.push(sr.read_u32()?);
+                }
+                let results = sr.read_u32()?;
+                comp.start = Some(ComponentStart {
+                    func_idx,
+                    args,
+                    results,
+                });
+                comp.items.push(ComponentItem::Start);
+            }
+            10 => {
+                let count = sr.read_vec_len()?;
+                for _ in 0..count {
+                    if comp.imports.len() >= limits.max_imports {
+                        return Err(ComponentError::LimitExceeded("component imports"));
+                    }
+                    let imp = sr.read_import()?;
+                    let idx = comp.imports.len() as u32;
+                    comp.imports.push(imp);
+                    comp.items.push(ComponentItem::Import(idx));
+                }
+            }
+            11 => {
+                let count = sr.read_vec_len()?;
+                for _ in 0..count {
+                    if comp.exports.len() >= limits.max_exports {
+                        return Err(ComponentError::LimitExceeded("component exports"));
+                    }
+                    let exp = sr.read_export()?;
+                    let idx = comp.exports.len() as u32;
+                    comp.exports.push(exp);
+                    comp.items.push(ComponentItem::Export(idx));
+                }
+            }
+            12 => {
+                return Err(ComponentError::UnsupportedFeature(
+                    "component value section (section 12)".to_owned(),
+                ));
+            }
+            other => {
+                return Err(ComponentError::UnsupportedFeature(format!(
+                    "unknown component section id {other}"
+                )));
+            }
+        }
+
+        if !sr.is_eof() {
+            return Err(ComponentError::TrailingBytes {
+                section_id: sec_id,
+                remaining: sr.remaining(),
+            });
+        }
+    }
+
+    validate_component_indices(&comp)?;
+    Ok(comp)
+}
+
+// ---------------------------------------------------------------------------
+// Structural index-space validation
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct IndexSpaces {
+    core_modules: u32,
+    core_instances: u32,
+    core_funcs: u32,
+    core_tables: u32,
+    core_memories: u32,
+    core_globals: u32,
+    core_types: u32,
+    components: u32,
+    instances: u32,
+    funcs: u32,
+    values: u32,
+    types: u32,
+}
+
+impl IndexSpaces {
+    fn check_sort(&self, sort: Sort, idx: u32) -> Result<(), ComponentError> {
+        let (kind, limit) = match sort {
+            Sort::Core(CoreSort::Func) => ("core func", self.core_funcs),
+            Sort::Core(CoreSort::Table) => ("core table", self.core_tables),
+            Sort::Core(CoreSort::Memory) => ("core memory", self.core_memories),
+            Sort::Core(CoreSort::Global) => ("core global", self.core_globals),
+            Sort::Core(CoreSort::Type) => ("core type", self.core_types),
+            Sort::Core(CoreSort::Module) => ("core module", self.core_modules),
+            Sort::Core(CoreSort::Instance) => ("core instance", self.core_instances),
+            Sort::Func => ("func", self.funcs),
+            Sort::Value => ("value", self.values),
+            Sort::Type => ("type", self.types),
+            Sort::Component => ("component", self.components),
+            Sort::Instance => ("instance", self.instances),
+        };
+        if idx >= limit {
+            Err(ComponentError::InvalidIndex { kind, index: idx })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn bump_sort(&mut self, sort: Sort) {
+        match sort {
+            Sort::Core(CoreSort::Func) => self.core_funcs += 1,
+            Sort::Core(CoreSort::Table) => self.core_tables += 1,
+            Sort::Core(CoreSort::Memory) => self.core_memories += 1,
+            Sort::Core(CoreSort::Global) => self.core_globals += 1,
+            Sort::Core(CoreSort::Type) => self.core_types += 1,
+            Sort::Core(CoreSort::Module) => self.core_modules += 1,
+            Sort::Core(CoreSort::Instance) => self.core_instances += 1,
+            Sort::Func => self.funcs += 1,
+            Sort::Value => self.values += 1,
+            Sort::Type => self.types += 1,
+            Sort::Component => self.components += 1,
+            Sort::Instance => self.instances += 1,
+        }
+    }
+
+    fn check_valtype(&self, vt: ComponentValType) -> Result<(), ComponentError> {
+        if let ComponentValType::Defined(idx) = vt
+            && idx >= self.types
+        {
+            return Err(ComponentError::InvalidIndex {
+                kind: "type",
+                index: idx,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_desc(&self, desc: &ExternDesc) -> Result<(), ComponentError> {
+        match *desc {
+            ExternDesc::CoreModule(i) => self.check_sort(Sort::Core(CoreSort::Type), i),
+            ExternDesc::Func(i) | ExternDesc::Component(i) | ExternDesc::Instance(i) => {
+                self.check_sort(Sort::Type, i)
+            }
+            ExternDesc::Value(vt) => self.check_valtype(vt),
+            ExternDesc::Type(TypeBound::Eq(i)) => self.check_sort(Sort::Type, i),
+            ExternDesc::Type(TypeBound::SubResource) => Ok(()),
+        }
+    }
+}
+
+fn validate_component_indices(comp: &Component) -> Result<(), ComponentError> {
+    let mut sp = IndexSpaces::default();
+    for item in &comp.items {
+        match *item {
+            ComponentItem::CoreModule(_) => sp.core_modules += 1,
+            ComponentItem::CoreType(_) => sp.core_types += 1,
+            ComponentItem::NestedComponent(_) => sp.components += 1,
+            ComponentItem::CoreInstance(idx) => {
+                match &comp.core_instances[idx as usize] {
+                    CoreInstance::Instantiate { module_idx, args } => {
+                        sp.check_sort(Sort::Core(CoreSort::Module), *module_idx)?;
+                        for (_, inst_idx) in args {
+                            sp.check_sort(Sort::Core(CoreSort::Instance), *inst_idx)?;
+                        }
+                    }
+                    CoreInstance::FromExports(exps) => {
+                        for (_, csort, item_idx) in exps {
+                            sp.check_sort(Sort::Core(*csort), *item_idx)?;
+                        }
+                    }
+                }
+                sp.core_instances += 1;
+            }
+            ComponentItem::Instance(idx) => {
+                match &comp.instances[idx as usize] {
+                    ComponentInstance::Instantiate {
+                        component_idx,
+                        args,
+                    } => {
+                        sp.check_sort(Sort::Component, *component_idx)?;
+                        for (_, sort, item_idx) in args {
+                            sp.check_sort(*sort, *item_idx)?;
+                        }
+                    }
+                    ComponentInstance::FromExports(exps) => {
+                        for (_, sort, item_idx) in exps {
+                            sp.check_sort(*sort, *item_idx)?;
+                        }
+                    }
+                }
+                sp.instances += 1;
+            }
+            ComponentItem::Alias(idx) => {
+                let alias = &comp.aliases[idx as usize];
+                match &alias.target {
+                    AliasTarget::Export { instance_idx, .. } => {
+                        sp.check_sort(Sort::Instance, *instance_idx)?;
+                    }
+                    AliasTarget::CoreExport { instance_idx, .. } => {
+                        sp.check_sort(Sort::Core(CoreSort::Instance), *instance_idx)?;
+                    }
+                    AliasTarget::Outer { count, index } => {
+                        if *count == 0 {
+                            sp.check_sort(alias.sort, *index)?;
+                        }
+                    }
+                }
+                sp.bump_sort(alias.sort);
+            }
+            ComponentItem::Type(idx) => {
+                match &comp.types[idx as usize] {
+                    ComponentType::Defined(dt) => match dt {
+                        DefinedType::Primitive(_)
+                        | DefinedType::Flags(_)
+                        | DefinedType::Enum(_) => {}
+                        DefinedType::Record(fields) => {
+                            for (_, vt) in fields {
+                                sp.check_valtype(*vt)?;
+                            }
+                        }
+                        DefinedType::Variant(cases) => {
+                            for (_, opt) in cases {
+                                if let Some(vt) = opt {
+                                    sp.check_valtype(*vt)?;
+                                }
+                            }
+                        }
+                        DefinedType::List(vt) | DefinedType::Option(vt) => sp.check_valtype(*vt)?,
+                        DefinedType::Tuple(vts) => {
+                            for vt in vts {
+                                sp.check_valtype(*vt)?;
+                            }
+                        }
+                        DefinedType::Result { ok, err } => {
+                            if let Some(vt) = ok {
+                                sp.check_valtype(*vt)?;
+                            }
+                            if let Some(vt) = err {
+                                sp.check_valtype(*vt)?;
+                            }
+                        }
+                        DefinedType::Own(r) | DefinedType::Borrow(r) => {
+                            sp.check_sort(Sort::Type, *r)?;
+                        }
+                    },
+                    ComponentType::Func(ft) => {
+                        for (_, vt) in &ft.params {
+                            sp.check_valtype(*vt)?;
+                        }
+                        if let Some(vt) = ft.result {
+                            sp.check_valtype(vt)?;
+                        }
+                    }
+                    ComponentType::Resource { dtor, .. } => {
+                        if let Some(f) = dtor {
+                            sp.check_sort(Sort::Core(CoreSort::Func), *f)?;
+                        }
+                    }
+                    ComponentType::Component(_) | ComponentType::Instance(_) => {}
+                }
+                sp.types += 1;
+            }
+            ComponentItem::Canon(idx) => match &comp.canons[idx as usize] {
+                Canon::Lift {
+                    core_func_idx,
+                    opts,
+                    type_idx,
+                } => {
+                    sp.check_sort(Sort::Core(CoreSort::Func), *core_func_idx)?;
+                    sp.check_sort(Sort::Type, *type_idx)?;
+                    check_canon_opts(&sp, opts)?;
+                    sp.funcs += 1;
+                }
+                Canon::Lower { func_idx, opts } => {
+                    sp.check_sort(Sort::Func, *func_idx)?;
+                    check_canon_opts(&sp, opts)?;
+                    sp.core_funcs += 1;
+                }
+                Canon::ResourceNew { type_idx }
+                | Canon::ResourceDrop { type_idx }
+                | Canon::ResourceRep { type_idx } => {
+                    sp.check_sort(Sort::Type, *type_idx)?;
+                    sp.core_funcs += 1;
+                }
+            },
+            ComponentItem::Start => {
+                if let Some(st) = &comp.start {
+                    sp.check_sort(Sort::Func, st.func_idx)?;
+                    for &v in &st.args {
+                        sp.check_sort(Sort::Value, v)?;
+                    }
+                    sp.values = sp.values.saturating_add(st.results);
+                }
+            }
+            ComponentItem::Import(idx) => {
+                let imp = &comp.imports[idx as usize];
+                sp.check_desc(&imp.desc)?;
+                match imp.desc {
+                    ExternDesc::CoreModule(_) => sp.core_modules += 1,
+                    ExternDesc::Func(_) => sp.funcs += 1,
+                    ExternDesc::Value(_) => sp.values += 1,
+                    ExternDesc::Type(_) => sp.types += 1,
+                    ExternDesc::Component(_) => sp.components += 1,
+                    ExternDesc::Instance(_) => sp.instances += 1,
+                }
+            }
+            ComponentItem::Export(idx) => {
+                let exp = &comp.exports[idx as usize];
+                sp.check_sort(exp.sort, exp.idx)?;
+                if let Some(desc) = &exp.desc {
+                    sp.check_desc(desc)?;
+                }
+                sp.bump_sort(exp.sort);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_canon_opts(sp: &IndexSpaces, opts: &[CanonOpt]) -> Result<(), ComponentError> {
+    for opt in opts {
+        match *opt {
+            CanonOpt::Encoding(_) => {}
+            CanonOpt::Memory(m) => sp.check_sort(Sort::Core(CoreSort::Memory), m)?,
+            CanonOpt::Realloc(f) | CanonOpt::PostReturn(f) => {
+                sp.check_sort(Sort::Core(CoreSort::Func), f)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Low-level bounded binary reader
+// ---------------------------------------------------------------------------
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    limits: ComponentLimits,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8], limits: ComponentLimits) -> Self {
+        Self {
+            data,
+            pos: 0,
+            limits,
+        }
+    }
+
+    #[inline]
+    fn is_eof(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, ComponentError> {
+        let Some(&b) = self.data.get(self.pos) else {
+            return Err(ComponentError::UnexpectedEof);
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn peek_u8(&self) -> Result<u8, ComponentError> {
+        self.data
+            .get(self.pos)
+            .copied()
+            .ok_or(ComponentError::UnexpectedEof)
+    }
+
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ComponentError> {
+        let Some(end) = self.pos.checked_add(len) else {
+            return Err(ComponentError::UnexpectedEof);
+        };
+        if end > self.data.len() {
+            return Err(ComponentError::UnexpectedEof);
+        }
+        let s = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, ComponentError> {
+        let mut out: u32 = 0;
+        let mut shift = 0u32;
+        for i in 0..5 {
+            let b = self.read_u8()?;
+            if i == 4 && (b & 0xf0) != 0 {
+                return Err(ComponentError::InvalidLeb128);
+            }
+            out |= u32::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+        Err(ComponentError::InvalidLeb128)
+    }
+
+    fn read_s33(&mut self) -> Result<i64, ComponentError> {
+        let mut out: i64 = 0;
+        let mut shift = 0u32;
+        for i in 0..5 {
+            let b = self.read_u8()?;
+            out |= i64::from(b & 0x7f) << shift;
+            shift += 7;
+            if (b & 0x80) == 0 {
+                if i == 4 {
+                    let sign_bits = b & 0x70;
+                    if (b & 0x10) != 0 {
+                        if sign_bits != 0x70 {
+                            return Err(ComponentError::InvalidLeb128);
+                        }
+                        out |= !0i64 << 33;
+                    } else if sign_bits != 0 {
+                        return Err(ComponentError::InvalidLeb128);
+                    }
+                } else if (b & 0x40) != 0 {
+                    out |= !0i64 << shift;
+                }
+                return Ok(out);
+            }
+        }
+        Err(ComponentError::InvalidLeb128)
+    }
+
+    fn read_vec_len(&mut self) -> Result<usize, ComponentError> {
+        let n = self.read_u32()? as usize;
+        if n > self.limits.max_vec_len {
+            return Err(ComponentError::LimitExceeded("vector length"));
+        }
+        Ok(n)
+    }
+
+    fn read_name(&mut self) -> Result<String, ComponentError> {
+        let len = self.read_u32()? as usize;
+        if len > self.limits.max_name_bytes {
+            return Err(ComponentError::LimitExceeded("name length"));
+        }
+        let s = self.read_slice(len)?;
+        std::str::from_utf8(s)
+            .map(str::to_owned)
+            .map_err(|_| ComponentError::InvalidUtf8)
+    }
+
+    fn read_extern_name(&mut self) -> Result<String, ComponentError> {
+        let tag = self.read_u8()?;
+        match tag {
+            0x00 | 0x01 => self.read_name(),
+            other => Err(ComponentError::Malformed(format!(
+                "invalid externname tag 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_core_sort(&mut self) -> Result<CoreSort, ComponentError> {
+        match self.read_u8()? {
+            0x00 => Ok(CoreSort::Func),
+            0x01 => Ok(CoreSort::Table),
+            0x02 => Ok(CoreSort::Memory),
+            0x03 => Ok(CoreSort::Global),
+            0x10 => Ok(CoreSort::Type),
+            0x11 => Ok(CoreSort::Module),
+            0x12 => Ok(CoreSort::Instance),
+            other => Err(ComponentError::Malformed(format!(
+                "invalid core sort 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_sort(&mut self) -> Result<Sort, ComponentError> {
+        match self.read_u8()? {
+            0x00 => Ok(Sort::Core(self.read_core_sort()?)),
+            0x01 => Ok(Sort::Func),
+            0x02 => Ok(Sort::Value),
+            0x03 => Ok(Sort::Type),
+            0x04 => Ok(Sort::Component),
+            0x05 => Ok(Sort::Instance),
+            other => Err(ComponentError::Malformed(format!(
+                "invalid component sort 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_prim_valtype(&mut self, b: u8) -> Result<PrimValType, ComponentError> {
+        match b {
+            0x7f => Ok(PrimValType::Bool),
+            0x7e => Ok(PrimValType::S8),
+            0x7d => Ok(PrimValType::U8),
+            0x7c => Ok(PrimValType::S16),
+            0x7b => Ok(PrimValType::U16),
+            0x7a => Ok(PrimValType::S32),
+            0x79 => Ok(PrimValType::U32),
+            0x78 => Ok(PrimValType::S64),
+            0x77 => Ok(PrimValType::U64),
+            0x76 => Ok(PrimValType::F32),
+            0x75 => Ok(PrimValType::F64),
+            0x74 => Ok(PrimValType::Char),
+            0x73 => Ok(PrimValType::String),
+            other => Err(ComponentError::Malformed(format!(
+                "invalid primitive valtype 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_valtype(&mut self) -> Result<ComponentValType, ComponentError> {
+        let first = self.peek_u8()?;
+        if (0x73..=0x7f).contains(&first) {
+            let b = self.read_u8()?;
+            return Ok(ComponentValType::Primitive(self.read_prim_valtype(b)?));
+        }
+        let v = self.read_s33()?;
+        if v < 0 || v > i64::from(u32::MAX) {
+            return Err(ComponentError::Malformed(format!(
+                "invalid component valtype s33 {v}"
+            )));
+        }
+        Ok(ComponentValType::Defined(v as u32))
+    }
+
+    fn read_core_instance(&mut self) -> Result<CoreInstance, ComponentError> {
+        match self.read_u8()? {
+            0x00 => {
+                let module_idx = self.read_u32()?;
+                let n = self.read_vec_len()?;
+                let mut args = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = self.read_name()?;
+                    let kind = self.read_u8()?;
+                    if kind != 0x12 {
+                        return Err(ComponentError::Malformed(format!(
+                            "unexpected core instantiate arg sort 0x{kind:02x}"
+                        )));
+                    }
+                    let inst_idx = self.read_u32()?;
+                    args.push((name, inst_idx));
+                }
+                Ok(CoreInstance::Instantiate { module_idx, args })
+            }
+            0x01 => {
+                let n = self.read_vec_len()?;
+                let mut exps = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = self.read_name()?;
+                    let sort = self.read_core_sort()?;
+                    let idx = self.read_u32()?;
+                    exps.push((name, sort, idx));
+                }
+                Ok(CoreInstance::FromExports(exps))
+            }
+            other => Err(ComponentError::Malformed(format!(
+                "invalid core instance tag 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_core_type(&mut self) -> Result<CoreType, ComponentError> {
+        match self.read_u8()? {
+            0x60 => {
+                let np = self.read_vec_len()?;
+                let params = self.read_slice(np)?.to_vec();
+                let nr = self.read_vec_len()?;
+                let results = self.read_slice(nr)?.to_vec();
+                Ok(CoreType::Func { params, results })
+            }
+            0x50 => {
+                // Core module type declaration list.
+                let n = self.read_vec_len()?;
+                let mut imports = Vec::new();
+                let mut exports = Vec::new();
+                for _ in 0..n {
+                    match self.read_u8()? {
+                        0x00 => {
+                            let m = self.read_name()?;
+                            let name = self.read_name()?;
+                            self.skip_core_import_desc()?;
+                            imports.push((m, name));
+                        }
+                        0x01 => {
+                            let _ = self.read_core_type()?;
+                        }
+                        0x02 => {
+                            // Core outer alias inside module type: sort (u8), target (0x01), count, idx.
+                            let _sort = self.read_core_sort()?;
+                            let tag = self.read_u8()?;
+                            if tag != 0x01 {
+                                return Err(ComponentError::Malformed(format!(
+                                    "invalid core alias target 0x{tag:02x}"
+                                )));
+                            }
+                            let _count = self.read_u32()?;
+                            let _idx = self.read_u32()?;
+                        }
+                        0x03 => {
+                            let name = self.read_name()?;
+                            self.skip_core_import_desc()?;
+                            exports.push(name);
+                        }
+                        other => {
+                            return Err(ComponentError::Malformed(format!(
+                                "invalid core module type decl 0x{other:02x}"
+                            )));
+                        }
+                    }
+                }
+                Ok(CoreType::Module { imports, exports })
+            }
+            other => Err(ComponentError::UnsupportedFeature(format!(
+                "core type opcode 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn skip_core_import_desc(&mut self) -> Result<(), ComponentError> {
+        match self.read_u8()? {
+            0x00 => {
+                let _tidx = self.read_u32()?;
+            }
+            0x01 => {
+                // table: reftype + limits
+                let _reftype = self.read_u8()?;
+                self.skip_core_limits()?;
+            }
+            0x02 => {
+                // memory: limits
+                self.skip_core_limits()?;
+            }
+            0x03 => {
+                // global: valtype + mutability
+                let _vt = self.read_u8()?;
+                let _mut = self.read_u8()?;
+            }
+            0x04 => {
+                // tag: attr + typeidx
+                let _attr = self.read_u8()?;
+                let _tidx = self.read_u32()?;
+            }
+            other => {
+                return Err(ComponentError::Malformed(format!(
+                    "invalid core import desc 0x{other:02x}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_core_limits(&mut self) -> Result<(), ComponentError> {
+        let flags = self.read_u8()?;
+        let _min = self.read_u32()?;
+        if (flags & 0x01) != 0 {
+            let _max = self.read_u32()?;
+        }
+        Ok(())
+    }
+
+    fn read_component_instance(&mut self) -> Result<ComponentInstance, ComponentError> {
+        match self.read_u8()? {
+            0x00 => {
+                let component_idx = self.read_u32()?;
+                let n = self.read_vec_len()?;
+                let mut args = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = self.read_name()?;
+                    let sort = self.read_sort()?;
+                    let idx = self.read_u32()?;
+                    args.push((name, sort, idx));
+                }
+                Ok(ComponentInstance::Instantiate {
+                    component_idx,
+                    args,
+                })
+            }
+            0x01 => {
+                let n = self.read_vec_len()?;
+                let mut exps = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = self.read_extern_name()?;
+                    let sort = self.read_sort()?;
+                    let idx = self.read_u32()?;
+                    exps.push((name, sort, idx));
+                }
+                Ok(ComponentInstance::FromExports(exps))
+            }
+            other => Err(ComponentError::Malformed(format!(
+                "invalid component instance tag 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_alias(&mut self) -> Result<Alias, ComponentError> {
+        let sort = self.read_sort()?;
+        let target = match self.read_u8()? {
+            0x00 => {
+                let instance_idx = self.read_u32()?;
+                let name = self.read_name()?;
+                AliasTarget::Export { instance_idx, name }
+            }
+            0x01 => {
+                let instance_idx = self.read_u32()?;
+                let name = self.read_name()?;
+                AliasTarget::CoreExport { instance_idx, name }
+            }
+            0x02 => {
+                let count = self.read_u32()?;
+                let index = self.read_u32()?;
+                AliasTarget::Outer { count, index }
+            }
+            other => {
+                return Err(ComponentError::Malformed(format!(
+                    "invalid alias target tag 0x{other:02x}"
+                )));
+            }
+        };
+        Ok(Alias { sort, target })
+    }
+
+    fn read_component_type(&mut self) -> Result<ComponentType, ComponentError> {
+        let tag = self.read_u8()?;
+        match tag {
+            0x73..=0x7f => Ok(ComponentType::Defined(DefinedType::Primitive(
+                self.read_prim_valtype(tag)?,
+            ))),
+            0x72 => {
+                let n = self.read_vec_len()?;
+                let mut fields = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = self.read_name()?;
+                    let vt = self.read_valtype()?;
+                    fields.push((name, vt));
+                }
+                Ok(ComponentType::Defined(DefinedType::Record(fields)))
+            }
+            0x71 => {
+                let n = self.read_vec_len()?;
+                let mut cases = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = self.read_name()?;
+                    let payload = match self.read_u8()? {
+                        0x00 => None,
+                        0x01 => Some(self.read_valtype()?),
+                        other => {
+                            return Err(ComponentError::Malformed(format!(
+                                "invalid variant payload flag 0x{other:02x}"
+                            )));
+                        }
+                    };
+                    // `refines` byte (must be 0x00 in MVP; 0x01 + u32 deprecated).
+                    match self.read_u8()? {
+                        0x00 => {}
+                        0x01 => {
+                            let _ = self.read_u32()?;
+                        }
+                        other => {
+                            return Err(ComponentError::Malformed(format!(
+                                "invalid variant refines flag 0x{other:02x}"
+                            )));
+                        }
+                    }
+                    cases.push((name, payload));
+                }
+                Ok(ComponentType::Defined(DefinedType::Variant(cases)))
+            }
+            0x70 => Ok(ComponentType::Defined(DefinedType::List(
+                self.read_valtype()?,
+            ))),
+            0x6f => {
+                let n = self.read_vec_len()?;
+                let mut vts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    vts.push(self.read_valtype()?);
+                }
+                Ok(ComponentType::Defined(DefinedType::Tuple(vts)))
+            }
+            0x6e => {
+                let n = self.read_vec_len()?;
+                let mut names = Vec::with_capacity(n);
+                for _ in 0..n {
+                    names.push(self.read_name()?);
+                }
+                Ok(ComponentType::Defined(DefinedType::Flags(names)))
+            }
+            0x6d => {
+                let n = self.read_vec_len()?;
+                let mut names = Vec::with_capacity(n);
+                for _ in 0..n {
+                    names.push(self.read_name()?);
+                }
+                Ok(ComponentType::Defined(DefinedType::Enum(names)))
+            }
+            0x6b => Ok(ComponentType::Defined(DefinedType::Option(
+                self.read_valtype()?,
+            ))),
+            0x6a => {
+                let ok = match self.read_u8()? {
+                    0x00 => None,
+                    0x01 => Some(self.read_valtype()?),
+                    other => {
+                        return Err(ComponentError::Malformed(format!(
+                            "invalid result ok flag 0x{other:02x}"
+                        )));
+                    }
+                };
+                let err = match self.read_u8()? {
+                    0x00 => None,
+                    0x01 => Some(self.read_valtype()?),
+                    other => {
+                        return Err(ComponentError::Malformed(format!(
+                            "invalid result err flag 0x{other:02x}"
+                        )));
+                    }
+                };
+                Ok(ComponentType::Defined(DefinedType::Result { ok, err }))
+            }
+            0x69 => Ok(ComponentType::Defined(DefinedType::Own(self.read_u32()?))),
+            0x68 => Ok(ComponentType::Defined(DefinedType::Borrow(
+                self.read_u32()?,
+            ))),
+            0x40 => {
+                let np = self.read_vec_len()?;
+                let mut params = Vec::with_capacity(np);
+                for _ in 0..np {
+                    let name = self.read_name()?;
+                    let vt = self.read_valtype()?;
+                    params.push((name, vt));
+                }
+                let result = match self.read_u8()? {
+                    0x00 => Some(self.read_valtype()?),
+                    0x01 => {
+                        let nr = self.read_vec_len()?;
+                        if nr != 0 {
+                            return Err(ComponentError::UnsupportedFeature(
+                                "multi-result component functions".to_owned(),
+                            ));
+                        }
+                        None
+                    }
+                    other => {
+                        return Err(ComponentError::Malformed(format!(
+                            "invalid func resultlist tag 0x{other:02x}"
+                        )));
+                    }
+                };
+                Ok(ComponentType::Func(ComponentFuncType { params, result }))
+            }
+            0x41 => {
+                let n = self.read_vec_len()?;
+                let mut decls = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match self.read_u8()? {
+                        0x00 => decls.push(ComponentDecl::CoreType(self.read_core_type()?)),
+                        0x01 => decls.push(ComponentDecl::Type(self.read_component_type()?)),
+                        0x02 => decls.push(ComponentDecl::Alias(self.read_alias()?)),
+                        0x03 => {
+                            let name = self.read_extern_name()?;
+                            let desc = self.read_extern_desc()?;
+                            decls.push(ComponentDecl::Import { name, desc });
+                        }
+                        0x04 => {
+                            let name = self.read_extern_name()?;
+                            let desc = self.read_extern_desc()?;
+                            decls.push(ComponentDecl::Export { name, desc });
+                        }
+                        other => {
+                            return Err(ComponentError::Malformed(format!(
+                                "invalid component type decl 0x{other:02x}"
+                            )));
+                        }
+                    }
+                }
+                Ok(ComponentType::Component(decls))
+            }
+            0x42 => {
+                let n = self.read_vec_len()?;
+                let mut decls = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match self.read_u8()? {
+                        0x00 => decls.push(InstanceDecl::CoreType(self.read_core_type()?)),
+                        0x01 => decls.push(InstanceDecl::Type(self.read_component_type()?)),
+                        0x02 => decls.push(InstanceDecl::Alias(self.read_alias()?)),
+                        0x04 => {
+                            let name = self.read_extern_name()?;
+                            let desc = self.read_extern_desc()?;
+                            decls.push(InstanceDecl::Export { name, desc });
+                        }
+                        other => {
+                            return Err(ComponentError::Malformed(format!(
+                                "invalid instance type decl 0x{other:02x}"
+                            )));
+                        }
+                    }
+                }
+                Ok(ComponentType::Instance(decls))
+            }
+            0x3f => {
+                let rep = self.read_u8()?;
+                if rep != 0x7f {
+                    return Err(ComponentError::Malformed(format!(
+                        "invalid resource rep 0x{rep:02x} (expected 0x7f i32)"
+                    )));
+                }
+                let dtor = match self.read_u8()? {
+                    0x00 => None,
+                    0x01 => Some(self.read_u32()?),
+                    other => {
+                        return Err(ComponentError::Malformed(format!(
+                            "invalid resource dtor flag 0x{other:02x}"
+                        )));
+                    }
+                };
+                Ok(ComponentType::Resource { rep, dtor })
+            }
+            other => Err(ComponentError::UnsupportedFeature(format!(
+                "component type opcode 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_extern_desc(&mut self) -> Result<ExternDesc, ComponentError> {
+        match self.read_u8()? {
+            0x00 => {
+                let kind = self.read_u8()?;
+                if kind != 0x11 {
+                    return Err(ComponentError::Malformed(format!(
+                        "expected core module externdesc 0x11, got 0x{kind:02x}"
+                    )));
+                }
+                Ok(ExternDesc::CoreModule(self.read_u32()?))
+            }
+            0x01 => Ok(ExternDesc::Func(self.read_u32()?)),
+            0x02 => {
+                let tag = self.read_u8()?;
+                if tag != 0x00 && tag != 0x01 {
+                    return Err(ComponentError::Malformed(format!(
+                        "invalid value bound tag 0x{tag:02x}"
+                    )));
+                }
+                Ok(ExternDesc::Value(self.read_valtype()?))
+            }
+            0x03 => match self.read_u8()? {
+                0x00 => Ok(ExternDesc::Type(TypeBound::Eq(self.read_u32()?))),
+                0x01 => Ok(ExternDesc::Type(TypeBound::SubResource)),
+                other => Err(ComponentError::Malformed(format!(
+                    "invalid type bound 0x{other:02x}"
+                ))),
+            },
+            0x04 => Ok(ExternDesc::Component(self.read_u32()?)),
+            0x05 => Ok(ExternDesc::Instance(self.read_u32()?)),
+            other => Err(ComponentError::Malformed(format!(
+                "invalid externdesc tag 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_canon_opts(&mut self) -> Result<Vec<CanonOpt>, ComponentError> {
+        let n = self.read_vec_len()?;
+        let mut opts = Vec::with_capacity(n);
+        for _ in 0..n {
+            match self.read_u8()? {
+                0x00 => opts.push(CanonOpt::Encoding(StringEncoding::Utf8)),
+                0x01 => opts.push(CanonOpt::Encoding(StringEncoding::Utf16)),
+                0x02 => opts.push(CanonOpt::Encoding(StringEncoding::Latin1Utf16)),
+                0x03 => opts.push(CanonOpt::Memory(self.read_u32()?)),
+                0x04 => opts.push(CanonOpt::Realloc(self.read_u32()?)),
+                0x05 => opts.push(CanonOpt::PostReturn(self.read_u32()?)),
+                other => {
+                    return Err(ComponentError::UnsupportedFeature(format!(
+                        "canonical option 0x{other:02x}"
+                    )));
+                }
+            }
+        }
+        Ok(opts)
+    }
+
+    fn read_canon(&mut self) -> Result<Canon, ComponentError> {
+        match self.read_u8()? {
+            0x00 => {
+                let sub = self.read_u8()?;
+                if sub != 0x00 {
+                    return Err(ComponentError::UnsupportedFeature(format!(
+                        "canon lift sub-opcode 0x{sub:02x}"
+                    )));
+                }
+                let core_func_idx = self.read_u32()?;
+                let opts = self.read_canon_opts()?;
+                let type_idx = self.read_u32()?;
+                Ok(Canon::Lift {
+                    core_func_idx,
+                    opts,
+                    type_idx,
+                })
+            }
+            0x01 => {
+                let sub = self.read_u8()?;
+                if sub != 0x00 {
+                    return Err(ComponentError::UnsupportedFeature(format!(
+                        "canon lower sub-opcode 0x{sub:02x}"
+                    )));
+                }
+                let func_idx = self.read_u32()?;
+                let opts = self.read_canon_opts()?;
+                Ok(Canon::Lower { func_idx, opts })
+            }
+            0x02 => Ok(Canon::ResourceNew {
+                type_idx: self.read_u32()?,
+            }),
+            0x03 => Ok(Canon::ResourceDrop {
+                type_idx: self.read_u32()?,
+            }),
+            0x04 => Ok(Canon::ResourceRep {
+                type_idx: self.read_u32()?,
+            }),
+            other => Err(ComponentError::UnsupportedFeature(format!(
+                "canonical operation 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_import(&mut self) -> Result<ComponentImport, ComponentError> {
+        let name = self.read_extern_name()?;
+        let desc = self.read_extern_desc()?;
+        Ok(ComponentImport { name, desc })
+    }
+
+    fn read_export(&mut self) -> Result<ComponentExport, ComponentError> {
+        let name = self.read_extern_name()?;
+        let sort = self.read_sort()?;
+        let idx = self.read_u32()?;
+        let desc = match self.read_u8()? {
+            0x00 => None,
+            0x01 => Some(self.read_extern_desc()?),
+            other => {
+                return Err(ComponentError::Malformed(format!(
+                    "invalid export externdesc option 0x{other:02x}"
+                )));
+            }
+        };
+        Ok(ComponentExport {
+            name,
+            sort,
+            idx,
+            desc,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact validated execution-plan encoder (for `shomado-wasi`)
+// ---------------------------------------------------------------------------
+
+impl Component {
+    /// Serializes a validated top-level [`Component`] into the compact binary
+    /// plan format (`SHCP` v1) consumed by `shomado-wasi`.
+    pub fn encode_plan(&self) -> Result<Vec<u8>, ComponentError> {
+        if !self.components.is_empty() {
+            return Err(ComponentError::UnsupportedFeature(
+                "nested component instantiation in execution plan".to_owned(),
+            ));
+        }
+        if self.start.is_some() {
+            return Err(ComponentError::UnsupportedFeature(
+                "component start function in execution plan".to_owned(),
+            ));
+        }
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&PLAN_MAGIC);
+        push_u32(&mut out, PLAN_VERSION);
+
+        // 1. Core modules (each prefixed by byte length).
+        push_u32(&mut out, self.core_modules.len() as u32);
+        for m in &self.core_modules {
+            push_bytes(&mut out, m);
+        }
+
+        // 2. Ordered execution items.
+        push_u32(&mut out, self.items.len() as u32);
+        for item in &self.items {
+            match *item {
+                ComponentItem::CoreModule(idx) => {
+                    out.push(1);
+                    push_u32(&mut out, idx);
+                }
+                ComponentItem::CoreInstance(idx) => {
+                    out.push(2);
+                    match &self.core_instances[idx as usize] {
+                        CoreInstance::Instantiate { module_idx, args } => {
+                            out.push(0);
+                            push_u32(&mut out, *module_idx);
+                            push_u32(&mut out, args.len() as u32);
+                            for (name, inst_idx) in args {
+                                push_str(&mut out, name);
+                                push_u32(&mut out, *inst_idx);
+                            }
+                        }
+                        CoreInstance::FromExports(exps) => {
+                            out.push(1);
+                            push_u32(&mut out, exps.len() as u32);
+                            for (name, csort, item_idx) in exps {
+                                push_str(&mut out, name);
+                                out.push(*csort as u8);
+                                push_u32(&mut out, *item_idx);
+                            }
+                        }
+                    }
+                }
+                ComponentItem::CoreType(_) => {
+                    out.push(3);
+                }
+                ComponentItem::NestedComponent(_) => {
+                    return Err(ComponentError::UnsupportedFeature(
+                        "nested component in execution plan".to_owned(),
+                    ));
+                }
+                ComponentItem::Instance(idx) => {
+                    out.push(5);
+                    match &self.instances[idx as usize] {
+                        ComponentInstance::Instantiate { .. } => {
+                            return Err(ComponentError::UnsupportedFeature(
+                                "nested component instance in execution plan".to_owned(),
+                            ));
+                        }
+                        ComponentInstance::FromExports(exps) => {
+                            out.push(1);
+                            push_u32(&mut out, exps.len() as u32);
+                            for (name, sort, item_idx) in exps {
+                                push_str(&mut out, name);
+                                push_sort(&mut out, *sort);
+                                push_u32(&mut out, *item_idx);
+                            }
+                        }
+                    }
+                }
+                ComponentItem::Alias(idx) => {
+                    out.push(6);
+                    let a = &self.aliases[idx as usize];
+                    push_sort(&mut out, a.sort);
+                    match &a.target {
+                        AliasTarget::Export { instance_idx, name } => {
+                            out.push(0);
+                            push_u32(&mut out, *instance_idx);
+                            push_str(&mut out, name);
+                        }
+                        AliasTarget::CoreExport { instance_idx, name } => {
+                            out.push(1);
+                            push_u32(&mut out, *instance_idx);
+                            push_str(&mut out, name);
+                        }
+                        AliasTarget::Outer { count, index } => {
+                            out.push(2);
+                            push_u32(&mut out, *count);
+                            push_u32(&mut out, *index);
+                        }
+                    }
+                }
+                ComponentItem::Type(idx) => {
+                    out.push(7);
+                    encode_component_type(&mut out, &self.types[idx as usize]);
+                }
+                ComponentItem::Canon(idx) => {
+                    out.push(8);
+                    match &self.canons[idx as usize] {
+                        Canon::Lift {
+                            core_func_idx,
+                            opts,
+                            type_idx,
+                        } => {
+                            out.push(0);
+                            push_u32(&mut out, *core_func_idx);
+                            push_u32(&mut out, *type_idx);
+                            encode_canon_opts(&mut out, opts);
+                        }
+                        Canon::Lower { func_idx, opts } => {
+                            out.push(1);
+                            push_u32(&mut out, *func_idx);
+                            encode_canon_opts(&mut out, opts);
+                        }
+                        Canon::ResourceNew { type_idx } => {
+                            out.push(2);
+                            push_u32(&mut out, *type_idx);
+                        }
+                        Canon::ResourceDrop { type_idx } => {
+                            out.push(3);
+                            push_u32(&mut out, *type_idx);
+                        }
+                        Canon::ResourceRep { type_idx } => {
+                            out.push(4);
+                            push_u32(&mut out, *type_idx);
+                        }
+                    }
+                }
+                ComponentItem::Start => {
+                    return Err(ComponentError::UnsupportedFeature(
+                        "start section in execution plan".to_owned(),
+                    ));
+                }
+                ComponentItem::Import(idx) => {
+                    out.push(10);
+                    let imp = &self.imports[idx as usize];
+                    push_str(&mut out, &imp.name);
+                    encode_extern_desc(&mut out, &imp.desc);
+                }
+                ComponentItem::Export(idx) => {
+                    out.push(11);
+                    let exp = &self.exports[idx as usize];
+                    push_str(&mut out, &exp.name);
+                    push_sort(&mut out, exp.sort);
+                    push_u32(&mut out, exp.idx);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    push_u32(out, b.len() as u32);
+    out.extend_from_slice(b);
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    push_bytes(out, s.as_bytes());
+}
+
+fn push_sort(out: &mut Vec<u8>, s: Sort) {
+    match s {
+        Sort::Core(cs) => {
+            out.push(0);
+            out.push(cs as u8);
+        }
+        Sort::Func => out.push(1),
+        Sort::Value => out.push(2),
+        Sort::Type => out.push(3),
+        Sort::Component => out.push(4),
+        Sort::Instance => out.push(5),
+    }
+}
+
+fn push_valtype(out: &mut Vec<u8>, vt: ComponentValType) {
+    match vt {
+        ComponentValType::Primitive(p) => {
+            out.push(0);
+            out.push(p as u8);
+        }
+        ComponentValType::Defined(i) => {
+            out.push(1);
+            push_u32(out, i);
+        }
+    }
+}
+
+fn encode_extern_desc(out: &mut Vec<u8>, d: &ExternDesc) {
+    match *d {
+        ExternDesc::CoreModule(i) => {
+            out.push(0);
+            push_u32(out, i);
+        }
+        ExternDesc::Func(i) => {
+            out.push(1);
+            push_u32(out, i);
+        }
+        ExternDesc::Value(vt) => {
+            out.push(2);
+            push_valtype(out, vt);
+        }
+        ExternDesc::Type(TypeBound::Eq(i)) => {
+            out.push(3);
+            out.push(0);
+            push_u32(out, i);
+        }
+        ExternDesc::Type(TypeBound::SubResource) => {
+            out.push(3);
+            out.push(1);
+        }
+        ExternDesc::Component(i) => {
+            out.push(4);
+            push_u32(out, i);
+        }
+        ExternDesc::Instance(i) => {
+            out.push(5);
+            push_u32(out, i);
+        }
+    }
+}
+
+fn encode_canon_opts(out: &mut Vec<u8>, opts: &[CanonOpt]) {
+    push_u32(out, opts.len() as u32);
+    for opt in opts {
+        match *opt {
+            CanonOpt::Encoding(StringEncoding::Utf8) => out.push(0),
+            CanonOpt::Encoding(StringEncoding::Utf16) => out.push(1),
+            CanonOpt::Encoding(StringEncoding::Latin1Utf16) => out.push(2),
+            CanonOpt::Memory(m) => {
+                out.push(3);
+                push_u32(out, m);
+            }
+            CanonOpt::Realloc(f) => {
+                out.push(4);
+                push_u32(out, f);
+            }
+            CanonOpt::PostReturn(f) => {
+                out.push(5);
+                push_u32(out, f);
+            }
+        }
+    }
+}
+
+fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
+    match ty {
+        ComponentType::Defined(dt) => {
+            out.push(0);
+            match dt {
+                DefinedType::Primitive(p) => {
+                    out.push(0);
+                    out.push(*p as u8);
+                }
+                DefinedType::Record(fields) => {
+                    out.push(1);
+                    push_u32(out, fields.len() as u32);
+                    for (name, vt) in fields {
+                        push_str(out, name);
+                        push_valtype(out, *vt);
+                    }
+                }
+                DefinedType::Variant(cases) => {
+                    out.push(2);
+                    push_u32(out, cases.len() as u32);
+                    for (name, opt) in cases {
+                        push_str(out, name);
+                        match opt {
+                            None => out.push(0),
+                            Some(vt) => {
+                                out.push(1);
+                                push_valtype(out, *vt);
+                            }
+                        }
+                    }
+                }
+                DefinedType::List(vt) => {
+                    out.push(3);
+                    push_valtype(out, *vt);
+                }
+                DefinedType::Tuple(vts) => {
+                    out.push(4);
+                    push_u32(out, vts.len() as u32);
+                    for vt in vts {
+                        push_valtype(out, *vt);
+                    }
+                }
+                DefinedType::Flags(names) => {
+                    out.push(5);
+                    push_u32(out, names.len() as u32);
+                    for name in names {
+                        push_str(out, name);
+                    }
+                }
+                DefinedType::Enum(names) => {
+                    out.push(6);
+                    push_u32(out, names.len() as u32);
+                    for name in names {
+                        push_str(out, name);
+                    }
+                }
+                DefinedType::Option(vt) => {
+                    out.push(7);
+                    push_valtype(out, *vt);
+                }
+                DefinedType::Result { ok, err } => {
+                    out.push(8);
+                    match ok {
+                        None => out.push(0),
+                        Some(vt) => {
+                            out.push(1);
+                            push_valtype(out, *vt);
+                        }
+                    }
+                    match err {
+                        None => out.push(0),
+                        Some(vt) => {
+                            out.push(1);
+                            push_valtype(out, *vt);
+                        }
+                    }
+                }
+                DefinedType::Own(r) => {
+                    out.push(9);
+                    push_u32(out, *r);
+                }
+                DefinedType::Borrow(r) => {
+                    out.push(10);
+                    push_u32(out, *r);
+                }
+            }
+        }
+        ComponentType::Func(ft) => {
+            out.push(1);
+            push_u32(out, ft.params.len() as u32);
+            for (name, vt) in &ft.params {
+                push_str(out, name);
+                push_valtype(out, *vt);
+            }
+            match ft.result {
+                None => out.push(0),
+                Some(vt) => {
+                    out.push(1);
+                    push_valtype(out, vt);
+                }
+            }
+        }
+        ComponentType::Resource { rep, dtor } => {
+            out.push(2);
+            out.push(*rep);
+            match dtor {
+                None => out.push(0),
+                Some(f) => {
+                    out.push(1);
+                    push_u32(out, *f);
+                }
+            }
+        }
+        ComponentType::Instance(decls) => {
+            out.push(3);
+            // Export only top-level named exports of the instance type for runtime matching.
+            let exps: Vec<_> = decls
+                .iter()
+                .filter_map(|d| match d {
+                    InstanceDecl::Export { name, desc } => Some((name, desc)),
+                    _ => None,
+                })
+                .collect();
+            push_u32(out, exps.len() as u32);
+            for (name, desc) in exps {
+                push_str(out, name);
+                encode_extern_desc(out, desc);
+            }
+        }
+        ComponentType::Component(_) => {
+            out.push(4);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_leb_u32(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_leb_u32(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    fn push_name_leb(out: &mut Vec<u8>, s: &str) {
+        push_leb_u32(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn wat_bytes(src: &str) -> Vec<u8> {
+        let buf = wast::parser::ParseBuffer::new(src).expect("lex wat");
+        let mut wat = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse wat");
+        wat.encode().expect("encode wat")
+    }
+
+    fn minimal_core_module() -> Vec<u8> {
+        // Minimal valid core module exporting `run() -> i32` returning 0 and `memory`.
+        wat_bytes(
+            r#"(module
+              (memory (export "memory") 1)
+              (func (export "run") (result i32) (i32.const 0))
+            )"#,
+        )
+    }
+
+    #[test]
+    fn decode_valid_component_with_core_module_canon_lift_and_plan() {
+        let core = minimal_core_module();
+        let mut comp = COMPONENT_PREAMBLE.to_vec();
+
+        // Section 0: custom section
+        let mut custom = Vec::new();
+        push_name_leb(&mut custom, "producers");
+        custom.extend_from_slice(b"sho-test");
+        push_section(&mut comp, 0, &custom);
+
+        // Section 1: core module 0
+        push_section(&mut comp, 1, &core);
+
+        // Section 2: core instance 0 = instantiate core module 0 with 0 args
+        let mut ci = Vec::new();
+        push_leb_u32(&mut ci, 1);
+        ci.push(0x00); // instantiate
+        push_leb_u32(&mut ci, 0); // module 0
+        push_leb_u32(&mut ci, 0); // 0 args
+        push_section(&mut comp, 2, &ci);
+
+        // Section 6: aliases (core func 0 = "run", core memory 0 = "memory")
+        let mut aliases = Vec::new();
+        push_leb_u32(&mut aliases, 2);
+        aliases.extend_from_slice(&[0x00, 0x00, 0x01]); // core func, core export
+        push_leb_u32(&mut aliases, 0);
+        push_name_leb(&mut aliases, "run");
+        aliases.extend_from_slice(&[0x00, 0x02, 0x01]); // core memory, core export
+        push_leb_u32(&mut aliases, 0);
+        push_name_leb(&mut aliases, "memory");
+        push_section(&mut comp, 6, &aliases);
+
+        // Section 7: type 0 = result<_, _>, type 1 = func() -> type 0
+        let mut types = Vec::new();
+        push_leb_u32(&mut types, 2);
+        types.extend_from_slice(&[0x6a, 0x00, 0x00]); // result
+        types.extend_from_slice(&[0x40, 0x00, 0x00, 0x00]); // func () -> type 0
+        push_section(&mut comp, 7, &types);
+
+        // Section 8: canon lift core_func 0 with memory 0 as type 1
+        let mut canons = Vec::new();
+        push_leb_u32(&mut canons, 1);
+        canons.extend_from_slice(&[0x00, 0x00]); // canon lift
+        push_leb_u32(&mut canons, 0); // core func 0
+        push_leb_u32(&mut canons, 1); // 1 opt
+        canons.push(0x03); // memory
+        push_leb_u32(&mut canons, 0);
+        push_leb_u32(&mut canons, 1); // type 1
+        push_section(&mut comp, 8, &canons);
+
+        // Section 11: export "run" func 0
+        let mut exps = Vec::new();
+        push_leb_u32(&mut exps, 1);
+        exps.push(0x00); // kebab externname
+        push_name_leb(&mut exps, "run");
+        exps.push(0x01); // sort: func
+        push_leb_u32(&mut exps, 0);
+        exps.push(0x00); // no externdesc override
+        push_section(&mut comp, 11, &exps);
+
+        assert!(is_component_binary(&comp));
+        assert!(!is_core_wasi_preview1(&comp));
+
+        let decoded = decode_component(&comp).expect("valid component");
+        assert_eq!(decoded.core_modules.len(), 1);
+        assert_eq!(decoded.core_instances.len(), 1);
+        assert_eq!(decoded.aliases.len(), 2);
+        assert_eq!(decoded.types.len(), 2);
+        assert_eq!(decoded.canons.len(), 1);
+        assert_eq!(decoded.exports.len(), 1);
+        assert_eq!(decoded.exports[0].name, "run");
+
+        let plan = decoded.encode_plan().expect("encode plan");
+        assert_eq!(&plan[..4], &PLAN_MAGIC);
+    }
+
+    #[test]
+    fn reject_bad_preamble_invalid_index_limits_and_unsupported_sections() {
+        assert_eq!(
+            decode_component(b"\0asm\x01\x00\x00\x00"),
+            Err(ComponentError::BadPreamble)
+        );
+
+        // Out-of-bounds core module index in core instance section.
+        let mut bad_idx = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut bad_idx, 2, &[1, 0x00, 5, 0]);
+        assert_eq!(
+            decode_component(&bad_idx),
+            Err(ComponentError::InvalidIndex {
+                kind: "core module",
+                index: 5
+            })
+        );
+
+        // Section 12 (value) fails explicitly.
+        let mut sec12 = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut sec12, 12, &[]);
+        assert!(matches!(
+            decode_component(&sec12),
+            Err(ComponentError::UnsupportedFeature(_))
+        ));
+
+        // Unknown section 99 fails explicitly.
+        let mut sec99 = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut sec99, 99, &[]);
+        assert!(matches!(
+            decode_component(&sec99),
+            Err(ComponentError::UnsupportedFeature(_))
+        ));
+
+        // DoS limit enforcement on nesting depth.
+        let mut nested = COMPONENT_PREAMBLE.to_vec();
+        for _ in 0..4 {
+            let mut outer = COMPONENT_PREAMBLE.to_vec();
+            push_section(&mut outer, 4, &nested);
+            nested = outer;
+        }
+        let limits = ComponentLimits {
+            max_nesting_depth: 2,
+            ..ComponentLimits::default()
+        };
+        assert_eq!(
+            decode_component_with_limits(&nested, limits),
+            Err(ComponentError::LimitExceeded("component nesting depth"))
+        );
+    }
+
+    #[test]
+    fn detect_core_wasi_preview1_binary() {
+        let wasi_mod = wat_bytes(
+            r#"(module
+              (import "wasi_snapshot_preview1" "proc_exit" (func (param i32)))
+              (func (export "_start") (call 0 (i32.const 0)))
+            )"#,
+        );
+        assert!(is_core_wasi_preview1(&wasi_mod));
+        assert!(!is_component_binary(&wasi_mod));
+
+        let plain_mod = minimal_core_module();
+        assert!(!is_core_wasi_preview1(&plain_mod));
+    }
+}
