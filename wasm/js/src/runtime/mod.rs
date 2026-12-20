@@ -52,6 +52,41 @@ pub type EvalCompilerFn = fn(&mut Runtime, &str, bool) -> JsResult<JsValue>;
 pub type DirectEvalCompilerFn =
     fn(&mut Runtime, &str, Option<GcRef>, bool, JsValue) -> JsResult<JsValue>;
 
+/// Callback invoked on first invocation of a lazily pre-parsed function to
+/// parse, compile, instantiate, and register it on demand.
+pub type DelazifyCompilerFn = fn(&mut Runtime, u32, u32) -> JsResult<LazyFuncCompiled>;
+
+/// Resolved compilation target cached on a [`LazyFuncEntry`] after first
+/// delazification so sibling closures created from the same function reuse it.
+#[derive(Clone, Copy, Debug)]
+pub struct LazyFuncCompiled {
+    pub child_script_id: u32,
+    pub mod_id: u32,
+    pub table_slot: u32,
+    pub fast_table_slot: u32,
+    pub fast_arity: u8,
+    pub has_direct_eval: bool,
+}
+
+/// Deferred function descriptor attached to a parent [`CompiledScript`] until
+/// first invocation.
+#[derive(Clone, Debug)]
+pub struct LazyFuncEntry {
+    pub func_idx: u32,
+    pub params_start: u32,
+    pub body_start: u32,
+    pub body_end: u32,
+    pub ctx: crate::parser::LazyFuncContext,
+    /// Enclosing lexical `JsEnv` variable bindings (`(name, slot, is_const)`).
+    pub outer_envs: Vec<Vec<(String, u32, bool)>>,
+    pub module_imports: Vec<String>,
+    pub module_ns_imports: Vec<String>,
+    pub self_expr_name: Option<String>,
+    pub is_constructor: bool,
+    pub in_static_class_member: bool,
+    pub compiled: Option<LazyFuncCompiled>,
+}
+
 /// Per-function metadata emitted alongside a compiled JS-to-WASM script module.
 #[derive(Clone, Copy, Debug)]
 pub struct CompiledFuncMeta {
@@ -65,6 +100,8 @@ pub struct CompiledFuncMeta {
     pub is_generator: bool,
     pub is_async: bool,
     pub has_direct_eval: bool,
+    /// Index into `CompiledScript::lazy_funcs`, or `u32::MAX` if eagerly compiled.
+    pub lazy_idx: u32,
     pub name_sym: SymId,
     pub name_str: GcRef,
 }
@@ -321,6 +358,10 @@ pub struct CompiledScript {
     pub tier_up_threshold: u32,
     /// Size of the compiled WASM module in bytes (used for cost-aware tier-up).
     pub wasm_bytes: u32,
+    /// Shared root source string retained while this script has lazy functions.
+    pub lazy_source: Option<std::rc::Rc<str>>,
+    /// Deferred function descriptors owned by this script.
+    pub lazy_funcs: Vec<LazyFuncEntry>,
 }
 
 /// Target of an ES module export entry.
@@ -673,6 +714,10 @@ pub struct Runtime {
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Hook for direct `eval()` compilation with caller lexical scope.
     pub direct_eval_compiler: Option<DirectEvalCompilerFn>,
+    /// Hook for on-demand delazification of pre-parsed functions.
+    pub delazify_compiler: Option<DelazifyCompilerFn>,
+    /// Lazy pre-parsing configuration for runtime script/module compilation.
+    pub lazy_parse_config: crate::parser::LazyParseConfig,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
     pub scripts: Vec<Option<CompiledScript>>,
     /// Parallel `wasm32` pointer table (`script_id -> script.mono_ics.as_ptr() as u32`)
@@ -1189,6 +1234,8 @@ impl Runtime {
             next_timer_id: 1,
             eval_compiler: None,
             direct_eval_compiler: None,
+            delazify_compiler: Some(crate::compiler::delazify_function),
+            lazy_parse_config: crate::parser::LazyParseConfig::DEFAULT,
             scripts: Vec::new(),
             script_ic_ptrs: Vec::new(),
             unoptimized_scripts: 0,
@@ -1943,6 +1990,25 @@ impl Runtime {
         live_ids.extend_from_slice(&self.active_scripts);
         live_ids.sort_unstable();
         live_ids.dedup();
+        // Transitively keep compiled lazy children of live parent scripts alive
+        // so inner closures created repeatedly by a live outer function stay
+        // warm across GC cycles and unload automatically once the parent dies.
+        let mut cursor = 0;
+        while cursor < live_ids.len() {
+            let sid = live_ids[cursor];
+            cursor += 1;
+            if let Some(script) = self.scripts.get(sid as usize).and_then(|s| s.as_ref()) {
+                for lf in &script.lazy_funcs {
+                    if let Some(c) = lf.compiled
+                        && !live_ids.contains(&c.child_script_id)
+                    {
+                        live_ids.push(c.child_script_id);
+                    }
+                }
+            }
+        }
+        live_ids.sort_unstable();
+        live_ids.dedup();
 
         let mut unloaded_unopt = 0u32;
         for (idx, slot) in self.scripts.iter_mut().enumerate() {
@@ -2160,15 +2226,51 @@ impl Runtime {
         if meta.has_direct_eval {
             flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
         }
+        let (eff_script_id, eff_table_slot, eff_fast_slot, eff_fast_arity) =
+            if meta.lazy_idx != u32::MAX {
+                let cached = self
+                    .scripts
+                    .get(script_id as usize)
+                    .and_then(|s| s.as_ref())
+                    .and_then(|s| s.lazy_funcs.get(meta.lazy_idx as usize))
+                    .and_then(|e| e.compiled)
+                    .filter(|c| {
+                        self.scripts
+                            .get(c.child_script_id as usize)
+                            .and_then(|s| s.as_ref())
+                            .is_some_and(|s| s.mod_id == c.mod_id)
+                    });
+                if let Some(c) = cached {
+                    if c.has_direct_eval {
+                        flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
+                    }
+                    (
+                        c.child_script_id,
+                        c.table_slot,
+                        c.fast_table_slot,
+                        c.fast_arity,
+                    )
+                } else {
+                    flags |= crate::gc::CompiledFnData::FLAG_LAZY;
+                    (script_id, meta.lazy_idx, u32::MAX, 0xFF)
+                }
+            } else {
+                (
+                    script_id,
+                    meta.table_slot,
+                    meta.fast_table_slot,
+                    meta.fast_arity,
+                )
+            };
         let mut fn_obj = JsObject::new_function(
             Some(fn_proto),
             JsFunction::Compiled(crate::gc::CompiledFnData {
-                script_id,
-                table_slot: meta.table_slot,
+                script_id: eff_script_id,
+                table_slot: eff_table_slot,
                 env_raw: env.map_or(u32::MAX, |r| r.0),
-                fast_table_slot: meta.fast_table_slot,
+                fast_table_slot: eff_fast_slot,
                 arity: meta.arity.min(u32::from(u16::MAX)) as u16,
-                fast_arity: meta.fast_arity,
+                fast_arity: eff_fast_arity,
                 flags,
                 name: meta.name_sym,
             }),
@@ -2239,6 +2341,7 @@ impl Runtime {
             is_generator,
             is_async,
             has_direct_eval: false,
+            lazy_idx: u32::MAX,
             name_sym,
             name_str,
         };
@@ -3152,6 +3255,72 @@ impl Runtime {
         self.node.as_ref().is_some_and(|n| n.exited)
     }
 
+    /// Compiles a lazily pre-parsed function on first invocation (or reuses a
+    /// live compilation already triggered by a sibling closure) and patches
+    /// `fn_ref`'s [`CompiledFnData`] in place.
+    pub fn ensure_compiled_fn(
+        &mut self,
+        fn_ref: GcRef,
+        cf: crate::gc::CompiledFnData,
+    ) -> JsResult<crate::gc::CompiledFnData> {
+        if !cf.is_lazy() {
+            return Ok(cf);
+        }
+        let parent_script_id = cf.script_id;
+        let lazy_idx = cf.table_slot;
+
+        // Fast cache hit if a sibling closure already compiled this lazy entry
+        // and its child dynamic module is still live (ABA-checked via `mod_id`).
+        let cached = self
+            .scripts
+            .get(parent_script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.lazy_funcs.get(lazy_idx as usize))
+            .and_then(|e| e.compiled)
+            .filter(|c| {
+                self.scripts
+                    .get(c.child_script_id as usize)
+                    .and_then(|s| s.as_ref())
+                    .is_some_and(|s| s.mod_id == c.mod_id)
+            });
+
+        let compiled = if let Some(c) = cached {
+            c
+        } else {
+            let Some(hook) = self.delazify_compiler else {
+                self.throw_type_error("Lazy function compiler is not configured");
+                return Err(JsThrow);
+            };
+            // Pin `fn_ref` and `parent_script_id` across compilation/GC retry.
+            let saved_sp = self.shadow.sp();
+            if self.shadow.push(JsValue::from_object(fn_ref)).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            self.active_scripts.push(parent_script_id);
+            let res = hook(self, parent_script_id, lazy_idx);
+            self.active_scripts.pop();
+            self.shadow.pop_to(saved_sp);
+            res?
+        };
+
+        let mut patched = cf;
+        patched.script_id = compiled.child_script_id;
+        patched.table_slot = compiled.table_slot;
+        patched.fast_table_slot = compiled.fast_table_slot;
+        patched.fast_arity = compiled.fast_arity;
+        patched.flags &= !crate::gc::CompiledFnData::FLAG_LAZY;
+        if compiled.has_direct_eval {
+            patched.flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
+        }
+        if let ObjectKind::Function(JsFunction::Compiled(slot)) =
+            &mut self.heap.get_object_mut(fn_ref).kind
+        {
+            *slot = patched;
+        }
+        Ok(patched)
+    }
+
     pub fn call_value(
         &mut self,
         callee: JsValue,
@@ -3282,6 +3451,11 @@ impl Runtime {
                 self.call_value(JsValue::from_object(b.target), b.bound_this, &combined)
             }
             JsFunction::Compiled(cf) => {
+                let cf = if cf.is_lazy() {
+                    self.ensure_compiled_fn(fn_ref, cf)?
+                } else {
+                    cf
+                };
                 let script_id = cf.script_id;
                 let table_slot = cf.table_slot;
                 let env = cf.env();
@@ -3857,14 +4031,21 @@ impl Runtime {
                 };
                 self.construct_value_with_new_target(target_val, &combined, next_nt)
             }
-            JsFunction::Compiled(cf) => self.construct_compiled(
-                new_target,
-                cf.script_id,
-                cf.table_slot,
-                cf.env(),
-                cf.is_constructor(),
-                args,
-            ),
+            JsFunction::Compiled(cf) => {
+                let cf = if cf.is_lazy() {
+                    self.ensure_compiled_fn(fn_ref, cf)?
+                } else {
+                    cf
+                };
+                self.construct_compiled(
+                    new_target,
+                    cf.script_id,
+                    cf.table_slot,
+                    cf.env(),
+                    cf.is_constructor(),
+                    args,
+                )
+            }
             JsFunction::PromiseResolve { .. }
             | JsFunction::PromiseAllElement(_)
             | JsFunction::PromiseFinallyThunk(_)
@@ -4457,6 +4638,11 @@ impl Runtime {
         let ObjectKind::Function(JsFunction::Compiled(cf)) = self.heap.get_object(cb_ref).kind
         else {
             return Ok(false);
+        };
+        let cf = if cf.is_lazy() {
+            self.ensure_compiled_fn(cb_ref, cf)?
+        } else {
+            cf
         };
         if cf.is_generator() || cf.is_async() {
             return Ok(false);

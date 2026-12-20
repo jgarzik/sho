@@ -706,3 +706,144 @@ fn nested_then_and_map_set_compile_linearly() {
     );
     assert_eq!(replies[1], "1");
 }
+
+#[test]
+fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
+    let replies = eval_batch(&[
+        "\0LAZY_FORCE\n",
+        // 1. Closures, sibling reuse, mutation, nested 3-deep lazy functions,
+        //    named function expression recursion, arrow lexical `this`/`arguments`.
+        r#"(() => {
+            let shared = 10;
+            function makeAdder(base) {
+                const delta = base + shared;
+                function mid(step) {
+                    const m = delta + step;
+                    function leaf(k) {
+                        shared += k;
+                        return m + k + shared;
+                    }
+                    return leaf;
+                }
+                return mid;
+            }
+            const f1 = makeAdder(5)(2);
+            const f2 = makeAdder(3)(1);
+            const r1 = f1(1); // shared: 11, m: 17 => 29
+            const r2 = f2(2); // delta: 3+10=13, m: 14, shared: 13 => 29
+            const fact = function rec(n) {
+                if (n <= 1) { return 1; }
+                return n * rec(n - 1);
+            };
+            const obj = {
+                v: 7,
+                getThisAndArgs(a, b) {
+                    const arrow = () => { return this.v + arguments[0] + arguments[1]; };
+                    return arrow();
+                },
+                get doubled() { return this.v * 2; },
+            };
+            return JSON.stringify({
+                r1, r2, shared,
+                fact5: fact(5),
+                arrowRes: obj.getThisAndArgs(3, 4),
+                getterRes: obj.doubled,
+            });
+        })()"#,
+        // 2. Constructors, `new.target`, class methods, `super`, `#private`,
+        //    direct `eval`, generators, dense `Array.prototype.map`, and early syntax errors.
+        r#"(() => {
+            function Box(x) {
+                this.x = x;
+                this.nt = new.target === Box;
+            }
+            const b = new Box(9);
+
+            class Base {
+                greet(n) { return "hi:" + n; }
+            }
+            class Sub extends Base {
+                #secret = 40;
+                compute(n) { return this.#secret + n + ":" + super.greet(n); }
+            }
+            const sub = new Sub();
+
+            function withEval(v) {
+                const local = v + 1;
+                return eval("local * 3");
+            }
+
+            function* countUp(limit) {
+                for (let i = 1; i <= limit; i++) {
+                    yield i * i;
+                }
+            }
+            const genVals = [];
+            for (const x of countUp(4)) genVals.push(x);
+
+            function mapper(x) {
+                const t = x * 2;
+                return t + 1;
+            }
+            const mapped = [1, 2, 3, 4].map(mapper);
+
+            let threwSyntax = false;
+            try {
+                eval("function neverCalled() { let dup = 1; let dup = 2; }");
+            } catch (e) {
+                threwSyntax = e instanceof SyntaxError;
+            }
+
+            return JSON.stringify({
+                box: [b.x, b.nt],
+                sub: sub.compute(2),
+                ev: withEval(5),
+                genVals,
+                mapped,
+                threwSyntax,
+            });
+        })()"#,
+        // 3. Async lazy function + microtask drain.
+        r#"(() => {
+            async function asyncAdd(a, b) {
+                const x = await Promise.resolve(a + 10);
+                return x + b;
+            }
+            globalThis.__lazy_async = 0;
+            asyncAdd(5, 7).then((v) => { globalThis.__lazy_async = v; });
+            return "scheduled";
+        })()"#,
+        "String(globalThis.__lazy_async)",
+        // 4. ES module with lazy exported function reading live binding + `import.meta`.
+        "\0MOD\n/lazy_dep.mjs\nexport let counter = 1;\nexport function bump(n) { counter += n; return counter; }\n",
+        "\0MOD\n/lazy_main.mjs\nimport { counter, bump } from '/lazy_dep.mjs';\nexport function readState(k) {\n  const after = bump(k);\n  return after * 10 + counter + (import.meta.url.endsWith('lazy_main.mjs') ? 1 : 0);\n}\nglobalThis.__lazy_mod = readState(4);\n",
+        "\0RUN_MOD\n/lazy_main.mjs",
+        "String(globalThis.__lazy_mod)",
+        // 5. Repeated calls across heavy GC churn keep nested lazy children alive.
+        r#"(() => {
+            function outer(x) {
+                function inner(y) { return y * 3 + x; }
+                return inner(x + 1);
+            }
+            let sum = 0;
+            for (let i = 0; i < 4000; i++) {
+                const junk = { a: i, b: i + 1, c: [i, i + 2] };
+                sum += outer(junk.a & 7);
+            }
+            return String(sum);
+        })()"#,
+    ]);
+    assert_eq!(replies[0], "ok");
+    assert_eq!(
+        replies[1],
+        r#"{"r1":29,"r2":29,"shared":13,"fact5":120,"arrowRes":14,"getterRes":14}"#
+    );
+    assert_eq!(
+        replies[2],
+        r#"{"box":[9,true],"sub":"42:hi:2","ev":18,"genVals":[1,4,9,16],"mapped":[3,5,7,9],"threwSyntax":true}"#
+    );
+    assert_eq!(replies[3], "scheduled");
+    assert_eq!(replies[4], "22");
+    assert_eq!(replies[8], "56");
+    assert_eq!(replies[9], "68000");
+}

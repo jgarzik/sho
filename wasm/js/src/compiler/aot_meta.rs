@@ -258,6 +258,7 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
             fast_arity,
             export_idx,
             fast_export_idx,
+            lazy_idx: u32::MAX,
             name,
         });
     }

@@ -148,8 +148,17 @@ pub(super) fn collect_captures_in_func(
     if let Some(r) = &f.rest {
         collect_captures_in_pattern_nested(r, out, &mut inner_this);
     }
-    for s in &f.body {
-        collect_captures_in_stmt(s, true, out, &mut inner_this);
+    if let Some(lazy) = &f.lazy {
+        for name in &lazy.free_idents {
+            out.insert(name.clone());
+        }
+        if lazy.arrow_uses_this {
+            inner_this = true;
+        }
+    } else {
+        for s in &f.body {
+            collect_captures_in_stmt(s, true, out, &mut inner_this);
+        }
     }
     if f.is_arrow && inner_this {
         *arrow_this = true;
@@ -617,7 +626,12 @@ pub(super) fn expr_references_ident(expr: &Expr, target: &str) -> bool {
         | Expr::ImportMeta => false,
         Expr::DynamicImport(e) => expr_references_ident(e, target),
         Expr::Function(_) => false,
-        Expr::Arrow(f) => stmts_reference_ident(&f.body, target),
+        Expr::Arrow(f) => {
+            f.lazy
+                .as_ref()
+                .is_some_and(|l| l.free_idents.iter().any(|n| n == target))
+                || stmts_reference_ident(&f.body, target)
+        }
         Expr::Class(c) => c
             .super_class
             .as_ref()
@@ -720,6 +734,7 @@ pub(super) fn target_has_direct_eval(t: &AssignTarget) -> bool {
 pub(super) fn func_has_direct_eval(f: &FuncNode) -> bool {
     f.params.iter().any(pattern_has_direct_eval)
         || f.rest.as_deref().is_some_and(pattern_has_direct_eval)
+        || f.lazy.as_ref().is_some_and(|l| l.has_direct_eval)
         || stmts_have_direct_eval(&f.body)
 }
 
@@ -1479,8 +1494,15 @@ fn analyze_fast_expr(
             if let Some(r) = &f.rest {
                 analyze_fast_pattern(r, unboxed_locals, true, out);
             }
-            for s in &f.body {
-                analyze_fast_stmt(s, unboxed_locals, true, out);
+            if let Some(lazy) = &f.lazy {
+                out.has_boxed_local_or_nested_fn = true;
+                if lazy.arrow_uses_this {
+                    out.uses_this = true;
+                }
+            } else {
+                for s in &f.body {
+                    analyze_fast_stmt(s, unboxed_locals, true, out);
+                }
             }
         }
         Expr::Class(c) => {
@@ -1563,8 +1585,17 @@ fn collect_mutated_in_func(f: &FuncNode, out: &mut HashSet<String>) {
     if let Some(r) = &f.rest {
         collect_mutated_in_pattern_exprs(r, out);
     }
-    for s in &f.body {
-        collect_mutated_in_stmt(s, out);
+    if let Some(lazy) = &f.lazy {
+        // Conservatively treat any identifier referenced in a deferred body as
+        // potentially mutated so outer direct-call analysis never assumes it is
+        // invariant across calls.
+        for name in &lazy.free_idents {
+            out.insert(name.clone());
+        }
+    } else {
+        for s in &f.body {
+            collect_mutated_in_stmt(s, out);
+        }
     }
 }
 

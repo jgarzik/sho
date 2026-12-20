@@ -298,6 +298,8 @@ pub fn shadow_realm_ctor(rt: &mut Runtime, is_construct: bool) -> JsResult<JsVal
     let mut child = Box::new(Runtime::new());
     child.eval_compiler = rt.eval_compiler;
     child.direct_eval_compiler = rt.direct_eval_compiler;
+    child.delazify_compiler = rt.delazify_compiler;
+    child.lazy_parse_config = rt.lazy_parse_config;
     child.module_sources = rt.module_sources.clone();
     let realm_id = if let Some(reused) = rt.shadow_realm_free.pop() {
         rt.shadow_realms[reused as usize] = Some(child);

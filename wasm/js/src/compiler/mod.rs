@@ -36,8 +36,10 @@ use crate::ast::{ExportDefaultKind, Expr, FuncNode, Pattern, Program, PropKey, S
 use crate::gc::SuspendKind;
 use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
 use crate::js_string::JsString;
-use crate::parser::{parse_eval_program, parse_program};
-use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime, TemplateSiteEntry};
+use crate::parser::{parse_eval_program_with_lazy, parse_lazy_func_slice, parse_program_with_lazy};
+use crate::runtime::{
+    CompiledFuncMeta, CompiledScript, LazyFuncCompiled, LazyFuncEntry, Runtime, TemplateSiteEntry,
+};
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_OBJECT, TAG_STRING,
     TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_TAG_BASE,
@@ -85,6 +87,8 @@ pub struct PendingFuncMeta {
     pub fast_arity: u8,
     pub export_idx: u32,
     pub fast_export_idx: u32,
+    /// Index into `CompiledProgram::lazy_funcs`, or `u32::MAX` if eagerly compiled.
+    pub lazy_idx: u32,
     pub name: String,
 }
 
@@ -97,6 +101,7 @@ pub const NUM_AOT_NODE_BUNDLES: u32 = 13;
 pub struct CompiledProgram {
     pub wasm: Vec<u8>,
     pub funcs: Vec<PendingFuncMeta>,
+    pub lazy_funcs: Vec<LazyFuncEntry>,
     pub num_exports: u32,
     pub const_strings: Vec<JsString>,
     pub const_syms: Vec<JsString>,
@@ -140,15 +145,28 @@ fn compute_tier_up_threshold(num_funcs: usize, wasm_bytes: usize) -> u32 {
     }
 }
 
+fn host_module_compile_with_gc_retry(rt: &mut Runtime, wasm: &[u8]) -> Result<u32, i32> {
+    match host_module_compile(wasm) {
+        Ok(id) => Ok(id),
+        // `RING_ELIMIT` (-4): sweep unreachable dynamic scripts once and retry.
+        Err(-4) => {
+            rt.gc_collect();
+            host_module_compile(wasm)
+        }
+        Err(rc) => Err(rc),
+    }
+}
+
 fn instantiate_and_run_compiled(
     rt: &mut Runtime,
     script_id: u32,
     compiled: CompiledProgram,
+    lazy_source: Option<std::rc::Rc<str>>,
     this_val: JsValue,
     env: Option<GcRef>,
     mod_ctx: ScriptModuleContext,
 ) -> JsResult<JsValue> {
-    let mod_id = match host_module_compile(&compiled.wasm) {
+    let mod_id = match host_module_compile_with_gc_retry(rt, &compiled.wasm) {
         Ok(id) => id,
         Err(rc) => {
             rt.throw_range_error(&format!(
@@ -171,7 +189,11 @@ fn instantiate_and_run_compiled(
         .funcs
         .into_iter()
         .map(|m| {
-            let table_slot = table_slots[m.export_idx as usize];
+            let table_slot = if m.export_idx != u32::MAX {
+                table_slots[m.export_idx as usize]
+            } else {
+                u32::MAX
+            };
             let fast_table_slot = if m.fast_export_idx != u32::MAX {
                 table_slots[m.fast_export_idx as usize]
             } else {
@@ -190,6 +212,7 @@ fn instantiate_and_run_compiled(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
             }
@@ -250,7 +273,12 @@ fn instantiate_and_run_compiled(
             sid
         })
         .collect();
-    let single_func_only = funcs.len() == 1;
+    let single_func_only = funcs.len() == 1 && compiled.lazy_funcs.is_empty();
+    let lazy_source = if compiled.lazy_funcs.is_empty() {
+        None
+    } else {
+        lazy_source
+    };
     let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
     let (hotness, tier_up_threshold) = if single_func_only {
         (u32::MAX, u32::MAX)
@@ -285,6 +313,8 @@ fn instantiate_and_run_compiled(
             hotness,
             tier_up_threshold,
             wasm_bytes,
+            lazy_source,
+            lazy_funcs: compiled.lazy_funcs,
         },
     );
 
@@ -303,17 +333,133 @@ fn instantiate_and_run_compiled(
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
 /// executes natively on `shoken`'s x86-64-v3 backend, and returns the completion value.
 pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
-    let prog = match parse_program(src, force_strict) {
-        Ok(p) => p,
+    let script_id = reserve_script_id(rt);
+    let lazy_cfg = rt.lazy_parse_config;
+    let compiled = crate::slab_alloc::with_compile_scratch(|| {
+        let prog = parse_program_with_lazy(src, force_strict, lazy_cfg)
+            .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+        compile_program_to_wasm(rt, script_id, &prog)
+            .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))
+    });
+    let compiled = match compiled {
+        Ok(c) => c,
         Err(msg) => {
             let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
             rt.throw_syntax_error(clean);
             return Err(JsThrow);
         }
     };
+    let lazy_source = if compiled.lazy_funcs.is_empty() {
+        None
+    } else {
+        Some(std::rc::Rc::<str>::from(src))
+    };
 
-    let script_id = reserve_script_id(rt);
-    let compiled = match compile_program_to_wasm(rt, script_id, &prog) {
+    let global_this = JsValue::from_object(rt.global_obj);
+    instantiate_and_run_compiled(
+        rt,
+        script_id,
+        compiled,
+        lazy_source,
+        global_this,
+        None,
+        ScriptModuleContext::default(),
+    )
+}
+
+/// Delazifies a single pre-parsed function (`parent_script_id`, `lazy_idx`) on
+/// first invocation into its own dynamic WebAssembly module, caching the
+/// compiled target on the parent script and dropping `lazy_source` once all
+/// lazy functions of the parent script have been compiled.
+pub fn delazify_function(
+    rt: &mut Runtime,
+    parent_script_id: u32,
+    lazy_idx: u32,
+) -> JsResult<LazyFuncCompiled> {
+    let (src, entry, mod_ctx) = {
+        let Some(parent) = rt
+            .scripts
+            .get(parent_script_id as usize)
+            .and_then(|s| s.as_ref())
+        else {
+            rt.throw_type_error("Parent script for lazy function was unloaded");
+            return Err(JsThrow);
+        };
+        let Some(src) = parent.lazy_source.clone() else {
+            rt.throw_type_error("Missing source text for lazy function");
+            return Err(JsThrow);
+        };
+        let Some(entry) = parent.lazy_funcs.get(lazy_idx as usize).cloned() else {
+            rt.throw_type_error("Invalid lazy function index");
+            return Err(JsThrow);
+        };
+        let mod_ctx = ScriptModuleContext {
+            import_cells: parent.import_cells.clone(),
+            import_names: parent.import_names.clone(),
+            import_namespaces: parent.import_namespaces.clone(),
+            import_ns_names: parent.import_ns_names.clone(),
+            module_meta: parent.module_meta,
+            module_specifier: parent.module_specifier.clone(),
+        };
+        (src, entry, mod_ctx)
+    };
+
+    let child_script_id = reserve_script_id(rt);
+    let lazy_cfg = rt.lazy_parse_config;
+    // When delazifying a small/medium function (< 4 KiB), compile its inner
+    // helpers eagerly into the same module so they get direct static WASM calls
+    // and avoid extra module compiles/cross-entry tier-ups. Large outer
+    // functions (>= 4 KiB) keep recursive laziness active, and `FORCE_ALL`
+    // always stays recursively lazy for tests.
+    let inner_lazy_cfg = if lazy_cfg == crate::parser::LazyParseConfig::FORCE_ALL
+        || (entry.body_end.saturating_sub(entry.body_start) as usize) >= 4096
+    {
+        lazy_cfg
+    } else {
+        crate::parser::LazyParseConfig::DISABLED
+    };
+    let compiled: Result<CompiledProgram, String> = crate::slab_alloc::with_compile_scratch(|| {
+        let func = parse_lazy_func_slice(
+            &src,
+            entry.params_start,
+            entry.body_start,
+            entry.body_end,
+            &entry.ctx,
+            inner_lazy_cfg,
+        )
+        .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+        let outer_envs: Vec<Vec<EnvVarInfo>> = entry
+            .outer_envs
+            .iter()
+            .map(|frame| {
+                frame
+                    .iter()
+                    .map(|(name, slot, is_const)| EnvVarInfo {
+                        name: name.clone(),
+                        slot: *slot,
+                        is_const: *is_const,
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut mc = ModuleCompiler::new(rt, child_script_id);
+        mc.module_imports = entry.module_imports.clone();
+        mc.module_ns_imports = entry.module_ns_imports.clone();
+        mc.compile_nested_function_full(
+            &func,
+            &outer_envs,
+            &HashMap::default(),
+            entry.is_constructor,
+            entry.self_expr_name.is_some(),
+            entry.in_static_class_member,
+            false,
+            false,
+            None,
+        )
+        .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+        Ok(mc.finish())
+    });
+    let compiled = match compiled {
         Ok(c) => c,
         Err(msg) => {
             let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
@@ -322,15 +468,146 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
         }
     };
 
-    let global_this = JsValue::from_object(rt.global_obj);
-    instantiate_and_run_compiled(
-        rt,
-        script_id,
-        compiled,
-        global_this,
-        None,
-        ScriptModuleContext::default(),
-    )
+    let mod_id = match host_module_compile_with_gc_retry(rt, &compiled.wasm) {
+        Ok(id) => id,
+        Err(rc) => {
+            rt.throw_range_error(&format!(
+                "Failed to compile delazified WebAssembly module (status {rc})"
+            ));
+            return Err(JsThrow);
+        }
+    };
+
+    let mut table_slots = vec![0u32; compiled.num_exports as usize];
+    if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error(&format!(
+            "Failed to instantiate delazified WebAssembly module (status {rc})"
+        ));
+        return Err(JsThrow);
+    }
+
+    let funcs: Vec<CompiledFuncMeta> = compiled
+        .funcs
+        .into_iter()
+        .map(|m| {
+            let table_slot = if m.export_idx != u32::MAX {
+                table_slots[m.export_idx as usize]
+            } else {
+                u32::MAX
+            };
+            let fast_table_slot = if m.fast_export_idx != u32::MAX {
+                table_slots[m.fast_export_idx as usize]
+            } else {
+                u32::MAX
+            };
+            let name_sym = rt.interner.intern(&m.name);
+            let name_str = rt.heap.alloc_string(m.name);
+            CompiledFuncMeta {
+                table_slot,
+                fast_table_slot,
+                fast_arity: m.fast_arity,
+                arity: m.arity,
+                is_arrow: m.is_arrow,
+                is_constructor: m.is_constructor,
+                is_strict: m.is_strict,
+                is_generator: m.is_generator,
+                is_async: m.is_async,
+                has_direct_eval: m.has_direct_eval,
+                lazy_idx: m.lazy_idx,
+                name_sym,
+                name_str,
+            }
+        })
+        .collect();
+    let const_strings: Vec<GcRef> = compiled
+        .const_strings
+        .into_iter()
+        .map(|s| rt.heap.alloc_string(s))
+        .collect();
+    let const_bigints: Vec<GcRef> = compiled
+        .const_bigints
+        .into_iter()
+        .map(|b| rt.heap.alloc_bigint(b))
+        .collect();
+    let template_sites: Vec<TemplateSiteEntry> = compiled
+        .template_sites
+        .into_iter()
+        .map(|(cooked, raw)| {
+            let c = cooked
+                .into_iter()
+                .map(|o| o.map(|s| rt.heap.alloc_string(s)))
+                .collect();
+            let r = raw.into_iter().map(|s| rt.heap.alloc_string(s)).collect();
+            (c, r, None)
+        })
+        .collect();
+    let env_metas: Vec<Vec<(SymId, bool)>> = compiled
+        .env_metas
+        .into_iter()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|(name, is_const)| (rt.interner.intern(&name), is_const))
+                .collect()
+        })
+        .collect();
+
+    let result = LazyFuncCompiled {
+        child_script_id,
+        mod_id,
+        table_slot: funcs[0].table_slot,
+        fast_table_slot: funcs[0].fast_table_slot,
+        fast_arity: funcs[0].fast_arity,
+        has_direct_eval: funcs[0].has_direct_eval,
+    };
+
+    let child_lazy_source = if compiled.lazy_funcs.is_empty() {
+        None
+    } else {
+        Some(src)
+    };
+    let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
+    let tier_up_threshold = compute_tier_up_threshold(funcs.len(), compiled.wasm.len());
+    rt.inc_unoptimized_scripts();
+    let ic_count = compiled.prop_ic_count as usize;
+    rt.register_script(
+        child_script_id,
+        CompiledScript {
+            mod_id,
+            funcs,
+            const_strings,
+            const_syms: Vec::new(),
+            const_shapes: Vec::new(),
+            prop_ics: vec![crate::runtime::PropIc::default(); ic_count],
+            fast_ics: vec![crate::runtime::FastIc::default(); ic_count],
+            const_bigints,
+            template_sites,
+            env_metas,
+            import_cells: mod_ctx.import_cells,
+            import_names: mod_ctx.import_names,
+            import_namespaces: mod_ctx.import_namespaces,
+            import_ns_names: mod_ctx.import_ns_names,
+            module_meta: mod_ctx.module_meta,
+            module_specifier: mod_ctx.module_specifier,
+            hotness: 0,
+            tier_up_threshold,
+            wasm_bytes,
+            lazy_source: child_lazy_source,
+            lazy_funcs: compiled.lazy_funcs,
+        },
+    );
+
+    if let Some(parent) = rt
+        .scripts
+        .get_mut(parent_script_id as usize)
+        .and_then(|s| s.as_mut())
+        && let Some(slot) = parent.lazy_funcs.get_mut(lazy_idx as usize)
+    {
+        slot.compiled = Some(result);
+    }
+
+    Ok(result)
 }
 
 /// Instantiates and executes a host-provided precompiled AOT script bundle
@@ -383,6 +660,7 @@ pub fn eval_precompiled_script(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                lazy_idx: u32::MAX,
                 name_sym,
                 name_str,
             }
@@ -474,6 +752,8 @@ pub fn eval_precompiled_script(
             hotness: u32::MAX,
             tier_up_threshold: u32::MAX,
             wasm_bytes: 0,
+            lazy_source: None,
+            lazy_funcs: Vec::new(),
         },
     );
 
@@ -491,34 +771,14 @@ pub fn eval_direct_source(
     this_val: JsValue,
 ) -> JsResult<JsValue> {
     let allow_new_target = !rt.new_target_stack.is_empty();
-    let prog = match parse_eval_program(src, caller_strict, allow_new_target) {
-        Ok(p) => p,
-        Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
-            return Err(JsThrow);
-        }
-    };
 
-    // Reconstruct outer closure environment metadata from `cur_env` chain.
-    let mut outer_envs: Vec<Vec<EnvVarInfo>> = Vec::new();
-    let mut cur = cur_env;
+    // Find root env outside scratch so `mod_ctx` escapes on regular heap.
     let mut root_env: Option<GcRef> = None;
+    let mut cur = cur_env;
     while let Some(er) = cur {
         root_env = Some(er);
-        let env = rt.heap.get_env(er);
-        let mut infos = Vec::with_capacity(env.names.len());
-        for (slot_idx, &(sym, is_const)) in env.names.iter().enumerate() {
-            infos.push(EnvVarInfo {
-                name: rt.interner.get(sym).into_owned(),
-                slot: slot_idx as u32,
-                is_const,
-            });
-        }
-        outer_envs.push(infos);
-        cur = env.parent;
+        cur = rt.heap.get_env(er).parent;
     }
-    outer_envs.reverse();
 
     // If direct `eval` runs inside an ES module, inherit its live imports,
     // namespace imports, `import.meta`, and lexical specifier for `import()`.
@@ -553,27 +813,68 @@ pub fn eval_direct_source(
         .unwrap_or_default();
 
     let script_id = reserve_script_id(rt);
-    let compiled = {
+    let lazy_cfg = rt.lazy_parse_config;
+    let compiled = crate::slab_alloc::with_compile_scratch(|| {
+        let prog = parse_eval_program_with_lazy(src, caller_strict, allow_new_target, lazy_cfg)
+            .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+
+        // Reconstruct outer closure environment metadata from `cur_env` chain.
+        let mut outer_envs: Vec<Vec<EnvVarInfo>> = Vec::new();
+        let mut env_cur = cur_env;
+        while let Some(er) = env_cur {
+            let env = rt.heap.get_env(er);
+            let mut infos = Vec::with_capacity(env.names.len());
+            for (slot_idx, &(sym, is_const)) in env.names.iter().enumerate() {
+                infos.push(EnvVarInfo {
+                    name: rt.interner.get(sym).into_owned(),
+                    slot: slot_idx as u32,
+                    is_const,
+                });
+            }
+            outer_envs.push(infos);
+            env_cur = env.parent;
+        }
+        outer_envs.reverse();
+
         let mut mc = ModuleCompiler::new(rt, script_id);
         mc.module_imports = mod_ctx.import_names.clone();
         mc.module_ns_imports = mod_ctx.import_ns_names.clone();
         match mc.compile_direct_eval(&prog, &outer_envs) {
-            Ok(()) => mc.finish(),
-            Err(msg) => {
-                let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-                rt.throw_syntax_error(clean);
-                return Err(JsThrow);
-            }
+            Ok(()) => Ok(mc.finish()),
+            Err(msg) => Err(crate::slab_alloc::with_scratch_paused(|| msg.clone())),
+        }
+    });
+    let compiled = match compiled {
+        Ok(c) => c,
+        Err(msg) => {
+            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+            rt.throw_syntax_error(clean);
+            return Err(JsThrow);
         }
     };
 
-    instantiate_and_run_compiled(rt, script_id, compiled, this_val, cur_env, mod_ctx)
+    let lazy_source = if compiled.lazy_funcs.is_empty() {
+        None
+    } else {
+        Some(std::rc::Rc::<str>::from(src))
+    };
+    instantiate_and_run_compiled(
+        rt,
+        script_id,
+        compiled,
+        lazy_source,
+        this_val,
+        cur_env,
+        mod_ctx,
+    )
 }
 
 /// Compiles and instantiates an ES module into two table slots `(init_funcs_slot, entry_slot)`.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_and_instantiate_module(
     rt: &mut Runtime,
     specifier: &str,
+    source: Option<std::rc::Rc<str>>,
     prog: &Program,
     locals: &[crate::modules::ModuleLocalBinding],
     live_imports: &[crate::modules::ModuleImportBinding],
@@ -594,21 +895,25 @@ pub fn compile_and_instantiate_module(
             .collect::<Vec<_>>(),
     ];
 
-    let compiled = {
+    let compiled = crate::slab_alloc::with_compile_scratch(|| {
         let mut mc = ModuleCompiler::new(rt, script_id);
         mc.module_imports = import_names;
         mc.module_ns_imports = ns_names;
         match mc.compile_module(prog, &outer_envs) {
-            Ok(()) => mc.finish(),
-            Err(msg) => {
-                let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-                rt.throw_syntax_error(clean);
-                return Err(JsThrow);
-            }
+            Ok(()) => Ok(mc.finish()),
+            Err(msg) => Err(crate::slab_alloc::with_scratch_paused(|| msg.clone())),
+        }
+    });
+    let compiled = match compiled {
+        Ok(c) => c,
+        Err(msg) => {
+            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+            rt.throw_syntax_error(clean);
+            return Err(JsThrow);
         }
     };
 
-    let mod_id = match host_module_compile(&compiled.wasm) {
+    let mod_id = match host_module_compile_with_gc_retry(rt, &compiled.wasm) {
         Ok(id) => id,
         Err(rc) => {
             rt.throw_range_error(&format!(
@@ -630,7 +935,11 @@ pub fn compile_and_instantiate_module(
         .funcs
         .into_iter()
         .map(|m| {
-            let table_slot = table_slots[m.export_idx as usize];
+            let table_slot = if m.export_idx != u32::MAX {
+                table_slots[m.export_idx as usize]
+            } else {
+                u32::MAX
+            };
             let fast_table_slot = if m.fast_export_idx != u32::MAX {
                 table_slots[m.fast_export_idx as usize]
             } else {
@@ -649,6 +958,7 @@ pub fn compile_and_instantiate_module(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
             }
@@ -717,6 +1027,12 @@ pub fn compile_and_instantiate_module(
             hotness: 0,
             tier_up_threshold,
             wasm_bytes,
+            lazy_source: if compiled.lazy_funcs.is_empty() {
+                None
+            } else {
+                source
+            },
+            lazy_funcs: compiled.lazy_funcs,
         },
     );
     Ok((script_id, init_slot, entry_slot))
@@ -765,6 +1081,7 @@ struct ModuleCompiler<'a> {
     /// WASM type indices for fast register-ABI functions `(rt, env, this, a0..a_{k-1}) -> i64`.
     fast_reg_types: [u32; 4],
     funcs: Vec<PendingFuncMeta>,
+    lazy_funcs: Vec<LazyFuncEntry>,
     /// Optional `(defined_func_idx, fast_arity)` per `fn_idx` for direct static calls.
     fast_wasm_fns: Vec<Option<(usize, u8)>>,
     const_strings: Vec<JsString>,
@@ -843,6 +1160,7 @@ impl<'a> ModuleCompiler<'a> {
             js_fn_type,
             fast_reg_types,
             funcs: Vec::new(),
+            lazy_funcs: Vec::new(),
             fast_wasm_fns: Vec::new(),
             const_strings: Vec::new(),
             const_strings_map: Default::default(),
@@ -877,18 +1195,19 @@ impl<'a> ModuleCompiler<'a> {
             self.wasm.set_defined_func_body(def_idx, body);
         }
         let num_exports = self.wasm.export_count();
-        CompiledProgram {
+        crate::slab_alloc::with_scratch_paused(|| CompiledProgram {
             wasm: self.wasm.finish(),
-            funcs: self.funcs,
+            funcs: self.funcs.clone(),
+            lazy_funcs: self.lazy_funcs.clone(),
             num_exports,
-            const_strings: self.const_strings,
-            const_syms: self.const_syms,
-            const_shapes: self.const_shapes,
-            const_bigints: self.const_bigints,
-            template_sites: self.template_sites,
-            env_metas: self.env_metas,
+            const_strings: self.const_strings.clone(),
+            const_syms: self.const_syms.clone(),
+            const_shapes: self.const_shapes.clone(),
+            const_bigints: self.const_bigints.clone(),
+            template_sites: self.template_sites.clone(),
+            env_metas: self.env_metas.clone(),
             prop_ic_count: self.prop_ic_count,
-        }
+        })
     }
 
     pub(super) fn ensure_lazy_enter(&mut self) -> usize {
@@ -1446,7 +1765,8 @@ impl<'a> ModuleCompiler<'a> {
             return SymRef::Direct(crate::intern::SYM_LENGTH.0);
         }
         if let Some(rt) = self.rt.as_mut() {
-            SymRef::Direct(rt.interner.intern(name).0)
+            let id = crate::slab_alloc::with_scratch_paused(|| rt.interner.intern(name).0);
+            SymRef::Direct(id)
         } else {
             let s = JsString::from_str_slice(name);
             SymRef::Portable(self.intern_portable_sym(&s))
@@ -1455,7 +1775,8 @@ impl<'a> ModuleCompiler<'a> {
 
     fn intern_js_sym(&mut self, s: &JsString) -> SymRef {
         if let Some(rt) = self.rt.as_mut() {
-            SymRef::Direct(rt.interner.intern_js_string(s).0)
+            let id = crate::slab_alloc::with_scratch_paused(|| rt.interner.intern_js_string(s).0);
+            SymRef::Direct(id)
         } else {
             SymRef::Portable(self.intern_portable_sym(s))
         }
@@ -1463,7 +1784,9 @@ impl<'a> ModuleCompiler<'a> {
 
     fn ensure_global_lex_cell(&mut self, sym: SymRef) -> Option<u32> {
         if let (Some(rt), SymRef::Direct(sym_id)) = (self.rt.as_deref_mut(), sym) {
-            let idx = rt.ensure_global_lex_cell(crate::value::SymId(sym_id));
+            let idx = crate::slab_alloc::with_scratch_paused(|| {
+                rt.ensure_global_lex_cell(crate::value::SymId(sym_id))
+            });
             (idx < (1 << 24)).then_some(idx)
         } else {
             None
@@ -1526,6 +1849,7 @@ impl<'a> ModuleCompiler<'a> {
             fast_arity: 0xFF,
             export_idx,
             fast_export_idx: u32::MAX,
+            lazy_idx: u32::MAX,
             name: String::new(),
         });
         let slot_idx = self
@@ -1567,6 +1891,7 @@ impl<'a> ModuleCompiler<'a> {
             fast_arity: 0xFF,
             export_idx,
             fast_export_idx: u32::MAX,
+            lazy_idx: u32::MAX,
             name: String::new(),
         });
         let slot_idx = self
@@ -1609,6 +1934,7 @@ impl<'a> ModuleCompiler<'a> {
             fast_arity: 0xFF,
             export_idx: init_export_idx,
             fast_export_idx: u32::MAX,
+            lazy_idx: u32::MAX,
             name: String::new(),
         });
         let init_slot_idx = self
@@ -1628,6 +1954,7 @@ impl<'a> ModuleCompiler<'a> {
             fast_arity: 0xFF,
             export_idx: entry_export_idx,
             fast_export_idx: u32::MAX,
+            lazy_idx: u32::MAX,
             name: String::new(),
         });
         let entry_slot_idx = self
@@ -1777,6 +2104,7 @@ impl<'a> ModuleCompiler<'a> {
     ) -> Option<(u8, capture::FastFuncAnalysis)> {
         if disallow_fast_reg
             || base_ctor_init_fields
+            || func.lazy.is_some()
             || func.is_generator
             || func.is_async
             || func.rest.is_some()
@@ -1847,6 +2175,7 @@ impl<'a> ModuleCompiler<'a> {
             fast_arity,
             export_idx,
             fast_export_idx: export_idx + 1,
+            lazy_idx: u32::MAX,
             name: func.name.clone().unwrap_or_default(),
         });
         let abi_slot_idx = self
@@ -1923,6 +2252,67 @@ impl<'a> ModuleCompiler<'a> {
             .iter()
             .take_while(|p| !matches!(p, Pattern::Default { .. }))
             .count() as u32;
+
+        // Deferred lazy function: emit zero WASM code upfront and record a
+        // compact descriptor on `self.lazy_funcs` for on-demand delazification.
+        if let Some(lazy) = &func.lazy {
+            debug_assert!(pre_reserved.is_none());
+            let lazy_idx = self.lazy_funcs.len() as u32;
+            let fn_idx = self.reserve_func(PendingFuncMeta {
+                arity,
+                is_arrow: func.is_arrow,
+                is_constructor: is_constructor && !func.is_generator && !func.is_async,
+                is_strict: func.is_strict,
+                is_generator: func.is_generator,
+                is_async: func.is_async,
+                has_direct_eval: lazy.has_direct_eval,
+                fast_arity: 0xFF,
+                export_idx: u32::MAX,
+                fast_export_idx: u32::MAX,
+                lazy_idx,
+                name: func.name.clone().unwrap_or_default(),
+            });
+            let outer_snap: Vec<Vec<(String, u32, bool)>> = outer_envs
+                .iter()
+                .map(|frame| {
+                    frame
+                        .iter()
+                        .map(|v| (v.name.clone(), v.slot, v.is_const))
+                        .collect()
+                })
+                .collect();
+            self.lazy_funcs.push(LazyFuncEntry {
+                func_idx: fn_idx,
+                params_start: lazy.params_start,
+                body_start: lazy.body_start,
+                body_end: lazy.body_end,
+                ctx: crate::parser::LazyFuncContext {
+                    name: func.name.clone(),
+                    is_arrow: func.is_arrow,
+                    is_method: func.is_method,
+                    is_generator: func.is_generator,
+                    is_async: func.is_async,
+                    parent_strict: lazy.parent_strict,
+                    is_module: lazy.is_module,
+                    in_method: lazy.in_method,
+                    in_derived_ctor: lazy.in_derived_ctor,
+                    allow_new_target: lazy.allow_new_target,
+                },
+                outer_envs: outer_snap,
+                module_imports: self.module_imports.clone(),
+                module_ns_imports: self.module_ns_imports.clone(),
+                self_expr_name: if is_fn_expr && !func.is_arrow && !func.is_method {
+                    func.name.clone()
+                } else {
+                    None
+                },
+                is_constructor,
+                in_static_class_member,
+                compiled: None,
+            });
+            return Ok(fn_idx);
+        }
+
         let fast_elig = Self::check_fast_reg_eligibility(
             func,
             is_fn_expr,
@@ -1951,6 +2341,7 @@ impl<'a> ModuleCompiler<'a> {
                 fast_arity,
                 export_idx,
                 fast_export_idx,
+                lazy_idx: u32::MAX,
                 name: func.name.clone().unwrap_or_default(),
             });
             let abi_slot_idx = self
@@ -2041,6 +2432,7 @@ impl<'a> ModuleCompiler<'a> {
             fast_arity: 0xFF,
             export_idx,
             fast_export_idx: u32::MAX,
+            lazy_idx: u32::MAX,
             name: String::new(),
         });
         let slot_idx = self
@@ -2176,62 +2568,64 @@ impl<'a> ModuleCompiler<'a> {
         outer_direct_fns: &HashMap<String, DirectFnInfo>,
         fast_reg: Option<(u8, capture::FastFuncAnalysis)>,
     ) -> Result<FuncBody, String> {
-        // Analyze names referenced inside nested functions to decide which
-        // bindings must be heap-allocated in a `JsEnv` vs shadow-stack locals.
-        let mut captured_names = HashSet::default();
-        let mut arrow_uses_this = false;
-        for p in params {
-            collect_captures_in_pattern(p, false, &mut captured_names, &mut arrow_uses_this);
-        }
-        if let Some(r) = rest {
-            collect_captures_in_pattern(r, false, &mut captured_names, &mut arrow_uses_this);
-        }
-        for s in stmts {
-            collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
-        }
-        if arrow_uses_this && !flags.is_arrow {
-            captured_names.insert("$this".to_owned());
-        }
+        crate::slab_alloc::with_scratch_checkpoint(|| {
+            // Analyze names referenced inside nested functions to decide which
+            // bindings must be heap-allocated in a `JsEnv` vs shadow-stack locals.
+            let mut captured_names = HashSet::default();
+            let mut arrow_uses_this = false;
+            for p in params {
+                collect_captures_in_pattern(p, false, &mut captured_names, &mut arrow_uses_this);
+            }
+            if let Some(r) = rest {
+                collect_captures_in_pattern(r, false, &mut captured_names, &mut arrow_uses_this);
+            }
+            for s in stmts {
+                collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
+            }
+            if arrow_uses_this && !flags.is_arrow {
+                captured_names.insert("$this".to_owned());
+            }
 
-        flags.has_direct_eval = params.iter().any(pattern_has_direct_eval)
-            || rest.is_some_and(pattern_has_direct_eval)
-            || stmts_have_direct_eval(stmts);
-        self.funcs[fn_idx as usize].has_direct_eval = flags.has_direct_eval;
-        let uses_arguments = !flags.is_arrow
-            && !flags.is_script
-            && !flags.is_direct_eval
-            && (flags.has_direct_eval || stmts_reference_ident(stmts, "arguments"));
+            flags.has_direct_eval = params.iter().any(pattern_has_direct_eval)
+                || rest.is_some_and(pattern_has_direct_eval)
+                || stmts_have_direct_eval(stmts);
+            self.funcs[fn_idx as usize].has_direct_eval = flags.has_direct_eval;
+            let uses_arguments = !flags.is_arrow
+                && !flags.is_script
+                && !flags.is_direct_eval
+                && (flags.has_direct_eval || stmts_reference_ident(stmts, "arguments"));
 
-        let unboxed_locals = if !flags.is_generator
-            && !flags.is_async
-            && !flags.has_direct_eval
-            && !flags.is_direct_eval
-            && !flags.is_script
-        {
-            num_analysis::infer_local_numeric_kinds(params, rest, stmts, &captured_names)
-        } else {
-            HashMap::default()
-        };
-        let mut fc = FuncCompiler::new_with_fast(
-            self,
-            fn_idx,
-            flags,
-            captured_names,
-            outer_envs.to_vec(),
-            outer_direct_fns.clone(),
-            fast_reg,
-        );
-        fc.unboxed_locals = unboxed_locals;
+            let unboxed_locals = if !flags.is_generator
+                && !flags.is_async
+                && !flags.has_direct_eval
+                && !flags.is_direct_eval
+                && !flags.is_script
+            {
+                num_analysis::infer_local_numeric_kinds(params, rest, stmts, &captured_names)
+            } else {
+                HashMap::default()
+            };
+            let mut fc = FuncCompiler::new_with_fast(
+                self,
+                fn_idx,
+                flags,
+                captured_names,
+                outer_envs.to_vec(),
+                outer_direct_fns.clone(),
+                fast_reg,
+            );
+            fc.unboxed_locals = unboxed_locals;
 
-        fc.compile_body(
-            params,
-            rest,
-            stmts,
-            self_expr_name,
-            uses_arguments,
-            arrow_uses_this,
-        )?;
-        fc.finish()
+            fc.compile_body(
+                params,
+                rest,
+                stmts,
+                self_expr_name,
+                uses_arguments,
+                arrow_uses_this,
+            )?;
+            crate::slab_alloc::with_scratch_paused(|| fc.finish())
+        })
     }
 }
 

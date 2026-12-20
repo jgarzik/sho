@@ -14,7 +14,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use shoken::{
@@ -43,7 +43,7 @@ struct JsCase {
 }
 
 const JS_CASES: &[JsCase] = &[
-    // --- A. Continuity core (exact 8 cases tracked in doc/perf-ideas.md) ---
+    // --- A. Continuity core (8 baseline cases tracked in doc/benchmark.md) ---
     JsCase {
         name: "cold_expr_1_plus_2",
         category: "startup",
@@ -227,6 +227,84 @@ const JS_CASES: &[JsCase] = &[
         is_async: false,
     },
 ];
+
+/// Builds a realistic ~290 KiB JS bundle with 300 distinct non-trivial
+/// functions (plus 300 nested helpers) where only 30 (10%) are invoked on
+/// startup.
+fn build_large_cold_bundle_300fn() -> (String, String) {
+    use std::fmt::Write as _;
+
+    let mut defs = String::with_capacity(320 * 1024);
+    defs.push_str("const BUNDLE_SEED = 17;\n");
+    for i in 0..300usize {
+        let k1 = (i * 7 + 3) % 97 + 1;
+        let k2 = (i * 13 + 5) % 89 + 1;
+        let k3 = (i * 19 + 11) % 73 + 1;
+        let _ = writeln!(
+            defs,
+            "function mod_fn_{i}(x, y) {{\n\
+             \x20 const base = (x + {k1}) * {k2} + BUNDLE_SEED;\n\
+             \x20 const state = {{ id: {i}, acc: base & 65535, tag: 'm{i}', extra: y + {k3} }};\n\
+             \x20 function inner_step_{i}(v, n) {{\n\
+             \x20   let t = v ^ (n + {k1});\n\
+             \x20   if ((t & 3) === 0) {{ t = (t + state.extra) & 65535; }}\n\
+             \x20   else if ((t & 3) === 1) {{ t = (t * 3 + {k2}) & 65535; }}\n\
+             \x20   else {{ t = (t + (n * {k3})) & 65535; }}\n\
+             \x20   return t;\n\
+             \x20 }}\n\
+             \x20 const items = [state.acc, state.extra, {k1}, {k2}, {k3}];\n\
+             \x20 let total = state.id;\n\
+             \x20 for (let j = 0; j < items.length; j++) {{\n\
+             \x20   const cur = items[j];\n\
+             \x20   total = (total + inner_step_{i}(cur, j)) & 65535;\n\
+             \x20   if ((total & 7) === 3) {{ state.acc = (state.acc + cur) & 65535; }}\n\
+             \x20   else {{ state.extra = (state.extra ^ cur) & 65535; }}\n\
+             \x20 }}\n\
+             \x20 const summary = state.tag.length + state.acc + state.extra;\n\
+             \x20 const bonus = (x > y) ? ((x - y) * {k1}) : ((y - x) * {k2});\n\
+             \x20 let tail = 0;\n\
+             \x20 for (let r = 0; r < 4; r++) {{ tail = (tail + ((total + r * {k3}) & 255)) & 65535; }}\n\
+             \x20 return (total + summary + bonus + tail) & 1048575;\n\
+             }}"
+        );
+    }
+
+    let mut run_body = String::with_capacity(4096);
+    run_body.push_str("let sum = 0;\n");
+    for i in (0..300usize).step_by(10) {
+        let _ = writeln!(
+            run_body,
+            "sum = (sum + mod_fn_{i}({i}, {})) & 1073741823;",
+            i + 5
+        );
+    }
+    run_body.push_str("return sum;");
+
+    let script = format!("(() => {{\n{defs}{run_body}\n}})()");
+    let setup = format!("{defs}function __bench() {{\n{run_body}\n}}");
+    (script, setup)
+}
+
+fn all_js_cases() -> &'static [JsCase] {
+    static CASES: OnceLock<Vec<JsCase>> = OnceLock::new();
+    CASES
+        .get_or_init(|| {
+            let mut cases = JS_CASES.to_vec();
+            let (script, setup) = build_large_cold_bundle_300fn();
+            cases.push(JsCase {
+                name: "large_cold_bundle_300fn",
+                category: "macro_bundle",
+                script: Box::leak(script.into_boxed_str()),
+                setup: Box::leak(setup.into_boxed_str()),
+                run_expr: "__bench()",
+                steady_iters: 20,
+                expected: "1140442",
+                is_async: false,
+            });
+            cases
+        })
+        .as_slice()
+}
 
 // ---------------------------------------------------------------------------
 // Layer-A raw WebAssembly isolation kernels (minimal hand-encoded Core 1.0)
@@ -614,8 +692,8 @@ fn run_sho_warm(
     case: &JsCase,
     runs: usize,
 ) -> WarmRunResult {
-    let (in_tx, in_rx) = kernel.create_channel(runs * 2 + 4, 256 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(runs * 2 + 4, 256 * 1024);
+    let (in_tx, in_rx) = kernel.create_channel(runs * 2 + 4, 2 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(runs * 2 + 4, 2 * 1024 * 1024);
     let mut caps = CapTable::new();
     caps.set_allow_code_load(true);
     let h_in = caps.insert(in_rx).unwrap();
@@ -686,8 +764,8 @@ fn run_sho_steady(
     iters_override: Option<usize>,
 ) -> WarmRunResult {
     let iters = iters_override.unwrap_or(case.steady_iters).max(1);
-    let (in_tx, in_rx) = kernel.create_channel(runs * 2 + 8, 256 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(runs * 2 + 8, 256 * 1024);
+    let (in_tx, in_rx) = kernel.create_channel(runs * 2 + 8, 2 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(runs * 2 + 8, 2 * 1024 * 1024);
     let mut caps = CapTable::new();
     caps.set_allow_code_load(true);
     let h_in = caps.insert(in_rx).unwrap();
@@ -876,7 +954,7 @@ fn json_escape(s: &str) -> String {
 
 fn print_list_json() {
     print!("{{\"js_cases\":[");
-    for (i, c) in JS_CASES.iter().enumerate() {
+    for (i, c) in all_js_cases().iter().enumerate() {
         if i > 0 {
             print!(",");
         }
@@ -1043,7 +1121,7 @@ fn main() {
     let kernel = Kernel::new(1);
 
     if mode == "warm" || mode == "steady" {
-        for case in JS_CASES {
+        for case in all_js_cases() {
             if !filter_cases.is_empty() && !filter_cases.iter().any(|c| c == case.name) {
                 continue;
             }
@@ -1102,7 +1180,7 @@ fn main() {
         "benchmark", "category", "warm med", "steady med", "dyn x64 B"
     );
     println!("{}", "-".repeat(86));
-    for case in JS_CASES {
+    for case in all_js_cases() {
         if !filter_cases.is_empty() && !filter_cases.iter().any(|c| c == case.name) {
             continue;
         }

@@ -7,7 +7,7 @@ use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::ast::{ExportDefaultKind, ImportSpecifier, Pattern, Program, Stmt, VarKind};
 use crate::gc::{JsFunction, JsObject, PropertyAttrs};
 use crate::intern::SYM_WK_TO_STRING_TAG;
-use crate::parser::parse_module;
+use crate::parser::parse_module_with_lazy;
 use crate::runtime::{ModuleExportTarget, ModuleRecord, ModuleStatus, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
@@ -236,7 +236,7 @@ fn parse_graph(
         rt.throw_syntax_error(&format!("Cannot find module '{spec}'"));
         return Err(JsThrow);
     };
-    let prog = match parse_module(&src) {
+    let prog = match parse_module_with_lazy(&src, rt.lazy_parse_config) {
         Ok(p) => p,
         Err(msg) => {
             let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
@@ -812,9 +812,14 @@ fn link_new_modules_inner(
 
         let env = rt.module_records[spec].env.expect("module env");
         let meta_obj = rt.module_records[spec].meta_obj;
+        let mod_src = rt
+            .module_sources
+            .get(spec)
+            .map(|s| std::rc::Rc::<str>::from(s.as_str()));
         let (script_id, init_slot, entry_slot) = crate::compiler::compile_and_instantiate_module(
             rt,
             spec,
+            mod_src,
             prog,
             locals,
             &live_imports,

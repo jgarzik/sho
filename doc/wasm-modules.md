@@ -90,11 +90,11 @@ stays compatible with both JIT and build-time `shoken::aot`:
 - **Zero `thread_local!` in native `rlib` APIs:** Place guest `thread_local!`
   instances, staging buffers, and `#[unsafe(no_mangle)] pub extern "C"` exports
   exclusively in `#[cfg(target_arch = "wasm32")] mod abi;` (matching
-  `wasm/dom`, `wasm/css`, `wasm/unicode`, and `wasm/regexp`). Native `rlib`
-  consumers must use idiomatic Rust APIs with explicitly owned state
-  (`Dom`, `RegExpStore`) or direct pure queries (`shomado_unicode::*`) and
-  split read/write traits (`DomRead`, `DomMut`), with zero TLS or emulated
-  WASM marshalling.
+  `wasm/dom`, `wasm/html`, `wasm/css`, `wasm/unicode`, and `wasm/regexp`).
+  Native `rlib` consumers must use idiomatic Rust APIs with explicitly owned
+  state (`Dom`, `RegExpStore`) or direct pure queries (`shomado_unicode::*`)
+  and split read/write traits (`DomRead`, `DomMut`), with zero TLS or
+  emulated WASM marshalling.
 
 ## Check-in checklist
 

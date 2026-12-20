@@ -91,12 +91,49 @@ pub struct SwitchCase {
     pub body: Vec<Stmt>,
 }
 
+/// Pre-parsed metadata for a lazily deferred function body (`body` is empty
+/// until delazification on first invocation).
+#[derive(Clone, Debug)]
+pub struct LazyFuncBody {
+    /// Byte offset of the parameter list start in the root script source
+    /// (`(` for functions/methods or first param token for arrow functions).
+    pub params_start: u32,
+    /// Byte offset of the opening `{` of the function body in the root source.
+    pub body_start: u32,
+    /// Exclusive byte offset immediately after the closing `}` in the root source.
+    pub body_end: u32,
+    /// Strictness inherited from the enclosing scope before any `"use strict"`
+    /// directive inside this function's own prologue.
+    pub parent_strict: bool,
+    /// Whether this function was parsed inside an ES module.
+    pub is_module: bool,
+    /// Whether `super.prop` is allowed inside this function body.
+    pub in_method: bool,
+    /// Whether `super()` is allowed inside this function body.
+    pub in_derived_ctor: bool,
+    /// Whether `new.target` is allowed inside this function body.
+    pub allow_new_target: bool,
+    /// Conservatively collected identifier names referenced inside this lazy
+    /// body (and any nested lazy bodies) for outer capture analysis.
+    pub free_idents: Vec<String>,
+    /// Unresolved `#private` names referenced inside this lazy body (validated
+    /// against enclosing class private scopes).
+    pub private_refs: Vec<String>,
+    /// True if any direct `eval(...)` call occurs in this or a nested body.
+    pub has_direct_eval: bool,
+    /// True if `this` is referenced in an arrow scope reaching the enclosing fn.
+    pub arrow_uses_this: bool,
+    /// True if `arguments` is referenced in this function body.
+    pub uses_arguments: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FuncNode {
     pub name: Option<String>,
     pub params: Vec<Pattern>,
     pub rest: Option<Box<Pattern>>,
     pub body: Vec<Stmt>,
+    pub lazy: Option<Box<LazyFuncBody>>,
     pub is_arrow: bool,
     pub is_strict: bool,
     pub is_method: bool,
@@ -347,9 +384,9 @@ pub enum Expr {
         raw: Vec<JsString>,
         exprs: Vec<Expr>,
     },
-    Function(FuncNode),
-    Arrow(FuncNode),
-    Class(ClassNode),
+    Function(Box<FuncNode>),
+    Arrow(Box<FuncNode>),
+    Class(Box<ClassNode>),
     Unary(UnaryOp, Box<Expr>),
     Update {
         op: UpdateOp,

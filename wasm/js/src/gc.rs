@@ -1080,9 +1080,10 @@ impl CompiledFnData {
     pub const FLAG_ASYNC: u8 = 1 << 3;
     pub const FLAG_CONSTRUCTOR: u8 = 1 << 4;
     pub const FLAG_HAS_DIRECT_EVAL: u8 = 1 << 5;
+    pub const FLAG_LAZY: u8 = 1 << 6;
     /// Bitmask of flags that disqualify a function from the inline `call_indirect` fast path.
     pub const FLAG_SLOW_CALL_MASK: u8 =
-        Self::FLAG_GENERATOR | Self::FLAG_ASYNC | Self::FLAG_HAS_DIRECT_EVAL;
+        Self::FLAG_GENERATOR | Self::FLAG_ASYNC | Self::FLAG_HAS_DIRECT_EVAL | Self::FLAG_LAZY;
 
     #[inline]
     pub fn env(self) -> Option<GcRef> {
@@ -1101,6 +1102,11 @@ impl CompiledFnData {
     #[inline]
     pub fn is_arrow(self) -> bool {
         (self.flags & Self::FLAG_ARROW) != 0
+    }
+
+    #[inline]
+    pub fn is_lazy(self) -> bool {
+        (self.flags & Self::FLAG_LAZY) != 0
     }
 
     #[inline]
