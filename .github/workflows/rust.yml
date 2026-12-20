@@ -1,29 +1,40 @@
 name: Rust
-on: [push, pull_request]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
 jobs:
-  test:
+  lint-and-wasm:
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_RELEASE_LTO: off
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
       - uses: actions/checkout@v4
-      - name: Cache WebAssembly Core 3.0 spec suite
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/sho/wasm-spec
-          key: wasm-spec-${{ hashFiles('tests/spec/manifest.txt') }}
-      - name: Cache TC39 Test262 suite
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/sho/test262
-          key: test262-${{ hashFiles('tests/test262/manifest.txt') }}
-      - name: Cache WPT and html5lib document fixtures
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/sho/document
-          key: document-${{ hashFiles('tests/document/manifest') }}
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint-and-wasm
+          cache-on-failure: true
+          workspaces: |
+            .
+            wasm/dom
+            wasm/html
+            wasm/css
+            wasm/unicode
+            wasm/regexp
+            wasm/js
       - name: Check pure-Rust sources and dependencies
         run: |
           if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
@@ -31,33 +42,149 @@ jobs:
           if grep -E '^(cc|cmake|bindgen|wasmtime|wasmer|wasmi) |^[a-zA-Z0-9_-]+-sys ' "$RUNNER_TEMP/deps"; then exit 1; fi
           cargo tree -p shoken --depth 1 --edges normal,build --locked --prefix none > "$RUNNER_TEMP/shoken-deps"
           if grep -Ev '^(shoken |libc |cranelift-codegen |cranelift-frontend )' "$RUNNER_TEMP/shoken-deps"; then exit 1; fi
-      - run: cargo fmt --all --check
-      - run: cargo fmt --manifest-path wasm/dom/Cargo.toml --check
-      - run: cargo fmt --manifest-path wasm/html/Cargo.toml --check
-      - run: cargo fmt --manifest-path wasm/css/Cargo.toml --check
-      - run: cargo fmt --manifest-path wasm/unicode/Cargo.toml --check
-      - run: cargo fmt --manifest-path wasm/regexp/Cargo.toml --check
-      - run: cargo fmt --manifest-path wasm/js/Cargo.toml --check
-      - run: cargo clippy --workspace --release --locked --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path wasm/dom/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path wasm/dom/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-      - run: cargo clippy --manifest-path wasm/html/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path wasm/html/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-      - run: cargo clippy --manifest-path wasm/css/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path wasm/css/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-      - run: cargo clippy --manifest-path wasm/unicode/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path wasm/unicode/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-      - run: cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-      - run: cargo clippy --manifest-path wasm/js/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-      - run: cargo test --manifest-path wasm/dom/Cargo.toml --locked
-      - run: cargo test --manifest-path wasm/html/Cargo.toml --locked
-      - run: cargo test --manifest-path wasm/css/Cargo.toml --locked
-      - run: cargo test --manifest-path wasm/unicode/Cargo.toml --locked
-      - run: cargo test --manifest-path wasm/regexp/Cargo.toml --locked
-      - run: cargo test --manifest-path wasm/js/Cargo.toml --locked
-      - run: cargo test --workspace --release --locked
-      - name: Test with overflow checks
-        run: cargo test --workspace --locked
-      - run: cargo build --workspace --release --locked
+      - name: Format checks
+        run: |
+          cargo fmt --all --check
+          for m in dom html css unicode regexp js; do
+            cargo fmt --manifest-path "wasm/$m/Cargo.toml" --check
+          done
+      - name: Clippy and unit tests for wasm/* modules
+        run: |
+          for m in dom html css unicode regexp js; do
+            cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --all-targets -- -D warnings
+            cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --target wasm32-unknown-unknown --release -- -D warnings
+            cargo test --manifest-path "wasm/$m/Cargo.toml" --locked
+          done
+      - name: Workspace clippy
+        run: cargo clippy --workspace --release --locked --all-targets -- -D warnings
+
+  test-release:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_RELEASE_LTO: off
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache WebAssembly Core 3.0 spec suite
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sho/wasm-spec
+          key: wasm-spec-${{ hashFiles('tests/spec/manifest.txt') }}
+      - name: Cache WPT and html5lib document fixtures
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sho/document
+          key: document-${{ hashFiles('tests/document/manifest') }}
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-release
+          cache-on-failure: true
+          workspaces: |
+            .
+            wasm/dom
+            wasm/html
+            wasm/css
+            wasm/unicode
+            wasm/regexp
+            wasm/js
+      - name: Run workspace release tests (excluding sharded Test262)
+        run: cargo test --workspace --release --locked -- --skip test262_curated_ecmascript_compliance
+
+  test-overflow:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 2
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: true
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: true
+      CARGO_PROFILE_TEST_OPT_LEVEL: 2
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: true
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: true
+      CARGO_PROFILE_RELEASE_LTO: off
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache WebAssembly Core 3.0 spec suite
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sho/wasm-spec
+          key: wasm-spec-${{ hashFiles('tests/spec/manifest.txt') }}
+      - name: Cache WPT and html5lib document fixtures
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sho/document
+          key: document-${{ hashFiles('tests/document/manifest') }}
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-overflow
+          cache-on-failure: true
+          workspaces: |
+            .
+            wasm/dom
+            wasm/html
+            wasm/css
+            wasm/unicode
+            wasm/regexp
+            wasm/js
+      - name: Run workspace overflow-checked tests (excluding sharded Test262)
+        run: cargo test --workspace --locked -- --skip test262_curated_ecmascript_compliance
+
+  build-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-release
+          cache-on-failure: true
+          workspaces: .
+      - name: Build shipping release binaries (full LTO)
+        run: cargo build --workspace --release --locked
+
+  test262:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [release, overflow]
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache TC39 Test262 suite
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sho/test262
+          key: test262-${{ hashFiles('tests/test262/manifest.txt') }}
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test262-${{ matrix.profile }}
+          cache-on-failure: true
+          workspaces: |
+            .
+            wasm/unicode
+            wasm/regexp
+            wasm/js
+      - name: Run Test262 shard ${{ matrix.shard }}/4 (${{ matrix.profile }})
+        env:
+          SHO_TEST262_SHARD: ${{ matrix.shard }}/4
+          CARGO_PROFILE_RELEASE_LTO: off
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+          CARGO_PROFILE_DEV_OPT_LEVEL: 2
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: true
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: true
+          CARGO_PROFILE_TEST_OPT_LEVEL: 2
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: true
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: true
+        run: |
+          if [ "${{ matrix.profile }}" = "release" ]; then
+            cargo test -p shoken --release --locked --test test262
+          else
+            cargo test -p shoken --locked --test test262
+          fi
