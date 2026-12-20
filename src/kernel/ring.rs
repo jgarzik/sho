@@ -705,11 +705,32 @@ fn dispatch_guest_sqe(
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),
         },
-        OP_FS_TRUNCATE => push_ready(handle_guest_fs_truncate(caller, caps, sqe)?),
-        OP_FS_UTIMENS => push_ready(handle_guest_fs_utimens(caller, caps, sqe)?),
-        OP_FS_LINK => push_ready(handle_guest_fs_link(caller, caps, sqe)?),
-        OP_FS_SYMLINK => push_ready(handle_guest_fs_symlink(caller, caps, sqe)?),
-        OP_FS_READLINK => push_ready(handle_guest_fs_readlink(caller, caps, sqe)?),
+        OP_FS_TRUNCATE => {
+            match handle_guest_fs_truncate(caller, caps, ring_state, sqe, sync_direct)? {
+                Some(cqe) => push_ready(cqe),
+                None => return Ok(true),
+            }
+        }
+        OP_FS_UTIMENS => match handle_guest_fs_utimens(caller, caps, ring_state, sqe, sync_direct)?
+        {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_LINK => match handle_guest_fs_link(caller, caps, ring_state, sqe, sync_direct)? {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_SYMLINK => match handle_guest_fs_symlink(caller, caps, ring_state, sqe, sync_direct)?
+        {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_READLINK => {
+            match handle_guest_fs_readlink(caller, caps, ring_state, sqe, sync_direct)? {
+                Some(cqe) => push_ready(cqe),
+                None => return Ok(true),
+            }
+        }
         OP_NET_SOCKET => match handle_guest_net_socket(caps, ring_state, sqe) {
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),

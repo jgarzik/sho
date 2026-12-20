@@ -2,10 +2,11 @@
 
 use crate::gc::ObjectKind;
 use crate::host::{
-    FS_FSYNC_DATA, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL, FS_OPEN_READ,
-    FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, GuestCqe,
-    GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ,
-    OP_FS_READDIR, OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK, OP_FS_WRITE, OP_IO_CLOSE,
+    FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
+    FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE,
+    FS_UNLINK_DIR, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_FSYNC, OP_FS_LINK, OP_FS_MKDIR,
+    OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_READLINK, OP_FS_RENAME, OP_FS_STAT,
+    OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK, OP_FS_UTIMENS, OP_FS_WRITE, OP_IO_CLOSE,
     RING_EBUFFER_TOO_SMALL, RING_EIO, RING_EPERM, RING_OK, host_ring_submit_one,
 };
 use crate::node::{
@@ -681,7 +682,35 @@ pub(super) fn b_fs_stat_at_sync(
     stat_to_js_object(rt, st)
 }
 
-/// Directory-handle-relative `OP_FS_READDIR` directly against an open `dir_cap`.
+fn arg_u64_val(rt: &mut Runtime, args: &[JsValue], idx: usize, default: u64) -> JsResult<u64> {
+    let Some(&v) = args.get(idx) else {
+        return Ok(default);
+    };
+    if v.is_undefined() || v.is_null() {
+        return Ok(default);
+    }
+    if let Some(bi) = v.as_bigint_ref() {
+        return Ok(rt.heap.get_bigint(bi).to_u64_wrapping());
+    }
+    Ok(rt.to_number(v)?.max(0.0) as u64)
+}
+
+fn arg_i64_val(rt: &mut Runtime, args: &[JsValue], idx: usize, default: i64) -> JsResult<i64> {
+    let Some(&v) = args.get(idx) else {
+        return Ok(default);
+    };
+    if v.is_undefined() || v.is_null() {
+        return Ok(default);
+    }
+    if let Some(bi) = v.as_bigint_ref() {
+        return Ok(rt.heap.get_bigint(bi).to_i64_wrapping());
+    }
+    Ok(rt.to_number(v)? as i64)
+}
+
+/// Directory-handle-relative `OP_FS_READDIR` directly against an open `dir_cap`,
+/// starting at kernel directory cookie `start_cookie` and preserving each entry's
+/// `(name, type, cookie, ino)`.
 pub(super) fn b_fs_readdir_fd_sync(
     rt: &mut Runtime,
     _this: JsValue,
@@ -689,9 +718,10 @@ pub(super) fn b_fs_readdir_fd_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let dir_cap = arg_u32(rt, args, 0, 0)?;
+    let start_cookie = arg_u64_val(rt, args, 1, 0)?;
     let mut buf = vec![0u8; 64 * 1024];
-    let mut entries: Vec<(String, u8)> = Vec::new();
-    let mut cookie: u64 = 0;
+    let mut entries: Vec<(String, u8, u64, u64)> = Vec::new();
+    let mut cookie: u64 = start_cookie;
     loop {
         let cqe = host_ring_submit_one(GuestSqe {
             opcode: OP_FS_READDIR,
@@ -721,6 +751,7 @@ pub(super) fn b_fs_readdir_fd_sync(
         while pos + 20 <= n {
             let d_type = buf[pos];
             let name_len = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+            let ino = u64::from_le_bytes(buf[pos + 4..pos + 12].try_into().unwrap());
             let d_off = u64::from_le_bytes(buf[pos + 12..pos + 20].try_into().unwrap());
             pos += 20;
             if pos + name_len > n {
@@ -729,7 +760,7 @@ pub(super) fn b_fs_readdir_fd_sync(
             let name = String::from_utf8_lossy(&buf[pos..pos + name_len]).into_owned();
             pos += name_len;
             last_off = d_off;
-            entries.push((name, d_type));
+            entries.push((name, d_type, d_off, ino));
         }
         if last_off == cookie || last_off == 0 {
             break;
@@ -740,7 +771,7 @@ pub(super) fn b_fs_readdir_fd_sync(
     let arr_val = rt.alloc_array(Vec::with_capacity(entries.len()));
     rt.root(arr_val)?;
     let arr_ref = arr_val.as_object_ref().expect("array");
-    for (name, d_type) in entries {
+    for (name, d_type, d_off, ino) in entries {
         let o_ref = rt.alloc_ordinary_ref();
         let o = JsValue::from_object(o_ref);
         if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(arr_ref).kind {
@@ -749,8 +780,178 @@ pub(super) fn b_fs_readdir_fd_sync(
         let ns = rt.alloc_string(name);
         set_prop(&mut rt, o_ref, "name", ns);
         set_prop(&mut rt, o_ref, "type", JsValue::from_i32(i32::from(d_type)));
+        let ck_bi = rt
+            .heap
+            .alloc_bigint(crate::bigint::JsBigInt::from_u64(d_off));
+        set_prop(&mut rt, o_ref, "cookie", JsValue::from_bigint(ck_bi));
+        let ino_bi = rt.heap.alloc_bigint(crate::bigint::JsBigInt::from_u64(ino));
+        set_prop(&mut rt, o_ref, "ino", JsValue::from_bigint(ino_bi));
     }
     Ok(arr_val)
+}
+
+/// File-descriptor `OP_FS_TRUNCATE` for `node:wasi` `fd_filestat_set_size`.
+pub(super) fn b_fs_truncate_fd_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let size = arg_u64_val(rt, args, 1, 0)?;
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_TRUNCATE,
+        handle: fd,
+        arg: size,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "ftruncate", None));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Descriptor- or directory-relative `OP_FS_UTIMENS` for `node:wasi`.
+pub(super) fn b_fs_utimens_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let handle = arg_u32(rt, args, 0, 0)?;
+    let rel_opt = match args.get(1).copied() {
+        Some(v) if !v.is_null() && !v.is_undefined() => Some(rt.to_string_rust(v)?),
+        _ => None,
+    };
+    let a_sec = arg_i64_val(rt, args, 2, 0)?;
+    let a_ns = arg_i64_val(rt, args, 3, 0)?;
+    let m_sec = arg_i64_val(rt, args, 4, 0)?;
+    let m_ns = arg_i64_val(rt, args, 5, 0)?;
+    let nofollow = arg_bool(rt, args, 6);
+    let mut payload = Vec::with_capacity(32 + rel_opt.as_ref().map_or(0, String::len));
+    payload.extend_from_slice(&a_sec.to_le_bytes());
+    payload.extend_from_slice(&a_ns.to_le_bytes());
+    payload.extend_from_slice(&m_sec.to_le_bytes());
+    payload.extend_from_slice(&m_ns.to_le_bytes());
+    if let Some(ref rel) = rel_opt {
+        payload.extend_from_slice(rel.as_bytes());
+    }
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_UTIMENS,
+        flags: if nofollow && rel_opt.is_some() {
+            FS_STAT_NOFOLLOW
+        } else {
+            0
+        },
+        handle,
+        ptr: payload.as_ptr() as u32,
+        len: payload.len() as u32,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(
+            rt,
+            cqe_err(cqe),
+            "utimens",
+            rel_opt.as_deref(),
+        ));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Directory-handle-relative `OP_FS_LINK` confined beneath `old_dir`/`new_dir`.
+pub(super) fn b_fs_link_at_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let old_dir = arg_u32(rt, args, 0, 0)?;
+    let old_rel = arg_str(rt, args, 1)?;
+    let new_dir = arg_u32(rt, args, 2, 0)?;
+    let new_rel = arg_str(rt, args, 3)?;
+    let follow = arg_bool(rt, args, 4);
+    let mut desc = [0u8; 16];
+    desc[0..4].copy_from_slice(&(old_rel.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(old_rel.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(new_rel.as_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(new_rel.len() as u32).to_le_bytes());
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_LINK,
+        flags: if follow { FS_LINK_FOLLOW } else { 0 },
+        handle: old_dir,
+        ptr: desc.as_ptr() as u32,
+        len: 16,
+        arg: u64::from(new_dir),
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "link", Some(&old_rel)));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Directory-handle-relative `OP_FS_SYMLINK` confined beneath `dir_cap`.
+pub(super) fn b_fs_symlink_at_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let target = arg_str(rt, args, 0)?;
+    let dir_cap = arg_u32(rt, args, 1, 0)?;
+    let link_rel = arg_str(rt, args, 2)?;
+    let mut desc = [0u8; 16];
+    desc[0..4].copy_from_slice(&(target.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(target.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(link_rel.as_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(link_rel.len() as u32).to_le_bytes());
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_SYMLINK,
+        handle: dir_cap,
+        ptr: desc.as_ptr() as u32,
+        len: 16,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(
+            rt,
+            cqe_err(cqe),
+            "symlink",
+            Some(&link_rel),
+        ));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Directory-handle-relative `OP_FS_READLINK` confined beneath `dir_cap`.
+pub(super) fn b_fs_readlink_at_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let dir_cap = arg_u32(rt, args, 0, 0)?;
+    let rel = arg_str(rt, args, 1)?;
+    let max_cap = (arg_u32(rt, args, 2, 4096)? as usize).clamp(1, 4096);
+    let mut out = vec![0u8; max_cap];
+    let mut desc = [0u8; 16];
+    desc[0..4].copy_from_slice(&(rel.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(rel.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(max_cap as u32).to_le_bytes());
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_READLINK,
+        handle: dir_cap,
+        ptr: desc.as_ptr() as u32,
+        len: 16,
+        ..GuestSqe::default()
+    });
+    if cqe.status < 0 {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "readlink", Some(&rel)));
+    }
+    out.truncate((cqe.status as usize).min(max_cap));
+    alloc_buffer(rt, out)
 }
 
 /// Directory-handle-relative `OP_FS_MKDIR` confined beneath `dir_cap`.

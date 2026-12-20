@@ -175,8 +175,19 @@ mod abi {
         let inst_exports = match wasm_ctl_instantiate(mod_id, &req) {
             Ok(e) => e,
             Err(cqe) => {
-                ACTIVE.with(|c| *c.borrow_mut() = ActiveRuntime::None);
+                let exit_code = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let code = match &*g {
+                        ActiveRuntime::Preview1(ctx) => ctx.exit_code,
+                        _ => None,
+                    };
+                    *g = ActiveRuntime::None;
+                    code
+                });
                 module_unload(mod_id);
+                if let Some(code) = exit_code {
+                    return Ok(code);
+                }
                 return Err(format!(
                     "failed to instantiate WASI 0.1 module (ring status {}, aux {})",
                     cqe.status, cqe.aux
@@ -186,12 +197,16 @@ mod abi {
 
         let mut mem_id = 0u32;
         let mut entry_slot: Option<u32> = None;
+        let mut init_slot: Option<u32> = None;
         for (exp_meta, &(kind, id)) in meta.exports.iter().zip(inst_exports.iter()) {
             if exp_meta.name == "memory" && kind == 1 {
                 mem_id = id;
             }
             if exp_meta.name == export_name && kind == 0 {
                 entry_slot = Some(id);
+            }
+            if exp_meta.name == "_initialize" && kind == 0 {
+                init_slot = Some(id);
             }
         }
         let Some(slot) = entry_slot else {
@@ -205,6 +220,32 @@ mod abi {
                 ctx.mem_id = mem_id;
             }
         });
+
+        // For WASI reactor modules exporting `_initialize`, invoke `_initialize`
+        // once before calling any non-`_start` export.
+        if let Some(init) = init_slot
+            && export_name != "_start"
+            && export_name != "_initialize"
+            && let Err(cqe) = module_call(init, &[])
+        {
+            let exit_code = ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                let code = match &*g {
+                    ActiveRuntime::Preview1(ctx) => ctx.exit_code,
+                    _ => None,
+                };
+                *g = ActiveRuntime::None;
+                code
+            });
+            module_unload(mod_id);
+            if let Some(code) = exit_code {
+                return Ok(code);
+            }
+            return Err(format!(
+                "WASI 0.1 `_initialize` trapped (ring status {}, aux {})",
+                cqe.status, cqe.aux
+            ));
+        }
 
         let call_res = module_call(slot, &[]);
         let exit_code = ACTIVE.with(|c| {
@@ -290,7 +331,7 @@ mod abi {
             }
         }
 
-        let (run_slot, post_return_slot) = ACTIVE.with(|c| {
+        let (run_slot, post_return_slot, returns_result) = ACTIVE.with(|c| {
             let g = c.borrow();
             match &*g {
                 ActiveRuntime::Component(rt) => rt.resolve_run_slots(export_name),
@@ -323,10 +364,14 @@ mod abi {
         }
         match call_res {
             Ok(vals) => {
-                let code = match vals.first() {
-                    Some(CoreVal::I32(0)) | None => 0,
-                    Some(CoreVal::I32(_)) => 1,
-                    _ => 0,
+                let code = if returns_result {
+                    match vals.first() {
+                        Some(CoreVal::I32(0)) | None => 0,
+                        Some(CoreVal::I32(_)) => 1,
+                        _ => 0,
+                    }
+                } else {
+                    0
                 };
                 Ok(code)
             }

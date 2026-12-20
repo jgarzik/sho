@@ -68,11 +68,24 @@ struct CanonOpts {
 
 #[derive(Clone, Debug)]
 enum PlanCanon {
-    Lift { core_func_idx: u32, opts: CanonOpts },
-    Lower { func_idx: u32, opts: CanonOpts },
-    ResourceNew { type_idx: u32 },
-    ResourceDrop { type_idx: u32 },
-    ResourceRep { type_idx: u32 },
+    Lift {
+        core_func_idx: u32,
+        type_idx: u32,
+        opts: CanonOpts,
+    },
+    Lower {
+        func_idx: u32,
+        opts: CanonOpts,
+    },
+    ResourceNew {
+        type_idx: u32,
+    },
+    ResourceDrop {
+        type_idx: u32,
+    },
+    ResourceRep {
+        type_idx: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -98,9 +111,20 @@ enum PlanItem {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostResourceKind {
+    IoError,
+    Pollable,
+    InputStream,
+    OutputStream,
+}
+
 #[derive(Clone, Debug)]
 enum PlanType {
     Resource { dtor: Option<u32> },
+    HostResource(HostResourceKind),
+    Result,
+    Func { result_type: Option<u32> },
     Other,
 }
 
@@ -246,7 +270,8 @@ impl<'a> PlanReader<'a> {
         match self.read_u8()? {
             0 => {
                 // DefinedType
-                match self.read_u8()? {
+                let def_tag = self.read_u8()?;
+                match def_tag {
                     0 => {
                         let _ = self.read_u8()?;
                     }
@@ -286,6 +311,7 @@ impl<'a> PlanReader<'a> {
                         if self.read_u8()? == 1 {
                             self.skip_valtype()?;
                         }
+                        return Ok(PlanType::Result);
                     }
                     9 | 10 => {
                         let _ = self.read_u32()?;
@@ -300,10 +326,19 @@ impl<'a> PlanReader<'a> {
                     let _ = self.read_str()?;
                     self.skip_valtype()?;
                 }
-                if self.read_u8()? == 1 {
-                    self.skip_valtype()?;
-                }
-                Ok(PlanType::Other)
+                let result_type = if self.read_u8()? == 1 {
+                    match self.read_u8()? {
+                        0 => {
+                            let _ = self.read_u8()?;
+                            None
+                        }
+                        1 => Some(self.read_u32()?),
+                        other => return Err(format!("invalid SHCP valtype {other}")),
+                    }
+                } else {
+                    None
+                };
+                Ok(PlanType::Func { result_type })
             }
             2 => {
                 let _rep = self.read_u8()?;
@@ -409,10 +444,11 @@ pub fn decode_plan(bytes: &[u8]) -> Result<DecodedPlan, String> {
                 let c = match r.read_u8()? {
                     0 => {
                         let core_func_idx = r.read_u32()?;
-                        let _type_idx = r.read_u32()?;
+                        let type_idx = r.read_u32()?;
                         let opts = r.read_canon_opts()?;
                         PlanCanon::Lift {
                             core_func_idx,
+                            type_idx,
                             opts,
                         }
                     }
@@ -585,6 +621,7 @@ enum CompFunc {
     Lifted {
         core_func_slot: u32,
         opts: CanonOpts,
+        returns_result: bool,
     },
 }
 
@@ -610,6 +647,7 @@ enum LoweredAction {
     ResourceDrop {
         type_idx: u32,
     },
+    HostResourceDrop(HostResourceKind),
     ResourceRep {
         type_idx: u32,
     },
@@ -783,8 +821,23 @@ impl ComponentRuntime {
                                 name: name.clone(),
                             });
                         }
-                        (PlanSort::Type, CompInstanceVal::HostInterface(_)) => {
-                            self.comp_types.push(PlanType::Resource { dtor: None });
+                        (PlanSort::Type, CompInstanceVal::HostInterface(iface)) => {
+                            let ty = match (strip_interface_version(&iface), name.as_str()) {
+                                ("wasi:io/error", "error") => {
+                                    PlanType::HostResource(HostResourceKind::IoError)
+                                }
+                                ("wasi:io/poll", "pollable") => {
+                                    PlanType::HostResource(HostResourceKind::Pollable)
+                                }
+                                ("wasi:io/streams", "input-stream") => {
+                                    PlanType::HostResource(HostResourceKind::InputStream)
+                                }
+                                ("wasi:io/streams", "output-stream") => {
+                                    PlanType::HostResource(HostResourceKind::OutputStream)
+                                }
+                                _ => PlanType::Resource { dtor: None },
+                            };
+                            self.comp_types.push(ty);
                         }
                         (PlanSort::Func, CompInstanceVal::Exports(map)) => {
                             let &(_, idx) = map
@@ -845,6 +898,7 @@ impl ComponentRuntime {
             PlanItem::Canon(canon) => match canon {
                 PlanCanon::Lift {
                     core_func_idx,
+                    type_idx,
                     opts,
                 } => {
                     let cf = *self
@@ -854,9 +908,16 @@ impl ComponentRuntime {
                     let CoreExternVal::FuncSlot(slot) = cf else {
                         return Err("canon lift requires a compiled core function".to_owned());
                     };
+                    let returns_result = matches!(
+                        self.comp_types.get(*type_idx as usize),
+                        Some(PlanType::Func {
+                            result_type: Some(rt)
+                        }) if matches!(self.comp_types.get(*rt as usize), Some(PlanType::Result))
+                    );
                     self.comp_funcs.push(CompFunc::Lifted {
                         core_func_slot: slot,
                         opts: *opts,
+                        returns_result,
                     });
                 }
                 PlanCanon::Lower { func_idx, opts } => {
@@ -908,9 +969,15 @@ impl ComponentRuntime {
                 }
                 PlanCanon::ResourceDrop { type_idx } => {
                     let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
-                    self.lowered.push(LoweredAction::ResourceDrop {
-                        type_idx: *type_idx,
-                    });
+                    let action = match self.comp_types.get(*type_idx as usize) {
+                        Some(PlanType::HostResource(kind)) => {
+                            LoweredAction::HostResourceDrop(*kind)
+                        }
+                        _ => LoweredAction::ResourceDrop {
+                            type_idx: *type_idx,
+                        },
+                    };
+                    self.lowered.push(action);
                     self.core_funcs.push(CoreExternVal::HostCb(cb_id));
                 }
                 PlanCanon::ResourceRep { type_idx } => {
@@ -1089,13 +1156,14 @@ impl ComponentRuntime {
         self.core_instances.push(out);
     }
 
-    /// Resolves `(run_core_func_slot, optional_post_return_slot)` without holding
-    /// a `RefCell` borrow across `module_call`.
-    pub fn resolve_run_slots(&self, export_hint: &str) -> Result<(u32, Option<u32>), String> {
+    /// Resolves `(run_core_func_slot, optional_post_return_slot, returns_result)`
+    /// without holding a `RefCell` borrow across `module_call`.
+    pub fn resolve_run_slots(&self, export_hint: &str) -> Result<(u32, Option<u32>, bool), String> {
         let target_func = self.find_run_func(export_hint)?;
         let CompFunc::Lifted {
             core_func_slot,
             opts,
+            returns_result,
         } = target_func
         else {
             return Err("resolved run export is not a lifted core function".to_owned());
@@ -1106,21 +1174,37 @@ impl ComponentRuntime {
                 _ => None,
             }
         });
-        Ok((core_func_slot, post_return_slot))
+        Ok((core_func_slot, post_return_slot, returns_result))
     }
 
     fn find_run_func(&self, hint: &str) -> Result<CompFunc, String> {
-        // 1. Direct function export matching hint or `"run"`.
-        if !hint.is_empty()
-            && let Some(&(PlanSort::Func, idx)) = self.comp_exports.get(hint)
-        {
-            return self
-                .comp_funcs
-                .get(idx as usize)
-                .cloned()
-                .ok_or_else(|| format!("invalid exported func idx {idx}"));
+        if !hint.is_empty() {
+            // 1. Direct function export matching explicit `--wasm-func` hint.
+            if let Some(&(PlanSort::Func, idx)) = self.comp_exports.get(hint) {
+                return self
+                    .comp_funcs
+                    .get(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("invalid exported func idx {idx}"));
+            }
+            // 2. Explicit `interface#func` export lookup.
+            if let Some((iface_hint, func_hint)) = hint.split_once('#') {
+                for (name, &(sort, idx)) in &self.comp_exports {
+                    if sort == PlanSort::Instance
+                        && (name == iface_hint || strip_interface_version(name) == iface_hint)
+                        && let Some(CompInstanceVal::Exports(map)) =
+                            self.comp_instances.get(idx as usize)
+                        && let Some(&(PlanSort::Func, fidx)) = map.get(func_hint)
+                        && let Some(f) = self.comp_funcs.get(fidx as usize)
+                    {
+                        return Ok(f.clone());
+                    }
+                }
+            }
+            return Err(format!("component missing export `{hint}`"));
         }
-        // 2. `wasi:cli/run[@ver]` exported instance containing `"run"` func.
+        // Default entry when no explicit `--wasm-func` was given:
+        // 1. `wasi:cli/run[@ver]` exported instance containing `"run"` func.
         for (name, &(sort, idx)) in &self.comp_exports {
             if sort == PlanSort::Instance
                 && strip_interface_version(name) == "wasi:cli/run"
@@ -1131,15 +1215,13 @@ impl ComponentRuntime {
                 return Ok(f.clone());
             }
         }
-        // 3. Fallback: direct `"run"` function export.
+        // 2. Fallback: direct `"run"` function export.
         if let Some(&(PlanSort::Func, idx)) = self.comp_exports.get("run")
             && let Some(f) = self.comp_funcs.get(idx as usize)
         {
             return Ok(f.clone());
         }
-        Err(format!(
-            "component does not export `wasi:cli/run` or `{hint}`"
-        ))
+        Err("component does not export `wasi:cli/run` or `run`".to_owned())
     }
 
     // -----------------------------------------------------------------------
@@ -1185,6 +1267,25 @@ impl ComponentRuntime {
                 } else {
                     Ok(DispatchStep::Done(Vec::new()))
                 }
+            }
+            LoweredAction::HostResourceDrop(kind) => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let _ = self.resources.drop_matching(h, |r| {
+                    matches!(
+                        (kind, r),
+                        (HostResourceKind::IoError, HostResource::IoError(_))
+                            | (HostResourceKind::Pollable, HostResource::Pollable(_))
+                            | (
+                                HostResourceKind::InputStream,
+                                HostResource::InputStream { .. }
+                            )
+                            | (
+                                HostResourceKind::OutputStream,
+                                HostResource::OutputStream { .. }
+                            )
+                    )
+                })?;
+                Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::ResourceRep { type_idx } => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
@@ -1376,8 +1477,9 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(Vec::new()))
             }
 
-            // -- wasi:random/random --
-            ("wasi:random/random", "get-random-u64") => {
+            // -- wasi:random/random, insecure, insecure-seed --
+            ("wasi:random/random", "get-random-u64")
+            | ("wasi:random/insecure", "get-insecure-random-u64") => {
                 let mut buf = [0u8; 8];
                 let cqe = ring_submit_one(GuestSqe {
                     opcode: OP_RANDOM_BYTES,
@@ -1392,7 +1494,8 @@ impl ComponentRuntime {
                     u64::from_le_bytes(buf) as i64,
                 )]))
             }
-            ("wasi:random/random", "get-random-bytes") => {
+            ("wasi:random/random", "get-random-bytes")
+            | ("wasi:random/insecure", "get-insecure-random-bytes") => {
                 let m = mem_id.ok_or_else(|| "missing memory for get-random-bytes".to_owned())?;
                 let req_len = a64(0);
                 if req_len > 16 * 1024 * 1024 {
@@ -1423,6 +1526,35 @@ impl ComponentRuntime {
                     retptr,
                     bytes: out,
                 })
+            }
+            ("wasi:random/insecure-seed", "insecure-seed") => {
+                let retptr = a32(0);
+                let mut buf = [0u8; 16];
+                let cqe = ring_submit_one(GuestSqe {
+                    opcode: OP_RANDOM_BYTES,
+                    ptr: buf.as_mut_ptr() as u32,
+                    len: 16,
+                    ..GuestSqe::default()
+                });
+                if cqe.status < 0 {
+                    return Err("random bytes denied".to_owned());
+                }
+                Self::write_retptr(mem_id, retptr, &buf)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+
+            // -- wasi:cli/terminal-* --
+            ("wasi:cli/terminal-stdin", "get-terminal-stdin")
+            | ("wasi:cli/terminal-stdout", "get-terminal-stdout")
+            | ("wasi:cli/terminal-stderr", "get-terminal-stderr") => {
+                // Report `None` (`option<own<terminal-*>>`) as no raw TTY control is exposed.
+                let retptr = a32(0);
+                Self::write_retptr(mem_id, retptr, &[0u8; 8])?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            ("wasi:cli/terminal-input", "[resource-drop]terminal-input")
+            | ("wasi:cli/terminal-output", "[resource-drop]terminal-output") => {
+                Ok(DispatchStep::Done(Vec::new()))
             }
 
             // -- wasi:io/error --
@@ -1511,8 +1643,9 @@ impl ComponentRuntime {
             | ("wasi:io/streams", "[method]input-stream.blocking-read") => {
                 let m = mem_id.ok_or_else(|| "missing memory for input-stream.read".to_owned())?;
                 let h = a32(0);
-                let max_len = (a64(1) as usize).min(MAX_IO_CHUNK_BYTES);
+                let max_len = a64(1).min(MAX_IO_CHUNK_BYTES as u64) as usize;
                 let retptr = a32(2);
+                let is_blocking = name == "[method]input-stream.blocking-read";
                 let (cap_handle, closed) = match self.resources.get(h) {
                     Some(HostResource::InputStream { cap_handle, closed }) => {
                         (*cap_handle, *closed)
@@ -1526,7 +1659,21 @@ impl ComponentRuntime {
                     Self::write_retptr(mem_id, retptr, &ret)?;
                     return Ok(DispatchStep::Done(Vec::new()));
                 }
-                let mut buf = vec![0u8; max_len.max(1)];
+                if max_len == 0
+                    || (!is_blocking
+                        && !Self::fd_poll_ready_now(
+                            cap_handle,
+                            IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
+                        ))
+                {
+                    return Ok(DispatchStep::WriteOkBytesRetptr {
+                        mem_id: m,
+                        realloc,
+                        retptr,
+                        bytes: Vec::new(),
+                    });
+                }
+                let mut buf = vec![0u8; max_len];
                 let cqe = ring_submit_one(GuestSqe {
                     opcode: OP_FS_READ,
                     flags: 0,
@@ -1546,7 +1693,7 @@ impl ComponentRuntime {
                     ret[8..12].copy_from_slice(&err_h.to_le_bytes());
                     Self::write_retptr(mem_id, retptr, &ret)?;
                     Ok(DispatchStep::Done(Vec::new()))
-                } else if cqe.status == 0 && max_len > 0 {
+                } else if cqe.status == 0 {
                     if let Some(HostResource::InputStream { closed, .. }) =
                         self.resources.get_mut(h)
                     {
@@ -1566,6 +1713,67 @@ impl ComponentRuntime {
                         bytes: buf,
                     })
                 }
+            }
+            ("wasi:io/streams", "[method]input-stream.skip")
+            | ("wasi:io/streams", "[method]input-stream.blocking-skip") => {
+                let h = a32(0);
+                let max_len = a64(1).min(MAX_IO_CHUNK_BYTES as u64) as usize;
+                let retptr = a32(2);
+                let is_blocking = name == "[method]input-stream.blocking-skip";
+                let (cap_handle, closed) = match self.resources.get(h) {
+                    Some(HostResource::InputStream { cap_handle, closed }) => {
+                        (*cap_handle, *closed)
+                    }
+                    _ => return Err(format!("invalid input-stream handle {h}")),
+                };
+                let mut ret = [0u8; 16];
+                if closed {
+                    ret[0] = 1;
+                    ret[8] = 1; // stream-error::closed
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    return Ok(DispatchStep::Done(Vec::new()));
+                }
+                if max_len == 0
+                    || (!is_blocking
+                        && !Self::fd_poll_ready_now(
+                            cap_handle,
+                            IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
+                        ))
+                {
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    return Ok(DispatchStep::Done(Vec::new()));
+                }
+                let mut buf = vec![0u8; max_len];
+                let cqe = ring_submit_one(GuestSqe {
+                    opcode: OP_FS_READ,
+                    flags: 0,
+                    handle: cap_handle,
+                    ptr: buf.as_mut_ptr() as u32,
+                    len: max_len as u32,
+                    arg: u64::MAX,
+                    user_data: 0,
+                });
+                if cqe.status < 0 {
+                    let err_h = self
+                        .resources
+                        .insert(HostResource::IoError(format!("skip error {}", cqe.status)))?;
+                    ret[0] = 1;
+                    ret[8] = 0; // last-operation-failed
+                    ret[12..16].copy_from_slice(&err_h.to_le_bytes());
+                } else if cqe.status == 0 {
+                    if let Some(HostResource::InputStream { closed, .. }) =
+                        self.resources.get_mut(h)
+                    {
+                        *closed = true;
+                    }
+                    ret[0] = 1;
+                    ret[8] = 1; // closed
+                } else {
+                    ret[0] = 0; // Ok(u64)
+                    ret[8..16].copy_from_slice(&(cqe.status as u64).to_le_bytes());
+                }
+                Self::write_retptr(mem_id, retptr, &ret)?;
+                Ok(DispatchStep::Done(Vec::new()))
             }
             ("wasi:io/streams", "[method]input-stream.subscribe") => {
                 let h = a32(0);
@@ -1675,6 +1883,170 @@ impl ComponentRuntime {
                 Self::write_retptr(mem_id, retptr, &ret)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
+            ("wasi:io/streams", "[method]output-stream.write-zeroes")
+            | ("wasi:io/streams", "[method]output-stream.blocking-write-zeroes-and-flush") => {
+                let h = a32(0);
+                let mut rem = a64(1);
+                let retptr = a32(2);
+                let (cap_handle, closed) = match self.resources.get(h) {
+                    Some(HostResource::OutputStream { cap_handle, closed }) => {
+                        (*cap_handle, *closed)
+                    }
+                    _ => return Err(format!("invalid output-stream handle {h}")),
+                };
+                let mut ret = [0u8; 12];
+                if closed {
+                    ret[0] = 1;
+                    ret[4] = 1; // stream-error::closed
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    return Ok(DispatchStep::Done(Vec::new()));
+                }
+                let zeros = [0u8; 4096];
+                while rem > 0 {
+                    let chunk = rem.min(zeros.len() as u64) as usize;
+                    let cqe = ring_submit_one(GuestSqe {
+                        opcode: OP_FS_WRITE,
+                        flags: 0,
+                        handle: cap_handle,
+                        ptr: zeros.as_ptr() as u32,
+                        len: chunk as u32,
+                        arg: u64::MAX,
+                        user_data: 0,
+                    });
+                    if cqe.status < 0 {
+                        let err_h = self
+                            .resources
+                            .insert(HostResource::IoError(format!("write error {}", cqe.status)))?;
+                        ret[0] = 1;
+                        ret[4] = 0;
+                        ret[8..12].copy_from_slice(&err_h.to_le_bytes());
+                        Self::write_retptr(mem_id, retptr, &ret)?;
+                        return Ok(DispatchStep::Done(Vec::new()));
+                    }
+                    if cqe.status == 0 {
+                        if let Some(HostResource::OutputStream { closed, .. }) =
+                            self.resources.get_mut(h)
+                        {
+                            *closed = true;
+                        }
+                        ret[0] = 1;
+                        ret[4] = 1;
+                        Self::write_retptr(mem_id, retptr, &ret)?;
+                        return Ok(DispatchStep::Done(Vec::new()));
+                    }
+                    rem = rem.saturating_sub(cqe.status as u64);
+                }
+                Self::write_retptr(mem_id, retptr, &ret)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            ("wasi:io/streams", "[method]output-stream.splice")
+            | ("wasi:io/streams", "[method]output-stream.blocking-splice") => {
+                let out_h = a32(0);
+                let in_h = a32(1);
+                let max_len = a64(2).min(MAX_IO_CHUNK_BYTES as u64) as usize;
+                let retptr = a32(3);
+                let is_blocking = name == "[method]output-stream.blocking-splice";
+                let (out_cap, out_closed) = match self.resources.get(out_h) {
+                    Some(HostResource::OutputStream { cap_handle, closed }) => {
+                        (*cap_handle, *closed)
+                    }
+                    _ => return Err(format!("invalid output-stream handle {out_h}")),
+                };
+                let (in_cap, in_closed) = match self.resources.get(in_h) {
+                    Some(HostResource::InputStream { cap_handle, closed }) => {
+                        (*cap_handle, *closed)
+                    }
+                    _ => return Err(format!("invalid input-stream handle {in_h}")),
+                };
+                let mut ret = [0u8; 16];
+                if out_closed || in_closed {
+                    ret[0] = 1;
+                    ret[8] = 1; // stream-error::closed
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    return Ok(DispatchStep::Done(Vec::new()));
+                }
+                if max_len == 0
+                    || (!is_blocking
+                        && !Self::fd_poll_ready_now(
+                            in_cap,
+                            IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
+                        ))
+                {
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    return Ok(DispatchStep::Done(Vec::new()));
+                }
+                let mut buf = vec![0u8; max_len];
+                let rcqe = ring_submit_one(GuestSqe {
+                    opcode: OP_FS_READ,
+                    flags: 0,
+                    handle: in_cap,
+                    ptr: buf.as_mut_ptr() as u32,
+                    len: max_len as u32,
+                    arg: u64::MAX,
+                    user_data: 0,
+                });
+                if rcqe.status < 0 {
+                    let err_h = self
+                        .resources
+                        .insert(HostResource::IoError(format!("read error {}", rcqe.status)))?;
+                    ret[0] = 1;
+                    ret[8] = 0;
+                    ret[12..16].copy_from_slice(&err_h.to_le_bytes());
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    return Ok(DispatchStep::Done(Vec::new()));
+                }
+                if rcqe.status == 0 {
+                    if let Some(HostResource::InputStream { closed, .. }) =
+                        self.resources.get_mut(in_h)
+                    {
+                        *closed = true;
+                    }
+                    ret[0] = 1;
+                    ret[8] = 1;
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    return Ok(DispatchStep::Done(Vec::new()));
+                }
+                let nread = rcqe.status as usize;
+                let mut written = 0usize;
+                while written < nread {
+                    let wcqe = ring_submit_one(GuestSqe {
+                        opcode: OP_FS_WRITE,
+                        flags: 0,
+                        handle: out_cap,
+                        ptr: buf[written..].as_ptr() as u32,
+                        len: (nread - written) as u32,
+                        arg: u64::MAX,
+                        user_data: 0,
+                    });
+                    if wcqe.status < 0 {
+                        let err_h = self.resources.insert(HostResource::IoError(format!(
+                            "write error {}",
+                            wcqe.status
+                        )))?;
+                        ret[0] = 1;
+                        ret[8] = 0;
+                        ret[12..16].copy_from_slice(&err_h.to_le_bytes());
+                        Self::write_retptr(mem_id, retptr, &ret)?;
+                        return Ok(DispatchStep::Done(Vec::new()));
+                    }
+                    if wcqe.status == 0 {
+                        if let Some(HostResource::OutputStream { closed, .. }) =
+                            self.resources.get_mut(out_h)
+                        {
+                            *closed = true;
+                        }
+                        ret[0] = 1;
+                        ret[8] = 1;
+                        Self::write_retptr(mem_id, retptr, &ret)?;
+                        return Ok(DispatchStep::Done(Vec::new()));
+                    }
+                    written += wcqe.status as usize;
+                }
+                ret[0] = 0;
+                ret[8..16].copy_from_slice(&(written as u64).to_le_bytes());
+                Self::write_retptr(mem_id, retptr, &ret)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
             ("wasi:io/streams", "[method]output-stream.flush")
             | ("wasi:io/streams", "[method]output-stream.blocking-flush") => {
                 let h = a32(0);
@@ -1715,6 +2087,61 @@ impl ComponentRuntime {
         }
     }
 
+    fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
+        // Race OP_IO_POLL against a 0-ns timeout for non-blocking readiness check.
+        let sqes = [
+            GuestSqe {
+                opcode: OP_IO_POLL,
+                flags: mask,
+                handle: cap_handle,
+                user_data: 1,
+                ..GuestSqe::default()
+            },
+            GuestSqe {
+                opcode: OP_TIMEOUT,
+                arg: 0,
+                user_data: 2,
+                ..GuestSqe::default()
+            },
+        ];
+        let mut cqes = [GuestCqe::default(); 4];
+        let n = ring_enter(&sqes, &mut cqes, 1);
+        let mut fd_ready = false;
+        let mut got1 = false;
+        let mut got2 = false;
+        if n > 0 {
+            for c in &cqes[..n as usize] {
+                if c.user_data == 1 {
+                    got1 = true;
+                    fd_ready = c.status >= 0;
+                } else if c.user_data == 2 {
+                    got2 = true;
+                }
+            }
+        }
+        if !got1 {
+            let _ = ring_submit_one(GuestSqe {
+                opcode: OP_CANCEL,
+                arg: 1,
+                user_data: 99,
+                ..GuestSqe::default()
+            });
+            let mut drain = [GuestCqe::default(); 4];
+            let _ = ring_enter(&[], &mut drain, 1);
+        }
+        if !got2 {
+            let _ = ring_submit_one(GuestSqe {
+                opcode: OP_CANCEL,
+                arg: 2,
+                user_data: 98,
+                ..GuestSqe::default()
+            });
+            let mut drain = [GuestCqe::default(); 4];
+            let _ = ring_enter(&[], &mut drain, 1);
+        }
+        fd_ready
+    }
+
     fn pollable_is_ready(&self, handle: u32) -> Result<bool, String> {
         let Some(HostResource::Pollable(kind)) = self.resources.get(handle) else {
             return Err(format!("invalid pollable handle {handle}"));
@@ -1726,58 +2153,7 @@ impl ComponentRuntime {
                 Ok(now >= deadline)
             }
             PollableKind::FdReady { cap_handle, mask } => {
-                // Race OP_IO_POLL against a 0-ns timeout for non-blocking readiness check.
-                let sqes = [
-                    GuestSqe {
-                        opcode: OP_IO_POLL,
-                        flags: mask,
-                        handle: cap_handle,
-                        user_data: 1,
-                        ..GuestSqe::default()
-                    },
-                    GuestSqe {
-                        opcode: OP_TIMEOUT,
-                        arg: 0,
-                        user_data: 2,
-                        ..GuestSqe::default()
-                    },
-                ];
-                let mut cqes = [GuestCqe::default(); 4];
-                let n = ring_enter(&sqes, &mut cqes, 1);
-                let mut fd_ready = false;
-                let mut got1 = false;
-                let mut got2 = false;
-                if n > 0 {
-                    for c in &cqes[..n as usize] {
-                        if c.user_data == 1 {
-                            got1 = true;
-                            fd_ready = c.status >= 0;
-                        } else if c.user_data == 2 {
-                            got2 = true;
-                        }
-                    }
-                }
-                if !got1 {
-                    let _ = ring_submit_one(GuestSqe {
-                        opcode: OP_CANCEL,
-                        arg: 1,
-                        user_data: 99,
-                        ..GuestSqe::default()
-                    });
-                    let mut drain = [GuestCqe::default(); 4];
-                    let _ = ring_enter(&[], &mut drain, 1);
-                }
-                if !got2 {
-                    let _ = ring_submit_one(GuestSqe {
-                        opcode: OP_CANCEL,
-                        arg: 2,
-                        user_data: 98,
-                        ..GuestSqe::default()
-                    });
-                    let mut drain = [GuestCqe::default(); 4];
-                    let _ = ring_enter(&[], &mut drain, 1);
-                }
-                Ok(fd_ready)
+                Ok(Self::fd_poll_ready_now(cap_handle, mask))
             }
         }
     }

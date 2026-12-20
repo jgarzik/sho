@@ -5096,3 +5096,183 @@ console.log('NODE_WASI_SEC_OK');
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "NODE_WASI_SEC_OK\n");
 }
+
+#[test]
+fn shojs_wasi_and_node_wasi_external_review_regressions() {
+    let base = std::env::temp_dir().join(format!(
+        "shojs_wasi_ext_rev_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let work = base.join("work");
+    let real_dir = base.join("real_dir");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&real_dir).unwrap();
+    let sym_dir = base.join("sym_dir");
+    std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+    // 1. `--dir` on a non-WASI JS entry MUST fail with a configuration error (not silently ignored).
+    let dir_flag = format!("{}::/work", work.display());
+    let out_dir_js = run_shojs(&["--dir", &dir_flag, "-e", "1+1"], None);
+    assert!(!out_dir_js.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_dir_js.stderr).contains("--dir is only supported"),
+        "expected --dir rejection on JS, got: {}",
+        String::from_utf8_lossy(&out_dir_js.stderr)
+    );
+
+    // 2. Comprehensive `node:wasi` regression checks:
+    //    - version: 'unstable' throws RangeError
+    //    - stdout redirection option writes to custom fd
+    //    - true monotonic nanosecond clock
+    //    - lstat(".") on preopen root succeeds
+    //    - abs symlink target rejected with ERRNO_NOTCAPABLE (76)
+    //    - fd_readdir with deletes between calls does not skip entries
+    //    - poll_oneoff, ftruncate, utimens, link, symlink, readlink all work
+    //    - repeated start() closes preopen handles cleanly without leaking
+    for i in 0..12 {
+        fs::write(work.join(format!("del_{i:02}.txt")), "x").unwrap();
+    }
+    fs::write(work.join("trunc.txt"), "0123456789").unwrap();
+    let cap_out = base.join("captured_stdout.txt");
+    let p1_path = base.join("p1.wasm");
+    fs::write(&p1_path, build_minimal_wasi_preview1_wasm(0)).unwrap();
+
+    let script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {{ WASI }} = require('node:wasi');
+
+// 1. version: 'unstable' rejected explicitly.
+assert.throws(() => new WASI({{ version: 'unstable' }}), RangeError);
+
+// 2. stdout redirection writes guest stdout to custom file descriptor.
+const outFd = fs.openSync({cap_out:?}, 'w');
+const mod = new WebAssembly.Module(fs.readFileSync({p1_path:?}));
+const wasiOut = new WASI({{
+  version: 'preview1',
+  stdout: outFd,
+  preopens: {{ '/work': {work:?} }},
+  returnOnExit: true,
+}});
+const instOut = new WebAssembly.Instance(mod, wasiOut.getImportObject());
+assert.strictEqual(wasiOut.start(instOut), 0);
+fs.closeSync(outFd);
+assert.strictEqual(fs.readFileSync({cap_out:?}, 'utf8'), 'SHO_WASI_CLI\n');
+
+// 3. Repeated start() closes owned preopen dir handles without leaking.
+for (let i = 0; i < 16; i++) {{
+  const w = new WASI({{ version: 'preview1', preopens: {{ '/w': {work:?} }}, returnOnExit: true }});
+  const ins = new WebAssembly.Instance(mod, w.getImportObject());
+  assert.strictEqual(w.start(ins), 0);
+}}
+
+// 4. Direct WASI syscall checks under node:wasi.
+const wasi = new WASI({{ version: 'preview1', preopens: {{ '/work': {work:?} }}, returnOnExit: true }});
+const mem = new WebAssembly.Memory({{ initial: 1 }});
+wasi.initialize({{ exports: {{ memory: mem }} }});
+const imp = wasi.wasiImport;
+const u8 = new Uint8Array(mem.buffer);
+const dv = new DataView(mem.buffer);
+const putStr = (off, s) => {{
+  const b = Buffer.from(s, 'utf8');
+  u8.set(b, off);
+  return b.length;
+}};
+
+// 4a. Monotonic clock is non-decreasing and real nanosecond precision.
+assert.strictEqual(imp.clock_time_get(1, 0n, 0x100), 0);
+const t0 = dv.getBigUint64(0x100, true);
+assert.strictEqual(imp.clock_time_get(1, 0n, 0x100), 0);
+const t1 = dv.getBigUint64(0x100, true);
+assert.ok(t1 >= t0 && t0 > 0n);
+
+// 4b. lstat(".") on preopen root succeeds and returns directory (3).
+const dotLen = putStr(0x110, '.');
+assert.strictEqual(imp.path_filestat_get(3, 0, 0x110, dotLen, 0x120), 0);
+assert.strictEqual(dv.getUint8(0x120 + 16), 3);
+
+// 4c. path_symlink with absolute target rejected with ERRNO_NOTCAPABLE (76).
+const absLen = putStr(0x180, '/etc/passwd');
+const linkLen = putStr(0x1a0, 'bad');
+assert.strictEqual(imp.path_symlink(0x180, absLen, 3, 0x1a0, linkLen), 76);
+
+// 4d. Relative symlink + readlink + hard link + ftruncate + utimens.
+const truncLen = putStr(0x1c0, 'trunc.txt');
+const symLen = putStr(0x1e0, 'sym_t');
+const hardLen = putStr(0x200, 'hard_t');
+assert.strictEqual(imp.path_symlink(0x1c0, truncLen, 3, 0x1e0, symLen), 0);
+assert.strictEqual(imp.path_readlink(3, 0x1e0, symLen, 0x220, 64, 0x210), 0);
+assert.strictEqual(dv.getUint32(0x210, true), truncLen);
+assert.strictEqual(imp.path_link(3, 0, 0x1c0, truncLen, 3, 0x200, hardLen), 0);
+assert.strictEqual(imp.path_open(3, 0, 0x1c0, truncLen, 0, (1n << 6n) | (1n << 22n) | (1n << 23n), 0n, 0, 0x214), 0);
+const tfd = dv.getUint32(0x214, true);
+assert.strictEqual(imp.fd_filestat_set_size(tfd, 4n), 0);
+assert.strictEqual(imp.fd_filestat_set_times(tfd, 1700000000000000000n, 1700000001000000000n, 5), 0);
+assert.strictEqual(imp.fd_close(tfd), 0);
+assert.strictEqual(fs.readFileSync({trunc_path:?}, 'utf8'), '0123');
+
+// 4e. poll_oneoff 1ms monotonic clock succeeds.
+dv.setBigUint64(0x300, 42n, true);
+dv.setUint8(0x308, 0);
+dv.setUint32(0x310, 1, true);
+dv.setBigUint64(0x318, 1000000n, true);
+dv.setUint16(0x328, 0, true);
+assert.strictEqual(imp.poll_oneoff(0x300, 0x380, 1, 0x3f0), 0);
+assert.strictEqual(dv.getUint32(0x3f0, true), 1);
+assert.strictEqual(dv.getBigUint64(0x380, true), 42n);
+
+// 4f. fd_readdir with unlinking entries between small-buffer calls visits all 12 `del_*.txt` files!
+let cookie = 0n;
+const seen = new Set();
+while (true) {{
+  assert.strictEqual(imp.fd_readdir(3, 0x400, 80, cookie, 0x3f4), 0);
+  const used = dv.getUint32(0x3f4, true);
+  if (used === 0) break;
+  let pos = 0;
+  let anyComplete = false;
+  while (pos + 24 <= used) {{
+    const nextCookie = dv.getBigUint64(0x400 + pos, true);
+    const nlen = dv.getUint32(0x400 + pos + 16, true);
+    if (pos + 24 + nlen > used) break;
+    const name = Buffer.from(u8.subarray(0x400 + pos + 24, 0x400 + pos + 24 + nlen)).toString('utf8');
+    cookie = nextCookie;
+    anyComplete = true;
+    pos += 24 + nlen;
+    if (name.startsWith('del_')) {{
+      seen.add(name);
+      const nl = putStr(0x600, name);
+      assert.strictEqual(imp.path_unlink_file(3, 0x600, nl), 0);
+    }}
+  }}
+  if (!anyComplete || used < 80) break;
+}}
+assert.strictEqual(seen.size, 12);
+assert.strictEqual(imp.fd_close(3), 0);
+console.log('EXT_REVIEW_ALL_OK');
+"#,
+        cap_out = cap_out.to_string_lossy(),
+        p1_path = p1_path.to_string_lossy(),
+        work = work.to_string_lossy(),
+        trunc_path = work.join("trunc.txt").to_string_lossy()
+    );
+
+    let out = run_shojs(&["-e", &script], None);
+    let _ = fs::remove_dir_all(&base);
+    assert!(
+        out.status.success(),
+        "shojs_wasi_and_node_wasi_external_review_regressions failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.ends_with("EXT_REVIEW_ALL_OK\n"),
+        "unexpected stdout: {stdout:?}"
+    );
+    assert_eq!(stdout.matches("SHO_WASI_CLI\n").count(), 16);
+}

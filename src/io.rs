@@ -26,8 +26,6 @@ pub(crate) const RESOLVE_BENEATH: u64 = 0x08;
 pub(crate) const RESOLVE_IN_ROOT: u64 = 0x10;
 /// `open_how.resolve`: block traversal through `/proc`-style magic links.
 pub(crate) const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-/// `open_how.resolve`: block traversal through any symlink.
-pub(crate) const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
 /// Returns the current thread's OS `errno` (falling back to `EIO`).
 #[inline]

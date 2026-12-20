@@ -19,21 +19,47 @@
   const ERRNO_NOSYS = 52;
   const ERRNO_NOTDIR = 54;
   const ERRNO_NOTEMPTY = 55;
+  const ERRNO_NOTSUP = 58;
   const ERRNO_PERM = 63;
   const ERRNO_SPIPE = 70;
+  const ERRNO_XDEV = 75;
   const ERRNO_NOTCAPABLE = 76;
 
   const FILETYPE_UNKNOWN = 0;
   const FILETYPE_CHARACTER_DEVICE = 2;
   const FILETYPE_DIRECTORY = 3;
   const FILETYPE_REGULAR_FILE = 4;
+  const FILETYPE_SOCKET_STREAM = 6;
   const FILETYPE_SYMBOLIC_LINK = 7;
 
   const OFLAGS_CREAT = 1;
   const OFLAGS_DIRECTORY = 2;
   const OFLAGS_EXCL = 4;
   const OFLAGS_TRUNC = 8;
-  const FDFLAGS_APPEND = 1;
+
+  const FDFLAGS_APPEND = 1 << 0;
+  const FDFLAGS_DSYNC = 1 << 1;
+  const FDFLAGS_RSYNC = 1 << 3;
+  const FDFLAGS_SYNC = 1 << 4;
+
+  const FSTFLAGS_ATIM = 1 << 0;
+  const FSTFLAGS_ATIM_NOW = 1 << 1;
+  const FSTFLAGS_MTIM = 1 << 2;
+  const FSTFLAGS_MTIM_NOW = 1 << 3;
+
+  const EVENTTYPE_CLOCK = 0;
+  const EVENTTYPE_FD_READ = 1;
+  const EVENTTYPE_FD_WRITE = 2;
+  const SUBCLOCKFLAGS_ABSTIME = 1;
+  const EVENTRWFLAGS_HANGUP = 1;
+
+  // Kernel `OP_CLOCK_NOW` & `OP_FS_UTIMENS` constants.
+  const CLOCK_REALTIME_NS = 1;
+  const CLOCK_MONOTONIC_NS = 2;
+  const CLOCK_REALTIME_RES = 3;
+  const CLOCK_MONOTONIC_RES = 4;
+  const FS_UTIME_NOW = 0x3fffffffn;
+  const FS_UTIME_OMIT = 0x3ffffffen;
 
   // Kernel `OP_FS_OPENAT` flag bits.
   const FS_OPEN_READ = 1 << 0;
@@ -57,17 +83,23 @@
   const RIGHT_FD_ALLOCATE = 1n << 8n;
   const RIGHT_PATH_CREATE_DIRECTORY = 1n << 9n;
   const RIGHT_PATH_CREATE_FILE = 1n << 10n;
+  const RIGHT_PATH_LINK_SOURCE = 1n << 11n;
+  const RIGHT_PATH_LINK_TARGET = 1n << 12n;
   const RIGHT_PATH_OPEN = 1n << 13n;
   const RIGHT_FD_READDIR = 1n << 14n;
+  const RIGHT_PATH_READLINK = 1n << 15n;
   const RIGHT_PATH_RENAME_SOURCE = 1n << 16n;
   const RIGHT_PATH_RENAME_TARGET = 1n << 17n;
   const RIGHT_PATH_FILESTAT_GET = 1n << 18n;
   const RIGHT_PATH_FILESTAT_SET_SIZE = 1n << 19n;
+  const RIGHT_PATH_FILESTAT_SET_TIMES = 1n << 20n;
   const RIGHT_FD_FILESTAT_GET = 1n << 21n;
   const RIGHT_FD_FILESTAT_SET_SIZE = 1n << 22n;
   const RIGHT_FD_FILESTAT_SET_TIMES = 1n << 23n;
+  const RIGHT_PATH_SYMLINK = 1n << 24n;
   const RIGHT_PATH_REMOVE_DIRECTORY = 1n << 25n;
   const RIGHT_PATH_UNLINK_FILE = 1n << 26n;
+  const RIGHT_POLL_FD_READWRITE = 1n << 27n;
 
   const RIGHTS_ALL = (1n << 30n) - 1n;
   const RIGHTS_RO =
@@ -77,10 +109,16 @@
     RIGHT_FD_ADVISE |
     RIGHT_PATH_OPEN |
     RIGHT_FD_READDIR |
+    RIGHT_PATH_READLINK |
     RIGHT_PATH_FILESTAT_GET |
-    RIGHT_FD_FILESTAT_GET;
+    RIGHT_FD_FILESTAT_GET |
+    RIGHT_POLL_FD_READWRITE;
+
+  const RIGHTS_STDIN = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE;
+  const RIGHTS_STDOUT = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE;
 
   const MAX_SAFE_U64 = BigInt(Number.MAX_SAFE_INTEGER);
+  const IO_POLL_HUP_MASK = (1 << 3) | (1 << 4);
 
   function errCodeToWasi(err) {
     const code = err && err.code;
@@ -104,22 +142,24 @@
 
   function modeToFiletype(mode) {
     switch (mode & 0o170000) {
-      case 0o010000:
+      case 0o010000: return FILETYPE_UNKNOWN; // FIFO/pipe (not a character device/TTY)
       case 0o020000: return FILETYPE_CHARACTER_DEVICE;
       case 0o040000: return FILETYPE_DIRECTORY;
       case 0o100000: return FILETYPE_REGULAR_FILE;
       case 0o120000: return FILETYPE_SYMBOLIC_LINK;
+      case 0o140000: return FILETYPE_SOCKET_STREAM;
       default: return FILETYPE_UNKNOWN;
     }
   }
 
   function dtypeToFiletype(dt) {
     switch (dt) {
-      case 1:
+      case 1: return FILETYPE_UNKNOWN; // DT_FIFO
       case 2: return FILETYPE_CHARACTER_DEVICE;
       case 4: return FILETYPE_DIRECTORY;
       case 8: return FILETYPE_REGULAR_FILE;
       case 10: return FILETYPE_SYMBOLIC_LINK;
+      case 12: return FILETYPE_SOCKET_STREAM;
       default: return FILETYPE_UNKNOWN;
     }
   }
@@ -165,6 +205,62 @@
     return ERRNO_SUCCESS;
   }
 
+  function decodeUtimensArgs(atimRaw, mtimRaw, fstFlags) {
+    const atimSet = (fstFlags & FSTFLAGS_ATIM) !== 0;
+    const atimNow = (fstFlags & FSTFLAGS_ATIM_NOW) !== 0;
+    const mtimSet = (fstFlags & FSTFLAGS_MTIM) !== 0;
+    const mtimNow = (fstFlags & FSTFLAGS_MTIM_NOW) !== 0;
+    if ((atimSet && atimNow) || (mtimSet && mtimNow)) return null;
+    const atim = BigInt.asUintN(64, BigInt(atimRaw));
+    const mtim = BigInt.asUintN(64, BigInt(mtimRaw));
+    const aSec = atimSet ? atim / 1000000000n : 0n;
+    const aNs = atimNow ? FS_UTIME_NOW : (atimSet ? atim % 1000000000n : FS_UTIME_OMIT);
+    const mSec = mtimSet ? mtim / 1000000000n : 0n;
+    const mNs = mtimNow ? FS_UTIME_NOW : (mtimSet ? mtim % 1000000000n : FS_UTIME_OMIT);
+    return [aSec, aNs, mSec, mNs];
+  }
+
+  function probeStdioEntry(optFd, defaultIdx, procHandle, baseRights, optName) {
+    if (optFd !== undefined) {
+      if (typeof optFd !== 'number' || !Number.isInteger(optFd) || optFd < 0) {
+        throw new TypeError(`The "options.${optName}" property must be a non-negative integer`);
+      }
+      if (optFd !== defaultIdx) {
+        let filetype = FILETYPE_REGULAR_FILE;
+        try { filetype = modeToFiletype(b.fsFstatSync(optFd).mode || 0); } catch (_) {}
+        let rights = baseRights;
+        if (filetype === FILETYPE_REGULAR_FILE) rights |= RIGHT_FD_SEEK | RIGHT_FD_TELL;
+        return {
+          kind: 'file',
+          hostFd: optFd,
+          owned: false,
+          filetype,
+          fdflags: 0,
+          rightsBase: rights,
+          rightsInh: 0n,
+          offset: 0,
+        };
+      }
+    }
+    let filetype = FILETYPE_UNKNOWN;
+    if (procHandle > 0) {
+      try { filetype = modeToFiletype(b.fsFstatSync(procHandle).mode || 0); } catch (_) {}
+    }
+    let rights = baseRights;
+    if (filetype === FILETYPE_REGULAR_FILE) rights |= RIGHT_FD_SEEK | RIGHT_FD_TELL;
+    return {
+      kind: 'stdio',
+      stdio: defaultIdx,
+      hostFd: procHandle,
+      owned: false,
+      filetype,
+      fdflags: 0,
+      rightsBase: rights,
+      rightsInh: 0n,
+      offset: 0,
+    };
+  }
+
   class WasiExit extends Error {
     constructor(code) {
       super(`WASI proc_exit(${code})`);
@@ -179,8 +275,8 @@
       }
       const opts = options || {};
       const ver = opts.version === undefined ? 'preview1' : opts.version;
-      if (ver !== 'preview1' && ver !== 'unstable') {
-        throw new RangeError(`Unsupported WASI version: ${ver}`);
+      if (ver !== 'preview1') {
+        throw new RangeError(`Unsupported WASI version: ${ver} (only "preview1" is supported)`);
       }
       this._version = ver;
       this._args = Array.isArray(opts.args) ? opts.args.map(String) : [];
@@ -193,36 +289,52 @@
       this._started = false;
       this._memory = null;
 
+      const stdioHandles = b.stdioHandles();
       this._fds = new Map();
-      this._fds.set(0, { kind: 'stdio', stdio: 0, filetype: FILETYPE_CHARACTER_DEVICE, fdflags: 0, rightsBase: RIGHT_FD_READ, rightsInh: 0n });
-      this._fds.set(1, { kind: 'stdio', stdio: 1, filetype: FILETYPE_CHARACTER_DEVICE, fdflags: 0, rightsBase: RIGHT_FD_WRITE, rightsInh: 0n });
-      this._fds.set(2, { kind: 'stdio', stdio: 2, filetype: FILETYPE_CHARACTER_DEVICE, fdflags: 0, rightsBase: RIGHT_FD_WRITE, rightsInh: 0n });
+      this._fds.set(0, probeStdioEntry(opts.stdin, 0, stdioHandles[0] || 0, RIGHTS_STDIN, 'stdin'));
+      this._fds.set(1, probeStdioEntry(opts.stdout, 1, stdioHandles[1] || 0, RIGHTS_STDOUT, 'stdout'));
+      this._fds.set(2, probeStdioEntry(opts.stderr, 2, stdioHandles[2] || 0, RIGHTS_STDOUT, 'stderr'));
       this._nextFd = 3;
 
       if (opts.preopens && typeof opts.preopens === 'object') {
-        for (const [guestPath, hostPath] of Object.entries(opts.preopens)) {
-          const hp = String(hostPath);
-          // Open a kernel `CapResource::Dir` handle for each preopen so every
-          // path operation executes directly beneath this handle under Linux
-          // `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`.
-          const hostFd = b.fsOpenDirSync(hp);
-          let writable = true;
-          try { writable = Boolean(b.fsIsDirWritable(hp)); } catch (_) { writable = false; }
-          const rights = writable ? RIGHTS_ALL : RIGHTS_RO;
-          this._fds.set(this._nextFd++, {
-            kind: 'dir',
-            hostFd,
-            guestPath: String(guestPath),
-            filetype: FILETYPE_DIRECTORY,
-            fdflags: 0,
-            rightsBase: rights,
-            rightsInh: rights,
-            preopen: true,
-          });
+        try {
+          for (const [guestPath, hostPath] of Object.entries(opts.preopens)) {
+            const hp = String(hostPath);
+            // Open a kernel `CapResource::Dir` handle for each preopen so every
+            // path operation executes directly beneath this handle under Linux
+            // `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`.
+            const hostFd = b.fsOpenDirSync(hp);
+            let writable = true;
+            try { writable = Boolean(b.fsIsDirWritable(hp)); } catch (_) { writable = false; }
+            const rights = writable ? RIGHTS_ALL : RIGHTS_RO;
+            this._fds.set(this._nextFd++, {
+              kind: 'dir',
+              hostFd,
+              owned: true,
+              guestPath: String(guestPath),
+              filetype: FILETYPE_DIRECTORY,
+              fdflags: 0,
+              rightsBase: rights,
+              rightsInh: rights,
+              preopen: true,
+            });
+          }
+        } catch (err) {
+          this._closeOwnedFds();
+          throw err;
         }
       }
 
       this.wasiImport = this._buildImports();
+    }
+
+    _closeOwnedFds() {
+      for (const [fd, e] of Array.from(this._fds.entries())) {
+        if (e.owned && e.hostFd > 0) {
+          this._fds.delete(fd);
+          try { b.fsCloseSync(e.hostFd); } catch (_) {}
+        }
+      }
     }
 
     getImportObject() {
@@ -273,6 +385,12 @@
         return total;
       };
 
+      const syncIfNeeded = (e) => {
+        if (e.kind === 'file' && e.filetype === FILETYPE_REGULAR_FILE && (e.fdflags & (FDFLAGS_SYNC | FDFLAGS_DSYNC)) !== 0) {
+          b.fsFsyncSync(e.hostFd, (e.fdflags & FDFLAGS_SYNC) === 0);
+        }
+      };
+
       return {
         args_sizes_get(argcPtrRaw, argvBufSizePtrRaw) {
           const argcPtr = argcPtrRaw >>> 0;
@@ -304,23 +422,27 @@
           if (id > 3) return ERRNO_INVAL;
           const { u8, dv } = self._mem();
           if (!checkRange(u8, resPtr, 8)) return ERRNO_FAULT;
-          dv.setBigUint64(resPtr, id === 0 ? 1000000n : 1n, true);
-          return ERRNO_SUCCESS;
+          try {
+            const flag = id === 0 ? CLOCK_REALTIME_RES : CLOCK_MONOTONIC_RES;
+            dv.setBigUint64(resPtr, BigInt(b.clockReadNs(flag)), true);
+            return ERRNO_SUCCESS;
+          } catch (err) {
+            return errCodeToWasi(err);
+          }
         },
         clock_time_get(idRaw, _prec, timePtrRaw) {
           const id = idRaw >>> 0;
           const timePtr = timePtrRaw >>> 0;
+          if (id > 3) return ERRNO_INVAL;
           const { u8, dv } = self._mem();
           if (!checkRange(u8, timePtr, 8)) return ERRNO_FAULT;
-          if (id === 0) {
-            dv.setBigUint64(timePtr, BigInt(Date.now()) * 1000000n, true);
+          try {
+            const flag = id === 0 ? CLOCK_REALTIME_NS : CLOCK_MONOTONIC_NS;
+            dv.setBigUint64(timePtr, BigInt(b.clockReadNs(flag)), true);
             return ERRNO_SUCCESS;
+          } catch (err) {
+            return errCodeToWasi(err);
           }
-          if (id === 1 || id === 2 || id === 3) {
-            dv.setBigUint64(timePtr, BigInt(b.hrtimeNs()), true);
-            return ERRNO_SUCCESS;
-          }
-          return ERRNO_INVAL;
         },
         random_get(bufPtrRaw, bufLenRaw) {
           const bufPtr = bufPtrRaw >>> 0;
@@ -349,14 +471,14 @@
           const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if ((e.rightsBase & RIGHT_FD_ALLOCATE) === 0n) return ERRNO_NOTCAPABLE;
-          return ERRNO_NOSYS;
+          return ERRNO_NOTSUP;
         },
         fd_close(fdRaw) {
           const fd = fdRaw >>> 0;
           const e = self._fds.get(fd);
           if (!e) return ERRNO_BADF;
           self._fds.delete(fd);
-          if (e.kind === 'file' || e.kind === 'dir') {
+          if (e.owned && e.hostFd > 0) {
             try { b.fsCloseSync(e.hostFd); } catch (err) { return errCodeToWasi(err); }
           }
           return ERRNO_SUCCESS;
@@ -394,10 +516,12 @@
           return ERRNO_SUCCESS;
         },
         fd_fdstat_set_flags(fdRaw, flagsRaw) {
+          const flags = (flagsRaw >>> 0) & 0xffff;
+          if ((flags & FDFLAGS_RSYNC) !== 0) return ERRNO_NOTSUP;
           const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if ((e.rightsBase & RIGHT_FD_FDSTAT_SET_FLAGS) === 0n) return ERRNO_NOTCAPABLE;
-          e.fdflags = (flagsRaw >>> 0) & 0xffff;
+          e.fdflags = flags;
           return ERRNO_SUCCESS;
         },
         fd_fdstat_set_rights(fdRaw, base, inh) {
@@ -417,29 +541,44 @@
           const bufPtr = bufPtrRaw >>> 0;
           const { u8, dv } = self._mem();
           if (!checkRange(u8, bufPtr, 64)) return ERRNO_FAULT;
-          if (e.kind === 'stdio') {
-            u8.fill(0, bufPtr, bufPtr + 64);
-            dv.setUint8(bufPtr + 16, FILETYPE_CHARACTER_DEVICE);
-            return ERRNO_SUCCESS;
+          if (e.hostFd > 0) {
+            try {
+              const st = b.fsFstatSync(e.hostFd);
+              return writeFilestat(u8, dv, bufPtr, st);
+            } catch (err) {
+              if (e.kind !== 'stdio') return errCodeToWasi(err);
+            }
           }
+          u8.fill(0, bufPtr, bufPtr + 64);
+          dv.setUint8(bufPtr + 16, e.filetype);
+          return ERRNO_SUCCESS;
+        },
+        fd_filestat_set_size(fdRaw, sizeRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
+          if (!e) return ERRNO_BADF;
+          if ((e.rightsBase & RIGHT_FD_FILESTAT_SET_SIZE) === 0n) return ERRNO_NOTCAPABLE;
+          if (e.kind !== 'file') return ERRNO_INVAL;
+          const sizeBig = BigInt.asUintN(64, BigInt(sizeRaw));
           try {
-            const st = b.fsFstatSync(e.hostFd);
-            return writeFilestat(u8, dv, bufPtr, st);
+            b.fsTruncateFdSync(e.hostFd, sizeBig);
+            return ERRNO_SUCCESS;
           } catch (err) {
             return errCodeToWasi(err);
           }
         },
-        fd_filestat_set_size(fdRaw) {
-          const e = self._fds.get(fdRaw >>> 0);
-          if (!e) return ERRNO_BADF;
-          if ((e.rightsBase & RIGHT_FD_FILESTAT_SET_SIZE) === 0n) return ERRNO_NOTCAPABLE;
-          return ERRNO_NOSYS;
-        },
-        fd_filestat_set_times(fdRaw) {
+        fd_filestat_set_times(fdRaw, atimRaw, mtimRaw, fstFlagsRaw) {
           const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if ((e.rightsBase & RIGHT_FD_FILESTAT_SET_TIMES) === 0n) return ERRNO_NOTCAPABLE;
-          return ERRNO_NOSYS;
+          if (e.hostFd <= 0) return ERRNO_INVAL;
+          const decoded = decodeUtimensArgs(atimRaw, mtimRaw, (fstFlagsRaw >>> 0) & 0xffff);
+          if (!decoded) return ERRNO_INVAL;
+          try {
+            b.fsUtimensSync(e.hostFd, null, decoded[0], decoded[1], decoded[2], decoded[3], false);
+            return ERRNO_SUCCESS;
+          } catch (err) {
+            return errCodeToWasi(err);
+          }
         },
         fd_prestat_get(fdRaw, bufPtrRaw) {
           const e = self._fds.get(fdRaw >>> 0);
@@ -486,12 +625,12 @@
               total += len;
             } else if (e.kind === 'file') {
               try {
-                let pos = e.offset;
-                if ((e.fdflags & FDFLAGS_APPEND) !== 0) {
+                let pos = e.filetype === FILETYPE_REGULAR_FILE ? e.offset : null;
+                if (e.filetype === FILETYPE_REGULAR_FILE && (e.fdflags & FDFLAGS_APPEND) !== 0) {
                   pos = b.fsFstatSync(e.hostFd).size;
                 }
                 const n = b.fsWriteSync(e.hostFd, slice, 0, len, pos);
-                e.offset = pos + n;
+                if (pos !== null) e.offset = pos + n;
                 total += n;
               } catch (err) {
                 return errCodeToWasi(err);
@@ -500,13 +639,16 @@
               return ERRNO_ISDIR;
             }
           }
+          if (total > 0) {
+            try { syncIfNeeded(e); } catch (err) { return errCodeToWasi(err); }
+          }
           dv.setUint32(nwrittenPtr, total >>> 0, true);
           return ERRNO_SUCCESS;
         },
         fd_pwrite(fdRaw, iovsPtrRaw, iovsLenRaw, offsetRaw, nwrittenPtrRaw) {
           const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
-          if (e.kind !== 'file') return ERRNO_SPIPE;
+          if (e.kind !== 'file' || e.filetype !== FILETYPE_REGULAR_FILE) return ERRNO_SPIPE;
           if ((e.rightsBase & (RIGHT_FD_WRITE | RIGHT_FD_SEEK)) !== (RIGHT_FD_WRITE | RIGHT_FD_SEEK)) {
             return ERRNO_NOTCAPABLE;
           }
@@ -531,6 +673,9 @@
             } catch (err) {
               return errCodeToWasi(err);
             }
+          }
+          if (total > 0) {
+            try { syncIfNeeded(e); } catch (err) { return errCodeToWasi(err); }
           }
           dv.setUint32(nwrittenPtr, total >>> 0, true);
           return ERRNO_SUCCESS;
@@ -559,10 +704,11 @@
               break;
             } else if (e.kind === 'file') {
               try {
-                const n = b.fsReadSync(e.hostFd, u8, ptr, len, e.offset);
-                e.offset += n;
+                const pos = e.filetype === FILETYPE_REGULAR_FILE ? e.offset : null;
+                const n = b.fsReadSync(e.hostFd, u8, ptr, len, pos);
+                if (pos !== null) e.offset += n;
                 total += n;
-                if (n < len) break;
+                if (n < len || (e.filetype !== FILETYPE_REGULAR_FILE && n > 0)) break;
               } catch (err) {
                 return errCodeToWasi(err);
               }
@@ -576,7 +722,7 @@
         fd_pread(fdRaw, iovsPtrRaw, iovsLenRaw, offsetRaw, nreadPtrRaw) {
           const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
-          if (e.kind !== 'file') return ERRNO_SPIPE;
+          if (e.kind !== 'file' || e.filetype !== FILETYPE_REGULAR_FILE) return ERRNO_SPIPE;
           if ((e.rightsBase & (RIGHT_FD_READ | RIGHT_FD_SEEK)) !== (RIGHT_FD_READ | RIGHT_FD_SEEK)) {
             return ERRNO_NOTCAPABLE;
           }
@@ -609,7 +755,7 @@
         fd_seek(fdRaw, offsetRaw, whenceRaw, newOffPtrRaw) {
           const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
-          if (e.kind !== 'file') return ERRNO_SPIPE;
+          if (e.filetype !== FILETYPE_REGULAR_FILE) return ERRNO_SPIPE;
           const whence = whenceRaw >>> 0;
           const offBig = BigInt.asIntN(64, BigInt(offsetRaw));
           const reqRight = (offBig === 0n && whence === 1) ? RIGHT_FD_TELL : RIGHT_FD_SEEK;
@@ -632,7 +778,7 @@
         fd_tell(fdRaw, offPtrRaw) {
           const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
-          if (e.kind !== 'file') return ERRNO_SPIPE;
+          if (e.filetype !== FILETYPE_REGULAR_FILE) return ERRNO_SPIPE;
           if ((e.rightsBase & RIGHT_FD_TELL) === 0n) return ERRNO_NOTCAPABLE;
           const offPtr = offPtrRaw >>> 0;
           const { u8, dv } = self._mem();
@@ -649,20 +795,22 @@
           const bufLen = bufLenRaw >>> 0;
           const bufusedPtr = bufusedPtrRaw >>> 0;
           const cookieBig = BigInt.asUintN(64, BigInt(cookieRaw));
-          if (cookieBig > MAX_SAFE_U64) return ERRNO_INVAL;
           const { u8, dv } = self._mem();
           if (!checkRange(u8, bufPtr, bufLen) || !checkRange(u8, bufusedPtr, 4)) return ERRNO_FAULT;
+          if (bufLen === 0) {
+            dv.setUint32(bufusedPtr, 0, true);
+            return ERRNO_SUCCESS;
+          }
           let entries;
-          try { entries = b.fsReaddirFdSync(e.hostFd); } catch (err) { return errCodeToWasi(err); }
+          try { entries = b.fsReaddirFdSync(e.hostFd, cookieBig); } catch (err) { return errCodeToWasi(err); }
           let pos = 0;
-          const startIdx = Number(cookieBig);
-          for (let i = startIdx; i < entries.length && pos < bufLen; i++) {
+          for (let i = 0; i < entries.length && pos < bufLen; i++) {
             const ent = entries[i];
             const nameBytes = b.encodeString(ent.name, 'utf8');
             const hdr = new ArrayBuffer(24);
             const hdv = new DataView(hdr);
-            hdv.setBigUint64(0, BigInt(i + 1), true);
-            hdv.setBigUint64(8, 0n, true);
+            hdv.setBigUint64(0, BigInt(ent.cookie), true);
+            hdv.setBigUint64(8, BigInt(ent.ino || 0n), true);
             hdv.setUint32(16, nameBytes.length, true);
             hdv.setUint8(20, dtypeToFiletype(ent.type));
             const h8 = new Uint8Array(hdr);
@@ -684,7 +832,7 @@
           if (!self._fds.has(from) || !self._fds.has(to)) return ERRNO_BADF;
           if (from === to) return ERRNO_SUCCESS;
           const old = self._fds.get(to);
-          if (old && (old.kind === 'file' || old.kind === 'dir')) {
+          if (old && old.owned && old.hostFd > 0) {
             try { b.fsCloseSync(old.hostFd); } catch (_) {}
           }
           self._fds.set(to, self._fds.get(from));
@@ -700,6 +848,7 @@
           const pathLen = pathLenRaw >>> 0;
           const oflags = (oflagsRaw >>> 0) & 0xffff;
           const fdflags = (fdflagsRaw >>> 0) & 0xffff;
+          if ((fdflags & FDFLAGS_RSYNC) !== 0) return ERRNO_NOTSUP;
           const openedFdPtr = openedFdPtrRaw >>> 0;
 
           let reqDirRights = RIGHT_PATH_OPEN;
@@ -722,14 +871,14 @@
           const wantDir = (oflags & OFLAGS_DIRECTORY) !== 0;
           const wantWrite =
             !wantDir && (
-              (reqBase & (RIGHT_FD_WRITE | RIGHT_FD_DATASYNC | RIGHT_FD_SYNC | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE | RIGHT_FD_FILESTAT_SET_TIMES)) !== 0n ||
+              (rb & (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) !== 0n ||
               (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0 ||
               (fdflags & FDFLAGS_APPEND) !== 0
             );
           if (wantWrite && (dir.rightsInh & RIGHT_FD_WRITE) === 0n) {
             return ERRNO_NOTCAPABLE;
           }
-          const wantRead = (reqBase & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n || (!wantWrite && !wantDir);
+          const wantRead = (rb & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n || (!wantWrite && !wantDir);
 
           let openFlags = 0;
           if (wantDir) {
@@ -753,6 +902,7 @@
               self._fds.set(newFd, {
                 kind: 'dir',
                 hostFd,
+                owned: true,
                 filetype: FILETYPE_DIRECTORY,
                 fdflags,
                 rightsBase: rb,
@@ -765,6 +915,7 @@
               self._fds.set(newFd, {
                 kind: 'file',
                 hostFd,
+                owned: true,
                 filetype,
                 fdflags,
                 rightsBase: rb,
@@ -800,7 +951,24 @@
             return errCodeToWasi(err);
           }
         },
-        path_filestat_set_times() { return ERRNO_NOSYS; },
+        path_filestat_set_times(fdRaw, flagsRaw, pathPtrRaw, pathLenRaw, atimRaw, mtimRaw, fstFlagsRaw) {
+          const dir = self._fds.get(fdRaw >>> 0);
+          if (!dir) return ERRNO_BADF;
+          if (dir.kind !== 'dir') return ERRNO_NOTDIR;
+          if ((dir.rightsBase & RIGHT_PATH_FILESTAT_SET_TIMES) === 0n) return ERRNO_NOTCAPABLE;
+          const rawRel = self._readStr(self._mem().u8, pathPtrRaw >>> 0, pathLenRaw >>> 0);
+          if (rawRel === null) return ERRNO_FAULT;
+          const rel = validateRelPath(rawRel);
+          if (!rel) return ERRNO_NOTCAPABLE;
+          const decoded = decodeUtimensArgs(atimRaw, mtimRaw, (fstFlagsRaw >>> 0) & 0xffff);
+          if (!decoded) return ERRNO_INVAL;
+          try {
+            b.fsUtimensSync(dir.hostFd, rel, decoded[0], decoded[1], decoded[2], decoded[3], ((flagsRaw >>> 0) & 1) === 0);
+            return ERRNO_SUCCESS;
+          } catch (err) {
+            return errCodeToWasi(err);
+          }
+        },
         path_create_directory(fdRaw, pathPtrRaw, pathLenRaw) {
           const dir = self._fds.get(fdRaw >>> 0);
           if (!dir) return ERRNO_BADF;
@@ -849,12 +1017,153 @@
           const p1 = validateRelPath(r1);
           const p2 = validateRelPath(r2);
           if (!p1 || !p2) return ERRNO_NOTCAPABLE;
-          try { b.fsRenameAtSync(d1.hostFd, p1, d2.hostFd, p2); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
+          try {
+            b.fsRenameAtSync(d1.hostFd, p1, d2.hostFd, p2);
+            return ERRNO_SUCCESS;
+          } catch (err) {
+            if (err && err.code === 'EXDEV') return ERRNO_XDEV;
+            return errCodeToWasi(err);
+          }
         },
-        path_link() { return ERRNO_NOSYS; },
-        path_symlink() { return ERRNO_NOSYS; },
-        path_readlink() { return ERRNO_NOSYS; },
-        poll_oneoff() { return ERRNO_NOSYS; },
+        path_link(oldFdRaw, oldFlagsRaw, oldPtrRaw, oldLenRaw, newFdRaw, newPtrRaw, newLenRaw) {
+          const d1 = self._fds.get(oldFdRaw >>> 0);
+          const d2 = self._fds.get(newFdRaw >>> 0);
+          if (!d1 || !d2) return ERRNO_BADF;
+          if (d1.kind !== 'dir' || d2.kind !== 'dir') return ERRNO_NOTDIR;
+          if ((d1.rightsBase & RIGHT_PATH_LINK_SOURCE) === 0n || (d2.rightsBase & RIGHT_PATH_LINK_TARGET) === 0n) {
+            return ERRNO_NOTCAPABLE;
+          }
+          const { u8 } = self._mem();
+          const r1 = self._readStr(u8, oldPtrRaw >>> 0, oldLenRaw >>> 0);
+          const r2 = self._readStr(u8, newPtrRaw >>> 0, newLenRaw >>> 0);
+          if (r1 === null || r2 === null) return ERRNO_FAULT;
+          const p1 = validateRelPath(r1);
+          const p2 = validateRelPath(r2);
+          if (!p1 || !p2) return ERRNO_NOTCAPABLE;
+          try {
+            b.fsLinkAtSync(d1.hostFd, p1, d2.hostFd, p2, ((oldFlagsRaw >>> 0) & 1) !== 0);
+            return ERRNO_SUCCESS;
+          } catch (err) {
+            return errCodeToWasi(err);
+          }
+        },
+        path_symlink(oldPtrRaw, oldLenRaw, fdRaw, newPtrRaw, newLenRaw) {
+          const dir = self._fds.get(fdRaw >>> 0);
+          if (!dir) return ERRNO_BADF;
+          if (dir.kind !== 'dir') return ERRNO_NOTDIR;
+          if ((dir.rightsBase & RIGHT_PATH_SYMLINK) === 0n) return ERRNO_NOTCAPABLE;
+          const { u8 } = self._mem();
+          const target = self._readStr(u8, oldPtrRaw >>> 0, oldLenRaw >>> 0);
+          const linkRaw = self._readStr(u8, newPtrRaw >>> 0, newLenRaw >>> 0);
+          if (target === null || linkRaw === null) return ERRNO_FAULT;
+          if (!target || target.indexOf('\0') !== -1 || target.startsWith('/')) return ERRNO_NOTCAPABLE;
+          const linkRel = validateRelPath(linkRaw);
+          if (!linkRel) return ERRNO_NOTCAPABLE;
+          try {
+            b.fsSymlinkAtSync(target, dir.hostFd, linkRel);
+            return ERRNO_SUCCESS;
+          } catch (err) {
+            return errCodeToWasi(err);
+          }
+        },
+        path_readlink(fdRaw, pathPtrRaw, pathLenRaw, bufPtrRaw, bufLenRaw, bufusedPtrRaw) {
+          const dir = self._fds.get(fdRaw >>> 0);
+          if (!dir) return ERRNO_BADF;
+          if (dir.kind !== 'dir') return ERRNO_NOTDIR;
+          if ((dir.rightsBase & RIGHT_PATH_READLINK) === 0n) return ERRNO_NOTCAPABLE;
+          const bufPtr = bufPtrRaw >>> 0;
+          const bufLen = bufLenRaw >>> 0;
+          const bufusedPtr = bufusedPtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, bufPtr, bufLen) || !checkRange(u8, bufusedPtr, 4)) return ERRNO_FAULT;
+          const rawRel = self._readStr(u8, pathPtrRaw >>> 0, pathLenRaw >>> 0);
+          if (rawRel === null) return ERRNO_FAULT;
+          const rel = validateRelPath(rawRel);
+          if (!rel) return ERRNO_NOTCAPABLE;
+          try {
+            const bytes = b.fsReadlinkAtSync(dir.hostFd, rel, Math.max(1, Math.min(bufLen, 4096)));
+            const n = Math.min(bufLen, bytes.length);
+            if (n > 0) u8.set(bytes.subarray(0, n), bufPtr);
+            dv.setUint32(bufusedPtr, n >>> 0, true);
+            return ERRNO_SUCCESS;
+          } catch (err) {
+            return errCodeToWasi(err);
+          }
+        },
+        poll_oneoff(inPtrRaw, outPtrRaw, nsubsRaw, neventsPtrRaw) {
+          const inPtr = inPtrRaw >>> 0;
+          const outPtr = outPtrRaw >>> 0;
+          const nsubs = nsubsRaw >>> 0;
+          const neventsPtr = neventsPtrRaw >>> 0;
+          if (nsubs === 0 || nsubs > 256) return ERRNO_INVAL;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, inPtr, nsubs * 48) || !checkRange(u8, outPtr, nsubs * 32) || !checkRange(u8, neventsPtr, 4)) {
+            return ERRNO_FAULT;
+          }
+          const events = [];
+          const reqs = [];
+          const meta = [];
+          for (let i = 0; i < nsubs; i++) {
+            const base = inPtr + i * 48;
+            const userdata = dv.getBigUint64(base, true);
+            const tag = dv.getUint8(base + 8);
+            if (tag === EVENTTYPE_CLOCK) {
+              const clockId = dv.getUint32(base + 16, true);
+              const timeout = dv.getBigUint64(base + 24, true);
+              const flags = dv.getUint16(base + 40, true);
+              if (clockId > 3) {
+                events.push({ userdata, err: ERRNO_INVAL, type: EVENTTYPE_CLOCK, nbytes: 0n, rwflags: 0 });
+                continue;
+              }
+              let relNs = timeout;
+              if ((flags & SUBCLOCKFLAGS_ABSTIME) !== 0) {
+                const cflag = clockId === 0 ? CLOCK_REALTIME_NS : CLOCK_MONOTONIC_NS;
+                const now = BigInt(b.clockReadNs(cflag));
+                relNs = timeout > now ? timeout - now : 0n;
+              }
+              reqs.push({ kind: 0, relNs });
+              meta.push({ userdata, type: EVENTTYPE_CLOCK });
+            } else if (tag === EVENTTYPE_FD_READ || tag === EVENTTYPE_FD_WRITE) {
+              const fd = dv.getUint32(base + 16, true);
+              const e = self._fds.get(fd);
+              const reqRight = RIGHT_POLL_FD_READWRITE | (tag === EVENTTYPE_FD_READ ? RIGHT_FD_READ : RIGHT_FD_WRITE);
+              if (!e) {
+                events.push({ userdata, err: ERRNO_BADF, type: tag, nbytes: 0n, rwflags: 0 });
+              } else if ((e.rightsBase & reqRight) !== reqRight) {
+                events.push({ userdata, err: ERRNO_NOTCAPABLE, type: tag, nbytes: 0n, rwflags: 0 });
+              } else if (e.filetype === FILETYPE_REGULAR_FILE) {
+                events.push({ userdata, err: ERRNO_SUCCESS, type: tag, nbytes: 1n, rwflags: 0 });
+              } else {
+                reqs.push({ kind: tag, handle: e.hostFd });
+                meta.push({ userdata, type: tag });
+              }
+            } else {
+              return ERRNO_INVAL;
+            }
+          }
+          if (events.length === 0 && reqs.length > 0) {
+            const ready = b.wasiPollOneoff(reqs);
+            for (let i = 0; i < ready.length; i++) {
+              const r = ready[i];
+              const m = meta[r.index];
+              const err = r.status < 0 ? ERRNO_IO : ERRNO_SUCCESS;
+              const rwflags = (m.type !== EVENTTYPE_CLOCK && ((r.aux >>> 0) & IO_POLL_HUP_MASK) !== 0) ? EVENTRWFLAGS_HANGUP : 0;
+              events.push({ userdata: m.userdata, err, type: m.type, nbytes: 1n, rwflags });
+            }
+          }
+          for (let i = 0; i < events.length; i++) {
+            const ev = events[i];
+            const dst = outPtr + i * 32;
+            u8.fill(0, dst, dst + 32);
+            dv.setBigUint64(dst, ev.userdata, true);
+            dv.setUint16(dst + 8, ev.err, true);
+            dv.setUint8(dst + 10, ev.type);
+            dv.setBigUint64(dst + 16, ev.nbytes, true);
+            dv.setUint16(dst + 24, ev.rwflags, true);
+          }
+          dv.setUint32(neventsPtr, events.length >>> 0, true);
+          return ERRNO_SUCCESS;
+        },
         sock_accept() { return ERRNO_NOSYS; },
         sock_recv() { return ERRNO_NOSYS; },
         sock_send() { return ERRNO_NOSYS; },
@@ -885,6 +1194,8 @@
           g.process.exit(err.exitCode);
         }
         throw err;
+      } finally {
+        this._closeOwnedFds();
       }
     }
 

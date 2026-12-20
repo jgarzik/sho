@@ -183,8 +183,24 @@ pub const fn linux_errno_to_wasi(e: u32) -> u16 {
 
 /// Translates a `sho.ring_enter` `GuestCqe` error into a WASI Preview 1 `errno`.
 pub const fn cqe_to_wasi_errno(cqe: GuestCqe) -> u16 {
+    if cqe.status >= 0 {
+        return ERRNO_SUCCESS;
+    }
+    if cqe.aux != 0
+        && matches!(
+            cqe.status,
+            RING_EIO
+                | RING_EPERM
+                | RING_EINVAL
+                | RING_ELIMIT
+                | RING_ENOENT
+                | RING_ECLOSED
+                | RING_ECANCELED
+        )
+    {
+        return linux_errno_to_wasi(cqe.aux);
+    }
     match cqe.status {
-        s if s >= 0 => ERRNO_SUCCESS,
         RING_EPERM => ERRNO_NOTCAPABLE,
         RING_ECLOSED => ERRNO_BADF,
         RING_EFAULT => ERRNO_FAULT,
@@ -193,7 +209,6 @@ pub const fn cqe_to_wasi_errno(cqe: GuestCqe) -> u16 {
         RING_EINVAL => ERRNO_INVAL,
         RING_ECANCELED => ERRNO_AGAIN,
         RING_ENOENT => ERRNO_NOENT,
-        RING_EIO => linux_errno_to_wasi(cqe.aux),
         _ => ERRNO_IO,
     }
 }
@@ -201,7 +216,7 @@ pub const fn cqe_to_wasi_errno(cqe: GuestCqe) -> u16 {
 /// Converts a POSIX `st_mode` file type nibble (`mode & 0o170000`) to WASI `filetype`.
 pub const fn mode_to_wasi_filetype(mode: u32) -> u8 {
     match mode & 0o170000 {
-        0o010000 => FILETYPE_CHARACTER_DEVICE, // FIFO -> char/stream
+        0o010000 => FILETYPE_UNKNOWN, // FIFO/pipe (not a character device/TTY)
         0o020000 => FILETYPE_CHARACTER_DEVICE,
         0o040000 => FILETYPE_DIRECTORY,
         0o060000 => FILETYPE_BLOCK_DEVICE,
@@ -215,7 +230,7 @@ pub const fn mode_to_wasi_filetype(mode: u32) -> u8 {
 /// Converts a Linux `d_type` byte to WASI `filetype`.
 pub const fn dtype_to_wasi_filetype(d_type: u8) -> u8 {
     match d_type {
-        1 => FILETYPE_CHARACTER_DEVICE, // DT_FIFO
+        1 => FILETYPE_UNKNOWN,          // DT_FIFO
         2 => FILETYPE_CHARACTER_DEVICE, // DT_CHR
         4 => FILETYPE_DIRECTORY,        // DT_DIR
         6 => FILETYPE_BLOCK_DEVICE,     // DT_BLK

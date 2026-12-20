@@ -213,50 +213,52 @@ pub struct WasiPreview1Ctx {
 }
 
 impl WasiPreview1Ctx {
+    fn probe_stdio_entry(cap_handle: u32, base_rights: u64) -> FdEntry {
+        let mut out = [0u8; 88];
+        let mut desc = [0u8; 16];
+        desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
+        desc[12..16].copy_from_slice(&88u32.to_le_bytes());
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_FS_STAT,
+            flags: 0,
+            handle: cap_handle,
+            ptr: desc.as_ptr() as u32,
+            len: 16,
+            arg: 0,
+            user_data: 0,
+        });
+        let filetype = if cqe.status >= 0 {
+            let mode = u32::from_le_bytes(out[28..32].try_into().unwrap());
+            mode_to_wasi_filetype(mode)
+        } else {
+            FILETYPE_UNKNOWN
+        };
+        let mut rights_base = base_rights;
+        if filetype == FILETYPE_REGULAR_FILE {
+            rights_base |= RIGHT_FD_SEEK | RIGHT_FD_TELL;
+        }
+        FdEntry {
+            cap_handle,
+            filetype,
+            fdflags: 0,
+            rights_base,
+            rights_inheriting: 0,
+            offset: 0,
+            preopen_path: None,
+        }
+    }
+
     pub fn new(preopens: &[PreopenSpec]) -> Self {
         let mut fds = BTreeMap::new();
         let [h_in, h_out, h_err] = proc_stdio_handles();
         if h_in != 0 {
-            fds.insert(
-                0,
-                FdEntry {
-                    cap_handle: h_in,
-                    filetype: FILETYPE_CHARACTER_DEVICE,
-                    fdflags: 0,
-                    rights_base: RIGHTS_STDIN,
-                    rights_inheriting: 0,
-                    offset: 0,
-                    preopen_path: None,
-                },
-            );
+            fds.insert(0, Self::probe_stdio_entry(h_in, RIGHTS_STDIN));
         }
         if h_out != 0 {
-            fds.insert(
-                1,
-                FdEntry {
-                    cap_handle: h_out,
-                    filetype: FILETYPE_CHARACTER_DEVICE,
-                    fdflags: 0,
-                    rights_base: RIGHTS_STDOUT,
-                    rights_inheriting: 0,
-                    offset: 0,
-                    preopen_path: None,
-                },
-            );
+            fds.insert(1, Self::probe_stdio_entry(h_out, RIGHTS_STDOUT));
         }
         if h_err != 0 {
-            fds.insert(
-                2,
-                FdEntry {
-                    cap_handle: h_err,
-                    filetype: FILETYPE_CHARACTER_DEVICE,
-                    fdflags: 0,
-                    rights_base: RIGHTS_STDOUT,
-                    rights_inheriting: 0,
-                    offset: 0,
-                    preopen_path: None,
-                },
-            );
+            fds.insert(2, Self::probe_stdio_entry(h_err, RIGHTS_STDOUT));
         }
 
         let mut next_fd = 3u32;
@@ -687,6 +689,9 @@ impl WasiPreview1Ctx {
     }
 
     fn op_fd_fdstat_set_flags(&mut self, fd: u32, flags: u16) -> Result<(), u16> {
+        if (flags & FDFLAGS_RSYNC) != 0 {
+            return Err(ERRNO_NOTSUP);
+        }
         let entry = self.fds.get_mut(&fd).ok_or(ERRNO_BADF)?;
         if (entry.rights_base & RIGHT_FD_FDSTAT_SET_FLAGS) == 0 {
             return Err(ERRNO_NOTCAPABLE);
@@ -746,16 +751,15 @@ impl WasiPreview1Ctx {
 
     fn op_fd_filestat_get(&self, fd: u32, buf_ptr: u32) -> Result<(), u16> {
         let entry = self.get_fd(fd, RIGHT_FD_FILESTAT_GET)?;
-        if entry.filetype == FILETYPE_CHARACTER_DEVICE {
-            let mut out = [0u8; 64];
-            out[16] = FILETYPE_CHARACTER_DEVICE;
-            if !guest_mem_write(self.mem_id, buf_ptr, &out) {
-                return Err(ERRNO_FAULT);
+        let filestat = match self.stat_cap(entry.cap_handle, None, false) {
+            Ok(raw) => stat88_to_wasi_filestat(&raw),
+            Err(_) if fd <= 2 => {
+                let mut out = [0u8; 64];
+                out[16] = entry.filetype;
+                out
             }
-            return Ok(());
-        }
-        let raw = self.stat_cap(entry.cap_handle, None, false)?;
-        let filestat = stat88_to_wasi_filestat(&raw);
+            Err(e) => return Err(e),
+        };
         if !guest_mem_write(self.mem_id, buf_ptr, &filestat) {
             return Err(ERRNO_FAULT);
         }
@@ -885,6 +889,10 @@ impl WasiPreview1Ctx {
             total_read = total_read.saturating_add(n as u32);
             if is_reg {
                 off = off.saturating_add(n as u64);
+            } else if n > 0 {
+                // On pipes/terminals/sockets, return immediately once data arrives
+                // so subsequent iovecs cannot deadlock waiting for more input.
+                break;
             }
             if n < to_read {
                 break;
@@ -912,7 +920,7 @@ impl WasiPreview1Ctx {
         } else {
             RIGHT_FD_WRITE
         };
-        let (cap_handle, is_reg, is_append, cur_off) = {
+        let (cap_handle, is_reg, is_append, fdflags, cur_off) = {
             let e = self.get_fd(fd, req)?;
             if e.filetype == FILETYPE_DIRECTORY {
                 return Err(ERRNO_ISDIR);
@@ -924,6 +932,7 @@ impl WasiPreview1Ctx {
                 e.cap_handle,
                 e.filetype == FILETYPE_REGULAR_FILE,
                 (e.fdflags & FDFLAGS_APPEND) != 0,
+                e.fdflags,
                 e.offset,
             )
         };
@@ -969,6 +978,22 @@ impl WasiPreview1Ctx {
             });
             if cqe.status < 0 {
                 return Err(cqe_to_wasi_errno(cqe));
+            }
+            if is_reg && (fdflags & (FDFLAGS_SYNC | FDFLAGS_DSYNC)) != 0 {
+                let sync_flags = if (fdflags & FDFLAGS_SYNC) != 0 {
+                    0
+                } else {
+                    FS_FSYNC_DATA
+                };
+                let scqe = ring_submit_one(GuestSqe {
+                    opcode: OP_FS_FSYNC,
+                    flags: sync_flags,
+                    handle: cap_handle,
+                    ..GuestSqe::default()
+                });
+                if scqe.status < 0 {
+                    return Err(cqe_to_wasi_errno(scqe));
+                }
             }
             let n = cqe.status as u32;
             total_written = n;
@@ -1300,19 +1325,20 @@ impl WasiPreview1Ctx {
         };
         let path = self.read_path(path_ptr, path_len)?;
 
+        if (fdflags & FDFLAGS_RSYNC) != 0 {
+            return Err(ERRNO_NOTSUP);
+        }
+        let eff_base = fs_rights_base & dir_inheriting;
+        let eff_inh = fs_rights_inheriting & dir_inheriting;
+
         let want_dir = (oflags & OFLAGS_DIRECTORY) != 0;
-        let want_write = (fs_rights_base
-            & (RIGHT_FD_WRITE
-                | RIGHT_FD_DATASYNC
-                | RIGHT_FD_SYNC
-                | RIGHT_FD_ALLOCATE
-                | RIGHT_FD_FILESTAT_SET_SIZE
-                | RIGHT_FD_FILESTAT_SET_TIMES))
-            != 0
-            || (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) != 0
-            || (fdflags & FDFLAGS_APPEND) != 0;
-        let want_read = (fs_rights_base & (RIGHT_FD_READ | RIGHT_FD_READDIR)) != 0
-            || (!want_write && !want_dir);
+        let want_write = !want_dir
+            && ((eff_base & (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE))
+                != 0
+                || (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) != 0
+                || (fdflags & FDFLAGS_APPEND) != 0);
+        let want_read =
+            (eff_base & (RIGHT_FD_READ | RIGHT_FD_READDIR)) != 0 || (!want_write && !want_dir);
 
         let mut open_flags = 0u16;
         if want_dir {
@@ -1378,8 +1404,6 @@ impl WasiPreview1Ctx {
             }
         };
 
-        let eff_base = fs_rights_base & dir_inheriting;
-        let eff_inh = fs_rights_inheriting & dir_inheriting;
         self.fds.insert(
             new_fd,
             FdEntry {
@@ -1503,6 +1527,9 @@ impl WasiPreview1Ctx {
     ) -> Result<(), u16> {
         let dir = self.get_dir(fd, RIGHT_PATH_SYMLINK)?;
         let target = self.read_path(old_path_ptr, old_path_len)?;
+        if target.starts_with(b"/") {
+            return Err(ERRNO_NOTCAPABLE);
+        }
         let linkpath = self.read_path(new_path_ptr, new_path_len)?;
         let mut desc = [0u8; 16];
         desc[0..4].copy_from_slice(&(target.as_ptr() as u32).to_le_bytes());

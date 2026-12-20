@@ -25,10 +25,10 @@ use crate::compile::{CompileConfig, CompileError, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
 use crate::io::{
     BlockingReadError, FS_STAT_RECORD_BYTES, MAX_FS_PATH_BYTES, MAX_SOCKADDR_WIRE_BYTES, OpenHow,
-    RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, decode_sockaddr_wire, dir_resolve_flag_for,
-    encode_sockaddr_wire, encode_statx_record, kill_and_reap_pidfd, pidfd_send_signal,
-    read_dir_entries, reap_pidfd_nonblocking, resolve_dns_blocking, resolve_parent_beneath,
-    spawn_child_with_pidfd, validate_guest_rel_path,
+    RESOLVE_NO_MAGICLINKS, decode_sockaddr_wire, dir_resolve_flag_for, encode_sockaddr_wire,
+    encode_statx_record, kill_and_reap_pidfd, pidfd_send_signal, read_dir_entries,
+    reap_pidfd_nonblocking, resolve_dns_blocking, resolve_parent_beneath, spawn_child_with_pidfd,
+    validate_guest_rel_path,
 };
 use crate::ipc::{
     CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, CloseFdHandle,

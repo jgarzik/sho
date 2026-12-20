@@ -810,16 +810,34 @@ pub(crate) fn run_bytes(
                 let wasi_mod = builtins.resolve("wasi")?;
                 return run_wasi_bytes(wasi_mod, 0, wasm_func, bytes, opts);
             }
+            if !opts.wasi_dirs.is_empty() {
+                return Err(CliError::Config(
+                    "--dir is only supported when running WASI or Component Model .wasm binaries"
+                        .to_owned(),
+                ));
+            }
             run_wasm_bytes(bytes, wasm_func, opts.fuel, opts.workers, opts.code_cache)?;
             Ok(0)
         }
         InputType::Js | InputType::Commonjs => {
+            if !opts.wasi_dirs.is_empty() {
+                return Err(CliError::Config(
+                    "--dir is only supported when running WASI or Component Model .wasm binaries"
+                        .to_owned(),
+                ));
+            }
             let script = std::str::from_utf8(bytes)
                 .map_err(|e| CliError::Io(format!("script is not valid UTF-8: {e}")))?;
             let modules = builtins.resolve_js_modules()?;
             run_js_script(modules, path, script, false, opts)
         }
         InputType::Module => {
+            if !opts.wasi_dirs.is_empty() {
+                return Err(CliError::Config(
+                    "--dir is only supported when running WASI or Component Model .wasm binaries"
+                        .to_owned(),
+                ));
+            }
             let script = std::str::from_utf8(bytes)
                 .map_err(|e| CliError::Io(format!("module is not valid UTF-8: {e}")))?;
             let modules = builtins.resolve_js_modules()?;
@@ -899,14 +917,28 @@ pub(crate) fn run_wasi_bytes(
         }
         mapped
     } else {
-        // Deduplicate by kernel `CapHandle` so closing one preopen FD cannot
-        // revoke another preopen FD that aliases the same directory capability.
+        // Give any symlinked alias path its own kernel `CapHandle` so both the
+        // canonical and user-typed paths are exposed as independent preopens
+        // without sharing a single closeable handle.
         let mut seen_caps = std::collections::HashSet::with_capacity(policy_dirs.len());
-        policy_dirs
-            .into_iter()
-            .filter(|(h, _, _)| seen_caps.insert(*h))
-            .map(|(h, path, writable)| (h, !writable, path))
-            .collect()
+        let mut mapped = Vec::with_capacity(policy_dirs.len());
+        for (h, path, writable) in policy_dirs {
+            let cap = if seen_caps.insert(h) {
+                h
+            } else {
+                let rights = if writable {
+                    shoken::Rights::FS_ALL
+                } else {
+                    shoken::Rights::FS_READ_ONLY
+                };
+                match caps.insert_dir(&path, rights) {
+                    Ok(Ok(dup_h)) => dup_h.raw(),
+                    _ => continue,
+                }
+            };
+            mapped.push((cap, !writable, path));
+        }
+        mapped
     };
 
     let h_in = caps

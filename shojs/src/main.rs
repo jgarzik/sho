@@ -42,6 +42,12 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 "--eval/--print cannot be combined with `--input-type wasm`".to_owned(),
             ));
         }
+        if !cli.dir.is_empty() {
+            return Err(CliError::Config(
+                "--dir is only supported when running WASI or Component Model .wasm binaries"
+                    .to_owned(),
+            ));
+        }
         let print_result = cli.print.is_some();
         if print_result && cli.input_type == Some(InputType::Module) {
             return Err(CliError::Config(
@@ -149,6 +155,12 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     if cli.input_type == Some(InputType::Wasm) {
         return Err(CliError::Config(
             "cannot start interactive REPL with `--input-type wasm`".to_owned(),
+        ));
+    }
+    if !cli.dir.is_empty() {
+        return Err(CliError::Config(
+            "--dir is only supported when running WASI or Component Model .wasm binaries"
+                .to_owned(),
         ));
     }
     let modules = builtins.resolve_js_modules()?;

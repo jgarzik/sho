@@ -4887,3 +4887,98 @@ fn ring_fs_utimens_and_link_reject_symlink_escape_and_ro_escalation() {
     assert!(!sandbox.join("ro_esc.txt").exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn ring_fs_stat_dot_nofollow_leaf_only_and_abs_symlink_rejected() {
+    let base = std::env::temp_dir().join(format!(
+        "sho_fs_ext_rev_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sandbox = base.join("sandbox");
+    let real_dir = sandbox.join("releases/42");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::write(real_dir.join("app.conf"), b"CONF_OK").unwrap();
+    std::fs::write(base.join("secret.txt"), b"OUTSIDE").unwrap();
+    std::os::unix::fs::symlink("releases/42", sandbox.join("current")).unwrap();
+    std::os::unix::fs::symlink("releases/42/app.conf", sandbox.join("leaf_sym")).unwrap();
+    std::os::unix::fs::symlink("..", sandbox.join("esc_dir")).unwrap();
+
+    let kernel = Kernel::new(1);
+    let op_stat_nf = (OP_FS_STAT as u32) | ((FS_STAT_NOFOLLOW as u32) << 16);
+    let op_open_nf = (OP_FS_OPENAT as u32) | (((FS_OPEN_READ | FS_OPEN_NOFOLLOW) as u32) << 16);
+    let op_symlink = OP_FS_SYMLINK as u32;
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (data (i32.const 0x400) ".")
+          (data (i32.const 0x410) "current/app.conf")
+          (data (i32.const 0x430) "leaf_sym")
+          (data (i32.const 0x440) "esc_dir/secret.txt")
+          (data (i32.const 0x460) "/etc/passwd")
+          (data (i32.const 0x480) "bad_link")
+          (func $sub (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (param $dir i32) (result i32)
+            ;; 1. OP_FS_STAT(FS_STAT_NOFOLLOW) on "." succeeds.
+            (i32.store (i32.const 0x500) (i32.const 0x400))
+            (i32.store (i32.const 0x504) (i32.const 1))
+            (i32.store (i32.const 0x508) (i32.const 0x600))
+            (i32.store (i32.const 0x50c) (i32.const 88))
+            (if (i32.ne (call $sub (i32.const {op_stat_nf}) (local.get $dir) (i32.const 0x500) (i32.const 16)) (i32.const 0))
+              (then (return (i32.const -1))))
+
+            ;; 2. OP_FS_OPENAT(FS_OPEN_NOFOLLOW) through in-sandbox parent symlink `current/app.conf` succeeds.
+            (if (i32.ne (call $sub (i32.const {op_open_nf}) (local.get $dir) (i32.const 0x410) (i32.const 16)) (i32.const 0))
+              (then (return (i32.const -2))))
+
+            ;; 3. OP_FS_OPENAT(FS_OPEN_NOFOLLOW) on symlink leaf `leaf_sym` MUST fail (ELOOP=40 in aux).
+            (if (i32.eq (call $sub (i32.const {op_open_nf}) (local.get $dir) (i32.const 0x430) (i32.const 8)) (i32.const 0))
+              (then (return (i32.const -3))))
+            (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 40))
+              (then (return (i32.const -4))))
+
+            ;; 4. OP_FS_OPENAT(FS_OPEN_NOFOLLOW) through escaping parent symlink `esc_dir/secret.txt` MUST fail (EXDEV=18).
+            (if (i32.eq (call $sub (i32.const {op_open_nf}) (local.get $dir) (i32.const 0x440) (i32.const 18)) (i32.const 0))
+              (then (return (i32.const -5))))
+            (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 18))
+              (then (return (i32.const -6))))
+
+            ;; 5. OP_FS_SYMLINK with absolute target `/etc/passwd` under confined dir MUST return RING_EPERM.
+            (i32.store (i32.const 0x520) (i32.const 0x460))
+            (i32.store (i32.const 0x524) (i32.const 11))
+            (i32.store (i32.const 0x528) (i32.const 0x480))
+            (i32.store (i32.const 0x52c) (i32.const 8))
+            (if (i32.ne (call $sub (i32.const {op_symlink}) (local.get $dir) (i32.const 0x520) (i32.const 16)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -7))))
+
+            (i32.const 1)
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h = spec
+        .caps
+        .insert_dir(&sandbox, Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    spec.args = vec![Val::I32(h.raw() as i32)];
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+    assert!(!sandbox.join("bad_link").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
