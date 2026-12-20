@@ -352,6 +352,191 @@ impl<'a> WireReader<'a> {
     }
 }
 
+/// Cached common HTTP/1.1 JS strings and interned header `SymId`s (GC-rooted
+/// by `NodeState::trace_roots`), avoiding repeated per-request string heap
+/// allocations and interner lookups inside `b_http_parse_head` / `b_http_collect_headers`.
+pub struct HttpAtomCache {
+    pub s_11: JsValue,
+    pub s_10: JsValue,
+    pub s_get: JsValue,
+    pub s_post: JsValue,
+    pub s_put: JsValue,
+    pub s_delete: JsValue,
+    pub s_head: JsValue,
+    pub s_ok: JsValue,
+    pub s_keep_alive: JsValue,
+    pub s_close: JsValue,
+    pub s_app_json: JsValue,
+    pub s_text_plain: JsValue,
+    pub s_app_octet: JsValue,
+    pub s_chunked: JsValue,
+    pub s_host_h: JsValue,
+    pub s_conn_h: JsValue,
+    pub s_ct_h: JsValue,
+    pub s_cl_h: JsValue,
+    pub s_te_h: JsValue,
+    pub s_date_h: JsValue,
+    pub sym_host: SymId,
+    pub sym_connection: SymId,
+    pub sym_content_type: SymId,
+    pub sym_content_length: SymId,
+    pub sym_transfer_encoding: SymId,
+    pub sym_accept: SymId,
+    pub sym_user_agent: SymId,
+    pub sym_date: SymId,
+}
+
+impl HttpAtomCache {
+    pub fn init(rt: &mut Runtime) -> Self {
+        let mut alloc = |s: &str| rt.alloc_string(crate::js_string::JsString::from_str_slice(s));
+        let s_11 = alloc("1.1");
+        let s_10 = alloc("1.0");
+        let s_get = alloc("GET");
+        let s_post = alloc("POST");
+        let s_put = alloc("PUT");
+        let s_delete = alloc("DELETE");
+        let s_head = alloc("HEAD");
+        let s_ok = alloc("OK");
+        let s_keep_alive = alloc("keep-alive");
+        let s_close = alloc("close");
+        let s_app_json = alloc("application/json");
+        let s_text_plain = alloc("text/plain");
+        let s_app_octet = alloc("application/octet-stream");
+        let s_chunked = alloc("chunked");
+        let s_host_h = alloc("Host");
+        let s_conn_h = alloc("Connection");
+        let s_ct_h = alloc("Content-Type");
+        let s_cl_h = alloc("Content-Length");
+        let s_te_h = alloc("Transfer-Encoding");
+        let s_date_h = alloc("Date");
+        let sym_host = rt.interner.intern("host");
+        let sym_connection = rt.interner.intern("connection");
+        let sym_content_type = rt.interner.intern("content-type");
+        let sym_content_length = rt.interner.intern("content-length");
+        let sym_transfer_encoding = rt.interner.intern("transfer-encoding");
+        let sym_accept = rt.interner.intern("accept");
+        let sym_user_agent = rt.interner.intern("user-agent");
+        let sym_date = rt.interner.intern("date");
+        Self {
+            s_11,
+            s_10,
+            s_get,
+            s_post,
+            s_put,
+            s_delete,
+            s_head,
+            s_ok,
+            s_keep_alive,
+            s_close,
+            s_app_json,
+            s_text_plain,
+            s_app_octet,
+            s_chunked,
+            s_host_h,
+            s_conn_h,
+            s_ct_h,
+            s_cl_h,
+            s_te_h,
+            s_date_h,
+            sym_host,
+            sym_connection,
+            sym_content_type,
+            sym_content_length,
+            sym_transfer_encoding,
+            sym_accept,
+            sym_user_agent,
+            sym_date,
+        }
+    }
+
+    #[inline]
+    pub fn lookup_str(&self, bytes: &[u8]) -> Option<JsValue> {
+        match bytes {
+            b"1.1" => Some(self.s_11),
+            b"1.0" => Some(self.s_10),
+            b"GET" => Some(self.s_get),
+            b"POST" => Some(self.s_post),
+            b"PUT" => Some(self.s_put),
+            b"DELETE" => Some(self.s_delete),
+            b"HEAD" => Some(self.s_head),
+            b"OK" => Some(self.s_ok),
+            b"keep-alive" => Some(self.s_keep_alive),
+            b"close" => Some(self.s_close),
+            b"application/json" => Some(self.s_app_json),
+            b"text/plain" => Some(self.s_text_plain),
+            b"application/octet-stream" => Some(self.s_app_octet),
+            b"chunked" => Some(self.s_chunked),
+            b"Host" => Some(self.s_host_h),
+            b"Connection" => Some(self.s_conn_h),
+            b"Content-Type" => Some(self.s_ct_h),
+            b"Content-Length" => Some(self.s_cl_h),
+            b"Transfer-Encoding" => Some(self.s_te_h),
+            b"Date" => Some(self.s_date_h),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn lookup_header_sym(&self, key_b: &[u8]) -> Option<SymId> {
+        match key_b.len() {
+            4 => {
+                if key_b.eq_ignore_ascii_case(b"host") {
+                    Some(self.sym_host)
+                } else if key_b.eq_ignore_ascii_case(b"date") {
+                    Some(self.sym_date)
+                } else {
+                    None
+                }
+            }
+            6 if key_b.eq_ignore_ascii_case(b"accept") => Some(self.sym_accept),
+            10 => {
+                if key_b.eq_ignore_ascii_case(b"connection") {
+                    Some(self.sym_connection)
+                } else if key_b.eq_ignore_ascii_case(b"user-agent") {
+                    Some(self.sym_user_agent)
+                } else {
+                    None
+                }
+            }
+            12 if key_b.eq_ignore_ascii_case(b"content-type") => Some(self.sym_content_type),
+            14 if key_b.eq_ignore_ascii_case(b"content-length") => Some(self.sym_content_length),
+            17 if key_b.eq_ignore_ascii_case(b"transfer-encoding") => {
+                Some(self.sym_transfer_encoding)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn trace_roots(&self, out: &mut Vec<crate::value::GcRoot>) {
+        for v in [
+            self.s_11,
+            self.s_10,
+            self.s_get,
+            self.s_post,
+            self.s_put,
+            self.s_delete,
+            self.s_head,
+            self.s_ok,
+            self.s_keep_alive,
+            self.s_close,
+            self.s_app_json,
+            self.s_text_plain,
+            self.s_app_octet,
+            self.s_chunked,
+            self.s_host_h,
+            self.s_conn_h,
+            self.s_ct_h,
+            self.s_cl_h,
+            self.s_te_h,
+            self.s_date_h,
+        ] {
+            if let Some(r) = v.as_gc_root() {
+                out.push(r);
+            }
+        }
+    }
+}
+
 /// Active Node.js host state owned by `Runtime::node` when booted by `shojs`.
 pub struct NodeState {
     pub boot: NodeBootConfig,
@@ -376,6 +561,9 @@ pub struct NodeState {
     /// Small free-list pool of reusable read/recv buffers (eliminates repeated
     /// 16–64 KiB heap allocations and zero-fill faults across steady-state I/O).
     pub read_buf_pool: Vec<Vec<u8>>,
+    /// Small free-list pool of reusable send/write buffers recycled on
+    /// `on_async_status_cb` completion (eliminates per-packet malloc/free churn).
+    pub send_buf_pool: Vec<Vec<u8>>,
     /// Reusable 64 KiB scratch buffer for synchronous `OP_FS_READDIR`.
     pub readdir_scratch: Vec<u8>,
     /// Cached hidden-class `ShapeId` for 14-field `fs.Stats` objects.
@@ -384,6 +572,8 @@ pub struct NodeState {
     pub http_head_shape: Option<crate::value::ShapeId>,
     /// Cached hidden-class `ShapeId` for 4-field `tlsFeed` result objects.
     pub tls_feed_shape: Option<crate::value::ShapeId>,
+    /// Cached common HTTP/1.1 JS strings and lowercase header `SymId`s.
+    pub http_atoms: Option<Box<HttpAtomCache>>,
     /// Active `OP_TIMEOUT` user_data currently armed in kernel ring for timers.
     pub armed_timer_ud: Option<u64>,
     /// Deadline (epoch ms) corresponding to `armed_timer_ud`, kept armed across
@@ -447,10 +637,12 @@ impl NodeState {
             async_ops: FxHashMap::default(),
             queued_sqes: Vec::with_capacity(32),
             read_buf_pool: Vec::with_capacity(16),
+            send_buf_pool: Vec::with_capacity(16),
             readdir_scratch: Vec::new(),
             stats_shape: None,
             http_head_shape: None,
             tls_feed_shape: None,
+            http_atoms: None,
             armed_timer_ud: None,
             armed_timer_due_ms: None,
             roots: FxHashMap::default(),
@@ -545,6 +737,9 @@ impl NodeState {
         }
         for &prom_ref in &self.unhandled_rejections {
             out.push(crate::value::GcRoot::Object(prom_ref));
+        }
+        if let Some(ref atoms) = self.http_atoms {
+            atoms.trace_roots(out);
         }
     }
 
@@ -672,6 +867,29 @@ impl NodeState {
             && buf.capacity() <= 128 * 1024
         {
             self.read_buf_pool.push(buf);
+        }
+    }
+
+    /// Takes a pooled send/write buffer with at least `needed` capacity (or allocates one).
+    pub fn take_send_buf(&mut self, needed: usize) -> Vec<u8> {
+        let mut buf = if let Some(pos) = self
+            .send_buf_pool
+            .iter()
+            .position(|b| b.capacity() >= needed)
+        {
+            self.send_buf_pool.swap_remove(pos)
+        } else {
+            Vec::with_capacity(needed.max(256))
+        };
+        buf.clear();
+        buf
+    }
+
+    /// Returns a reusable send/write buffer to the pool (bounded to 16 entries).
+    pub fn recycle_send_buf(&mut self, mut buf: Vec<u8>) {
+        if self.send_buf_pool.len() < 16 && buf.capacity() >= 64 && buf.capacity() <= 128 * 1024 {
+            buf.clear();
+            self.send_buf_pool.push(buf);
         }
     }
 

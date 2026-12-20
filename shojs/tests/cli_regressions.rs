@@ -4412,3 +4412,114 @@ function doReq(opts) {
         "HTTPS_POOL_AND_TERM_OK"
     );
 }
+
+#[test]
+fn http_fast_headers_event_emitter_transitions_and_iterative_writable_flush() {
+    let script = r#"
+const assert = require('node:assert/strict');
+const EventEmitter = require('node:events');
+const http = require('node:http');
+const { Writable } = require('node:stream');
+
+// 1. EventEmitter single -> multi -> single -> empty listener transitions & once().
+const ee = new EventEmitter();
+const log = [];
+assert.deepStrictEqual(ee.listeners('x'), []);
+assert.strictEqual(ee.listenerCount('x'), 0);
+assert.strictEqual(ee.emit('x'), false);
+const f1 = (a, b) => log.push(['f1', a, b]);
+const f2 = (a, b) => log.push(['f2', a, b]);
+const f3 = (a) => log.push(['f3', a]);
+ee.on('x', f1);
+assert.strictEqual(ee.listenerCount('x'), 1);
+ee.emit('x', 1, 2);
+ee.once('x', f3);
+assert.strictEqual(ee.listenerCount('x'), 2);
+assert.deepStrictEqual(ee.listeners('x'), [f1, f3]);
+ee.emit('x', 3, 4);
+assert.strictEqual(ee.listenerCount('x'), 1);
+ee.prependListener('x', f2);
+ee.emit('x', 5, 6);
+ee.off('x', f1);
+ee.off('x', f2);
+assert.strictEqual(ee.listenerCount('x'), 0);
+assert.deepStrictEqual(log, [
+  ['f1', 1, 2],
+  ['f1', 3, 4],
+  ['f3', 3],
+  ['f2', 5, 6],
+  ['f1', 5, 6],
+]);
+
+// 2. Iterative Writable._flushPending handles 2000 synchronous corked writes without stack overflow.
+let flushed = 0;
+const w = new Writable({
+  write(_chunk, _enc, cb) { flushed++; cb(); },
+});
+w.cork();
+for (let i = 0; i < 2000; i++) w.write('a');
+w.uncork();
+assert.strictEqual(flushed, 2000);
+
+// 3. HTTP fast-path header collector: case-insensitive dedup, getter fallback, and sync validation.
+(async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/dedup') {
+      res.writeHead(200, { 'X-Test': 'first', 'x-test': 'second', 'Content-Length': 2 });
+      assert.strictEqual(res.getHeader('x-test'), 'second');
+      res.end('ok');
+    } else if (req.url === '/getter') {
+      const hdrs = {};
+      Object.defineProperty(hdrs, 'X-Dyn', { enumerable: true, get: () => 'from-getter' });
+      res.writeHead(200, hdrs);
+      res.end('dyn');
+    } else if (req.url === '/bad') {
+      let threw = false;
+      try { res.writeHead(200, { 'Bad\r\nName': 'x' }); } catch (_) { threw = true; }
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(threw ? 'rejected' : 'missed');
+    }
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  const get = (path, headers) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path, headers }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c.toString('utf8'); });
+      res.on('end', () => resolve({ headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  const r1 = await get('/dedup', { 'X-Req': 'a', 'x-req': 'b' });
+  assert.strictEqual(r1.body, 'ok');
+  assert.strictEqual(r1.headers['x-test'], 'second');
+
+  const r2 = await get('/getter');
+  assert.strictEqual(r2.body, 'dyn');
+  assert.strictEqual(r2.headers['x-dyn'], 'from-getter');
+
+  const r3 = await get('/bad');
+  assert.strictEqual(r3.body, 'rejected');
+
+  assert.throws(() => http.request({ host: '127.0.0.1', port, path: '/', headers: { 'X-Ok': 'bad\r\nval' } }));
+
+  await new Promise((r) => srv.close(r));
+  console.log('PHASE4_HTTP_STREAM_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+
+    let out = run_shojs(&["-e", script], None);
+    assert!(
+        out.status.success(),
+        "http_fast_headers_event_emitter_transitions_and_iterative_writable_flush failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "PHASE4_HTTP_STREAM_OK"
+    );
+}
