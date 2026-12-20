@@ -520,14 +520,24 @@ pub(super) fn handle_guest_net_send(
         // from guest memory before allocating `io_uring` state.
         let mut fuel_charged = false;
         if !lock_unpoisoned(ring_state).has_pending_net_send(handle) {
-            let Ok(slice) = caller.read_slice(sqe.ptr, len) else {
+            if !validate_guest_range(caller, sqe.ptr, len) {
+                return Ok(Some(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                }));
+            }
+            // Charge fuel BEFORE transmitting bytes on the wire so an
+            // out-of-fuel domain traps without performing network side effects.
+            caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+            fuel_charged = true;
+            let Ok(ptr) = caller.guest_ptr(sqe.ptr, len) else {
                 return Ok(Some(GuestCqe {
                     user_data: sqe.user_data,
                     status: RING_EFAULT,
                     aux: 0,
                 }));
             };
-            let ptr = slice.as_ptr();
             // SAFETY: `ptr` points to `[sqe.ptr, sqe.ptr + len)` in committed
             // linear memory and the guest fiber is paused inside `ring_enter`.
             let n = unsafe {
@@ -538,8 +548,6 @@ pub(super) fn handle_guest_net_send(
                     libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
                 )
             };
-            caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
-            fuel_charged = true;
             if n >= 0 {
                 return Ok(Some(GuestCqe::new(sqe.user_data, n as i32, 0)));
             }

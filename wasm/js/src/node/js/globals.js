@@ -172,6 +172,11 @@
         this._events = ev;
       } else if (ev.newListener) {
         this.emit('newListener', type, listener.listener || listener);
+        ev = this._events;
+        if (!ev) {
+          ev = Object.create(null);
+          this._events = ev;
+        }
       }
       const existing = ev[type];
       if (existing === undefined) {
@@ -191,6 +196,11 @@
         this._events = ev;
       } else if (ev.newListener) {
         this.emit('newListener', type, listener.listener || listener);
+        ev = this._events;
+        if (!ev) {
+          ev = Object.create(null);
+          this._events = ev;
+        }
       }
       const existing = ev[type];
       if (existing === undefined) {

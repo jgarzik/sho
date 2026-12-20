@@ -86,6 +86,33 @@ impl SpawnedWorker {
         exited
     }
 
+    /// Non-blocking reap safe to invoke from an inline `OP_IPC_CALL` on a
+    /// kernel worker thread (including `--workers 1`): only joins threads when
+    /// both `finished` is set and the child domain has already completed.
+    /// Returns `true` if fully reaped and safe to drop immediately.
+    fn try_reap_nonblocking(&mut self) -> bool {
+        if !self.finished.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(domain) = self.domain.take() {
+            match domain.join_timeout(Duration::ZERO) {
+                Ok(_) => {}
+                Err(still_finishing) => {
+                    self.domain = Some(still_finishing);
+                    return false;
+                }
+            }
+        }
+        self.to_worker_queue.take();
+        if let Some(th) = self.tx_thread.take() {
+            let _ = th.join();
+        }
+        if let Some(th) = self.driver_thread.take() {
+            let _ = th.join();
+        }
+        true
+    }
+
     fn shutdown(&mut self, cancel: bool, domain_timeout: Duration) {
         let exited = self.stop_domain_and_tx(cancel, domain_timeout);
         if let Some(th) = self.driver_thread.take()
@@ -122,9 +149,7 @@ impl HostServiceBroker {
     pub(super) fn reap_finished_workers(&mut self) {
         let mut still_draining = Vec::new();
         for mut w in self.draining_workers.drain(..) {
-            if w.finished.load(Ordering::Acquire) {
-                w.shutdown(false, Duration::from_millis(50));
-            } else {
+            if !w.try_reap_nonblocking() {
                 still_draining.push(w);
             }
         }
@@ -136,8 +161,10 @@ impl HostServiceBroker {
             .filter_map(|(&id, w)| w.finished.load(Ordering::Acquire).then_some(id))
             .collect();
         for id in done_ids {
-            if let Some(mut w) = self.workers.remove(&id) {
-                w.shutdown(false, Duration::from_millis(50));
+            if let Some(mut w) = self.workers.remove(&id)
+                && !w.try_reap_nonblocking()
+            {
+                self.draining_workers.push(w);
             }
         }
     }
@@ -288,9 +315,7 @@ impl HostServiceBroker {
             if let Some(domain) = w.domain.as_ref() {
                 domain.cancel();
             }
-            if w.finished.load(Ordering::Acquire) {
-                w.shutdown(false, Duration::from_millis(50));
-            } else {
+            if !w.try_reap_nonblocking() {
                 self.draining_workers.push(w);
             }
         }

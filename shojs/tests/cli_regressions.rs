@@ -4236,8 +4236,9 @@ fn code_cache_disabled_when_sandbox_overlaps_cache_dir() {
     fs::create_dir_all(&dir_disjoint_work).unwrap();
 
     // Hot loop forces Cranelift Tier-2 compilation + DiskCodeCache store when enabled.
-    let hot_js =
-        "function f(x){return (x+1)|0;} let s=0; for(let i=0;i<300000;i++) s=f(s); console.log(s);";
+    // Brief timer keeps the process alive long enough for the async background
+    // compiler thread to initialize the lazy DiskCodeCache even in release mode.
+    let hot_js = "function f(x){return (x+1)|0;} let s=0; for(let i=0;i<300000;i++) s=f(s); setTimeout(() => console.log(s), 150);";
 
     // 1. `--deny-run --deny-net` with implicit `/` RW overlaps `<cache_dir>`: cache MUST stay disabled.
     let out1 = run_shojs(
@@ -4521,5 +4522,105 @@ assert.strictEqual(flushed, 2000);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         "PHASE4_HTTP_STREAM_OK"
+    );
+}
+
+#[test]
+fn audit_hardening_global_agent_pool_ee_writable_and_header_types() {
+    let script = r#"
+const assert = require('node:assert/strict');
+const EventEmitter = require('node:events');
+const http = require('node:http');
+const { Writable } = require('node:stream');
+
+// 1. EventEmitter 'newListener' calling removeAllListeners() must not drop the listener being added.
+for (const method of ['addListener', 'prependListener']) {
+  const ee = new EventEmitter();
+  let calls = 0;
+  ee.on('newListener', (ev) => {
+    if (ev === 'target') ee.removeAllListeners();
+  });
+  ee[method]('target', () => { calls++; });
+  ee.emit('target');
+  assert.strictEqual(calls, 1, `${method} must survive removeAllListeners() in newListener`);
+}
+
+// 2. Writable write() hitting HWM followed immediately by end() must emit 'finish' and NOT 'drain' after 'finish'.
+const events = [];
+const w = new Writable({
+  highWaterMark: 4,
+  write(_chunk, _enc, cb) {
+    setTimeout(cb, 5);
+  },
+});
+w.on('drain', () => events.push('drain'));
+w.on('finish', () => events.push('finish'));
+assert.strictEqual(w.write('12345678'), false);
+w.end();
+
+// 3. http.globalAgent.destroy(), idle half-closed socket eviction, and fast-path Content-Length string type.
+(async () => {
+  await new Promise((r) => w.once('finish', r));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepStrictEqual(events, ['finish']);
+
+  let serverConns = 0;
+  let lastServerSock = null;
+  let clType = null;
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+    clType = typeof res.getHeader('content-length');
+  });
+  srv.on('connection', (s) => {
+    serverConns++;
+    lastServerSock = s;
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  const doGet = () => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/' }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c.toString('utf8'); });
+      res.on('end', () => resolve(body));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  // Two default requests reuse one pooled connection via http.globalAgent.
+  assert.strictEqual(await doGet(), 'ok');
+  assert.strictEqual(clType, 'string');
+  assert.strictEqual(await doGet(), 'ok');
+  assert.strictEqual(serverConns, 1);
+
+  // http.globalAgent.destroy() must close the default pooled socket so the next request opens conn #2.
+  http.globalAgent.destroy();
+  assert.strictEqual(await doGet(), 'ok');
+  assert.strictEqual(serverConns, 2);
+
+  // Server closing an idle pooled socket must evict & destroy it cleanly so the next request opens conn #3.
+  lastServerSock.end();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.strictEqual(await doGet(), 'ok');
+  assert.strictEqual(serverConns, 3);
+
+  http.globalAgent.destroy();
+  await new Promise((r) => srv.close(r));
+  console.log('AUDIT_HARDENING_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+
+    let out = run_shojs(&["-e", script], None);
+    assert!(
+        out.status.success(),
+        "audit_hardening_global_agent_pool_ee_writable_and_header_types failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "AUDIT_HARDENING_OK"
     );
 }

@@ -392,7 +392,7 @@
         }
         const pairs = this._fastPairs !== null ? this._fastPairs : [];
         const baseLen = pairs.length;
-        if (autoCL !== null) pairs.push('Content-Length', autoCL);
+        if (autoCL !== null) pairs.push('Content-Length', String(autoCL));
         if (autoTE) pairs.push('Transfer-Encoding', 'chunked');
         if (autoConn !== null) pairs.push('Connection', autoConn);
         const msg = this.statusMessage || STATUS_CODES[this.statusCode] || 'OK';
@@ -406,7 +406,7 @@
         if (this._fastPairs === null && pairs.length > 0) this._fastPairs = pairs;
         if (autoCL !== null) this._fastFlags |= 1;
         if (autoTE) this._fastFlags |= 6;
-        if (autoConn !== null) this._fastFlags |= 8;
+        if (autoConn !== null) this._fastFlags |= autoConn === 'close' ? 24 : 8;
         this._chunked = nextChunked;
         this.headersSent = true;
         return headBuf;
@@ -745,12 +745,12 @@
     sock.on('end', () => {
       const h = sock._httpActive;
       if (h) h.onEnd();
-      else evictPooledSocket(sock);
+      else { evictPooledSocket(sock); sock.destroy(); }
     });
     sock.on('error', (err) => {
       const h = sock._httpActive;
       if (h) h.onError(err);
-      else evictPooledSocket(sock);
+      else { evictPooledSocket(sock); sock.destroy(); }
     });
     sock.on('close', () => {
       evictPooledSocket(sock);
@@ -758,11 +758,19 @@
   }
   let nextAgentId = 1;
   function isPoolableSocket(sock) {
-    if (sock.destroyed || sock.readableEnded || sock.writableEnded || sock.writableFinished) {
+    if (sock.destroyed || sock._ended || sock.readableEnded || sock.writableEnded || sock.writableFinished) {
       return false;
     }
     if (sock.encrypted) {
-      return Boolean(!sock._tlsClosed && sock._raw && !sock._raw.destroyed && !sock._raw._closed && sock._raw._fd);
+      return Boolean(
+        !sock._tlsClosed
+        && sock._raw
+        && !sock._raw.destroyed
+        && !sock._raw._closed
+        && !sock._raw._ended
+        && !sock._raw.readableEnded
+        && sock._raw._fd
+      );
     }
     return Boolean(!sock._closed && sock._fd);
   }
@@ -777,12 +785,16 @@
         sock.ref();
         return sock;
       }
+      sock.destroy();
     }
     httpKeepAlivePool.delete(key);
     return null;
   }
   function releasePooledHttpSocket(key, sock) {
-    if (!isPoolableSocket(sock)) return;
+    if (!isPoolableSocket(sock)) {
+      sock.destroy();
+      return;
+    }
     let list = httpKeepAlivePool.get(key);
     if (!list) {
       list = [];
@@ -828,6 +840,18 @@
     return id;
   }
 
+  class Agent {
+    constructor(opts) {
+      this.options = opts || {};
+      this._id = nextAgentId++;
+    }
+    destroy() {
+      destroyPooledSocketsForAgent(`a${this._id}|`);
+    }
+  }
+  const globalHttpAgent = new Agent();
+  const globalHttpsAgent = new Agent();
+
   class ClientRequest extends Writable {
     constructor(opts, isHttps, cb) {
       super();
@@ -840,8 +864,11 @@
       // Snapshot scalar/callback request options at construction so caller
       // mutations to `opts` after `http.request(opts)` cannot alter in-flight
       // requests or keep-alive retries (zero extra wrapper object allocation).
-      const agentOpts = (opts.agent && typeof opts.agent === 'object' && opts.agent.options) || null;
-      this._agent = opts.agent;
+      const effAgent = (opts.agent === undefined || opts.agent === null)
+        ? (isHttps ? globalHttpsAgent : globalHttpAgent)
+        : opts.agent;
+      const agentOpts = (effAgent && typeof effAgent === 'object' && effAgent.options) || null;
+      this._agent = effAgent;
       this._servername = opts.servername !== undefined
         ? opts.servername
         : (agentOpts && agentOpts.servername);
@@ -1154,7 +1181,7 @@
       if (this._hdrs === null) {
         pairs = this._fastPairs !== null ? this._fastPairs : [];
         if (body && body.length > 0 && (this._fastFlags & 1) === 0) {
-          pairs.push('Content-Length', body.length);
+          pairs.push('Content-Length', String(body.length));
           this._fastFlags |= 1;
         }
         connClose = (this._fastFlags & 16) !== 0;
@@ -1358,24 +1385,15 @@
     throw new TypeError('Too many redirects');
   };
 
-  class Agent {
-    constructor(opts) {
-      this.options = opts || {};
-      this._id = nextAgentId++;
-    }
-    destroy() {
-      destroyPooledSocketsForAgent(`a${this._id}|`);
-    }
-  }
   const httpModule = {
     METHODS, STATUS_CODES, IncomingMessage, ServerResponse, ClientRequest,
-    Server: HttpServer, Agent, globalAgent: new Agent(),
+    Server: HttpServer, Agent, globalAgent: globalHttpAgent,
     createServer: (opts, cb) => new HttpServer(opts, cb),
     request: httpRequest,
     get: httpGet,
   };
   const httpsModule = {
-    Server: HttpsServer, Agent, globalAgent: new Agent(),
+    Server: HttpsServer, Agent, globalAgent: globalHttpsAgent,
     createServer: (opts, cb) => new HttpsServer(opts, cb),
     request: httpsRequest,
     get: httpsGet,

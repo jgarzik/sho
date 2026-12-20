@@ -4312,6 +4312,13 @@ fn ipc_call_synchronous_service_overflow_drain_and_validation() {
             (if (i32.ne (i32.load8_u (i32.const 0x600)) (i32.const 2)) (then (return (i32.const -8))))
             (if (i32.ne (i32.load8_u (i32.const 0x6c7)) (i32.const 0x5a)) (then (return (i32.const -9))))
 
+            ;; 4b. Overflow followed by explicit discard (IPC_CALL_DRAIN_REPLY with resp_cap=0)
+            ;;     must un-wedge the endpoint so the next call succeeds cleanly.
+            (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x410) (i32.const 1) (i32.const 0x500) (i32.const 32)) (i32.const {RING_EBUFFER_TOO_SMALL}))
+              (then (return (i32.const -15))))
+            (if (i32.ne (call $call_svc (i32.const {op_drain}) (local.get $h) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -16))))
+
             ;; 5. OOB reply pointer -> RING_EFAULT without invoking handler.
             (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x400) (i32.const 2) (i32.const 0x1FFF0) (i32.const 64)) (i32.const {RING_EFAULT}))
               (then (return (i32.const -10))))
@@ -4347,9 +4354,10 @@ fn ipc_call_synchronous_service_overflow_drain_and_validation() {
         .unwrap();
     spec.args = vec![Val::I32(h.raw() as i32)];
     let out = kernel.spawn(spec).unwrap().join();
-    // Invocations: 1 ("hi"), 2 ("L"), 3 ("X"), 4 ("hi"). EFAULT/ELIMIT-req/EINVAL never invoked handler.
-    assert_eq!(out.result, Ok(vec![Val::I32(4)]));
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    // Invocations: 1 ("hi"), 2 ("L"), 3 ("L" discarded), 4 ("X"), 5 ("hi").
+    // EFAULT/ELIMIT-req/EINVAL never invoked handler.
+    assert_eq!(out.result, Ok(vec![Val::I32(5)]));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
 }
 
 #[test]
@@ -4483,4 +4491,70 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
     for (i, &b) in got.iter().enumerate() {
         assert_eq!(b, ((i * 131) & 0xff) as u8, "byte mismatch at offset {i}");
     }
+}
+
+#[test]
+fn net_send_fast_path_charges_fuel_before_transmitting_bytes() {
+    use std::os::fd::FromRawFd;
+
+    let mut fds = [-1i32; 2];
+    assert_eq!(
+        unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+                fds.as_mut_ptr(),
+            )
+        },
+        0
+    );
+    let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    let kernel = Kernel::new(1);
+    let op_send = OP_NET_SEND as u32;
+    // Send 64 KiB (costs 64 fuel units > budget of 20) — must trap with OutOfFuel
+    // BEFORE `libc::send` transmits any bytes onto the socket.
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 2)
+          (data (i32.const 0x1000) "SECRET_PAYLOAD")
+          (func (export "run") (param $h i32) (result i32)
+            (i32.store (i32.const 0x100) (i32.const {op_send}))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (i32.const 0x1000))
+            (i32.store (i32.const 0x10c) (i32.const 65536))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1))
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h = spec
+        .caps
+        .insert_socket_fd(guest_fd, libc::AF_UNIX, libc::SOCK_STREAM, Rights::NET_ALL)
+        .unwrap();
+    spec.args = vec![Val::I32(h.raw() as i32)];
+    spec.config.fuel_budget = 20;
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Err(Trap::OutOfFuel));
+
+    // Verify zero bytes were transmitted onto the peer socket before the trap.
+    let mut buf = [0u8; 64];
+    let n = unsafe {
+        libc::recv(
+            peer_fd.as_raw_fd(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    assert!(
+        n <= 0,
+        "out-of-fuel OP_NET_SEND leaked {n} bytes onto the wire before trapping"
+    );
 }

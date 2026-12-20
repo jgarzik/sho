@@ -388,7 +388,16 @@ pub struct HttpAtomCache {
 
 impl HttpAtomCache {
     pub fn init(rt: &mut Runtime) -> Self {
-        let mut alloc = |s: &str| rt.alloc_string(crate::js_string::JsString::from_str_slice(s));
+        // Trigger any pending GC once up front, then allocate all 20 atom
+        // strings directly on the heap without intervening `maybe_gc()` checks
+        // so none can be collected before being stored into `NodeState::http_atoms`.
+        rt.maybe_gc();
+        let mut alloc = |s: &str| {
+            JsValue::from_string(
+                rt.heap
+                    .alloc_string(crate::js_string::JsString::from_str_slice(s)),
+            )
+        };
         let s_11 = alloc("1.1");
         let s_10 = alloc("1.0");
         let s_get = alloc("GET");
@@ -774,7 +783,7 @@ impl NodeState {
                     req.clear();
                     req.shrink_to(64 * 1024);
                 }
-                let out = if n <= 0 {
+                let out = if n <= 0 || (n as usize) > resp.len() {
                     Err(format!("service call failed (ring status {n})"))
                 } else {
                     let slice = &resp[..n as usize];

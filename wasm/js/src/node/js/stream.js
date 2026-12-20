@@ -314,11 +314,13 @@
             }
             if (this._needDrain && this._bufferedBytes <= this._highWaterMark) {
               this._needDrain = false;
-              g.process.nextTick(() => {
-                if (!this.destroyed && this._bufferedBytes <= this._highWaterMark) {
-                  this._emit0('drain');
-                }
-              });
+              if (!this.writableEnded && !this.writableFinished) {
+                g.process.nextTick(() => {
+                  if (!this.destroyed && !this.writableFinished && this._bufferedBytes <= this._highWaterMark) {
+                    this._emit0('drain');
+                  }
+                });
+              }
             }
             if (this.writableEnded && !this.writableFinished) this._finish();
             return;

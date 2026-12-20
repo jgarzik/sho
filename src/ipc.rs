@@ -1034,6 +1034,7 @@ pub trait ServiceHandler: Send + 'static {
 
 pub(crate) struct ServiceEndpoint {
     pub(crate) handler: Box<dyn ServiceHandler>,
+    pub(crate) req_scratch: Vec<u8>,
     pub(crate) reply_scratch: Vec<u8>,
     pub(crate) pending_reply: Option<Vec<u8>>,
     pub(crate) max_req_bytes: usize,
@@ -1048,10 +1049,11 @@ impl ServiceEndpoint {
     ) -> Self {
         Self {
             handler: Box::new(handler),
+            req_scratch: Vec::new(),
             reply_scratch: Vec::new(),
             pending_reply: None,
-            max_req_bytes: max_req_bytes.max(1),
-            max_resp_bytes: max_resp_bytes.max(1),
+            max_req_bytes: max_req_bytes.clamp(1, i32::MAX as usize),
+            max_resp_bytes: max_resp_bytes.clamp(1, i32::MAX as usize),
         }
     }
 }

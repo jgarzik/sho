@@ -458,6 +458,13 @@ fn handle_guest_ipc_call(
         }
         let drained = {
             let mut ep = lock_unpoisoned(&ep_arc);
+            if resp_cap == 0 {
+                // `resp_cap == 0` explicitly discards any buffered overflow
+                // reply so a guest that declines to grow its buffer cannot
+                // permanently wedge the service endpoint.
+                ep.pending_reply = None;
+                return Ok(GuestCqe::ok(sqe.user_data, 0));
+            }
             let Some(pending) = ep.pending_reply.as_ref() else {
                 return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
             };
@@ -494,12 +501,29 @@ fn handle_guest_ipc_call(
         if ep.pending_reply.is_some() {
             return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
         }
-        let Ok(req_slice) = caller.read_slice(sqe.ptr, req_len) else {
-            return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
-        };
         let ep_mut = &mut *ep;
+        ep_mut.req_scratch.clear();
+        if req_len > 0 {
+            if ep_mut.req_scratch.try_reserve(req_len).is_err() {
+                return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+            }
+            ep_mut.req_scratch.resize(req_len, 0);
+            if caller
+                .read_bytes_into(sqe.ptr, &mut ep_mut.req_scratch)
+                .is_err()
+            {
+                ep_mut.req_scratch.clear();
+                return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+            }
+        }
         ep_mut.reply_scratch.clear();
-        ep_mut.handler.call(req_slice, &mut ep_mut.reply_scratch);
+        ep_mut
+            .handler
+            .call(&ep_mut.req_scratch, &mut ep_mut.reply_scratch);
+        ep_mut.req_scratch.clear();
+        if ep_mut.req_scratch.capacity() > MAX_RETAINED_SVC_SCRATCH {
+            ep_mut.req_scratch.shrink_to(64 * 1024);
+        }
         let rlen = ep_mut.reply_scratch.len();
         if rlen > ep_mut.max_resp_bytes {
             ep_mut.reply_scratch.clear();

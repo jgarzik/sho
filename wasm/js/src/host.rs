@@ -429,6 +429,17 @@ pub fn host_ipc_call(handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32 {
     if cqe.status == RING_EBUFFER_TOO_SMALL {
         let needed = cqe.aux as usize;
         if needed == 0 || needed > MAX_SVC_GROW_BYTES {
+            // Explicitly discard the oversized buffered reply (`resp_cap == 0`)
+            // so the service endpoint never remains wedged.
+            let _ = ring_submit_one(GuestSqe {
+                opcode: OP_IPC_CALL,
+                flags: IPC_CALL_DRAIN_REPLY,
+                handle,
+                ptr: 0,
+                len: 0,
+                arg: 0,
+                user_data: 0,
+            });
             return RING_EBUFFER_TOO_SMALL;
         }
         if resp.len() < needed {

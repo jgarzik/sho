@@ -445,24 +445,32 @@ pub(super) fn b_tls_feed(
     let app_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
 
     // Borrow Buffer/TypedArray bytes directly without per-call Vec cloning;
-    // fall back to `extract_bytes` only for string inputs.
-    let net_borrow = if net_arg.is_undefined() || net_arg.is_null() {
-        None
-    } else {
+    // fall back to `extract_bytes` only for string/coercible inputs. If
+    // `app_arg` triggers user JS coercion (`toString()`/`valueOf()`), re-verify
+    // `net_arg` so a re-entrant ArrayBuffer detach/resize cannot yield a stale span.
+    let net_present = !net_arg.is_undefined() && !net_arg.is_null();
+    let app_present = !app_arg.is_undefined() && !app_arg.is_null();
+    let mut net_borrow = if net_present {
         borrow_js_bytes(rt, net_arg)
+    } else {
+        None
     };
-    let net_owned = if net_borrow.is_none() && !net_arg.is_undefined() && !net_arg.is_null() {
+    let net_owned = if net_present && net_borrow.is_none() {
         Some(extract_bytes(rt, net_arg)?)
     } else {
         None
     };
-    let app_borrow = if app_arg.is_undefined() || app_arg.is_null() {
-        None
-    } else {
+    let app_borrow = if app_present {
         borrow_js_bytes(rt, app_arg)
+    } else {
+        None
     };
-    let app_owned = if app_borrow.is_none() && !app_arg.is_undefined() && !app_arg.is_null() {
-        Some(extract_bytes(rt, app_arg)?)
+    let app_owned = if app_present && app_borrow.is_none() {
+        let bytes = extract_bytes(rt, app_arg)?;
+        if net_borrow.is_some() {
+            net_borrow = borrow_js_bytes(rt, net_arg);
+        }
+        Some(bytes)
     } else {
         None
     };
