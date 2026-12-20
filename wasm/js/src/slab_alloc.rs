@@ -32,6 +32,8 @@ mod inner {
     /// Individual allocations above 64 KiB stay on `System` so bulk buffers do
     /// not crowd out high-frequency AST/IR/compiler temporaries.
     const MAX_SCRATCH_ALLOC: usize = 64 * 1024;
+    /// Maximum nested checkpoint frames tracked for exact `live_above` accounting.
+    const MAX_SCRATCH_MARKS: usize = 16;
 
     #[derive(Clone, Copy)]
     struct ClassState {
@@ -51,9 +53,19 @@ mod inner {
     }
 
     #[derive(Clone, Copy)]
-    pub(super) struct ScratchMark {
+    struct MarkEntry {
         cur: *mut u8,
-        live_allocs: usize,
+        /// Exact count of currently live scratch allocations at addresses `>= cur`.
+        live_above: usize,
+    }
+
+    impl MarkEntry {
+        const fn empty() -> Self {
+            Self {
+                cur: ptr::null_mut(),
+                live_above: 0,
+            }
+        }
     }
 
     struct ScratchState {
@@ -63,6 +75,8 @@ mod inner {
         base: *mut u8,
         cur: *mut u8,
         end: *mut u8,
+        marks: [MarkEntry; MAX_SCRATCH_MARKS],
+        mark_depth: usize,
     }
 
     impl ScratchState {
@@ -74,6 +88,30 @@ mod inner {
                 base: ptr::null_mut(),
                 cur: ptr::null_mut(),
                 end: ptr::null_mut(),
+                marks: [MarkEntry::empty(); MAX_SCRATCH_MARKS],
+                mark_depth: 0,
+            }
+        }
+
+        #[inline]
+        fn note_alloc(&mut self, ptr: *mut u8) {
+            self.live_allocs += 1;
+            let addr = ptr as usize;
+            for m in &mut self.marks[..self.mark_depth] {
+                if addr >= m.cur as usize {
+                    m.live_above += 1;
+                }
+            }
+        }
+
+        #[inline]
+        fn note_dealloc(&mut self, ptr: *mut u8) {
+            self.live_allocs -= 1;
+            let addr = ptr as usize;
+            for m in &mut self.marks[..self.mark_depth] {
+                if addr >= m.cur as usize {
+                    m.live_above -= 1;
+                }
             }
         }
 
@@ -128,22 +166,33 @@ mod inner {
                 return ptr::null_mut();
             }
             self.cur = next as *mut u8;
-            self.live_allocs += 1;
+            self.note_alloc(aligned as *mut u8);
             aligned as *mut u8
         }
 
         #[inline]
-        fn mark(&self) -> ScratchMark {
-            ScratchMark {
-                cur: self.cur,
-                live_allocs: self.live_allocs,
+        fn push_mark(&mut self) -> bool {
+            if self.base.is_null() || self.mark_depth >= MAX_SCRATCH_MARKS {
+                return false;
             }
+            self.marks[self.mark_depth] = MarkEntry {
+                cur: self.cur,
+                live_above: 0,
+            };
+            self.mark_depth += 1;
+            true
         }
 
         #[inline]
-        fn rewind_to(&mut self, mark: ScratchMark) {
-            if !self.base.is_null() && self.live_allocs == mark.live_allocs && !mark.cur.is_null() {
-                self.cur = mark.cur;
+        fn pop_mark(&mut self) {
+            if self.mark_depth == 0 {
+                return;
+            }
+            self.mark_depth -= 1;
+            let m = self.marks[self.mark_depth];
+            // Sound iff literally zero live allocations remain at addresses `>= m.cur`.
+            if !self.base.is_null() && m.live_above == 0 && !m.cur.is_null() {
+                self.cur = m.cur;
             }
         }
 
@@ -212,15 +261,15 @@ mod inner {
         }
 
         #[inline]
-        pub(super) fn scratch_mark(&self) -> ScratchMark {
-            let s = unsafe { &*self.scratch.get() };
-            s.mark()
+        pub(super) fn push_scratch_mark(&self) -> bool {
+            let s = unsafe { &mut *self.scratch.get() };
+            s.push_mark()
         }
 
         #[inline]
-        pub(super) fn scratch_rewind_to(&self, mark: ScratchMark) {
+        pub(super) fn pop_scratch_mark(&self) {
             let s = unsafe { &mut *self.scratch.get() };
-            s.rewind_to(mark);
+            s.pop_mark();
         }
 
         #[cfg(test)]
@@ -371,7 +420,7 @@ mod inner {
             }
             let scratch = unsafe { &mut *self.scratch.get() };
             if scratch.live_allocs > 0 && scratch.contains_ptr(ptr) {
-                scratch.live_allocs -= 1;
+                scratch.note_dealloc(ptr);
                 if (ptr as usize).wrapping_add(size) == scratch.cur as usize {
                     scratch.cur = ptr;
                 }
@@ -428,7 +477,7 @@ mod inner {
                     unsafe {
                         ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
                     }
-                    scratch.live_allocs -= 1;
+                    scratch.note_dealloc(ptr);
                     if scratch.live_allocs == 0 {
                         scratch.cur = scratch.base;
                     }
@@ -469,19 +518,21 @@ pub(crate) fn with_compile_scratch<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Runs `f` inside a scratch-arena checkpoint that rewinds the bump cursor to
-/// its entry watermark whenever all allocations made inside `f` are dropped.
+/// its entry watermark whenever zero live allocations remain above that mark.
 #[inline]
 pub(crate) fn with_scratch_checkpoint<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "wasm32")]
     {
-        struct MarkGuard(inner::ScratchMark);
+        struct MarkGuard(bool);
         impl Drop for MarkGuard {
             #[inline]
             fn drop(&mut self) {
-                crate::GLOBAL_ALLOC.scratch_rewind_to(self.0);
+                if self.0 {
+                    crate::GLOBAL_ALLOC.pop_scratch_mark();
+                }
             }
         }
-        let _guard = MarkGuard(crate::GLOBAL_ALLOC.scratch_mark());
+        let _guard = MarkGuard(crate::GLOBAL_ALLOC.push_scratch_mark());
         f()
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -603,15 +654,36 @@ mod tests {
             assert_eq!(alloc.scratch_live_allocs(), 1);
 
             // Checkpoint rewind reuses the exact same interior bump address.
-            let mark = alloc.scratch_mark();
+            assert!(alloc.push_scratch_mark());
             let p_tmp = alloc.alloc(Layout::from_size_align(256, 8).unwrap());
             assert_eq!(alloc.scratch_live_allocs(), 2);
             alloc.dealloc(p_tmp, Layout::from_size_align(256, 8).unwrap());
-            alloc.scratch_rewind_to(mark);
+            alloc.pop_scratch_mark();
             let p_tmp2 = alloc.alloc(Layout::from_size_align(256, 8).unwrap());
             assert_eq!(p_tmp, p_tmp2, "checkpoint rewind must reuse scratch memory");
             alloc.dealloc(p_tmp2, Layout::from_size_align(256, 8).unwrap());
-            alloc.scratch_rewind_to(mark);
+
+            // Regression test: freeing an older allocation (< mark.cur) while
+            // keeping a newer allocation (>= mark.cur) live must NOT rewind
+            // over the newer allocation even though total live_allocs matches!
+            let l_ab = Layout::from_size_align(64, 8).unwrap();
+            let p_older = alloc.alloc(l_ab);
+            ptr::write_bytes(p_older, 0xAA, 64);
+            assert!(alloc.push_scratch_mark());
+            let p_newer = alloc.alloc(l_ab);
+            ptr::write_bytes(p_newer, 0xBB, 64);
+            alloc.dealloc(p_older, l_ab);
+            alloc.pop_scratch_mark();
+            // Allocate again: must NOT alias or overwrite `p_newer`!
+            let p_after = alloc.alloc(l_ab);
+            assert!(
+                (p_after as usize) >= (p_newer as usize) + 64,
+                "checkpoint must not rewind over live allocation above mark"
+            );
+            assert_eq!(*p_newer, 0xBB);
+            assert_eq!(*p_newer.add(63), 0xBB);
+            alloc.dealloc(p_after, l_ab);
+            alloc.dealloc(p_newer, l_ab);
 
             // Normal-heap object reallocated during active scratch stays off scratch.
             let p_norm2 = alloc.realloc(p_norm, l_norm, 256);
