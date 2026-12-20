@@ -93,10 +93,14 @@ fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
         || (sqe.opcode == OP_MODULE_INSTANTIATE && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
         || (sqe.opcode == OP_WASM_CTL
             && (WASM_CTL_MEM_NEW..=WASM_CTL_OPTIMIZE_MODULE_ASYNC).contains(&sqe.flags))
+        || (sqe.opcode == OP_CLOCK_NOW && sqe.flags <= CLOCK_MONOTONIC_RES)
         || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
         || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
         || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
         || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0)
+        || (sqe.opcode == OP_FS_UTIMENS && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
+        || (sqe.opcode == OP_FS_LINK && (sqe.flags & !FS_LINK_FOLLOW) == 0)
+        || (sqe.opcode == OP_IO_POLL && sqe.flags != 0 && (sqe.flags & !IO_POLL_ALL_FLAGS) == 0)
         || sqe.opcode == OP_NET_SOCKET
         || (sqe.opcode == OP_NET_ACCEPT && (sqe.flags & !NET_ACCEPT_MULTISHOT) == 0)
         || (sqe.opcode == OP_NET_SEND
@@ -369,11 +373,56 @@ fn handle_guest_clock_now(caller: &mut HostCaller<'_>, sqe: &GuestSqe) -> GuestC
     if !validate_guest_range(caller, sqe.ptr, 8) {
         return GuestCqe::err(sqe.user_data, RING_EFAULT);
     }
-    let ms: i64 = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
-        Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
+    let bytes: [u8; 8] = match sqe.flags {
+        0 => {
+            let ms: i64 = match SystemTime::now().duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+                Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
+            };
+            ms.to_le_bytes()
+        }
+        CLOCK_REALTIME_NS | CLOCK_MONOTONIC_NS => {
+            let clk = if sqe.flags == CLOCK_REALTIME_NS {
+                libc::CLOCK_REALTIME
+            } else {
+                libc::CLOCK_MONOTONIC
+            };
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid writable `timespec`.
+            if unsafe { libc::clock_gettime(clk, &raw mut ts) } != 0 {
+                return os_errno_to_cqe(sqe.user_data, crate::io::last_errno());
+            }
+            let ns = (ts.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec.max(0) as u64);
+            ns.to_le_bytes()
+        }
+        CLOCK_REALTIME_RES | CLOCK_MONOTONIC_RES => {
+            let clk = if sqe.flags == CLOCK_REALTIME_RES {
+                libc::CLOCK_REALTIME
+            } else {
+                libc::CLOCK_MONOTONIC
+            };
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid writable `timespec`.
+            if unsafe { libc::clock_getres(clk, &raw mut ts) } != 0 {
+                return os_errno_to_cqe(sqe.user_data, crate::io::last_errno());
+            }
+            let ns = (ts.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec.max(0) as u64)
+                .max(1);
+            ns.to_le_bytes()
+        }
+        _ => return GuestCqe::err(sqe.user_data, RING_EINVAL),
     };
-    if caller.write_bytes(sqe.ptr, &ms.to_le_bytes()).is_ok() {
+    if caller.write_bytes(sqe.ptr, &bytes).is_ok() {
         GuestCqe::ok(sqe.user_data, 8)
     } else {
         GuestCqe::err(sqe.user_data, RING_EFAULT)
@@ -652,6 +701,15 @@ fn dispatch_guest_sqe(
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),
         },
+        OP_IO_POLL => match handle_guest_io_poll(caps, ring_state, sqe) {
+            Some(cqe) => push_ready(cqe),
+            None => return Ok(true),
+        },
+        OP_FS_TRUNCATE => push_ready(handle_guest_fs_truncate(caller, caps, sqe)?),
+        OP_FS_UTIMENS => push_ready(handle_guest_fs_utimens(caller, caps, sqe)?),
+        OP_FS_LINK => push_ready(handle_guest_fs_link(caller, caps, sqe)?),
+        OP_FS_SYMLINK => push_ready(handle_guest_fs_symlink(caller, caps, sqe)?),
+        OP_FS_READLINK => push_ready(handle_guest_fs_readlink(caller, caps, sqe)?),
         OP_NET_SOCKET => match handle_guest_net_socket(caps, ring_state, sqe) {
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),

@@ -94,9 +94,18 @@ pub const OP_MODULE_INSTANTIATE: u16 = 7;
 /// `GuestSqe.opcode`: unload `handle = module_id`, clearing its registered table
 /// slots to null so stale indirect calls trap with `UninitializedElement`.
 pub const OP_MODULE_UNLOAD: u16 = 8;
-/// `GuestSqe.opcode`: read UTC wall-clock epoch milliseconds (`i64` LE) into
-/// guest memory at `(ptr, 8)` (requires `len >= 8`).
+/// `GuestSqe.opcode`: read UTC wall-clock or monotonic clock into guest memory
+/// at `(ptr, 8)` (requires `len >= 8`). `flags = 0` writes UTC epoch ms (`i64`);
+/// `CLOCK_*_NS`/`CLOCK_*_RES` write nanosecond `u64` timestamps or resolutions.
 pub const OP_CLOCK_NOW: u16 = 9;
+/// `OP_CLOCK_NOW` flag: UTC wall-clock epoch nanoseconds (`u64` LE, `CLOCK_REALTIME`).
+pub const CLOCK_REALTIME_NS: u16 = 1;
+/// `OP_CLOCK_NOW` flag: monotonic clock nanoseconds (`u64` LE, `CLOCK_MONOTONIC`).
+pub const CLOCK_MONOTONIC_NS: u16 = 2;
+/// `OP_CLOCK_NOW` flag: `CLOCK_REALTIME` resolution in nanoseconds (`u64` LE).
+pub const CLOCK_REALTIME_RES: u16 = 3;
+/// `OP_CLOCK_NOW` flag: `CLOCK_MONOTONIC` resolution in nanoseconds (`u64` LE).
+pub const CLOCK_MONOTONIC_RES: u16 = 4;
 /// `GuestSqe.opcode`: invoke caller `funcref` table slot `handle` with
 /// dynamically typed arguments (including `externref`, `funcref`, and
 /// multi-value results) encoded in `(ptr, len)` (requires `allow_code_load`).
@@ -169,6 +178,41 @@ pub const OP_IPC_CALL: u16 = 37;
 /// `OP_IPC_CALL` flag: copy a previously stashed overflow reply into `(resp_ptr, resp_cap)`
 /// without re-invoking the service handler (`len` must be `0`).
 pub const IPC_CALL_DRAIN_REPLY: u16 = 1 << 0;
+/// `GuestSqe.opcode`: async `io_uring` `POLL_ADD` readiness wait on a file, pipe,
+/// or socket capability `handle` (`flags` = `IO_POLL_*` bitmask; ready bits
+/// returned in `GuestCqe.aux`).
+pub const OP_IO_POLL: u16 = 38;
+/// `GuestSqe.opcode`: truncate regular file capability `handle` to `arg` bytes (`ftruncate`).
+pub const OP_FS_TRUNCATE: u16 = 39;
+/// `GuestSqe.opcode`: update atime/mtime on open handle (`len == 32`) or relative
+/// path beneath directory `handle` (`len > 32`: 32-byte LE `[atime_sec, atime_nsec,
+/// mtime_sec, mtime_nsec]` followed by UTF-8 path bytes).
+pub const OP_FS_UTIMENS: u16 = 40;
+/// `GuestSqe.opcode`: create a hard link (`linkat`) between old dir `handle` and
+/// new dir `arg as u32` using a 16-byte `[old_ptr, old_len, new_ptr, new_len]` descriptor.
+pub const OP_FS_LINK: u16 = 41;
+/// `GuestSqe.opcode`: create a symbolic link (`symlinkat`) beneath directory `handle`
+/// using a 16-byte `[target_ptr, target_len, linkpath_ptr, linkpath_len]` descriptor.
+pub const OP_FS_SYMLINK: u16 = 42;
+/// `GuestSqe.opcode`: read a symbolic link target (`readlinkat`) beneath directory
+/// `handle` using a 16-byte `[path_ptr, path_len, out_ptr, out_cap]` descriptor.
+pub const OP_FS_READLINK: u16 = 43;
+
+/// `OP_IO_POLL` readiness event bitmask (`flags` and `GuestCqe.aux`).
+pub const IO_POLL_IN: u16 = 1 << 0;
+pub const IO_POLL_OUT: u16 = 1 << 1;
+pub const IO_POLL_ERR: u16 = 1 << 2;
+pub const IO_POLL_HUP: u16 = 1 << 3;
+pub const IO_POLL_RDHUP: u16 = 1 << 4;
+pub(super) const IO_POLL_ALL_FLAGS: u16 =
+    IO_POLL_IN | IO_POLL_OUT | IO_POLL_ERR | IO_POLL_HUP | IO_POLL_RDHUP;
+
+/// `OP_FS_UTIMENS` `tv_nsec` sentinel: set timestamp to current host time (`UTIME_NOW`).
+pub const FS_UTIME_NOW: i64 = 0x3fff_ffff;
+/// `OP_FS_UTIMENS` `tv_nsec` sentinel: leave timestamp unchanged (`UTIME_OMIT`).
+pub const FS_UTIME_OMIT: i64 = 0x3fff_fffe;
+/// `OP_FS_LINK` flag: follow symlinks on the source path (`AT_SYMLINK_FOLLOW`).
+pub const FS_LINK_FOLLOW: u16 = 1 << 0;
 
 /// `OP_PROC_INFO` sub-operations (`flags`).
 pub const PROC_INFO_ARGV: u16 = 1;

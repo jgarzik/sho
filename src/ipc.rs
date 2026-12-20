@@ -1747,7 +1747,7 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<TrackedFd>` of a directory or file capability (for `stat`/`fsync`),
+    /// Clones the `Arc<TrackedFd>` of a directory or file capability (for `stat`/`fsync`/`utimens`),
     /// returning `(fd, is_dir, is_host_root)`.
     pub(crate) fn get_fs_fd(
         &self,
@@ -1758,6 +1758,51 @@ impl CapTable {
         match slot.resource.as_ref().expect("checked present") {
             CapResource::Dir { fd, is_host_root } => Ok((Arc::clone(fd), true, *is_host_root)),
             CapResource::File { fd, .. } => Ok((Arc::clone(fd), false, false)),
+            _ => Err(CapError::WrongResourceType),
+        }
+    }
+
+    /// Clones the `Arc<TrackedFd>` of a file capability (returning `(fd, is_reg)`).
+    pub(crate) fn get_file_fd(
+        &self,
+        handle: CapHandle,
+        required: Rights,
+    ) -> Result<(Arc<TrackedFd>, bool), CapError> {
+        let slot = self.validate_slot(handle, required)?;
+        match slot.resource.as_ref().expect("checked present") {
+            CapResource::File { fd, is_reg } => Ok((Arc::clone(fd), *is_reg)),
+            _ => Err(CapError::WrongResourceType),
+        }
+    }
+
+    /// Clones the `Arc<TrackedFd>` of a pollable file, pipe, or socket capability,
+    /// enforcing read/write rights matching the requested `want_in` / `want_out` poll mask.
+    pub(crate) fn get_poll_fd(
+        &self,
+        handle: CapHandle,
+        want_in: bool,
+        want_out: bool,
+    ) -> Result<Arc<TrackedFd>, CapError> {
+        let slot = self.validate_slot(handle, Rights::NONE)?;
+        match slot.resource.as_ref().expect("checked present") {
+            CapResource::File { fd, .. } | CapResource::Pipe(fd) => {
+                if (want_in && !slot.rights.contains(Rights::FS_READ))
+                    || (want_out && !slot.rights.contains(Rights::FS_WRITE))
+                {
+                    return Err(CapError::InsufficientRights);
+                }
+                Ok(Arc::clone(fd))
+            }
+            CapResource::Socket { fd, .. } => {
+                let can_in = slot.rights.contains(Rights::NET_RECV)
+                    || slot.rights.contains(Rights::NET_ACCEPT);
+                let can_out = slot.rights.contains(Rights::NET_SEND)
+                    || slot.rights.contains(Rights::NET_CONNECT);
+                if (want_in && !can_in) || (want_out && !can_out) {
+                    return Err(CapError::InsufficientRights);
+                }
+                Ok(Arc::clone(fd))
+            }
             _ => Err(CapError::WrongResourceType),
         }
     }
