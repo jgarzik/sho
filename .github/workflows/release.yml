@@ -1,0 +1,217 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dry-run version label (e.g. v0.1.0-rc.1); does not publish'
+        required: false
+        default: 'v0.1.0-dev.1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version || 'v0.1.0-dev.1' }}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-build
+          cache-on-failure: true
+          workspaces: .
+      - name: Build shipping shojs release binary (x86-64-v3, thin LTO)
+        run: cargo build -p shojs --release --locked
+      - name: Smoke test shojs binary
+        run: |
+          out=$(./target/release/shojs -e 'console.log(1 + 2)')
+          test "$out" = "3"
+          ./target/release/shojs --version
+      - name: Upload shojs binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: shojs-linux-x86_64-v3
+          path: target/release/shojs
+          retention-days: 1
+
+  packages:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download shojs binary artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: shojs-linux-x86_64-v3
+          path: bin
+      - name: Install rpmbuild
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+      - name: Build .tar.gz, .deb, .rpm, and SHA256SUMS
+        run: |
+          chmod 0755 bin/shojs
+          python3 scripts/package_release.py \
+            --version "${{ needs.build.outputs.version }}" \
+            --binary bin/shojs \
+            --out-dir dist
+          ls -lh dist
+          cat dist/SHA256SUMS
+      - name: Verify .deb install and .rpm metadata
+        run: |
+          sudo dpkg -i dist/*.deb
+          out=$(/usr/bin/shojs -e 'console.log("deb-ok")')
+          test "$out" = "deb-ok"
+          sudo dpkg -r shojs
+          rpm -qpi dist/*.rpm
+          rpm -qpl dist/*.rpm
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Upload release packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-packages
+          path: dist/*
+          retention-days: 7
+
+  docker:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download shojs binary artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: shojs-linux-x86_64-v3
+          path: docker-ctx
+      - name: Stage Docker release context
+        run: |
+          chmod 0755 docker-ctx/shojs
+          cp LICENSE docker-ctx/LICENSE
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GitHub Container Registry
+        if: needs.build.outputs.is_tag == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/shojs
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+      - name: Build and smoke-test Docker image locally
+        uses: docker/build-push-action@v7
+        with:
+          context: docker-ctx
+          file: packaging/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: shojs:smoke
+      - name: Smoke test Docker image
+        run: |
+          out=$(docker run --rm --security-opt seccomp=unconfined shojs:smoke -e 'console.log("docker-ok")')
+          test "$out" = "docker-ok"
+      - name: Push Docker image to GHCR
+        id: push
+        if: needs.build.outputs.is_tag == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: docker-ctx
+          file: packaging/Dockerfile.release
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Attest Docker image build provenance
+        if: needs.build.outputs.is_tag == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/shojs
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  publish:
+    needs: [build, packages, docker]
+    if: needs.build.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v8
+        with:
+          name: release-packages
+          path: dist
+      - name: Attest build provenance for release packages
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            extra_flags=()
+            if [[ "$TAG" == *-* ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* \
+              --title "sho $TAG" \
+              --generate-notes \
+              "${extra_flags[@]}"
+          fi

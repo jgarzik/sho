@@ -362,6 +362,9 @@ pub struct CompiledScript {
     pub lazy_source: Option<std::rc::Rc<str>>,
     /// Deferred function descriptors owned by this script.
     pub lazy_funcs: Vec<LazyFuncEntry>,
+    /// True when this script was materialized by on-demand delazification of a
+    /// function from a larger parent script (suppresses 4-call fast tier-up).
+    pub is_delazified: bool,
 }
 
 /// Target of an ES module export entry.
@@ -4499,7 +4502,7 @@ impl Runtime {
             return;
         }
         let weight = if is_cross_entry {
-            if script.funcs.len() <= 8 && script.wasm_bytes <= 64 * 1024 {
+            if !script.is_delazified && script.funcs.len() <= 8 && script.wasm_bytes <= 64 * 1024 {
                 65_536
             } else {
                 256
@@ -5906,5 +5909,53 @@ mod tests {
         assert_eq!(rt.heap.live_count(), base_live);
 
         rt.shadow.pop_to(saved);
+    }
+
+    #[test]
+    fn delazified_script_uses_library_tier_up_weight() {
+        let mut rt = Runtime::new();
+        let make_script = |is_delazified: bool| CompiledScript {
+            mod_id: 1,
+            funcs: Vec::new(),
+            const_strings: Vec::new(),
+            const_syms: Vec::new(),
+            const_shapes: Vec::new(),
+            prop_ics: Vec::new(),
+            fast_ics: Vec::new(),
+            const_bigints: Vec::new(),
+            template_sites: Vec::new(),
+            env_metas: Vec::new(),
+            import_cells: Vec::new(),
+            import_names: Vec::new(),
+            import_namespaces: Vec::new(),
+            import_ns_names: Vec::new(),
+            module_meta: None,
+            module_specifier: None,
+            hotness: 0,
+            tier_up_threshold: 262_144,
+            wasm_bytes: 2048,
+            lazy_source: None,
+            lazy_funcs: Vec::new(),
+            is_delazified,
+        };
+        rt.register_script(10, make_script(false));
+        rt.register_script(11, make_script(true));
+        rt.inc_unoptimized_scripts();
+        rt.inc_unoptimized_scripts();
+
+        // Small standalone script fast-promotes on 4 cross-entries (4 * 65_536).
+        for _ in 0..4 {
+            rt.maybe_tier_up_script(10, true, 1);
+        }
+        assert_eq!(rt.scripts[10].as_ref().unwrap().hotness, u32::MAX);
+
+        // Delazified child script from a larger parent uses library weight (256),
+        // avoiding spurious Cranelift compiles on cold harness calls while still
+        // promoting once genuinely hot.
+        for _ in 0..100 {
+            rt.maybe_tier_up_script(11, true, 1);
+        }
+        assert_eq!(rt.scripts[11].as_ref().unwrap().hotness, 100 * 256);
+        assert!(rt.scripts[11].as_ref().unwrap().hotness < 262_144);
     }
 }

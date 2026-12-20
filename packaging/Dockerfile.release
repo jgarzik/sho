@@ -1,0 +1,17 @@
+# Minimal runtime image packaging a pre-built, CI-verified shojs binary.
+# Note: shojs uses Linux 6.1+ io_uring; run with `--security-opt seccomp=unconfined`
+# (or a custom seccomp profile permitting io_uring_setup/enter/register).
+FROM ubuntu:24.04
+
+LABEL org.opencontainers.image.title="shojs" \
+      org.opencontainers.image.description="Node.js-compatible pure-Rust JS/WASM runtime powered by shoken" \
+      org.opencontainers.image.source="https://github.com/jgarzik/sho" \
+      org.opencontainers.image.licenses="GPL-3.0-only"
+
+COPY shojs /usr/local/bin/shojs
+COPY LICENSE /usr/share/licenses/shojs/LICENSE
+RUN mkdir -p /work && chown ubuntu:ubuntu /work
+
+USER ubuntu
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/shojs"]

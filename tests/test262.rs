@@ -788,6 +788,62 @@ struct PreparedTest {
     zero_fail_gated: bool,
 }
 
+/// Optional deterministic shard specification parsed from
+/// `SHO_TEST262_SHARD=<i>/<n>` (`0 <= i < n`, `n >= 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShardSpec {
+    index: usize,
+    total: usize,
+}
+
+fn parse_shard_spec(raw: &str) -> Result<ShardSpec, String> {
+    let Some((idx_s, tot_s)) = raw.trim().split_once('/') else {
+        return Err(format!(
+            "invalid SHO_TEST262_SHARD `{raw}`: expected `<index>/<total>` (e.g. `0/4`)"
+        ));
+    };
+    let index: usize = idx_s
+        .parse()
+        .map_err(|_| format!("invalid shard index `{idx_s}` in SHO_TEST262_SHARD `{raw}`"))?;
+    let total: usize = tot_s
+        .parse()
+        .map_err(|_| format!("invalid shard total `{tot_s}` in SHO_TEST262_SHARD `{raw}`"))?;
+    if total == 0 || index >= total {
+        return Err(format!(
+            "invalid SHO_TEST262_SHARD `{raw}`: require `0 <= index < total` and `total >= 1`"
+        ));
+    }
+    Ok(ShardSpec { index, total })
+}
+
+#[test]
+fn parse_shard_spec_validates_and_partitions_deterministically() {
+    assert_eq!(
+        parse_shard_spec("0/4").unwrap(),
+        ShardSpec { index: 0, total: 4 }
+    );
+    assert_eq!(
+        parse_shard_spec(" 3/4 ").unwrap(),
+        ShardSpec { index: 3, total: 4 }
+    );
+    assert!(parse_shard_spec("4/4").is_err());
+    assert!(parse_shard_spec("0/0").is_err());
+    assert!(parse_shard_spec("1").is_err());
+    assert!(parse_shard_spec("-1/4").is_err());
+
+    // Round-robin modulo partitioning must cover every index exactly once.
+    let n = 4usize;
+    let mut seen = vec![0usize; 103];
+    for shard in 0..n {
+        for (idx, slot) in seen.iter_mut().enumerate() {
+            if idx % n == shard {
+                *slot += 1;
+            }
+        }
+    }
+    assert!(seen.iter().all(|&c| c == 1));
+}
+
 #[test]
 fn test262_curated_ecmascript_compliance() {
     let suite_root = ensure_test262_dir();
@@ -797,6 +853,10 @@ fn test262_curated_ecmascript_compliance() {
     let base_harness = format!("function print() {{}}\n{sta_js}\n{assert_js}\n");
 
     let filter = std::env::var("SHO_TEST262_FILTER").ok();
+    let shard = std::env::var("SHO_TEST262_SHARD")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| parse_shard_spec(&v).unwrap_or_else(|e| panic!("{e}")));
     let mut harness_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut files = Vec::new();
     for subdir in CORPUS_SUBDIRS {
@@ -804,11 +864,20 @@ fn test262_curated_ecmascript_compliance() {
     }
     assert!(!files.is_empty(), "expected extracted Test262 files");
 
-    let mut prepared = Vec::with_capacity(files.len());
+    let mut prepared = Vec::with_capacity(
+        shard
+            .map(|s| files.len().div_ceil(s.total))
+            .unwrap_or(files.len()),
+    );
     let mut unsupported = 0usize;
     let mut skipped = 0usize;
 
-    for path in &files {
+    for (file_idx, path) in files.iter().enumerate() {
+        if let Some(s) = shard
+            && file_idx % s.total != s.index
+        {
+            continue;
+        }
         let rel = path
             .strip_prefix(&suite_root)
             .unwrap()
@@ -973,15 +1042,29 @@ fn test262_curated_ecmascript_compliance() {
     };
     let gated_fails = gated_failures.into_inner().unwrap();
 
-    eprintln!(
-        "Test262 summary: total={} executed={} passed={} failed={} ({pass_pct:.2}%) skipped={} unsupported={}",
-        files.len(),
-        executed,
-        passed_count,
-        failed_count,
-        skipped,
-        unsupported
-    );
+    if let Some(s) = shard {
+        eprintln!(
+            "Test262 summary (shard {}/{}): total={} executed={} passed={} failed={} ({pass_pct:.2}%) skipped={} unsupported={}",
+            s.index,
+            s.total,
+            files.len(),
+            executed,
+            passed_count,
+            failed_count,
+            skipped,
+            unsupported
+        );
+    } else {
+        eprintln!(
+            "Test262 summary: total={} executed={} passed={} failed={} ({pass_pct:.2}%) skipped={} unsupported={}",
+            files.len(),
+            executed,
+            passed_count,
+            failed_count,
+            skipped,
+            unsupported
+        );
+    }
     for (rel, err) in &gated_fails {
         eprintln!("  GATED FAIL {rel}: {err}");
     }
@@ -992,9 +1075,13 @@ fn test262_curated_ecmascript_compliance() {
             "{} unexpected failure(s) in zero-failure gated Test262 directories",
             gated_fails.len()
         );
+        let pass_floor = match shard {
+            Some(s) => MIN_PASS_FLOOR / s.total,
+            None => MIN_PASS_FLOOR,
+        };
         assert!(
-            passed_count >= MIN_PASS_FLOOR,
-            "Test262 pass floor regression: {passed_count} < {MIN_PASS_FLOOR}"
+            passed_count >= pass_floor,
+            "Test262 pass floor regression: {passed_count} < {pass_floor}"
         );
         assert!(
             executed > 0

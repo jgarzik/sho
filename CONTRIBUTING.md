@@ -73,7 +73,8 @@ nice cargo build --workspace --release --locked
   and side-by-side A/B Node.js parity tests (`shojs/tests/node_ab.rs`).
 - Hash-locked upstream TC39 Test262 ECMAScript suites (`tests/test262.rs`,
   fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;
-  set `SHO_OFFLINE=1` to require a warm cache).
+  set `SHO_OFFLINE=1` to require a warm cache and `SHO_TEST262_SHARD=<i>/<n>`
+  for deterministic parallel sharding).
 - Linked `wasm/{dom,html,css}` integration, WPT/html5lib compliance, Chromium
   computed-value goldens, and randomized mutation/restyle suites
   (`tests/document.rs`, fetched and SHA-256-verified on first run into
