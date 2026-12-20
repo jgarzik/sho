@@ -16,7 +16,7 @@ use shoken::{
 };
 
 use crate::cli::{
-    BuiltinRegistry, CliError, InputType, JsModules, build_node_argv, detect_input_type,
+    BuiltinRegistry, CliError, InputType, JsModules, WasiDirMap, build_node_argv, detect_input_type,
 };
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 use crate::service::{
@@ -34,6 +34,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) preloads: &'a [String],
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
     pub(crate) no_osr: bool,
+    pub(crate) wasi_dirs: &'a [WasiDirMap],
 }
 
 /// Parameters for launching a child `node:worker_threads` guest domain.
@@ -795,6 +796,20 @@ pub(crate) fn run_bytes(
 ) -> Result<u8, CliError> {
     match detect_input_type(explicit_type, path, bytes) {
         InputType::Wasm => {
+            if shoken::component::is_component_binary(bytes) {
+                let comp = shoken::component::decode_component(bytes)
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                let plan = comp
+                    .encode_plan()
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                let wasi_mod = builtins.resolve("wasi")?;
+                let export = if wasm_func == "_start" { "" } else { wasm_func };
+                return run_wasi_bytes(wasi_mod, 1, export, &plan, opts);
+            }
+            if shoken::component::is_core_wasi_preview1(bytes) {
+                let wasi_mod = builtins.resolve("wasi")?;
+                return run_wasi_bytes(wasi_mod, 0, wasm_func, bytes, opts);
+            }
             run_wasm_bytes(bytes, wasm_func, opts.fuel, opts.workers, opts.code_cache)?;
             Ok(0)
         }
@@ -810,6 +825,156 @@ pub(crate) fn run_bytes(
             let modules = builtins.resolve_js_modules()?;
             run_js_module(modules, path, script, opts)
         }
+    }
+}
+
+pub(crate) fn run_wasi_bytes(
+    wasi_mod: Arc<shoken::Module>,
+    mode: u8,
+    export: &str,
+    payload: &[u8],
+    opts: RunOptions<'_>,
+) -> Result<u8, CliError> {
+    let kernel = Kernel::new(opts.workers);
+    let (in_tx, in_rx) = kernel.create_channel(4, (payload.len() + 64 * 1024).max(1024 * 1024));
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+
+    // Strip leading `shojs` binary name from `build_node_argv` so WASI guests
+    // receive `[entry, ...args]` as standard POSIX/WASI `argv`.
+    let wasi_argv = if opts.argv.len() > 1 {
+        opts.argv[1..].to_vec()
+    } else {
+        opts.argv.clone()
+    };
+
+    let mut caps = CapTable::new();
+    caps.set_max_open_fds(4_096);
+    let policy_dirs = opts
+        .policy
+        .apply_to_caps(&mut caps, wasi_argv, true)
+        .map_err(CliError::Config)?;
+    caps.set_allow_code_load(true);
+
+    let preopens: Vec<(u32, bool, String)> = if !opts.wasi_dirs.is_empty() {
+        for (h, _, _) in policy_dirs {
+            let _ = caps.revoke(shoken::CapHandle::from_raw(h));
+        }
+        if opts.policy.deny_fs {
+            return Err(CliError::Config(
+                "--dir denied by --deny-fs/--deny-all (pass --allow-read or --allow-write)"
+                    .to_owned(),
+            ));
+        }
+        let mut mapped = Vec::with_capacity(opts.wasi_dirs.len());
+        for dir_map in opts.wasi_dirs {
+            let canon = fs::canonicalize(&dir_map.host_dir).map_err(|e| {
+                CliError::Config(format!(
+                    "failed to open --dir `{}`: {e}",
+                    dir_map.host_dir.display()
+                ))
+            })?;
+            if !opts.policy.allows_read(&canon) {
+                return Err(CliError::Config(format!(
+                    "--dir `{}` is outside allowed filesystem roots",
+                    dir_map.host_dir.display()
+                )));
+            }
+            let readonly = !opts.policy.allow_read.is_empty()
+                && !opts.policy.allow_write.iter().any(|w| canon.starts_with(w));
+            let rights = if readonly {
+                shoken::Rights::FS_READ_ONLY
+            } else {
+                shoken::Rights::FS_ALL
+            };
+            let h = caps
+                .insert_dir(&canon, rights)
+                .map_err(|e| {
+                    CliError::Config(format!(
+                        "failed to preopen --dir `{}`: {e}",
+                        dir_map.host_dir.display()
+                    ))
+                })?
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            mapped.push((h.raw(), readonly, dir_map.guest_path.clone()));
+        }
+        mapped
+    } else {
+        policy_dirs
+            .into_iter()
+            .map(|(h, path, writable)| (h, !writable, path))
+            .collect()
+    };
+
+    let h_in = caps
+        .insert(in_rx)
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let h_out = caps
+        .insert(out_tx)
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+
+    let mut boot = Vec::with_capacity(64 + payload.len());
+    boot.push(mode);
+    boot.extend_from_slice(&(export.len() as u32).to_le_bytes());
+    boot.extend_from_slice(export.as_bytes());
+    boot.extend_from_slice(&(preopens.len() as u32).to_le_bytes());
+    for &(cap, ro, ref guest_path) in &preopens {
+        boot.extend_from_slice(&cap.to_le_bytes());
+        boot.push(u8::from(ro));
+        boot.extend_from_slice(&(guest_path.len() as u32).to_le_bytes());
+        boot.extend_from_slice(guest_path.as_bytes());
+    }
+    boot.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    boot.extend_from_slice(payload);
+    in_tx
+        .send_blocking(boot)
+        .map_err(|e| CliError::Runtime(format!("failed to send WASI boot payload: {e:?}")))?;
+
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    if let Some(cache) = opts.code_cache {
+        spec = spec.with_code_cache(cache);
+    }
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    spec.max_dynamic_modules = 512;
+    spec.max_dynamic_module_bytes = 64 * 1024 * 1024;
+    spec.max_dynamic_code_bytes = 128 * 1024 * 1024;
+    spec.max_dynamic_instances = 512;
+    spec.max_dynamic_instance_bytes = 256 * 1024 * 1024;
+    spec.config = InstanceConfig {
+        fuel_budget: opts.fuel,
+        osr_fuel_threshold: if opts.no_osr {
+            0
+        } else {
+            InstanceConfig::default().osr_fuel_threshold
+        },
+        ..InstanceConfig::default()
+    };
+
+    let dom = kernel
+        .spawn(spec)
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let reply = out_rx.recv_blocking();
+    let outcome = dom.join();
+    drop(in_tx);
+
+    if let Err(trap) = outcome.result {
+        return Err(CliError::Runtime(format!("error: {trap}")));
+    }
+    match reply {
+        Ok(bytes) if bytes.len() >= 5 => {
+            let code = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+            if bytes[0] == 0 {
+                Ok((code & 0xff) as u8)
+            } else {
+                Err(CliError::Guest(
+                    String::from_utf8_lossy(&bytes[5..]).into_owned(),
+                ))
+            }
+        }
+        Ok(_) => Err(CliError::Runtime("malformed WASI runtime reply".to_owned())),
+        Err(_) => Err(CliError::Runtime(
+            "WASI runtime exited without reply".to_owned(),
+        )),
     }
 }
 

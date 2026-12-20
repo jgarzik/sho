@@ -17,6 +17,7 @@
   const BUNDLE_TLS_HTTP = 10;
   const BUNDLE_PROC = 11;
   const BUNDLE_WORKER_VM_TEST = 12;
+  const BUNDLE_WASI = 13;
 
   const MODULE_BUNDLES = Object.assign(Object.create(null), {
     path: BUNDLE_PATH,
@@ -51,6 +52,7 @@
     worker_threads: BUNDLE_WORKER_VM_TEST,
     vm: BUNDLE_WORKER_VM_TEST,
     test: BUNDLE_WORKER_VM_TEST,
+    wasi: BUNDLE_WASI,
   });
 
   // Internal shared registry for per-module lazy built-ins.

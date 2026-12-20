@@ -1207,10 +1207,11 @@ const NET_DNS_JS: &str = include_str!("js/net_dns.js");
 const TLS_HTTP_JS: &str = include_str!("js/tls_http.js");
 const PROC_JS: &str = include_str!("js/proc.js");
 const WORKER_VM_TEST_JS: &str = include_str!("js/worker_vm_test.js");
+const WASI_JS: &str = include_str!("js/wasi.js");
 
-/// Ordered table of all 13 built-in Node/Web JS runtime bundles (`0..13`).
+/// Ordered table of all 14 built-in Node/Web JS runtime bundles (`0..14`).
 /// Shared between runtime lazy loading and `precompile_node_bundles` AOT build.
-pub const NODE_BUNDLE_SOURCES: [(&str, &str); 13] = [
+pub const NODE_BUNDLE_SOURCES: [(&str, &str); 14] = [
     ("globals", GLOBALS_JS),
     ("web_core", WEB_CORE_JS),
     ("web_extra", WEB_EXTRA_JS),
@@ -1224,6 +1225,7 @@ pub const NODE_BUNDLE_SOURCES: [(&str, &str); 13] = [
     ("tls_http", TLS_HTTP_JS),
     ("proc", PROC_JS),
     ("worker_vm_test", WORKER_VM_TEST_JS),
+    ("wasi", WASI_JS),
 ];
 
 /// Evaluates a built-in Node/Web JS bundle (`0..13`), preferring a host-provided

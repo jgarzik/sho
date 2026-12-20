@@ -13,13 +13,14 @@ use shoken::{Engine, Module};
 shoken::include_builtin!(js);
 shoken::include_builtin!(regexp);
 shoken::include_builtin!(unicode);
+shoken::include_builtin!(wasi);
 
 pub(crate) type PrecompiledNodeBundle = (u32, fn() -> Arc<Module>, &'static [u8]);
 
 include!(concat!(env!("OUT_DIR"), "/node_bundles.rs"));
 
 /// Compiled-in guest WebAssembly components embedded in this binary.
-pub(crate) const KNOWN_BUILTINS: &[&str] = &["js", "regexp", "unicode"];
+pub(crate) const KNOWN_BUILTINS: &[&str] = &["js", "regexp", "unicode", "wasi"];
 
 /// WebAssembly binary magic header (`\0asm`).
 pub(crate) const WASM_MAGIC: &[u8; 4] = b"\0asm";
@@ -63,6 +64,33 @@ pub(crate) enum InputType {
 pub(crate) struct BuiltinOverride {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WasiDirMap {
+    pub(crate) host_dir: PathBuf,
+    pub(crate) guest_path: String,
+}
+
+fn parse_wasi_dir(raw: &str) -> Result<WasiDirMap, String> {
+    if raw.is_empty() {
+        return Err("empty --dir value (expected `HOST_DIR` or `HOST_DIR::GUEST_PATH`)".to_owned());
+    }
+    let (host, guest) = match raw.split_once("::") {
+        Some((h, g)) => {
+            if h.is_empty() || g.is_empty() {
+                return Err(format!(
+                    "invalid --dir `{raw}` (expected `HOST_DIR::GUEST_PATH`)"
+                ));
+            }
+            (h, g)
+        }
+        None => (raw, raw),
+    };
+    Ok(WasiDirMap {
+        host_dir: PathBuf::from(host),
+        guest_path: guest.to_owned(),
+    })
 }
 
 fn parse_builtin_override(raw: &str) -> Result<BuiltinOverride, String> {
@@ -214,7 +242,16 @@ pub(crate) struct Cli {
     #[arg(long = "allow-env", value_name = "KEY", action = ArgAction::Append)]
     pub(crate) allow_env: Vec<String>,
 
-    /// Disable autoloading all compiled-in modules (currently: js, regexp, unicode)
+    /// Preopen a host directory for WASI modules (`HOST_DIR` or `HOST_DIR::GUEST_PATH`, repeatable)
+    #[arg(
+        long = "dir",
+        value_name = "HOST[::GUEST]",
+        action = ArgAction::Append,
+        value_parser = parse_wasi_dir
+    )]
+    pub(crate) dir: Vec<WasiDirMap>,
+
+    /// Disable autoloading all compiled-in modules (currently: js, regexp, unicode, wasi)
     #[arg(long = "no-builtins")]
     pub(crate) no_builtins: bool,
 
@@ -320,6 +357,7 @@ impl BuiltinRegistry {
             "js" => Ok(js::compiled_module()),
             "regexp" => Ok(regexp::compiled_module()),
             "unicode" => Ok(unicode::compiled_module()),
+            "wasi" => Ok(wasi::compiled_module()),
             other => Err(CliError::Config(format!(
                 "unknown builtin module `{other}`"
             ))),

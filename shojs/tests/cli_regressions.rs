@@ -4236,14 +4236,15 @@ fn code_cache_disabled_when_sandbox_overlaps_cache_dir() {
     fs::create_dir_all(&dir_overlap_parent).unwrap();
     fs::create_dir_all(&dir_disjoint_work).unwrap();
 
-    // Hot loop forces Cranelift Tier-2 compilation + DiskCodeCache store when enabled.
-    // Brief timer keeps the process alive long enough for the async background
-    // compiler thread to initialize the lazy DiskCodeCache even in release mode.
-    let hot_js = "function f(x){return (x+1)|0;} let s=0; for(let i=0;i<300000;i++) s=f(s); setTimeout(() => console.log(s), 150);";
+    // Hot loop forces JS Tier-2 compilation (`WASM_CTL_OPTIMIZE_MODULE_ASYNC`)
+    // + DiskCodeCache store when enabled (`--no-osr` prevents background OSR
+    // from winning the race and bypassing the JS Tier-2 DiskCodeCache path).
+    let hot_js = "function f(x){return (x+1)|0;} let s=0; for(let i=0;i<300000;i++) s=f(s); setTimeout(() => console.log(s), 80);";
 
     // 1. `--deny-run --deny-net` with implicit `/` RW overlaps `<cache_dir>`: cache MUST stay disabled.
     let out1 = run_shojs(
         &[
+            "--no-osr",
             "--deny-run",
             "--deny-net",
             "--code-cache-dir",
@@ -4267,6 +4268,7 @@ fn code_cache_disabled_when_sandbox_overlaps_cache_dir() {
     let allow_write_arg = format!("--allow-write={}", dir_overlap_parent.display());
     let out2 = run_shojs(
         &[
+            "--no-osr",
             "--deny-all",
             &allow_write_arg,
             "--code-cache-dir",
@@ -4290,6 +4292,7 @@ fn code_cache_disabled_when_sandbox_overlaps_cache_dir() {
     let allow_read_arg = format!("--allow-read={}", dir_disjoint_work.display());
     let out3 = run_shojs(
         &[
+            "--no-osr",
             "--deny-all",
             &allow_read_arg,
             "--code-cache-dir",
@@ -4306,7 +4309,11 @@ fn code_cache_disabled_when_sandbox_overlaps_cache_dir() {
     );
     assert!(
         dir_disjoint_cache.join("key").exists(),
-        "DiskCodeCache should remain enabled when sandbox FS roots do not overlap cache_dir"
+        "DiskCodeCache should remain enabled when sandbox FS roots do not overlap cache_dir (work={}, cache={}, stdout={:?}, stderr={:?})",
+        dir_disjoint_work.display(),
+        dir_disjoint_cache.display(),
+        String::from_utf8_lossy(&out3.stdout),
+        String::from_utf8_lossy(&out3.stderr),
     );
 
     let _ = fs::remove_dir_all(&base);
@@ -4624,4 +4631,374 @@ w.end();
         String::from_utf8_lossy(&out.stdout).trim(),
         "AUDIT_HARDENING_OK"
     );
+}
+
+fn push_wasm_leb(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn push_wasm_sec(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    push_wasm_leb(out, payload.len() as u32);
+    out.extend_from_slice(payload);
+}
+
+fn push_wasm_str(out: &mut Vec<u8>, s: &str) {
+    push_wasm_leb(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Builds a minimal WASI 0.1 binary that writes `"SHO_WASI_CLI\n"` to stdout
+/// (fd 1), checks `fd_prestat_get(3)` if `check_preopen`, and exits with `exit_code`.
+fn build_minimal_wasi_preview1_wasm(exit_code: u32) -> Vec<u8> {
+    let mut m = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    // Type section:
+    //   0: (i32, i32, i32, i32) -> (i32)  [fd_write]
+    //   1: (i32) -> ()                    [proc_exit]
+    //   2: (i32, i32) -> (i32)            [fd_prestat_get]
+    //   3: () -> ()                       [_start]
+    let types = [
+        4, // 4 types
+        0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 0
+        0x60, 1, 0x7f, 0, // 1
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f, // 2
+        0x60, 0, 0, // 3
+    ];
+    push_wasm_sec(&mut m, 1, &types);
+
+    // Import section: fd_write (0), proc_exit (1), fd_prestat_get (2)
+    let mut imps = vec![3];
+    for &(name, tidx) in &[
+        ("fd_write", 0u8),
+        ("proc_exit", 1u8),
+        ("fd_prestat_get", 2u8),
+    ] {
+        push_wasm_str(&mut imps, "wasi_snapshot_preview1");
+        push_wasm_str(&mut imps, name);
+        imps.push(0x00);
+        imps.push(tidx);
+    }
+    push_wasm_sec(&mut m, 2, &imps);
+
+    // Function section: func 3 has type 3
+    push_wasm_sec(&mut m, 3, &[1, 3]);
+    // Memory section: 1 page
+    push_wasm_sec(&mut m, 5, &[1, 0x00, 1]);
+    // Export section: "memory" (mem 0), "_start" (func 3)
+    let mut exps = vec![2];
+    push_wasm_str(&mut exps, "memory");
+    exps.extend_from_slice(&[0x02, 0]);
+    push_wasm_str(&mut exps, "_start");
+    exps.extend_from_slice(&[0x00, 3]);
+    push_wasm_sec(&mut m, 7, &exps);
+
+    // Code section: write iov [0x100, 13] to fd 1, call fd_prestat_get(3, 0x200), call proc_exit(exit_code + prestat_err).
+    let mut body = vec![0]; // 0 locals
+    // i32.store (0x00) 0x100
+    body.extend_from_slice(&[0x41, 0x00, 0x41, 0x80, 0x02, 0x36, 0x02, 0x00]); // mem[0] = 0x100
+    body.extend_from_slice(&[0x41, 0x04, 0x41, 13, 0x36, 0x02, 0x00]); // mem[4] = 13
+    // call fd_write(1, 0, 1, 8); drop
+    body.extend_from_slice(&[0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0, 0x1a]);
+    // call proc_exit(exit_code + fd_prestat_get(3, 0x20))
+    body.push(0x41);
+    push_wasm_leb(&mut body, exit_code);
+    body.extend_from_slice(&[0x41, 3, 0x41, 0x20, 0x10, 2, 0x6a, 0x10, 1]);
+    body.push(0x0b); // end
+    let mut code = vec![1];
+    push_wasm_leb(&mut code, body.len() as u32);
+    code.extend_from_slice(&body);
+    push_wasm_sec(&mut m, 10, &code);
+
+    // Data section: "SHO_WASI_CLI\n" at offset 0x100
+    let msg = b"SHO_WASI_CLI\n";
+    let mut data = vec![1, 0x00, 0x41, 0x80, 0x02, 0x0b];
+    push_wasm_leb(&mut data, msg.len() as u32);
+    data.extend_from_slice(msg);
+    push_wasm_sec(&mut m, 11, &data);
+    m
+}
+
+/// Builds a minimal Component Model binary calling `wasi:cli/stdout@0.2.0::get-stdout`,
+/// `wasi:io/streams@0.2.0::[method]output-stream.blocking-write-and-flush`, and
+/// `wasi:cli/exit@0.2.0::exit-with-code(11)`.
+fn build_minimal_component_wasm() -> Vec<u8> {
+    // Core module 0: memory (1 page)
+    let mut mem_mod = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    push_wasm_sec(&mut mem_mod, 5, &[1, 0x00, 1]);
+    let mut mexp = vec![1];
+    push_wasm_str(&mut mexp, "memory");
+    mexp.extend_from_slice(&[0x02, 0]);
+    push_wasm_sec(&mut mem_mod, 7, &mexp);
+
+    // Core module 1: imports memory + get-stdout + write-flush + exit-with-code, exports run() -> i32
+    let mut main_mod = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    let types = [
+        3, // 3 types
+        0x60, 0, 1, 0x7f, // 0: () -> i32
+        0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0, // 1: (i32, i32, i32, i32) -> ()
+        0x60, 1, 0x7f, 0, // 2: (i32) -> ()
+    ];
+    push_wasm_sec(&mut main_mod, 1, &types);
+    let mut imps = vec![4];
+    push_wasm_str(&mut imps, "mem");
+    push_wasm_str(&mut imps, "memory");
+    imps.extend_from_slice(&[0x02, 0x00, 1]);
+    push_wasm_str(&mut imps, "stdout");
+    push_wasm_str(&mut imps, "get-stdout");
+    imps.extend_from_slice(&[0x00, 0]);
+    push_wasm_str(&mut imps, "streams");
+    push_wasm_str(&mut imps, "write");
+    imps.extend_from_slice(&[0x00, 1]);
+    push_wasm_str(&mut imps, "exit");
+    push_wasm_str(&mut imps, "exit-with-code");
+    imps.extend_from_slice(&[0x00, 2]);
+    push_wasm_sec(&mut main_mod, 2, &imps);
+    push_wasm_sec(&mut main_mod, 3, &[1, 0]); // func 3: () -> i32
+    let mut exps = vec![1];
+    push_wasm_str(&mut exps, "run");
+    exps.extend_from_slice(&[0x00, 3]);
+    push_wasm_sec(&mut main_mod, 7, &exps);
+    // Body: write(get_stdout(), 0x100, 13, 0x200); exit(11); return 0
+    let body: &[u8] = &[
+        0, // 0 locals
+        0x10, 0, // call get-stdout
+        0x41, 0x80, 0x02, // 0x100
+        0x41, 13, // len=13
+        0x41, 0x80, 0x04, // retptr=0x200
+        0x10, 1, // call write
+        0x41, 11, // code=11
+        0x10, 2, // call exit-with-code
+        0x41, 0, // return 0
+        0x0b,
+    ];
+    let mut code = vec![1];
+    push_wasm_leb(&mut code, body.len() as u32);
+    code.extend_from_slice(body);
+    push_wasm_sec(&mut main_mod, 10, &code);
+    let msg = b"SHO_COMP_CLI\n";
+    let mut data = vec![1, 0x00, 0x41, 0x80, 0x02, 0x0b];
+    push_wasm_leb(&mut data, msg.len() as u32);
+    data.extend_from_slice(msg);
+    push_wasm_sec(&mut main_mod, 11, &data);
+
+    // Assemble Component binary.
+    let mut comp = shoken::component::COMPONENT_PREAMBLE.to_vec();
+    push_wasm_sec(&mut comp, 1, &mem_mod); // core mod 0
+    push_wasm_sec(&mut comp, 1, &main_mod); // core mod 1
+    push_wasm_sec(&mut comp, 2, &[1, 0x00, 0, 0]); // ci 0 = instantiate mod 0
+
+    // Core memory 0 = ci 0 :: "memory"
+    let mut a0 = vec![1, 0x00, 0x02, 0x01, 0];
+    push_wasm_str(&mut a0, "memory");
+    push_wasm_sec(&mut comp, 6, &a0);
+
+    // Types: 0 = instance {}, 1 = result<_, _>, 2 = func() -> type 1
+    push_wasm_sec(
+        &mut comp,
+        7,
+        &[3, 0x42, 0, 0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01],
+    );
+
+    // Imports: instances 0, 1, 2
+    let mut cimps = vec![3];
+    for iface in [
+        "wasi:cli/stdout@0.2.0",
+        "wasi:io/streams@0.2.0",
+        "wasi:cli/exit@0.2.0",
+    ] {
+        cimps.push(0x01);
+        push_wasm_str(&mut cimps, iface);
+        cimps.extend_from_slice(&[0x05, 0]);
+    }
+    push_wasm_sec(&mut comp, 10, &cimps);
+
+    // Func aliases 0, 1, 2
+    let mut a1 = vec![3];
+    for &(inst, name) in &[
+        (0u8, "get-stdout"),
+        (1u8, "[method]output-stream.blocking-write-and-flush"),
+        (2u8, "exit-with-code"),
+    ] {
+        a1.extend_from_slice(&[0x01, 0x00, inst]);
+        push_wasm_str(&mut a1, name);
+    }
+    push_wasm_sec(&mut comp, 6, &a1);
+
+    // Canons: lower funcs 0, 1, 2 with memory 0 -> core funcs 0, 1, 2
+    let canons = [
+        3, 0x01, 0x00, 0, 1, 0x03, 0, 0x01, 0x00, 1, 1, 0x03, 0, 0x01, 0x00, 2, 1, 0x03, 0,
+    ];
+    push_wasm_sec(&mut comp, 8, &canons);
+
+    // Core instances 1..=3 (FromExports) + 4 (instantiate mod 1)
+    let mut cis = vec![4];
+    cis.extend_from_slice(&[0x01, 1]);
+    push_wasm_str(&mut cis, "get-stdout");
+    cis.extend_from_slice(&[0x00, 0]);
+    cis.extend_from_slice(&[0x01, 1]);
+    push_wasm_str(&mut cis, "write");
+    cis.extend_from_slice(&[0x00, 1]);
+    cis.extend_from_slice(&[0x01, 1]);
+    push_wasm_str(&mut cis, "exit-with-code");
+    cis.extend_from_slice(&[0x00, 2]);
+    cis.extend_from_slice(&[0x00, 1, 4]); // instantiate mod 1 with 4 args
+    for &(arg_name, ci) in &[("mem", 0u8), ("stdout", 1), ("streams", 2), ("exit", 3)] {
+        push_wasm_str(&mut cis, arg_name);
+        cis.extend_from_slice(&[0x12, ci]);
+    }
+    push_wasm_sec(&mut comp, 2, &cis);
+
+    // Core func 3 = ci 4 :: "run"
+    let mut a2 = vec![1, 0x00, 0x00, 0x01, 4];
+    push_wasm_str(&mut a2, "run");
+    push_wasm_sec(&mut comp, 6, &a2);
+
+    // Canon lift core func 3 as type 2 -> component func 3
+    push_wasm_sec(&mut comp, 8, &[1, 0x00, 0x00, 3, 0, 2]);
+
+    // Component instance 3 = FromExports { "run" => func 3 }
+    let mut cinst = vec![1, 0x01, 1, 0x00];
+    push_wasm_str(&mut cinst, "run");
+    cinst.extend_from_slice(&[0x01, 3]);
+    push_wasm_sec(&mut comp, 5, &cinst);
+
+    // Export "wasi:cli/run@0.2.0" = instance 3
+    let mut cexps = vec![1, 0x01];
+    push_wasm_str(&mut cexps, "wasi:cli/run@0.2.0");
+    cexps.extend_from_slice(&[0x05, 3, 0x00]);
+    push_wasm_sec(&mut comp, 11, &cexps);
+    comp
+}
+
+#[test]
+fn shojs_runs_wasi_preview1_and_component_binaries_with_dir_and_sandbox() {
+    let dir = std::env::temp_dir().join(format!(
+        "shojs_wasi_cli_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let work = dir.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let p1_path = dir.join("hello_p1.wasm");
+    let comp_path = dir.join("hello_comp.wasm");
+    fs::write(&p1_path, build_minimal_wasi_preview1_wasm(9)).unwrap();
+    fs::write(&comp_path, build_minimal_component_wasm()).unwrap();
+
+    // 1. WASI 0.1 auto-detection + `--dir HOST::GUEST` + exit code 9 (fd_prestat_get(3) == 0).
+    let dir_arg = format!("{}::/work", work.display());
+    let out1 = run_shojs(&["--dir", &dir_arg, p1_path.to_str().unwrap()], None);
+    assert_eq!(
+        out1.status.code(),
+        Some(9),
+        "WASI 0.1 CLI run failed: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out1.stdout), "SHO_WASI_CLI\n");
+
+    // 2. `--deny-all` without `--allow-read`/`--allow-write` must reject `--dir`.
+    let out2 = run_shojs(
+        &["--deny-all", "--dir", &dir_arg, p1_path.to_str().unwrap()],
+        None,
+    );
+    assert!(!out2.status.success());
+    assert!(
+        String::from_utf8_lossy(&out2.stderr).contains("--dir denied"),
+        "expected --dir denial, got: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. `--deny-all --allow-read=<work> --dir <work>::/work` succeeds with RO preopen.
+    let allow_r = format!("--allow-read={}", work.display());
+    let out3 = run_shojs(
+        &[
+            "--deny-all",
+            &allow_r,
+            "--dir",
+            &dir_arg,
+            p1_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(out3.status.code(), Some(9));
+    assert_eq!(String::from_utf8_lossy(&out3.stdout), "SHO_WASI_CLI\n");
+
+    // 4. Component Model binary auto-detection + WASI 0.2 stdout + exit-with-code(11).
+    let out4 = run_shojs(&[comp_path.to_str().unwrap()], None);
+    assert_eq!(
+        out4.status.code(),
+        Some(11),
+        "Component CLI run failed: stderr={}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out4.stdout), "SHO_COMP_CLI\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_wasi_builtin_start_initialize_preopens_and_exit_code() {
+    let dir = std::env::temp_dir().join(format!(
+        "shojs_node_wasi_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let wasm_path = dir.join("p1.wasm");
+    fs::write(&wasm_path, build_minimal_wasi_preview1_wasm(23)).unwrap();
+
+    let script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {{ WASI }} = require('node:wasi');
+
+(async () => {{
+  const bytes = fs.readFileSync({wasm_path:?});
+  const mod = await WebAssembly.compile(bytes);
+  const wasi = new WASI({{
+    version: 'preview1',
+    args: ['prog', 'hello'],
+    env: {{ FOO: 'bar' }},
+    preopens: {{ '/work': {dir_path:?} }},
+    returnOnExit: true,
+  }});
+  const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+  const code = wasi.start(inst);
+  assert.strictEqual(code, 23);
+  // Starting a WASI instance twice must throw.
+  assert.throws(() => wasi.start(inst));
+  console.log('NODE_WASI_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+        wasm_path = wasm_path.to_string_lossy(),
+        dir_path = dir.to_string_lossy()
+    );
+
+    let out = run_shojs(&["-e", &script], None);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node_wasi_builtin failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SHO_WASI_CLI\n"), "stdout={stdout:?}");
+    assert!(stdout.contains("NODE_WASI_OK\n"), "stdout={stdout:?}");
 }

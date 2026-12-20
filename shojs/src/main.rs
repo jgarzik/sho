@@ -57,6 +57,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             preloads: &cli.require,
             code_cache,
             no_osr: cli.no_osr,
+            wasi_dirs: &cli.dir,
         };
         let modules = builtins.resolve_js_modules()?;
         if cli.input_type == Some(InputType::Module) {
@@ -82,6 +83,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 preloads: &cli.require,
                 code_cache,
                 no_osr: cli.no_osr,
+                wasi_dirs: &cli.dir,
             };
             return run_bytes(
                 &builtins,
@@ -105,6 +107,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             preloads: &cli.require,
             code_cache,
             no_osr: cli.no_osr,
+            wasi_dirs: &cli.dir,
         };
         return run_bytes(
             &builtins,
@@ -131,6 +134,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             preloads: &cli.require,
             code_cache,
             no_osr: cli.no_osr,
+            wasi_dirs: &cli.dir,
         };
         return run_bytes(
             &builtins,
@@ -157,6 +161,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         preloads: &cli.require,
         code_cache,
         no_osr: cli.no_osr,
+        wasi_dirs: &cli.dir,
     };
     run_repl(modules, opts)
 }
@@ -196,7 +201,14 @@ mod tests {
         assert!(mods.js.is_static());
         assert!(mods.unicode.is_static());
         assert!(mods.regexp.is_static());
-        assert_eq!(mods.node_bundles.len(), 13);
+        let cli = Cli::try_parse_from(["shojs"]).unwrap();
+        assert!(
+            BuiltinRegistry::from_cli(&cli)
+                .resolve("wasi")
+                .unwrap()
+                .is_static()
+        );
+        assert_eq!(mods.node_bundles.len(), 14);
         for (id, loader, meta) in &mods.node_bundles {
             let m = loader();
             assert!(m.is_static(), "node_bundle_{id} must be static AOT");
@@ -531,6 +543,7 @@ mod tests {
                 preloads: &[],
                 code_cache: None,
                 no_osr: false,
+                wasi_dirs: &[],
             },
         )
         .expect("repl exited cleanly");
@@ -567,6 +580,7 @@ mod tests {
                 preloads: &[],
                 code_cache: None,
                 no_osr: false,
+                wasi_dirs: &[],
             },
         )
         .expect("repl worker_threads exited cleanly");
@@ -612,6 +626,7 @@ mod tests {
                 preloads: &[],
                 code_cache: None,
                 no_osr: false,
+                wasi_dirs: &[],
             },
         )
         .expect("run wasm");
