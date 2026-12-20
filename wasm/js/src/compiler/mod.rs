@@ -315,6 +315,7 @@ fn instantiate_and_run_compiled(
             wasm_bytes,
             lazy_source,
             lazy_funcs: compiled.lazy_funcs,
+            is_delazified: false,
         },
     );
 
@@ -595,6 +596,7 @@ pub fn delazify_function(
             wasm_bytes,
             lazy_source: child_lazy_source,
             lazy_funcs: compiled.lazy_funcs,
+            is_delazified: true,
         },
     );
 
@@ -754,6 +756,7 @@ pub fn eval_precompiled_script(
             wasm_bytes: 0,
             lazy_source: None,
             lazy_funcs: Vec::new(),
+            is_delazified: false,
         },
     );
 
@@ -1033,6 +1036,7 @@ pub fn compile_and_instantiate_module(
                 source
             },
             lazy_funcs: compiled.lazy_funcs,
+            is_delazified: false,
         },
     );
     Ok((script_id, init_slot, entry_slot))
