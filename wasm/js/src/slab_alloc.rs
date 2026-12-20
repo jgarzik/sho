@@ -421,7 +421,9 @@ mod inner {
             let scratch = unsafe { &mut *self.scratch.get() };
             if scratch.live_allocs > 0 && scratch.contains_ptr(ptr) {
                 scratch.note_dealloc(ptr);
-                if (ptr as usize).wrapping_add(size) == scratch.cur as usize {
+                let above_top_mark = scratch.mark_depth == 0
+                    || (ptr as usize) >= scratch.marks[scratch.mark_depth - 1].cur as usize;
+                if above_top_mark && (ptr as usize).wrapping_add(size) == scratch.cur as usize {
                     scratch.cur = ptr;
                 }
                 if scratch.live_allocs == 0 {
@@ -445,14 +447,20 @@ mod inner {
             }
             let scratch = unsafe { &mut *self.scratch.get() };
             if scratch.live_allocs > 0 && scratch.contains_ptr(ptr) {
+                let above_top_mark = scratch.mark_depth == 0
+                    || (ptr as usize) >= scratch.marks[scratch.mark_depth - 1].cur as usize;
                 if new_size <= layout.size() {
-                    if (ptr as usize).wrapping_add(layout.size()) == scratch.cur as usize {
+                    if above_top_mark
+                        && (ptr as usize).wrapping_add(layout.size()) == scratch.cur as usize
+                    {
                         scratch.cur = unsafe { ptr.add(new_size) };
                     }
                     return ptr;
                 }
-                // Zero-copy in-place bump growth when `ptr` sits at the bump tip.
-                if (ptr as usize).wrapping_add(layout.size()) == scratch.cur as usize
+                // Zero-copy in-place bump growth when `ptr` sits at the bump tip
+                // and does not cross an active checkpoint mark boundary.
+                if above_top_mark
+                    && (ptr as usize).wrapping_add(layout.size()) == scratch.cur as usize
                     && new_size <= MAX_SCRATCH_ALLOC
                     && (ptr as usize)
                         .checked_add(new_size)
@@ -684,6 +692,45 @@ mod tests {
             assert_eq!(*p_newer.add(63), 0xBB);
             alloc.dealloc(p_after, l_ab);
             alloc.dealloc(p_newer, l_ab);
+
+            // Regression test (self-review): tip realloc and tip dealloc of an
+            // allocation below an active mark must never cross or rewind below
+            // the mark boundary.
+            let p_tip = alloc.alloc(l_ab);
+            ptr::write_bytes(p_tip, 0xCC, 64);
+            assert!(alloc.push_scratch_mark());
+            let p_tip_grown = alloc.realloc(p_tip, l_ab, 128);
+            assert_ne!(
+                p_tip_grown, p_tip,
+                "realloc below active mark must relocate above mark"
+            );
+            ptr::write_bytes(p_tip_grown.add(64), 0xDD, 64);
+            alloc.pop_scratch_mark();
+            let p_probe = alloc.alloc(l_ab);
+            assert!(
+                (p_probe as usize) >= (p_tip_grown as usize) + 128,
+                "mark must not rewind over relocated allocation"
+            );
+            assert_eq!(*p_tip_grown, 0xCC);
+            assert_eq!(*p_tip_grown.add(127), 0xDD);
+            alloc.dealloc(p_probe, l_ab);
+            alloc.dealloc(p_tip_grown, Layout::from_size_align(128, 8).unwrap());
+
+            let p_below = alloc.alloc(l_ab);
+            assert!(alloc.push_scratch_mark());
+            alloc.dealloc(p_below, l_ab);
+            let p_inside = alloc.alloc(Layout::from_size_align(128, 8).unwrap());
+            ptr::write_bytes(p_inside, 0xEE, 128);
+            alloc.pop_scratch_mark();
+            let p_probe2 = alloc.alloc(l_ab);
+            assert!(
+                (p_probe2 as usize) >= (p_inside as usize) + 128,
+                "dealloc below mark must not rewind cur below mark"
+            );
+            assert_eq!(*p_inside, 0xEE);
+            assert_eq!(*p_inside.add(127), 0xEE);
+            alloc.dealloc(p_probe2, l_ab);
+            alloc.dealloc(p_inside, Layout::from_size_align(128, 8).unwrap());
 
             // Normal-heap object reallocated during active scratch stays off scratch.
             let p_norm2 = alloc.realloc(p_norm, l_norm, 256);
