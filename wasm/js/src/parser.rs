@@ -4,16 +4,75 @@
 use crate::ast::{
     ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElem, ClassElemKind, ClassNode,
     ExportDefaultKind, ExportNamedSpec, Expr, ForEachLeft, ForInit, FuncNode, ImportSpecifier,
-    LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase, UnaryOp, UpdateOp,
-    VarDeclarator, VarKind,
+    LazyFuncBody, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase,
+    UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
+use crate::fxhash::FxHashSet;
 use crate::js_string::JsString;
 use crate::lexer::{Token, TokenKind, tokenize};
 
 const MAX_PARSE_DEPTH: usize = 128;
 
+/// Controls when cold non-IIFE block function bodies are pre-parsed lazily
+/// instead of building full ASTs upfront.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LazyParseConfig {
+    /// Minimum total script byte length before lazy pre-parsing activates.
+    /// `usize::MAX` disables lazy pre-parsing completely.
+    pub min_script_bytes: usize,
+    /// Minimum token count inside `{ ... }` (exclusive of `{` and `}`) before
+    /// deferring a function body; tiny 1-line helpers stay eager inside the
+    /// parent module.
+    pub min_func_tokens: usize,
+}
+
+impl LazyParseConfig {
+    pub const DISABLED: Self = Self {
+        min_script_bytes: usize::MAX,
+        min_func_tokens: usize::MAX,
+    };
+
+    /// Production default: eager for small scripts (< 8 KiB) and tiny 1-line
+    /// helpers (<= 16 tokens), lazy for non-IIFE functions in larger scripts.
+    pub const DEFAULT: Self = Self {
+        min_script_bytes: 8 * 1024,
+        min_func_tokens: 16,
+    };
+
+    /// Forces lazy pre-parsing on every eligible non-IIFE block function
+    /// regardless of script or body size (used by tests and benchmarks).
+    pub const FORCE_ALL: Self = Self {
+        min_script_bytes: 0,
+        min_func_tokens: 0,
+    };
+}
+
+/// Lexical parser context captured when a function is lazily pre-parsed and
+/// replayed identically on delazification.
+#[derive(Clone, Debug)]
+pub struct LazyFuncContext {
+    pub name: Option<String>,
+    pub is_arrow: bool,
+    pub is_method: bool,
+    pub is_generator: bool,
+    pub is_async: bool,
+    pub parent_strict: bool,
+    pub is_module: bool,
+    pub in_method: bool,
+    pub in_derived_ctor: bool,
+    pub allow_new_target: bool,
+}
+
 pub fn parse_program(src: &str, force_strict: bool) -> Result<Program, String> {
-    parse_eval_program(src, force_strict, false)
+    parse_eval_program_with_lazy(src, force_strict, false, LazyParseConfig::DISABLED)
+}
+
+pub fn parse_program_with_lazy(
+    src: &str,
+    force_strict: bool,
+    lazy: LazyParseConfig,
+) -> Result<Program, String> {
+    parse_eval_program_with_lazy(src, force_strict, false, lazy)
 }
 
 pub fn parse_eval_program(
@@ -21,8 +80,22 @@ pub fn parse_eval_program(
     force_strict: bool,
     allow_new_target: bool,
 ) -> Result<Program, String> {
+    parse_eval_program_with_lazy(
+        src,
+        force_strict,
+        allow_new_target,
+        LazyParseConfig::DISABLED,
+    )
+}
+
+pub fn parse_eval_program_with_lazy(
+    src: &str,
+    force_strict: bool,
+    allow_new_target: bool,
+    lazy: LazyParseConfig,
+) -> Result<Program, String> {
     let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens, force_strict, false);
+    let mut parser = Parser::new(tokens, src.len(), 0, force_strict, false, lazy);
     if allow_new_target {
         parser.in_function = 1;
     }
@@ -30,16 +103,155 @@ pub fn parse_eval_program(
 }
 
 pub fn parse_module(src: &str) -> Result<Program, String> {
+    parse_module_with_lazy(src, LazyParseConfig::DISABLED)
+}
+
+pub fn parse_module_with_lazy(src: &str, lazy: LazyParseConfig) -> Result<Program, String> {
     let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens, true, true);
+    let mut parser = Parser::new(tokens, src.len(), 0, true, true, lazy);
     parser.parse_program()
 }
 
+/// Delazifies a single previously pre-parsed function from its root script
+/// source `src`, parsing its own parameters and body eagerly while allowing
+/// nested cold functions inside its body to remain lazily pre-parsed with
+/// root-relative byte offsets.
+pub fn parse_lazy_func_slice(
+    src: &str,
+    params_start: u32,
+    body_start: u32,
+    body_end: u32,
+    ctx: &LazyFuncContext,
+    lazy: LazyParseConfig,
+) -> Result<FuncNode, String> {
+    let ps = params_start as usize;
+    let bs = body_start as usize;
+    let be = body_end as usize;
+    if ps > bs || bs > be || be > src.len() {
+        return Err("SyntaxError: invalid lazy function source span".to_owned());
+    }
+    let params_src = &src[ps..bs];
+    let body_src = &src[bs..be];
+
+    // 1. Parse parameter list from `params_src`.
+    let param_tokens = tokenize(params_src)?;
+    let mut p_parser = Parser::new(
+        param_tokens,
+        src.len(),
+        params_start,
+        ctx.parent_strict,
+        ctx.is_module,
+        LazyParseConfig::DISABLED,
+    );
+    p_parser.in_method = ctx.in_method;
+    p_parser.in_derived_ctor = ctx.in_derived_ctor;
+    p_parser.allow_new_target = ctx.allow_new_target;
+    let (params, rest) = if ctx.is_arrow {
+        if matches!(p_parser.cur_kind(), TokenKind::LParen) {
+            let pair = p_parser.parse_param_list(ctx.is_async, false)?;
+            p_parser.expect(&TokenKind::Arrow)?;
+            pair
+        } else if let TokenKind::Ident(n) = p_parser.cur_kind().clone() {
+            p_parser.bump();
+            p_parser.expect(&TokenKind::Arrow)?;
+            (vec![Pattern::Ident(n)], None)
+        } else {
+            return Err("SyntaxError: invalid lazy arrow parameter list".to_owned());
+        }
+    } else {
+        p_parser.parse_param_list(ctx.is_async, ctx.is_generator)?
+    };
+    if !matches!(p_parser.cur_kind(), TokenKind::Eof) {
+        return Err("SyntaxError: unexpected trailing token in lazy parameter list".to_owned());
+    }
+
+    // 2. Parse this function's own body eagerly (nested cold functions inside
+    //    `body_src` may still be pre-parsed lazily with `base_offset = body_start`).
+    let body_tokens = tokenize(body_src)?;
+    let mut b_parser = Parser::new(
+        body_tokens,
+        src.len(),
+        body_start,
+        ctx.parent_strict,
+        ctx.is_module,
+        lazy,
+    );
+    b_parser.in_method = ctx.in_method;
+    b_parser.in_derived_ctor = ctx.in_derived_ctor;
+    b_parser.allow_new_target = ctx.allow_new_target;
+    let parsed = b_parser.parse_func_body(
+        ctx.parent_strict,
+        ctx.is_generator,
+        ctx.is_async,
+        ctx.is_arrow,
+        false,
+        params_start,
+    )?;
+    if !matches!(b_parser.cur_kind(), TokenKind::Eof) {
+        return Err("SyntaxError: unexpected trailing token in lazy function body".to_owned());
+    }
+    validate_function_early_errors_with_lex(
+        if ctx.is_method {
+            None
+        } else {
+            ctx.name.as_deref()
+        },
+        &params,
+        rest.as_deref(),
+        &parsed.stmts,
+        parsed.top_lex_names.as_deref().unwrap_or(&[]),
+        ctx.is_arrow,
+        parsed.is_strict,
+        parsed.body_has_use_strict,
+    )?;
+    Ok(FuncNode {
+        name: ctx.name.clone(),
+        params,
+        rest,
+        body: parsed.stmts,
+        lazy: None,
+        is_arrow: ctx.is_arrow,
+        is_strict: parsed.is_strict,
+        is_method: ctx.is_method,
+        is_generator: ctx.is_generator,
+        is_async: ctx.is_async,
+    })
+}
+
 type ParamList = (Vec<Pattern>, Option<Box<Pattern>>);
-type ParsedMethodBody = (Vec<Pattern>, Option<Box<Pattern>>, Vec<Stmt>, bool);
+type ParsedMethodBody = (
+    Vec<Pattern>,
+    Option<Box<Pattern>>,
+    Vec<Stmt>,
+    Option<Box<LazyFuncBody>>,
+    bool,
+);
+
+struct ParsedFuncBody {
+    stmts: Vec<Stmt>,
+    lazy: Option<Box<LazyFuncBody>>,
+    top_lex_names: Option<Box<[String]>>,
+    is_strict: bool,
+    body_has_use_strict: bool,
+}
+
+#[derive(Default)]
+struct PreParseAccum {
+    free_idents: FxHashSet<String>,
+    private_refs: FxHashSet<String>,
+    top_lex_names: Vec<String>,
+    has_direct_eval: bool,
+    arrow_uses_this: bool,
+    uses_arguments: bool,
+}
 
 struct Parser {
     tokens: Vec<Token>,
+    src_len: usize,
+    base_offset: u32,
+    lazy_config: LazyParseConfig,
+    preparse_depth: usize,
+    eager_next_func: bool,
     pos: usize,
     depth: usize,
     in_function: usize,
@@ -60,9 +272,21 @@ struct Parser {
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>, strict: bool, is_module: bool) -> Self {
+    fn new(
+        tokens: Vec<Token>,
+        src_len: usize,
+        base_offset: u32,
+        strict: bool,
+        is_module: bool,
+        lazy_config: LazyParseConfig,
+    ) -> Self {
         Self {
             tokens,
+            src_len,
+            base_offset,
+            lazy_config,
+            preparse_depth: 0,
+            eager_next_func: false,
             pos: 0,
             depth: 0,
             in_function: 0,
@@ -81,6 +305,48 @@ impl Parser {
             is_module,
             allow_in: true,
         }
+    }
+
+    /// O(1) bounded lookahead at `{` checking whether a block body has more
+    /// than `min_tokens` interior tokens (or contains nested `{`).
+    fn body_exceeds_min_tokens(&self, min_tokens: usize) -> bool {
+        if min_tokens == 0 {
+            return true;
+        }
+        let mut idx = self.pos + 1;
+        let limit = (idx + min_tokens).min(self.tokens.len());
+        let mut depth = 1usize;
+        while idx < limit {
+            match self.tokens[idx].kind {
+                TokenKind::LBrace => {
+                    depth += 1;
+                    // Nested blocks/functions indicate a non-trivial body.
+                    if depth >= 2 {
+                        return true;
+                    }
+                }
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            idx += 1;
+        }
+        true
+    }
+
+    #[inline]
+    fn should_preparse_body(&self, allow_lazy: bool) -> bool {
+        if self.preparse_depth > 0 {
+            return true;
+        }
+        allow_lazy
+            && self.src_len >= self.lazy_config.min_script_bytes
+            && self.body_exceeds_min_tokens(self.lazy_config.min_func_tokens)
     }
 
     #[inline]
@@ -1133,31 +1399,42 @@ impl Parser {
         };
         let saved_method = self.in_method;
         let saved_derived = self.in_derived_ctor;
+        let is_iife = !require_name && !is_method && self.eager_next_func;
+        self.eager_next_func = false;
         self.in_method = is_method;
         self.in_derived_ctor = false;
         let parsed: Result<_, String> = (|| {
+            let params_start = self.base_offset + self.cur().start;
             let (params, rest) = self.parse_param_list(is_async, is_generator)?;
-            let (body, is_strict, body_has_use_strict) =
-                self.parse_func_body(self.strict, is_generator, is_async)?;
-            validate_function_early_errors(
+            let pb = self.parse_func_body(
+                self.strict,
+                is_generator,
+                is_async,
+                false,
+                !is_iife,
+                params_start,
+            )?;
+            validate_function_early_errors_with_lex(
                 if is_method { None } else { name.as_deref() },
                 &params,
                 rest.as_deref(),
-                &body,
+                &pb.stmts,
+                pb.top_lex_names.as_deref().unwrap_or(&[]),
                 false,
-                is_strict,
-                body_has_use_strict,
+                pb.is_strict,
+                pb.body_has_use_strict,
             )?;
-            Ok((params, rest, body, is_strict))
+            Ok((params, rest, pb.stmts, pb.lazy, pb.is_strict))
         })();
         self.in_method = saved_method;
         self.in_derived_ctor = saved_derived;
-        let (params, rest, body, is_strict) = parsed?;
+        let (params, rest, body, lazy, is_strict) = parsed?;
         Ok(FuncNode {
             name,
             params,
             rest,
             body,
+            lazy,
             is_arrow: false,
             is_strict,
             is_method,
@@ -1211,8 +1488,21 @@ impl Parser {
         parent_strict: bool,
         is_generator: bool,
         is_async: bool,
-    ) -> Result<(Vec<Stmt>, bool, bool), String> {
-        self.expect(&TokenKind::LBrace)?;
+        is_arrow: bool,
+        allow_lazy: bool,
+        params_start: u32,
+    ) -> Result<ParsedFuncBody, String> {
+        if !matches!(self.cur_kind(), TokenKind::LBrace) {
+            return Err(format!(
+                "SyntaxError: unexpected token {:?}, expected {:?}",
+                self.cur_kind(),
+                TokenKind::LBrace
+            ));
+        }
+        let body_start = self.base_offset + self.cur().start;
+        let do_preparse = self.should_preparse_body(allow_lazy);
+        self.bump(); // consume `{`
+
         let saved_strict = self.strict;
         let saved_gen = self.in_generator;
         let saved_async = self.in_async;
@@ -1222,6 +1512,7 @@ impl Parser {
         let saved_loop = self.loop_depth;
         let saved_switch = self.switch_depth;
         let saved_labels = std::mem::take(&mut self.labels);
+        let saved_eager = self.eager_next_func;
         self.strict = parent_strict;
         self.in_generator = is_generator;
         self.in_async = is_async;
@@ -1231,8 +1522,17 @@ impl Parser {
         self.in_function += 1;
         self.loop_depth = 0;
         self.switch_depth = 0;
+        self.eager_next_func = false;
+        if do_preparse {
+            self.preparse_depth += 1;
+        }
 
         let mut body = Vec::new();
+        let mut acc = if do_preparse {
+            Some(Box::new(PreParseAccum::default()))
+        } else {
+            None
+        };
         let mut is_strict = parent_strict;
         let mut body_has_use_strict = false;
         let mut in_prologue = true;
@@ -1247,15 +1547,34 @@ impl Parser {
             } else {
                 in_prologue = false;
             }
-            match self.parse_stmt() {
-                Ok(s) => body.push(s),
-                Err(e) => {
+            if let Some(acc_ref) = acc.as_deref_mut() {
+                // Parse one statement at a time in the scratch bump arena,
+                // harvest captures/private-refs/top-lexicals, and immediately
+                // drop & rewind so cold bodies retain zero AST nodes.
+                let res = crate::slab_alloc::with_scratch_checkpoint(|| {
+                    let s = self.parse_stmt()?;
+                    harvest_top_lex_names(&s, &mut acc_ref.top_lex_names);
+                    harvest_stmt_preparse(&s, is_arrow, acc_ref)?;
+                    Ok::<(), String>(())
+                });
+                if let Err(e) = res {
                     err = Some(e);
                     break;
+                }
+            } else {
+                match self.parse_stmt() {
+                    Ok(s) => body.push(s),
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
                 }
             }
         }
 
+        if do_preparse {
+            self.preparse_depth -= 1;
+        }
         self.in_function -= 1;
         self.loop_depth = saved_loop;
         self.switch_depth = saved_switch;
@@ -1266,12 +1585,46 @@ impl Parser {
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
         self.in_static_block = saved_sb;
+        self.eager_next_func = saved_eager;
 
         if let Some(e) = err {
             return Err(e);
         }
+        let body_end = self.base_offset + self.cur().end;
         self.expect(&TokenKind::RBrace)?;
-        Ok((body, is_strict, body_has_use_strict))
+        let (lazy, top_lex_names) = if let Some(acc) = acc {
+            let acc = *acc;
+            let top_lex = if acc.top_lex_names.is_empty() {
+                None
+            } else {
+                Some(acc.top_lex_names.into_boxed_slice())
+            };
+            let lb = Box::new(LazyFuncBody {
+                params_start,
+                body_start,
+                body_end,
+                parent_strict,
+                is_module: self.is_module,
+                in_method: self.in_method,
+                in_derived_ctor: self.in_derived_ctor,
+                allow_new_target: self.in_function > 0 || self.allow_new_target,
+                free_idents: acc.free_idents.into_iter().collect(),
+                private_refs: acc.private_refs.into_iter().collect(),
+                has_direct_eval: acc.has_direct_eval,
+                arrow_uses_this: acc.arrow_uses_this,
+                uses_arguments: acc.uses_arguments,
+            });
+            (Some(lb), top_lex)
+        } else {
+            (None, None)
+        };
+        Ok(ParsedFuncBody {
+            stmts: body,
+            lazy,
+            top_lex_names,
+            is_strict,
+            body_has_use_strict,
+        })
     }
 
     fn parse_class(&mut self, require_name: bool) -> Result<ClassNode, String> {
@@ -1566,23 +1919,33 @@ impl Parser {
             self.in_method = true;
             self.in_derived_ctor = is_ctor && super_class.is_some();
             let method_res: Result<_, String> = (|| {
+                let params_start = self.base_offset + self.cur().start;
                 let (params, rest) = self.parse_param_list(is_async, is_generator)?;
-                let (body, _, body_has_use_strict) =
-                    self.parse_func_body(true, is_generator, is_async)?;
-                validate_function_early_errors(
+                // Keep class constructors eager because `compile_class` may
+                // synthesize instance field initializers into their AST body.
+                let pb = self.parse_func_body(
+                    true,
+                    is_generator,
+                    is_async,
+                    false,
+                    !is_ctor,
+                    params_start,
+                )?;
+                validate_function_early_errors_with_lex(
                     None,
                     &params,
                     rest.as_deref(),
-                    &body,
+                    &pb.stmts,
+                    pb.top_lex_names.as_deref().unwrap_or(&[]),
                     false,
                     true,
-                    body_has_use_strict,
+                    pb.body_has_use_strict,
                 )?;
-                Ok((params, rest, body))
+                Ok((params, rest, pb.stmts, pb.lazy))
             })();
             self.in_method = saved_method;
             self.in_derived_ctor = saved_derived;
-            let (params, rest, body) = match method_res {
+            let (params, rest, body, lazy) = match method_res {
                 Ok(v) => v,
                 Err(e) => {
                     err = Some(e);
@@ -1599,6 +1962,7 @@ impl Parser {
                 params,
                 rest,
                 body,
+                lazy,
                 is_arrow: false,
                 is_strict: true,
                 is_method: true,
@@ -1724,17 +2088,19 @@ impl Parser {
                     );
                 }
                 self.bump(); // async
+                let params_start = self.base_offset + self.cur().start;
                 self.bump(); // ident
                 self.bump(); // =>
-                return self.parse_arrow_body(vec![Pattern::Ident(name)], None, true);
+                return self.parse_arrow_body(vec![Pattern::Ident(name)], None, true, params_start);
             }
             if matches!(self.peek_kind(1), TokenKind::LParen)
                 && self.has_arrow_after_parens_at(self.pos + 1)
             {
                 self.bump(); // async
+                let params_start = self.base_offset + self.cur().start;
                 let (params, rest) = self.parse_param_list(true, false)?;
                 self.expect(&TokenKind::Arrow)?;
-                return self.parse_arrow_body(params, rest, true);
+                return self.parse_arrow_body(params, rest, true, params_start);
             }
         }
         // Lookahead for single-ident arrow function: `x => ...`
@@ -1753,15 +2119,17 @@ impl Parser {
                     "SyntaxError: `yield` is not a valid identifier in a generator".to_owned(),
                 );
             }
+            let params_start = self.base_offset + self.cur().start;
             self.bump();
             self.bump();
-            return self.parse_arrow_body(vec![Pattern::Ident(name)], None, false);
+            return self.parse_arrow_body(vec![Pattern::Ident(name)], None, false, params_start);
         }
         // Lookahead for parenthesized arrow function: `(...) => ...`
-        if matches!(self.cur_kind(), TokenKind::LParen)
-            && let Some((params, rest)) = self.try_parse_arrow_params()?
-        {
-            return self.parse_arrow_body(params, rest, false);
+        if matches!(self.cur_kind(), TokenKind::LParen) {
+            let params_start = self.base_offset + self.cur().start;
+            if let Some((params, rest)) = self.try_parse_arrow_params()? {
+                return self.parse_arrow_body(params, rest, false, params_start);
+            }
         }
 
         let left = self.parse_cond_expr()?;
@@ -1847,7 +2215,10 @@ impl Parser {
         params: Vec<Pattern>,
         rest: Option<Box<Pattern>>,
         is_async: bool,
+        params_start: u32,
     ) -> Result<Expr, String> {
+        let is_iife = self.eager_next_func;
+        self.eager_next_func = false;
         let saved_gen = self.in_generator;
         let saved_async = self.in_async;
         let saved_async_params = self.in_async_params;
@@ -1859,37 +2230,67 @@ impl Parser {
         self.in_gen_params = false;
         self.in_static_block = false;
         let body_res = if matches!(self.cur_kind(), TokenKind::LBrace) {
-            self.parse_func_body(self.strict, false, is_async)
+            self.parse_func_body(self.strict, false, is_async, true, !is_iife, params_start)
         } else {
-            self.parse_assign_expr()
-                .map(|expr| (vec![Stmt::Return(Some(expr))], self.strict, false))
+            let expr_res = self.parse_assign_expr();
+            self.in_generator = saved_gen;
+            self.in_async = saved_async;
+            self.in_async_params = saved_async_params;
+            self.in_gen_params = saved_gen_params;
+            self.in_static_block = saved_sb;
+            let expr = expr_res?;
+            let stmts = vec![Stmt::Return(Some(expr))];
+            validate_function_early_errors_with_lex(
+                None,
+                &params,
+                rest.as_deref(),
+                &stmts,
+                &[],
+                true,
+                self.strict,
+                false,
+            )?;
+            return Ok(Expr::Arrow(Box::new(FuncNode {
+                name: None,
+                params,
+                rest,
+                body: stmts,
+                lazy: None,
+                is_arrow: true,
+                is_strict: self.strict,
+                is_method: false,
+                is_generator: false,
+                is_async,
+            })));
         };
         self.in_generator = saved_gen;
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
         self.in_static_block = saved_sb;
-        let (body, is_strict, body_has_use_strict) = body_res?;
-        validate_function_early_errors(
+        let pb = body_res?;
+        validate_function_early_errors_with_lex(
             None,
             &params,
             rest.as_deref(),
-            &body,
+            &pb.stmts,
+            pb.top_lex_names.as_deref().unwrap_or(&[]),
             true,
-            is_strict,
-            body_has_use_strict,
+            pb.is_strict,
+            pb.body_has_use_strict,
         )?;
-        Ok(Expr::Arrow(FuncNode {
+        Ok(Expr::Arrow(Box::new(FuncNode {
             name: None,
             params,
             rest,
-            body,
+            body: pb.stmts,
+            lazy: pb.lazy,
             is_arrow: true,
-            is_strict,
+            is_strict: pb.is_strict,
             is_method: false,
             is_generator: false,
             is_async,
-        }))
+        })))
     }
 
     fn parse_cond_expr(&mut self) -> Result<Expr, String> {
@@ -2065,7 +2466,18 @@ impl Parser {
         };
         if let Some(op) = unary {
             self.bump();
+            let saved_eager = self.eager_next_func;
+            if matches!(
+                op,
+                UnaryOp::Not | UnaryOp::Pos | UnaryOp::Neg | UnaryOp::BitNot | UnaryOp::Void
+            ) && (matches!(self.cur_kind(), TokenKind::Function)
+                || self.is_async_function_ahead())
+            {
+                // Unary-prefixed IIFE heuristic (`!function() { ... }()`).
+                self.eager_next_func = true;
+            }
             let arg = self.parse_unary_expr()?;
+            self.eager_next_func = saved_eager;
             if op == UnaryOp::Delete
                 && matches!(
                     &arg,
@@ -2488,7 +2900,9 @@ impl Parser {
             }
             TokenKind::Ident(_) if self.is_async_function_ahead() => {
                 self.bump();
-                Ok(Expr::Function(self.parse_function(false, false, true)?))
+                Ok(Expr::Function(Box::new(
+                    self.parse_function(false, false, true)?,
+                )))
             }
             TokenKind::Ident(name) => {
                 if self.cur().escaped_ident && is_reserved_word(&name) {
@@ -2515,16 +2929,29 @@ impl Parser {
             TokenKind::LParen => {
                 self.bump();
                 let saved_in = self.allow_in;
+                let saved_eager = self.eager_next_func;
                 self.allow_in = true;
+                // Parenthesized function/arrow IIFE heuristic (`(function(){})()`, `(()=>{})()`).
+                self.eager_next_func = matches!(self.cur_kind(), TokenKind::Function)
+                    || self.is_async_function_ahead()
+                    || (self.is_contextual("async") && !self.peek_tok(1).newline_before)
+                    || (matches!(self.cur_kind(), TokenKind::LParen)
+                        && self.has_arrow_after_parens_at(self.pos))
+                    || (matches!(self.cur_kind(), TokenKind::Ident(_))
+                        && matches!(self.peek_kind(1), TokenKind::Arrow)
+                        && !self.peek_tok(1).newline_before);
                 let expr = self.parse_expr()?;
                 self.allow_in = saved_in;
+                self.eager_next_func = saved_eager;
                 self.expect(&TokenKind::RParen)?;
                 Ok(expr)
             }
             TokenKind::LBracket => self.parse_array_literal(),
             TokenKind::LBrace => self.parse_object_literal(),
-            TokenKind::Function => Ok(Expr::Function(self.parse_function(false, false, false)?)),
-            TokenKind::Class => Ok(Expr::Class(self.parse_class(false)?)),
+            TokenKind::Function => Ok(Expr::Function(Box::new(
+                self.parse_function(false, false, false)?,
+            ))),
+            TokenKind::Class => Ok(Expr::Class(Box::new(self.parse_class(false)?))),
             other => Err(format!("SyntaxError: unexpected token {other:?}")),
         }
     }
@@ -2566,19 +2993,27 @@ impl Parser {
         self.in_method = true;
         self.in_derived_ctor = false;
         let res = (|| {
+            let params_start = self.base_offset + self.cur().start;
             let (params, rest) = self.parse_param_list(is_async, is_generator)?;
-            let (body, is_strict, body_has_use_strict) =
-                self.parse_func_body(self.strict, is_generator, is_async)?;
-            validate_function_early_errors(
+            let pb = self.parse_func_body(
+                self.strict,
+                is_generator,
+                is_async,
+                false,
+                true,
+                params_start,
+            )?;
+            validate_function_early_errors_with_lex(
                 None,
                 &params,
                 rest.as_deref(),
-                &body,
+                &pb.stmts,
+                pb.top_lex_names.as_deref().unwrap_or(&[]),
                 false,
-                is_strict,
-                body_has_use_strict,
+                pb.is_strict,
+                pb.body_has_use_strict,
             )?;
-            Ok((params, rest, body, is_strict))
+            Ok((params, rest, pb.stmts, pb.lazy, pb.is_strict))
         })();
         self.in_method = saved_method;
         self.in_derived_ctor = saved_derived;
@@ -2615,7 +3050,7 @@ impl Parser {
                     self.bump();
                     let is_generator = self.eat(&TokenKind::Star);
                     let key = self.parse_prop_key()?;
-                    let (params, rest, body, is_strict) =
+                    let (params, rest, body, lazy, is_strict) =
                         self.parse_object_method_body(true, is_generator)?;
                     let fn_name = match &key {
                         PropKey::Ident(s) => Some(s.clone()),
@@ -2629,6 +3064,7 @@ impl Parser {
                             params,
                             rest,
                             body,
+                            lazy,
                             is_arrow: false,
                             is_strict,
                             is_method: true,
@@ -2644,7 +3080,7 @@ impl Parser {
                 // Generator method shorthand: `*method() {}` / `*[expr]() {}`
                 if self.eat(&TokenKind::Star) {
                     let key = self.parse_prop_key()?;
-                    let (params, rest, body, is_strict) =
+                    let (params, rest, body, lazy, is_strict) =
                         self.parse_object_method_body(false, true)?;
                     let fn_name = match &key {
                         PropKey::Ident(s) => Some(s.clone()),
@@ -2658,6 +3094,7 @@ impl Parser {
                             params,
                             rest,
                             body,
+                            lazy,
                             is_arrow: false,
                             is_strict,
                             is_method: true,
@@ -2683,13 +3120,14 @@ impl Parser {
                 {
                     let is_get = matches!(self.bump().kind, TokenKind::Ident(ref s) if s == "get");
                     let key = self.parse_prop_key()?;
-                    let (params, rest, body, is_strict) =
+                    let (params, rest, body, lazy, is_strict) =
                         self.parse_object_method_body(false, false)?;
                     let func = FuncNode {
                         name: None,
                         params,
                         rest,
                         body,
+                        lazy,
                         is_arrow: false,
                         is_strict,
                         is_method: true,
@@ -2712,7 +3150,7 @@ impl Parser {
                     let val = self.parse_assign_expr()?;
                     props.push(ObjProp::Prop(key, val));
                 } else if matches!(self.cur_kind(), TokenKind::LParen) {
-                    let (params, rest, body, is_strict) =
+                    let (params, rest, body, lazy, is_strict) =
                         self.parse_object_method_body(false, false)?;
                     let fn_name = match &key {
                         PropKey::Ident(s) => Some(s.clone()),
@@ -2726,6 +3164,7 @@ impl Parser {
                             params,
                             rest,
                             body,
+                            lazy,
                             is_arrow: false,
                             is_strict,
                             is_method: true,
@@ -2947,11 +3386,13 @@ fn collect_bound_names_pat(pat: &Pattern, out: &mut Vec<String>) {
     }
 }
 
-fn validate_function_early_errors(
+#[allow(clippy::too_many_arguments)]
+fn validate_function_early_errors_with_lex(
     name: Option<&str>,
     params: &[Pattern],
     rest: Option<&Pattern>,
     body: &[Stmt],
+    preparsed_lex_names: &[String],
     is_arrow: bool,
     is_strict: bool,
     body_has_use_strict: bool,
@@ -2995,27 +3436,19 @@ fn validate_function_early_errors(
             }
         }
     }
-    if !param_names.is_empty() {
-        let mut lex_names = Vec::new();
-        for s in body {
-            match s {
-                Stmt::VarDecl {
-                    kind: VarKind::Let | VarKind::Const,
-                    decls,
-                } => {
-                    for d in decls {
-                        collect_bound_names_pat(&d.pat, &mut lex_names);
-                    }
-                }
-                Stmt::ClassDecl(c) => {
-                    if let Some(cn) = &c.name {
-                        lex_names.push(cn.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
+    let mut lex_names = preparsed_lex_names.to_vec();
+    for s in body {
+        harvest_top_lex_names(s, &mut lex_names);
+    }
+    if !lex_names.is_empty() {
+        let mut seen_lex =
+            crate::fxhash::FxHashSet::with_capacity_and_hasher(lex_names.len(), Default::default());
         for ln in &lex_names {
+            if !seen_lex.insert(ln.as_str()) {
+                return Err(format!(
+                    "SyntaxError: Identifier '{ln}' has already been declared"
+                ));
+            }
             if param_names.iter().any(|p| p == ln) {
                 return Err(format!(
                     "SyntaxError: identifier `{ln}` has already been declared"
@@ -3024,6 +3457,25 @@ fn validate_function_early_errors(
         }
     }
     Ok(())
+}
+
+fn harvest_top_lex_names(s: &Stmt, out: &mut Vec<String>) {
+    match s {
+        Stmt::VarDecl {
+            kind: VarKind::Let | VarKind::Const,
+            decls,
+        } => {
+            for d in decls {
+                collect_bound_names_pat(&d.pat, out);
+            }
+        }
+        Stmt::ClassDecl(c) => {
+            if let Some(cn) = &c.name {
+                out.push(cn.clone());
+            }
+        }
+        _ => {}
+    }
 }
 
 fn stmts_contain_bare_arguments(stmts: &[Stmt]) -> bool {
@@ -3379,6 +3831,12 @@ fn validate_func_private_names(f: &FuncNode, scopes: &[Vec<String>]) -> Result<(
     if let Some(r) = &f.rest {
         validate_pat_private_names(r, scopes)?;
     }
+    if let Some(lazy) = &f.lazy {
+        for name in &lazy.private_refs {
+            check_private_name_in_scope(name, scopes)?;
+        }
+        return Ok(());
+    }
     validate_stmts_private_names(&f.body, scopes)
 }
 
@@ -3626,5 +4084,623 @@ fn validate_expr_private_names(e: &Expr, scopes: &[Vec<String>]) -> Result<(), S
                 "SyntaxError: Private field `{name}` cannot be accessed on `super`"
             )),
         },
+    }
+}
+
+fn harvest_stmt_preparse(
+    stmt: &Stmt,
+    track_arrow_this: bool,
+    acc: &mut PreParseAccum,
+) -> Result<(), String> {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::ImportDecl { .. } => Ok(()),
+        Stmt::Expr(e) | Stmt::Throw(e) => harvest_expr_preparse(e, track_arrow_this, acc),
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                harvest_expr_preparse(e, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Stmt::Block(list) => {
+            for s in list {
+                harvest_stmt_preparse(s, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Stmt::VarDecl { decls, .. } => {
+            for d in decls {
+                harvest_pat_preparse(&d.pat, track_arrow_this, acc)?;
+                if let Some(e) = &d.init {
+                    harvest_expr_preparse(e, track_arrow_this, acc)?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::If { test, cons, alt } => {
+            harvest_expr_preparse(test, track_arrow_this, acc)?;
+            harvest_stmt_preparse(cons, track_arrow_this, acc)?;
+            if let Some(a) = alt {
+                harvest_stmt_preparse(a, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            harvest_expr_preparse(test, track_arrow_this, acc)?;
+            harvest_stmt_preparse(body, track_arrow_this, acc)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(init) = init {
+                match init.as_ref() {
+                    ForInit::Var(_, decls) => {
+                        for d in decls {
+                            harvest_pat_preparse(&d.pat, track_arrow_this, acc)?;
+                            if let Some(e) = &d.init {
+                                harvest_expr_preparse(e, track_arrow_this, acc)?;
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => harvest_expr_preparse(e, track_arrow_this, acc)?,
+                }
+            }
+            if let Some(t) = test {
+                harvest_expr_preparse(t, track_arrow_this, acc)?;
+            }
+            if let Some(u) = update {
+                harvest_expr_preparse(u, track_arrow_this, acc)?;
+            }
+            harvest_stmt_preparse(body, track_arrow_this, acc)
+        }
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            match left {
+                ForEachLeft::Var(_, pat) => harvest_pat_preparse(pat, track_arrow_this, acc)?,
+                ForEachLeft::Target(t) => harvest_target_preparse(t, track_arrow_this, acc)?,
+            }
+            harvest_expr_preparse(right, track_arrow_this, acc)?;
+            harvest_stmt_preparse(body, track_arrow_this, acc)
+        }
+        Stmt::Switch { disc, cases } => {
+            harvest_expr_preparse(disc, track_arrow_this, acc)?;
+            for c in cases {
+                if let Some(t) = &c.test {
+                    harvest_expr_preparse(t, track_arrow_this, acc)?;
+                }
+                for s in &c.body {
+                    harvest_stmt_preparse(s, track_arrow_this, acc)?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            for s in body {
+                harvest_stmt_preparse(s, track_arrow_this, acc)?;
+            }
+            if let Some((catch_param, catch_body)) = catch {
+                if let Some(p) = catch_param {
+                    harvest_pat_preparse(p, track_arrow_this, acc)?;
+                }
+                for s in catch_body {
+                    harvest_stmt_preparse(s, track_arrow_this, acc)?;
+                }
+            }
+            if let Some(fb) = finally {
+                for s in fb {
+                    harvest_stmt_preparse(s, track_arrow_this, acc)?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::Labeled { body, .. } => harvest_stmt_preparse(body, track_arrow_this, acc),
+        Stmt::FuncDecl(f) => harvest_func_preparse(f, track_arrow_this, acc),
+        Stmt::ClassDecl(c) => harvest_class_preparse(c, track_arrow_this, acc),
+        Stmt::ExportNamed { decl, .. } => {
+            if let Some(d) = decl {
+                harvest_stmt_preparse(d, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Stmt::ExportDefault(kind) => match kind.as_ref() {
+            ExportDefaultKind::Func(f) => harvest_func_preparse(f, track_arrow_this, acc),
+            ExportDefaultKind::Class(c) => harvest_class_preparse(c, track_arrow_this, acc),
+            ExportDefaultKind::Expr(e) => harvest_expr_preparse(e, track_arrow_this, acc),
+        },
+        Stmt::ExportAll { .. } => Ok(()),
+    }
+}
+
+fn harvest_func_preparse(
+    f: &FuncNode,
+    outer_arrow_this: bool,
+    acc: &mut PreParseAccum,
+) -> Result<(), String> {
+    let inner_arrow_this = f.is_arrow && outer_arrow_this;
+    for p in &f.params {
+        harvest_pat_preparse(p, inner_arrow_this, acc)?;
+    }
+    if let Some(r) = &f.rest {
+        harvest_pat_preparse(r, inner_arrow_this, acc)?;
+    }
+    if let Some(lazy) = &f.lazy {
+        for n in &lazy.free_idents {
+            acc.free_idents.insert(n.clone());
+        }
+        for p in &lazy.private_refs {
+            acc.private_refs.insert(p.clone());
+        }
+        if lazy.has_direct_eval {
+            acc.has_direct_eval = true;
+        }
+        if inner_arrow_this && lazy.arrow_uses_this {
+            acc.arrow_uses_this = true;
+        }
+        if f.is_arrow && lazy.uses_arguments {
+            acc.uses_arguments = true;
+        }
+    } else {
+        let mut sub = PreParseAccum::default();
+        for s in &f.body {
+            harvest_stmt_preparse(s, inner_arrow_this, &mut sub)?;
+        }
+        acc.free_idents.extend(sub.free_idents);
+        acc.private_refs.extend(sub.private_refs);
+        if sub.has_direct_eval {
+            acc.has_direct_eval = true;
+        }
+        if inner_arrow_this && sub.arrow_uses_this {
+            acc.arrow_uses_this = true;
+        }
+        if f.is_arrow && sub.uses_arguments {
+            acc.uses_arguments = true;
+        }
+    }
+    Ok(())
+}
+
+fn harvest_class_preparse(
+    c: &ClassNode,
+    track_arrow_this: bool,
+    acc: &mut PreParseAccum,
+) -> Result<(), String> {
+    if let Some(sup) = &c.super_class {
+        harvest_expr_preparse(sup, track_arrow_this, acc)?;
+    }
+    let mut own_privs: FxHashSet<String> = FxHashSet::default();
+    for el in &c.elems {
+        match el {
+            ClassElem::Method {
+                key: PropKey::Private(n),
+                ..
+            }
+            | ClassElem::Field {
+                key: PropKey::Private(n),
+                ..
+            } => {
+                own_privs.insert(n.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut sub = PreParseAccum::default();
+    if let Some(ctor) = &c.constructor {
+        harvest_func_preparse(ctor, false, &mut sub)?;
+    }
+    for el in &c.elems {
+        match el {
+            ClassElem::Method { key, func, .. } => {
+                if let PropKey::Computed(e) = key {
+                    harvest_expr_preparse(e, track_arrow_this, &mut sub)?;
+                }
+                harvest_func_preparse(func, false, &mut sub)?;
+            }
+            ClassElem::Field { key, init, .. } => {
+                if let PropKey::Computed(e) = key {
+                    harvest_expr_preparse(e, track_arrow_this, &mut sub)?;
+                }
+                if let Some(i) = init {
+                    harvest_expr_preparse(i, false, &mut sub)?;
+                }
+            }
+            ClassElem::StaticBlock(ss) => {
+                for s in ss {
+                    harvest_stmt_preparse(s, false, &mut sub)?;
+                }
+            }
+        }
+    }
+    acc.free_idents.extend(sub.free_idents);
+    for p in sub.private_refs {
+        if !own_privs.contains(&p) {
+            acc.private_refs.insert(p);
+        }
+    }
+    if sub.has_direct_eval {
+        acc.has_direct_eval = true;
+    }
+    if track_arrow_this && sub.arrow_uses_this {
+        acc.arrow_uses_this = true;
+    }
+    Ok(())
+}
+
+fn harvest_pat_preparse(
+    p: &Pattern,
+    track_arrow_this: bool,
+    acc: &mut PreParseAccum,
+) -> Result<(), String> {
+    match p {
+        Pattern::Ident(n) => {
+            acc.free_idents.insert(n.clone());
+            Ok(())
+        }
+        Pattern::Member { obj, prop } => {
+            harvest_expr_preparse(obj, track_arrow_this, acc)?;
+            match prop {
+                MemberProp::Computed(e) => harvest_expr_preparse(e, track_arrow_this, acc),
+                MemberProp::Private(name) => {
+                    acc.private_refs.insert(name.clone());
+                    Ok(())
+                }
+                MemberProp::Named(_) => Ok(()),
+            }
+        }
+        Pattern::Array { elems, rest } => {
+            for e in elems.iter().flatten() {
+                harvest_pat_preparse(e, track_arrow_this, acc)?;
+            }
+            if let Some(r) = rest {
+                harvest_pat_preparse(r, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Pattern::Object { props, rest } => {
+            for (k, v) in props {
+                if let PropKey::Computed(e) = k {
+                    harvest_expr_preparse(e, track_arrow_this, acc)?;
+                }
+                harvest_pat_preparse(v, track_arrow_this, acc)?;
+            }
+            if let Some(r) = rest {
+                harvest_pat_preparse(r, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Pattern::Default { pat, default } => {
+            harvest_pat_preparse(pat, track_arrow_this, acc)?;
+            harvest_expr_preparse(default, track_arrow_this, acc)
+        }
+    }
+}
+
+fn harvest_target_preparse(
+    t: &AssignTarget,
+    track_arrow_this: bool,
+    acc: &mut PreParseAccum,
+) -> Result<(), String> {
+    match t {
+        AssignTarget::Ident(n) => {
+            acc.free_idents.insert(n.clone());
+            Ok(())
+        }
+        AssignTarget::Member { obj, prop } => {
+            harvest_expr_preparse(obj, track_arrow_this, acc)?;
+            match prop {
+                MemberProp::Computed(e) => harvest_expr_preparse(e, track_arrow_this, acc),
+                MemberProp::Private(name) => {
+                    acc.private_refs.insert(name.clone());
+                    Ok(())
+                }
+                MemberProp::Named(_) => Ok(()),
+            }
+        }
+        AssignTarget::Pattern(p) => harvest_pat_preparse(p, track_arrow_this, acc),
+    }
+}
+
+fn harvest_expr_preparse(
+    e: &Expr,
+    track_arrow_this: bool,
+    acc: &mut PreParseAccum,
+) -> Result<(), String> {
+    match e {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::RegExp { .. }
+        | Expr::NewTarget
+        | Expr::ImportMeta => Ok(()),
+        Expr::This => {
+            if track_arrow_this {
+                acc.arrow_uses_this = true;
+            }
+            Ok(())
+        }
+        Expr::Ident(n) => {
+            if n == "arguments" {
+                acc.uses_arguments = true;
+            }
+            acc.free_idents.insert(n.clone());
+            Ok(())
+        }
+        Expr::Function(f) | Expr::Arrow(f) => harvest_func_preparse(f, track_arrow_this, acc),
+        Expr::Class(c) => harvest_class_preparse(c, track_arrow_this, acc),
+        Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => {
+            harvest_expr_preparse(a, track_arrow_this, acc)
+        }
+        Expr::PrivateIn { name, rhs } => {
+            acc.private_refs.insert(name.clone());
+            harvest_expr_preparse(rhs, track_arrow_this, acc)
+        }
+        Expr::Yield { arg, .. } => {
+            if let Some(a) = arg {
+                harvest_expr_preparse(a, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Expr::Update { target, .. } => harvest_target_preparse(target, track_arrow_this, acc),
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            harvest_expr_preparse(a, track_arrow_this, acc)?;
+            harvest_expr_preparse(b, track_arrow_this, acc)
+        }
+        Expr::Assign { left, right, .. } => {
+            harvest_target_preparse(left, track_arrow_this, acc)?;
+            harvest_expr_preparse(right, track_arrow_this, acc)
+        }
+        Expr::Conditional { test, cons, alt } => {
+            harvest_expr_preparse(test, track_arrow_this, acc)?;
+            harvest_expr_preparse(cons, track_arrow_this, acc)?;
+            harvest_expr_preparse(alt, track_arrow_this, acc)
+        }
+        Expr::Sequence(es) => {
+            for x in es {
+                harvest_expr_preparse(x, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Expr::Array(elems) => {
+            for el in elems {
+                match el {
+                    ArrayElem::Hole => {}
+                    ArrayElem::Expr(x) | ArrayElem::Spread(x) => {
+                        harvest_expr_preparse(x, track_arrow_this, acc)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::Object(props) => {
+            for p in props {
+                match p {
+                    ObjProp::Prop(k, v) => {
+                        if let PropKey::Computed(x) = k {
+                            harvest_expr_preparse(x, track_arrow_this, acc)?;
+                        }
+                        harvest_expr_preparse(v, track_arrow_this, acc)?;
+                    }
+                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                        if let PropKey::Computed(x) = k {
+                            harvest_expr_preparse(x, track_arrow_this, acc)?;
+                        }
+                        harvest_func_preparse(f, false, acc)?;
+                    }
+                    ObjProp::Spread(x) => harvest_expr_preparse(x, track_arrow_this, acc)?,
+                    ObjProp::CoverInit(_, _) => {
+                        return Err(
+                            "SyntaxError: invalid shorthand property initializer".to_owned()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::Template { exprs, .. } => {
+            for x in exprs {
+                harvest_expr_preparse(x, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Expr::TaggedTemplate { tag, exprs, .. } => {
+            harvest_expr_preparse(tag, track_arrow_this, acc)?;
+            for x in exprs {
+                harvest_expr_preparse(x, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+        Expr::Member { obj, prop, .. } => {
+            harvest_expr_preparse(obj, track_arrow_this, acc)?;
+            match prop {
+                MemberProp::Computed(x) => harvest_expr_preparse(x, track_arrow_this, acc),
+                MemberProp::Private(name) => {
+                    acc.private_refs.insert(name.clone());
+                    Ok(())
+                }
+                MemberProp::Named(_) => Ok(()),
+            }
+        }
+        Expr::Call {
+            callee,
+            args,
+            optional,
+        } => {
+            if !optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") {
+                acc.has_direct_eval = true;
+            }
+            harvest_expr_preparse(callee, track_arrow_this, acc)?;
+            for a in args {
+                match a {
+                    CallArg::Expr(x) | CallArg::Spread(x) => {
+                        harvest_expr_preparse(x, track_arrow_this, acc)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::New { callee, args } => {
+            harvest_expr_preparse(callee, track_arrow_this, acc)?;
+            for a in args {
+                match a {
+                    CallArg::Expr(x) | CallArg::Spread(x) => {
+                        harvest_expr_preparse(x, track_arrow_this, acc)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::SuperCall(args) => {
+            for a in args {
+                match a {
+                    CallArg::Expr(x) | CallArg::Spread(x) => {
+                        harvest_expr_preparse(x, track_arrow_this, acc)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::SuperMember(p) => {
+            if let MemberProp::Computed(x) = p {
+                harvest_expr_preparse(x, track_arrow_this, acc)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod preparse_tests {
+    use super::*;
+
+    #[test]
+    fn preparse_defers_cold_bodies_keeps_iifes_eager_and_delazifies_cleanly() {
+        let src = r#"
+            const seed = 42;
+            (() => {
+                function coldA(x, y = 1) {
+                    const z = x + y + seed;
+                    function nested(k) { return k + z; }
+                    return nested(3);
+                }
+                const coldArrow = (a) => { return a + seed; };
+                const eagerTinyArrow = x => x + 1;
+                return coldA(1) + coldArrow(2) + eagerTinyArrow(3);
+            })();
+        "#;
+        let prog = parse_program_with_lazy(src, false, LazyParseConfig::FORCE_ALL).unwrap();
+        // Top-level IIFE must be eager!
+        let Stmt::Expr(Expr::Call { callee, .. }) = &prog.body[1] else {
+            panic!("expected IIFE call");
+        };
+        let Expr::Arrow(iife) = callee.as_ref() else {
+            panic!("expected arrow IIFE");
+        };
+        assert!(iife.lazy.is_none(), "parenthesized IIFE must stay eager");
+        assert!(!iife.body.is_empty());
+
+        // Inside the IIFE, `coldA` must be lazily pre-parsed with empty body!
+        let Stmt::FuncDecl(cold_a) = &iife.body[0] else {
+            panic!("expected FuncDecl coldA");
+        };
+        let lazy = cold_a
+            .lazy
+            .as_ref()
+            .expect("coldA must be lazily pre-parsed");
+        assert!(cold_a.body.is_empty());
+        assert!(lazy.free_idents.iter().any(|n| n == "seed"));
+        assert!(!lazy.has_direct_eval);
+
+        // Delazify `coldA` from the original source slice; nested `nested` stays lazy!
+        let ctx = LazyFuncContext {
+            name: cold_a.name.clone(),
+            is_arrow: cold_a.is_arrow,
+            is_method: cold_a.is_method,
+            is_generator: cold_a.is_generator,
+            is_async: cold_a.is_async,
+            parent_strict: lazy.parent_strict,
+            is_module: lazy.is_module,
+            in_method: lazy.in_method,
+            in_derived_ctor: lazy.in_derived_ctor,
+            allow_new_target: lazy.allow_new_target,
+        };
+        let delazified = parse_lazy_func_slice(
+            src,
+            lazy.params_start,
+            lazy.body_start,
+            lazy.body_end,
+            &ctx,
+            LazyParseConfig::FORCE_ALL,
+        )
+        .unwrap();
+        assert!(delazified.lazy.is_none());
+        assert_eq!(delazified.body.len(), 3);
+        let Stmt::FuncDecl(nested) = &delazified.body[1] else {
+            panic!("expected nested FuncDecl");
+        };
+        let nested_lazy = nested
+            .lazy
+            .as_ref()
+            .expect("nested fn stays recursively lazy");
+        // Verify root-relative byte offsets for nested lazy function!
+        let nested_slice = &src[nested_lazy.body_start as usize..nested_lazy.body_end as usize];
+        assert!(nested_slice.starts_with('{') && nested_slice.ends_with('}'));
+        assert!(nested_slice.contains("return k + z"));
+    }
+
+    #[test]
+    fn preparse_matches_eager_early_syntax_errors() {
+        let bad_cases = [
+            "function f(a) { let a = 1; }",
+            "function f() { let x = 1; let x = 2; }",
+            "function f(a = 1) { 'use strict'; return a; }",
+            "function f() { return this.#undeclared; }",
+            "function f() { break; }",
+            "function f() { super.x; }",
+            "function f() { 1 = 2; }",
+            "function f() { const x; }",
+            "function f() { /a/gg; }",
+            "class C { m() { return this.#missing; } }",
+        ];
+        for src in bad_cases {
+            let eager = parse_program_with_lazy(src, false, LazyParseConfig::DISABLED);
+            let lazy = parse_program_with_lazy(src, false, LazyParseConfig::FORCE_ALL);
+            assert!(
+                eager.is_err() && lazy.is_err(),
+                "early error mismatch on `{src}`: eager={eager:?}, lazy={lazy:?}"
+            );
+        }
+        // Surviving cover-initialized shorthand outside destructuring must fail in pre-parse too.
+        assert!(
+            parse_program_with_lazy(
+                "function f() { return { a = 1 }; }",
+                false,
+                LazyParseConfig::FORCE_ALL
+            )
+            .is_err()
+        );
+
+        // Valid class-scoped private field inside lazy method & inner class must succeed!
+        let ok_priv = r#"
+            class Outer {
+                #x = 1;
+                m() {
+                    class Inner {
+                        #y = 2;
+                        n() { return this.#y; }
+                    }
+                    return this.#x + new Inner().n();
+                }
+            }
+        "#;
+        assert!(parse_program_with_lazy(ok_priv, false, LazyParseConfig::FORCE_ALL).is_ok());
     }
 }

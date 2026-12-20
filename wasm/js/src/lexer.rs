@@ -128,6 +128,10 @@ pub struct Token {
     /// True if an `Ident` token contained a `\uXXXX` or `\u{...}` Unicode escape
     /// (preventing it from acting as a contextual keyword like `async`/`await`/`of`).
     pub escaped_ident: bool,
+    /// Byte offset of the first byte of this token in the lexed source slice.
+    pub start: u32,
+    /// Exclusive end byte offset of this token in the lexed source slice.
+    pub end: u32,
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
@@ -216,11 +220,14 @@ impl<'a> Lexer<'a> {
 
         loop {
             let newline_before = self.skip_ws_and_comments()?;
+            let start = self.pos as u32;
             let Some(b) = self.peek() else {
                 tokens.push(Token {
                     kind: TokenKind::Eof,
                     newline_before,
                     escaped_ident: false,
+                    start,
+                    end: start,
                 });
                 return Ok(tokens);
             };
@@ -271,6 +278,8 @@ impl<'a> Lexer<'a> {
                 kind,
                 newline_before,
                 escaped_ident,
+                start,
+                end: self.pos as u32,
             });
         }
     }

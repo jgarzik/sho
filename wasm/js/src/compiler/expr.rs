@@ -1402,6 +1402,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 } else {
                     Vec::new()
                 },
+                lazy: None,
                 is_arrow: false,
                 is_strict: true,
                 is_method: false,
@@ -1604,6 +1605,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             params: Vec::new(),
                             rest: None,
                             body: vec![Stmt::Return(Some(init_expr.clone()))],
+                            lazy: None,
                             is_arrow: false,
                             is_strict: true,
                             is_method: true,
@@ -1658,6 +1660,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         params: Vec::new(),
                         rest: None,
                         body: stmts.clone(),
+                        lazy: None,
                         is_arrow: false,
                         is_strict: true,
                         is_method: true,
