@@ -40,6 +40,7 @@ jobs:
             wasm/css
             wasm/unicode
             wasm/regexp
+            wasm/wasi
             wasm/js
       - name: Check pure-Rust sources and dependencies
         run: |
@@ -51,12 +52,12 @@ jobs:
       - name: Format checks
         run: |
           cargo fmt --all --check
-          for m in dom html css unicode regexp js; do
+          for m in dom html css unicode regexp wasi js; do
             cargo fmt --manifest-path "wasm/$m/Cargo.toml" --check
           done
       - name: Clippy and unit tests for wasm/* modules
         run: |
-          for m in dom html css unicode regexp js; do
+          for m in dom html css unicode regexp wasi js; do
             cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --all-targets -- -D warnings
             cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --target wasm32-unknown-unknown --release -- -D warnings
             cargo test --manifest-path "wasm/$m/Cargo.toml" --locked
@@ -97,6 +98,7 @@ jobs:
             wasm/css
             wasm/unicode
             wasm/regexp
+            wasm/wasi
             wasm/js
       - name: Run workspace release tests (excluding sharded Test262)
         run: cargo test --workspace --release --locked -- --skip test262_curated_ecmascript_compliance
@@ -140,6 +142,7 @@ jobs:
             wasm/css
             wasm/unicode
             wasm/regexp
+            wasm/wasi
             wasm/js
       - name: Run workspace overflow-checked tests (excluding sharded Test262)
         run: cargo test --workspace --locked -- --skip test262_curated_ecmascript_compliance
@@ -188,6 +191,7 @@ jobs:
             .
             wasm/unicode
             wasm/regexp
+            wasm/wasi
             wasm/js
       - name: Run Test262 shard ${{ matrix.shard }}/4 (${{ matrix.profile }})
         env:
