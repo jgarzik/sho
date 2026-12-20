@@ -313,16 +313,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                     }
                     let shape_expr = if let Some(rt) = self.mc.rt.as_mut() {
-                        let mut shape_id = ShapeTable::EMPTY;
-                        for &sym in &keys {
-                            let super::SymRef::Direct(id) = sym else {
-                                unreachable!("direct mode always produces Direct SymRef");
-                            };
-                            shape_id = rt
-                                .shapes
-                                .transition_add(shape_id, SymId(id), PropertyAttrs::DATA_DEFAULT)
-                                .0;
-                        }
+                        let shape_id = crate::slab_alloc::with_scratch_paused(|| {
+                            let mut shape_id = ShapeTable::EMPTY;
+                            for &sym in &keys {
+                                let super::SymRef::Direct(id) = sym else {
+                                    unreachable!("direct mode always produces Direct SymRef");
+                                };
+                                shape_id = rt
+                                    .shapes
+                                    .transition_add(
+                                        shape_id,
+                                        SymId(id),
+                                        PropertyAttrs::DATA_DEFAULT,
+                                    )
+                                    .0;
+                            }
+                            shape_id
+                        });
                         Err(shape_id.0)
                     } else {
                         let sym_idxs: Vec<u32> = keys

@@ -303,17 +303,14 @@ fn instantiate_and_run_compiled(
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
 /// executes natively on `shoken`'s x86-64-v3 backend, and returns the completion value.
 pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
-    let prog = match parse_program(src, force_strict) {
-        Ok(p) => p,
-        Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
-            return Err(JsThrow);
-        }
-    };
-
     let script_id = reserve_script_id(rt);
-    let compiled = match compile_program_to_wasm(rt, script_id, &prog) {
+    let compiled = crate::slab_alloc::with_compile_scratch(|| {
+        let prog = parse_program(src, force_strict)
+            .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+        compile_program_to_wasm(rt, script_id, &prog)
+            .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))
+    });
+    let compiled = match compiled {
         Ok(c) => c,
         Err(msg) => {
             let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
@@ -491,34 +488,14 @@ pub fn eval_direct_source(
     this_val: JsValue,
 ) -> JsResult<JsValue> {
     let allow_new_target = !rt.new_target_stack.is_empty();
-    let prog = match parse_eval_program(src, caller_strict, allow_new_target) {
-        Ok(p) => p,
-        Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
-            return Err(JsThrow);
-        }
-    };
 
-    // Reconstruct outer closure environment metadata from `cur_env` chain.
-    let mut outer_envs: Vec<Vec<EnvVarInfo>> = Vec::new();
-    let mut cur = cur_env;
+    // Find root env outside scratch so `mod_ctx` escapes on regular heap.
     let mut root_env: Option<GcRef> = None;
+    let mut cur = cur_env;
     while let Some(er) = cur {
         root_env = Some(er);
-        let env = rt.heap.get_env(er);
-        let mut infos = Vec::with_capacity(env.names.len());
-        for (slot_idx, &(sym, is_const)) in env.names.iter().enumerate() {
-            infos.push(EnvVarInfo {
-                name: rt.interner.get(sym).into_owned(),
-                slot: slot_idx as u32,
-                is_const,
-            });
-        }
-        outer_envs.push(infos);
-        cur = env.parent;
+        cur = rt.heap.get_env(er).parent;
     }
-    outer_envs.reverse();
 
     // If direct `eval` runs inside an ES module, inherit its live imports,
     // namespace imports, `import.meta`, and lexical specifier for `import()`.
@@ -553,17 +530,42 @@ pub fn eval_direct_source(
         .unwrap_or_default();
 
     let script_id = reserve_script_id(rt);
-    let compiled = {
+    let compiled = crate::slab_alloc::with_compile_scratch(|| {
+        let prog = parse_eval_program(src, caller_strict, allow_new_target)
+            .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+
+        // Reconstruct outer closure environment metadata from `cur_env` chain.
+        let mut outer_envs: Vec<Vec<EnvVarInfo>> = Vec::new();
+        let mut env_cur = cur_env;
+        while let Some(er) = env_cur {
+            let env = rt.heap.get_env(er);
+            let mut infos = Vec::with_capacity(env.names.len());
+            for (slot_idx, &(sym, is_const)) in env.names.iter().enumerate() {
+                infos.push(EnvVarInfo {
+                    name: rt.interner.get(sym).into_owned(),
+                    slot: slot_idx as u32,
+                    is_const,
+                });
+            }
+            outer_envs.push(infos);
+            env_cur = env.parent;
+        }
+        outer_envs.reverse();
+
         let mut mc = ModuleCompiler::new(rt, script_id);
         mc.module_imports = mod_ctx.import_names.clone();
         mc.module_ns_imports = mod_ctx.import_ns_names.clone();
         match mc.compile_direct_eval(&prog, &outer_envs) {
-            Ok(()) => mc.finish(),
-            Err(msg) => {
-                let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-                rt.throw_syntax_error(clean);
-                return Err(JsThrow);
-            }
+            Ok(()) => Ok(mc.finish()),
+            Err(msg) => Err(crate::slab_alloc::with_scratch_paused(|| msg.clone())),
+        }
+    });
+    let compiled = match compiled {
+        Ok(c) => c,
+        Err(msg) => {
+            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+            rt.throw_syntax_error(clean);
+            return Err(JsThrow);
         }
     };
 
@@ -594,17 +596,21 @@ pub fn compile_and_instantiate_module(
             .collect::<Vec<_>>(),
     ];
 
-    let compiled = {
+    let compiled = crate::slab_alloc::with_compile_scratch(|| {
         let mut mc = ModuleCompiler::new(rt, script_id);
         mc.module_imports = import_names;
         mc.module_ns_imports = ns_names;
         match mc.compile_module(prog, &outer_envs) {
-            Ok(()) => mc.finish(),
-            Err(msg) => {
-                let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-                rt.throw_syntax_error(clean);
-                return Err(JsThrow);
-            }
+            Ok(()) => Ok(mc.finish()),
+            Err(msg) => Err(crate::slab_alloc::with_scratch_paused(|| msg.clone())),
+        }
+    });
+    let compiled = match compiled {
+        Ok(c) => c,
+        Err(msg) => {
+            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+            rt.throw_syntax_error(clean);
+            return Err(JsThrow);
         }
     };
 
@@ -877,18 +883,18 @@ impl<'a> ModuleCompiler<'a> {
             self.wasm.set_defined_func_body(def_idx, body);
         }
         let num_exports = self.wasm.export_count();
-        CompiledProgram {
+        crate::slab_alloc::with_scratch_paused(|| CompiledProgram {
             wasm: self.wasm.finish(),
-            funcs: self.funcs,
+            funcs: self.funcs.clone(),
             num_exports,
-            const_strings: self.const_strings,
-            const_syms: self.const_syms,
-            const_shapes: self.const_shapes,
-            const_bigints: self.const_bigints,
-            template_sites: self.template_sites,
-            env_metas: self.env_metas,
+            const_strings: self.const_strings.clone(),
+            const_syms: self.const_syms.clone(),
+            const_shapes: self.const_shapes.clone(),
+            const_bigints: self.const_bigints.clone(),
+            template_sites: self.template_sites.clone(),
+            env_metas: self.env_metas.clone(),
             prop_ic_count: self.prop_ic_count,
-        }
+        })
     }
 
     pub(super) fn ensure_lazy_enter(&mut self) -> usize {
@@ -1446,7 +1452,8 @@ impl<'a> ModuleCompiler<'a> {
             return SymRef::Direct(crate::intern::SYM_LENGTH.0);
         }
         if let Some(rt) = self.rt.as_mut() {
-            SymRef::Direct(rt.interner.intern(name).0)
+            let id = crate::slab_alloc::with_scratch_paused(|| rt.interner.intern(name).0);
+            SymRef::Direct(id)
         } else {
             let s = JsString::from_str_slice(name);
             SymRef::Portable(self.intern_portable_sym(&s))
@@ -1455,7 +1462,8 @@ impl<'a> ModuleCompiler<'a> {
 
     fn intern_js_sym(&mut self, s: &JsString) -> SymRef {
         if let Some(rt) = self.rt.as_mut() {
-            SymRef::Direct(rt.interner.intern_js_string(s).0)
+            let id = crate::slab_alloc::with_scratch_paused(|| rt.interner.intern_js_string(s).0);
+            SymRef::Direct(id)
         } else {
             SymRef::Portable(self.intern_portable_sym(s))
         }
@@ -1463,7 +1471,9 @@ impl<'a> ModuleCompiler<'a> {
 
     fn ensure_global_lex_cell(&mut self, sym: SymRef) -> Option<u32> {
         if let (Some(rt), SymRef::Direct(sym_id)) = (self.rt.as_deref_mut(), sym) {
-            let idx = rt.ensure_global_lex_cell(crate::value::SymId(sym_id));
+            let idx = crate::slab_alloc::with_scratch_paused(|| {
+                rt.ensure_global_lex_cell(crate::value::SymId(sym_id))
+            });
             (idx < (1 << 24)).then_some(idx)
         } else {
             None
@@ -2176,62 +2186,64 @@ impl<'a> ModuleCompiler<'a> {
         outer_direct_fns: &HashMap<String, DirectFnInfo>,
         fast_reg: Option<(u8, capture::FastFuncAnalysis)>,
     ) -> Result<FuncBody, String> {
-        // Analyze names referenced inside nested functions to decide which
-        // bindings must be heap-allocated in a `JsEnv` vs shadow-stack locals.
-        let mut captured_names = HashSet::default();
-        let mut arrow_uses_this = false;
-        for p in params {
-            collect_captures_in_pattern(p, false, &mut captured_names, &mut arrow_uses_this);
-        }
-        if let Some(r) = rest {
-            collect_captures_in_pattern(r, false, &mut captured_names, &mut arrow_uses_this);
-        }
-        for s in stmts {
-            collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
-        }
-        if arrow_uses_this && !flags.is_arrow {
-            captured_names.insert("$this".to_owned());
-        }
+        crate::slab_alloc::with_scratch_checkpoint(|| {
+            // Analyze names referenced inside nested functions to decide which
+            // bindings must be heap-allocated in a `JsEnv` vs shadow-stack locals.
+            let mut captured_names = HashSet::default();
+            let mut arrow_uses_this = false;
+            for p in params {
+                collect_captures_in_pattern(p, false, &mut captured_names, &mut arrow_uses_this);
+            }
+            if let Some(r) = rest {
+                collect_captures_in_pattern(r, false, &mut captured_names, &mut arrow_uses_this);
+            }
+            for s in stmts {
+                collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
+            }
+            if arrow_uses_this && !flags.is_arrow {
+                captured_names.insert("$this".to_owned());
+            }
 
-        flags.has_direct_eval = params.iter().any(pattern_has_direct_eval)
-            || rest.is_some_and(pattern_has_direct_eval)
-            || stmts_have_direct_eval(stmts);
-        self.funcs[fn_idx as usize].has_direct_eval = flags.has_direct_eval;
-        let uses_arguments = !flags.is_arrow
-            && !flags.is_script
-            && !flags.is_direct_eval
-            && (flags.has_direct_eval || stmts_reference_ident(stmts, "arguments"));
+            flags.has_direct_eval = params.iter().any(pattern_has_direct_eval)
+                || rest.is_some_and(pattern_has_direct_eval)
+                || stmts_have_direct_eval(stmts);
+            self.funcs[fn_idx as usize].has_direct_eval = flags.has_direct_eval;
+            let uses_arguments = !flags.is_arrow
+                && !flags.is_script
+                && !flags.is_direct_eval
+                && (flags.has_direct_eval || stmts_reference_ident(stmts, "arguments"));
 
-        let unboxed_locals = if !flags.is_generator
-            && !flags.is_async
-            && !flags.has_direct_eval
-            && !flags.is_direct_eval
-            && !flags.is_script
-        {
-            num_analysis::infer_local_numeric_kinds(params, rest, stmts, &captured_names)
-        } else {
-            HashMap::default()
-        };
-        let mut fc = FuncCompiler::new_with_fast(
-            self,
-            fn_idx,
-            flags,
-            captured_names,
-            outer_envs.to_vec(),
-            outer_direct_fns.clone(),
-            fast_reg,
-        );
-        fc.unboxed_locals = unboxed_locals;
+            let unboxed_locals = if !flags.is_generator
+                && !flags.is_async
+                && !flags.has_direct_eval
+                && !flags.is_direct_eval
+                && !flags.is_script
+            {
+                num_analysis::infer_local_numeric_kinds(params, rest, stmts, &captured_names)
+            } else {
+                HashMap::default()
+            };
+            let mut fc = FuncCompiler::new_with_fast(
+                self,
+                fn_idx,
+                flags,
+                captured_names,
+                outer_envs.to_vec(),
+                outer_direct_fns.clone(),
+                fast_reg,
+            );
+            fc.unboxed_locals = unboxed_locals;
 
-        fc.compile_body(
-            params,
-            rest,
-            stmts,
-            self_expr_name,
-            uses_arguments,
-            arrow_uses_this,
-        )?;
-        fc.finish()
+            fc.compile_body(
+                params,
+                rest,
+                stmts,
+                self_expr_name,
+                uses_arguments,
+                arrow_uses_this,
+            )?;
+            crate::slab_alloc::with_scratch_paused(|| fc.finish())
+        })
     }
 }
 

@@ -31,8 +31,7 @@ pub mod regexp_bridge;
 pub mod regexp_builtins;
 pub mod runtime;
 pub mod shadow_realm;
-#[cfg(any(target_arch = "wasm32", test))]
-mod slab_alloc;
+pub(crate) mod slab_alloc;
 pub mod temporal;
 pub mod typed_array;
 pub mod value;
@@ -41,7 +40,7 @@ pub mod wasm_emit;
 
 #[cfg(target_arch = "wasm32")]
 #[global_allocator]
-static GLOBAL_ALLOC: slab_alloc::SmallSlabAlloc = slab_alloc::SmallSlabAlloc::new();
+pub(crate) static GLOBAL_ALLOC: slab_alloc::SmallSlabAlloc = slab_alloc::SmallSlabAlloc::new();
 
 #[cfg(test)]
 mod compiler_tests {
