@@ -10,17 +10,23 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   lint-and-wasm:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     env:
       CARGO_PROFILE_RELEASE_LTO: off
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -60,18 +66,21 @@ jobs:
 
   test-release:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     env:
       CARGO_PROFILE_RELEASE_LTO: off
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache WebAssembly Core 3.0 spec suite
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/sho/wasm-spec
           key: wasm-spec-${{ hashFiles('tests/spec/manifest.txt') }}
       - name: Cache WPT and html5lib document fixtures
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/sho/document
           key: document-${{ hashFiles('tests/document/manifest') }}
@@ -94,6 +103,9 @@ jobs:
 
   test-overflow:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: 2
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: true
@@ -104,14 +116,14 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: off
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache WebAssembly Core 3.0 spec suite
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/sho/wasm-spec
           key: wasm-spec-${{ hashFiles('tests/spec/manifest.txt') }}
       - name: Cache WPT and html5lib document fixtures
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/sho/document
           key: document-${{ hashFiles('tests/document/manifest') }}
@@ -134,8 +146,11 @@ jobs:
 
   build-release:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -148,15 +163,18 @@ jobs:
 
   test262:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         profile: [release, overflow]
         shard: [0, 1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache TC39 Test262 suite
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/sho/test262
           key: test262-${{ hashFiles('tests/test262/manifest.txt') }}
