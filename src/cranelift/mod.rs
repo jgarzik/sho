@@ -1529,10 +1529,17 @@ mod tests {
               (then
                 (i32.const 0)
                 (loop $lp (param i32) (result i32)
-                  (local.set $acc (i64.add (local.get $acc) (i64.extend_i32_s (local.get $n))))
+                  (if (i32.and (local.get $n) (i32.const 1))
+                    (then (local.set $acc (i64.add (local.get $acc) (i64.const 1))))
+                    (else (local.set $acc (i64.add (local.get $acc) (i64.extend_i32_s (local.get $n)))))
+                  )
                   (i32.add (i32.const 1))
                   (local.tee $n)
                   (br_if $lp (i32.lt_s (local.get $n) (i32.const 10)))
+                )
+                (if (i32.eq (local.get $n) (i32.const 10))
+                  (then (local.set $acc (i64.add (local.get $acc) (i64.const 5))))
+                  (else (local.set $acc (i64.add (local.get $acc) (i64.const 9))))
                 )
               )
               (else

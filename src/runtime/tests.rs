@@ -3125,10 +3125,17 @@ fn background_osr_executes_pinned_locals_nested_loops_multivalue_grow_and_traps(
           (then
             (i32.const 5)
             (loop $lp (param i32) (result i32)
-              (local.set $acc (i64.add (local.get $acc) (i64.extend_i32_s (local.get $cur))))
+              (if (i32.and (local.get $cur) (i32.const 1))
+                (then (local.set $acc (i64.add (local.get $acc) (i64.extend_i32_s (local.get $cur)))))
+                (else (local.set $acc (i64.add (local.get $acc) (i64.const 3))))
+              )
               (local.set $cur (i32.add (local.get $cur) (i32.const 1)))
               (i32.add (i32.const 2))
               (br_if $lp (i32.lt_s (local.get $cur) (local.get $n)))
+            )
+            (if (i32.gt_s (local.get $cur) (i32.const 0))
+              (then (local.set $acc (i64.add (local.get $acc) (i64.const 11))))
+              (else (local.set $acc (i64.add (local.get $acc) (i64.const 17))))
             )
           )
           (else

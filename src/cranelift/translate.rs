@@ -750,6 +750,10 @@ struct CtrlFrame {
     unreachable: bool,
     /// True if at least one live predecessor jumps to `end_block`.
     end_reachable: bool,
+    /// True only for control frames that were already open when the targeted
+    /// OSR loop was entered (so inner/subsequent `if`/`else` frames never touch
+    /// `osr.stack_vars` from `dead_pre_block`).
+    osr_enclosing: bool,
 }
 
 struct OsrState {
@@ -989,6 +993,7 @@ pub(super) fn translate_function(
             entry_unreachable: false,
             unreachable: false,
             end_reachable: false,
+            osr_enclosing: false,
         }],
         fuel_tramp,
         clif_to_t1,
@@ -1205,6 +1210,7 @@ pub(super) fn translate_function_osr(
             entry_unreachable: false,
             unreachable: false,
             end_reachable: false,
+            osr_enclosing: false,
         }],
         fuel_tramp,
         clif_to_t1,
@@ -1760,6 +1766,7 @@ impl<'a> Translator<'a> {
                         entry_unreachable: true,
                         unreachable: true,
                         end_reachable: false,
+                        osr_enclosing: false,
                     });
                 }
                 Instr::Else => {
@@ -1811,6 +1818,7 @@ impl<'a> Translator<'a> {
                     entry_unreachable: false,
                     unreachable: false,
                     end_reachable: false,
+                    osr_enclosing: false,
                 });
             }
             Instr::Loop(bt) => {
@@ -1840,6 +1848,9 @@ impl<'a> Translator<'a> {
                             o.aborted = true;
                         }
                         return;
+                    }
+                    for c in &mut self.ctrls {
+                        c.osr_enclosing = true;
                     }
                     // Capture any live enclosing operand-stack values in SSA
                     // `Variable`s defined on both the dead pre-loop path and
@@ -1920,6 +1931,7 @@ impl<'a> Translator<'a> {
                     entry_unreachable: false,
                     unreachable: false,
                     end_reachable: false,
+                    osr_enclosing: false,
                 });
             }
             Instr::If(bt) => {
@@ -1961,6 +1973,7 @@ impl<'a> Translator<'a> {
                     entry_unreachable: false,
                     unreachable: false,
                     end_reachable: false,
+                    osr_enclosing: false,
                 });
             }
             Instr::Else => {
@@ -1970,6 +1983,7 @@ impl<'a> Translator<'a> {
                 let end_blk = frame.end_block;
                 let else_blk = frame.else_block.take().expect("if else_block");
                 let base = frame.base_height;
+                let osr_enclosing = frame.osr_enclosing;
                 frame.has_else = true;
                 frame.end_reachable = true;
 
@@ -1980,7 +1994,8 @@ impl<'a> Translator<'a> {
                 self.stack.truncate(base);
                 self.builder.switch_to_block(else_blk);
                 self.builder.seal_block(else_blk);
-                if let Some(osr) = self.osr.as_ref()
+                if osr_enclosing
+                    && let Some(osr) = self.osr.as_ref()
                     && osr.wired
                     && !osr.stack_vars.is_empty()
                 {
@@ -2723,7 +2738,8 @@ impl<'a> Translator<'a> {
             let else_blk = frame.else_block.take().expect("if else_block");
             self.builder.switch_to_block(else_blk);
             self.builder.seal_block(else_blk);
-            if let Some(osr) = self.osr.as_ref()
+            if frame.osr_enclosing
+                && let Some(osr) = self.osr.as_ref()
                 && osr.wired
                 && !osr.stack_vars.is_empty()
             {
@@ -2752,7 +2768,8 @@ impl<'a> Translator<'a> {
         if frame.end_reachable {
             self.builder.switch_to_block(frame.end_block);
             let res: Vec<Value> = self.builder.block_params(frame.end_block).to_vec();
-            if let Some(osr) = self.osr.as_ref()
+            if frame.osr_enclosing
+                && let Some(osr) = self.osr.as_ref()
                 && osr.wired
                 && !osr.stack_vars.is_empty()
             {

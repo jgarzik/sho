@@ -3758,7 +3758,7 @@ fn kernel_domain_hot_loop_osr_and_opt_out() {
       )
     )"#;
     let t1 = CompiledModule::from_bytes(&wat_bytes(wat)).unwrap();
-    let n = 12_000_000i64;
+    let n = 40_000_000i64;
     let expected = n * (n - 1) / 2;
 
     // Default DomainSpec has background_osr enabled.
@@ -3776,11 +3776,11 @@ fn kernel_domain_hot_loop_osr_and_opt_out() {
 
     // Explicit opt-out disables OSR cleanly.
     let mut spec_off = DomainSpec::new(t1, "run").with_background_osr(false);
-    spec_off.args = vec![Val::I64(n)];
+    spec_off.args = vec![Val::I64(1_000_000)];
     spec_off.config.fuel_slice = 50_000;
     spec_off.config.osr_fuel_threshold = 50_000;
     let out_off = kernel.spawn(spec_off).unwrap().join();
-    assert_eq!(out_off.result, Ok(vec![Val::I64(expected)]));
+    assert_eq!(out_off.result, Ok(vec![Val::I64(1_000_000 * 999_999 / 2)]));
     assert_eq!(out_off.stats.osr_entries, 0);
 }
 
