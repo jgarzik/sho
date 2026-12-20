@@ -115,6 +115,7 @@ pub(crate) struct WorkerSpawnCtx {
     /// Process-wide active worker counter shared across the entire worker tree.
     pub(crate) active_workers: Arc<AtomicUsize>,
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
+    pub(crate) no_osr: bool,
 }
 
 impl HostServiceBroker {

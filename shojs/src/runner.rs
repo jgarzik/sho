@@ -33,6 +33,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) conditions: &'a [String],
     pub(crate) preloads: &'a [String],
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
+    pub(crate) no_osr: bool,
 }
 
 /// Parameters for launching a child `node:worker_threads` guest domain.
@@ -135,6 +136,7 @@ struct NodeDomainConfig<'a> {
     active_workers: Arc<AtomicUsize>,
     worker_parent_channels: Option<(ChannelEndpoint, ChannelEndpoint)>,
     code_cache: Option<Arc<dyn shoken::CodeCache>>,
+    no_osr: bool,
 }
 
 enum BootOutcome {
@@ -228,6 +230,7 @@ impl NodeDomain {
             conditions: cfg.conditions,
             active_workers: cfg.active_workers,
             code_cache: cfg.code_cache.clone(),
+            no_osr: cfg.no_osr,
         };
         let broker = HostServiceBroker::new(
             Instant::now(),
@@ -264,7 +267,8 @@ impl NodeDomain {
         }
         spec.config = InstanceConfig {
             fuel_budget: cfg.fuel,
-            ..InstanceConfig::default()
+            background_osr: !cfg.no_osr,
+            ..spec.config
         };
 
         let domain = match cfg.kernel.spawn(spec) {
@@ -646,6 +650,7 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         active_workers: Arc::clone(&ctx.active_workers),
         worker_parent_channels: Some((from_parent_rx, from_worker_tx)),
         code_cache: ctx.code_cache.clone(),
+        no_osr: ctx.no_osr,
     })
     .map_err(|e| e.to_string())?;
 
@@ -891,6 +896,7 @@ pub(crate) fn run_js_script(
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
         code_cache: opts.code_cache,
+        no_osr: opts.no_osr,
     })?;
 
     let entry_str = entry_path.map(|p| p.to_string_lossy().into_owned());
@@ -1289,6 +1295,7 @@ pub(crate) fn run_js_module(
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
         code_cache: opts.code_cache,
+        no_osr: opts.no_osr,
     })?;
 
     match domain.boot(
@@ -1388,6 +1395,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
         code_cache: opts.code_cache,
+        no_osr: opts.no_osr,
     })?;
 
     match domain.boot(opts.conditions, opts.preloads, None, "repl", false)? {

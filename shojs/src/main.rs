@@ -56,6 +56,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             conditions: &cli.conditions,
             preloads: &cli.require,
             code_cache,
+            no_osr: cli.no_osr,
         };
         let modules = builtins.resolve_js_modules()?;
         if cli.input_type == Some(InputType::Module) {
@@ -80,6 +81,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 conditions: &cli.conditions,
                 preloads: &cli.require,
                 code_cache,
+                no_osr: cli.no_osr,
             };
             return run_bytes(
                 &builtins,
@@ -102,6 +104,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             conditions: &cli.conditions,
             preloads: &cli.require,
             code_cache,
+            no_osr: cli.no_osr,
         };
         return run_bytes(
             &builtins,
@@ -127,6 +130,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             conditions: &cli.conditions,
             preloads: &cli.require,
             code_cache,
+            no_osr: cli.no_osr,
         };
         return run_bytes(
             &builtins,
@@ -152,6 +156,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         conditions: &cli.conditions,
         preloads: &cli.require,
         code_cache,
+        no_osr: cli.no_osr,
     };
     run_repl(modules, opts)
 }
@@ -540,6 +545,7 @@ mod tests {
                 conditions: &[],
                 preloads: &[],
                 code_cache: None,
+                no_osr: false,
             },
         )
         .expect("repl exited cleanly");
@@ -575,6 +581,7 @@ mod tests {
                 conditions: &[],
                 preloads: &[],
                 code_cache: None,
+                no_osr: false,
             },
         )
         .expect("repl worker_threads exited cleanly");
@@ -619,6 +626,7 @@ mod tests {
                 conditions: &[],
                 preloads: &[],
                 code_cache: None,
+                no_osr: false,
             },
         )
         .expect("run wasm");

@@ -1814,7 +1814,7 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
     caller.consume_fuel(fuel_units)?;
 
     if !mailbox.try_reserve_slot() {
-        return Ok(GuestCqe::ok(sqe.user_data, 0));
+        return Ok(GuestCqe::ok(sqe.user_data, 3));
     }
 
     {
@@ -1891,7 +1891,7 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
         {
             entry.opt_state = DynamicOptState::Unoptimized;
         }
-        return Ok(GuestCqe::ok(sqe.user_data, 0));
+        return Ok(GuestCqe::ok(sqe.user_data, 3));
     }
 
     if debug_tierup() {
