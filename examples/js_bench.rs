@@ -43,7 +43,7 @@ struct JsCase {
 }
 
 const JS_CASES: &[JsCase] = &[
-    // --- A. Continuity core (exact 8 cases tracked in doc/perf-ideas.md) ---
+    // --- A. Continuity core (8 baseline cases tracked in doc/benchmark.md) ---
     JsCase {
         name: "cold_expr_1_plus_2",
         category: "startup",

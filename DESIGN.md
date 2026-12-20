@@ -54,7 +54,7 @@ Four deliverables share one native engine and one guest completion-ring ABI:
    |  +-------------------------------------------------------+  |
    |                             |                               |
    |        Sole persistent guest ABI: `sho.ring_enter`          |
-   |   (OP_LOG, OP_IPC_*, OP_TIMEOUT/CANCEL, OP_MODULE_*, CTL)   |
+   |   (LOG, IPC, TIMEOUT, MODULE/WASM_CTL, FS, NET, DNS, PROC)  |
    |                             |                               |
    |  +-------------------------------------------------------+  |
    |  | shoken kernel (pure-Rust >= x86-64-v3)                 |  |
@@ -137,17 +137,21 @@ baseline emitter with no interpreter:
   JIT frames along the saved `rbp` chain, stopping cleanly at `enter_jit` so
   WASM-to-host-to-WASM exceptions propagate through Rust without skipping
   `Drop` glue.
-- **Unified `Module` backing (T1 JIT, Cranelift optimizing AOT/T2, static ELF).**
-  `Module` (`Arc<Module>`) wraps either a runtime-compiled W^X `CodeArena::Mmap`
-  (`Engine::compile` for fast baseline T1 or `Engine::compile_optimized` for
-  Cranelift `opt_level=speed` `x86-64-v3` `CallConv::Tail`) or a zero-cold-start
-  `CodeArena::Static` emitted by `shoken::aot::emit_builtin` (Cranelift-optimized
-  for eligible modules) and loaded with `shoken::include_builtin!`. Build-time
-  AOT places PIC code in ELF `.text.shoken_builtin_<name>`, linker-relocated
-  `func_ptrs` in `.data.rel.ro`, and pre-sorted exports, `TrapSite` tables
-  (`SIGILL`/`SIGFPE`), `clif_deltas`, folded constants, and passive segment blobs
-  in `.rodata` (`Cow::Borrowed` at instantiation, verified against
-  `AOT_ABI_VERSION`). Cranelift modules meter fuel on loop backedges and non-leaf
+- **Unified `Module` backing (T1 JIT, Cranelift AOT/T2, static ELF, cache).**
+  `Module` (`Arc<Module>`) wraps an opaque W^X `CodeArena` backed either by
+  runtime-compiled machine code (`Engine::compile` for fast baseline T1 or
+  `Engine::compile_optimized` for Cranelift `opt_level=speed` `x86-64-v3`
+  `CallConv::Tail`) published into a strict single-mapping 2 MiB `WxArenaPool`
+  slab (falling back to dedicated `mmap` for oversized payloads), or by
+  zero-cold-start static ELF `.text` emitted by `shoken::aot::emit_builtin`
+  and loaded with `shoken::include_builtin!`. Build-time AOT places PIC code in
+  ELF `.text.shoken_builtin_<name>`, linker-relocated `func_ptrs` in
+  `.data.rel.ro`, and pre-sorted exports, `TrapSite` tables (`SIGILL`/`SIGFPE`),
+  `clif_deltas`, folded constants, and passive segment blobs in `.rodata`
+  (`Cow::Borrowed` at instantiation, verified against `AOT_ABI_VERSION`).
+  `shoken::cache::CodeCache` defines a fail-open binary codec and composite key
+  for persisting Cranelift artifacts across runs without adding crypto crates
+  to `shoken`. Cranelift modules meter fuel on loop backedges and non-leaf
   prologues via a `PreserveAll` refill stub and interoperate seamlessly with T1
   via tiny adapter thunks plus zero-thunk `clif_delta` / `clif_entry_ptr` fast
   paths.
@@ -295,21 +299,24 @@ slots permanently and rejecting handles with bit 31 set).
 Workspace layout avoids hyper-splitting while isolating guest components:
 
 - `shoken` (root library crate): curated top-level WasmKit embedding facade,
-  `shoken::aot`, `binary`, `types`, and `validate`; low-level engine and kernel
-  modules remain `pub(crate)`.
+  `shoken::aot`, `binary`, `cache`, `types`, and `validate`; low-level engine
+  and kernel modules remain `pub(crate)`.
 - `shojs`: Node-compatible CLI (`shojs [OPTIONS] [ENTRY] [ARGS]...`)
   depending on `shoken` plus audited pure-Rust crypto/TLS/zlib crates (zero
   C/`*-sys` on Linux x86-64). Compiles `wasm/unicode`, `wasm/regexp`,
-  `wasm/js`, and all 13 lazy Node/Web JS runtime bundles into Cranelift-optimized
+  `wasm/js`, and lazy Node/Web JS runtime bundles into Cranelift-optimized
   ELF `.text`/`.rodata` at build time (attached via
   `DomainSpec::with_lazy_precompiled_module` and loaded on demand over
-  `WASM_CTL_LOAD_PRECOMPILED`), runs a pure-Rust `HostServiceBroker`
-  (`shojs/src/service.rs`) with an in-repo `rustls` `CryptoProvider`
-  (`shojs/src/tls_provider.rs`, `rsa 0.10`) over bounded IPC for TLS 1.2/1.3,
-  RustCrypto, `flate2`, OS metadata, and `node:worker_threads` SMP domains,
-  launches all script/module/REPL/worker domains through a unified RAII
-  `NodeDomain` (`shojs/src/runner.rs`), and maps
-  `--deny-*`/`--allow-*`/`--env-file`/`--fuel` flags onto `shoken`'s
+  `WASM_CTL_LOAD_PRECOMPILED`), implements `shoken::cache::CodeCache` with an
+  HMAC-SHA256 authenticated disk cache (`shojs/src/code_cache.rs`, using
+  `dir_fd` `*at` syscalls and disabled automatically when sandbox FS grants
+  overlap the cache directory), runs a pure-Rust `HostServiceBroker`
+  (`shojs/src/service/`) with an in-repo `rustls` `CryptoProvider`
+  (`shojs/src/tls_provider.rs`) over bounded IPC for TLS 1.2/1.3, RustCrypto,
+  `flate2`, OS metadata, and `node:worker_threads` SMP domains, launches all
+  script/module/REPL/worker domains through a unified RAII `NodeDomain`
+  (`shojs/src/runner.rs`), and maps `--deny-*`/`--allow-*`/`--env-file`/
+  `--fuel`/`--no-code-cache`/`--code-cache-dir` flags onto `shoken`'s
   default-deny `CapTable` (`shojs/src/sandbox.rs`). Supports CommonJS
   (`require`, `package.json` `exports`/`imports`/`main`/`type`,
   `node_modules`), ESM (`node:*`, `.json`, `.wasm`, CJS interop),
@@ -350,17 +357,18 @@ Workspace layout avoids hyper-splitting while isolating guest components:
     computed-style caching directly against read-only `"dom"` queries.
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
   (`cdylib` + `rlib`) with zero external `wasm32` dependencies:
-  - **Value model and GC:** 64-bit NaN-boxed `JsValue` ABI (IEEE-754 `f64`,
-    50-bit `Int50`, WTF-16 strings, arbitrary-precision `BigInt`), five dense
-    typed GC arenas (`objects` at 128B stride, `strings` at 32B stride, `envs`
-    at 64B stride, `bigints`, `accessors`) with stable linear-memory base
-    pointers in `Runtime`'s `#[repr(C)]` header, cold-boxed `ObjectKind`/
-    `JsFunction` payloads, 4-slot inline `PropSlots` with heap spillover,
-    hidden-class shapes and dictionary-mode (`DictProps`) fallback for large or
-    mutated objects, a fixed linear-memory shadow root stack managed via RAII
-    `ShadowScope` / `GcInhibitGuard`, and an iterative mark-sweep GC with
-    ephemeron `WeakMap`/`WeakSet` collection, `WeakRef`/`FinalizationRegistry`,
-    and byte-budget triggers.
+  - **Value model, allocator, and GC:** 64-bit NaN-boxed `JsValue` ABI
+    (IEEE-754 `f64`, 50-bit `Int50`, WTF-16 strings, arbitrary-precision
+    `BigInt`), dense typed GC arenas (`objects`, `strings`, `envs`, `bigints`,
+    `accessors`) with stable linear-memory base pointers in `Runtime`'s
+    `#[repr(C)]` header, cold-boxed `ObjectKind`/`JsFunction` payloads,
+    inline `PropSlots` with heap spillover, O(1) hashed hidden-class shapes
+    and dictionary-mode (`DictProps`) fallback for large or mutated objects,
+    dense unboxed `i32`/`f64` array storage, a single-threaded small-object
+    slab allocator (`SmallSlabAlloc`) on `wasm32`, a fixed linear-memory
+    shadow root stack managed via RAII `ShadowScope` / `GcInhibitGuard`, and
+    an iterative mark-sweep GC with ephemeron `WeakMap`/`WeakSet` collection,
+    `WeakRef`/`FinalizationRegistry`, and byte-budget triggers.
   - **Host extension interface (`wasm/js/src/ext.rs`) and opt-in Node host
     (`wasm/js/src/node/`):** exposes domain-agnostic opaque host objects
     (`HostClassId` + `u64` payload), host functions and constructors, dynamic
@@ -374,19 +382,23 @@ Workspace layout avoids hyper-splitting while isolating guest components:
     embedders.
   - **Compilation and async runtime:** compiles scripts, ES modules (live
     bindings, cycles, dynamic `import()`), direct `eval`, ES6
-    `NamedEvaluation`, state-machine generators, and `async`/`await` + async
-    iteration into dynamic WebAssembly modules over `sho.ring_enter` using WASM
-    SSA register locals (with static unboxed `i64`/`f64` inference), inline
-    monomorphic and shared 4-way polymorphic/prototype/getter property ICs,
-    inline dense array, `Math`, and string fast paths, fast register-ABI entry
-    points (`(rt, env, this, a0..a_{k-1}) -> i64`) with direct static calls and
-    lazy `ShadowStack` frames, and automatic Tier-1 -> Cranelift Tier-2
-    promotion (`WASM_CTL_OPTIMIZE_MODULE`) for hot scripts, alongside `Promise`
-    microtasks, `OP_TIMEOUT` timers, `ShadowRealm` isolation, and the
-    `WebAssembly` JS API (full `importObject` linking with re-entrant JS
-    callbacks, host-backed shared `Memory`/`Table`/`Global`, synthesized
-    `funcref` wrappers, GC-reclaimed `externref` handles, multi-value returns,
-    and catchable traps over `OP_MODULE_CALL` and `OP_WASM_CTL`).
+    `NamedEvaluation`, pooled state-machine generators, and `async`/`await` +
+    async iteration into dynamic WebAssembly modules over `sho.ring_enter`
+    using WASM SSA register locals (with static unboxed `i64`/`f64` inference
+    and compile-time constant folding), loop-invariant property shape/slot-
+    pointer CSE, direct global lexical cells, inline monomorphic and shared
+    4-way polymorphic/prototype/getter property ICs, inline dense array,
+    `Map`/`Set`, `Promise.then`, `Math`, and string fast paths, zero-copy
+    HTTP header parsing, fast register-ABI entry points
+    (`(rt, env, this, a0..a_{k-1}) -> i64`) with direct static calls and lazy
+    `ShadowStack` frames, and automatic Tier-1 -> Cranelift Tier-2 promotion
+    (`WASM_CTL_OPTIMIZE_MODULE`) for hot scripts, alongside pooled direct
+    `Promise` reactions/microtasks, `OP_TIMEOUT` timers, `ShadowRealm`
+    isolation, and the `WebAssembly` JS API (full `importObject` linking with
+    re-entrant JS callbacks, host-backed shared `Memory`/`Table`/`Global`,
+    synthesized `funcref` wrappers, GC-reclaimed `externref` handles,
+    multi-value returns, and catchable traps over `OP_MODULE_CALL` and
+    `OP_WASM_CTL`).
   - **Standard library and explicit boundaries:** implements ES2025 standard
     ECMAScript built-ins (classes with public/private fields, private
     methods/accessors, `#x in obj`, and `static` blocks; `Proxy`/`Reflect` MOP;

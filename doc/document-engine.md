@@ -45,9 +45,9 @@ buffers (never raw pointers across linear memories):
 
 ## DOM guest (`wasm/dom`)
 
-Positive `i64` node handles pack a 32-bit generation counter above a dense
-32-bit slot index (`0` means absent). Detached subtrees stay live until freed
-with `dom_free`. Element names and attributes share a reference-counted
+Positive `i64` node handles pack a 31-bit non-zero generation counter above a
+dense 32-bit slot index (`0` means absent). Detached subtrees stay live until
+freed with `dom_free`. Element names and attributes share a reference-counted
 `StringPool` that reclaims dead keys immediately on mutation or free.
 
 - **Staging slots:** Slot `0` carries tag names, character data, attribute

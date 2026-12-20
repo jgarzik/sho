@@ -10,6 +10,9 @@ identical raw `.wasm` kernels.
 `tools/bench-js` pins runs to the highest-frequency P-core (`taskset -c`),
 alternates engine order across rounds to cancel thermal and frequency drift,
 and verifies byte-exact output equality on every case before recording timings.
+Optimization work follows an A/B loop: state a concrete bottleneck, measure
+before and after, and keep only changes that win without relaxing correctness,
+W^X, or SFI isolation.
 
 Four matched comparison modes separate startup, compilation, WASM JIT, and JS
 runtime overhead:
@@ -80,8 +83,7 @@ Captured on an idle Intel Core Ultra 9 285K (pinned to P-core `cpu2`,
   `macro_sieve_50k` to `0.48x` of V8 (`1.78x` faster than V8 on warm eval),
   `string_concat_slice_20k` to `0.41x` of V8, `promise_microtask_5k` to `0.37x`
   of V8, and `object_shapes_100k`/`map_set_churn_20k`/`array_map_filter_20k` to
-  `0.30x`–`0.32x` of V8 (overall 17-case steady geomean `0.18x`, up from
-  `0.06x`).
+  `0.30x`–`0.32x` of V8 (overall 17-case steady geomean `0.18x`).
 - **Layer-A raw WASM:** Tight loop and memory kernels run at `0.82x`–`0.84x` of
   V8 TurboFan while keeping exact fuel metering and zero-branch guard-page SFI.
 
@@ -152,4 +154,4 @@ warmed steady-state timings excluding process startup, `shojs` release vs
 | `wasm_call_indirect_100k` | 0.476 ms | 0.020 ms | 0.04x | 1,215 B |
 
 Open optimization hypotheses targeting the remaining steady-state gap live in
-[perf-ideas.md](perf-ideas.md).
+[roadmap.md](roadmap.md).
