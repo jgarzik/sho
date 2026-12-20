@@ -1,4 +1,6 @@
 use super::*;
+use crate::compile::debug_tierup;
+use crate::cranelift::{can_compile_with_cranelift, run_on_compiler_stack, submit_bg_compile};
 
 pub(super) fn handle_guest_module_compile(
     caller: &mut HostCaller<'_>,
@@ -543,6 +545,9 @@ pub(super) fn handle_guest_wasm_ctl(
         }
         WASM_CTL_INSTANTIATE => handle_guest_wasm_ctl_instantiate(caller, dynamic_code, sqe),
         WASM_CTL_OPTIMIZE_MODULE => handle_guest_wasm_ctl_optimize(caller, dynamic_code, sqe),
+        WASM_CTL_OPTIMIZE_MODULE_ASYNC => {
+            handle_guest_wasm_ctl_optimize_async(caller, dynamic_code, sqe)
+        }
         WASM_CTL_LOAD_PRECOMPILED => {
             handle_guest_wasm_ctl_load_precompiled(caller, dynamic_code, sqe)
         }
@@ -1633,64 +1638,147 @@ pub(super) fn handle_guest_module_call(
     })
 }
 
-/// Runs a Cranelift compilation pass off the bounded guest `FiberStack` on a
-/// lazy reusable 8 MiB OS worker thread so deep ISLE lowering frames never hit
-/// the fiber stack guard page and repeated Tier-2 compiles avoid per-compile
-/// OS thread creation overhead.
-fn run_on_compiler_stack<T, F>(f: F) -> Result<T, CompileError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, CompileError> + Send + 'static,
-{
-    type Job = Box<dyn FnOnce() + Send + 'static>;
-    static WORKER: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> =
-        std::sync::OnceLock::new();
-    let tx_lock = WORKER
-        .get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Job>();
-            std::thread::Builder::new()
-                .name("sho-cranelift".to_owned())
-                .stack_size(8 * 1024 * 1024)
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+fn install_bg_tierup_results(
+    dynamic_code: &Mutex<DomainDynamicCodeState>,
+    mut upgrade: impl FnMut(crate::runtime::InstanceId, Arc<CompiledModule>) -> Result<(), LinkError>,
+) {
+    let mailbox = Arc::clone(&lock_unpoisoned(dynamic_code).bg_mailbox);
+    let results = mailbox.take_ready();
+    for res in results {
+        let mod_id = res.mod_id;
+        match res.outcome {
+            BgTierUpOutcome::Ineligible => {
+                let mut dc = lock_unpoisoned(dynamic_code);
+                if let Some(entry) = dc.modules.get_mut(&mod_id)
+                    && entry.opt_state == DynamicOptState::Optimizing
+                {
+                    entry.opt_state = DynamicOptState::Ineligible;
+                }
+            }
+            BgTierUpOutcome::Failed => {
+                let mut dc = lock_unpoisoned(dynamic_code);
+                if let Some(entry) = dc.modules.get_mut(&mod_id)
+                    && entry.opt_state == DynamicOptState::Optimizing
+                {
+                    entry.opt_state = DynamicOptState::Unoptimized;
+                }
+            }
+            BgTierUpOutcome::Compiled {
+                module: opt_compiled,
+                elapsed_ns,
+                x64_code_bytes,
+                mapped_bytes,
+            } => {
+                let instances = {
+                    let mut dc = lock_unpoisoned(dynamic_code);
+                    if dc
+                        .total_code_bytes
+                        .checked_add(mapped_bytes)
+                        .is_none_or(|n| n > dc.max_code_bytes)
+                    {
+                        if let Some(entry) = dc.modules.get_mut(&mod_id)
+                            && entry.opt_state == DynamicOptState::Optimizing
+                        {
+                            entry.opt_state = DynamicOptState::Unoptimized;
+                        }
+                        continue;
                     }
-                })
-                .ok()?;
-            Some(Mutex::new(tx))
-        })
-        .as_ref()
-        .ok_or(CompileError::LimitExceeded("cranelift helper thread"))?;
+                    let Some(entry) = dc.modules.get(&mod_id) else {
+                        continue;
+                    };
+                    if entry.opt_state != DynamicOptState::Optimizing {
+                        continue;
+                    }
+                    entry.instances.clone()
+                };
 
-    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-    let job: Job = Box::new(move || {
-        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-            Ok(r) => r,
-            Err(_) => Err(CompileError::LimitExceeded("cranelift compiler panicked")),
-        };
-        let _ = reply_tx.send(res);
-    });
-    lock_unpoisoned(tx_lock)
-        .send(job)
-        .map_err(|_| CompileError::LimitExceeded("cranelift helper thread"))?;
-    reply_rx
-        .recv()
-        .map_err(|_| CompileError::LimitExceeded("cranelift compiler panicked"))?
+                let mut failed = false;
+                for inst_id in instances {
+                    if upgrade(inst_id, Arc::clone(&opt_compiled)).is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
+                    let mut dc = lock_unpoisoned(dynamic_code);
+                    if let Some(entry) = dc.modules.get_mut(&mod_id)
+                        && entry.opt_state == DynamicOptState::Optimizing
+                    {
+                        entry.opt_state = DynamicOptState::Unoptimized;
+                    }
+                    continue;
+                }
+
+                let mut dc = lock_unpoisoned(dynamic_code);
+                if dc
+                    .total_code_bytes
+                    .checked_add(mapped_bytes)
+                    .is_none_or(|n| n > dc.max_code_bytes)
+                {
+                    if let Some(entry) = dc.modules.get_mut(&mod_id)
+                        && entry.opt_state == DynamicOptState::Optimizing
+                    {
+                        entry.opt_state = DynamicOptState::Unoptimized;
+                    }
+                    continue;
+                }
+                let Some(entry) = dc.modules.get_mut(&mod_id) else {
+                    continue;
+                };
+                if entry.opt_state != DynamicOptState::Optimizing {
+                    continue;
+                }
+                entry.compiled = opt_compiled;
+                entry.opt_state = DynamicOptState::Optimized;
+                dc.total_code_bytes += mapped_bytes;
+                dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
+                dc.compile_ns = dc.compile_ns.saturating_add(elapsed_ns);
+                dc.bg_compiles = dc.bg_compiles.saturating_add(1);
+                if debug_tierup() {
+                    eprintln!(
+                        "shoken[tierup]: installed bg Tier-2 mod_id={mod_id} x64={x64_code_bytes}B time={:.2}ms",
+                        elapsed_ns as f64 / 1e6
+                    );
+                }
+            }
+        }
+    }
 }
 
-pub(super) fn handle_guest_wasm_ctl_optimize(
+pub(super) fn drain_bg_tierup_on_store(
+    store: &mut crate::runtime::Store,
+    dynamic_code: &Mutex<DomainDynamicCodeState>,
+) {
+    install_bg_tierup_results(dynamic_code, |inst_id, m| {
+        store.upgrade_instance_code(inst_id, m)
+    });
+}
+
+pub(super) fn drain_bg_tierup_with_caller(
+    caller: &mut HostCaller<'_>,
+    dynamic_code: &Mutex<DomainDynamicCodeState>,
+) {
+    install_bg_tierup_results(dynamic_code, |inst_id, m| {
+        caller.upgrade_instance_code(inst_id, m)
+    });
+}
+
+pub(super) fn handle_guest_wasm_ctl_optimize_async(
     caller: &mut HostCaller<'_>,
     dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
+    drain_bg_tierup_with_caller(caller, dynamic_code);
+
     let mod_id = sqe.handle;
-    let (compiled, max_module_bytes, remaining_code_bytes, code_cache, wasm_hash) = {
+    let (compiled, max_module_bytes, remaining_code_bytes, code_cache, wasm_hash, mailbox) = {
         let dc = lock_unpoisoned(dynamic_code);
         let Some(entry) = dc.modules.get(&mod_id) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         };
         match entry.opt_state {
             DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
+            DynamicOptState::Optimizing => return Ok(GuestCqe::ok(sqe.user_data, 2)),
             DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
             DynamicOptState::Unoptimized => {}
         }
@@ -1704,7 +1792,152 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
             rem,
             dc.code_cache.clone(),
             entry.wasm_hash,
+            Arc::clone(&dc.bg_mailbox),
         )
+    };
+
+    let Some(validated) = compiled.validated().cloned() else {
+        return Ok(GuestCqe::ok(sqe.user_data, 0));
+    };
+    if !can_compile_with_cranelift(&validated) {
+        if let Some(entry) = lock_unpoisoned(dynamic_code).modules.get_mut(&mod_id)
+            && entry.opt_state == DynamicOptState::Unoptimized
+        {
+            entry.opt_state = DynamicOptState::Ineligible;
+        }
+        return Ok(GuestCqe::ok(sqe.user_data, 0));
+    }
+
+    let fuel_units = (validated.module().codes.len() as u64)
+        .max(1)
+        .saturating_mul(8);
+    caller.consume_fuel(fuel_units)?;
+
+    if !mailbox.try_reserve_slot() {
+        return Ok(GuestCqe::ok(sqe.user_data, 0));
+    }
+
+    {
+        let mut dc = lock_unpoisoned(dynamic_code);
+        let Some(entry) = dc.modules.get_mut(&mod_id) else {
+            mailbox.cancel_slot();
+            return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
+        };
+        match entry.opt_state {
+            DynamicOptState::Optimized => {
+                mailbox.cancel_slot();
+                return Ok(GuestCqe::ok(sqe.user_data, 1));
+            }
+            DynamicOptState::Optimizing => {
+                mailbox.cancel_slot();
+                return Ok(GuestCqe::ok(sqe.user_data, 2));
+            }
+            DynamicOptState::Ineligible => {
+                mailbox.cancel_slot();
+                return Ok(GuestCqe::ok(sqe.user_data, 0));
+            }
+            DynamicOptState::Unoptimized => {
+                entry.opt_state = DynamicOptState::Optimizing;
+            }
+        }
+    }
+
+    let compile_cfg = CompileConfig {
+        decode: DecodeConfig {
+            max_module_bytes,
+            ..DecodeConfig::default()
+        },
+        max_code_bytes: remaining_code_bytes,
+        ..CompileConfig::default()
+    };
+    let mailbox_for_worker = Arc::clone(&mailbox);
+    let submitted = submit_bg_compile(move || {
+        if mailbox_for_worker.cancelled.load(Ordering::Acquire) {
+            mailbox_for_worker.cancel_slot();
+            return;
+        }
+        let t0 = Instant::now();
+        let outcome = match CompiledModule::compile_cranelift_only_with_cache(
+            validated,
+            compile_cfg,
+            code_cache.as_deref(),
+            wasm_hash,
+        ) {
+            Ok(Some(m)) => {
+                let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let x64_code_bytes = m.code_len() as u64;
+                let arena = m.arena();
+                let mapped_bytes = arena
+                    .end()
+                    .saturating_sub(arena.base() as usize)
+                    .max(DYNAMIC_CODE_PAGE_BYTES);
+                BgTierUpOutcome::Compiled {
+                    module: m,
+                    elapsed_ns,
+                    x64_code_bytes,
+                    mapped_bytes,
+                }
+            }
+            Ok(None) => BgTierUpOutcome::Ineligible,
+            Err(_) => BgTierUpOutcome::Failed,
+        };
+        mailbox_for_worker.push_result(BgTierUpResult { mod_id, outcome });
+    });
+
+    if !submitted {
+        mailbox.cancel_slot();
+        if let Some(entry) = lock_unpoisoned(dynamic_code).modules.get_mut(&mod_id)
+            && entry.opt_state == DynamicOptState::Optimizing
+        {
+            entry.opt_state = DynamicOptState::Unoptimized;
+        }
+        return Ok(GuestCqe::ok(sqe.user_data, 0));
+    }
+
+    if debug_tierup() {
+        eprintln!("shoken[tierup]: queued bg Tier-2 mod_id={mod_id}");
+    }
+    Ok(GuestCqe::ok(sqe.user_data, 2))
+}
+
+pub(super) fn handle_guest_wasm_ctl_optimize(
+    caller: &mut HostCaller<'_>,
+    dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    let mod_id = sqe.handle;
+    let (compiled, max_module_bytes, remaining_code_bytes, code_cache, wasm_hash) = loop {
+        drain_bg_tierup_with_caller(caller, dynamic_code);
+        let wait_mailbox = {
+            let dc = lock_unpoisoned(dynamic_code);
+            let Some(entry) = dc.modules.get(&mod_id) else {
+                return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
+            };
+            match entry.opt_state {
+                DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
+                DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
+                DynamicOptState::Optimizing => Some(Arc::clone(&dc.bg_mailbox)),
+                DynamicOptState::Unoptimized => {
+                    let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
+                    if rem == 0 {
+                        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+                    }
+                    break (
+                        Arc::clone(&entry.compiled),
+                        dc.max_module_bytes,
+                        rem,
+                        dc.code_cache.clone(),
+                        entry.wasm_hash,
+                    );
+                }
+            }
+        };
+        if let Some(mb) = wait_mailbox {
+            if caller.is_cancelled() {
+                return Err(Trap::Cancelled);
+            }
+            mb.wait_for_progress();
+        }
     };
 
     let Some(validated) = compiled.validated().cloned() else {
@@ -1774,7 +2007,7 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
         match entry.opt_state {
             DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
             DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
-            DynamicOptState::Unoptimized => {}
+            DynamicOptState::Optimizing | DynamicOptState::Unoptimized => {}
         }
         entry.instances.clone()
     };

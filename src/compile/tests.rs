@@ -831,10 +831,26 @@ fn build_try_index_nested_identical_and_sibling_spans() {
 
 #[test]
 fn sho_debug_flag_parsing_and_perfmap_formatting() {
-    assert_eq!(parse_debug_flags(""), Ok(DebugFlags { perfmap: false }));
+    assert_eq!(
+        parse_debug_flags(""),
+        Ok(DebugFlags {
+            perfmap: false,
+            tierup: false,
+        })
+    );
     assert_eq!(
         parse_debug_flags(" perfmap , "),
-        Ok(DebugFlags { perfmap: true })
+        Ok(DebugFlags {
+            perfmap: true,
+            tierup: false,
+        })
+    );
+    assert_eq!(
+        parse_debug_flags("tierup,perfmap"),
+        Ok(DebugFlags {
+            perfmap: true,
+            tierup: true,
+        })
     );
     assert!(parse_debug_flags("bogus").is_err());
 

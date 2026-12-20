@@ -3608,6 +3608,141 @@ fn dynamic_module_cranelift_tier_up_and_direct_optimize() {
 }
 
 #[test]
+fn dynamic_module_async_background_tier_up_and_safepoint_install() {
+    let kernel = Kernel::new(1);
+    let child_wasm = wat_bytes(
+        r#"(module
+            (import "env" "add_bias" (func $add_bias (param i32) (result i32)))
+            (func (export "sum_to") (param $n i32) (result i32)
+              (local $i i32)
+              (local $acc i32)
+              (loop $lp
+                (local.set $acc (i32.add (local.get $acc) (local.get $i)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $lp (i32.le_s (local.get $i) (local.get $n)))
+              )
+              (call $add_bias (local.get $acc))
+            )
+        )"#,
+    );
+    let child_hex = child_wasm
+        .iter()
+        .map(|b| format!("\\{b:02x}"))
+        .collect::<String>();
+    let child_len = child_wasm.len();
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (table (export "__indirect_function_table") 1 funcref)
+          (type $sig1 (func (param i32) (result i32)))
+          (data (i32.const 0x600) "{child_hex}")
+          (func (export "add_bias") (param $x i32) (result i32)
+            (i32.add (local.get $x) (i32.const 7))
+          )
+          (func $submit (param $op i32) (param $flags i32) (param $handle i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store16 (i32.const 0x100) (local.get $op))
+            (i32.store16 (i32.const 0x102) (local.get $flags))
+            (i32.store (i32.const 0x104) (local.get $handle))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (result i32)
+            (local $mod_id i32)
+            (local $mod2_id i32)
+            (local $mod3_id i32)
+            (local $slot0 i32)
+            (local $slot2 i32)
+            (local $st i32)
+            (local $aux i32)
+            (local $spins i32)
+
+            ;; 1. Compile + instantiate mod1 as T1, enqueue async background Tier-2.
+            (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const {child_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+            (local.set $mod_id (i32.load (i32.const 0x20c)))
+
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x300) (i32.const 4)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -2))))
+            (local.set $slot0 (i32.load (i32.const 0x300)))
+
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -3))))
+            (local.set $aux (i32.load (i32.const 0x20c)))
+            (if (i32.and (i32.ne (local.get $aux) (i32.const 2)) (i32.ne (local.get $aux) (i32.const 1)))
+              (then (return (i32.const -4))))
+
+            ;; Second async request while in-flight is idempotent (returns aux=2 or 1).
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -5))))
+
+            ;; Run work until background Tier-2 finishes and auto-installs on safepoint.
+            (loop $wait
+              (if (i32.ne (call_indirect (type $sig1) (i32.const 50) (local.get $slot0)) (i32.const 1282))
+                (then (return (i32.const -6))))
+              (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+              (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -7))))
+              (local.set $aux (i32.load (i32.const 0x20c)))
+              (if (i32.ne (local.get $aux) (i32.const 1))
+                (then
+                  (local.set $spins (i32.add (local.get $spins) (i32.const 1)))
+                  (if (i32.gt_u (local.get $spins) (i32.const 50000)) (then (return (i32.const -8))))
+                  (br $wait)
+                )
+              )
+            )
+
+            ;; 2. Enqueue async on mod2, then immediately join via sync WASM_CTL_OPTIMIZE_MODULE.
+            (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const {child_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -9))))
+            (local.set $mod2_id (i32.load (i32.const 0x20c)))
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod2_id) (i32.const 0x304) (i32.const 4)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -10))))
+            (local.set $slot2 (i32.load (i32.const 0x304)))
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod2_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -11))))
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE}) (local.get $mod2_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -12))))
+            (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 1)) (then (return (i32.const -13))))
+            (if (i32.ne (call_indirect (type $sig1) (i32.const 20) (local.get $slot2)) (i32.const 217))
+              (then (return (i32.const -14))))
+
+            ;; 3. Enqueue async on mod3 and immediately unload while in-flight.
+            (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const {child_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -15))))
+            (local.set $mod3_id (i32.load (i32.const 0x20c)))
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod3_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -16))))
+            (local.set $st (call $submit (i32.const {OP_MODULE_UNLOAD}) (i32.const 0) (local.get $mod3_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -17))))
+
+            (i32.const 99)
+          )
+        )"#
+    );
+    let compiled = CompiledModule::from_bytes_optimized_with_config(
+        &wat_bytes(&wat),
+        CompileConfig::default(),
+    )
+    .unwrap();
+    let mut spec = DomainSpec::new(compiled, "run");
+    spec.caps.set_allow_code_load(true);
+    spec.config.fuel_slice = 200;
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(99)]));
+    assert!(
+        out.stats.dynamic_bg_compiles >= 2,
+        "expected >= 2 bg compiles, got {}",
+        out.stats.dynamic_bg_compiles
+    );
+}
+
+#[test]
 fn wasm_ctl_load_precompiled_returns_metadata_and_instantiates_linked_to_caller() {
     let kernel = Kernel::new(1);
     let child_wat = r#"

@@ -471,6 +471,22 @@ unsafe extern "C" fn kernel_fuel_yield_hook(_ctx: *mut VmCtx) {
     let _ = current_fiber_yield(YieldReason::Preempt);
 }
 
+unsafe extern "C" fn kernel_bg_drain_hook(ctx: *mut VmCtx) {
+    let dc = ACTIVE_FIBER.with(|cell| {
+        let borrow = cell.borrow();
+        let active = borrow.as_ref()?;
+        // SAFETY: `exec_ptr` is exclusively owned by this active fiber.
+        Some(Arc::clone(unsafe { &(*active.exec_ptr).dynamic_code }))
+    });
+    let Some(dynamic_code) = dc else {
+        return;
+    };
+    // SAFETY: `rt_fuel_check` invokes this hook only when no `&mut Store` or
+    // `&mut StoreRuntime` alias is live on the call stack.
+    let store = unsafe { &mut *(*(*ctx).store_rt).store };
+    drain_bg_tierup_on_store(store, &dynamic_code);
+}
+
 #[inline(never)]
 pub(super) unsafe fn run_fiber_body(exec_ptr: *mut DomainExec) {
     // SAFETY: Fiber exclusively owns `entry_export`, `args`, `instance`, `outcome`.
@@ -619,8 +635,10 @@ impl Kernel {
         };
         let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
         let cancelled = Arc::new(AtomicBool::new(false));
+        let bg_ready_ptr = lock_unpoisoned(&dynamic_code).bg_mailbox.ready_flag_ptr();
         instance.set_stack_bounds(stack.bounds());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
+        instance.set_bg_drain_hook(bg_ready_ptr, Some(kernel_bg_drain_hook));
         instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
         let trap_frame_ptr = instance.trap_frame_ptr();
 

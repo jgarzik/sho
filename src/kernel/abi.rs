@@ -271,6 +271,14 @@ pub const WASM_CTL_OPTIMIZE_MODULE: u16 = 18;
 /// `aux` (`RING_ENOENT` if absent, `RING_EBUFFER_TOO_SMALL` with exact length
 /// in `aux` if the buffer is too small).
 pub const WASM_CTL_LOAD_PRECOMPILED: u16 = 19;
+/// `OP_WASM_CTL` sub-op: enqueue a non-blocking background Cranelift Tier-2
+/// compilation for an existing dynamic module (`handle = mod_id`).
+///
+/// Returns immediately with `RING_OK` and `aux = 1` if already optimized,
+/// `aux = 2` if queued or already compiling in the background, or `aux = 0` if
+/// ineligible or backpressured. Completed modules install automatically into
+/// live instances at the next domain safepoint (fuel refill or `sho.ring_enter`).
+pub const WASM_CTL_OPTIMIZE_MODULE_ASYNC: u16 = 20;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
@@ -434,6 +442,10 @@ pub struct DomainStats {
     pub dynamic_instantiate_ns: u64,
     /// Cumulative wall-clock nanoseconds spent in `OP_MODULE_UNLOAD`.
     pub dynamic_unload_ns: u64,
+    /// Number of dynamic modules promoted via background Cranelift compilation.
+    pub dynamic_bg_compiles: u64,
+    /// Number of mid-loop On-Stack Replacement (OSR) transitions into Cranelift.
+    pub osr_entries: u64,
 }
 
 /// Final outcome of a completed or trapped domain.
@@ -587,8 +599,118 @@ impl DomainSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DynamicOptState {
     Unoptimized,
+    Optimizing,
     Optimized,
     Ineligible,
+}
+
+/// Maximum concurrent background Tier-2 compilations allowed per domain.
+pub(super) const MAX_DOMAIN_INFLIGHT_BG_COMPILES: usize = 4;
+
+pub(super) enum BgTierUpOutcome {
+    Compiled {
+        module: Arc<CompiledModule>,
+        elapsed_ns: u64,
+        x64_code_bytes: u64,
+        mapped_bytes: usize,
+    },
+    Ineligible,
+    Failed,
+}
+
+pub(super) struct BgTierUpResult {
+    pub(super) mod_id: u32,
+    pub(super) outcome: BgTierUpOutcome,
+}
+
+#[derive(Default)]
+pub(super) struct BgMailboxInner {
+    pub(super) ready: VecDeque<BgTierUpResult>,
+    pub(super) in_flight: usize,
+}
+
+/// Per-domain lock-free-polled completion mailbox for background Cranelift
+/// Tier-2 compilation jobs.
+pub(super) struct BgTierUpMailbox {
+    /// Set to `true` by background worker threads when `ready` is non-empty.
+    pub(super) has_ready: AtomicBool,
+    /// Set to `true` when the owning domain is cancelled or torn down.
+    pub(super) cancelled: AtomicBool,
+    pub(super) inner: Mutex<BgMailboxInner>,
+    /// Signaled whenever any in-flight background job finishes so synchronous
+    /// `WASM_CTL_OPTIMIZE_MODULE` can await an already-in-flight job cleanly.
+    pub(super) done_cv: Condvar,
+}
+
+impl BgTierUpMailbox {
+    pub(super) fn new() -> Self {
+        Self {
+            has_ready: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            inner: Mutex::new(BgMailboxInner::default()),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn ready_flag_ptr(&self) -> *const AtomicBool {
+        &raw const self.has_ready
+    }
+
+    /// Attempts to reserve one per-domain background compile slot.
+    pub(super) fn try_reserve_slot(&self) -> bool {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if guard.in_flight >= MAX_DOMAIN_INFLIGHT_BG_COMPILES {
+            return false;
+        }
+        guard.in_flight += 1;
+        true
+    }
+
+    /// Publishes a completed background compilation result and wakes any
+    /// synchronous waiter on `done_cv`.
+    pub(super) fn push_result(&self, result: BgTierUpResult) {
+        {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            if !self.cancelled.load(Ordering::Acquire) {
+                guard.ready.push_back(result);
+                self.has_ready.store(true, Ordering::Release);
+            }
+        }
+        self.done_cv.notify_all();
+    }
+
+    /// Releases a reserved slot without pushing a result (e.g. cancelled before start).
+    pub(super) fn cancel_slot(&self) {
+        {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+        }
+        self.done_cv.notify_all();
+    }
+
+    /// Drains all currently ready results, resetting `has_ready` atomically
+    /// under the lock so concurrent worker completions are never missed.
+    pub(super) fn take_ready(&self) -> Vec<BgTierUpResult> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let drained: Vec<BgTierUpResult> = guard.ready.drain(..).collect();
+        self.has_ready.store(false, Ordering::Release);
+        drained
+    }
+
+    /// Blocks briefly until `ready` is non-empty, `in_flight == 0`, or the
+    /// domain is cancelled so synchronous waiters remain responsive to cancel.
+    pub(super) fn wait_for_progress(&self) {
+        let guard = lock_unpoisoned(&self.inner);
+        if guard.ready.is_empty() && guard.in_flight > 0 && !self.cancelled.load(Ordering::Acquire)
+        {
+            let _ = self
+                .done_cv
+                .wait_timeout(guard, Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 pub(super) struct DynamicModuleEntry {
@@ -644,7 +766,16 @@ pub(super) struct DomainDynamicCodeState {
     pub(super) compile_ns: u64,
     pub(super) instantiate_ns: u64,
     pub(super) unload_ns: u64,
+    pub(super) bg_compiles: u64,
+    pub(super) bg_mailbox: Arc<BgTierUpMailbox>,
     pub(super) code_cache: Option<Arc<dyn crate::cache::CodeCache>>,
+}
+
+impl Drop for DomainDynamicCodeState {
+    fn drop(&mut self) {
+        self.bg_mailbox.cancelled.store(true, Ordering::Release);
+        self.bg_mailbox.done_cv.notify_all();
+    }
 }
 
 impl DomainDynamicCodeState {
@@ -689,6 +820,8 @@ impl DomainDynamicCodeState {
             compile_ns: 0,
             instantiate_ns: 0,
             unload_ns: 0,
+            bg_compiles: 0,
+            bg_mailbox: Arc::new(BgTierUpMailbox::new()),
             code_cache,
         }
     }
@@ -704,6 +837,8 @@ impl DomainDynamicCodeState {
             dynamic_compile_ns: self.compile_ns,
             dynamic_instantiate_ns: self.instantiate_ns,
             dynamic_unload_ns: self.unload_ns,
+            dynamic_bg_compiles: self.bg_compiles,
+            osr_entries: 0,
         }
     }
 }

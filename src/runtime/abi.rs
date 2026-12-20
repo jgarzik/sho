@@ -533,6 +533,11 @@ pub(crate) struct StoreRuntime {
     pub gc_safepoint_rbp: u64,
     /// Active GC safepoint return PC set by JIT via PIC `lea [rip + after_call]`.
     pub gc_safepoint_pc: u64,
+    /// Optional lock-free flag polled at fuel refills to install completed
+    /// background Tier-2 / OSR compilations without locking on the cold path.
+    pub bg_ready_flag: *const AtomicBool,
+    /// Optional safepoint callback invoked when `bg_ready_flag` is set.
+    pub bg_drain_hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
 }
 
 impl StoreRuntime {

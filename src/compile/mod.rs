@@ -25,6 +25,7 @@ use crate::types::CanonStorageType;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
 use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
 
+pub(crate) use perfmap::debug_tierup;
 use perfmap::emit_perfmap_for_module;
 #[cfg(test)]
 use perfmap::{DebugFlags, format_perfmap_line, parse_debug_flags};

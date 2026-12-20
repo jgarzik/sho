@@ -19,6 +19,8 @@ use super::{CompiledBacking, CompiledModule};
 pub(super) struct DebugFlags {
     /// Write Linux `perf` JIT symbol map entries to `/tmp/perf-<pid>.map`.
     pub(super) perfmap: bool,
+    /// Log background Tier-2 and OSR events to stderr.
+    pub(super) tierup: bool,
 }
 
 pub(super) fn parse_debug_flags(raw: &str) -> Result<DebugFlags, String> {
@@ -26,14 +28,20 @@ pub(super) fn parse_debug_flags(raw: &str) -> Result<DebugFlags, String> {
     for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match token {
             "perfmap" => flags.perfmap = true,
+            "tierup" => flags.tierup = true,
             other => {
                 return Err(format!(
-                    "unknown SHO_DEBUG flag {other:?} (expected: perfmap)"
+                    "unknown SHO_DEBUG flag {other:?} (expected: perfmap, tierup)"
                 ));
             }
         }
     }
     Ok(flags)
+}
+
+#[inline]
+pub(crate) fn debug_tierup() -> bool {
+    debug_flags().tierup
 }
 
 fn debug_flags() -> &'static DebugFlags {

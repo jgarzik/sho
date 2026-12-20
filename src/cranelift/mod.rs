@@ -5,8 +5,11 @@
 //! Tier-2 optimizing JIT compilation while interoperating seamlessly with the
 //! fast baseline T1 emitter and `enter_jit`.
 
+mod bg;
 mod thunks;
 mod translate;
+
+pub(crate) use self::bg::{run_on_compiler_stack, submit_bg_compile};
 
 use std::sync::Arc;
 

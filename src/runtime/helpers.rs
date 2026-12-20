@@ -119,7 +119,14 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
         run_or_trap(ctx, || {
             let grant = refill_fuel_slice(ctx)?;
             let after = grant - 1;
-            (*(*ctx).store_rt).fuel_remaining = after;
+            let rt = (*ctx).store_rt;
+            (*rt).fuel_remaining = after;
+            if !(*rt).bg_ready_flag.is_null()
+                && (*(*rt).bg_ready_flag).load(Ordering::Acquire)
+                && let Some(drain) = (*rt).bg_drain_hook
+            {
+                drain(ctx);
+            }
             Ok(after)
         })
     }

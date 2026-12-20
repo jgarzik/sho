@@ -80,6 +80,8 @@ impl Store {
             funcs_len: 0,
             gc_safepoint_rbp: 0,
             gc_safepoint_pc: 0,
+            bg_ready_flag: ptr::null(),
+            bg_drain_hook: None,
         });
         Self {
             id: next_store_id(),
@@ -1832,6 +1834,17 @@ impl Instance {
     ) {
         self.store.store_rt.fuel_yield_hook = hook;
         self.store.store_rt.yield_user_data = user_data;
+    }
+
+    /// Installs the lock-free background Tier-2 readiness flag and safepoint
+    /// drain callback checked on fuel refills (used by scheduler).
+    pub(crate) fn set_bg_drain_hook(
+        &mut self,
+        ready_flag: *const AtomicBool,
+        hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
+    ) {
+        self.store.store_rt.bg_ready_flag = ready_flag;
+        self.store.store_rt.bg_drain_hook = hook;
     }
 
     /// Returns a raw pointer to this instance's [`TrapFrame`].
