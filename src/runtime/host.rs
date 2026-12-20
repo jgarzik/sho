@@ -277,6 +277,12 @@ impl<'a> HostCaller<'a> {
         self.store.instance_is_optimized(inst)
     }
 
+    /// Returns the currently active [`CompiledModule`] backing `inst`.
+    #[inline]
+    pub(crate) fn instance_compiled(&self, inst: InstanceId) -> Option<Arc<CompiledModule>> {
+        self.store.instance_compiled(inst)
+    }
+
     /// Overwrites dynamically registered table slots back to `NULL_REF` on
     /// `OP_MODULE_UNLOAD` so stale indirect calls trap with `UninitializedElement`.
     pub(crate) fn clear_dynamic_table_slots(

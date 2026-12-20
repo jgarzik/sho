@@ -438,14 +438,16 @@ pub(crate) struct RuntimeHelpers {
 
 /// Two-register (`rax`, `rdx`) SysV return value from `rt_loop_fuel_check`.
 ///
-/// When `did_osr == 0`, `val` holds the refilled `r13` fuel count and T1
-/// resumes the loop body. When `did_osr != 0`, Cranelift OSR executed the rest
-/// of the function to completion and `val` holds the primary return value.
+/// - When `state_ptr == 0`, `val` holds the refilled `r13` fuel count and T1
+///   resumes the loop body.
+/// - When `state_ptr != 0`, `val` holds the Cranelift OSR bridge pointer and
+///   `state_ptr` points to the staged state buffer; the T1 cold stub calls
+///   `val(vmctx, state_ptr)` directly so no Rust frame sits in the JIT `rbp` chain.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoopFuelReturn {
     pub val: u64,
-    pub did_osr: u64,
+    pub state_ptr: u64,
 }
 
 /// Process-global immutable runtime helper table shared by all instances.

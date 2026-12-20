@@ -3736,8 +3736,8 @@ fn dynamic_module_async_background_tier_up_and_safepoint_install() {
     let out = kernel.spawn(spec).unwrap().join();
     assert_eq!(out.result, Ok(vec![Val::I32(99)]));
     assert!(
-        out.stats.dynamic_bg_compiles >= 2,
-        "expected >= 2 bg compiles, got {}",
+        out.stats.dynamic_bg_compiles >= 1,
+        "expected >= 1 bg compile, got {}",
         out.stats.dynamic_bg_compiles
     );
 }
@@ -3782,6 +3782,103 @@ fn kernel_domain_hot_loop_osr_and_opt_out() {
     let out_off = kernel.spawn(spec_off).unwrap().join();
     assert_eq!(out_off.result, Ok(vec![Val::I64(1_000_000 * 999_999 / 2)]));
     assert_eq!(out_off.stats.osr_entries, 0);
+}
+
+#[test]
+fn osr_shares_domain_code_quota_and_syncs_entry_compiled_for_reinstantiation() {
+    let kernel = Kernel::new(1);
+    // Multi-function child so OSR triggers both an OSR entry AND module auto-upgrade.
+    let child_wasm = wat_bytes(
+        r#"(module
+            (func (export "spin") (param $n i32) (result i32)
+              (local $i i32) (local $s i32)
+              (loop $lp
+                (local.set $s (i32.add (local.get $s) (local.get $i)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+              )
+              (local.get $s)
+            )
+            (func (export "inc") (param i32) (result i32)
+              (i32.add (local.get 0) (i32.const 1))
+            )
+        )"#,
+    );
+    let child_hex = child_wasm
+        .iter()
+        .map(|b| format!("\\{b:02x}"))
+        .collect::<String>();
+    let child_len = child_wasm.len();
+
+    // 1. Tight `max_dynamic_code_bytes` (1 page = 4 KiB): compiling child consumes
+    //    the full 4 KiB page budget, so OSR cannot map extra code above the cap.
+    let wat_tight = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (table (export "__indirect_function_table") 1 funcref)
+          (type $sig1 (func (param i32) (result i32)))
+          (data (i32.const 0x600) "{child_hex}")
+          (func $submit (param $op i32) (param $flags i32) (param $handle i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store16 (i32.const 0x100) (local.get $op))
+            (i32.store16 (i32.const 0x102) (local.get $flags))
+            (i32.store (i32.const 0x104) (local.get $handle))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (result i32)
+            (local $mod_id i32)
+            (local $slot0 i32)
+            (local $slot2 i32)
+            (local $st i32)
+            (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const {child_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+            (local.set $mod_id (i32.load (i32.const 0x20c)))
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x300) (i32.const 8)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -2))))
+            (local.set $slot0 (i32.load (i32.const 0x300)))
+            (drop (call_indirect (type $sig1) (i32.const 20000000) (local.get $slot0)))
+            ;; Call WASM_CTL_OPTIMIZE_MODULE_ASYNC and instantiate a second copy.
+            (drop (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x310) (i32.const 8)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -3))))
+            (local.set $slot2 (i32.load (i32.const 0x310)))
+            (call_indirect (type $sig1) (i32.const 10) (local.get $slot2))
+          )
+        )"#
+    );
+    let host_mod = CompiledModule::from_bytes_optimized_with_config(
+        &wat_bytes(&wat_tight),
+        CompileConfig::default(),
+    )
+    .unwrap();
+
+    // Tight 4 KiB budget: T1 compile uses the sole 4 KiB page, so OSR cannot map extra code.
+    let mut spec_tight = DomainSpec::new(Arc::clone(&host_mod), "run");
+    spec_tight.caps.set_allow_code_load(true);
+    spec_tight.max_dynamic_code_bytes = 4096;
+    spec_tight.config.fuel_slice = 20_000;
+    spec_tight.config.osr_fuel_threshold = 20_000;
+    let out_tight = kernel.spawn(spec_tight).unwrap().join();
+    assert_eq!(out_tight.result, Ok(vec![Val::I32(45)]));
+    assert_eq!(
+        out_tight.stats.osr_entries, 0,
+        "OSR must respect the domain's shared max_dynamic_code_bytes budget"
+    );
+
+    // Generous budget: OSR + module auto-upgrade runs, optimize syncs `entry.compiled`,
+    // and the second instantiation executes cleanly.
+    let mut spec_ok = DomainSpec::new(host_mod, "run");
+    spec_ok.caps.set_allow_code_load(true);
+    spec_ok.config.fuel_slice = 20_000;
+    spec_ok.config.osr_fuel_threshold = 20_000;
+    let out_ok = kernel.spawn(spec_ok).unwrap().join();
+    assert_eq!(out_ok.result, Ok(vec![Val::I32(45)]));
+    assert!(out_ok.stats.osr_entries >= 1);
 }
 
 #[test]

@@ -635,11 +635,17 @@ impl Kernel {
         };
         let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let bg_ready_ptr = lock_unpoisoned(&dynamic_code).bg_mailbox.ready_flag_ptr();
+        let (bg_ready_ptr, shared_code_bytes) = {
+            let dc = lock_unpoisoned(&dynamic_code);
+            (
+                dc.bg_mailbox.ready_flag_ptr(),
+                Arc::clone(&dc.total_code_bytes),
+            )
+        };
         instance.set_stack_bounds(stack.bounds());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
         instance.set_bg_drain_hook(bg_ready_ptr, Some(kernel_bg_drain_hook));
-        instance.set_max_osr_code_bytes(spec.max_dynamic_code_bytes);
+        instance.set_shared_code_budget(shared_code_bytes, spec.max_dynamic_code_bytes);
         instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
         let trap_frame_ptr = instance.trap_frame_ptr();
 

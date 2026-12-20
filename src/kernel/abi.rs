@@ -275,9 +275,10 @@ pub const WASM_CTL_LOAD_PRECOMPILED: u16 = 19;
 /// compilation for an existing dynamic module (`handle = mod_id`).
 ///
 /// Returns immediately with `RING_OK` and `aux = 1` if already optimized,
-/// `aux = 2` if queued or already compiling in the background, or `aux = 0` if
-/// ineligible or backpressured. Completed modules install automatically into
-/// live instances at the next domain safepoint (fuel refill or `sho.ring_enter`).
+/// `aux = 2` if queued or already compiling in the background, `aux = 3` if
+/// backpressured (caller may retry later), or `aux = 0` if ineligible.
+/// Completed modules install automatically into live instances at the next
+/// domain safepoint (fuel refill or `sho.ring_enter`).
 pub const WASM_CTL_OPTIMIZE_MODULE_ASYNC: u16 = 20;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
@@ -648,9 +649,6 @@ pub(super) struct BgTierUpMailbox {
     /// Set to `true` when the owning domain is cancelled or torn down.
     pub(super) cancelled: AtomicBool,
     pub(super) inner: Mutex<BgMailboxInner>,
-    /// Signaled whenever any in-flight background job finishes so synchronous
-    /// `WASM_CTL_OPTIMIZE_MODULE` can await an already-in-flight job cleanly.
-    pub(super) done_cv: Condvar,
 }
 
 impl BgTierUpMailbox {
@@ -659,7 +657,6 @@ impl BgTierUpMailbox {
             has_ready: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             inner: Mutex::new(BgMailboxInner::default()),
-            done_cv: Condvar::new(),
         }
     }
 
@@ -678,27 +675,20 @@ impl BgTierUpMailbox {
         true
     }
 
-    /// Publishes a completed background compilation result and wakes any
-    /// synchronous waiter on `done_cv`.
+    /// Publishes a completed background compilation result.
     pub(super) fn push_result(&self, result: BgTierUpResult) {
-        {
-            let mut guard = lock_unpoisoned(&self.inner);
-            guard.in_flight = guard.in_flight.saturating_sub(1);
-            if !self.cancelled.load(Ordering::Acquire) {
-                guard.ready.push_back(result);
-                self.has_ready.store(true, Ordering::Release);
-            }
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        if !self.cancelled.load(Ordering::Acquire) {
+            guard.ready.push_back(result);
+            self.has_ready.store(true, Ordering::Release);
         }
-        self.done_cv.notify_all();
     }
 
     /// Releases a reserved slot without pushing a result (e.g. cancelled before start).
     pub(super) fn cancel_slot(&self) {
-        {
-            let mut guard = lock_unpoisoned(&self.inner);
-            guard.in_flight = guard.in_flight.saturating_sub(1);
-        }
-        self.done_cv.notify_all();
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.in_flight = guard.in_flight.saturating_sub(1);
     }
 
     /// Drains all currently ready results, resetting `has_ready` atomically
@@ -708,19 +698,6 @@ impl BgTierUpMailbox {
         let drained: Vec<BgTierUpResult> = guard.ready.drain(..).collect();
         self.has_ready.store(false, Ordering::Release);
         drained
-    }
-
-    /// Blocks briefly until `ready` is non-empty, `in_flight == 0`, or the
-    /// domain is cancelled so synchronous waiters remain responsive to cancel.
-    pub(super) fn wait_for_progress(&self) {
-        let guard = lock_unpoisoned(&self.inner);
-        if guard.ready.is_empty() && guard.in_flight > 0 && !self.cancelled.load(Ordering::Acquire)
-        {
-            let _ = self
-                .done_cv
-                .wait_timeout(guard, Duration::from_millis(5))
-                .unwrap_or_else(|e| e.into_inner());
-        }
     }
 }
 
@@ -761,7 +738,9 @@ pub(super) struct DomainDynamicCodeState {
     /// re-entrant unloads during dynamic `start` invalidate any in-flight
     /// taken `funcref_slot_cache` snapshot.
     pub(super) unload_epoch: u64,
-    pub(super) total_code_bytes: usize,
+    /// Shared cumulative W^X mapped bytes across dynamic compiles, Tier-2
+    /// upgrades, and store OSR / auto-upgrade arenas.
+    pub(super) total_code_bytes: Arc<AtomicUsize>,
     pub(super) total_instances: usize,
     pub(super) total_instance_bytes: usize,
     pub(super) max_modules: usize,
@@ -785,7 +764,6 @@ pub(super) struct DomainDynamicCodeState {
 impl Drop for DomainDynamicCodeState {
     fn drop(&mut self) {
         self.bg_mailbox.cancelled.store(true, Ordering::Release);
-        self.bg_mailbox.done_cv.notify_all();
     }
 }
 
@@ -815,7 +793,7 @@ impl DomainDynamicCodeState {
             funcref_slot_cache: HashMap::new(),
             slot_owner: HashMap::new(),
             unload_epoch: 0,
-            total_code_bytes: 0,
+            total_code_bytes: Arc::new(AtomicUsize::new(0)),
             total_instances: 0,
             total_instance_bytes: 0,
             max_modules,

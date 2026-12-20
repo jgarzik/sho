@@ -1093,8 +1093,9 @@ impl<'a> FuncCompiler<'a> {
             self.asm.jmp(resume);
         }
         // Cold out-of-line OSR-capable loop fuel stubs (all volatile regs are dead
-        // at `loop_head` after `flush_all`). On `edx != 0`, Cranelift OSR ran the
-        // rest of the function to completion and returned primary result in `rax`.
+        // at `loop_head` after `flush_all`). On `rdx != 0`, `rt_loop_fuel_check`
+        // returned `(rax = osr_bridge_fn, rdx = state_ptr)` so we invoke the OSR
+        // bridge directly from the T1 frame with zero Rust frame in the `rbp` chain.
         let osr_stubs = std::mem::take(&mut self.cold_osr_fuel_stubs);
         if !osr_stubs.is_empty() {
             let osr_tramp = self.osr_fuel_tramp_lbl;
@@ -1107,12 +1108,15 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.mov_rr64(Reg::Rcx, Reg::R14);
                 self.asm.mov_rr64(Reg::R8, Reg::R15);
                 self.asm.call_label(osr_tramp);
-                self.asm.test_rr32(Reg::Rdx, Reg::Rdx);
+                self.asm.test_rr64(Reg::Rdx, Reg::Rdx);
                 self.asm.jcc(Cc::Ne, osr_exit_lbl);
                 self.asm.mov_rr64(FUEL, Reg::Rax);
                 self.asm.jmp(resume);
             }
             self.asm.bind(osr_exit_lbl);
+            self.asm.mov_rr64(Reg::Rdi, VMCTX);
+            self.asm.mov_rr64(Reg::Rsi, Reg::Rdx);
+            self.asm.call_r(Reg::Rax);
             self.asm
                 .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
             self.asm.load64(
@@ -1177,11 +1181,11 @@ impl<'a> FuncCompiler<'a> {
                 } else {
                     self.flush_all();
                     self.asm.bind(loop_head);
-                    let osr_ok = self.emit_osr_loops
-                        && !self
-                            .ctrls
-                            .iter()
-                            .any(|c| c.kind == CtrlKind::Loop && c.base_height > 0);
+                    let base = self.vstack.len() - p;
+                    // Restrict OSR to loops with empty enclosing operand stack (`base == 0`)
+                    // and functions without tail calls so O(1) tail recursion and skipped-loop
+                    // SSA values are always exact.
+                    let osr_ok = self.emit_osr_loops && !self.has_tail_call && base == 0;
                     if osr_ok {
                         debug_assert_eq!(self.slot_bytes(), 8);
                         let site_id = self.osr_sites.len() as u32;
@@ -1203,7 +1207,6 @@ impl<'a> FuncCompiler<'a> {
                     } else {
                         self.emit_fuel_check();
                     }
-                    let base = self.vstack.len() - p;
                     self.set_block_param_gc(base, bt);
                     base
                 };

@@ -1,6 +1,7 @@
 use super::*;
 use crate::compile::debug_tierup;
 use crate::cranelift::{can_compile_with_cranelift, run_on_compiler_stack, submit_bg_compile};
+use crate::runtime::try_reserve_code_bytes;
 
 pub(super) fn handle_guest_module_compile(
     caller: &mut HostCaller<'_>,
@@ -39,7 +40,8 @@ pub(super) fn handle_guest_module_compile(
                 aux: 0,
             });
         }
-        let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
+        let used = dc.total_code_bytes.load(Ordering::Acquire);
+        let rem = dc.max_code_bytes.saturating_sub(used);
         if rem == 0 {
             return Ok(GuestCqe {
                 user_data: sqe.user_data,
@@ -124,12 +126,7 @@ pub(super) fn handle_guest_module_compile(
         .max(DYNAMIC_CODE_PAGE_BYTES);
 
     let mut dc = lock_unpoisoned(dynamic_code);
-    if dc.modules.len() >= dc.max_modules
-        || dc
-            .total_code_bytes
-            .checked_add(mapped_bytes)
-            .is_none_or(|n| n > dc.max_code_bytes)
-    {
+    if dc.modules.len() >= dc.max_modules {
         return Ok(GuestCqe {
             user_data: sqe.user_data,
             status: RING_ELIMIT,
@@ -144,8 +141,14 @@ pub(super) fn handle_guest_module_compile(
             aux: 0,
         });
     };
+    if !try_reserve_code_bytes(&dc.total_code_bytes, dc.max_code_bytes, mapped_bytes) {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        });
+    }
     dc.next_id = next;
-    dc.total_code_bytes += mapped_bytes;
     dc.compile_count = dc.compile_count.saturating_add(1);
     dc.total_wasm_bytes = dc.total_wasm_bytes.saturating_add(byte_len as u64);
     dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
@@ -1673,6 +1676,7 @@ fn install_bg_tierup_results(
                     let mut dc = lock_unpoisoned(dynamic_code);
                     if dc
                         .total_code_bytes
+                        .load(Ordering::Acquire)
                         .checked_add(mapped_bytes)
                         .is_none_or(|n| n > dc.max_code_bytes)
                     {
@@ -1710,27 +1714,22 @@ fn install_bg_tierup_results(
                 }
 
                 let mut dc = lock_unpoisoned(dynamic_code);
-                if dc
-                    .total_code_bytes
-                    .checked_add(mapped_bytes)
-                    .is_none_or(|n| n > dc.max_code_bytes)
-                {
-                    if let Some(entry) = dc.modules.get_mut(&mod_id)
-                        && entry.opt_state == DynamicOptState::Optimizing
-                    {
+                let Some(entry_state) = dc.modules.get(&mod_id).map(|e| e.opt_state) else {
+                    continue;
+                };
+                if entry_state != DynamicOptState::Optimizing {
+                    continue;
+                }
+                if !try_reserve_code_bytes(&dc.total_code_bytes, dc.max_code_bytes, mapped_bytes) {
+                    if let Some(entry) = dc.modules.get_mut(&mod_id) {
                         entry.opt_state = DynamicOptState::Unoptimized;
                     }
                     continue;
                 }
-                let Some(entry) = dc.modules.get_mut(&mod_id) else {
-                    continue;
-                };
-                if entry.opt_state != DynamicOptState::Optimizing {
-                    continue;
+                if let Some(entry) = dc.modules.get_mut(&mod_id) {
+                    entry.compiled = opt_compiled;
+                    entry.opt_state = DynamicOptState::Optimized;
                 }
-                entry.compiled = opt_compiled;
-                entry.opt_state = DynamicOptState::Optimized;
-                dc.total_code_bytes += mapped_bytes;
                 dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
                 dc.compile_ns = dc.compile_ns.saturating_add(elapsed_ns);
                 dc.bg_compiles = dc.bg_compiles.saturating_add(1);
@@ -1782,13 +1781,16 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
             DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
             DynamicOptState::Unoptimized => {
                 // If OSR already auto-upgraded every live instance of `mod_id`
-                // to Cranelift Tier-2, avoid compiling the module a second time.
+                // to Cranelift Tier-2, update `entry.compiled` too so future
+                // instantiations start on Tier-2 without compiling twice.
                 if !entry.instances.is_empty()
                     && entry
                         .instances
                         .iter()
                         .all(|&inst_id| caller.instance_is_optimized(inst_id))
+                    && let Some(opt_mod) = caller.instance_compiled(entry.instances[0])
                 {
+                    entry.compiled = opt_mod;
                     entry.opt_state = DynamicOptState::Optimized;
                     return Ok(GuestCqe::ok(sqe.user_data, 1));
                 }
@@ -1796,7 +1798,8 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
         }
         let compiled = Arc::clone(&entry.compiled);
         let wasm_hash = entry.wasm_hash;
-        let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
+        let used = dc.total_code_bytes.load(Ordering::Acquire);
+        let rem = dc.max_code_bytes.saturating_sub(used);
         if rem == 0 {
             return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
@@ -1810,10 +1813,10 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
         )
     };
 
-    let Some(validated) = compiled.validated().cloned() else {
+    let Some(validated_ref) = compiled.validated() else {
         return Ok(GuestCqe::ok(sqe.user_data, 0));
     };
-    if !can_compile_with_cranelift(&validated) {
+    if !can_compile_with_cranelift(validated_ref) {
         if let Some(entry) = lock_unpoisoned(dynamic_code).modules.get_mut(&mod_id)
             && entry.opt_state == DynamicOptState::Unoptimized
         {
@@ -1822,7 +1825,7 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
         return Ok(GuestCqe::ok(sqe.user_data, 0));
     }
 
-    let fuel_units = (validated.module().codes.len() as u64)
+    let fuel_units = (validated_ref.module().codes.len() as u64)
         .max(1)
         .saturating_mul(8);
     caller.consume_fuel(fuel_units)?;
@@ -1830,6 +1833,7 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
     if !mailbox.try_reserve_slot() {
         return Ok(GuestCqe::ok(sqe.user_data, 3));
     }
+    let validated = validated_ref.clone();
 
     {
         let mut dc = lock_unpoisoned(dynamic_code);
@@ -1871,13 +1875,16 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
             return;
         }
         let t0 = Instant::now();
-        let outcome = match CompiledModule::compile_cranelift_only_with_cache(
-            validated,
-            compile_cfg,
-            code_cache.as_deref(),
-            wasm_hash,
-        ) {
-            Ok(Some(m)) => {
+        let compile_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            CompiledModule::compile_cranelift_only_with_cache(
+                validated,
+                compile_cfg,
+                code_cache.as_deref(),
+                wasm_hash,
+            )
+        }));
+        let outcome = match compile_res {
+            Ok(Ok(Some(m))) => {
                 let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 let x64_code_bytes = m.code_len() as u64;
                 let arena = m.arena();
@@ -1892,8 +1899,8 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
                     mapped_bytes,
                 }
             }
-            Ok(None) => BgTierUpOutcome::Ineligible,
-            Err(_) => BgTierUpOutcome::Failed,
+            Ok(Ok(None)) => BgTierUpOutcome::Ineligible,
+            Ok(Err(_)) | Err(_) => BgTierUpOutcome::Failed,
         };
         mailbox_for_worker.push_result(BgTierUpResult { mod_id, outcome });
     });
@@ -1919,49 +1926,48 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
     dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
+    // Drain any already-finished background Tier-2 results first; if `mod_id`
+    // is still `Optimizing` on the low-priority background queue, compile it
+    // directly on the high-priority sync compiler queue rather than stalling
+    // this kernel worker behind other domains' background jobs.
+    drain_bg_tierup_with_caller(caller, dynamic_code);
+
     let mod_id = sqe.handle;
-    let (compiled, max_module_bytes, remaining_code_bytes, code_cache, wasm_hash) = loop {
-        drain_bg_tierup_with_caller(caller, dynamic_code);
-        let wait_mailbox = {
-            let mut dc = lock_unpoisoned(dynamic_code);
-            let Some(entry) = dc.modules.get_mut(&mod_id) else {
-                return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
-            };
-            match entry.opt_state {
-                DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
-                DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
-                DynamicOptState::Optimizing => Some(Arc::clone(&dc.bg_mailbox)),
-                DynamicOptState::Unoptimized => {
-                    if !entry.instances.is_empty()
-                        && entry
-                            .instances
-                            .iter()
-                            .all(|&inst_id| caller.instance_is_optimized(inst_id))
-                    {
-                        entry.opt_state = DynamicOptState::Optimized;
-                        return Ok(GuestCqe::ok(sqe.user_data, 1));
-                    }
-                    let compiled = Arc::clone(&entry.compiled);
-                    let wasm_hash = entry.wasm_hash;
-                    let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
-                    if rem == 0 {
-                        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
-                    }
-                    break (
-                        compiled,
-                        dc.max_module_bytes,
-                        rem,
-                        dc.code_cache.clone(),
-                        wasm_hash,
-                    );
-                }
-            }
+    let (compiled, max_module_bytes, remaining_code_bytes, code_cache, wasm_hash) = {
+        let mut dc = lock_unpoisoned(dynamic_code);
+        let Some(entry) = dc.modules.get_mut(&mod_id) else {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         };
-        if let Some(mb) = wait_mailbox {
-            if caller.is_cancelled() {
-                return Err(Trap::Cancelled);
+        match entry.opt_state {
+            DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
+            DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
+            DynamicOptState::Optimizing | DynamicOptState::Unoptimized => {
+                if !entry.instances.is_empty()
+                    && entry
+                        .instances
+                        .iter()
+                        .all(|&inst_id| caller.instance_is_optimized(inst_id))
+                    && let Some(opt_mod) = caller.instance_compiled(entry.instances[0])
+                {
+                    entry.compiled = opt_mod;
+                    entry.opt_state = DynamicOptState::Optimized;
+                    return Ok(GuestCqe::ok(sqe.user_data, 1));
+                }
+                let compiled = Arc::clone(&entry.compiled);
+                let wasm_hash = entry.wasm_hash;
+                let used = dc.total_code_bytes.load(Ordering::Acquire);
+                let rem = dc.max_code_bytes.saturating_sub(used);
+                if rem == 0 {
+                    return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+                }
+                (
+                    compiled,
+                    dc.max_module_bytes,
+                    rem,
+                    dc.code_cache.clone(),
+                    wasm_hash,
+                )
             }
-            mb.wait_for_progress();
         }
     };
 
@@ -2021,6 +2027,7 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
         let dc = lock_unpoisoned(dynamic_code);
         if dc
             .total_code_bytes
+            .load(Ordering::Acquire)
             .checked_add(mapped_bytes)
             .is_none_or(|n| n > dc.max_code_bytes)
         {
@@ -2048,19 +2055,19 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
 
     {
         let mut dc = lock_unpoisoned(dynamic_code);
-        if dc
-            .total_code_bytes
-            .checked_add(mapped_bytes)
-            .is_none_or(|n| n > dc.max_code_bytes)
-        {
-            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
-        }
-        let Some(entry) = dc.modules.get_mut(&mod_id) else {
+        let Some(entry_state) = dc.modules.get(&mod_id).map(|e| e.opt_state) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         };
-        entry.compiled = opt_compiled;
-        entry.opt_state = DynamicOptState::Optimized;
-        dc.total_code_bytes += mapped_bytes;
+        if entry_state == DynamicOptState::Optimized {
+            return Ok(GuestCqe::ok(sqe.user_data, 1));
+        }
+        if !try_reserve_code_bytes(&dc.total_code_bytes, dc.max_code_bytes, mapped_bytes) {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        if let Some(entry) = dc.modules.get_mut(&mod_id) {
+            entry.compiled = opt_compiled;
+            entry.opt_state = DynamicOptState::Optimized;
+        }
         dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
         dc.compile_ns = dc.compile_ns.saturating_add(compile_elapsed_ns);
     }

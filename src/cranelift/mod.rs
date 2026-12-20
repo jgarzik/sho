@@ -1521,10 +1521,9 @@ mod tests {
             )
             (local.get $acc)
           )
-          ;; func 2: loop inside if/else with live operand stack value underneath + loop block param
-          (func (export "if_stack_param") (param $cond i32) (param $n i32) (result i32 i64)
+          ;; func 2: loop inside if/else with base_height=0 + loop block param + multi-value return
+          (func (export "if_param_mv") (param $cond i32) (param $n i32) (result i32 i64)
             (local $acc i64)
-            (i32.const 100)
             (if (result i32) (local.get $cond)
               (then
                 (i32.const 0)
@@ -1546,37 +1545,53 @@ mod tests {
                 (i32.const 7)
               )
             )
-            (i32.add)
+            (i32.add (i32.const 100))
             (local.get $acc)
+          )
+          ;; func 3: loop with base_height > 0 must be rejected (returns None)
+          (func (export "nonzero_base_rejected") (param $n i32) (result i32)
+            (local $i i32)
+            (i32.const 100)
+            (loop $lp
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+            )
+            (i32.add (local.get $i))
           )
         )"#;
         let validated = validate_module(decode_module(&wat_bytes(wat)).unwrap()).unwrap();
         let isa = cached_isa().unwrap();
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut verified_loops = 0usize;
+        let mut rejected_loops = 0usize;
 
         for (local_idx, body) in validated.module().codes.iter().enumerate() {
             let func_idx = (validated.num_imported_funcs() + local_idx) as u32;
             for (pc, instr) in body.body.iter().enumerate() {
                 if matches!(instr, Instr::Loop(_)) {
-                    let func = translate_function_osr(
+                    match translate_function_osr(
                         &validated,
                         local_idx,
                         pc as u32,
                         &mut fb_ctx,
                         isa.frontend_config(),
-                    )
-                    .expect("loop should be OSR-eligible");
-                    cranelift_codegen::verifier::verify_function(&func, isa)
-                        .expect("OSR Cranelift IR must pass verifier");
-                    let entry = compile_osr_entry(&validated, func_idx, pc as u32, 1024 * 1024)
-                        .expect("compile_osr_entry ok")
-                        .expect("compile_osr_entry Some");
-                    assert!(entry.code_len() > 0);
-                    verified_loops += 1;
+                    ) {
+                        Some(func) => {
+                            cranelift_codegen::verifier::verify_function(&func, isa)
+                                .expect("OSR Cranelift IR must pass verifier");
+                            let entry =
+                                compile_osr_entry(&validated, func_idx, pc as u32, 1024 * 1024)
+                                    .expect("compile_osr_entry ok")
+                                    .expect("compile_osr_entry Some");
+                            assert!(entry.code_len() > 0);
+                            verified_loops += 1;
+                        }
+                        None => rejected_loops += 1,
+                    }
                 }
             }
         }
         assert_eq!(verified_loops, 3);
+        assert_eq!(rejected_loops, 1);
     }
 }

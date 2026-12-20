@@ -1,5 +1,23 @@
 use super::*;
 
+/// Atomically reserves `bytes` from `counter` without exceeding `limit`.
+#[inline]
+pub(crate) fn try_reserve_code_bytes(counter: &AtomicUsize, limit: usize, bytes: usize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 /// Shared-nothing WebAssembly store owning one or more linked module instances
 /// and their memories, tables, globals, tags, exceptions, functions, and WasmGC
 /// managed heap as a single `Send` unit.
@@ -50,7 +68,10 @@ pub struct Store {
     pub(super) osr_state_buf: Vec<u64>,
     pub(super) osr_entries_count: u64,
     pub(super) osr_code_arenas: Vec<Arc<OsrEntry>>,
-    pub(super) osr_code_bytes: usize,
+    /// Cumulative mapped W^X code bytes (shared with `DomainDynamicCodeState`
+    /// when hosted inside a `Kernel` domain so OSR and dynamic compiles draw
+    /// from one strict `max_code_bytes` budget).
+    pub(super) shared_code_bytes: Arc<AtomicUsize>,
     pub(super) max_osr_code_bytes: usize,
 }
 
@@ -135,7 +156,7 @@ impl Store {
             osr_state_buf: Vec::new(),
             osr_entries_count: 0,
             osr_code_arenas: Vec::new(),
-            osr_code_bytes: 0,
+            shared_code_bytes: Arc::new(AtomicUsize::new(0)),
             max_osr_code_bytes: DEFAULT_MAX_OSR_CODE_BYTES,
         }
     }
@@ -385,6 +406,9 @@ impl Store {
                     }
                     if finished_job {
                         self.instances[inst_idx].osr_in_flight = false;
+                        if entry.is_none() && self.instances[inst_idx].compiled.fuel_in_r13() {
+                            self.instances[inst_idx].osr_module_upgrade_requested = false;
+                        }
                     }
                     let Some(osr_entry) = entry else {
                         self.instances[inst_idx]
@@ -392,17 +416,16 @@ impl Store {
                             .insert((func_idx, loop_pc), OsrSiteState::Ineligible);
                         continue;
                     };
-                    if self
-                        .osr_code_bytes
-                        .checked_add(mapped_bytes)
-                        .is_none_or(|n| n > self.max_osr_code_bytes)
-                    {
+                    if !try_reserve_code_bytes(
+                        &self.shared_code_bytes,
+                        self.max_osr_code_bytes,
+                        mapped_bytes,
+                    ) {
                         self.instances[inst_idx]
                             .osr_sites_state
                             .insert((func_idx, loop_pc), OsrSiteState::Ineligible);
                         continue;
                     }
-                    self.osr_code_bytes += mapped_bytes;
                     self.register_osr_entry(&osr_entry);
                     if debug_tierup() {
                         eprintln!(
@@ -431,11 +454,11 @@ impl Store {
                     if !self.instances[inst_idx].compiled.fuel_in_r13() {
                         continue;
                     }
-                    if self
-                        .osr_code_bytes
-                        .checked_add(mapped_bytes)
-                        .is_none_or(|n| n > self.max_osr_code_bytes)
-                    {
+                    if !try_reserve_code_bytes(
+                        &self.shared_code_bytes,
+                        self.max_osr_code_bytes,
+                        mapped_bytes,
+                    ) {
                         continue;
                     }
                     let inst_id = InstanceId {
@@ -446,7 +469,6 @@ impl Store {
                         .upgrade_instance_code(inst_id, Arc::clone(&module))
                         .is_ok()
                     {
-                        self.osr_code_bytes += mapped_bytes;
                         if debug_tierup() {
                             eprintln!(
                                 "shoken[tierup]: auto-upgraded hot T1 module inst={inst_idx} x64={}B time={:.2}ms",
@@ -454,6 +476,9 @@ impl Store {
                                 elapsed_ns as f64 / 1e6
                             );
                         }
+                    } else {
+                        self.shared_code_bytes
+                            .fetch_sub(mapped_bytes, Ordering::AcqRel);
                     }
                 }
             }
@@ -534,6 +559,7 @@ impl Store {
                             site.func_idx, site.loop_pc
                         );
                     }
+                    debug_assert_ne!(self.osr_state_buf.as_ptr() as usize, 0);
                     Some((bridge_fn, self.osr_state_buf.as_ptr()))
                 }
                 OsrSiteState::Compiling | OsrSiteState::Ineligible => None,
@@ -544,7 +570,8 @@ impl Store {
         if inst.t1_loop_fuel < self.osr_fuel_threshold || inst.osr_in_flight {
             return None;
         }
-        let rem_bytes = self.max_osr_code_bytes.saturating_sub(self.osr_code_bytes);
+        let used_bytes = self.shared_code_bytes.load(Ordering::Acquire);
+        let rem_bytes = self.max_osr_code_bytes.saturating_sub(used_bytes);
         if rem_bytes < OSR_CODE_PAGE_BYTES {
             inst.osr_sites_state.insert(key, OsrSiteState::Ineligible);
             return None;
@@ -579,18 +606,20 @@ impl Store {
                 return;
             }
             let t0 = Instant::now();
-            let (entry, mapped_bytes) =
-                match compile_osr_entry(&validated, func_idx, loop_pc, rem_bytes) {
-                    Ok(Some(e)) => {
-                        let mapped = e
-                            .arena()
-                            .end()
-                            .saturating_sub(e.arena().base() as usize)
-                            .max(OSR_CODE_PAGE_BYTES);
-                        (Some(e), mapped)
-                    }
-                    _ => (None, 0),
-                };
+            let osr_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compile_osr_entry(&validated, func_idx, loop_pc, rem_bytes)
+            }));
+            let (entry, mapped_bytes) = match osr_res {
+                Ok(Ok(Some(e))) => {
+                    let mapped = e
+                        .arena()
+                        .end()
+                        .saturating_sub(e.arena().base() as usize)
+                        .max(OSR_CODE_PAGE_BYTES);
+                    (Some(e), mapped)
+                }
+                _ => (None, 0),
+            };
             let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             let do_mod_upgrade = want_module_upgrade
                 && entry.is_some()
@@ -617,9 +646,11 @@ impl Store {
                     max_code_bytes: mod_rem,
                     ..CompileConfig::default()
                 };
-                match CompiledModule::compile_cranelift_only_with_cache(validated, cfg, None, None)
-                {
-                    Ok(Some(module)) => {
+                let mod_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    CompiledModule::compile_cranelift_only_with_cache(validated, cfg, None, None)
+                }));
+                match mod_res {
+                    Ok(Ok(Some(module))) => {
                         let mod_elapsed = t1.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                         let mod_mapped = module
                             .arena()
@@ -677,15 +708,27 @@ impl Store {
                 .is_some_and(|st| !st.compiled.fuel_in_r13())
     }
 
+    /// Returns the currently active [`CompiledModule`] backing `inst`.
+    #[inline]
+    pub(crate) fn instance_compiled(&self, inst: InstanceId) -> Option<Arc<CompiledModule>> {
+        if inst.store_id != self.id {
+            return None;
+        }
+        self.instances
+            .get(inst.id as usize)
+            .map(|st| Arc::clone(&st.compiled))
+    }
+
     /// Returns total mid-loop OSR transitions performed by this store.
     pub fn osr_entries(&self) -> u64 {
         self.osr_entries_count
     }
 
-    /// Configures the cumulative W^X byte budget reserved for OSR and
-    /// hot-loop auto-upgrade code inside this store.
-    pub(crate) fn set_max_osr_code_bytes(&mut self, bytes: usize) {
-        self.max_osr_code_bytes = bytes;
+    /// Binds this store's OSR / auto-upgrade code accounting to the domain's
+    /// shared dynamic-code byte counter and cumulative limit.
+    pub(crate) fn set_shared_code_budget(&mut self, counter: Arc<AtomicUsize>, limit: usize) {
+        self.shared_code_bytes = counter;
+        self.max_osr_code_bytes = limit;
     }
 
     /// Binary-searches live and retired compiled arenas for `pc` (`[start, end]`).
@@ -2241,9 +2284,9 @@ impl Instance {
         self.store.osr_entries()
     }
 
-    /// Sets the cumulative W^X code-byte budget for OSR / auto-upgrade arenas.
-    pub(crate) fn set_max_osr_code_bytes(&mut self, bytes: usize) {
-        self.store.set_max_osr_code_bytes(bytes);
+    /// Binds OSR / auto-upgrade code accounting to a shared domain byte counter.
+    pub(crate) fn set_shared_code_budget(&mut self, counter: Arc<AtomicUsize>, limit: usize) {
+        self.store.set_shared_code_budget(counter, limit);
     }
 
     /// Reads linear memory `idx` bytes.

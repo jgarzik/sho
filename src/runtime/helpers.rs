@@ -137,9 +137,8 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
 ///
 /// Refills one fuel slice, drains any completed background Tier-2 modules, and
 /// checks whether a targeted Cranelift OSR entry for `(instance_id, site_id)`
-/// is ready. If ready, transfers execution into the OSR bridge (which runs the
-/// rest of the function to completion) and returns `did_osr = 1` with the
-/// primary return value in `val`.
+/// is ready. If ready, returns `(bridge_fn_ptr, state_ptr)` so the T1 cold stub
+/// invokes the OSR bridge directly with no Rust frame in the JIT `rbp` chain.
 pub(crate) unsafe extern "C" fn rt_loop_fuel_check(
     ctx: *mut VmCtx,
     site_id: u32,
@@ -167,18 +166,14 @@ pub(crate) unsafe extern "C" fn rt_loop_fuel_check(
         })
     };
     if let Some((bridge_fn, state_ptr)) = osr_call {
-        // SAFETY: Zero owned Rust values remain on this C stack frame; any trap
-        // inside `bridge_fn` unwinds cleanly to `enter_jit`. `state_ptr` points
-        // into `store.osr_state_buf`, consumed entirely in `osr_load_block`.
-        let ret0 = unsafe { bridge_fn(ctx, state_ptr) };
         LoopFuelReturn {
-            val: ret0,
-            did_osr: 1,
+            val: bridge_fn as usize as u64,
+            state_ptr: state_ptr as usize as u64,
         }
     } else {
         LoopFuelReturn {
             val: after,
-            did_osr: 0,
+            state_ptr: 0,
         }
     }
 }
@@ -518,7 +513,11 @@ pub(super) unsafe fn unwind_exception(
                 .find_code_module(cur_pc)
                 .map(|(start, compiled)| (start, compiled.fuel_in_r13()))
         };
-        if matches!(pc_info, Some((_, false))) {
+        // Only baseline T1 (`fuel_in_r13 == true`) frames save `VMCTX` at
+        // `[rbp - FRAME_OFF_VMCTX]` and own `try_table` catch clauses. Cranelift
+        // modules, OSR entries/bridges, and any unknown non-T1 PCs unwind cleanly
+        // via `[rbp]` without dereferencing `[rbp - 8]`.
+        if !matches!(pc_info, Some((_, true))) {
             if let Err(code) = unsafe { consume_fuel_units(ctx, 1) } {
                 if reclaim_if_unref {
                     unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };

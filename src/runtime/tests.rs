@@ -3116,11 +3116,10 @@ fn background_osr_executes_pinned_locals_nested_loops_multivalue_grow_and_traps(
         )
         (local.get $acc)
       )
-      ;; 3. Loop inside if/else with live operand stack underneath + loop block param + multi-value return
+      ;; 3. Loop inside if/else with base_height=0 + loop block param + multi-value return
       (func (export "if_stack_mv") (param $n i32) (result i32 i64)
         (local $acc i64)
         (local $cur i32)
-        (i32.const 100)
         (if (result i32) (i32.gt_s (local.get $n) (i32.const 0))
           (then
             (i32.const 5)
@@ -3142,7 +3141,7 @@ fn background_osr_executes_pinned_locals_nested_loops_multivalue_grow_and_traps(
             (i32.const 7)
           )
         )
-        (i32.add)
+        (i32.add (i32.const 100))
         (local.get $acc)
       )
       ;; 4. memory.grow inside OSR loop (caller verifies grown memory via MEM0 reload)
@@ -3338,4 +3337,178 @@ fn background_osr_executes_pinned_locals_nested_loops_multivalue_grow_and_traps(
     );
     assert_eq!(fuel_osr.fuel_remaining(), 0);
     assert!(fuel_osr.osr_entries() >= 1, "expected fuel_osr OSR");
+}
+
+fn osr_repro_store(osr: bool) -> Store {
+    Store::new(InstanceConfig {
+        fuel_slice: 2_001,
+        background_osr: osr,
+        osr_fuel_threshold: 4_000,
+        ..InstanceConfig::default()
+    })
+}
+
+#[test]
+fn osr_stack_under_enclosing_block_matches_t1() {
+    let wasm = wat_bytes(
+        r#"(module (func (export "f") (param $n i32) (param $m i32) (result i32)
+          (local $i i32) (local $j i32) (local $acc i32)
+          (loop $outer
+            (local.get $i)
+            (block $b
+              (br_if $b (i32.and (local.get $i) (i32.const 1)))
+              (local.set $j (i32.const 0))
+              (loop $inner
+                (local.set $j (i32.add (local.get $j) (i32.const 1)))
+                (br_if $inner (i32.lt_s (local.get $j) (local.get $m)))))
+            (local.set $acc (i32.add (local.get $acc)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $outer (i32.lt_s (local.get $i) (local.get $n))))
+          (local.get $acc)))"#,
+    );
+    let m = CompiledModule::from_bytes(&wasm).unwrap();
+    let mut out = Vec::new();
+    for osr in [false, true] {
+        let mut s = osr_repro_store(osr);
+        let id = s.instantiate(Arc::clone(&m), &Imports::new()).unwrap();
+        let r = s.call(id, "f", &[Val::I32(20), Val::I32(5_000_000)]);
+        out.push(r);
+    }
+    assert_eq!(out[0], Ok(vec![Val::I32(190)]));
+    assert_eq!(out[0], out[1]);
+}
+
+#[test]
+fn osr_exception_unwind_across_osr_frame_preserves_catch_and_uncaught() {
+    // 1. Uncaught exception thrown by callee through an OSR frame.
+    let a = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module (tag $t)
+          (func (export "t") (param i32) (param i32)
+            (if (i32.eq (local.get 0) (local.get 1)) (then (throw $t)))))"#,
+    ))
+    .unwrap();
+    let b = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module
+          (import "A" "t" (func $t (param i32) (param i32)))
+          (func (export "f") (param $n i32) (local $i i32)
+            (loop $l
+              (call $t (local.get $i) (local.get $n))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $l))))"#,
+    ))
+    .unwrap();
+    // 2. Caught exception by an outer T1 try_table across an OSR frame.
+    let c = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module
+          (import "A" "t_tag" (tag $t))
+          (import "B" "f" (func $f (param i32)))
+          (func (export "catch_it") (param $n i32) (result i32)
+            (block $caught
+              (try_table (catch $t $caught)
+                (call $f (local.get $n))
+              )
+              (return (i32.const 0))
+            )
+            (i32.const 777)
+          ))"#,
+    ))
+    .unwrap();
+    let a_exported = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module (tag $t (export "t_tag"))
+          (func (export "t") (param i32) (param i32)
+            (if (i32.eq (local.get 0) (local.get 1)) (then (throw $t)))))"#,
+    ))
+    .unwrap();
+
+    for osr in [false, true] {
+        let mut s = osr_repro_store(osr);
+        let ia = s.instantiate(Arc::clone(&a), &Imports::new()).unwrap();
+        let mut imp = Imports::new();
+        imp.add_instance("A", &s, ia);
+        let ib = s.instantiate(Arc::clone(&b), &imp).unwrap();
+        let r = s.call(ib, "f", &[Val::I32(15_000_000)]);
+        assert!(
+            matches!(r, Err(LinkError::Trap(Trap::UncaughtException(_)))),
+            "expected UncaughtException, got {r:?}"
+        );
+        if osr {
+            assert!(s.osr_entries() >= 1, "expected OSR before throw");
+        }
+    }
+
+    let mut s = osr_repro_store(true);
+    let ia = s.instantiate(a_exported, &Imports::new()).unwrap();
+    let mut imp = Imports::new();
+    imp.add_instance("A", &s, ia);
+    let ib = s.instantiate(b, &imp).unwrap();
+    imp.add_instance("B", &s, ib);
+    let ic = s.instantiate(c, &imp).unwrap();
+    assert_eq!(
+        s.call(ic, "catch_it", &[Val::I32(15_000_000)]),
+        Ok(vec![Val::I32(777)])
+    );
+    assert!(s.osr_entries() >= 1, "expected OSR before caught throw");
+}
+
+#[test]
+fn osr_tail_recursion_preserves_o1_stack() {
+    let m = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module
+          (func $f (export "f") (param $n i32) (result i32) (local $i i32)
+            (loop $l
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_s (local.get $i) (i32.const 3000))))
+            (if (i32.eqz (local.get $n)) (then (return (i32.const 42))))
+            (return_call $f (i32.sub (local.get $n) (i32.const 1)))))"#,
+    ))
+    .unwrap();
+    for osr in [false, true] {
+        let mut s = osr_repro_store(osr);
+        let id = s.instantiate(Arc::clone(&m), &Imports::new()).unwrap();
+        let r = s.call(id, "f", &[Val::I32(30_000)]);
+        assert_eq!(r, Ok(vec![Val::I32(42)]));
+    }
+}
+
+#[test]
+fn osr_gc_traces_outer_roots_across_osr_frame() {
+    let g = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module (type $s (struct (field i32)))
+          (func (export "alloc") (param i32) (drop (struct.new $s (local.get 0)))))"#,
+    ))
+    .unwrap();
+    let b = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module
+          (import "G" "alloc" (func $a (param i32)))
+          (func (export "f") (param $n i32) (local $i i32)
+            (loop $l
+              (call $a (local.get $i))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_s (local.get $i) (local.get $n))))))"#,
+    ))
+    .unwrap();
+    let h = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module (type $s (struct (field i32)))
+          (import "B" "f" (func $f (param i32)))
+          (func (export "outer") (param $n i32) (result i32) (local $r (ref null $s))
+            (local.set $r (struct.new $s (i32.const 4242)))
+            (call $f (local.get $n))
+            (struct.get $s 0 (local.get $r))))"#,
+    ))
+    .unwrap();
+    for osr in [false, true] {
+        let mut s = osr_repro_store(osr);
+        let ig = s.instantiate(Arc::clone(&g), &Imports::new()).unwrap();
+        let mut imp = Imports::new();
+        imp.add_instance("G", &s, ig);
+        let ib = s.instantiate(Arc::clone(&b), &imp).unwrap();
+        let mut imp = Imports::new();
+        imp.add_instance("B", &s, ib);
+        let ih = s.instantiate(Arc::clone(&h), &imp).unwrap();
+        let r = s.call(ih, "outer", &[Val::I32(5_000_000)]);
+        assert_eq!(r, Ok(vec![Val::I32(4242)]));
+        if osr {
+            assert!(s.osr_entries() >= 1, "expected OSR during GC stress");
+        }
+    }
 }

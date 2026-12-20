@@ -161,13 +161,16 @@ baseline emitter with no interpreter:
   auto-installs upgraded code into live instances at domain safepoints
   (`sho.ring_enter` entry and fuel-slice refills via a lock-free atomic flag).
   Baseline T1 modules eligible for Cranelift also emit zero-hot-overhead
-  `OsrLoopSite` cold loop fuel stubs (`rt_loop_fuel_check`). Once cumulative
-  T1 loop fuel crosses `osr_fuel_threshold` (enabled by default on
-  `DomainSpec`, opt-in on `Store`), the background pool compiles a standalone
-  100% PIC Cranelift OSR entry for that `(func_idx, loop_pc)` (followed by
-  whole-module upgrade for multi-function modules) and transfers live T1
-  locals, pinned `r14`/`r15` values, and operand-stack slots mid-loop with
-  exact 1:1 fuel parity (`SHO_DEBUG=tierup` traces tier-up and OSR events).
+  `OsrLoopSite` cold loop fuel stubs (`rt_loop_fuel_check`) for
+  `base_height == 0` loops in non-tail-call functions. Once cumulative T1 loop
+  fuel crosses `osr_fuel_threshold` (enabled by default on `DomainSpec`,
+  opt-in on `Store`), the background pool compiles a standalone 100% PIC
+  Cranelift OSR entry for that `(func_idx, loop_pc)` (charged against the
+  shared domain dynamic-code budget, followed by whole-module upgrade for
+  multi-function modules) and transfers live T1 locals, pinned `r14`/`r15`
+  values, and loop-param stack slots directly from the T1 cold stub with zero
+  Rust frames on the JIT `rbp` chain and exact 1:1 fuel parity
+  (`SHO_DEBUG=tierup` traces tier-up and OSR events).
 - **RAII memory and zero-allocation host ABI.** All `mmap`, `mprotect`, and
   `munmap` syscalls go through an RAII `MmapRegion` with a W^X `Prot` enum (no
   `RWX` variant) under `#![deny(unsafe_op_in_unsafe_fn)]`. Host callbacks

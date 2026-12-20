@@ -750,10 +750,6 @@ struct CtrlFrame {
     unreachable: bool,
     /// True if at least one live predecessor jumps to `end_block`.
     end_reachable: bool,
-    /// True only for control frames that were already open when the targeted
-    /// OSR loop was entered (so inner/subsequent `if`/`else` frames never touch
-    /// `osr.stack_vars` from `dead_pre_block`).
-    osr_enclosing: bool,
 }
 
 struct OsrState {
@@ -763,9 +759,6 @@ struct OsrState {
     local_tys: Vec<ValType>,
     wired: bool,
     aborted: bool,
-    /// Enclosing operand-stack `Variable`s (and their pre-OSR `dead_pre_block`
-    /// SSA values) created at `target_loop_pc` when `base_height > 0`.
-    stack_vars: Vec<(Variable, Value)>,
 }
 
 struct Translator<'a> {
@@ -993,7 +986,6 @@ pub(super) fn translate_function(
             entry_unreachable: false,
             unreachable: false,
             end_reachable: false,
-            osr_enclosing: false,
         }],
         fuel_tramp,
         clif_to_t1,
@@ -1041,6 +1033,16 @@ pub(super) fn translate_function_osr(
     let ft = validated.func_type(func_idx);
     let body = &module.codes[local_idx];
     if !matches!(body.body.get(target_loop_pc as usize), Some(Instr::Loop(_))) {
+        return None;
+    }
+    // Functions containing `return_call` / `return_call_indirect` must not OSR
+    // through a SystemV bridge + non-tail T1 callee fallback, which would grow
+    // the stack on tail recursion.
+    if body
+        .body
+        .iter()
+        .any(|i| matches!(i, Instr::ReturnCall(_) | Instr::ReturnCallIndirect { .. }))
+    {
         return None;
     }
 
@@ -1210,7 +1212,6 @@ pub(super) fn translate_function_osr(
             entry_unreachable: false,
             unreachable: false,
             end_reachable: false,
-            osr_enclosing: false,
         }],
         fuel_tramp,
         clif_to_t1,
@@ -1227,7 +1228,6 @@ pub(super) fn translate_function_osr(
             local_tys,
             wired: false,
             aborted: false,
-            stack_vars: Vec::new(),
         }),
     };
 
@@ -1766,7 +1766,6 @@ impl<'a> Translator<'a> {
                         entry_unreachable: true,
                         unreachable: true,
                         end_reachable: false,
-                        osr_enclosing: false,
                     });
                 }
                 Instr::Else => {
@@ -1818,7 +1817,6 @@ impl<'a> Translator<'a> {
                     entry_unreachable: false,
                     unreachable: false,
                     end_reachable: false,
-                    osr_enclosing: false,
                 });
             }
             Instr::Loop(bt) => {
@@ -1839,29 +1837,13 @@ impl<'a> Translator<'a> {
                     .as_ref()
                     .is_some_and(|o| !o.wired && o.target_loop_pc == self.cur_pc);
                 if is_osr_target {
-                    if self
-                        .ctrls
-                        .iter()
-                        .any(|c| c.kind == CtrlKind::Loop && c.base_height > 0)
-                    {
+                    // Require empty enclosing operand stack (`base_height == 0`) so
+                    // paths that skip this loop never observe stale stack values.
+                    if base_height != 0 {
                         if let Some(o) = self.osr.as_mut() {
                             o.aborted = true;
                         }
                         return;
-                    }
-                    for c in &mut self.ctrls {
-                        c.osr_enclosing = true;
-                    }
-                    // Capture any live enclosing operand-stack values in SSA
-                    // `Variable`s defined on both the dead pre-loop path and
-                    // `osr_load_block`.
-                    let mut stack_vars = Vec::with_capacity(base_height);
-                    for s in 0..base_height {
-                        let pre_val = self.stack[s];
-                        let ty = self.builder.func.dfg.value_type(pre_val);
-                        let var = self.builder.declare_var(ty);
-                        self.builder.def_var(var, pre_val);
-                        stack_vars.push((var, pre_val));
                     }
                     let bargs: Vec<BlockArg> = args.into_iter().map(BlockArg::Value).collect();
                     self.builder.ins().jump(header, &bargs);
@@ -1875,50 +1857,29 @@ impl<'a> Translator<'a> {
                         let v = load_osr_slot(&mut self.builder, self.mf, state_ptr, i, lty);
                         self.builder.def_var(self.locals[i], v);
                     }
-                    for (s, &(var, pre_val)) in stack_vars.iter().enumerate() {
-                        let ty = self.builder.func.dfg.value_type(pre_val);
-                        let v = load_osr_slot_clif(
-                            &mut self.builder,
-                            self.mf,
-                            state_ptr,
-                            num_locals + s,
-                            ty,
-                        );
-                        self.builder.def_var(var, v);
-                    }
                     let mut osr_bargs = Vec::with_capacity(param_tys.len());
                     for (p, &pty) in param_tys.iter().enumerate() {
                         let v = load_osr_slot(
                             &mut self.builder,
                             self.mf,
                             state_ptr,
-                            num_locals + base_height + p,
+                            num_locals + p,
                             pty,
                         );
                         osr_bargs.push(BlockArg::Value(v));
                     }
                     self.builder.ins().jump(header, &osr_bargs);
-                    osr.stack_vars = stack_vars;
                     osr.wired = true;
 
                     self.builder.switch_to_block(header);
-                    // Read WASM loop block params BEFORE `use_var`, which appends
-                    // implicit SSA phi params to an unsealed loop header block!
-                    let hparams: Vec<Value> = self.builder.block_params(header).to_vec();
-                    if let Some(osr) = self.osr.as_ref() {
-                        for (s, &(var, _)) in osr.stack_vars.iter().enumerate() {
-                            self.stack[s] = self.builder.use_var(var);
-                        }
-                    }
-                    self.stack.extend(hparams);
                 } else {
                     let bargs: Vec<BlockArg> = args.into_iter().map(BlockArg::Value).collect();
                     self.builder.ins().jump(header, &bargs);
                     self.builder.switch_to_block(header);
-                    let hparams: Vec<Value> = self.builder.block_params(header).to_vec();
-                    self.stack.extend(hparams);
                 }
 
+                let hparams: Vec<Value> = self.builder.block_params(header).to_vec();
+                self.stack.extend(hparams);
                 self.ctrls.push(CtrlFrame {
                     kind: CtrlKind::Loop,
                     base_height,
@@ -1931,7 +1892,6 @@ impl<'a> Translator<'a> {
                     entry_unreachable: false,
                     unreachable: false,
                     end_reachable: false,
-                    osr_enclosing: false,
                 });
             }
             Instr::If(bt) => {
@@ -1973,7 +1933,6 @@ impl<'a> Translator<'a> {
                     entry_unreachable: false,
                     unreachable: false,
                     end_reachable: false,
-                    osr_enclosing: false,
                 });
             }
             Instr::Else => {
@@ -1983,7 +1942,6 @@ impl<'a> Translator<'a> {
                 let end_blk = frame.end_block;
                 let else_blk = frame.else_block.take().expect("if else_block");
                 let base = frame.base_height;
-                let osr_enclosing = frame.osr_enclosing;
                 frame.has_else = true;
                 frame.end_reachable = true;
 
@@ -1994,18 +1952,6 @@ impl<'a> Translator<'a> {
                 self.stack.truncate(base);
                 self.builder.switch_to_block(else_blk);
                 self.builder.seal_block(else_blk);
-                if osr_enclosing
-                    && let Some(osr) = self.osr.as_ref()
-                    && osr.wired
-                    && !osr.stack_vars.is_empty()
-                {
-                    let n = base.min(osr.stack_vars.len());
-                    for s in 0..n {
-                        let (var, pre_val) = osr.stack_vars[s];
-                        self.builder.def_var(var, pre_val);
-                        self.stack[s] = pre_val;
-                    }
-                }
                 let eparams: Vec<Value> = self.builder.block_params(else_blk).to_vec();
                 self.stack.extend(eparams);
             }
@@ -2738,16 +2684,6 @@ impl<'a> Translator<'a> {
             let else_blk = frame.else_block.take().expect("if else_block");
             self.builder.switch_to_block(else_blk);
             self.builder.seal_block(else_blk);
-            if frame.osr_enclosing
-                && let Some(osr) = self.osr.as_ref()
-                && osr.wired
-                && !osr.stack_vars.is_empty()
-            {
-                let n = frame.base_height.min(osr.stack_vars.len());
-                for &(var, pre_val) in osr.stack_vars.iter().take(n) {
-                    self.builder.def_var(var, pre_val);
-                }
-            }
             let eparams: Vec<BlockArg> = self
                 .builder
                 .block_params(else_blk)
@@ -2768,17 +2704,6 @@ impl<'a> Translator<'a> {
         if frame.end_reachable {
             self.builder.switch_to_block(frame.end_block);
             let res: Vec<Value> = self.builder.block_params(frame.end_block).to_vec();
-            if frame.osr_enclosing
-                && let Some(osr) = self.osr.as_ref()
-                && osr.wired
-                && !osr.stack_vars.is_empty()
-            {
-                let n = frame.base_height.min(osr.stack_vars.len());
-                for s in 0..n {
-                    let (var, _) = osr.stack_vars[s];
-                    self.stack[s] = self.builder.use_var(var);
-                }
-            }
             self.stack.extend(res);
         } else if let Some(parent) = self.ctrls.last_mut() {
             parent.unreachable = true;

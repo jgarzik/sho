@@ -819,6 +819,10 @@ pub(crate) fn compile_to_pic(
             func_idx: func_idx as u32,
             cur_pc: 0,
             emit_osr_loops,
+            has_tail_call: body
+                .body
+                .iter()
+                .any(|i| matches!(i, Instr::ReturnCall(_) | Instr::ReturnCallIndirect { .. })),
             sig,
             declared_locals: &body.locals,
             layout,
@@ -1480,6 +1484,7 @@ struct FuncCompiler<'a> {
     func_idx: u32,
     cur_pc: u32,
     emit_osr_loops: bool,
+    has_tail_call: bool,
     sig: &'a FuncType,
     declared_locals: &'a [ValType],
     layout: FuncLayout,

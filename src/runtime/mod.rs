@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -73,6 +73,7 @@ pub(crate) use self::host::DynamicExportItem;
 pub use self::host::HostCaller;
 pub(crate) use self::instantiate::eval_const_expr_slot;
 use self::instantiate::*;
+pub(crate) use self::store::try_reserve_code_bytes;
 use self::store::*;
 pub use self::store::{Instance, Store};
 use self::val::*;
