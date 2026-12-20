@@ -1772,26 +1772,40 @@ pub(super) fn handle_guest_wasm_ctl_optimize_async(
 
     let mod_id = sqe.handle;
     let (compiled, max_module_bytes, remaining_code_bytes, code_cache, wasm_hash, mailbox) = {
-        let dc = lock_unpoisoned(dynamic_code);
-        let Some(entry) = dc.modules.get(&mod_id) else {
+        let mut dc = lock_unpoisoned(dynamic_code);
+        let Some(entry) = dc.modules.get_mut(&mod_id) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         };
         match entry.opt_state {
             DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
             DynamicOptState::Optimizing => return Ok(GuestCqe::ok(sqe.user_data, 2)),
             DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
-            DynamicOptState::Unoptimized => {}
+            DynamicOptState::Unoptimized => {
+                // If OSR already auto-upgraded every live instance of `mod_id`
+                // to Cranelift Tier-2, avoid compiling the module a second time.
+                if !entry.instances.is_empty()
+                    && entry
+                        .instances
+                        .iter()
+                        .all(|&inst_id| caller.instance_is_optimized(inst_id))
+                {
+                    entry.opt_state = DynamicOptState::Optimized;
+                    return Ok(GuestCqe::ok(sqe.user_data, 1));
+                }
+            }
         }
+        let compiled = Arc::clone(&entry.compiled);
+        let wasm_hash = entry.wasm_hash;
         let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
         if rem == 0 {
             return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
         (
-            Arc::clone(&entry.compiled),
+            compiled,
             dc.max_module_bytes,
             rem,
             dc.code_cache.clone(),
-            entry.wasm_hash,
+            wasm_hash,
             Arc::clone(&dc.bg_mailbox),
         )
     };
@@ -1909,8 +1923,8 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
     let (compiled, max_module_bytes, remaining_code_bytes, code_cache, wasm_hash) = loop {
         drain_bg_tierup_with_caller(caller, dynamic_code);
         let wait_mailbox = {
-            let dc = lock_unpoisoned(dynamic_code);
-            let Some(entry) = dc.modules.get(&mod_id) else {
+            let mut dc = lock_unpoisoned(dynamic_code);
+            let Some(entry) = dc.modules.get_mut(&mod_id) else {
                 return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
             };
             match entry.opt_state {
@@ -1918,16 +1932,27 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
                 DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
                 DynamicOptState::Optimizing => Some(Arc::clone(&dc.bg_mailbox)),
                 DynamicOptState::Unoptimized => {
+                    if !entry.instances.is_empty()
+                        && entry
+                            .instances
+                            .iter()
+                            .all(|&inst_id| caller.instance_is_optimized(inst_id))
+                    {
+                        entry.opt_state = DynamicOptState::Optimized;
+                        return Ok(GuestCqe::ok(sqe.user_data, 1));
+                    }
+                    let compiled = Arc::clone(&entry.compiled);
+                    let wasm_hash = entry.wasm_hash;
                     let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
                     if rem == 0 {
                         return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
                     }
                     break (
-                        Arc::clone(&entry.compiled),
+                        compiled,
                         dc.max_module_bytes,
                         rem,
                         dc.code_cache.clone(),
-                        entry.wasm_hash,
+                        wasm_hash,
                     );
                 }
             }

@@ -271,6 +271,12 @@ impl<'a> HostCaller<'a> {
         self.store.upgrade_instance_code(inst, opt_compiled)
     }
 
+    /// Returns `true` if `inst` is already backed by Cranelift Tier-2 code.
+    #[inline]
+    pub(crate) fn instance_is_optimized(&self, inst: InstanceId) -> bool {
+        self.store.instance_is_optimized(inst)
+    }
+
     /// Overwrites dynamically registered table slots back to `NULL_REF` on
     /// `OP_MODULE_UNLOAD` so stale indirect calls trap with `UninitializedElement`.
     pub(crate) fn clear_dynamic_table_slots(

@@ -729,10 +729,11 @@ pub(super) enum OsrJobResult {
         entry: Option<Arc<OsrEntry>>,
         elapsed_ns: u64,
         mapped_bytes: usize,
+        finished_job: bool,
     },
     ModuleUpgrade {
         inst_idx: usize,
-        module: Arc<CompiledModule>,
+        module: Option<Arc<CompiledModule>>,
         elapsed_ns: u64,
         mapped_bytes: usize,
     },
@@ -802,6 +803,7 @@ pub(super) struct InstanceState {
     pub(super) t1_osr_module: Option<Arc<CompiledModule>>,
     pub(super) t1_loop_fuel: u64,
     pub(super) osr_sites_state: HashMap<(u32, u32), OsrSiteState>,
+    pub(super) osr_in_flight: bool,
     pub(super) osr_module_upgrade_requested: bool,
     pub(super) memory_ids: Box<[u32]>,
     /// Backing storage pointed to by `ctx.memories` (kept alive for `ctx`).

@@ -1185,6 +1185,7 @@ impl Store {
             t1_osr_module,
             t1_loop_fuel: 0,
             osr_sites_state: HashMap::new(),
+            osr_in_flight: false,
             osr_module_upgrade_requested: false,
             memory_ids: memory_ids.into_boxed_slice(),
             memory_ptrs,

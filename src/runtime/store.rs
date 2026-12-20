@@ -378,9 +378,13 @@ impl Store {
                     entry,
                     elapsed_ns,
                     mapped_bytes,
+                    finished_job,
                 } => {
                     if inst_idx >= self.instances.len() {
                         continue;
+                    }
+                    if finished_job {
+                        self.instances[inst_idx].osr_in_flight = false;
                     }
                     let Some(osr_entry) = entry else {
                         self.instances[inst_idx]
@@ -417,9 +421,14 @@ impl Store {
                     elapsed_ns,
                     mapped_bytes,
                 } => {
-                    if inst_idx >= self.instances.len()
-                        || !self.instances[inst_idx].compiled.fuel_in_r13()
-                    {
+                    if inst_idx >= self.instances.len() {
+                        continue;
+                    }
+                    self.instances[inst_idx].osr_in_flight = false;
+                    let Some(module) = module else {
+                        continue;
+                    };
+                    if !self.instances[inst_idx].compiled.fuel_in_r13() {
                         continue;
                     }
                     if self
@@ -532,7 +541,7 @@ impl Store {
         }
 
         inst.t1_loop_fuel = inst.t1_loop_fuel.saturating_add(fuel_grant);
-        if inst.t1_loop_fuel < self.osr_fuel_threshold {
+        if inst.t1_loop_fuel < self.osr_fuel_threshold || inst.osr_in_flight {
             return None;
         }
         let rem_bytes = self.max_osr_code_bytes.saturating_sub(self.osr_code_bytes);
@@ -558,6 +567,7 @@ impl Store {
         if want_module_upgrade {
             inst.osr_module_upgrade_requested = true;
         }
+        inst.osr_in_flight = true;
         inst.osr_sites_state.insert(key, OsrSiteState::Compiling);
 
         let mailbox = Arc::clone(&self.osr_mailbox);
@@ -596,6 +606,7 @@ impl Store {
                     entry,
                     elapsed_ns,
                     mapped_bytes,
+                    finished_job: !do_mod_upgrade,
                 },
                 !do_mod_upgrade,
             );
@@ -618,20 +629,31 @@ impl Store {
                         mailbox.push_result(
                             OsrJobResult::ModuleUpgrade {
                                 inst_idx,
-                                module,
+                                module: Some(module),
                                 elapsed_ns: mod_elapsed,
                                 mapped_bytes: mod_mapped,
                             },
                             true,
                         );
                     }
-                    _ => mailbox.cancel_slot(),
+                    _ => {
+                        mailbox.push_result(
+                            OsrJobResult::ModuleUpgrade {
+                                inst_idx,
+                                module: None,
+                                elapsed_ns: 0,
+                                mapped_bytes: 0,
+                            },
+                            true,
+                        );
+                    }
                 }
             }
         });
         if !submitted {
             self.osr_mailbox.cancel_slot();
             if let Some(inst) = self.instances.get_mut(inst_idx) {
+                inst.osr_in_flight = false;
                 inst.osr_sites_state.remove(&key);
                 if want_module_upgrade {
                     inst.osr_module_upgrade_requested = false;
@@ -643,6 +665,16 @@ impl Store {
             );
         }
         None
+    }
+
+    /// Returns `true` if `inst` is already backed by Cranelift Tier-2 code.
+    #[inline]
+    pub(crate) fn instance_is_optimized(&self, inst: InstanceId) -> bool {
+        inst.store_id == self.id
+            && self
+                .instances
+                .get(inst.id as usize)
+                .is_some_and(|st| !st.compiled.fuel_in_r13())
     }
 
     /// Returns total mid-loop OSR transitions performed by this store.
