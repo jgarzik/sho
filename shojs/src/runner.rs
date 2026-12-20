@@ -255,6 +255,7 @@ impl NodeDomain {
         // Node.js-style CLI sessions routinely compile large user JS files (e.g.
         // WPT `testharness.js` or bundled libraries) whose inline-IC WASM output
         // exceeds the conservative micro-domain kernel defaults.
+        spec.max_dynamic_modules = 4096;
         spec.max_dynamic_module_bytes = 16 * 1024 * 1024;
         spec.max_dynamic_code_bytes = 64 * 1024 * 1024;
         if cfg.unlimited_logs {

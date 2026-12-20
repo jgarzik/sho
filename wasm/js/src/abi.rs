@@ -2970,6 +2970,7 @@ pub extern "C" fn js_rt_call(
             && let ObjectKind::Function(JsFunction::Compiled(cf)) = rt.heap.get_object(fn_ref).kind
             && !cf.is_generator()
             && !cf.is_async()
+            && !cf.is_lazy()
         {
             return rt.call_compiled_from_shadow(
                 cf.script_id,
@@ -3419,6 +3420,16 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
         // - `\0TEST262_HOST\n`: install the opt-in `$262` host object.
         // - `\0MOD\n<specifier>\n<source>`: register an ES module source.
         // - `\0RUN_MOD\n<specifier>`: link and evaluate an ES module entrypoint.
+        if script == "\0LAZY_FORCE\n" {
+            rt.lazy_parse_config = crate::parser::LazyParseConfig::FORCE_ALL;
+            let _ = host_ipc_send(out_handle, b"ok");
+            continue;
+        }
+        if script == "\0LAZY_DISABLE\n" {
+            rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+            let _ = host_ipc_send(out_handle, b"ok");
+            continue;
+        }
         if script == "\0RESET\n" || script == "\0RESET_TEST262\n" {
             let install_262 = script == "\0RESET_TEST262\n";
             drop(rt);
