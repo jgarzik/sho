@@ -99,14 +99,16 @@ fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
         || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0)
         || sqe.opcode == OP_NET_SOCKET
         || (sqe.opcode == OP_NET_ACCEPT && (sqe.flags & !NET_ACCEPT_MULTISHOT) == 0)
-        || ((sqe.opcode == OP_NET_SEND || sqe.opcode == OP_NET_RECV)
-            && (sqe.flags & !NET_MSG_ADDR) == 0)
+        || (sqe.opcode == OP_NET_SEND
+            && (sqe.flags == NET_MSG_ADDR || sqe.flags == NET_SEND_NONBLOCK))
+        || (sqe.opcode == OP_NET_RECV && (sqe.flags & !NET_MSG_ADDR) == 0)
         || (sqe.opcode == OP_NET_SHUTDOWN && sqe.flags <= NET_SHUT_RDWR)
         || (sqe.opcode == OP_NET_SOCKOPT
             && (NET_SOCKOPT_SET..=NET_SOCKOPT_PEER_ADDR).contains(&sqe.flags))
         || (sqe.opcode == OP_DNS_RESOLVE && sqe.flags <= NET_AF_INET6)
         || (sqe.opcode == OP_PROC_INFO && (PROC_INFO_ARGV..=PROC_INFO_STDIO).contains(&sqe.flags))
         || (sqe.opcode == OP_PROC_SPAWN && (sqe.flags & !PROC_SPAWN_ALL_FLAGS) == 0)
+        || (sqe.opcode == OP_IPC_CALL && (sqe.flags & !IPC_CALL_DRAIN_REPLY) == 0)
 }
 
 fn lookup_channel(
@@ -330,8 +332,12 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
                         io_id,
                         owner_worker,
                         cancelled,
+                        is_net_send,
                         ..
                     } => {
+                        if is_net_send {
+                            rs.inflight_net_sends = rs.inflight_net_sends.saturating_sub(1);
+                        }
                         cancelled.store(true, Ordering::SeqCst);
                         cancel_io = Some((owner_worker, io_id));
                     }
@@ -427,6 +433,109 @@ fn handle_guest_random_bytes(
     }
 }
 
+/// Cap retained capacity of `ServiceEndpoint::reply_scratch` after huge calls.
+const MAX_RETAINED_SVC_SCRATCH: usize = 256 * 1024;
+
+fn handle_guest_ipc_call(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let ep_arc: Arc<Mutex<ServiceEndpoint>> = match lock_unpoisoned(caps).get_service(handle) {
+        Ok(ep) => ep,
+        Err(e) => return Ok(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
+    };
+    let resp_ptr = sqe.arg as u32;
+    let resp_cap = (sqe.arg >> 32) as u32 as usize;
+    if !validate_guest_range(caller, resp_ptr, resp_cap) {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+    }
+
+    if (sqe.flags & IPC_CALL_DRAIN_REPLY) != 0 {
+        if sqe.len != 0 {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        }
+        let drained = {
+            let mut ep = lock_unpoisoned(&ep_arc);
+            let Some(pending) = ep.pending_reply.as_ref() else {
+                return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+            };
+            if pending.len() > resp_cap {
+                return Ok(GuestCqe::new(
+                    sqe.user_data,
+                    RING_EBUFFER_TOO_SMALL,
+                    pending.len() as u32,
+                ));
+            }
+            ep.pending_reply.take().expect("checked present")
+        };
+        let n = drained.len();
+        caller.consume_fuel(n.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+        if caller.write_bytes(resp_ptr, &drained).is_err() {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        }
+        return Ok(GuestCqe::new(sqe.user_data, n as i32, n as u32));
+    }
+
+    let req_len = sqe.len as usize;
+    if !validate_guest_range(caller, sqe.ptr, req_len) {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+    }
+    // Charge request fuel BEFORE mutating host service state so an out-of-fuel
+    // domain cannot execute a host service operation.
+    caller.consume_fuel(req_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+
+    let reply_len = {
+        let mut ep = lock_unpoisoned(&ep_arc);
+        if req_len > ep.max_req_bytes {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        if ep.pending_reply.is_some() {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        }
+        let Ok(req_slice) = caller.read_slice(sqe.ptr, req_len) else {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        };
+        let ep_mut = &mut *ep;
+        ep_mut.reply_scratch.clear();
+        ep_mut.handler.call(req_slice, &mut ep_mut.reply_scratch);
+        let rlen = ep_mut.reply_scratch.len();
+        if rlen > ep_mut.max_resp_bytes {
+            ep_mut.reply_scratch.clear();
+            if ep_mut.reply_scratch.capacity() > MAX_RETAINED_SVC_SCRATCH {
+                ep_mut.reply_scratch.shrink_to(64 * 1024);
+            }
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        if rlen > resp_cap {
+            ep_mut.pending_reply = Some(std::mem::take(&mut ep_mut.reply_scratch));
+            return Ok(GuestCqe::new(
+                sqe.user_data,
+                RING_EBUFFER_TOO_SMALL,
+                rlen as u32,
+            ));
+        }
+        let write_ok = caller.write_bytes(resp_ptr, &ep_mut.reply_scratch).is_ok();
+        ep_mut.reply_scratch.clear();
+        if ep_mut.reply_scratch.capacity() > MAX_RETAINED_SVC_SCRATCH {
+            ep_mut.reply_scratch.shrink_to(64 * 1024);
+        }
+        if !write_ok {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        }
+        rlen
+    };
+    if reply_len > 0 {
+        caller.consume_fuel(reply_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+    }
+    Ok(GuestCqe::new(
+        sqe.user_data,
+        reply_len as i32,
+        reply_len as u32,
+    ))
+}
+
 /// Dispatches one validated guest SQE, returning `Ok(true)` if an async
 /// `io_uring` SQE was staged on the worker ring.
 fn dispatch_guest_sqe(
@@ -453,6 +562,7 @@ fn dispatch_guest_sqe(
         OP_LOG => push_ready(handle_guest_log(caller, caps, logs, sqe)?),
         OP_IPC_SEND => handle_guest_ipc_send(caller, caps, ring_state, sqe)?,
         OP_IPC_RECV => handle_guest_ipc_recv(caller, caps, ring_state, sqe)?,
+        OP_IPC_CALL => push_ready(handle_guest_ipc_call(caller, caps, sqe)?),
         OP_TIMEOUT => handle_guest_timeout(ring_state, sqe),
         OP_CANCEL => handle_guest_cancel(ring_state, sqe),
         OP_MODULE_COMPILE => push_ready(handle_guest_module_compile(
@@ -996,10 +1106,19 @@ pub(super) fn register_kernel_abi(
                     return Ok(());
                 }
 
+                // Fast path: when blocking (`min_complete > 0`) and we already
+                // satisfied `min_complete` from synchronous SQEs without staging
+                // new `io_uring` work, return immediately without paying an
+                // extra `io_uring_enter` poll syscall.
+                let already_ready = !need_io_poll
+                    && min_complete > 0
+                    && lock_unpoisoned(&ring_state).ready_cqes.len() >= min_complete;
+
                 // Fast path: when blocking (`min_complete > 0`) on a solo worker with
                 // only worker-local `AsyncIo` pending, submit staged SQEs AND wait in a
                 // single `io_uring_enter(to_submit, 1, GETEVENTS)` with zero fiber switches.
-                let solo_waited = if min_complete > 0
+                let solo_waited = if !already_ready
+                    && min_complete > 0
                     && try_solo_wait_current_worker_io(&ring_state, min_complete)
                 {
                     need_io_poll = false;
@@ -1008,7 +1127,8 @@ pub(super) fn register_kernel_abi(
                     false
                 };
 
-                if !solo_waited
+                if !already_ready
+                    && !solo_waited
                     && (need_io_poll || !lock_unpoisoned(&ring_state).pending.is_empty())
                 {
                     poll_current_worker_io();

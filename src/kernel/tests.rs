@@ -4239,3 +4239,248 @@ fn wasm_ctl_mem_read_write_streams_over_64kib_and_returns_efault_on_oob() {
     let out = kernel.spawn(spec).unwrap().join();
     assert_eq!(out.result, Ok(vec![Val::I32(1)]));
 }
+
+#[test]
+fn ipc_call_synchronous_service_overflow_drain_and_validation() {
+    struct StatefulService {
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::ipc::ServiceHandler for StatefulService {
+        fn call(&mut self, req: &[u8], out: &mut Vec<u8>) {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            match req.first().copied() {
+                Some(b'L') => {
+                    out.push(n as u8);
+                    out.extend(std::iter::repeat_n(0x5au8, 199));
+                }
+                Some(b'X') => {
+                    out.extend(std::iter::repeat_n(0xffu8, 600));
+                }
+                _ => {
+                    out.push(n as u8);
+                    out.extend_from_slice(req);
+                }
+            }
+        }
+    }
+
+    let kernel = Kernel::new(2);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let op_call = OP_IPC_CALL as u32;
+    let op_drain = (OP_IPC_CALL as u32) | ((IPC_CALL_DRAIN_REPLY as u32) << 16);
+    let op_close = OP_IO_CLOSE as u32;
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 2)
+          (data (i32.const 0x400) "hi")
+          (data (i32.const 0x410) "L")
+          (data (i32.const 0x420) "X")
+          (func $call_svc (param $op i32) (param $h i32) (param $req_ptr i32) (param $req_len i32) (param $resp_ptr i32) (param $resp_cap i32) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $req_ptr))
+            (i32.store (i32.const 0x10c) (local.get $req_len))
+            (i64.store (i32.const 0x110)
+              (i64.or
+                (i64.extend_i32_u (local.get $resp_ptr))
+                (i64.shl (i64.extend_i32_u (local.get $resp_cap)) (i64.const 32))))
+            (i64.store (i32.const 0x118) (i64.const 7))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (param $h i32) (result i32)
+            ;; 1. Normal echo: req="hi" -> [1, 'h', 'i'] (3 bytes).
+            (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x400) (i32.const 2) (i32.const 0x500) (i32.const 64)) (i32.const 3))
+              (then (return (i32.const -1))))
+            (if (i32.ne (i32.load8_u (i32.const 0x500)) (i32.const 1)) (then (return (i32.const -2))))
+            (if (i32.ne (i32.load8_u (i32.const 0x501)) (i32.const 104)) (then (return (i32.const -3))))
+
+            ;; 2. Short buffer overflow: req="L" -> 200B reply, resp_cap=32 -> RING_EBUFFER_TOO_SMALL + aux=200.
+            (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x410) (i32.const 1) (i32.const 0x500) (i32.const 32)) (i32.const {RING_EBUFFER_TOO_SMALL}))
+              (then (return (i32.const -4))))
+            (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 200))
+              (then (return (i32.const -5))))
+
+            ;; 3. Non-drain call while overflow reply pending -> RING_EINVAL (must not re-invoke).
+            (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x400) (i32.const 2) (i32.const 0x500) (i32.const 64)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -6))))
+
+            ;; 4. Drain reply into 256B buffer -> 200B, first byte == 2, last byte == 0x5a.
+            (if (i32.ne (call $call_svc (i32.const {op_drain}) (local.get $h) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const 256)) (i32.const 200))
+              (then (return (i32.const -7))))
+            (if (i32.ne (i32.load8_u (i32.const 0x600)) (i32.const 2)) (then (return (i32.const -8))))
+            (if (i32.ne (i32.load8_u (i32.const 0x6c7)) (i32.const 0x5a)) (then (return (i32.const -9))))
+
+            ;; 5. OOB reply pointer -> RING_EFAULT without invoking handler.
+            (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x400) (i32.const 2) (i32.const 0x1FFF0) (i32.const 64)) (i32.const {RING_EFAULT}))
+              (then (return (i32.const -10))))
+
+            ;; 6. Oversized request (> 256B max_req_bytes) -> RING_ELIMIT without invoking handler.
+            (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x400) (i32.const 300) (i32.const 0x600) (i32.const 256)) (i32.const {RING_ELIMIT}))
+              (then (return (i32.const -11))))
+
+            ;; 7. Oversized response (> 512B max_resp_bytes) -> RING_ELIMIT.
+            (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x420) (i32.const 1) (i32.const 0x600) (i32.const 1024)) (i32.const {RING_ELIMIT}))
+              (then (return (i32.const -12))))
+
+            ;; 8. OP_IO_CLOSE on service handle must fail and leave handle usable.
+            (if (i32.ne (call $call_svc (i32.const {op_close}) (local.get $h) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -13))))
+            (if (i32.ne (call $call_svc (i32.const {op_call}) (local.get $h) (i32.const 0x400) (i32.const 2) (i32.const 0x500) (i32.const 64)) (i32.const 3))
+              (then (return (i32.const -14))))
+            (i32.load8_u (i32.const 0x500))
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h = spec
+        .caps
+        .insert_service(
+            StatefulService {
+                calls: Arc::clone(&calls),
+            },
+            256,
+            512,
+        )
+        .unwrap();
+    spec.args = vec![Val::I32(h.raw() as i32)];
+    let out = kernel.spawn(spec).unwrap().join();
+    // Invocations: 1 ("hi"), 2 ("L"), 3 ("X"), 4 ("hi"). EFAULT/ELIMIT-req/EINVAL never invoked handler.
+    assert_eq!(out.result, Ok(vec![Val::I32(4)]));
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
+    use std::os::fd::FromRawFd;
+
+    let mut fds = [-1i32; 2];
+    // SAFETY: valid 2-element fd array for Unix stream socketpair.
+    assert_eq!(
+        unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        },
+        0
+    );
+    // Shrink socket send buffer so backpressure triggers reliably in a few writes.
+    let sndbuf: libc::c_int = 8192;
+    unsafe {
+        libc::setsockopt(
+            fds[0],
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const sndbuf).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    let kernel = Kernel::new(2);
+    let op_send = OP_NET_SEND as u32;
+    let op_send_nb = (OP_NET_SEND as u32) | ((NET_SEND_NONBLOCK as u32) << 16);
+    let eagain = libc::EAGAIN;
+    // Guest writes sequential u32 counters via NET_SEND_NONBLOCK until EAGAIN,
+    // then signals host reader by sending the rest via blocking/async OP_NET_SEND.
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 4)
+          (func $do_send (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (param $h i32) (result i32)
+            (local $i i32)
+            (local $sent i32)
+            (local $off i32)
+            (local $n i32)
+            (local $saw_eagain i32)
+            ;; Fill 64 KiB payload at 0x10000 with deterministic byte pattern.
+            (loop $fill
+              (i32.store8 (i32.add (i32.const 0x10000) (local.get $i))
+                (i32.and (i32.mul (local.get $i) (i32.const 131)) (i32.const 255)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $fill (i32.lt_u (local.get $i) (i32.const 65536)))
+            )
+            ;; 1. Pump 4 KiB chunks with NET_SEND_NONBLOCK until EAGAIN.
+            (loop $nb
+              (if (i32.ge_u (local.get $off) (i32.const 65536)) (then (br $nb)))
+              (local.set $n (call $do_send (i32.const {op_send_nb}) (local.get $h)
+                (i32.add (i32.const 0x10000) (local.get $off))
+                (i32.const 4096)))
+              (if (i32.gt_s (local.get $n) (i32.const 0))
+                (then
+                  (local.set $off (i32.add (local.get $off) (local.get $n)))
+                  (if (i32.lt_u (local.get $off) (i32.const 65536)) (then (br $nb)))
+                )
+                (else
+                  (if (i32.and
+                        (i32.eq (local.get $n) (i32.const {RING_EIO}))
+                        (i32.eq (i32.load (i32.const 0x20c)) (i32.const {eagain})))
+                    (then (local.set $saw_eagain (i32.const 1)))
+                    (else (return (i32.const -1))))
+                ))
+            )
+            ;; 2. Send all remaining bytes via normal OP_NET_SEND (falls back to io_uring).
+            (loop $rest
+              (if (i32.lt_u (local.get $off) (i32.const 65536))
+                (then
+                  (local.set $n (call $do_send (i32.const {op_send}) (local.get $h)
+                    (i32.add (i32.const 0x10000) (local.get $off))
+                    (i32.sub (i32.const 65536) (local.get $off))))
+                  (if (i32.le_s (local.get $n) (i32.const 0)) (then (return (i32.const -2))))
+                  (local.set $off (i32.add (local.get $off) (local.get $n)))
+                  (br $rest)
+                ))
+            )
+            (local.set $sent (local.get $off))
+            (i32.add (local.get $sent) (local.get $saw_eagain))
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h = spec
+        .caps
+        .insert_socket_fd(guest_fd, libc::AF_UNIX, libc::SOCK_STREAM, Rights::NET_ALL)
+        .unwrap();
+    spec.args = vec![Val::I32(h.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    // Give the guest a brief moment to fill SO_SNDBUF and hit EAGAIN, then drain all 64 KiB.
+    std::thread::sleep(Duration::from_millis(15));
+    let mut got = Vec::with_capacity(65536);
+    let mut tmp = [0u8; 4096];
+    while got.len() < 65536 {
+        let n = unsafe {
+            libc::recv(
+                peer_fd.as_raw_fd(),
+                tmp.as_mut_ptr().cast::<libc::c_void>(),
+                tmp.len(),
+                0,
+            )
+        };
+        assert!(n > 0, "peer recv failed: {n}");
+        got.extend_from_slice(&tmp[..n as usize]);
+    }
+    let out = dom.join();
+    // 65536 bytes sent + saw_eagain (1) = 65537.
+    assert_eq!(out.result, Ok(vec![Val::I32(65537)]));
+    for (i, &b) in got.iter().enumerate() {
+        assert_eq!(b, ((i * 131) & 0xff) as u8, "byte mismatch at offset {i}");
+    }
+}

@@ -1021,8 +1021,44 @@ pub(crate) struct CloseFdOutcome {
 /// operations can clone a reference, guarantee the descriptor is never closed or
 /// reused while the Linux kernel is actively executing an async request on it,
 /// and keep the descriptor counted against `max_open_fds` until it truly closes.
+/// Synchronous request-reply host service handler invoked inline via
+/// `OP_IPC_CALL`.
+///
+/// Implementations run directly on the calling scheduler worker thread with
+/// zero OS thread hop or channel queue allocation while preserving the exact
+/// serialized capability boundary behind `sho.ring_enter`.
+pub trait ServiceHandler: Send + 'static {
+    /// Dispatches one binary request `req`, appending the binary reply into `out`.
+    fn call(&mut self, req: &[u8], out: &mut Vec<u8>);
+}
+
+pub(crate) struct ServiceEndpoint {
+    pub(crate) handler: Box<dyn ServiceHandler>,
+    pub(crate) reply_scratch: Vec<u8>,
+    pub(crate) pending_reply: Option<Vec<u8>>,
+    pub(crate) max_req_bytes: usize,
+    pub(crate) max_resp_bytes: usize,
+}
+
+impl ServiceEndpoint {
+    pub(crate) fn new(
+        handler: impl ServiceHandler,
+        max_req_bytes: usize,
+        max_resp_bytes: usize,
+    ) -> Self {
+        Self {
+            handler: Box::new(handler),
+            reply_scratch: Vec::new(),
+            pending_reply: None,
+            max_req_bytes: max_req_bytes.max(1),
+            max_resp_bytes: max_resp_bytes.max(1),
+        }
+    }
+}
+
 pub(crate) enum CapResource {
     Channel(ChannelEndpoint),
+    Service(Arc<Mutex<ServiceEndpoint>>),
     Dir {
         fd: Arc<TrackedFd>,
         is_host_root: bool,
@@ -1061,7 +1097,11 @@ impl CapResource {
                     sys_io::kill_and_reap_pidfd(pidfd.as_raw_fd());
                 }
             }
-            Self::Dir { .. } | Self::File { .. } | Self::Pipe(_) | Self::Socket { .. } => {}
+            Self::Service(_)
+            | Self::Dir { .. }
+            | Self::File { .. }
+            | Self::Pipe(_)
+            | Self::Socket { .. } => {}
         }
     }
 }
@@ -1345,6 +1385,23 @@ impl CapTable {
         self.insert_resource(CapResource::Channel(endpoint), rights)
     }
 
+    /// Inserts a synchronous host [`ServiceHandler`] capability invoked inline
+    /// via `OP_IPC_CALL` (`Rights::SEND | Rights::RECV`) with bounded request
+    /// and response sizes.
+    pub fn insert_service(
+        &mut self,
+        handler: impl ServiceHandler,
+        max_req_bytes: usize,
+        max_resp_bytes: usize,
+    ) -> Result<CapHandle, CapError> {
+        let ep = Arc::new(Mutex::new(ServiceEndpoint::new(
+            handler,
+            max_req_bytes,
+            max_resp_bytes,
+        )));
+        self.insert_resource(CapResource::Service(ep), Rights::SEND.union(Rights::RECV))
+    }
+
     /// Opens host directory `path` (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) and
     /// inserts it as a capability-scoped directory root with `rights`.
     pub fn insert_dir(
@@ -1620,7 +1677,20 @@ impl CapTable {
             | CapResource::Pipe(fd)
             | CapResource::Socket { fd, .. }
             | CapResource::Process { pidfd: fd, .. } => Ok(fd.as_raw_fd()),
-            CapResource::Channel(_) => Err(CapError::WrongResourceType),
+            CapResource::Channel(_) | CapResource::Service(_) => Err(CapError::WrongResourceType),
+        }
+    }
+
+    /// Clones the synchronous [`ServiceEndpoint`] for `handle` if it satisfies
+    /// `Rights::SEND | Rights::RECV`.
+    pub(crate) fn get_service(
+        &self,
+        handle: CapHandle,
+    ) -> Result<Arc<Mutex<ServiceEndpoint>>, CapError> {
+        let slot = self.validate_slot(handle, Rights::SEND.union(Rights::RECV))?;
+        match slot.resource.as_ref().expect("checked present") {
+            CapResource::Service(ep) => Ok(Arc::clone(ep)),
+            _ => Err(CapError::WrongResourceType),
         }
     }
 
@@ -1755,7 +1825,12 @@ impl CapTable {
         if slot.retired || slot.generation != handle.generation() || slot.resource.is_none() {
             return Err(CapError::StaleHandle);
         }
-        if reject_channel && matches!(slot.resource.as_ref(), Some(CapResource::Channel(_))) {
+        if reject_channel
+            && matches!(
+                slot.resource.as_ref(),
+                Some(CapResource::Channel(_) | CapResource::Service(_))
+            )
+        {
             return Err(CapError::WrongResourceType);
         }
         let res = slot.resource.take().expect("checked present");
@@ -1801,7 +1876,9 @@ impl CapTable {
                 }
                 (pidfd, false)
             }
-            CapResource::Channel(_) => unreachable!("reject_channel=true"),
+            CapResource::Channel(_) | CapResource::Service(_) => {
+                unreachable!("reject_channel=true")
+            }
         };
         let handle = match Arc::try_unwrap(arc_fd) {
             Ok(exclusive) => CloseFdHandle::Exclusive(exclusive),
