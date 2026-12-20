@@ -725,3 +725,273 @@ fn component_model_wasi_cli_io_clocks_random_and_guest_resources_end_to_end() {
     assert_eq!(res, Ok(7));
     assert_eq!(stdout, "COMP:hello-component");
 }
+
+#[test]
+fn wasi_preview1_readdir_pagination_dynamic_append_and_poll_clock_validation() {
+    let dir = std::env::temp_dir().join(format!(
+        "sho_wasi_p1_sec_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..80 {
+        fs::write(dir.join(format!("entry_{i:03}.txt")), b"x").unwrap();
+    }
+    fs::write(dir.join("append.txt"), b"HEAD").unwrap();
+
+    let guest = wat_bytes(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_readdir" (func $fd_readdir (param i32 i32 i32 i64 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $set_flags (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+          (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+          (memory (export "memory") 2)
+          (data (i32.const 0x100) "append.txt")
+          (data (i32.const 0x120) "_TAIL")
+          (func (export "_start")
+            (local $cookie i64)
+            (local $used i32)
+            (local $pos i32)
+            (local $namelen i32)
+            (local $count i32)
+            (local $fd i32)
+
+            ;; 1. Paginate fd_readdir with a small 96-byte buffer until EOF; must see >= 80 entries.
+            (block $done
+              (loop $lp
+                (if (i32.ne (call $fd_readdir (i32.const 3) (i32.const 0x200) (i32.const 96) (local.get $cookie) (i32.const 0x180)) (i32.const 0))
+                  (then (call $proc_exit (i32.const 10))))
+                (local.set $used (i32.load (i32.const 0x180)))
+                (br_if $done (i32.eq (local.get $used) (i32.const 0)))
+                (local.set $pos (i32.const 0))
+                (block $inner_done
+                  (loop $inner
+                    (br_if $inner_done (i32.gt_u (i32.add (local.get $pos) (i32.const 24)) (local.get $used)))
+                    (local.set $namelen (i32.load (i32.add (i32.const 0x200) (i32.add (local.get $pos) (i32.const 16)))))
+                    (br_if $inner_done (i32.gt_u (i32.add (i32.add (local.get $pos) (i32.const 24)) (local.get $namelen)) (local.get $used)))
+                    (local.set $cookie (i64.load (i32.add (i32.const 0x200) (local.get $pos))))
+                    (local.set $count (i32.add (local.get $count) (i32.const 1)))
+                    (local.set $pos (i32.add (i32.add (local.get $pos) (i32.const 24)) (local.get $namelen)))
+                    (br $inner)
+                  )
+                )
+                (br_if $done (i32.lt_u (local.get $used) (i32.const 96)))
+                (br $lp)
+              )
+            )
+            (if (i32.lt_u (local.get $count) (i32.const 80))
+              (then (call $proc_exit (i32.const 11))))
+
+            ;; 2. Open append.txt WITHOUT O_APPEND, then dynamically enable FDFLAGS_APPEND (1)
+            ;;    and write "_TAIL" -> file must become "HEAD_TAIL".
+            (if (i32.ne (call $path_open (i32.const 3) (i32.const 0) (i32.const 0x100) (i32.const 10)
+                          (i32.const 0) (i64.const 0x3fffffff) (i64.const 0x3fffffff) (i32.const 0) (i32.const 0x190)) (i32.const 0))
+              (then (call $proc_exit (i32.const 12))))
+            (local.set $fd (i32.load (i32.const 0x190)))
+            (if (i32.ne (call $set_flags (local.get $fd) (i32.const 1)) (i32.const 0))
+              (then (call $proc_exit (i32.const 13))))
+            (i32.store (i32.const 0x1a0) (i32.const 0x120))
+            (i32.store (i32.const 0x1a4) (i32.const 5))
+            (if (i32.ne (call $fd_write (local.get $fd) (i32.const 0x1a0) (i32.const 1) (i32.const 0x1a8)) (i32.const 0))
+              (then (call $proc_exit (i32.const 14))))
+            (drop (call $fd_close (local.get $fd)))
+
+            ;; 3. poll_oneoff with invalid clock_id=99 (relative, flags=0) must return ERRNO_INVAL (28) in event.error.
+            (i64.store (i32.const 0x300) (i64.const 777))
+            (i32.store8 (i32.const 0x308) (i32.const 0)) ;; EVENTTYPE_CLOCK
+            (i32.store (i32.const 0x310) (i32.const 99)) ;; invalid clock_id
+            (i64.store (i32.const 0x318) (i64.const 1000))
+            (i32.store16 (i32.const 0x328) (i32.const 0)) ;; relative (no ABSTIME)
+            (if (i32.ne (call $poll (i32.const 0x300) (i32.const 0x400) (i32.const 1) (i32.const 0x480)) (i32.const 0))
+              (then (call $proc_exit (i32.const 15))))
+            (if (i32.ne (i32.load16_u (i32.const 0x408)) (i32.const 28)) ;; ERRNO_INVAL
+              (then (call $proc_exit (i32.const 16))))
+
+            (call $proc_exit (i32.const 0))
+          )
+        )"#,
+    );
+
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 0,
+        export_name: "_start",
+        payload: &guest,
+        argv: vec!["p1_sec".into()],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[(&dir, false, "/work")],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    let appended = fs::read_to_string(dir.join("append.txt")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(res, Ok(0));
+    assert_eq!(appended, "HEAD_TAIL");
+}
+
+#[test]
+fn component_model_reentrant_dtor_and_resource_type_confusion_rejection() {
+    // Core mod 0: defines memory, exports `dtor` which RE-ENTRANTLY calls `wasi:clocks/monotonic-clock#now`!
+    let dtor_mod = wat_bytes(
+        r#"(module
+          (import "clk" "now" (func $now (result i64)))
+          (memory (export "memory") 1)
+          (func (export "dtor") (param i32)
+            (if (i64.gt_u (call $now) (i64.const 0))
+              (then (i32.store (i32.const 0x20) (local.get 0))))
+          )
+        )"#,
+    );
+    // Core mod 1: exercises re-entrant dtor, then (when `trigger_bad == 1`) tries to drop a stdout handle via guest dtor.
+    let main_mod = |trigger_bad: i32| {
+        wat_bytes(&format!(
+            r#"(module
+              (import "mem" "memory" (memory 1))
+              (import "stdout" "get-stdout" (func $get_stdout (result i32)))
+              (import "res" "new" (func $res_new (param i32) (result i32)))
+              (import "res" "drop" (func $res_drop (param i32)))
+              (func (export "run") (result i32)
+                (local $rh i32)
+                (local $out i32)
+                (local.set $rh (call $res_new (i32.const 99)))
+                (call $res_drop (local.get $rh))
+                (if (i32.ne (i32.load (i32.const 0x20)) (i32.const 99))
+                  (then (return (i32.const 1))))
+                (if (i32.const {trigger_bad})
+                  (then
+                    (local.set $out (call $get_stdout))
+                    ;; Type confusion attempt: pass host output-stream handle to guest resource.drop!
+                    (call $res_drop (local.get $out))
+                  )
+                )
+                (i32.const 0)
+              )
+            )"#
+        ))
+    };
+
+    let build_comp = |trigger_bad: i32| {
+        let mut comp = COMPONENT_PREAMBLE.to_vec();
+        push_sec(&mut comp, 1, &dtor_mod);
+        push_sec(&mut comp, 1, &main_mod(trigger_bad));
+
+        // Types: 0=instance{}, 1=result, 2=func()->result
+        let mut tys = vec![3, 0x42, 0, 0x6a, 0, 0, 0x40, 0, 0, 1];
+        push_sec(&mut comp, 7, &tys);
+        tys.clear();
+
+        // Imports: inst 0 = wasi:clocks/monotonic-clock@0.2.0, inst 1 = wasi:cli/stdout@0.2.0
+        let mut imps = vec![2];
+        for iface in ["wasi:clocks/monotonic-clock@0.2.0", "wasi:cli/stdout@0.2.0"] {
+            imps.push(0x01);
+            push_str_leb(&mut imps, iface);
+            imps.extend_from_slice(&[0x05, 0]);
+        }
+        push_sec(&mut comp, 10, &imps);
+
+        // Component func aliases: func 0 = now, func 1 = get-stdout
+        let mut fa = vec![2, 0x01, 0x00, 0];
+        push_str_leb(&mut fa, "now");
+        fa.extend_from_slice(&[0x01, 0x00, 1]);
+        push_str_leb(&mut fa, "get-stdout");
+        push_sec(&mut comp, 6, &fa);
+
+        // Lower func 0 (now) -> core func 0; lower func 1 (get-stdout) -> core func 1
+        push_sec(&mut comp, 8, &[2, 0x01, 0x00, 0, 0, 0x01, 0x00, 1, 0]);
+
+        // Core instance 0 = { "now" => core func 0 }
+        // Core instance 1 = instantiate mod 0 with { "clk" => ci 0 }
+        let mut ci = vec![2, 0x01, 1];
+        push_str_leb(&mut ci, "now");
+        ci.extend_from_slice(&[0x00, 0]);
+        ci.extend_from_slice(&[0x00, 0, 1]);
+        push_str_leb(&mut ci, "clk");
+        ci.extend_from_slice(&[0x12, 0]);
+        push_sec(&mut comp, 2, &ci);
+
+        // Core alias from ci 1: core func 2 = "dtor"
+        let mut ca = vec![1, 0x00, 0x00, 0x01, 1];
+        push_str_leb(&mut ca, "dtor");
+        push_sec(&mut comp, 6, &ca);
+
+        // Type 3 = resource (rep=i32, dtor=core func 2)
+        push_sec(&mut comp, 7, &[1, 0x3f, 0x7f, 0x01, 2]);
+
+        // Canon resource.new(3) -> core func 3; resource.drop(3) -> core func 4
+        push_sec(&mut comp, 8, &[2, 0x02, 3, 0x03, 3]);
+
+        // Core instance 2 = { "get-stdout" => core func 1 }
+        // Core instance 3 = { "new" => core func 3, "drop" => core func 4 }
+        // Core instance 4 = instantiate mod 1 with { mem=>1, stdout=>2, res=>3 }
+        let mut ci2 = vec![3, 0x01, 1];
+        push_str_leb(&mut ci2, "get-stdout");
+        ci2.extend_from_slice(&[0x00, 1]);
+        ci2.extend_from_slice(&[0x01, 2]);
+        push_str_leb(&mut ci2, "new");
+        ci2.extend_from_slice(&[0x00, 3]);
+        push_str_leb(&mut ci2, "drop");
+        ci2.extend_from_slice(&[0x00, 4]);
+        ci2.extend_from_slice(&[0x00, 1, 3]);
+        for &(n, idx) in &[("mem", 1u8), ("stdout", 2), ("res", 3)] {
+            push_str_leb(&mut ci2, n);
+            ci2.extend_from_slice(&[0x12, idx]);
+        }
+        push_sec(&mut comp, 2, &ci2);
+
+        // Core func 5 = ci 4 :: "run"
+        let mut ca2 = vec![1, 0x00, 0x00, 0x01, 4];
+        push_str_leb(&mut ca2, "run");
+        push_sec(&mut comp, 6, &ca2);
+
+        // Canon lift core func 5 as type 2 -> component func 2
+        push_sec(&mut comp, 8, &[1, 0x00, 0x00, 5, 0, 2]);
+
+        // Export "run" = func 2
+        let mut ex = vec![1, 0x00];
+        push_str_leb(&mut ex, "run");
+        ex.extend_from_slice(&[0x01, 2, 0x00]);
+        push_sec(&mut comp, 11, &ex);
+
+        decode_component(&comp)
+            .expect("decode")
+            .encode_plan()
+            .expect("plan")
+    };
+
+    // 1. Re-entrant guest dtor calling monotonic-clock.now succeeds with zero RefCell conflict!
+    let (ok_res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "run",
+        payload: &build_comp(0),
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert_eq!(ok_res, Ok(0));
+
+    // 2. Dropping a host stdout stream handle through a guest resource.drop MUST fail!
+    let (bad_res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "run",
+        payload: &build_comp(1),
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert!(
+        bad_res.is_err(),
+        "expected resource type mismatch error, got {bad_res:?}"
+    );
+}

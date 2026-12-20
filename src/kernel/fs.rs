@@ -1160,6 +1160,9 @@ pub(super) fn handle_guest_fs_utimens(
     caps: &Arc<Mutex<CapTable>>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
+    if (sqe.flags & !FS_STAT_NOFOLLOW) != 0 {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+    }
     let total_len = sqe.len as usize;
     if total_len < 32 {
         return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
@@ -1171,20 +1174,6 @@ pub(super) fn handle_guest_fs_utimens(
     if path_len == 0 && (sqe.flags & FS_STAT_NOFOLLOW) != 0 {
         return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
-    let Some(raw) = read_guest_bytes_checked(caller, sqe.ptr, total_len) else {
-        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
-    };
-    let atime_sec = i64::from_le_bytes(raw[0..8].try_into().expect("8B"));
-    let atime_nsec = i64::from_le_bytes(raw[8..16].try_into().expect("8B"));
-    let mtime_sec = i64::from_le_bytes(raw[16..24].try_into().expect("8B"));
-    let mtime_nsec = i64::from_le_bytes(raw[24..32].try_into().expect("8B"));
-    let times = match (
-        decode_utime_spec(atime_sec, atime_nsec),
-        decode_utime_spec(mtime_sec, mtime_nsec),
-    ) {
-        (Ok(a), Ok(m)) => [a, m],
-        (Err(e), _) | (_, Err(e)) => return Ok(os_errno_to_cqe(sqe.user_data, e)),
-    };
 
     if path_len == 0 {
         let (fd, _, _) = match lock_unpoisoned(caps)
@@ -1194,6 +1183,20 @@ pub(super) fn handle_guest_fs_utimens(
             Err(e) => return Ok(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
         };
         caller.consume_fuel(1)?;
+        let Some(raw) = read_guest_bytes_checked(caller, sqe.ptr, total_len) else {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        };
+        let atime_sec = i64::from_le_bytes(raw[0..8].try_into().expect("8B"));
+        let atime_nsec = i64::from_le_bytes(raw[8..16].try_into().expect("8B"));
+        let mtime_sec = i64::from_le_bytes(raw[16..24].try_into().expect("8B"));
+        let mtime_nsec = i64::from_le_bytes(raw[24..32].try_into().expect("8B"));
+        let times = match (
+            decode_utime_spec(atime_sec, atime_nsec),
+            decode_utime_spec(mtime_sec, mtime_nsec),
+        ) {
+            (Ok(a), Ok(m)) => [a, m],
+            (Err(e), _) | (_, Err(e)) => return Ok(os_errno_to_cqe(sqe.user_data, e)),
+        };
         // SAFETY: `fd` is a valid open descriptor and `times` is a valid 2-element timespec array.
         let rc = unsafe { libc::futimens(fd.as_raw_fd(), times.as_ptr()) };
         return Ok(if rc == 0 {
@@ -1209,21 +1212,60 @@ pub(super) fn handle_guest_fs_utimens(
             Err(e) => return Ok(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
         };
     caller.consume_fuel(path_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
-    let (parent_fd, leaf) =
-        match resolve_parent_beneath(base_fd.as_raw_fd(), is_host_root, &raw[32..]) {
-            Ok(v) => v,
+    let Some(raw) = read_guest_bytes_checked(caller, sqe.ptr, total_len) else {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+    };
+    let atime_sec = i64::from_le_bytes(raw[0..8].try_into().expect("8B"));
+    let atime_nsec = i64::from_le_bytes(raw[8..16].try_into().expect("8B"));
+    let mtime_sec = i64::from_le_bytes(raw[16..24].try_into().expect("8B"));
+    let mtime_nsec = i64::from_le_bytes(raw[24..32].try_into().expect("8B"));
+    let times = match (
+        decode_utime_spec(atime_sec, atime_nsec),
+        decode_utime_spec(mtime_sec, mtime_nsec),
+    ) {
+        (Ok(a), Ok(m)) => [a, m],
+        (Err(e), _) | (_, Err(e)) => return Ok(os_errno_to_cqe(sqe.user_data, e)),
+    };
+
+    let rc = if (sqe.flags & FS_STAT_NOFOLLOW) != 0 {
+        let (parent_fd, leaf) =
+            match resolve_parent_beneath(base_fd.as_raw_fd(), is_host_root, &raw[32..]) {
+                Ok(v) => v,
+                Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
+            };
+        let target_dfd = parent_fd
+            .as_ref()
+            .map_or(base_fd.as_raw_fd(), |f| f.as_raw_fd());
+        // SAFETY: `target_dfd`, `leaf`, and `times` are all valid for the duration of the syscall.
+        unsafe {
+            libc::utimensat(
+                target_dfd,
+                leaf.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        }
+    } else {
+        // Resolve the full path (including any symlinks in the leaf) confined beneath
+        // `base_fd` via `openat2(O_PATH | RESOLVE_BENEATH)` so symlinks cannot escape.
+        let cpath = match validate_guest_rel_path(&raw[32..]) {
+            Ok(p) => p,
             Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
         };
-    let target_dfd = parent_fd
-        .as_ref()
-        .map_or(base_fd.as_raw_fd(), |f| f.as_raw_fd());
-    let at_flags = if (sqe.flags & FS_STAT_NOFOLLOW) != 0 {
-        libc::AT_SYMLINK_NOFOLLOW
-    } else {
-        0
+        let how = OpenHow {
+            flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: dir_resolve_flag_for(is_host_root) | RESOLVE_NO_MAGICLINKS,
+        };
+        let target_fd = match crate::io::openat2_raw(base_fd.as_raw_fd(), &cpath, &how) {
+            Ok(fd) => fd,
+            Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
+        };
+        let proc_path =
+            CString::new(format!("/proc/self/fd/{}", target_fd.as_raw_fd())).expect("numeric fd");
+        // SAFETY: `target_fd` stays open across `utimensat`; `/proc/self/fd/<fd>` targets its inode.
+        unsafe { libc::utimensat(libc::AT_FDCWD, proc_path.as_ptr(), times.as_ptr(), 0) }
     };
-    // SAFETY: `target_dfd`, `leaf`, and `times` are all valid for the duration of the syscall.
-    let rc = unsafe { libc::utimensat(target_dfd, leaf.as_ptr(), times.as_ptr(), at_flags) };
     Ok(if rc == 0 {
         GuestCqe::ok(sqe.user_data, 0)
     } else {
@@ -1236,9 +1278,30 @@ pub(super) fn handle_guest_fs_link(
     caps: &Arc<Mutex<CapTable>>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    if sqe.len != 16 {
+    if sqe.len != 16 || sqe.arg > u64::from(u32::MAX) || (sqe.flags & !FS_LINK_FOLLOW) != 0 {
         return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
+    let ((old_base, old_is_root), (new_base, new_is_root)) = {
+        let table = lock_unpoisoned(caps);
+        let (old_fd, old_rights, old_is_root) =
+            match table.get_dir_fd(CapHandle::from_raw(sqe.handle), Rights::FS_OPEN) {
+                Ok(v) => v,
+                Err(e) => return Ok(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
+            };
+        let (new_fd, new_rights, new_is_root) =
+            match table.get_dir_fd(CapHandle::from_raw(sqe.arg as u32), Rights::FS_CREATE) {
+                Ok(v) => v,
+                Err(e) => return Ok(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
+            };
+        // Prevent escalating access rights by hard-linking an inode from a more
+        // restricted directory (e.g. read-only) into a more permissive directory.
+        let dest_access = new_rights.intersection(Rights::FS_READ.union(Rights::FS_WRITE));
+        if !old_rights.contains(dest_access) {
+            return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
+        }
+        ((old_fd, old_is_root), (new_fd, new_is_root))
+    };
+    caller.consume_fuel(1)?;
     let Some(desc) = read_guest_bytes_checked(caller, sqe.ptr, 16) else {
         return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     };
@@ -1256,19 +1319,6 @@ pub(super) fn handle_guest_fs_link(
             },
         ));
     }
-    let ((old_base, old_is_root), (new_base, new_is_root)) = {
-        let table = lock_unpoisoned(caps);
-        let old_dir = match table.get_dir_fd(CapHandle::from_raw(sqe.handle), Rights::FS_OPEN) {
-            Ok((fd, _, is_root)) => (fd, is_root),
-            Err(e) => return Ok(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
-        };
-        let new_dir = match table.get_dir_fd(CapHandle::from_raw(sqe.arg as u32), Rights::FS_CREATE)
-        {
-            Ok((fd, _, is_root)) => (fd, is_root),
-            Err(e) => return Ok(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
-        };
-        (old_dir, new_dir)
-    };
     caller.consume_fuel(
         old_len
             .saturating_add(new_len)
@@ -1281,36 +1331,54 @@ pub(super) fn handle_guest_fs_link(
     ) else {
         return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     };
-    let (old_parent, old_leaf) =
-        match resolve_parent_beneath(old_base.as_raw_fd(), old_is_root, &old_bytes) {
-            Ok(v) => v,
-            Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
-        };
     let (new_parent, new_leaf) =
         match resolve_parent_beneath(new_base.as_raw_fd(), new_is_root, &new_bytes) {
             Ok(v) => v,
             Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
         };
-    let old_dfd = old_parent
-        .as_ref()
-        .map_or(old_base.as_raw_fd(), |f| f.as_raw_fd());
     let new_dfd = new_parent
         .as_ref()
         .map_or(new_base.as_raw_fd(), |f| f.as_raw_fd());
-    let at_flags = if (sqe.flags & FS_LINK_FOLLOW) != 0 {
-        libc::AT_SYMLINK_FOLLOW
+
+    let rc = if (sqe.flags & FS_LINK_FOLLOW) != 0 {
+        // Resolve the source path (including leaf symlinks) confined beneath `old_base`
+        // via `openat2(O_PATH | RESOLVE_BENEATH)` so symlinks cannot link external files.
+        let old_cpath = match validate_guest_rel_path(&old_bytes) {
+            Ok(p) => p,
+            Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
+        };
+        let how = OpenHow {
+            flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: dir_resolve_flag_for(old_is_root) | RESOLVE_NO_MAGICLINKS,
+        };
+        let target_fd = match crate::io::openat2_raw(old_base.as_raw_fd(), &old_cpath, &how) {
+            Ok(fd) => fd,
+            Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
+        };
+        let proc_path =
+            CString::new(format!("/proc/self/fd/{}", target_fd.as_raw_fd())).expect("numeric fd");
+        // SAFETY: `target_fd` stays open across `linkat`; `/proc/self/fd/<fd>` resolves to its inode.
+        unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                proc_path.as_ptr(),
+                new_dfd,
+                new_leaf.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        }
     } else {
-        0
-    };
-    // SAFETY: Both directory fds and leaf CStrings are valid and pinned for the syscall.
-    let rc = unsafe {
-        libc::linkat(
-            old_dfd,
-            old_leaf.as_ptr(),
-            new_dfd,
-            new_leaf.as_ptr(),
-            at_flags,
-        )
+        let (old_parent, old_leaf) =
+            match resolve_parent_beneath(old_base.as_raw_fd(), old_is_root, &old_bytes) {
+                Ok(v) => v,
+                Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
+            };
+        let old_dfd = old_parent
+            .as_ref()
+            .map_or(old_base.as_raw_fd(), |f| f.as_raw_fd());
+        // SAFETY: Both directory fds and leaf CStrings are valid and pinned for the syscall.
+        unsafe { libc::linkat(old_dfd, old_leaf.as_ptr(), new_dfd, new_leaf.as_ptr(), 0) }
     };
     Ok(if rc == 0 {
         GuestCqe::ok(sqe.user_data, 0)

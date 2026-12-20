@@ -159,7 +159,8 @@ pub fn scan_core_module(wasm: &[u8]) -> Option<CoreModuleMeta> {
             2 => {
                 let mut sc = Cursor::new(payload);
                 let count = sc.read_u32()? as usize;
-                meta.imports.reserve(count);
+                meta.imports
+                    .reserve(count.min(sc.bytes.len().saturating_sub(sc.pos)).min(4096));
                 for _ in 0..count {
                     let module = sc.read_name()?;
                     let name = sc.read_name()?;
@@ -191,7 +192,8 @@ pub fn scan_core_module(wasm: &[u8]) -> Option<CoreModuleMeta> {
             7 => {
                 let mut sc = Cursor::new(payload);
                 let count = sc.read_u32()? as usize;
-                meta.exports.reserve(count);
+                meta.exports
+                    .reserve(count.min(sc.bytes.len().saturating_sub(sc.pos)).min(4096));
                 for _ in 0..count {
                     let name = sc.read_name()?;
                     let kind = sc.read_u8()?;

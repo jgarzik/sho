@@ -13,6 +13,7 @@
   const ERRNO_INVAL = 28;
   const ERRNO_IO = 29;
   const ERRNO_ISDIR = 31;
+  const ERRNO_LOOP = 32;
   const ERRNO_NAMETOOLONG = 37;
   const ERRNO_NOENT = 44;
   const ERRNO_NOSYS = 52;
@@ -34,12 +35,52 @@
   const OFLAGS_TRUNC = 8;
   const FDFLAGS_APPEND = 1;
 
-  const RIGHT_FD_READ = 2n;
-  const RIGHT_FD_SEEK = 4n;
-  const RIGHT_FD_TELL = 32n;
-  const RIGHT_FD_WRITE = 64n;
+  // Kernel `OP_FS_OPENAT` flag bits.
+  const FS_OPEN_READ = 1 << 0;
+  const FS_OPEN_WRITE = 1 << 1;
+  const FS_OPEN_CREATE = 1 << 2;
+  const FS_OPEN_TRUNC = 1 << 3;
+  const FS_OPEN_APPEND = 1 << 4;
+  const FS_OPEN_EXCL = 1 << 5;
+  const FS_OPEN_DIRECTORY = 1 << 6;
+  const FS_OPEN_NOFOLLOW = 1 << 7;
+
+  // WASI Preview 1 capability right bits.
+  const RIGHT_FD_DATASYNC = 1n << 0n;
+  const RIGHT_FD_READ = 1n << 1n;
+  const RIGHT_FD_SEEK = 1n << 2n;
+  const RIGHT_FD_FDSTAT_SET_FLAGS = 1n << 3n;
+  const RIGHT_FD_SYNC = 1n << 4n;
+  const RIGHT_FD_TELL = 1n << 5n;
+  const RIGHT_FD_WRITE = 1n << 6n;
+  const RIGHT_FD_ADVISE = 1n << 7n;
+  const RIGHT_FD_ALLOCATE = 1n << 8n;
+  const RIGHT_PATH_CREATE_DIRECTORY = 1n << 9n;
+  const RIGHT_PATH_CREATE_FILE = 1n << 10n;
+  const RIGHT_PATH_OPEN = 1n << 13n;
+  const RIGHT_FD_READDIR = 1n << 14n;
+  const RIGHT_PATH_RENAME_SOURCE = 1n << 16n;
+  const RIGHT_PATH_RENAME_TARGET = 1n << 17n;
+  const RIGHT_PATH_FILESTAT_GET = 1n << 18n;
+  const RIGHT_PATH_FILESTAT_SET_SIZE = 1n << 19n;
+  const RIGHT_FD_FILESTAT_GET = 1n << 21n;
+  const RIGHT_FD_FILESTAT_SET_SIZE = 1n << 22n;
+  const RIGHT_FD_FILESTAT_SET_TIMES = 1n << 23n;
+  const RIGHT_PATH_REMOVE_DIRECTORY = 1n << 25n;
+  const RIGHT_PATH_UNLINK_FILE = 1n << 26n;
+
   const RIGHTS_ALL = (1n << 30n) - 1n;
-  const RIGHTS_RO = 0x0826c0a6n;
+  const RIGHTS_RO =
+    RIGHT_FD_READ |
+    RIGHT_FD_SEEK |
+    RIGHT_FD_TELL |
+    RIGHT_FD_ADVISE |
+    RIGHT_PATH_OPEN |
+    RIGHT_FD_READDIR |
+    RIGHT_PATH_FILESTAT_GET |
+    RIGHT_FD_FILESTAT_GET;
+
+  const MAX_SAFE_U64 = BigInt(Number.MAX_SAFE_INTEGER);
 
   function errCodeToWasi(err) {
     const code = err && err.code;
@@ -55,6 +96,8 @@
       case 'EBADF': return ERRNO_BADF;
       case 'EAGAIN': return ERRNO_AGAIN;
       case 'ENAMETOOLONG': return ERRNO_NAMETOOLONG;
+      case 'ELOOP': return ERRNO_LOOP;
+      case 'EXDEV': return ERRNO_NOTCAPABLE;
       default: return ERRNO_IO;
     }
   }
@@ -81,42 +124,45 @@
     }
   }
 
-  function resolveSubpath(baseHostDir, relPath) {
-    if (!relPath || relPath.indexOf('\0') !== -1) return null;
-    if (relPath.startsWith('/')) return null;
-    const parts = relPath.split('/');
-    const norm = [];
-    for (let i = 0; i < parts.length; i++) {
-      const seg = parts[i];
-      if (seg === '' || seg === '.') continue;
-      if (seg === '..') {
-        if (norm.length === 0) return null;
-        norm.pop();
-      } else {
-        norm.push(seg);
-      }
-    }
-    const base = baseHostDir === '/' ? '' : baseHostDir.replace(/\/+$/, '');
-    if (norm.length === 0) return baseHostDir;
-    return base + '/' + norm.join('/');
+  function checkRange(u8, ptr, len) {
+    return ptr >= 0 && len >= 0 && ptr + len <= u8.length;
   }
 
-  function writeFilestat(dv, ptr, st) {
-    const dev = BigInt(st.dev || 0);
-    const ino = BigInt(st.ino || 0);
-    const nlink = BigInt(st.nlink || 1);
-    const size = BigInt(st.size || 0);
-    const atim = BigInt(Math.max(0, Math.floor((st.atimeMs || 0) * 1e6)));
-    const mtim = BigInt(Math.max(0, Math.floor((st.mtimeMs || 0) * 1e6)));
-    const ctim = BigInt(Math.max(0, Math.floor((st.ctimeMs || 0) * 1e6)));
+  function validateRelPath(relPath) {
+    if (!relPath || relPath.indexOf('\0') !== -1) return null;
+    if (relPath.startsWith('/')) return null;
+    return relPath;
+  }
+
+  function msToNsBigInt(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return 0n;
+    const wholeMs = Math.floor(n);
+    const fracNs = Math.floor((n - wholeMs) * 1e6);
+    return BigInt(wholeMs) * 1000000n + BigInt(Math.max(0, fracNs));
+  }
+
+  function writeFilestat(u8, dv, ptr, st) {
+    if (!checkRange(u8, ptr, 64)) return ERRNO_FAULT;
+    const dev = BigInt(Math.max(0, Math.trunc(st.dev || 0)));
+    const ino = BigInt(Math.max(0, Math.trunc(st.ino || 0)));
+    const nlink = BigInt(Math.max(0, Math.trunc(st.nlink || 1)));
+    const size = BigInt(Math.max(0, Math.trunc(st.size || 0)));
+    const atim = msToNsBigInt(st.atimeMs || 0);
+    const mtim = msToNsBigInt(st.mtimeMs || 0);
+    const ctim = msToNsBigInt(st.ctimeMs || 0);
     dv.setBigUint64(ptr, dev, true);
     dv.setBigUint64(ptr + 8, ino, true);
     dv.setUint8(ptr + 16, modeToFiletype(st.mode || 0));
+    dv.setUint8(ptr + 17, 0);
+    dv.setUint16(ptr + 18, 0, true);
+    dv.setUint32(ptr + 20, 0, true);
     dv.setBigUint64(ptr + 24, nlink, true);
     dv.setBigUint64(ptr + 32, size, true);
     dv.setBigUint64(ptr + 40, atim, true);
     dv.setBigUint64(ptr + 48, mtim, true);
     dv.setBigUint64(ptr + 56, ctim, true);
+    return ERRNO_SUCCESS;
   }
 
   class WasiExit extends Error {
@@ -156,12 +202,16 @@
       if (opts.preopens && typeof opts.preopens === 'object') {
         for (const [guestPath, hostPath] of Object.entries(opts.preopens)) {
           const hp = String(hostPath);
+          // Open a kernel `CapResource::Dir` handle for each preopen so every
+          // path operation executes directly beneath this handle under Linux
+          // `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`.
+          const hostFd = b.fsOpenDirSync(hp);
           let writable = true;
           try { writable = Boolean(b.fsIsDirWritable(hp)); } catch (_) { writable = false; }
           const rights = writable ? RIGHTS_ALL : RIGHTS_RO;
           this._fds.set(this._nextFd++, {
             kind: 'dir',
-            hostPath: hp,
+            hostFd,
             guestPath: String(guestPath),
             filetype: FILETYPE_DIRECTORY,
             fdflags: 0,
@@ -186,7 +236,8 @@
     }
 
     _readStr(u8, ptr, len) {
-      return b.decodeBytes(u8, ptr, len, 'utf8');
+      if (!checkRange(u8, ptr, len)) return null;
+      return b.decodeBytes(u8, ptr, ptr + len, 'utf8');
     }
 
     _allocFd() {
@@ -199,12 +250,16 @@
     _buildImports() {
       const self = this;
 
-      const writeNulList = (items, ptrTable, bufPtr) => {
+      const writeNulList = (items, ptrTableRaw, bufPtrRaw) => {
+        const ptrTable = ptrTableRaw >>> 0;
+        const bufPtr = bufPtrRaw >>> 0;
         const { u8, dv } = self._mem();
+        if (!checkRange(u8, ptrTable, items.length * 4)) return ERRNO_FAULT;
         let off = bufPtr;
         for (let i = 0; i < items.length; i++) {
-          dv.setUint32(ptrTable + i * 4, off, true);
           const enc = b.encodeString(items[i], 'utf8');
+          if (!checkRange(u8, off, enc.length + 1)) return ERRNO_FAULT;
+          dv.setUint32(ptrTable + i * 4, off, true);
           u8.set(enc, off);
           u8[off + enc.length] = 0;
           off += enc.length + 1;
@@ -219,8 +274,11 @@
       };
 
       return {
-        args_sizes_get(argcPtr, argvBufSizePtr) {
-          const { dv } = self._mem();
+        args_sizes_get(argcPtrRaw, argvBufSizePtrRaw) {
+          const argcPtr = argcPtrRaw >>> 0;
+          const argvBufSizePtr = argvBufSizePtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, argcPtr, 4) || !checkRange(u8, argvBufSizePtr, 4)) return ERRNO_FAULT;
           dv.setUint32(argcPtr, self._args.length, true);
           dv.setUint32(argvBufSizePtr, totalNulBytes(self._args), true);
           return ERRNO_SUCCESS;
@@ -228,8 +286,11 @@
         args_get(argvPtr, argvBufPtr) {
           return writeNulList(self._args, argvPtr, argvBufPtr);
         },
-        environ_sizes_get(countPtr, bufSizePtr) {
-          const { dv } = self._mem();
+        environ_sizes_get(countPtrRaw, bufSizePtrRaw) {
+          const countPtr = countPtrRaw >>> 0;
+          const bufSizePtr = bufSizePtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, countPtr, 4) || !checkRange(u8, bufSizePtr, 4)) return ERRNO_FAULT;
           dv.setUint32(countPtr, self._env.length, true);
           dv.setUint32(bufSizePtr, totalNulBytes(self._env), true);
           return ERRNO_SUCCESS;
@@ -237,14 +298,20 @@
         environ_get(envPtr, envBufPtr) {
           return writeNulList(self._env, envPtr, envBufPtr);
         },
-        clock_res_get(id, resPtr) {
+        clock_res_get(idRaw, resPtrRaw) {
+          const id = idRaw >>> 0;
+          const resPtr = resPtrRaw >>> 0;
           if (id > 3) return ERRNO_INVAL;
-          const { dv } = self._mem();
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, resPtr, 8)) return ERRNO_FAULT;
           dv.setBigUint64(resPtr, id === 0 ? 1000000n : 1n, true);
           return ERRNO_SUCCESS;
         },
-        clock_time_get(id, _prec, timePtr) {
-          const { dv } = self._mem();
+        clock_time_get(idRaw, _prec, timePtrRaw) {
+          const id = idRaw >>> 0;
+          const timePtr = timePtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, timePtr, 8)) return ERRNO_FAULT;
           if (id === 0) {
             dv.setBigUint64(timePtr, BigInt(Date.now()) * 1000000n, true);
             return ERRNO_SUCCESS;
@@ -255,8 +322,11 @@
           }
           return ERRNO_INVAL;
         },
-        random_get(bufPtr, bufLen) {
+        random_get(bufPtrRaw, bufLenRaw) {
+          const bufPtr = bufPtrRaw >>> 0;
+          const bufLen = bufLenRaw >>> 0;
           const { u8 } = self._mem();
+          if (!checkRange(u8, bufPtr, bufLen)) return ERRNO_FAULT;
           if (bufLen === 0) return ERRNO_SUCCESS;
           try {
             const bytes = b.randomBytes(bufLen);
@@ -269,113 +339,159 @@
         sched_yield() { return ERRNO_SUCCESS; },
         proc_exit(code) { throw new WasiExit(code | 0); },
         proc_raise() { return ERRNO_NOSYS; },
-        fd_advise(fd) { return self._fds.has(fd) ? ERRNO_SUCCESS : ERRNO_BADF; },
-        fd_allocate(fd) { return self._fds.has(fd) ? ERRNO_NOSYS : ERRNO_BADF; },
-        fd_close(fd) {
+        fd_advise(fdRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
+          if (!e) return ERRNO_BADF;
+          if ((e.rightsBase & RIGHT_FD_ADVISE) === 0n) return ERRNO_NOTCAPABLE;
+          return ERRNO_SUCCESS;
+        },
+        fd_allocate(fdRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
+          if (!e) return ERRNO_BADF;
+          if ((e.rightsBase & RIGHT_FD_ALLOCATE) === 0n) return ERRNO_NOTCAPABLE;
+          return ERRNO_NOSYS;
+        },
+        fd_close(fdRaw) {
+          const fd = fdRaw >>> 0;
           const e = self._fds.get(fd);
           if (!e) return ERRNO_BADF;
           self._fds.delete(fd);
-          if (e.kind === 'file') {
+          if (e.kind === 'file' || e.kind === 'dir') {
             try { b.fsCloseSync(e.hostFd); } catch (err) { return errCodeToWasi(err); }
           }
           return ERRNO_SUCCESS;
         },
-        fd_datasync(fd) {
-          const e = self._fds.get(fd);
+        fd_datasync(fdRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
+          if ((e.rightsBase & RIGHT_FD_DATASYNC) === 0n) return ERRNO_NOTCAPABLE;
           if (e.kind === 'file') {
             try { b.fsFsyncSync(e.hostFd, true); } catch (err) { return errCodeToWasi(err); }
           }
           return ERRNO_SUCCESS;
         },
-        fd_sync(fd) {
-          const e = self._fds.get(fd);
+        fd_sync(fdRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
+          if ((e.rightsBase & RIGHT_FD_SYNC) === 0n) return ERRNO_NOTCAPABLE;
           if (e.kind === 'file') {
             try { b.fsFsyncSync(e.hostFd, false); } catch (err) { return errCodeToWasi(err); }
           }
           return ERRNO_SUCCESS;
         },
-        fd_fdstat_get(fd, statPtr) {
-          const e = self._fds.get(fd);
+        fd_fdstat_get(fdRaw, statPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
-          const { dv } = self._mem();
+          const statPtr = statPtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, statPtr, 24)) return ERRNO_FAULT;
           dv.setUint8(statPtr, e.filetype);
+          dv.setUint8(statPtr + 1, 0);
           dv.setUint16(statPtr + 2, e.fdflags, true);
+          dv.setUint32(statPtr + 4, 0, true);
           dv.setBigUint64(statPtr + 8, e.rightsBase, true);
           dv.setBigUint64(statPtr + 16, e.rightsInh, true);
           return ERRNO_SUCCESS;
         },
-        fd_fdstat_set_flags(fd, flags) {
-          const e = self._fds.get(fd);
+        fd_fdstat_set_flags(fdRaw, flagsRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
-          e.fdflags = flags;
+          if ((e.rightsBase & RIGHT_FD_FDSTAT_SET_FLAGS) === 0n) return ERRNO_NOTCAPABLE;
+          e.fdflags = (flagsRaw >>> 0) & 0xffff;
           return ERRNO_SUCCESS;
         },
-        fd_fdstat_set_rights(fd, base, inh) {
-          const e = self._fds.get(fd);
+        fd_fdstat_set_rights(fdRaw, base, inh) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
-          const b64 = BigInt(base), i64 = BigInt(inh);
+          const b64 = BigInt.asUintN(64, BigInt(base));
+          const i64 = BigInt.asUintN(64, BigInt(inh));
           if ((b64 & ~e.rightsBase) !== 0n || (i64 & ~e.rightsInh) !== 0n) return ERRNO_NOTCAPABLE;
           e.rightsBase = b64;
           e.rightsInh = i64;
           return ERRNO_SUCCESS;
         },
-        fd_filestat_get(fd, bufPtr) {
-          const e = self._fds.get(fd);
+        fd_filestat_get(fdRaw, bufPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
-          const { dv } = self._mem();
+          if ((e.rightsBase & RIGHT_FD_FILESTAT_GET) === 0n) return ERRNO_NOTCAPABLE;
+          const bufPtr = bufPtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, bufPtr, 64)) return ERRNO_FAULT;
           if (e.kind === 'stdio') {
-            for (let i = 0; i < 64; i++) dv.setUint8(bufPtr + i, 0);
+            u8.fill(0, bufPtr, bufPtr + 64);
             dv.setUint8(bufPtr + 16, FILETYPE_CHARACTER_DEVICE);
             return ERRNO_SUCCESS;
           }
           try {
-            const st = e.kind === 'dir' ? b.fsStatSync(e.hostPath, false) : b.fsFstatSync(e.hostFd);
-            writeFilestat(dv, bufPtr, st);
-            return ERRNO_SUCCESS;
+            const st = b.fsFstatSync(e.hostFd);
+            return writeFilestat(u8, dv, bufPtr, st);
           } catch (err) {
             return errCodeToWasi(err);
           }
         },
-        fd_filestat_set_size() { return ERRNO_NOSYS; },
-        fd_filestat_set_times() { return ERRNO_NOSYS; },
-        fd_prestat_get(fd, bufPtr) {
-          const e = self._fds.get(fd);
+        fd_filestat_set_size(fdRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
+          if (!e) return ERRNO_BADF;
+          if ((e.rightsBase & RIGHT_FD_FILESTAT_SET_SIZE) === 0n) return ERRNO_NOTCAPABLE;
+          return ERRNO_NOSYS;
+        },
+        fd_filestat_set_times(fdRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
+          if (!e) return ERRNO_BADF;
+          if ((e.rightsBase & RIGHT_FD_FILESTAT_SET_TIMES) === 0n) return ERRNO_NOTCAPABLE;
+          return ERRNO_NOSYS;
+        },
+        fd_prestat_get(fdRaw, bufPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e || !e.preopen) return ERRNO_BADF;
-          const { dv } = self._mem();
+          const bufPtr = bufPtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, bufPtr, 8)) return ERRNO_FAULT;
           dv.setUint8(bufPtr, 0);
+          dv.setUint8(bufPtr + 1, 0);
+          dv.setUint16(bufPtr + 2, 0, true);
           dv.setUint32(bufPtr + 4, b.byteLength(e.guestPath, 'utf8'), true);
           return ERRNO_SUCCESS;
         },
-        fd_prestat_dir_name(fd, pathPtr, pathLen) {
-          const e = self._fds.get(fd);
+        fd_prestat_dir_name(fdRaw, pathPtrRaw, pathLenRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e || !e.preopen) return ERRNO_BADF;
+          const pathPtr = pathPtrRaw >>> 0;
+          const pathLen = pathLenRaw >>> 0;
           const { u8 } = self._mem();
           const enc = b.encodeString(e.guestPath, 'utf8');
           const n = Math.min(pathLen, enc.length);
+          if (!checkRange(u8, pathPtr, n)) return ERRNO_FAULT;
           u8.set(enc.subarray(0, n), pathPtr);
           return ERRNO_SUCCESS;
         },
-        fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
-          const e = self._fds.get(fd);
+        fd_write(fdRaw, iovsPtrRaw, iovsLenRaw, nwrittenPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if ((e.rightsBase & RIGHT_FD_WRITE) === 0n) return ERRNO_NOTCAPABLE;
+          const iovsPtr = iovsPtrRaw >>> 0;
+          const iovsLen = iovsLenRaw >>> 0;
+          const nwrittenPtr = nwrittenPtrRaw >>> 0;
           const { u8, dv } = self._mem();
+          if (!checkRange(u8, iovsPtr, iovsLen * 8) || !checkRange(u8, nwrittenPtr, 4)) return ERRNO_FAULT;
           let total = 0;
           for (let i = 0; i < iovsLen; i++) {
             const ptr = dv.getUint32(iovsPtr + i * 8, true);
             const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
             if (len === 0) continue;
+            if (!checkRange(u8, ptr, len)) return ERRNO_FAULT;
             const slice = u8.subarray(ptr, ptr + len);
             if (e.kind === 'stdio') {
               b.writeStdio(e.stdio, slice);
               total += len;
             } else if (e.kind === 'file') {
               try {
-                const pos = (e.fdflags & FDFLAGS_APPEND) ? null : e.offset;
+                let pos = e.offset;
+                if ((e.fdflags & FDFLAGS_APPEND) !== 0) {
+                  pos = b.fsFstatSync(e.hostFd).size;
+                }
                 const n = b.fsWriteSync(e.hostFd, slice, 0, len, pos);
-                if (pos !== null) e.offset += n;
+                e.offset = pos + n;
                 total += n;
               } catch (err) {
                 return errCodeToWasi(err);
@@ -384,21 +500,30 @@
               return ERRNO_ISDIR;
             }
           }
-          dv.setUint32(nwrittenPtr, total, true);
+          dv.setUint32(nwrittenPtr, total >>> 0, true);
           return ERRNO_SUCCESS;
         },
-        fd_pwrite(fd, iovsPtr, iovsLen, offset, nwrittenPtr) {
-          const e = self._fds.get(fd);
+        fd_pwrite(fdRaw, iovsPtrRaw, iovsLenRaw, offsetRaw, nwrittenPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if (e.kind !== 'file') return ERRNO_SPIPE;
-          if ((e.rightsBase & RIGHT_FD_WRITE) === 0n) return ERRNO_NOTCAPABLE;
+          if ((e.rightsBase & (RIGHT_FD_WRITE | RIGHT_FD_SEEK)) !== (RIGHT_FD_WRITE | RIGHT_FD_SEEK)) {
+            return ERRNO_NOTCAPABLE;
+          }
+          const offBig = BigInt.asUintN(64, BigInt(offsetRaw));
+          if (offBig > MAX_SAFE_U64) return ERRNO_INVAL;
+          const iovsPtr = iovsPtrRaw >>> 0;
+          const iovsLen = iovsLenRaw >>> 0;
+          const nwrittenPtr = nwrittenPtrRaw >>> 0;
           const { u8, dv } = self._mem();
-          let pos = Number(offset);
+          if (!checkRange(u8, iovsPtr, iovsLen * 8) || !checkRange(u8, nwrittenPtr, 4)) return ERRNO_FAULT;
+          let pos = Number(offBig);
           let total = 0;
           for (let i = 0; i < iovsLen; i++) {
             const ptr = dv.getUint32(iovsPtr + i * 8, true);
             const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
             if (len === 0) continue;
+            if (!checkRange(u8, ptr, len)) return ERRNO_FAULT;
             try {
               const n = b.fsWriteSync(e.hostFd, u8.subarray(ptr, ptr + len), 0, len, pos);
               pos += n;
@@ -407,19 +532,24 @@
               return errCodeToWasi(err);
             }
           }
-          dv.setUint32(nwrittenPtr, total, true);
+          dv.setUint32(nwrittenPtr, total >>> 0, true);
           return ERRNO_SUCCESS;
         },
-        fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
-          const e = self._fds.get(fd);
+        fd_read(fdRaw, iovsPtrRaw, iovsLenRaw, nreadPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if ((e.rightsBase & RIGHT_FD_READ) === 0n) return ERRNO_NOTCAPABLE;
+          const iovsPtr = iovsPtrRaw >>> 0;
+          const iovsLen = iovsLenRaw >>> 0;
+          const nreadPtr = nreadPtrRaw >>> 0;
           const { u8, dv } = self._mem();
+          if (!checkRange(u8, iovsPtr, iovsLen * 8) || !checkRange(u8, nreadPtr, 4)) return ERRNO_FAULT;
           let total = 0;
           for (let i = 0; i < iovsLen; i++) {
             const ptr = dv.getUint32(iovsPtr + i * 8, true);
             const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
             if (len === 0) continue;
+            if (!checkRange(u8, ptr, len)) return ERRNO_FAULT;
             if (e.kind === 'stdio' && e.stdio === 0) {
               const chunk = b.readStdinSync(len);
               if (chunk && chunk.length > 0) {
@@ -440,21 +570,30 @@
               return ERRNO_ISDIR;
             }
           }
-          dv.setUint32(nreadPtr, total, true);
+          dv.setUint32(nreadPtr, total >>> 0, true);
           return ERRNO_SUCCESS;
         },
-        fd_pread(fd, iovsPtr, iovsLen, offset, nreadPtr) {
-          const e = self._fds.get(fd);
+        fd_pread(fdRaw, iovsPtrRaw, iovsLenRaw, offsetRaw, nreadPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if (e.kind !== 'file') return ERRNO_SPIPE;
-          if ((e.rightsBase & RIGHT_FD_READ) === 0n) return ERRNO_NOTCAPABLE;
+          if ((e.rightsBase & (RIGHT_FD_READ | RIGHT_FD_SEEK)) !== (RIGHT_FD_READ | RIGHT_FD_SEEK)) {
+            return ERRNO_NOTCAPABLE;
+          }
+          const offBig = BigInt.asUintN(64, BigInt(offsetRaw));
+          if (offBig > MAX_SAFE_U64) return ERRNO_INVAL;
+          const iovsPtr = iovsPtrRaw >>> 0;
+          const iovsLen = iovsLenRaw >>> 0;
+          const nreadPtr = nreadPtrRaw >>> 0;
           const { u8, dv } = self._mem();
-          let pos = Number(offset);
+          if (!checkRange(u8, iovsPtr, iovsLen * 8) || !checkRange(u8, nreadPtr, 4)) return ERRNO_FAULT;
+          let pos = Number(offBig);
           let total = 0;
           for (let i = 0; i < iovsLen; i++) {
             const ptr = dv.getUint32(iovsPtr + i * 8, true);
             const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
             if (len === 0) continue;
+            if (!checkRange(u8, ptr, len)) return ERRNO_FAULT;
             try {
               const n = b.fsReadSync(e.hostFd, u8, ptr, len, pos);
               pos += n;
@@ -464,43 +603,59 @@
               return errCodeToWasi(err);
             }
           }
-          dv.setUint32(nreadPtr, total, true);
+          dv.setUint32(nreadPtr, total >>> 0, true);
           return ERRNO_SUCCESS;
         },
-        fd_seek(fd, offset, whence, newOffPtr) {
-          const e = self._fds.get(fd);
+        fd_seek(fdRaw, offsetRaw, whenceRaw, newOffPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if (e.kind !== 'file') return ERRNO_SPIPE;
-          if ((e.rightsBase & (RIGHT_FD_SEEK | RIGHT_FD_TELL)) === 0n) return ERRNO_NOTCAPABLE;
-          const off = Number(offset);
-          let base = 0;
-          if (whence === 0) base = 0;
-          else if (whence === 1) base = e.offset;
+          const whence = whenceRaw >>> 0;
+          const offBig = BigInt.asIntN(64, BigInt(offsetRaw));
+          const reqRight = (offBig === 0n && whence === 1) ? RIGHT_FD_TELL : RIGHT_FD_SEEK;
+          if ((e.rightsBase & reqRight) === 0n) return ERRNO_NOTCAPABLE;
+          const newOffPtr = newOffPtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, newOffPtr, 8)) return ERRNO_FAULT;
+          let base = 0n;
+          if (whence === 0) base = 0n;
+          else if (whence === 1) base = BigInt(e.offset);
           else if (whence === 2) {
-            try { base = b.fsFstatSync(e.hostFd).size; } catch (err) { return errCodeToWasi(err); }
+            try { base = BigInt(b.fsFstatSync(e.hostFd).size); } catch (err) { return errCodeToWasi(err); }
           } else return ERRNO_INVAL;
-          const next = base + off;
-          if (next < 0) return ERRNO_INVAL;
-          e.offset = next;
-          self._mem().dv.setBigUint64(newOffPtr, BigInt(next), true);
+          const next = base + offBig;
+          if (next < 0n || next > MAX_SAFE_U64) return ERRNO_INVAL;
+          e.offset = Number(next);
+          dv.setBigUint64(newOffPtr, next, true);
           return ERRNO_SUCCESS;
         },
-        fd_tell(fd, offPtr) {
-          const e = self._fds.get(fd);
+        fd_tell(fdRaw, offPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if (e.kind !== 'file') return ERRNO_SPIPE;
-          self._mem().dv.setBigUint64(offPtr, BigInt(e.offset), true);
+          if ((e.rightsBase & RIGHT_FD_TELL) === 0n) return ERRNO_NOTCAPABLE;
+          const offPtr = offPtrRaw >>> 0;
+          const { u8, dv } = self._mem();
+          if (!checkRange(u8, offPtr, 8)) return ERRNO_FAULT;
+          dv.setBigUint64(offPtr, BigInt(e.offset), true);
           return ERRNO_SUCCESS;
         },
-        fd_readdir(fd, bufPtr, bufLen, cookie, bufusedPtr) {
-          const e = self._fds.get(fd);
+        fd_readdir(fdRaw, bufPtrRaw, bufLenRaw, cookieRaw, bufusedPtrRaw) {
+          const e = self._fds.get(fdRaw >>> 0);
           if (!e) return ERRNO_BADF;
           if (e.kind !== 'dir') return ERRNO_NOTDIR;
+          if ((e.rightsBase & RIGHT_FD_READDIR) === 0n) return ERRNO_NOTCAPABLE;
+          const bufPtr = bufPtrRaw >>> 0;
+          const bufLen = bufLenRaw >>> 0;
+          const bufusedPtr = bufusedPtrRaw >>> 0;
+          const cookieBig = BigInt.asUintN(64, BigInt(cookieRaw));
+          if (cookieBig > MAX_SAFE_U64) return ERRNO_INVAL;
           const { u8, dv } = self._mem();
+          if (!checkRange(u8, bufPtr, bufLen) || !checkRange(u8, bufusedPtr, 4)) return ERRNO_FAULT;
           let entries;
-          try { entries = b.fsReaddirSync(e.hostPath); } catch (err) { return errCodeToWasi(err); }
+          try { entries = b.fsReaddirFdSync(e.hostFd); } catch (err) { return errCodeToWasi(err); }
           let pos = 0;
-          const startIdx = Number(cookie);
+          const startIdx = Number(cookieBig);
           for (let i = startIdx; i < entries.length && pos < bufLen; i++) {
             const ent = entries[i];
             const nameBytes = b.encodeString(ent.name, 'utf8');
@@ -520,131 +675,181 @@
               pos += nTake;
             }
           }
-          dv.setUint32(bufusedPtr, pos, true);
+          dv.setUint32(bufusedPtr, pos >>> 0, true);
           return ERRNO_SUCCESS;
         },
-        fd_renumber(from, to) {
+        fd_renumber(fromRaw, toRaw) {
+          const from = fromRaw >>> 0;
+          const to = toRaw >>> 0;
           if (!self._fds.has(from) || !self._fds.has(to)) return ERRNO_BADF;
           if (from === to) return ERRNO_SUCCESS;
           const old = self._fds.get(to);
-          if (old && old.kind === 'file') { try { b.fsCloseSync(old.hostFd); } catch (_) {} }
+          if (old && (old.kind === 'file' || old.kind === 'dir')) {
+            try { b.fsCloseSync(old.hostFd); } catch (_) {}
+          }
           self._fds.set(to, self._fds.get(from));
           self._fds.delete(from);
           return ERRNO_SUCCESS;
         },
-        path_open(fd, _dirflags, pathPtr, pathLen, oflags, rightsBase, rightsInh, fdflags, openedFdPtr) {
-          const dir = self._fds.get(fd);
+        path_open(fdRaw, dirflagsRaw, pathPtrRaw, pathLenRaw, oflagsRaw, rightsBaseRaw, rightsInhRaw, fdflagsRaw, openedFdPtrRaw) {
+          const dir = self._fds.get(fdRaw >>> 0);
           if (!dir) return ERRNO_BADF;
           if (dir.kind !== 'dir') return ERRNO_NOTDIR;
+          const dirflags = dirflagsRaw >>> 0;
+          const pathPtr = pathPtrRaw >>> 0;
+          const pathLen = pathLenRaw >>> 0;
+          const oflags = (oflagsRaw >>> 0) & 0xffff;
+          const fdflags = (fdflagsRaw >>> 0) & 0xffff;
+          const openedFdPtr = openedFdPtrRaw >>> 0;
+
+          let reqDirRights = RIGHT_PATH_OPEN;
+          if ((oflags & OFLAGS_CREAT) !== 0) reqDirRights |= RIGHT_PATH_CREATE_FILE;
+          if ((oflags & OFLAGS_TRUNC) !== 0) reqDirRights |= RIGHT_PATH_FILESTAT_SET_SIZE;
+          if ((dir.rightsBase & reqDirRights) !== reqDirRights) return ERRNO_NOTCAPABLE;
+
           const { u8, dv } = self._mem();
-          const rel = self._readStr(u8, pathPtr, pathLen);
-          const full = resolveSubpath(dir.hostPath, rel);
-          if (!full) return ERRNO_NOTCAPABLE;
-          const rb = BigInt(rightsBase) & dir.rightsInh;
-          const ri = BigInt(rightsInh) & dir.rightsInh;
-          if ((oflags & OFLAGS_DIRECTORY) !== 0) {
-            try {
-              const st = b.fsStatSync(full, false);
-              if ((st.mode & 0o170000) !== 0o040000) return ERRNO_NOTDIR;
-              const newFd = self._allocFd();
+          if (!checkRange(u8, openedFdPtr, 4)) return ERRNO_FAULT;
+          const rawRel = self._readStr(u8, pathPtr, pathLen);
+          if (rawRel === null) return ERRNO_FAULT;
+          const rel = validateRelPath(rawRel);
+          if (!rel) return ERRNO_NOTCAPABLE;
+
+          const reqBase = BigInt.asUintN(64, BigInt(rightsBaseRaw));
+          const reqInh = BigInt.asUintN(64, BigInt(rightsInhRaw));
+          const rb = reqBase & dir.rightsInh;
+          const ri = reqInh & dir.rightsInh;
+
+          const wantDir = (oflags & OFLAGS_DIRECTORY) !== 0;
+          const wantWrite =
+            !wantDir && (
+              (reqBase & (RIGHT_FD_WRITE | RIGHT_FD_DATASYNC | RIGHT_FD_SYNC | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE | RIGHT_FD_FILESTAT_SET_TIMES)) !== 0n ||
+              (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0 ||
+              (fdflags & FDFLAGS_APPEND) !== 0
+            );
+          if (wantWrite && (dir.rightsInh & RIGHT_FD_WRITE) === 0n) {
+            return ERRNO_NOTCAPABLE;
+          }
+          const wantRead = (reqBase & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n || (!wantWrite && !wantDir);
+
+          let openFlags = 0;
+          if (wantDir) {
+            openFlags |= FS_OPEN_DIRECTORY | FS_OPEN_READ;
+          } else {
+            if (wantRead) openFlags |= FS_OPEN_READ;
+            if (wantWrite) openFlags |= FS_OPEN_WRITE;
+            if ((oflags & OFLAGS_CREAT) !== 0) openFlags |= FS_OPEN_CREATE;
+            if ((oflags & OFLAGS_TRUNC) !== 0) openFlags |= FS_OPEN_TRUNC;
+            if ((oflags & OFLAGS_EXCL) !== 0) openFlags |= FS_OPEN_EXCL;
+            if ((fdflags & FDFLAGS_APPEND) !== 0) openFlags |= FS_OPEN_APPEND;
+          }
+          if ((dirflags & 1) === 0) {
+            openFlags |= FS_OPEN_NOFOLLOW;
+          }
+
+          try {
+            const hostFd = b.fsOpenAtSync(dir.hostFd, rel, openFlags, 0o666);
+            const newFd = self._allocFd();
+            if (wantDir) {
               self._fds.set(newFd, {
                 kind: 'dir',
-                hostPath: full,
+                hostFd,
                 filetype: FILETYPE_DIRECTORY,
                 fdflags,
                 rightsBase: rb,
                 rightsInh: ri,
                 preopen: false,
               });
-              dv.setUint32(openedFdPtr, newFd, true);
-              return ERRNO_SUCCESS;
-            } catch (err) {
-              return errCodeToWasi(err);
+            } else {
+              let filetype = FILETYPE_REGULAR_FILE;
+              try { filetype = modeToFiletype(b.fsFstatSync(hostFd).mode || 0); } catch (_) {}
+              self._fds.set(newFd, {
+                kind: 'file',
+                hostFd,
+                filetype,
+                fdflags,
+                rightsBase: rb,
+                rightsInh: ri,
+                offset: 0,
+              });
             }
-          }
-          const wantWrite = (rb & RIGHT_FD_WRITE) !== 0n || (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0 || (fdflags & FDFLAGS_APPEND) !== 0;
-          const wantRead = (rb & RIGHT_FD_READ) !== 0n || !wantWrite;
-          let flagsStr;
-          if (wantWrite && wantRead) {
-            if ((oflags & OFLAGS_EXCL) !== 0) flagsStr = 'wx+';
-            else if ((fdflags & FDFLAGS_APPEND) !== 0) flagsStr = 'a+';
-            else if ((oflags & OFLAGS_TRUNC) !== 0 || (oflags & OFLAGS_CREAT) !== 0) flagsStr = 'w+';
-            else flagsStr = 'r+';
-          } else if (wantWrite) {
-            if ((oflags & OFLAGS_EXCL) !== 0) flagsStr = 'wx';
-            else if ((fdflags & FDFLAGS_APPEND) !== 0) flagsStr = 'a';
-            else flagsStr = 'w';
-          } else {
-            flagsStr = 'r';
-          }
-          try {
-            const hostFd = b.fsOpenSync(full, flagsStr, 0o666);
-            const newFd = self._allocFd();
-            self._fds.set(newFd, {
-              kind: 'file',
-              hostFd,
-              filetype: FILETYPE_REGULAR_FILE,
-              fdflags,
-              rightsBase: rb,
-              rightsInh: ri,
-              offset: 0,
-            });
             dv.setUint32(openedFdPtr, newFd, true);
             return ERRNO_SUCCESS;
           } catch (err) {
             return errCodeToWasi(err);
           }
         },
-        path_filestat_get(fd, flags, pathPtr, pathLen, bufPtr) {
-          const dir = self._fds.get(fd);
+        path_filestat_get(fdRaw, flagsRaw, pathPtrRaw, pathLenRaw, bufPtrRaw) {
+          const dir = self._fds.get(fdRaw >>> 0);
           if (!dir) return ERRNO_BADF;
           if (dir.kind !== 'dir') return ERRNO_NOTDIR;
+          if ((dir.rightsBase & RIGHT_PATH_FILESTAT_GET) === 0n) return ERRNO_NOTCAPABLE;
+          const flags = flagsRaw >>> 0;
+          const pathPtr = pathPtrRaw >>> 0;
+          const pathLen = pathLenRaw >>> 0;
+          const bufPtr = bufPtrRaw >>> 0;
           const { u8, dv } = self._mem();
-          const full = resolveSubpath(dir.hostPath, self._readStr(u8, pathPtr, pathLen));
-          if (!full) return ERRNO_NOTCAPABLE;
+          if (!checkRange(u8, bufPtr, 64)) return ERRNO_FAULT;
+          const rawRel = self._readStr(u8, pathPtr, pathLen);
+          if (rawRel === null) return ERRNO_FAULT;
+          const rel = validateRelPath(rawRel);
+          if (!rel) return ERRNO_NOTCAPABLE;
           try {
-            const st = b.fsStatSync(full, (flags & 1) === 0);
-            writeFilestat(dv, bufPtr, st);
-            return ERRNO_SUCCESS;
+            const st = b.fsStatAtSync(dir.hostFd, rel, (flags & 1) === 0);
+            return writeFilestat(u8, dv, bufPtr, st);
           } catch (err) {
             return errCodeToWasi(err);
           }
         },
         path_filestat_set_times() { return ERRNO_NOSYS; },
-        path_create_directory(fd, pathPtr, pathLen) {
-          const dir = self._fds.get(fd);
+        path_create_directory(fdRaw, pathPtrRaw, pathLenRaw) {
+          const dir = self._fds.get(fdRaw >>> 0);
           if (!dir) return ERRNO_BADF;
           if (dir.kind !== 'dir') return ERRNO_NOTDIR;
-          const full = resolveSubpath(dir.hostPath, self._readStr(self._mem().u8, pathPtr, pathLen));
-          if (!full) return ERRNO_NOTCAPABLE;
-          try { b.fsMkdirSync(full, 0o777); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
+          if ((dir.rightsBase & RIGHT_PATH_CREATE_DIRECTORY) === 0n) return ERRNO_NOTCAPABLE;
+          const rawRel = self._readStr(self._mem().u8, pathPtrRaw >>> 0, pathLenRaw >>> 0);
+          if (rawRel === null) return ERRNO_FAULT;
+          const rel = validateRelPath(rawRel);
+          if (!rel) return ERRNO_NOTCAPABLE;
+          try { b.fsMkdirAtSync(dir.hostFd, rel, 0o777); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
         },
-        path_remove_directory(fd, pathPtr, pathLen) {
-          const dir = self._fds.get(fd);
+        path_remove_directory(fdRaw, pathPtrRaw, pathLenRaw) {
+          const dir = self._fds.get(fdRaw >>> 0);
           if (!dir) return ERRNO_BADF;
           if (dir.kind !== 'dir') return ERRNO_NOTDIR;
-          const full = resolveSubpath(dir.hostPath, self._readStr(self._mem().u8, pathPtr, pathLen));
-          if (!full) return ERRNO_NOTCAPABLE;
-          try { b.fsUnlinkSync(full, true); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
+          if ((dir.rightsBase & RIGHT_PATH_REMOVE_DIRECTORY) === 0n) return ERRNO_NOTCAPABLE;
+          const rawRel = self._readStr(self._mem().u8, pathPtrRaw >>> 0, pathLenRaw >>> 0);
+          if (rawRel === null) return ERRNO_FAULT;
+          const rel = validateRelPath(rawRel);
+          if (!rel) return ERRNO_NOTCAPABLE;
+          try { b.fsUnlinkAtSync(dir.hostFd, rel, true); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
         },
-        path_unlink_file(fd, pathPtr, pathLen) {
-          const dir = self._fds.get(fd);
+        path_unlink_file(fdRaw, pathPtrRaw, pathLenRaw) {
+          const dir = self._fds.get(fdRaw >>> 0);
           if (!dir) return ERRNO_BADF;
           if (dir.kind !== 'dir') return ERRNO_NOTDIR;
-          const full = resolveSubpath(dir.hostPath, self._readStr(self._mem().u8, pathPtr, pathLen));
-          if (!full) return ERRNO_NOTCAPABLE;
-          try { b.fsUnlinkSync(full, false); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
+          if ((dir.rightsBase & RIGHT_PATH_UNLINK_FILE) === 0n) return ERRNO_NOTCAPABLE;
+          const rawRel = self._readStr(self._mem().u8, pathPtrRaw >>> 0, pathLenRaw >>> 0);
+          if (rawRel === null) return ERRNO_FAULT;
+          const rel = validateRelPath(rawRel);
+          if (!rel) return ERRNO_NOTCAPABLE;
+          try { b.fsUnlinkAtSync(dir.hostFd, rel, false); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
         },
-        path_rename(oldFd, oldPtr, oldLen, newFd, newPtr, newLen) {
-          const d1 = self._fds.get(oldFd);
-          const d2 = self._fds.get(newFd);
+        path_rename(oldFdRaw, oldPtrRaw, oldLenRaw, newFdRaw, newPtrRaw, newLenRaw) {
+          const d1 = self._fds.get(oldFdRaw >>> 0);
+          const d2 = self._fds.get(newFdRaw >>> 0);
           if (!d1 || !d2) return ERRNO_BADF;
           if (d1.kind !== 'dir' || d2.kind !== 'dir') return ERRNO_NOTDIR;
+          if ((d1.rightsBase & RIGHT_PATH_RENAME_SOURCE) === 0n || (d2.rightsBase & RIGHT_PATH_RENAME_TARGET) === 0n) {
+            return ERRNO_NOTCAPABLE;
+          }
           const { u8 } = self._mem();
-          const p1 = resolveSubpath(d1.hostPath, self._readStr(u8, oldPtr, oldLen));
-          const p2 = resolveSubpath(d2.hostPath, self._readStr(u8, newPtr, newLen));
+          const r1 = self._readStr(u8, oldPtrRaw >>> 0, oldLenRaw >>> 0);
+          const r2 = self._readStr(u8, newPtrRaw >>> 0, newLenRaw >>> 0);
+          if (r1 === null || r2 === null) return ERRNO_FAULT;
+          const p1 = validateRelPath(r1);
+          const p2 = validateRelPath(r2);
           if (!p1 || !p2) return ERRNO_NOTCAPABLE;
-          try { b.fsRenameSync(p1, p2); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
+          try { b.fsRenameAtSync(d1.hostFd, p1, d2.hostFd, p2); return ERRNO_SUCCESS; } catch (err) { return errCodeToWasi(err); }
         },
         path_link() { return ERRNO_NOSYS; },
         path_symlink() { return ERRNO_NOSYS; },

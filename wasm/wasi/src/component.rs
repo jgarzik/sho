@@ -11,7 +11,7 @@ use crate::host::{
     MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, OP_CANCEL, OP_FS_READ, OP_FS_WRITE, OP_IO_POLL,
     OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, clock_read_u64,
     guest_mem_read, guest_mem_write, module_call, module_compile, proc_info_bytes,
-    proc_stdio_handles, ring_enter, ring_submit_one, wasm_ctl_instantiate,
+    proc_stdio_handles, ring_enter, ring_submit_one,
 };
 
 pub const PLAN_MAGIC: [u8; 4] = *b"SHCP";
@@ -50,12 +50,20 @@ enum PlanAliasTarget {
     Outer,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StringEncoding {
+    #[default]
+    Utf8,
+    Utf16,
+    Latin1Utf16,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct CanonOpts {
     memory: Option<u32>,
     realloc: Option<u32>,
     post_return: Option<u32>,
-    utf16: bool,
+    encoding: StringEncoding,
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +71,7 @@ enum PlanCanon {
     Lift { core_func_idx: u32, opts: CanonOpts },
     Lower { func_idx: u32, opts: CanonOpts },
     ResourceNew { type_idx: u32 },
-    ResourceDrop,
+    ResourceDrop { type_idx: u32 },
     ResourceRep { type_idx: u32 },
 }
 
@@ -102,6 +110,12 @@ pub struct DecodedPlan {
     items: Vec<PlanItem>,
 }
 
+impl DecodedPlan {
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+}
+
 struct PlanReader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -110,6 +124,14 @@ struct PlanReader<'a> {
 impl<'a> PlanReader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn bounded_cap(&self, count: usize, cap: usize) -> usize {
+        count.min(self.remaining()).min(cap)
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -185,7 +207,13 @@ impl<'a> PlanReader<'a> {
             0 | 1 | 4 | 5 => {
                 let _ = self.read_u32()?;
             }
-            2 => self.skip_valtype()?,
+            2 => match self.read_u8()? {
+                0 => {
+                    let _ = self.read_u32()?;
+                }
+                1 => self.skip_valtype()?,
+                other => return Err(format!("invalid SHCP value bound {other}")),
+            },
             3 => {
                 let bound = self.read_u8()?;
                 if bound == 0 {
@@ -202,8 +230,9 @@ impl<'a> PlanReader<'a> {
         let mut opts = CanonOpts::default();
         for _ in 0..n {
             match self.read_u8()? {
-                0 => opts.utf16 = false,
-                1 | 2 => opts.utf16 = true,
+                0 => opts.encoding = StringEncoding::Utf8,
+                1 => opts.encoding = StringEncoding::Utf16,
+                2 => opts.encoding = StringEncoding::Latin1Utf16,
                 3 => opts.memory = Some(self.read_u32()?),
                 4 => opts.realloc = Some(self.read_u32()?),
                 5 => opts.post_return = Some(self.read_u32()?),
@@ -309,12 +338,12 @@ pub fn decode_plan(bytes: &[u8]) -> Result<DecodedPlan, String> {
         return Err(format!("unsupported SHCP plan version {ver}"));
     }
     let n_mods = r.read_u32()? as usize;
-    let mut core_modules = Vec::with_capacity(n_mods);
+    let mut core_modules = Vec::with_capacity(r.bounded_cap(n_mods, 256));
     for _ in 0..n_mods {
         core_modules.push(r.read_bytes()?);
     }
     let n_items = r.read_u32()? as usize;
-    let mut items = Vec::with_capacity(n_items);
+    let mut items = Vec::with_capacity(r.bounded_cap(n_items, 256));
     for _ in 0..n_items {
         let tag = r.read_u8()?;
         let item = match tag {
@@ -326,7 +355,7 @@ pub fn decode_plan(bytes: &[u8]) -> Result<DecodedPlan, String> {
                 0 => {
                     let module_idx = r.read_u32()?;
                     let n = r.read_u32()? as usize;
-                    let mut args = Vec::with_capacity(n);
+                    let mut args = Vec::with_capacity(r.bounded_cap(n, 256));
                     for _ in 0..n {
                         args.push((r.read_str()?, r.read_u32()?));
                     }
@@ -334,7 +363,7 @@ pub fn decode_plan(bytes: &[u8]) -> Result<DecodedPlan, String> {
                 }
                 1 => {
                     let n = r.read_u32()? as usize;
-                    let mut exps = Vec::with_capacity(n);
+                    let mut exps = Vec::with_capacity(r.bounded_cap(n, 256));
                     for _ in 0..n {
                         exps.push((r.read_str()?, r.read_u8()?, r.read_u32()?));
                     }
@@ -349,7 +378,7 @@ pub fn decode_plan(bytes: &[u8]) -> Result<DecodedPlan, String> {
                     return Err(format!("unsupported SHCP instance subtag {sub}"));
                 }
                 let n = r.read_u32()? as usize;
-                let mut exps = Vec::with_capacity(n);
+                let mut exps = Vec::with_capacity(r.bounded_cap(n, 256));
                 for _ in 0..n {
                     exps.push((r.read_str()?, r.read_sort()?, r.read_u32()?));
                 }
@@ -395,10 +424,9 @@ pub fn decode_plan(bytes: &[u8]) -> Result<DecodedPlan, String> {
                     2 => PlanCanon::ResourceNew {
                         type_idx: r.read_u32()?,
                     },
-                    3 => {
-                        let _type_idx = r.read_u32()?;
-                        PlanCanon::ResourceDrop
-                    }
+                    3 => PlanCanon::ResourceDrop {
+                        type_idx: r.read_u32()?,
+                    },
                     4 => PlanCanon::ResourceRep {
                         type_idx: r.read_u32()?,
                     },
@@ -513,9 +541,19 @@ impl ResourceTable {
     }
 
     pub fn drop_handle(&mut self, id: u32) -> Result<HostResource, String> {
+        self.drop_matching(id, |_| true)
+    }
+
+    pub fn drop_matching<F>(&mut self, id: u32, pred: F) -> Result<HostResource, String>
+    where
+        F: FnOnce(&HostResource) -> bool,
+    {
         let Some(slot) = self.slots.get(&id) else {
             return Err(format!("invalid resource handle {id} on drop"));
         };
+        if !pred(&slot.res) {
+            return Err(format!("resource handle {id} type mismatch on drop"));
+        }
         if slot.lend_count != 0 {
             return Err(format!("cannot drop borrowed resource handle {id}"));
         }
@@ -563,15 +601,89 @@ enum LoweredAction {
         name: String,
         mem_id: Option<u32>,
         realloc_slot: Option<u32>,
-        utf16: bool,
+        encoding: StringEncoding,
     },
     ResourceNew {
         type_idx: u32,
         dtor_slot: Option<u32>,
     },
-    ResourceDrop,
+    ResourceDrop {
+        type_idx: u32,
+    },
     ResourceRep {
         type_idx: u32,
+    },
+}
+
+/// Core instantiation request produced by `ComponentRuntime::step_plan_item` so
+/// the caller can drop any `RefCell` borrow around `wasm_ctl_instantiate`.
+pub struct PreparedCoreInstantiate {
+    pub module_idx: u32,
+    pub mod_id: u32,
+    pub req: Vec<u8>,
+    pub export_names: Vec<String>,
+}
+
+/// Outcome of advancing one `SHCP` v1 plan item.
+pub enum PlanStep {
+    Done,
+    InstantiateCore(PreparedCoreInstantiate),
+}
+
+/// Deferred guest callback / Canonical ABI allocation step returned by
+/// `ComponentRuntime::begin_dispatch_lowered` so the caller can invoke
+/// `module_call` (`dtor` or `cabi_realloc`) with `ACTIVE` unborrowed.
+pub enum DispatchStep {
+    Done(Vec<CoreVal>),
+    CallDtor {
+        slot: u32,
+        rep: u32,
+    },
+    WriteBytesRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        bytes: Vec<u8>,
+    },
+    WriteOkBytesRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        bytes: Vec<u8>,
+    },
+    WriteStringRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        text: String,
+    },
+    WriteOptionStringRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        text: Option<String>,
+    },
+    WriteStringListRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        items: Vec<String>,
+    },
+    WriteStringPairListRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        pairs: Vec<(String, String)>,
+    },
+    WriteU32ListRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        items: Vec<u32>,
     },
 }
 
@@ -622,267 +734,284 @@ impl ComponentRuntime {
         }
     }
 
-    pub fn instantiate_from_plan(&mut self, plan: &DecodedPlan) -> Result<(), String> {
-        self.instantiate(&plan.items)
-    }
-
-    fn instantiate(&mut self, items: &[PlanItem]) -> Result<(), String> {
-        for item in items {
-            match item {
-                PlanItem::CoreModule | PlanItem::CoreType => {}
-                PlanItem::Type(t) => self.comp_types.push(t.clone()),
-                PlanItem::Import { name, desc_kind } => match desc_kind {
-                    1 => {
-                        self.comp_funcs.push(CompFunc::Host {
-                            interface: String::new(),
-                            name: name.clone(),
-                        });
-                    }
-                    3 => {
-                        self.comp_types.push(PlanType::Resource { dtor: None });
-                    }
-                    5 => {
-                        self.comp_instances
-                            .push(CompInstanceVal::HostInterface(name.clone()));
-                    }
-                    other => {
-                        return Err(format!(
-                            "unsupported component import `{name}` (desc kind {other})"
-                        ));
-                    }
-                },
-                PlanItem::InstanceFromExports(exps) => {
-                    let mut map = BTreeMap::new();
-                    for (name, sort, idx) in exps {
-                        map.insert(name.clone(), (*sort, *idx));
-                    }
-                    self.comp_instances.push(CompInstanceVal::Exports(map));
+    pub fn step_plan_item(&mut self, plan: &DecodedPlan, idx: usize) -> Result<PlanStep, String> {
+        let item = plan
+            .items
+            .get(idx)
+            .ok_or_else(|| format!("plan item index {idx} out of bounds"))?;
+        match item {
+            PlanItem::CoreModule | PlanItem::CoreType => {}
+            PlanItem::Type(t) => self.comp_types.push(t.clone()),
+            PlanItem::Import { name, desc_kind } => match desc_kind {
+                1 => {
+                    self.comp_funcs.push(CompFunc::Host {
+                        interface: String::new(),
+                        name: name.clone(),
+                    });
                 }
-                PlanItem::Alias { sort, target } => match target {
-                    PlanAliasTarget::Export { instance_idx, name } => {
-                        let inst = self
-                            .comp_instances
-                            .get(*instance_idx as usize)
-                            .ok_or_else(|| format!("invalid instance index {instance_idx}"))?
-                            .clone();
-                        match (sort, inst) {
-                            (PlanSort::Func, CompInstanceVal::HostInterface(iface)) => {
-                                self.comp_funcs.push(CompFunc::Host {
-                                    interface: iface,
-                                    name: name.clone(),
-                                });
-                            }
-                            (PlanSort::Type, CompInstanceVal::HostInterface(_)) => {
-                                self.comp_types.push(PlanType::Resource { dtor: None });
-                            }
-                            (PlanSort::Func, CompInstanceVal::Exports(map)) => {
-                                let &(_, idx) = map
-                                    .get(name)
-                                    .ok_or_else(|| format!("missing instance export `{name}`"))?;
-                                let f = self
-                                    .comp_funcs
-                                    .get(idx as usize)
-                                    .ok_or_else(|| format!("invalid func idx {idx}"))?
-                                    .clone();
-                                self.comp_funcs.push(f);
-                            }
-                            (PlanSort::Type, CompInstanceVal::Exports(_)) => {
-                                self.comp_types.push(PlanType::Other);
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "unsupported component export alias `{name}` ({sort:?})"
-                                ));
-                            }
+                3 => {
+                    self.comp_types.push(PlanType::Resource { dtor: None });
+                }
+                5 => {
+                    self.comp_instances
+                        .push(CompInstanceVal::HostInterface(name.clone()));
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported component import `{name}` (desc kind {other})"
+                    ));
+                }
+            },
+            PlanItem::InstanceFromExports(exps) => {
+                let mut map = BTreeMap::new();
+                for (name, sort, idx) in exps {
+                    map.insert(name.clone(), (*sort, *idx));
+                }
+                self.comp_instances.push(CompInstanceVal::Exports(map));
+            }
+            PlanItem::Alias { sort, target } => match target {
+                PlanAliasTarget::Export { instance_idx, name } => {
+                    let inst = self
+                        .comp_instances
+                        .get(*instance_idx as usize)
+                        .ok_or_else(|| format!("invalid instance index {instance_idx}"))?
+                        .clone();
+                    match (sort, inst) {
+                        (PlanSort::Func, CompInstanceVal::HostInterface(iface)) => {
+                            self.comp_funcs.push(CompFunc::Host {
+                                interface: iface,
+                                name: name.clone(),
+                            });
+                        }
+                        (PlanSort::Type, CompInstanceVal::HostInterface(_)) => {
+                            self.comp_types.push(PlanType::Resource { dtor: None });
+                        }
+                        (PlanSort::Func, CompInstanceVal::Exports(map)) => {
+                            let &(_, idx) = map
+                                .get(name)
+                                .ok_or_else(|| format!("missing instance export `{name}`"))?;
+                            let f = self
+                                .comp_funcs
+                                .get(idx as usize)
+                                .ok_or_else(|| format!("invalid func idx {idx}"))?
+                                .clone();
+                            self.comp_funcs.push(f);
+                        }
+                        (PlanSort::Type, CompInstanceVal::Exports(_)) => {
+                            self.comp_types.push(PlanType::Other);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported component export alias `{name}` ({sort:?})"
+                            ));
                         }
                     }
-                    PlanAliasTarget::CoreExport { instance_idx, name } => {
-                        let inst = self
-                            .core_instances
-                            .get(*instance_idx as usize)
-                            .ok_or_else(|| format!("invalid core instance {instance_idx}"))?;
-                        let &val = inst.get(name).ok_or_else(|| {
-                            format!("missing core export `{name}` on core instance {instance_idx}")
-                        })?;
-                        match (sort, val) {
-                            (
-                                PlanSort::Core(0x00),
-                                f @ (CoreExternVal::FuncSlot(_) | CoreExternVal::HostCb(_)),
-                            ) => {
-                                self.core_funcs.push(f);
-                            }
-                            (PlanSort::Core(0x02), CoreExternVal::Memory(m)) => {
-                                self.core_memories.push(m);
-                            }
-                            (PlanSort::Core(0x01), CoreExternVal::Table(t)) => {
-                                self.core_tables.push(t);
-                            }
-                            (PlanSort::Core(0x03), CoreExternVal::Global(g)) => {
-                                self.core_globals.push(g);
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "mismatched core export alias `{name}` ({sort:?})"
-                                ));
-                            }
+                }
+                PlanAliasTarget::CoreExport { instance_idx, name } => {
+                    let inst = self
+                        .core_instances
+                        .get(*instance_idx as usize)
+                        .ok_or_else(|| format!("invalid core instance {instance_idx}"))?;
+                    let &val = inst.get(name).ok_or_else(|| {
+                        format!("missing core export `{name}` on core instance {instance_idx}")
+                    })?;
+                    match (sort, val) {
+                        (
+                            PlanSort::Core(0x00),
+                            f @ (CoreExternVal::FuncSlot(_) | CoreExternVal::HostCb(_)),
+                        ) => {
+                            self.core_funcs.push(f);
+                        }
+                        (PlanSort::Core(0x02), CoreExternVal::Memory(m)) => {
+                            self.core_memories.push(m);
+                        }
+                        (PlanSort::Core(0x01), CoreExternVal::Table(t)) => {
+                            self.core_tables.push(t);
+                        }
+                        (PlanSort::Core(0x03), CoreExternVal::Global(g)) => {
+                            self.core_globals.push(g);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "mismatched core export alias `{name}` ({sort:?})"
+                            ));
                         }
                     }
-                    PlanAliasTarget::Outer => {
-                        return Err("outer component alias unsupported in flat plan".to_owned());
-                    }
-                },
-                PlanItem::Canon(canon) => match canon {
-                    PlanCanon::Lift {
-                        core_func_idx,
-                        opts,
-                    } => {
-                        let cf = *self
-                            .core_funcs
-                            .get(*core_func_idx as usize)
-                            .ok_or_else(|| format!("invalid core func {core_func_idx}"))?;
-                        let CoreExternVal::FuncSlot(slot) = cf else {
-                            return Err("canon lift requires a compiled core function".to_owned());
-                        };
-                        self.comp_funcs.push(CompFunc::Lifted {
-                            core_func_slot: slot,
-                            opts: *opts,
-                        });
-                    }
-                    PlanCanon::Lower { func_idx, opts } => {
-                        let cf = self
-                            .comp_funcs
-                            .get(*func_idx as usize)
-                            .ok_or_else(|| format!("invalid component func {func_idx}"))?
-                            .clone();
-                        let CompFunc::Host { interface, name } = cf else {
-                            return Err(
-                                "canon lower of non-host lifted function not yet supported"
-                                    .to_owned(),
-                            );
-                        };
-                        let mem_id = opts
-                            .memory
-                            .and_then(|mi| self.core_memories.get(mi as usize).copied());
-                        let realloc_slot = opts.realloc.and_then(|fi| {
-                            match self.core_funcs.get(fi as usize).copied() {
+                }
+                PlanAliasTarget::Outer => {
+                    return Err("outer component alias unsupported in flat plan".to_owned());
+                }
+            },
+            PlanItem::Canon(canon) => match canon {
+                PlanCanon::Lift {
+                    core_func_idx,
+                    opts,
+                } => {
+                    let cf = *self
+                        .core_funcs
+                        .get(*core_func_idx as usize)
+                        .ok_or_else(|| format!("invalid core func {core_func_idx}"))?;
+                    let CoreExternVal::FuncSlot(slot) = cf else {
+                        return Err("canon lift requires a compiled core function".to_owned());
+                    };
+                    self.comp_funcs.push(CompFunc::Lifted {
+                        core_func_slot: slot,
+                        opts: *opts,
+                    });
+                }
+                PlanCanon::Lower { func_idx, opts } => {
+                    let cf = self
+                        .comp_funcs
+                        .get(*func_idx as usize)
+                        .ok_or_else(|| format!("invalid component func {func_idx}"))?
+                        .clone();
+                    let CompFunc::Host { interface, name } = cf else {
+                        return Err(
+                            "canon lower of non-host lifted function not yet supported".to_owned()
+                        );
+                    };
+                    let mem_id = opts
+                        .memory
+                        .and_then(|mi| self.core_memories.get(mi as usize).copied());
+                    let realloc_slot = opts.realloc.and_then(|fi| {
+                        match self.core_funcs.get(fi as usize).copied() {
+                            Some(CoreExternVal::FuncSlot(s)) => Some(s),
+                            _ => None,
+                        }
+                    });
+                    let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
+                    self.lowered.push(LoweredAction::HostCall {
+                        interface,
+                        name,
+                        mem_id,
+                        realloc_slot,
+                        encoding: opts.encoding,
+                    });
+                    self.core_funcs.push(CoreExternVal::HostCb(cb_id));
+                }
+                PlanCanon::ResourceNew { type_idx } => {
+                    let dtor_slot = match self.comp_types.get(*type_idx as usize) {
+                        Some(PlanType::Resource { dtor: Some(fidx) }) => {
+                            match self.core_funcs.get(*fidx as usize).copied() {
                                 Some(CoreExternVal::FuncSlot(s)) => Some(s),
                                 _ => None,
                             }
-                        });
-                        let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
-                        self.lowered.push(LoweredAction::HostCall {
-                            interface,
-                            name,
-                            mem_id,
-                            realloc_slot,
-                            utf16: opts.utf16,
-                        });
-                        self.core_funcs.push(CoreExternVal::HostCb(cb_id));
-                    }
-                    PlanCanon::ResourceNew { type_idx } => {
-                        let dtor_slot = match self.comp_types.get(*type_idx as usize) {
-                            Some(PlanType::Resource { dtor: Some(fidx) }) => {
-                                match self.core_funcs.get(*fidx as usize).copied() {
-                                    Some(CoreExternVal::FuncSlot(s)) => Some(s),
-                                    _ => None,
-                                }
-                            }
-                            _ => None,
-                        };
-                        let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
-                        self.lowered.push(LoweredAction::ResourceNew {
-                            type_idx: *type_idx,
-                            dtor_slot,
-                        });
-                        self.core_funcs.push(CoreExternVal::HostCb(cb_id));
-                    }
-                    PlanCanon::ResourceDrop => {
-                        let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
-                        self.lowered.push(LoweredAction::ResourceDrop);
-                        self.core_funcs.push(CoreExternVal::HostCb(cb_id));
-                    }
-                    PlanCanon::ResourceRep { type_idx } => {
-                        let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
-                        self.lowered.push(LoweredAction::ResourceRep {
-                            type_idx: *type_idx,
-                        });
-                        self.core_funcs.push(CoreExternVal::HostCb(cb_id));
-                    }
-                },
-                PlanItem::CoreInstance(ci) => {
-                    match ci {
-                        PlanCoreInstance::FromExports(exps) => {
-                            let mut map = BTreeMap::new();
-                            for (name, csort, idx) in exps {
-                                let val =
-                                    match *csort {
-                                        0x00 => *self
-                                            .core_funcs
-                                            .get(*idx as usize)
-                                            .ok_or_else(|| format!("invalid core func {idx}"))?,
-                                        0x01 => CoreExternVal::Table(
-                                            *self.core_tables.get(*idx as usize).ok_or_else(
-                                                || format!("invalid core table {idx}"),
-                                            )?,
-                                        ),
-                                        0x02 => CoreExternVal::Memory(
-                                            *self.core_memories.get(*idx as usize).ok_or_else(
-                                                || format!("invalid core memory {idx}"),
-                                            )?,
-                                        ),
-                                        0x03 => CoreExternVal::Global(
-                                            *self.core_globals.get(*idx as usize).ok_or_else(
-                                                || format!("invalid core global {idx}"),
-                                            )?,
-                                        ),
-                                        other => {
-                                            return Err(format!(
-                                                "unsupported core export sort 0x{other:02x}"
-                                            ));
-                                        }
-                                    };
-                                map.insert(name.clone(), val);
-                            }
-                            self.core_instances.push(map);
                         }
-                        PlanCoreInstance::Instantiate { module_idx, args } => {
-                            let inst_exports = self.instantiate_core_module(*module_idx, args)?;
-                            self.core_instances.push(inst_exports);
-                        }
-                    }
+                        _ => None,
+                    };
+                    let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
+                    self.lowered.push(LoweredAction::ResourceNew {
+                        type_idx: *type_idx,
+                        dtor_slot,
+                    });
+                    self.core_funcs.push(CoreExternVal::HostCb(cb_id));
                 }
-                PlanItem::Export { name, sort, idx } => {
-                    self.comp_exports.insert(name.clone(), (*sort, *idx));
-                    // Exports also append to their corresponding index space per Component Model spec.
-                    match sort {
-                        PlanSort::Func => {
-                            if let Some(f) = self.comp_funcs.get(*idx as usize).cloned() {
-                                self.comp_funcs.push(f);
+                PlanCanon::ResourceDrop { type_idx } => {
+                    let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
+                    self.lowered.push(LoweredAction::ResourceDrop {
+                        type_idx: *type_idx,
+                    });
+                    self.core_funcs.push(CoreExternVal::HostCb(cb_id));
+                }
+                PlanCanon::ResourceRep { type_idx } => {
+                    let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
+                    self.lowered.push(LoweredAction::ResourceRep {
+                        type_idx: *type_idx,
+                    });
+                    self.core_funcs.push(CoreExternVal::HostCb(cb_id));
+                }
+            },
+            PlanItem::CoreInstance(ci) => match ci {
+                PlanCoreInstance::FromExports(exps) => {
+                    let mut map = BTreeMap::new();
+                    for (name, csort, idx) in exps {
+                        let val = match *csort {
+                            0x00 => *self
+                                .core_funcs
+                                .get(*idx as usize)
+                                .ok_or_else(|| format!("invalid core func {idx}"))?,
+                            0x01 => CoreExternVal::Table(
+                                *self
+                                    .core_tables
+                                    .get(*idx as usize)
+                                    .ok_or_else(|| format!("invalid core table {idx}"))?,
+                            ),
+                            0x02 => CoreExternVal::Memory(
+                                *self
+                                    .core_memories
+                                    .get(*idx as usize)
+                                    .ok_or_else(|| format!("invalid core memory {idx}"))?,
+                            ),
+                            0x03 => CoreExternVal::Global(
+                                *self
+                                    .core_globals
+                                    .get(*idx as usize)
+                                    .ok_or_else(|| format!("invalid core global {idx}"))?,
+                            ),
+                            other => {
+                                return Err(format!("unsupported core export sort 0x{other:02x}"));
                             }
-                        }
-                        PlanSort::Instance => {
-                            if let Some(i) = self.comp_instances.get(*idx as usize).cloned() {
-                                self.comp_instances.push(i);
-                            }
-                        }
-                        PlanSort::Type => {
-                            if let Some(t) = self.comp_types.get(*idx as usize).cloned() {
-                                self.comp_types.push(t);
-                            }
-                        }
-                        _ => {}
+                        };
+                        map.insert(name.clone(), val);
                     }
+                    self.core_instances.push(map);
+                }
+                PlanCoreInstance::Instantiate { module_idx, args } => {
+                    let prep = self.prepare_core_instantiate(*module_idx, args)?;
+                    return Ok(PlanStep::InstantiateCore(prep));
+                }
+            },
+            PlanItem::Export { name, sort, idx } => {
+                self.comp_exports.insert(name.clone(), (*sort, *idx));
+                // Exports also append to their corresponding index space per Component Model spec.
+                match sort {
+                    PlanSort::Func => {
+                        if let Some(f) = self.comp_funcs.get(*idx as usize).cloned() {
+                            self.comp_funcs.push(f);
+                        }
+                    }
+                    PlanSort::Instance => {
+                        if let Some(i) = self.comp_instances.get(*idx as usize).cloned() {
+                            self.comp_instances.push(i);
+                        }
+                    }
+                    PlanSort::Type => {
+                        if let Some(t) = self.comp_types.get(*idx as usize).cloned() {
+                            self.comp_types.push(t);
+                        }
+                    }
+                    PlanSort::Core(0x00) => {
+                        if let Some(&f) = self.core_funcs.get(*idx as usize) {
+                            self.core_funcs.push(f);
+                        }
+                    }
+                    PlanSort::Core(0x01) => {
+                        if let Some(&t) = self.core_tables.get(*idx as usize) {
+                            self.core_tables.push(t);
+                        }
+                    }
+                    PlanSort::Core(0x02) => {
+                        if let Some(&m) = self.core_memories.get(*idx as usize) {
+                            self.core_memories.push(m);
+                        }
+                    }
+                    PlanSort::Core(0x03) => {
+                        if let Some(&g) = self.core_globals.get(*idx as usize) {
+                            self.core_globals.push(g);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        Ok(())
+        Ok(PlanStep::Done)
     }
 
-    fn instantiate_core_module(
+    fn prepare_core_instantiate(
         &mut self,
         module_idx: u32,
         args: &[(String, u32)],
-    ) -> Result<BTreeMap<String, CoreExternVal>, String> {
+    ) -> Result<PreparedCoreInstantiate, String> {
         let m_idx = module_idx as usize;
         let wasm = self
             .core_modules_bytes
@@ -936,14 +1065,18 @@ impl ComponentRuntime {
             req.extend_from_slice(&val_u32.to_le_bytes());
         }
 
-        let raw_exports = wasm_ctl_instantiate(mod_id, &req).map_err(|cqe| {
-            format!(
-                "core module {module_idx} instantiate failed ({})",
-                cqe.status
-            )
-        })?;
+        let export_names = meta.exports.into_iter().map(|e| e.name).collect();
+        Ok(PreparedCoreInstantiate {
+            module_idx,
+            mod_id,
+            req,
+            export_names,
+        })
+    }
+
+    pub fn finish_core_instantiate(&mut self, export_names: &[String], raw_exports: &[(u8, u32)]) {
         let mut out = BTreeMap::new();
-        for (exp_meta, &(kind, id)) in meta.exports.iter().zip(raw_exports.iter()) {
+        for (name, &(kind, id)) in export_names.iter().zip(raw_exports.iter()) {
             let v = match kind {
                 0 => CoreExternVal::FuncSlot(id),
                 1 => CoreExternVal::Memory(id),
@@ -951,9 +1084,9 @@ impl ComponentRuntime {
                 3 => CoreExternVal::Global(id),
                 _ => continue,
             };
-            out.insert(exp_meta.name.clone(), v);
+            out.insert(name.clone(), v);
         }
-        Ok(out)
+        self.core_instances.push(out);
     }
 
     /// Resolves `(run_core_func_slot, optional_post_return_slot)` without holding
@@ -974,40 +1107,6 @@ impl ComponentRuntime {
             }
         });
         Ok((core_func_slot, post_return_slot))
-    }
-
-    /// Invokes the exported `wasi:cli/run#run` (or specified export name) on the
-    /// instantiated component, returning the process exit code.
-    pub fn invoke_run(&mut self, export_hint: &str) -> Result<i32, String> {
-        let target_func = self.find_run_func(export_hint)?;
-        let CompFunc::Lifted {
-            core_func_slot,
-            opts,
-        } = target_func
-        else {
-            return Err("resolved run export is not a lifted core function".to_owned());
-        };
-
-        let call_res = module_call(core_func_slot, &[]);
-        if let Some(code) = self.exit_code {
-            return Ok(code);
-        }
-        if let Some(ref err) = self.trap_error {
-            return Err(err.clone());
-        }
-        let vals = call_res.map_err(|cqe| format!("component run trapped ({})", cqe.status))?;
-        if let Some(pr_idx) = opts.post_return
-            && let Some(CoreExternVal::FuncSlot(pr_slot)) = self.core_funcs.get(pr_idx as usize)
-        {
-            let _ = module_call(*pr_slot, &vals);
-        }
-        // `wasi:cli/run#run` returns `result<_, _>` lowered as `i32` (`0 = ok`, `1 = err`).
-        let code = match vals.first() {
-            Some(CoreVal::I32(0)) | None => 0,
-            Some(CoreVal::I32(_)) => 1,
-            _ => 0,
-        };
-        Ok(code)
     }
 
     fn find_run_func(&self, hint: &str) -> Result<CompFunc, String> {
@@ -1047,18 +1146,16 @@ impl ComponentRuntime {
     // Dynamic Canonical ABI trampoline dispatch (`cb_id >= COMPONENT_CB_BASE`)
     // -----------------------------------------------------------------------
 
-    pub fn dispatch_lowered(
+    pub fn begin_dispatch_lowered(
         &mut self,
         cb_id: u32,
         args: &[CoreVal],
-        results_expected: usize,
-    ) -> Option<Vec<CoreVal>> {
+    ) -> Result<DispatchStep, String> {
         let idx = (cb_id - COMPONENT_CB_BASE) as usize;
         let Some(action) = self.lowered.get(idx).cloned() else {
-            self.trap_error = Some(format!("unknown component callback id {cb_id}"));
-            return None;
+            return Err(format!("unknown component callback id {cb_id}"));
         };
-        let res = match action {
+        match action {
             LoweredAction::ResourceNew {
                 type_idx,
                 dtor_slot,
@@ -1070,28 +1167,31 @@ impl ComponentRuntime {
                         rep,
                         dtor_slot,
                     })
-                    .map(|h| vec![CoreVal::I32(h as i32)])
+                    .map(|h| DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
             }
-            LoweredAction::ResourceDrop => {
+            LoweredAction::ResourceDrop { type_idx } => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                self.resources.drop_handle(h).map(|dropped| {
-                    if let HostResource::Guest {
-                        rep,
-                        dtor_slot: Some(slot),
-                        ..
-                    } = dropped
-                    {
-                        let _ = module_call(slot, &[CoreVal::I32(rep as i32)]);
-                    }
-                    Vec::new()
-                })
+                let dropped = self.resources.drop_matching(
+                    h,
+                    |r| matches!(r, HostResource::Guest { type_idx: t, .. } if *t == type_idx),
+                )?;
+                if let HostResource::Guest {
+                    rep,
+                    dtor_slot: Some(slot),
+                    ..
+                } = dropped
+                {
+                    Ok(DispatchStep::CallDtor { slot, rep })
+                } else {
+                    Ok(DispatchStep::Done(Vec::new()))
+                }
             }
             LoweredAction::ResourceRep { type_idx } => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
                 match self.resources.get(h) {
                     Some(HostResource::Guest {
                         type_idx: t, rep, ..
-                    }) if *t == type_idx => Ok(vec![CoreVal::I32(*rep as i32)]),
+                    }) if *t == type_idx => Ok(DispatchStep::Done(vec![CoreVal::I32(*rep as i32)])),
                     _ => Err(format!("invalid guest resource handle {h}")),
                 }
             }
@@ -1100,89 +1200,16 @@ impl ComponentRuntime {
                 name,
                 mem_id,
                 realloc_slot,
-                utf16,
+                encoding,
             } => self.dispatch_wasi_host(
                 strip_interface_version(&interface),
                 &name,
                 mem_id,
                 realloc_slot,
-                utf16,
+                encoding,
                 args,
             ),
-        };
-        match res {
-            Ok(mut out) => {
-                while out.len() < results_expected {
-                    out.push(CoreVal::I32(0));
-                }
-                Some(out)
-            }
-            Err(msg) => {
-                if self.exit_code.is_none() {
-                    self.trap_error = Some(msg);
-                }
-                None
-            }
         }
-    }
-
-    fn cabi_alloc(&self, realloc_slot: Option<u32>, align: u32, size: u32) -> Result<u32, String> {
-        if size == 0 {
-            return Ok(align.max(1));
-        }
-        let slot = realloc_slot.ok_or_else(|| "missing cabi_realloc in canon lower".to_owned())?;
-        let vals = module_call(
-            slot,
-            &[
-                CoreVal::I32(0),
-                CoreVal::I32(0),
-                CoreVal::I32(align as i32),
-                CoreVal::I32(size as i32),
-            ],
-        )
-        .map_err(|cqe| format!("cabi_realloc trapped ({})", cqe.status))?;
-        let ptr = vals.first().map_or(0u32, |v| v.as_i32() as u32);
-        if ptr == 0 {
-            return Err("cabi_realloc returned null".to_owned());
-        }
-        Ok(ptr)
-    }
-
-    fn write_cabi_bytes(
-        &self,
-        mem_id: u32,
-        realloc_slot: Option<u32>,
-        bytes: &[u8],
-    ) -> Result<(u32, u32), String> {
-        let len = bytes.len() as u32;
-        let ptr = self.cabi_alloc(realloc_slot, 1, len)?;
-        if !bytes.is_empty() && !guest_mem_write(mem_id, ptr, bytes) {
-            return Err("guest memory write fault in canonical ABI".to_owned());
-        }
-        Ok((ptr, len))
-    }
-
-    fn write_cabi_string(
-        &self,
-        mem_id: u32,
-        realloc_slot: Option<u32>,
-        utf16: bool,
-        s: &str,
-    ) -> Result<(u32, u32), String> {
-        if !utf16 {
-            return self.write_cabi_bytes(mem_id, realloc_slot, s.as_bytes());
-        }
-        let units: Vec<u16> = s.encode_utf16().collect();
-        let byte_len = (units.len() * 2) as u32;
-        let ptr = self.cabi_alloc(realloc_slot, 2, byte_len)?;
-        let mut raw = Vec::with_capacity(byte_len as usize);
-        for u in &units {
-            raw.extend_from_slice(&u.to_le_bytes());
-        }
-        if !raw.is_empty() && !guest_mem_write(mem_id, ptr, &raw) {
-            return Err("guest memory write fault in UTF-16 string".to_owned());
-        }
-        Ok((ptr, units.len() as u32))
     }
 
     fn write_retptr(mem_id: Option<u32>, retptr: u32, bytes: &[u8]) -> Result<(), String> {
@@ -1203,9 +1230,9 @@ impl ComponentRuntime {
         name: &str,
         mem_id: Option<u32>,
         realloc: Option<u32>,
-        utf16: bool,
+        encoding: StringEncoding,
         args: &[CoreVal],
-    ) -> Result<Vec<CoreVal>, String> {
+    ) -> Result<DispatchStep, String> {
         let a32 = |i: usize| args.get(i).map_or(0u32, |v| v.as_i32() as u32);
         let a64 = |i: usize| args.get(i).map_or(0u64, |v| v.as_i64() as u64);
 
@@ -1230,21 +1257,13 @@ impl ComponentRuntime {
                     .map(|(b, _)| b)
                     .unwrap_or_default();
                 let items = split_nul_strings(&raw);
-                let mut pairs = Vec::with_capacity(items.len() * 8);
-                for s in &items {
-                    let (p, l) = self.write_cabi_string(m, realloc, utf16, s)?;
-                    pairs.extend_from_slice(&p.to_le_bytes());
-                    pairs.extend_from_slice(&l.to_le_bytes());
-                }
-                let list_ptr = self.cabi_alloc(realloc, 4, pairs.len() as u32)?;
-                if !pairs.is_empty() && !guest_mem_write(m, list_ptr, &pairs) {
-                    return Err("guest memory write fault".to_owned());
-                }
-                let mut ret = [0u8; 8];
-                ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-                ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-                Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::WriteStringListRetptr {
+                    mem_id: m,
+                    realloc,
+                    retptr,
+                    encoding,
+                    items,
+                })
             }
             ("wasi:cli/environment", "get-environment") => {
                 let m = mem_id.ok_or_else(|| "missing memory for get-environment".to_owned())?;
@@ -1252,42 +1271,35 @@ impl ComponentRuntime {
                 let raw = proc_info_bytes(PROC_INFO_ENV)
                     .map(|(b, _)| b)
                     .unwrap_or_default();
-                let items = split_nul_strings(&raw);
-                let mut tuples = Vec::with_capacity(items.len() * 16);
-                for entry in &items {
-                    let (k, v) = entry.split_once('=').unwrap_or((entry.as_str(), ""));
-                    let (kp, kl) = self.write_cabi_string(m, realloc, utf16, k)?;
-                    let (vp, vl) = self.write_cabi_string(m, realloc, utf16, v)?;
-                    tuples.extend_from_slice(&kp.to_le_bytes());
-                    tuples.extend_from_slice(&kl.to_le_bytes());
-                    tuples.extend_from_slice(&vp.to_le_bytes());
-                    tuples.extend_from_slice(&vl.to_le_bytes());
-                }
-                let list_ptr = self.cabi_alloc(realloc, 4, tuples.len() as u32)?;
-                if !tuples.is_empty() && !guest_mem_write(m, list_ptr, &tuples) {
-                    return Err("guest memory write fault".to_owned());
-                }
-                let mut ret = [0u8; 8];
-                ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-                ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-                Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                let pairs = split_nul_strings(&raw)
+                    .into_iter()
+                    .map(|entry| match entry.split_once('=') {
+                        Some((k, v)) => (k.to_owned(), v.to_owned()),
+                        None => (entry, String::new()),
+                    })
+                    .collect();
+                Ok(DispatchStep::WriteStringPairListRetptr {
+                    mem_id: m,
+                    realloc,
+                    retptr,
+                    encoding,
+                    pairs,
+                })
             }
             ("wasi:cli/environment", "initial-cwd") => {
                 let m = mem_id.ok_or_else(|| "missing memory for initial-cwd".to_owned())?;
                 let retptr = a32(0);
-                let mut ret = [0u8; 12];
-                if let Ok((bytes, _)) = proc_info_bytes(PROC_INFO_CWD)
-                    && let Ok(cwd) = core::str::from_utf8(&bytes)
-                    && !cwd.is_empty()
-                {
-                    let (p, l) = self.write_cabi_string(m, realloc, utf16, cwd)?;
-                    ret[0] = 1; // Some
-                    ret[4..8].copy_from_slice(&p.to_le_bytes());
-                    ret[8..12].copy_from_slice(&l.to_le_bytes());
-                }
-                Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                let text = proc_info_bytes(PROC_INFO_CWD)
+                    .ok()
+                    .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+                    .filter(|s| !s.is_empty());
+                Ok(DispatchStep::WriteOptionStringRetptr {
+                    mem_id: m,
+                    realloc,
+                    retptr,
+                    encoding,
+                    text,
+                })
             }
 
             // -- wasi:cli/stdin, stdout, stderr --
@@ -1296,39 +1308,39 @@ impl ComponentRuntime {
                     cap_handle: self.stdio_caps[0],
                     closed: self.stdio_caps[0] == 0,
                 })?;
-                Ok(vec![CoreVal::I32(h as i32)])
+                Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
             }
             ("wasi:cli/stdout", "get-stdout") => {
                 let h = self.resources.insert(HostResource::OutputStream {
                     cap_handle: self.stdio_caps[1],
                     closed: self.stdio_caps[1] == 0,
                 })?;
-                Ok(vec![CoreVal::I32(h as i32)])
+                Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
             }
             ("wasi:cli/stderr", "get-stderr") => {
                 let h = self.resources.insert(HostResource::OutputStream {
                     cap_handle: self.stdio_caps[2],
                     closed: self.stdio_caps[2] == 0,
                 })?;
-                Ok(vec![CoreVal::I32(h as i32)])
+                Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
             }
 
             // -- wasi:clocks/monotonic-clock --
             ("wasi:clocks/monotonic-clock", "now") => {
                 let ns = clock_read_u64(CLOCK_MONOTONIC_NS)
                     .map_err(|_| "monotonic clock read failed".to_owned())?;
-                Ok(vec![CoreVal::I64(ns as i64)])
+                Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
             }
             ("wasi:clocks/monotonic-clock", "resolution") => {
                 let ns = clock_read_u64(CLOCK_MONOTONIC_RES).unwrap_or(1);
-                Ok(vec![CoreVal::I64(ns as i64)])
+                Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
             }
             ("wasi:clocks/monotonic-clock", "subscribe-instant") => {
                 let when = a64(0);
                 let h = self.resources.insert(HostResource::Pollable(
                     PollableKind::MonotonicDeadline(when),
                 ))?;
-                Ok(vec![CoreVal::I32(h as i32)])
+                Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
             }
             ("wasi:clocks/monotonic-clock", "subscribe-duration") => {
                 let dur = a64(0);
@@ -1336,7 +1348,7 @@ impl ComponentRuntime {
                 let h = self.resources.insert(HostResource::Pollable(
                     PollableKind::MonotonicDeadline(now.saturating_add(dur)),
                 ))?;
-                Ok(vec![CoreVal::I32(h as i32)])
+                Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
             }
 
             // -- wasi:clocks/wall-clock --
@@ -1350,7 +1362,7 @@ impl ComponentRuntime {
                 ret[0..8].copy_from_slice(&secs.to_le_bytes());
                 ret[8..12].copy_from_slice(&nsecs.to_le_bytes());
                 Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::Done(Vec::new()))
             }
             ("wasi:clocks/wall-clock", "resolution") => {
                 let retptr = a32(0);
@@ -1361,7 +1373,7 @@ impl ComponentRuntime {
                 ret[0..8].copy_from_slice(&secs.to_le_bytes());
                 ret[8..12].copy_from_slice(&nsecs.to_le_bytes());
                 Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::Done(Vec::new()))
             }
 
             // -- wasi:random/random --
@@ -1376,11 +1388,19 @@ impl ComponentRuntime {
                 if cqe.status < 0 {
                     return Err("random bytes denied".to_owned());
                 }
-                Ok(vec![CoreVal::I64(u64::from_le_bytes(buf) as i64)])
+                Ok(DispatchStep::Done(vec![CoreVal::I64(
+                    u64::from_le_bytes(buf) as i64,
+                )]))
             }
             ("wasi:random/random", "get-random-bytes") => {
                 let m = mem_id.ok_or_else(|| "missing memory for get-random-bytes".to_owned())?;
-                let len = a64(0).min(16 * 1024 * 1024) as usize;
+                let req_len = a64(0);
+                if req_len > 16 * 1024 * 1024 {
+                    return Err(format!(
+                        "get-random-bytes length {req_len} exceeds 16 MiB limit"
+                    ));
+                }
+                let len = req_len as usize;
                 let retptr = a32(1);
                 let mut out = vec![0u8; len];
                 let mut done = 0usize;
@@ -1397,12 +1417,12 @@ impl ComponentRuntime {
                     }
                     done += chunk;
                 }
-                let (p, l) = self.write_cabi_bytes(m, realloc, &out)?;
-                let mut ret = [0u8; 8];
-                ret[0..4].copy_from_slice(&p.to_le_bytes());
-                ret[4..8].copy_from_slice(&l.to_le_bytes());
-                Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::WriteBytesRetptr {
+                    mem_id: m,
+                    realloc,
+                    retptr,
+                    bytes: out,
+                })
             }
 
             // -- wasi:io/error --
@@ -1414,32 +1434,53 @@ impl ComponentRuntime {
                     Some(HostResource::IoError(s)) => s.clone(),
                     _ => return Err(format!("invalid error handle {h}")),
                 };
-                let (p, l) = self.write_cabi_string(m, realloc, utf16, &msg)?;
-                let mut ret = [0u8; 8];
-                ret[0..4].copy_from_slice(&p.to_le_bytes());
-                ret[4..8].copy_from_slice(&l.to_le_bytes());
-                Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::WriteStringRetptr {
+                    mem_id: m,
+                    realloc,
+                    retptr,
+                    encoding,
+                    text: msg,
+                })
             }
-            ("wasi:io/error", "[resource-drop]error")
-            | ("wasi:io/poll", "[resource-drop]pollable")
-            | ("wasi:io/streams", "[resource-drop]input-stream")
-            | ("wasi:io/streams", "[resource-drop]output-stream") => {
+            ("wasi:io/error", "[resource-drop]error") => {
                 let h = a32(0);
-                let _ = self.resources.drop_handle(h)?;
-                Ok(Vec::new())
+                let _ = self
+                    .resources
+                    .drop_matching(h, |r| matches!(r, HostResource::IoError(_)))?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            ("wasi:io/poll", "[resource-drop]pollable") => {
+                let h = a32(0);
+                let _ = self
+                    .resources
+                    .drop_matching(h, |r| matches!(r, HostResource::Pollable(_)))?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            ("wasi:io/streams", "[resource-drop]input-stream") => {
+                let h = a32(0);
+                let _ = self
+                    .resources
+                    .drop_matching(h, |r| matches!(r, HostResource::InputStream { .. }))?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            ("wasi:io/streams", "[resource-drop]output-stream") => {
+                let h = a32(0);
+                let _ = self
+                    .resources
+                    .drop_matching(h, |r| matches!(r, HostResource::OutputStream { .. }))?;
+                Ok(DispatchStep::Done(Vec::new()))
             }
 
             // -- wasi:io/poll --
             ("wasi:io/poll", "[method]pollable.ready") => {
                 let h = a32(0);
                 let ready = self.pollable_is_ready(h)?;
-                Ok(vec![CoreVal::I32(i32::from(ready))])
+                Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(ready))]))
             }
             ("wasi:io/poll", "[method]pollable.block") => {
                 let h = a32(0);
                 let _ = self.poll_handles(&[h])?;
-                Ok(Vec::new())
+                Ok(DispatchStep::Done(Vec::new()))
             }
             ("wasi:io/poll", "poll") => {
                 let m = mem_id.ok_or_else(|| "missing memory for poll".to_owned())?;
@@ -1457,19 +1498,12 @@ impl ComponentRuntime {
                     .map(|i| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()))
                     .collect();
                 let ready_indices = self.poll_handles(&handles)?;
-                let mut out_bytes = Vec::with_capacity(ready_indices.len() * 4);
-                for idx in &ready_indices {
-                    out_bytes.extend_from_slice(&idx.to_le_bytes());
-                }
-                let out_ptr = self.cabi_alloc(realloc, 4, out_bytes.len() as u32)?;
-                if !out_bytes.is_empty() && !guest_mem_write(m, out_ptr, &out_bytes) {
-                    return Err("guest memory write fault in poll".to_owned());
-                }
-                let mut ret = [0u8; 8];
-                ret[0..4].copy_from_slice(&out_ptr.to_le_bytes());
-                ret[4..8].copy_from_slice(&(ready_indices.len() as u32).to_le_bytes());
-                Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::WriteU32ListRetptr {
+                    mem_id: m,
+                    realloc,
+                    retptr,
+                    items: ready_indices,
+                })
             }
 
             // -- wasi:io/streams --
@@ -1486,12 +1520,11 @@ impl ComponentRuntime {
                     _ => return Err(format!("invalid input-stream handle {h}")),
                 };
                 if closed {
-                    // `result<list<u8>, stream-error>`: Err(closed) => [1, 1] (discriminant 1, closed variant 1)
                     let mut ret = [0u8; 12];
                     ret[0] = 1; // Err
                     ret[4] = 1; // stream-error::closed
                     Self::write_retptr(mem_id, retptr, &ret)?;
-                    return Ok(Vec::new());
+                    return Ok(DispatchStep::Done(Vec::new()));
                 }
                 let mut buf = vec![0u8; max_len.max(1)];
                 let cqe = ring_submit_one(GuestSqe {
@@ -1511,6 +1544,8 @@ impl ComponentRuntime {
                     ret[0] = 1; // Err
                     ret[4] = 0; // stream-error::last-operation-failed
                     ret[8..12].copy_from_slice(&err_h.to_le_bytes());
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    Ok(DispatchStep::Done(Vec::new()))
                 } else if cqe.status == 0 && max_len > 0 {
                     if let Some(HostResource::InputStream { closed, .. }) =
                         self.resources.get_mut(h)
@@ -1519,15 +1554,18 @@ impl ComponentRuntime {
                     }
                     ret[0] = 1; // Err
                     ret[4] = 1; // stream-error::closed
+                    Self::write_retptr(mem_id, retptr, &ret)?;
+                    Ok(DispatchStep::Done(Vec::new()))
                 } else {
                     let n = cqe.status as usize;
-                    let (p, l) = self.write_cabi_bytes(m, realloc, &buf[..n])?;
-                    ret[0] = 0; // Ok
-                    ret[4..8].copy_from_slice(&p.to_le_bytes());
-                    ret[8..12].copy_from_slice(&l.to_le_bytes());
+                    buf.truncate(n);
+                    Ok(DispatchStep::WriteOkBytesRetptr {
+                        mem_id: m,
+                        realloc,
+                        retptr,
+                        bytes: buf,
+                    })
                 }
-                Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
             }
             ("wasi:io/streams", "[method]input-stream.subscribe") => {
                 let h = a32(0);
@@ -1545,7 +1583,7 @@ impl ComponentRuntime {
                     _ => return Err(format!("invalid input-stream handle {h}")),
                 };
                 let ph = self.resources.insert(HostResource::Pollable(kind))?;
-                Ok(vec![CoreVal::I32(ph as i32)])
+                Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
             }
             ("wasi:io/streams", "[method]output-stream.check-write") => {
                 let h = a32(0);
@@ -1563,7 +1601,7 @@ impl ComponentRuntime {
                     ret[8..16].copy_from_slice(&(65_536u64).to_le_bytes());
                 }
                 Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::Done(Vec::new()))
             }
             ("wasi:io/streams", "[method]output-stream.write")
             | ("wasi:io/streams", "[method]output-stream.blocking-write-and-flush") => {
@@ -1584,39 +1622,58 @@ impl ComponentRuntime {
                     ret[0] = 1;
                     ret[4] = 1; // stream-error::closed
                     Self::write_retptr(mem_id, retptr, &ret)?;
-                    return Ok(Vec::new());
+                    return Ok(DispatchStep::Done(Vec::new()));
                 }
-                let mut data = vec![0u8; len];
-                if len > 0 && !guest_mem_read(m, ptr, &mut data) {
-                    return Err("guest memory read fault in output-stream.write".to_owned());
-                }
-                let mut written = 0usize;
-                while written < data.len() {
-                    let chunk = (data.len() - written).min(MAX_IO_CHUNK_BYTES);
-                    let cqe = ring_submit_one(GuestSqe {
-                        opcode: OP_FS_WRITE,
-                        flags: 0,
-                        handle: cap_handle,
-                        ptr: data[written..].as_ptr() as u32,
-                        len: chunk as u32,
-                        arg: u64::MAX,
-                        user_data: 0,
-                    });
-                    if cqe.status < 0 {
-                        let err_h = self
-                            .resources
-                            .insert(HostResource::IoError(format!("write error {}", cqe.status)))?;
-                        ret[0] = 1;
-                        ret[4] = 0; // last-operation-failed
-                        ret[8..12].copy_from_slice(&err_h.to_le_bytes());
-                        Self::write_retptr(mem_id, retptr, &ret)?;
-                        return Ok(Vec::new());
+                let mut buf = vec![0u8; len.min(MAX_IO_CHUNK_BYTES)];
+                let mut offset = 0usize;
+                while offset < len {
+                    let chunk_len = (len - offset).min(buf.len());
+                    let Some(guest_ptr) = ptr.checked_add(offset as u32) else {
+                        return Err("guest pointer overflow in output-stream.write".to_owned());
+                    };
+                    if !guest_mem_read(m, guest_ptr, &mut buf[..chunk_len]) {
+                        return Err("guest memory read fault in output-stream.write".to_owned());
                     }
-                    written += (cqe.status as usize).max(1);
+                    let mut written = 0usize;
+                    while written < chunk_len {
+                        let cqe = ring_submit_one(GuestSqe {
+                            opcode: OP_FS_WRITE,
+                            flags: 0,
+                            handle: cap_handle,
+                            ptr: buf[written..].as_ptr() as u32,
+                            len: (chunk_len - written) as u32,
+                            arg: u64::MAX,
+                            user_data: 0,
+                        });
+                        if cqe.status < 0 {
+                            let err_h = self.resources.insert(HostResource::IoError(format!(
+                                "write error {}",
+                                cqe.status
+                            )))?;
+                            ret[0] = 1;
+                            ret[4] = 0; // last-operation-failed
+                            ret[8..12].copy_from_slice(&err_h.to_le_bytes());
+                            Self::write_retptr(mem_id, retptr, &ret)?;
+                            return Ok(DispatchStep::Done(Vec::new()));
+                        }
+                        if cqe.status == 0 {
+                            if let Some(HostResource::OutputStream { closed, .. }) =
+                                self.resources.get_mut(h)
+                            {
+                                *closed = true;
+                            }
+                            ret[0] = 1;
+                            ret[4] = 1; // stream-error::closed
+                            Self::write_retptr(mem_id, retptr, &ret)?;
+                            return Ok(DispatchStep::Done(Vec::new()));
+                        }
+                        written += cqe.status as usize;
+                    }
+                    offset += chunk_len;
                 }
                 // Ok(()) => ret[0] == 0
                 Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::Done(Vec::new()))
             }
             ("wasi:io/streams", "[method]output-stream.flush")
             | ("wasi:io/streams", "[method]output-stream.blocking-flush") => {
@@ -1632,7 +1689,7 @@ impl ComponentRuntime {
                     ret[4] = 1;
                 }
                 Self::write_retptr(mem_id, retptr, &ret)?;
-                Ok(Vec::new())
+                Ok(DispatchStep::Done(Vec::new()))
             }
             ("wasi:io/streams", "[method]output-stream.subscribe") => {
                 let h = a32(0);
@@ -1650,7 +1707,7 @@ impl ComponentRuntime {
                     _ => return Err(format!("invalid output-stream handle {h}")),
                 };
                 let ph = self.resources.insert(HostResource::Pollable(kind))?;
-                Ok(vec![CoreVal::I32(ph as i32)])
+                Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
             }
             _ => Err(format!(
                 "unsupported WASI Component interface `{iface}::{name}`"
@@ -1827,6 +1884,243 @@ impl ComponentRuntime {
             }
         }
         Ok(ready)
+    }
+}
+
+fn cabi_alloc(realloc_slot: Option<u32>, align: u32, size: u32) -> Result<u32, String> {
+    let align = align.max(1);
+    if size == 0 {
+        return Ok(align);
+    }
+    let slot = realloc_slot.ok_or_else(|| "missing cabi_realloc in canon lower".to_owned())?;
+    let vals = module_call(
+        slot,
+        &[
+            CoreVal::I32(0),
+            CoreVal::I32(0),
+            CoreVal::I32(align as i32),
+            CoreVal::I32(size as i32),
+        ],
+    )
+    .map_err(|cqe| format!("cabi_realloc trapped ({})", cqe.status))?;
+    let ptr = vals.first().map_or(0u32, |v| v.as_i32() as u32);
+    if ptr == 0 || !ptr.is_multiple_of(align) {
+        return Err("cabi_realloc returned null or misaligned pointer".to_owned());
+    }
+    Ok(ptr)
+}
+
+fn write_cabi_bytes(
+    mem_id: u32,
+    realloc_slot: Option<u32>,
+    bytes: &[u8],
+) -> Result<(u32, u32), String> {
+    let len = bytes.len() as u32;
+    let ptr = cabi_alloc(realloc_slot, 1, len)?;
+    if !bytes.is_empty() && !guest_mem_write(mem_id, ptr, bytes) {
+        return Err("guest memory write fault in canonical ABI".to_owned());
+    }
+    Ok((ptr, len))
+}
+
+fn write_cabi_string(
+    mem_id: u32,
+    realloc_slot: Option<u32>,
+    encoding: StringEncoding,
+    s: &str,
+) -> Result<(u32, u32), String> {
+    match encoding {
+        StringEncoding::Utf8 => write_cabi_bytes(mem_id, realloc_slot, s.as_bytes()),
+        StringEncoding::Utf16 => {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let byte_len =
+                u32::try_from(units.len().checked_mul(2).ok_or("UTF-16 string overflow")?)
+                    .map_err(|_| "UTF-16 string overflow".to_owned())?;
+            let ptr = cabi_alloc(realloc_slot, 2, byte_len)?;
+            let mut raw = Vec::with_capacity(byte_len as usize);
+            for u in &units {
+                raw.extend_from_slice(&u.to_le_bytes());
+            }
+            if !raw.is_empty() && !guest_mem_write(mem_id, ptr, &raw) {
+                return Err("guest memory write fault in UTF-16 string".to_owned());
+            }
+            Ok((ptr, units.len() as u32))
+        }
+        StringEncoding::Latin1Utf16 => {
+            if s.chars().all(|c| (c as u32) <= 0xFF) {
+                let latin1: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                write_cabi_bytes(mem_id, realloc_slot, &latin1)
+            } else {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                if units.len() > 0x7FFF_FFFF {
+                    return Err("latin1+utf16 string exceeds maximum length".to_owned());
+                }
+                let byte_len = (units.len() * 2) as u32;
+                let ptr = cabi_alloc(realloc_slot, 2, byte_len)?;
+                let mut raw = Vec::with_capacity(byte_len as usize);
+                for u in &units {
+                    raw.extend_from_slice(&u.to_le_bytes());
+                }
+                if !raw.is_empty() && !guest_mem_write(mem_id, ptr, &raw) {
+                    return Err("guest memory write fault in latin1+utf16 string".to_owned());
+                }
+                Ok((ptr, (units.len() as u32) | 0x8000_0000))
+            }
+        }
+    }
+}
+
+/// Executes any deferred `module_call` (`dtor` or `cabi_realloc`) outside of
+/// `ACTIVE`'s `RefCell` borrow so re-entrant guest calls never conflict.
+pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> {
+    match step {
+        DispatchStep::Done(vals) => Ok(vals),
+        DispatchStep::CallDtor { slot, rep } => {
+            module_call(slot, &[CoreVal::I32(rep as i32)])
+                .map_err(|cqe| format!("resource destructor trapped ({})", cqe.status))?;
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteBytesRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            bytes,
+        } => {
+            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
+            let mut ret = [0u8; 8];
+            ret[0..4].copy_from_slice(&p.to_le_bytes());
+            ret[4..8].copy_from_slice(&l.to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteOkBytesRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            bytes,
+        } => {
+            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
+            let mut ret = [0u8; 12];
+            ret[0] = 0; // Ok
+            ret[4..8].copy_from_slice(&p.to_le_bytes());
+            ret[8..12].copy_from_slice(&l.to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteStringRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            text,
+        } => {
+            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
+            let mut ret = [0u8; 8];
+            ret[0..4].copy_from_slice(&p.to_le_bytes());
+            ret[4..8].copy_from_slice(&l.to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteOptionStringRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            text,
+        } => {
+            let mut ret = [0u8; 12];
+            if let Some(s) = text {
+                let (p, l) = write_cabi_string(mem_id, realloc, encoding, &s)?;
+                ret[0] = 1; // Some
+                ret[4..8].copy_from_slice(&p.to_le_bytes());
+                ret[8..12].copy_from_slice(&l.to_le_bytes());
+            }
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteStringListRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            items,
+        } => {
+            let mut pairs = Vec::with_capacity(items.len() * 8);
+            for s in &items {
+                let (p, l) = write_cabi_string(mem_id, realloc, encoding, s)?;
+                pairs.extend_from_slice(&p.to_le_bytes());
+                pairs.extend_from_slice(&l.to_le_bytes());
+            }
+            let list_ptr = cabi_alloc(realloc, 4, pairs.len() as u32)?;
+            if !pairs.is_empty() && !guest_mem_write(mem_id, list_ptr, &pairs) {
+                return Err("guest memory write fault".to_owned());
+            }
+            let mut ret = [0u8; 8];
+            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
+            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteStringPairListRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            pairs,
+        } => {
+            let mut tuples = Vec::with_capacity(pairs.len() * 16);
+            for (k, v) in &pairs {
+                let (kp, kl) = write_cabi_string(mem_id, realloc, encoding, k)?;
+                let (vp, vl) = write_cabi_string(mem_id, realloc, encoding, v)?;
+                tuples.extend_from_slice(&kp.to_le_bytes());
+                tuples.extend_from_slice(&kl.to_le_bytes());
+                tuples.extend_from_slice(&vp.to_le_bytes());
+                tuples.extend_from_slice(&vl.to_le_bytes());
+            }
+            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
+            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
+                return Err("guest memory write fault".to_owned());
+            }
+            let mut ret = [0u8; 8];
+            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
+            ret[4..8].copy_from_slice(&(pairs.len() as u32).to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteU32ListRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            items,
+        } => {
+            let mut out_bytes = Vec::with_capacity(items.len() * 4);
+            for idx in &items {
+                out_bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+            let out_ptr = cabi_alloc(realloc, 4, out_bytes.len() as u32)?;
+            if !out_bytes.is_empty() && !guest_mem_write(mem_id, out_ptr, &out_bytes) {
+                return Err("guest memory write fault in poll".to_owned());
+            }
+            let mut ret = [0u8; 8];
+            ret[0..4].copy_from_slice(&out_ptr.to_le_bytes());
+            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
     }
 }
 

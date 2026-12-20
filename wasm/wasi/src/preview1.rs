@@ -12,8 +12,8 @@ use crate::host::{
     OP_FS_READDIR, OP_FS_READLINK, OP_FS_RENAME, OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE,
     OP_FS_UNLINK, OP_FS_UTIMENS, OP_FS_WRITE, OP_IO_CLOSE, OP_IO_POLL, OP_NET_ACCEPT, OP_NET_RECV,
     OP_NET_SEND, OP_NET_SHUTDOWN, OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_ENV,
-    clock_read_u64, guest_mem_read, guest_mem_write, proc_info_bytes, proc_stdio_handles,
-    ring_enter, ring_submit_one,
+    RING_EBUFFER_TOO_SMALL, clock_read_u64, guest_mem_read, guest_mem_write, proc_info_bytes,
+    proc_stdio_handles, ring_enter, ring_submit_one,
 };
 use crate::types::*;
 
@@ -948,7 +948,17 @@ impl WasiPreview1Ctx {
             }
         }
         if !combined.is_empty() {
-            let arg = if is_reg && !is_append { off } else { u64::MAX };
+            let mut append_eof_off: Option<u64> = None;
+            let arg = if is_reg && is_append && explicit_offset.is_none() {
+                let raw = self.stat_cap(cap_handle, None, false)?;
+                let size = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                append_eof_off = Some(size);
+                size
+            } else if is_reg && !is_append {
+                off
+            } else {
+                u64::MAX
+            };
             let cqe = ring_submit_one(GuestSqe {
                 opcode: OP_FS_WRITE,
                 handle: cap_handle,
@@ -962,13 +972,14 @@ impl WasiPreview1Ctx {
             }
             let n = cqe.status as u32;
             total_written = n;
-            if is_reg && !is_append {
+            if let Some(eof_off) = append_eof_off {
+                off = eof_off.saturating_add(u64::from(n));
+            } else if is_reg && !is_append {
                 off = off.saturating_add(u64::from(n));
             }
         }
         if explicit_offset.is_none()
             && is_reg
-            && !is_append
             && let Some(e) = self.fds.get_mut(&fd)
         {
             e.offset = off;
@@ -1013,48 +1024,72 @@ impl WasiPreview1Ctx {
     ) -> Result<(), u16> {
         let entry = self.get_dir(fd, RIGHT_FD_READDIR)?;
         let max_out = buf_len as usize;
-        let mut raw = vec![0u8; max_out.clamp(256, 64 * 1024)];
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_READDIR,
-            handle: entry.cap_handle,
-            ptr: raw.as_mut_ptr() as u32,
-            len: raw.len() as u32,
-            arg: cookie,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            return Err(cqe_to_wasi_errno(cqe));
+        if max_out == 0 {
+            return self.write_u32(bufused_ptr, 0);
         }
-        let n_raw = cqe.status as usize;
+        let mut raw = vec![0u8; max_out.clamp(4096, 64 * 1024)];
         let mut out = Vec::with_capacity(max_out.min(4096));
-        let mut pos = 0usize;
-        while pos + 20 <= n_raw && out.len() < max_out {
-            let d_type = raw[pos];
-            let name_len = u16::from_le_bytes([raw[pos + 2], raw[pos + 3]]) as usize;
-            let ino = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap());
-            let next_cookie = u64::from_le_bytes(raw[pos + 12..pos + 20].try_into().unwrap());
-            pos += 20;
-            if pos + name_len > n_raw {
+        let mut cur_cookie = cookie;
+
+        while out.len() < max_out {
+            let cqe = ring_submit_one(GuestSqe {
+                opcode: OP_FS_READDIR,
+                handle: entry.cap_handle,
+                ptr: raw.as_mut_ptr() as u32,
+                len: raw.len() as u32,
+                arg: cur_cookie,
+                ..GuestSqe::default()
+            });
+            if cqe.status == RING_EBUFFER_TOO_SMALL {
+                let needed = (cqe.aux as usize).max(raw.len().saturating_mul(2));
+                if needed > MAX_IO_CHUNK_BYTES || raw.len() >= MAX_IO_CHUNK_BYTES {
+                    return Err(ERRNO_NAMETOOLONG);
+                }
+                raw.resize(needed.min(MAX_IO_CHUNK_BYTES), 0);
+                continue;
+            }
+            if cqe.status < 0 {
+                return Err(cqe_to_wasi_errno(cqe));
+            }
+            let n_raw = cqe.status as usize;
+            if n_raw == 0 {
                 break;
             }
-            let name = &raw[pos..pos + name_len];
-            pos += name_len;
+            let mut pos = 0usize;
+            let mut progressed = false;
+            while pos + 20 <= n_raw && out.len() < max_out {
+                let d_type = raw[pos];
+                let name_len = u16::from_le_bytes([raw[pos + 2], raw[pos + 3]]) as usize;
+                let ino = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap());
+                let next_cookie = u64::from_le_bytes(raw[pos + 12..pos + 20].try_into().unwrap());
+                pos += 20;
+                if pos + name_len > n_raw {
+                    break;
+                }
+                let name = &raw[pos..pos + name_len];
+                pos += name_len;
+                cur_cookie = next_cookie;
+                progressed = true;
 
-            // WASI dirent: 24-byte header + name bytes (may be truncated at `max_out`).
-            let mut hdr = [0u8; 24];
-            hdr[0..8].copy_from_slice(&next_cookie.to_le_bytes());
-            hdr[8..16].copy_from_slice(&ino.to_le_bytes());
-            hdr[16..20].copy_from_slice(&(name_len as u32).to_le_bytes());
-            hdr[20] = dtype_to_wasi_filetype(d_type);
+                // WASI dirent: 24-byte header + name bytes (may be truncated at `max_out`).
+                let mut hdr = [0u8; 24];
+                hdr[0..8].copy_from_slice(&next_cookie.to_le_bytes());
+                hdr[8..16].copy_from_slice(&ino.to_le_bytes());
+                hdr[16..20].copy_from_slice(&(name_len as u32).to_le_bytes());
+                hdr[20] = dtype_to_wasi_filetype(d_type);
 
-            let rem = max_out - out.len();
-            if rem <= 24 {
-                out.extend_from_slice(&hdr[..rem]);
+                let rem = max_out - out.len();
+                if rem <= 24 {
+                    out.extend_from_slice(&hdr[..rem]);
+                    break;
+                }
+                out.extend_from_slice(&hdr);
+                let name_take = (max_out - out.len()).min(name.len());
+                out.extend_from_slice(&name[..name_take]);
+            }
+            if !progressed {
                 break;
             }
-            out.extend_from_slice(&hdr);
-            let name_take = (max_out - out.len()).min(name.len());
-            out.extend_from_slice(&name[..name_take]);
         }
         if !out.is_empty() && !guest_mem_write(self.mem_id, buf_ptr, &out) {
             return Err(ERRNO_FAULT);
@@ -1521,23 +1556,23 @@ impl WasiPreview1Ctx {
                     let clock_id = u32::from_le_bytes(s[16..20].try_into().unwrap());
                     let timeout = u64::from_le_bytes(s[24..32].try_into().unwrap());
                     let flags = u16::from_le_bytes(s[40..42].try_into().unwrap());
+                    let clk_flag = match clock_id {
+                        CLOCKID_REALTIME => CLOCK_REALTIME_NS,
+                        CLOCKID_MONOTONIC
+                        | CLOCKID_PROCESS_CPUTIME_ID
+                        | CLOCKID_THREAD_CPUTIME_ID => CLOCK_MONOTONIC_NS,
+                        _ => {
+                            immediate_events.push(encode_wasi_event(
+                                userdata,
+                                ERRNO_INVAL,
+                                EVENTTYPE_CLOCK,
+                                0,
+                                0,
+                            ));
+                            continue;
+                        }
+                    };
                     let rel_ns = if (flags & SUBCLOCKFLAGS_ABSTIME) != 0 {
-                        let clk_flag = match clock_id {
-                            CLOCKID_REALTIME => CLOCK_REALTIME_NS,
-                            CLOCKID_MONOTONIC
-                            | CLOCKID_PROCESS_CPUTIME_ID
-                            | CLOCKID_THREAD_CPUTIME_ID => CLOCK_MONOTONIC_NS,
-                            _ => {
-                                immediate_events.push(encode_wasi_event(
-                                    userdata,
-                                    ERRNO_INVAL,
-                                    EVENTTYPE_CLOCK,
-                                    0,
-                                    0,
-                                ));
-                                continue;
-                            }
-                        };
                         let now = clock_read_u64(clk_flag).unwrap_or(0);
                         timeout.saturating_sub(now)
                     } else {

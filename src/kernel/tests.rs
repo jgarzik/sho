@@ -4776,3 +4776,114 @@ fn fs_truncate_utimens_link_symlink_readlink_and_beneath_confinement() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ring_fs_utimens_and_link_reject_symlink_escape_and_ro_escalation() {
+    let base = std::env::temp_dir().join(format!(
+        "sho_utimens_link_sec_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sandbox = base.join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let secret = base.join("secret.txt");
+    std::fs::write(&secret, b"OUTSIDE").unwrap();
+    std::fs::write(sandbox.join("inside.txt"), b"INSIDE").unwrap();
+    std::os::unix::fs::symlink("../secret.txt", sandbox.join("esc")).unwrap();
+    std::os::unix::fs::symlink("inside.txt", sandbox.join("in_link")).unwrap();
+
+    let kernel = Kernel::new(1);
+    let op_utimens_follow = OP_FS_UTIMENS as u32;
+    let op_link_follow = (OP_FS_LINK as u32) | ((FS_LINK_FOLLOW as u32) << 16);
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (data (i32.const 0x400) "in_link")
+          (data (i32.const 0x410) "esc")
+          (data (i32.const 0x420) "hard_in.txt")
+          (data (i32.const 0x430) "stolen.txt")
+          (data (i32.const 0x440) "inside.txt")
+          (data (i32.const 0x450) "ro_esc.txt")
+          (func $sub (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (local.get $arg))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (param $rw_dir i32) (param $ro_dir i32) (result i32)
+            ;; 1. OP_FS_UTIMENS follow on in-sandbox symlink `in_link` succeeds.
+            (i64.store (i32.const 0x500) (i64.const 1700000100))
+            (i64.store (i32.const 0x508) (i64.const 0))
+            (i64.store (i32.const 0x510) (i64.const 1700000200))
+            (i64.store (i32.const 0x518) (i64.const 0))
+            (memory.copy (i32.const 0x520) (i32.const 0x400) (i32.const 7))
+            (if (i32.ne (call $sub (i32.const {op_utimens_follow}) (local.get $rw_dir) (i32.const 0x500) (i32.const 39) (i64.const 0)) (i32.const 0))
+              (then (return (i32.const -1))))
+
+            ;; 2. OP_FS_UTIMENS follow on escaping symlink `esc` MUST FAIL.
+            (memory.copy (i32.const 0x520) (i32.const 0x410) (i32.const 3))
+            (if (i32.eq (call $sub (i32.const {op_utimens_follow}) (local.get $rw_dir) (i32.const 0x500) (i32.const 35) (i64.const 0)) (i32.const 0))
+              (then (return (i32.const -2))))
+
+            ;; 3. OP_FS_LINK follow on in-sandbox symlink `in_link` -> `hard_in.txt` succeeds.
+            (i32.store (i32.const 0x600) (i32.const 0x400))
+            (i32.store (i32.const 0x604) (i32.const 7))
+            (i32.store (i32.const 0x608) (i32.const 0x420))
+            (i32.store (i32.const 0x60c) (i32.const 11))
+            (if (i32.ne (call $sub (i32.const {op_link_follow}) (local.get $rw_dir) (i32.const 0x600) (i32.const 16) (i64.extend_i32_u (local.get $rw_dir))) (i32.const 0))
+              (then (return (i32.const -3))))
+
+            ;; 4. OP_FS_LINK follow on escaping symlink `esc` -> `stolen.txt` MUST FAIL.
+            (i32.store (i32.const 0x600) (i32.const 0x410))
+            (i32.store (i32.const 0x604) (i32.const 3))
+            (i32.store (i32.const 0x608) (i32.const 0x430))
+            (i32.store (i32.const 0x60c) (i32.const 10))
+            (if (i32.eq (call $sub (i32.const {op_link_follow}) (local.get $rw_dir) (i32.const 0x600) (i32.const 16) (i64.extend_i32_u (local.get $rw_dir))) (i32.const 0))
+              (then (return (i32.const -4))))
+
+            ;; 5. OP_FS_LINK from RO dir to RW dir MUST return RING_EPERM (anti-escalation).
+            (i32.store (i32.const 0x600) (i32.const 0x440))
+            (i32.store (i32.const 0x604) (i32.const 10))
+            (i32.store (i32.const 0x608) (i32.const 0x450))
+            (i32.store (i32.const 0x60c) (i32.const 10))
+            (if (i32.ne (call $sub (i32.const {op_link_follow}) (local.get $ro_dir) (i32.const 0x600) (i32.const 16) (i64.extend_i32_u (local.get $rw_dir))) (i32.const {RING_EPERM}))
+              (then (return (i32.const -5))))
+
+            ;; 6. OP_FS_LINK with high bits set in sqe.arg MUST return RING_EINVAL.
+            (if (i32.ne (call $sub (i32.const {op_link_follow}) (local.get $rw_dir) (i32.const 0x600) (i32.const 16)
+                          (i64.or (i64.const 0x100000000) (i64.extend_i32_u (local.get $rw_dir)))) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -6))))
+
+            (i32.const 1)
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    let h_rw = spec
+        .caps
+        .insert_dir(&sandbox, Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let h_ro = spec
+        .caps
+        .insert_dir(&sandbox, Rights::FS_READ_ONLY)
+        .unwrap()
+        .unwrap();
+    spec.args = vec![Val::I32(h_rw.raw() as i32), Val::I32(h_ro.raw() as i32)];
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+    assert!(sandbox.join("hard_in.txt").exists());
+    assert!(!sandbox.join("stolen.txt").exists());
+    assert!(!sandbox.join("ro_esc.txt").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}

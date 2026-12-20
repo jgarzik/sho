@@ -899,8 +899,12 @@ pub(crate) fn run_wasi_bytes(
         }
         mapped
     } else {
+        // Deduplicate by kernel `CapHandle` so closing one preopen FD cannot
+        // revoke another preopen FD that aliases the same directory capability.
+        let mut seen_caps = std::collections::HashSet::with_capacity(policy_dirs.len());
         policy_dirs
             .into_iter()
+            .filter(|(h, _, _)| seen_caps.insert(*h))
             .map(|(h, path, writable)| (h, !writable, path))
             .collect()
     };

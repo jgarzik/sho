@@ -17,7 +17,9 @@ pub const BOOT_MODE_COMPONENT_PLAN: u8 = 1;
 mod abi {
     use core::cell::RefCell;
 
-    use crate::component::{COMPONENT_CB_BASE, ComponentRuntime, decode_plan};
+    use crate::component::{
+        COMPONENT_CB_BASE, ComponentRuntime, PlanStep, decode_plan, finish_dispatch_step,
+    };
     use crate::core_scan::scan_core_module;
     use crate::host::{
         CoreVal, ipc_recv_all, ipc_send, module_call, module_compile, module_unload,
@@ -120,23 +122,37 @@ mod abi {
                 None => 1, // Cleanly aborts guest `_start` on `proc_exit`.
             }
         } else {
-            let res = ACTIVE.with(|cell| {
+            let step = ACTIVE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return None;
+                    return Err("re-entrant component runtime borrow".to_owned());
                 };
                 match &mut *guard {
-                    ActiveRuntime::Component(rt) => rt.dispatch_lowered(id, &args, retc),
-                    _ => None,
+                    ActiveRuntime::Component(rt) => rt.begin_dispatch_lowered(id, &args),
+                    _ => Err("component runtime unavailable".to_owned()),
                 }
             });
-            match res {
-                Some(rets) => {
+            let finished = step.and_then(finish_dispatch_step);
+            match finished {
+                Ok(mut rets) => {
+                    while rets.len() < retc {
+                        rets.push(CoreVal::I32(0));
+                    }
                     for (i, v) in rets.into_iter().take(retc).enumerate() {
                         v.encode_slot(&mut buf[8 + i * 16..8 + (i + 1) * 16]);
                     }
                     0
                 }
-                None => 1,
+                Err(msg) => {
+                    ACTIVE.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let ActiveRuntime::Component(rt) = &mut *guard
+                            && rt.exit_code.is_none()
+                        {
+                            rt.trap_error = Some(msg);
+                        }
+                    });
+                    1
+                }
             }
         }
     }
@@ -216,9 +232,63 @@ mod abi {
 
     fn run_component_plan(export_name: &str, plan_bytes: &[u8]) -> Result<i32, String> {
         let plan = decode_plan(plan_bytes)?;
-        let mut rt = ComponentRuntime::new(plan.clone());
-        rt.instantiate_from_plan(&plan)?;
-        ACTIVE.with(|c| *c.borrow_mut() = ActiveRuntime::Component(rt));
+        let item_count = plan.item_count();
+        // Install the runtime in `ACTIVE` BEFORE instantiating core modules so
+        // any Core `start` function invoking lowered imports finds an active,
+        // unborrowed runtime.
+        ACTIVE.with(|c| {
+            *c.borrow_mut() = ActiveRuntime::Component(ComponentRuntime::new(plan.clone()))
+        });
+
+        for idx in 0..item_count {
+            let step = ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                match &mut *g {
+                    ActiveRuntime::Component(rt) => rt.step_plan_item(&plan, idx),
+                    _ => Err("component runtime unavailable".to_owned()),
+                }
+            });
+            match step {
+                Ok(PlanStep::Done) => {}
+                Ok(PlanStep::InstantiateCore(prep)) => {
+                    let raw_exports = match wasm_ctl_instantiate(prep.mod_id, &prep.req) {
+                        Ok(exps) => exps,
+                        Err(cqe) => {
+                            let (exit_code, trap_err) = ACTIVE.with(|c| {
+                                let mut g = c.borrow_mut();
+                                let out = match &*g {
+                                    ActiveRuntime::Component(rt) => {
+                                        (rt.exit_code, rt.trap_error.clone())
+                                    }
+                                    _ => (None, None),
+                                };
+                                *g = ActiveRuntime::None;
+                                out
+                            });
+                            if let Some(code) = exit_code {
+                                return Ok(code);
+                            }
+                            if let Some(err) = trap_err {
+                                return Err(err);
+                            }
+                            return Err(format!(
+                                "core module {} instantiate failed ({})",
+                                prep.module_idx, cqe.status
+                            ));
+                        }
+                    };
+                    ACTIVE.with(|c| {
+                        if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                            rt.finish_core_instantiate(&prep.export_names, &raw_exports);
+                        }
+                    });
+                }
+                Err(e) => {
+                    ACTIVE.with(|c| *c.borrow_mut() = ActiveRuntime::None);
+                    return Err(e);
+                }
+            }
+        }
 
         let (run_slot, post_return_slot) = ACTIVE.with(|c| {
             let g = c.borrow();

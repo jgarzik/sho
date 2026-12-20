@@ -207,11 +207,17 @@ pub enum TypeBound {
     SubResource,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueBound {
+    Eq(u32),
+    Type(ComponentValType),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExternDesc {
     CoreModule(u32),
     Func(u32),
-    Value(ComponentValType),
+    Value(ValueBound),
     Type(TypeBound),
     Component(u32),
     Instance(u32),
@@ -527,7 +533,7 @@ fn decode_component_inner(
                 }
                 let func_idx = sr.read_u32()?;
                 let n_args = sr.read_vec_len()?;
-                let mut args = Vec::with_capacity(n_args);
+                let mut args = Vec::with_capacity(sr.bounded_cap(n_args));
                 for _ in 0..n_args {
                     args.push(sr.read_u32()?);
                 }
@@ -583,7 +589,7 @@ fn decode_component_inner(
         }
     }
 
-    validate_component_indices(&comp)?;
+    validate_component_indices(&comp, depth)?;
     Ok(comp)
 }
 
@@ -665,14 +671,15 @@ impl IndexSpaces {
             ExternDesc::Func(i) | ExternDesc::Component(i) | ExternDesc::Instance(i) => {
                 self.check_sort(Sort::Type, i)
             }
-            ExternDesc::Value(vt) => self.check_valtype(vt),
+            ExternDesc::Value(ValueBound::Eq(i)) => self.check_sort(Sort::Value, i),
+            ExternDesc::Value(ValueBound::Type(vt)) => self.check_valtype(vt),
             ExternDesc::Type(TypeBound::Eq(i)) => self.check_sort(Sort::Type, i),
             ExternDesc::Type(TypeBound::SubResource) => Ok(()),
         }
     }
 }
 
-fn validate_component_indices(comp: &Component) -> Result<(), ComponentError> {
+fn validate_component_indices(comp: &Component, depth: usize) -> Result<(), ComponentError> {
     let mut sp = IndexSpaces::default();
     for item in &comp.items {
         match *item {
@@ -724,6 +731,12 @@ fn validate_component_indices(comp: &Component) -> Result<(), ComponentError> {
                         sp.check_sort(Sort::Core(CoreSort::Instance), *instance_idx)?;
                     }
                     AliasTarget::Outer { count, index } => {
+                        if (*count as usize) > depth {
+                            return Err(ComponentError::InvalidIndex {
+                                kind: "outer component",
+                                index: *count,
+                            });
+                        }
                         if *count == 0 {
                             sp.check_sort(alias.sort, *index)?;
                         }
@@ -862,6 +875,8 @@ struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
     limits: ComponentLimits,
+    type_depth: usize,
+    total_types: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -870,7 +885,32 @@ impl<'a> Reader<'a> {
             data,
             pos: 0,
             limits,
+            type_depth: 0,
+            total_types: 0,
         }
+    }
+
+    #[inline]
+    fn bounded_cap(&self, n: usize) -> usize {
+        n.min(self.remaining()).min(256)
+    }
+
+    fn enter_type_recursion(&mut self) -> Result<(), ComponentError> {
+        self.total_types += 1;
+        if self.total_types > self.limits.max_types {
+            return Err(ComponentError::LimitExceeded("nested component types"));
+        }
+        self.type_depth += 1;
+        if self.type_depth > self.limits.max_nesting_depth {
+            return Err(ComponentError::LimitExceeded(
+                "component type nesting depth",
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave_type_recursion(&mut self) {
+        self.type_depth = self.type_depth.saturating_sub(1);
     }
 
     #[inline]
@@ -1053,7 +1093,7 @@ impl<'a> Reader<'a> {
             0x00 => {
                 let module_idx = self.read_u32()?;
                 let n = self.read_vec_len()?;
-                let mut args = Vec::with_capacity(n);
+                let mut args = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     let name = self.read_name()?;
                     let kind = self.read_u8()?;
@@ -1069,7 +1109,7 @@ impl<'a> Reader<'a> {
             }
             0x01 => {
                 let n = self.read_vec_len()?;
-                let mut exps = Vec::with_capacity(n);
+                let mut exps = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     let name = self.read_name()?;
                     let sort = self.read_core_sort()?;
@@ -1085,6 +1125,13 @@ impl<'a> Reader<'a> {
     }
 
     fn read_core_type(&mut self) -> Result<CoreType, ComponentError> {
+        self.enter_type_recursion()?;
+        let res = self.read_core_type_inner();
+        self.leave_type_recursion();
+        res
+    }
+
+    fn read_core_type_inner(&mut self) -> Result<CoreType, ComponentError> {
         match self.read_u8()? {
             0x60 => {
                 let np = self.read_vec_len()?;
@@ -1188,7 +1235,7 @@ impl<'a> Reader<'a> {
             0x00 => {
                 let component_idx = self.read_u32()?;
                 let n = self.read_vec_len()?;
-                let mut args = Vec::with_capacity(n);
+                let mut args = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     let name = self.read_name()?;
                     let sort = self.read_sort()?;
@@ -1202,7 +1249,7 @@ impl<'a> Reader<'a> {
             }
             0x01 => {
                 let n = self.read_vec_len()?;
-                let mut exps = Vec::with_capacity(n);
+                let mut exps = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     let name = self.read_extern_name()?;
                     let sort = self.read_sort()?;
@@ -1245,6 +1292,13 @@ impl<'a> Reader<'a> {
     }
 
     fn read_component_type(&mut self) -> Result<ComponentType, ComponentError> {
+        self.enter_type_recursion()?;
+        let res = self.read_component_type_inner();
+        self.leave_type_recursion();
+        res
+    }
+
+    fn read_component_type_inner(&mut self) -> Result<ComponentType, ComponentError> {
         let tag = self.read_u8()?;
         match tag {
             0x73..=0x7f => Ok(ComponentType::Defined(DefinedType::Primitive(
@@ -1252,7 +1306,7 @@ impl<'a> Reader<'a> {
             ))),
             0x72 => {
                 let n = self.read_vec_len()?;
-                let mut fields = Vec::with_capacity(n);
+                let mut fields = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     let name = self.read_name()?;
                     let vt = self.read_valtype()?;
@@ -1262,7 +1316,7 @@ impl<'a> Reader<'a> {
             }
             0x71 => {
                 let n = self.read_vec_len()?;
-                let mut cases = Vec::with_capacity(n);
+                let mut cases = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     let name = self.read_name()?;
                     let payload = match self.read_u8()? {
@@ -1295,7 +1349,7 @@ impl<'a> Reader<'a> {
             ))),
             0x6f => {
                 let n = self.read_vec_len()?;
-                let mut vts = Vec::with_capacity(n);
+                let mut vts = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     vts.push(self.read_valtype()?);
                 }
@@ -1303,7 +1357,7 @@ impl<'a> Reader<'a> {
             }
             0x6e => {
                 let n = self.read_vec_len()?;
-                let mut names = Vec::with_capacity(n);
+                let mut names = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     names.push(self.read_name()?);
                 }
@@ -1311,7 +1365,7 @@ impl<'a> Reader<'a> {
             }
             0x6d => {
                 let n = self.read_vec_len()?;
-                let mut names = Vec::with_capacity(n);
+                let mut names = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     names.push(self.read_name()?);
                 }
@@ -1347,7 +1401,7 @@ impl<'a> Reader<'a> {
             ))),
             0x40 => {
                 let np = self.read_vec_len()?;
-                let mut params = Vec::with_capacity(np);
+                let mut params = Vec::with_capacity(self.bounded_cap(np));
                 for _ in 0..np {
                     let name = self.read_name()?;
                     let vt = self.read_valtype()?;
@@ -1374,7 +1428,7 @@ impl<'a> Reader<'a> {
             }
             0x41 => {
                 let n = self.read_vec_len()?;
-                let mut decls = Vec::with_capacity(n);
+                let mut decls = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     match self.read_u8()? {
                         0x00 => decls.push(ComponentDecl::CoreType(self.read_core_type()?)),
@@ -1401,7 +1455,7 @@ impl<'a> Reader<'a> {
             }
             0x42 => {
                 let n = self.read_vec_len()?;
-                let mut decls = Vec::with_capacity(n);
+                let mut decls = Vec::with_capacity(self.bounded_cap(n));
                 for _ in 0..n {
                     match self.read_u8()? {
                         0x00 => decls.push(InstanceDecl::CoreType(self.read_core_type()?)),
@@ -1457,15 +1511,13 @@ impl<'a> Reader<'a> {
                 Ok(ExternDesc::CoreModule(self.read_u32()?))
             }
             0x01 => Ok(ExternDesc::Func(self.read_u32()?)),
-            0x02 => {
-                let tag = self.read_u8()?;
-                if tag != 0x00 && tag != 0x01 {
-                    return Err(ComponentError::Malformed(format!(
-                        "invalid value bound tag 0x{tag:02x}"
-                    )));
-                }
-                Ok(ExternDesc::Value(self.read_valtype()?))
-            }
+            0x02 => match self.read_u8()? {
+                0x00 => Ok(ExternDesc::Value(ValueBound::Eq(self.read_u32()?))),
+                0x01 => Ok(ExternDesc::Value(ValueBound::Type(self.read_valtype()?))),
+                other => Err(ComponentError::Malformed(format!(
+                    "invalid value bound tag 0x{other:02x}"
+                ))),
+            },
             0x03 => match self.read_u8()? {
                 0x00 => Ok(ExternDesc::Type(TypeBound::Eq(self.read_u32()?))),
                 0x01 => Ok(ExternDesc::Type(TypeBound::SubResource)),
@@ -1483,7 +1535,7 @@ impl<'a> Reader<'a> {
 
     fn read_canon_opts(&mut self) -> Result<Vec<CanonOpt>, ComponentError> {
         let n = self.read_vec_len()?;
-        let mut opts = Vec::with_capacity(n);
+        let mut opts = Vec::with_capacity(self.bounded_cap(n));
         for _ in 0..n {
             match self.read_u8()? {
                 0x00 => opts.push(CanonOpt::Encoding(StringEncoding::Utf8)),
@@ -1792,8 +1844,14 @@ fn encode_extern_desc(out: &mut Vec<u8>, d: &ExternDesc) {
             out.push(1);
             push_u32(out, i);
         }
-        ExternDesc::Value(vt) => {
+        ExternDesc::Value(ValueBound::Eq(i)) => {
             out.push(2);
+            out.push(0);
+            push_u32(out, i);
+        }
+        ExternDesc::Value(ValueBound::Type(vt)) => {
+            out.push(2);
+            out.push(1);
             push_valtype(out, vt);
         }
         ExternDesc::Type(TypeBound::Eq(i)) => {
@@ -2160,5 +2218,45 @@ mod tests {
 
         let plain_mod = minimal_core_module();
         assert!(!is_core_wasi_preview1(&plain_mod));
+    }
+
+    #[test]
+    fn reject_deep_type_recursion_and_invalid_outer_alias() {
+        // 1. Deeply nested instance types (0x42 -> 1 decl -> 0x01 component type -> 0x42 ...)
+        //    must hit `LimitExceeded` cleanly without overflowing the stack.
+        let mut payload = Vec::new();
+        push_leb_u32(&mut payload, 1);
+        for _ in 0..80 {
+            payload.extend_from_slice(&[0x42, 0x01, 0x01]);
+        }
+        payload.extend_from_slice(&[0x42, 0x00]);
+        let mut deep = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut deep, 7, &payload);
+        assert_eq!(
+            decode_component(&deep),
+            Err(ComponentError::LimitExceeded(
+                "component type nesting depth"
+            ))
+        );
+
+        // 2. Top-level AliasTarget::Outer { count: 1 } exceeds enclosing depth 0.
+        let mut bad_outer = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut bad_outer, 6, &[1, 0x03, 0x02, 1, 0]);
+        assert_eq!(
+            decode_component(&bad_outer),
+            Err(ComponentError::InvalidIndex {
+                kind: "outer component",
+                index: 1
+            })
+        );
+
+        // 3. ValueBound::Type in ExternDesc::Value decodes and encodes into SHCP v1.
+        let mut val_imp = COMPONENT_PREAMBLE.to_vec();
+        let mut imps = vec![1, 0x00];
+        push_name_leb(&mut imps, "v");
+        imps.extend_from_slice(&[0x02, 0x01, 0x79]); // ExternDesc::Value(Type(U32))
+        push_section(&mut val_imp, 10, &imps);
+        let decoded = decode_component(&val_imp).expect("valid value import");
+        assert!(decoded.encode_plan().is_ok());
     }
 }

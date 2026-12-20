@@ -5002,3 +5002,97 @@ const {{ WASI }} = require('node:wasi');
     assert!(stdout.contains("SHO_WASI_CLI\n"), "stdout={stdout:?}");
     assert!(stdout.contains("NODE_WASI_OK\n"), "stdout={stdout:?}");
 }
+
+#[test]
+fn node_wasi_sandbox_symlink_escape_rights_and_creat_preservation() {
+    let base = std::env::temp_dir().join(format!(
+        "shojs_node_wasi_sec_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sandbox = base.join("sandbox");
+    fs::create_dir_all(&sandbox).unwrap();
+    fs::write(base.join("secret.txt"), "TOP_SECRET").unwrap();
+    fs::write(sandbox.join("keep.txt"), "KEEP_ME").unwrap();
+    std::os::unix::fs::symlink("../secret.txt", sandbox.join("esc")).unwrap();
+    std::os::unix::fs::symlink("keep.txt", sandbox.join("in_link")).unwrap();
+
+    let script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {{ WASI }} = require('node:wasi');
+
+const wasi = new WASI({{
+  version: 'preview1',
+  preopens: {{ '/work': {sandbox:?} }},
+  returnOnExit: true,
+}});
+const mem = new WebAssembly.Memory({{ initial: 1 }});
+wasi.initialize({{ exports: {{ memory: mem }} }});
+const imp = wasi.wasiImport;
+const u8 = new Uint8Array(mem.buffer);
+const dv = new DataView(mem.buffer);
+const writeStr = (off, s) => {{
+  const b = Buffer.from(s, 'utf8');
+  u8.set(b, off);
+  return b.length;
+}};
+
+const RIGHT_READ = 2n;
+const RIGHT_WRITE = 64n;
+const OFLAGS_CREAT = 1;
+
+// 1. Escaping symlink MUST fail with ERRNO_NOTCAPABLE (76) even with LOOKUPFLAGS_SYMLINK_FOLLOW=1.
+const escLen = writeStr(0x100, 'esc');
+assert.strictEqual(
+  imp.path_open(3, 1, 0x100, escLen, 0, RIGHT_READ, 0n, 0, 0x200),
+  76
+);
+
+// 2. In-sandbox symlink with dirflags=0 (NOFOLLOW) MUST fail with ERRNO_LOOP (32).
+const inLen = writeStr(0x120, 'in_link');
+assert.strictEqual(
+  imp.path_open(3, 0, 0x120, inLen, 0, RIGHT_READ, 0n, 0, 0x200),
+  32
+);
+
+// 3. OFLAGS_CREAT without OFLAGS_TRUNC MUST preserve existing file contents!
+const keepLen = writeStr(0x140, 'keep.txt');
+assert.strictEqual(
+  imp.path_open(3, 0, 0x140, keepLen, OFLAGS_CREAT, RIGHT_READ | RIGHT_WRITE, 0n, 0, 0x200),
+  0
+);
+const keepFd = dv.getUint32(0x200, true);
+assert.strictEqual(imp.fd_close(keepFd), 0);
+assert.strictEqual(fs.readFileSync({keep_path:?}, 'utf8'), 'KEEP_ME');
+
+// 4. Out-of-bounds Wasm pointer returns ERRNO_FAULT (21) instead of throwing.
+assert.strictEqual(imp.args_sizes_get(0x200000, 0), 21);
+
+// 5. After stripping write/create rights via fd_fdstat_set_rights, OFLAGS_CREAT returns ERRNO_NOTCAPABLE (76).
+assert.strictEqual(imp.fd_fdstat_set_rights(3, 1n << 13n, RIGHT_READ), 0);
+const newLen = writeStr(0x160, 'denied.txt');
+assert.strictEqual(
+  imp.path_open(3, 0, 0x160, newLen, OFLAGS_CREAT, RIGHT_READ | RIGHT_WRITE, 0n, 0, 0x200),
+  76
+);
+console.log('NODE_WASI_SEC_OK');
+"#,
+        sandbox = sandbox.to_string_lossy(),
+        keep_path = sandbox.join("keep.txt").to_string_lossy()
+    );
+
+    let out = run_shojs(&["-e", &script], None);
+    let _ = fs::remove_dir_all(&base);
+    assert!(
+        out.status.success(),
+        "node_wasi_sec failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "NODE_WASI_SEC_OK\n");
+}
