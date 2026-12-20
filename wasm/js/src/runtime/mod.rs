@@ -4512,10 +4512,18 @@ impl Runtime {
         };
         script.hotness = script.hotness.saturating_add(weight);
         if script.hotness >= script.tier_up_threshold {
-            script.hotness = u32::MAX;
             let mod_id = script.mod_id;
-            self.dec_unoptimized_scripts();
-            let _ = crate::host::host_module_optimize(mod_id);
+            let retry_hotness = script.tier_up_threshold / 2;
+            match crate::host::host_module_optimize_async(mod_id) {
+                Ok(3) => {
+                    // Background compiler queue busy; retry cleanly on a later call.
+                    script.hotness = retry_hotness;
+                }
+                _ => {
+                    script.hotness = u32::MAX;
+                    self.dec_unoptimized_scripts();
+                }
+            }
         }
     }
 

@@ -240,6 +240,10 @@ pub(crate) struct Cli {
     #[arg(long = "no-code-cache")]
     pub(crate) no_code_cache: bool,
 
+    /// Disable automatic background Cranelift OSR on hot baseline T1 loops
+    #[arg(long = "no-osr")]
+    pub(crate) no_osr: bool,
+
     /// Override the directory used for authenticated persistent code-cache artifacts
     /// (also configurable via `SHO_CODE_CACHE_DIR`)
     #[arg(long = "code-cache-dir", value_name = "DIR")]

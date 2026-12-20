@@ -3608,6 +3608,280 @@ fn dynamic_module_cranelift_tier_up_and_direct_optimize() {
 }
 
 #[test]
+fn dynamic_module_async_background_tier_up_and_safepoint_install() {
+    let kernel = Kernel::new(1);
+    let child_wasm = wat_bytes(
+        r#"(module
+            (import "env" "add_bias" (func $add_bias (param i32) (result i32)))
+            (func (export "sum_to") (param $n i32) (result i32)
+              (local $i i32)
+              (local $acc i32)
+              (loop $lp
+                (local.set $acc (i32.add (local.get $acc) (local.get $i)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $lp (i32.le_s (local.get $i) (local.get $n)))
+              )
+              (call $add_bias (local.get $acc))
+            )
+        )"#,
+    );
+    let child_hex = child_wasm
+        .iter()
+        .map(|b| format!("\\{b:02x}"))
+        .collect::<String>();
+    let child_len = child_wasm.len();
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (table (export "__indirect_function_table") 1 funcref)
+          (type $sig1 (func (param i32) (result i32)))
+          (data (i32.const 0x600) "{child_hex}")
+          (func (export "add_bias") (param $x i32) (result i32)
+            (i32.add (local.get $x) (i32.const 7))
+          )
+          (func $submit (param $op i32) (param $flags i32) (param $handle i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store16 (i32.const 0x100) (local.get $op))
+            (i32.store16 (i32.const 0x102) (local.get $flags))
+            (i32.store (i32.const 0x104) (local.get $handle))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (result i32)
+            (local $mod_id i32)
+            (local $mod2_id i32)
+            (local $mod3_id i32)
+            (local $slot0 i32)
+            (local $slot2 i32)
+            (local $st i32)
+            (local $aux i32)
+            (local $spins i32)
+
+            ;; 1. Compile + instantiate mod1 as T1, enqueue async background Tier-2.
+            (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const {child_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+            (local.set $mod_id (i32.load (i32.const 0x20c)))
+
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x300) (i32.const 4)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -2))))
+            (local.set $slot0 (i32.load (i32.const 0x300)))
+
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -3))))
+            (local.set $aux (i32.load (i32.const 0x20c)))
+            (if (i32.and (i32.ne (local.get $aux) (i32.const 2)) (i32.ne (local.get $aux) (i32.const 1)))
+              (then (return (i32.const -4))))
+
+            ;; Second async request while in-flight is idempotent (returns aux=2 or 1).
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -5))))
+
+            ;; Run work until background Tier-2 finishes and auto-installs on safepoint.
+            (loop $wait
+              (if (i32.ne (call_indirect (type $sig1) (i32.const 50) (local.get $slot0)) (i32.const 1282))
+                (then (return (i32.const -6))))
+              (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+              (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -7))))
+              (local.set $aux (i32.load (i32.const 0x20c)))
+              (if (i32.ne (local.get $aux) (i32.const 1))
+                (then
+                  (local.set $spins (i32.add (local.get $spins) (i32.const 1)))
+                  (if (i32.gt_u (local.get $spins) (i32.const 50000)) (then (return (i32.const -8))))
+                  (br $wait)
+                )
+              )
+            )
+
+            ;; 2. Enqueue async on mod2, then immediately join via sync WASM_CTL_OPTIMIZE_MODULE.
+            (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const {child_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -9))))
+            (local.set $mod2_id (i32.load (i32.const 0x20c)))
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod2_id) (i32.const 0x304) (i32.const 4)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -10))))
+            (local.set $slot2 (i32.load (i32.const 0x304)))
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod2_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -11))))
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE}) (local.get $mod2_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -12))))
+            (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 1)) (then (return (i32.const -13))))
+            (if (i32.ne (call_indirect (type $sig1) (i32.const 20) (local.get $slot2)) (i32.const 217))
+              (then (return (i32.const -14))))
+
+            ;; 3. Enqueue async on mod3 and immediately unload while in-flight.
+            (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const {child_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -15))))
+            (local.set $mod3_id (i32.load (i32.const 0x20c)))
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod3_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -16))))
+            (local.set $st (call $submit (i32.const {OP_MODULE_UNLOAD}) (i32.const 0) (local.get $mod3_id) (i32.const 0) (i32.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -17))))
+
+            (i32.const 99)
+          )
+        )"#
+    );
+    let compiled = CompiledModule::from_bytes_optimized_with_config(
+        &wat_bytes(&wat),
+        CompileConfig::default(),
+    )
+    .unwrap();
+    let mut spec = DomainSpec::new(compiled, "run");
+    spec.caps.set_allow_code_load(true);
+    spec.config.fuel_slice = 200;
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(99)]));
+    assert!(
+        out.stats.dynamic_bg_compiles >= 1,
+        "expected >= 1 bg compile, got {}",
+        out.stats.dynamic_bg_compiles
+    );
+}
+
+#[test]
+fn kernel_domain_hot_loop_osr_and_opt_out() {
+    let kernel = Kernel::new(1);
+    let wat = r#"
+    (module
+      (func (export "run") (param $n i64) (result i64)
+        (local $i i64) (local $s i64)
+        (loop $lp
+          (local.set $s (i64.add (local.get $s) (local.get $i)))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br_if $lp (i64.lt_u (local.get $i) (local.get $n)))
+        )
+        (local.get $s)
+      )
+    )"#;
+    let t1 = CompiledModule::from_bytes(&wat_bytes(wat)).unwrap();
+    let n = 40_000_000i64;
+    let expected = n * (n - 1) / 2;
+
+    // Default DomainSpec has background_osr enabled.
+    let mut spec_on = DomainSpec::new(Arc::clone(&t1), "run");
+    spec_on.args = vec![Val::I64(n)];
+    spec_on.config.fuel_slice = 50_000;
+    spec_on.config.osr_fuel_threshold = 50_000;
+    let out_on = kernel.spawn(spec_on).unwrap().join();
+    assert_eq!(out_on.result, Ok(vec![Val::I64(expected)]));
+    assert!(
+        out_on.stats.osr_entries >= 1,
+        "expected OSR entry on hot kernel domain loop, got {}",
+        out_on.stats.osr_entries
+    );
+
+    // Explicit opt-out disables OSR cleanly.
+    let mut spec_off = DomainSpec::new(t1, "run").with_background_osr(false);
+    spec_off.args = vec![Val::I64(1_000_000)];
+    spec_off.config.fuel_slice = 50_000;
+    spec_off.config.osr_fuel_threshold = 50_000;
+    let out_off = kernel.spawn(spec_off).unwrap().join();
+    assert_eq!(out_off.result, Ok(vec![Val::I64(1_000_000 * 999_999 / 2)]));
+    assert_eq!(out_off.stats.osr_entries, 0);
+}
+
+#[test]
+fn osr_shares_domain_code_quota_and_syncs_entry_compiled_for_reinstantiation() {
+    let kernel = Kernel::new(1);
+    // Multi-function child so OSR triggers both an OSR entry AND module auto-upgrade.
+    let child_wasm = wat_bytes(
+        r#"(module
+            (func (export "spin") (param $n i32) (result i32)
+              (local $i i32) (local $s i32)
+              (loop $lp
+                (local.set $s (i32.add (local.get $s) (local.get $i)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+              )
+              (local.get $s)
+            )
+            (func (export "inc") (param i32) (result i32)
+              (i32.add (local.get 0) (i32.const 1))
+            )
+        )"#,
+    );
+    let child_hex = child_wasm
+        .iter()
+        .map(|b| format!("\\{b:02x}"))
+        .collect::<String>();
+    let child_len = child_wasm.len();
+
+    // 1. Tight `max_dynamic_code_bytes` (1 page = 4 KiB): compiling child consumes
+    //    the full 4 KiB page budget, so OSR cannot map extra code above the cap.
+    let wat_tight = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (table (export "__indirect_function_table") 1 funcref)
+          (type $sig1 (func (param i32) (result i32)))
+          (data (i32.const 0x600) "{child_hex}")
+          (func $submit (param $op i32) (param $flags i32) (param $handle i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store16 (i32.const 0x100) (local.get $op))
+            (i32.store16 (i32.const 0x102) (local.get $flags))
+            (i32.store (i32.const 0x104) (local.get $handle))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (result i32)
+            (local $mod_id i32)
+            (local $slot0 i32)
+            (local $slot2 i32)
+            (local $st i32)
+            (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x600) (i32.const {child_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+            (local.set $mod_id (i32.load (i32.const 0x20c)))
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x300) (i32.const 8)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -2))))
+            (local.set $slot0 (i32.load (i32.const 0x300)))
+            (drop (call_indirect (type $sig1) (i32.const 20000000) (local.get $slot0)))
+            ;; Call WASM_CTL_OPTIMIZE_MODULE_ASYNC and instantiate a second copy.
+            (drop (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_OPTIMIZE_MODULE_ASYNC}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x310) (i32.const 8)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -3))))
+            (local.set $slot2 (i32.load (i32.const 0x310)))
+            (call_indirect (type $sig1) (i32.const 10) (local.get $slot2))
+          )
+        )"#
+    );
+    let host_mod = CompiledModule::from_bytes_optimized_with_config(
+        &wat_bytes(&wat_tight),
+        CompileConfig::default(),
+    )
+    .unwrap();
+
+    // Tight 4 KiB budget: T1 compile uses the sole 4 KiB page, so OSR cannot map extra code.
+    let mut spec_tight = DomainSpec::new(Arc::clone(&host_mod), "run");
+    spec_tight.caps.set_allow_code_load(true);
+    spec_tight.max_dynamic_code_bytes = 4096;
+    spec_tight.config.fuel_slice = 20_000;
+    spec_tight.config.osr_fuel_threshold = 20_000;
+    let out_tight = kernel.spawn(spec_tight).unwrap().join();
+    assert_eq!(out_tight.result, Ok(vec![Val::I32(45)]));
+    assert_eq!(
+        out_tight.stats.osr_entries, 0,
+        "OSR must respect the domain's shared max_dynamic_code_bytes budget"
+    );
+
+    // Generous budget: OSR + module auto-upgrade runs, optimize syncs `entry.compiled`,
+    // and the second instantiation executes cleanly.
+    let mut spec_ok = DomainSpec::new(host_mod, "run");
+    spec_ok.caps.set_allow_code_load(true);
+    spec_ok.config.fuel_slice = 20_000;
+    spec_ok.config.osr_fuel_threshold = 20_000;
+    let out_ok = kernel.spawn(spec_ok).unwrap().join();
+    assert_eq!(out_ok.result, Ok(vec![Val::I32(45)]));
+    assert!(out_ok.stats.osr_entries >= 1);
+}
+
+#[test]
 fn wasm_ctl_load_precompiled_returns_metadata_and_instantiates_linked_to_caller() {
     let kernel = Kernel::new(1);
     let child_wat = r#"

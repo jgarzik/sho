@@ -11,9 +11,6 @@ TurboFan. Every optimization follows an A/B loop measured with
 [benchmark.md](benchmark.md) and keeps correctness, strict W^X, and SFI
 isolation intact:
 
-- **Background/OSR tier-up:** Compile hot dynamic modules on a worker thread
-  or at hot loop back-edges so single-call long loops promote mid-loop without
-  blocking execution.
 - **TLS/HTTPS and small-packet I/O tuning:** Eliminate remaining IPC/copy
   overhead on TLS/HTTPS streams and trim per-request `ClientRequest` /
   `ServerResponse` / `IncomingMessage` JS object overhead on sustained

@@ -92,7 +92,7 @@ fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
         || (sqe.opcode == OP_MODULE_COMPILE && (sqe.flags & !MODULE_COMPILE_OPTIMIZE) == 0)
         || (sqe.opcode == OP_MODULE_INSTANTIATE && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
         || (sqe.opcode == OP_WASM_CTL
-            && (WASM_CTL_MEM_NEW..=WASM_CTL_LOAD_PRECOMPILED).contains(&sqe.flags))
+            && (WASM_CTL_MEM_NEW..=WASM_CTL_OPTIMIZE_MODULE_ASYNC).contains(&sqe.flags))
         || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
         || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
         || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
@@ -852,6 +852,7 @@ pub(super) fn register_kernel_abi(
     ring_state: Arc<Mutex<DomainRingState>>,
     dynamic_code: Arc<Mutex<DomainDynamicCodeState>>,
 ) {
+    let bg_mailbox = Arc::clone(&lock_unpoisoned(&dynamic_code).bg_mailbox);
     imports.add_func(
         "sho",
         "ring_enter",
@@ -864,6 +865,9 @@ pub(super) fn register_kernel_abi(
         ],
         vec![ValType::I32],
         move |caller, args, rets| {
+            if bg_mailbox.has_ready.load(Ordering::Acquire) {
+                drain_bg_tierup_with_caller(caller, &dynamic_code);
+            }
             let sq_ptr = args[0].as_i32().unwrap() as u32;
             let sq_len_i = args[1].as_i32().unwrap();
             let cq_ptr = args[2].as_i32().unwrap() as u32;

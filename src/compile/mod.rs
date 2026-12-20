@@ -25,6 +25,7 @@ use crate::types::CanonStorageType;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
 use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
 
+pub(crate) use perfmap::debug_tierup;
 use perfmap::emit_perfmap_for_module;
 #[cfg(test)]
 use perfmap::{DebugFlags, format_perfmap_line, parse_debug_flags};
@@ -186,6 +187,23 @@ pub struct StackMapEntry {
     pub off_len: u32,
 }
 
+/// Baseline T1 frame metadata for a single OSR-eligible `Instr::Loop` header,
+/// enabling zero-hot-overhead mid-loop promotion into a targeted Cranelift OSR
+/// entry point when the loop executes long enough to cross the OSR fuel threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OsrLoopSite {
+    pub func_idx: u32,
+    pub loop_pc: u32,
+    pub num_locals: u32,
+    pub stack_height: u32,
+    /// Negative `rbp`-relative byte offset of local 0 (`slot_bytes == 8`).
+    pub local_base_off: i32,
+    /// Local index pinned in `r14` (`u32::MAX` if none).
+    pub pinned_r14: u32,
+    /// Local index pinned in `r15` (`u32::MAX` if none).
+    pub pinned_r15: u32,
+}
+
 pub(crate) struct DynamicCompiledData {
     pub validated: ValidatedModule,
     pub func_offsets: Vec<CodeOffset>,
@@ -198,6 +216,7 @@ pub(crate) struct DynamicCompiledData {
     pub catch_clauses: Vec<CompiledCatchClause>,
     pub stack_maps: Vec<StackMapEntry>,
     pub stack_map_offsets: Vec<i32>,
+    pub osr_sites: Vec<OsrLoopSite>,
 }
 
 pub(crate) enum CompiledBacking {
@@ -301,6 +320,16 @@ impl CompiledModule {
         match &self.backing {
             CompiledBacking::Dynamic(d) => &d.traps,
             CompiledBacking::Static(s) => s.traps,
+        }
+    }
+
+    /// Returns baseline T1 loop OSR site descriptors (empty for Cranelift/AOT
+    /// and non-Cranelift-eligible modules).
+    #[inline]
+    pub(crate) fn osr_sites(&self) -> &[OsrLoopSite] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.osr_sites,
+            CompiledBacking::Static(_) => &[],
         }
     }
 
@@ -690,6 +719,7 @@ impl CompiledModule {
                 catch_clauses: pic.catch_clauses,
                 stack_maps: pic.stack_maps,
                 stack_map_offsets: pic.stack_map_offsets,
+                osr_sites: pic.osr_sites,
             })),
         });
         emit_perfmap_for_module(&module);
@@ -710,6 +740,7 @@ pub(crate) struct PicCompilation {
     pub catch_clauses: Vec<CompiledCatchClause>,
     pub stack_maps: Vec<StackMapEntry>,
     pub stack_map_offsets: Vec<i32>,
+    pub osr_sites: Vec<OsrLoopSite>,
 }
 
 struct PendingCatchClause {
@@ -746,8 +777,15 @@ pub(crate) fn compile_to_pic(
     let mut asm = Asm::with_capacity(init_cap);
     let fuel_tramp_lbl = asm.label();
     let trap_tramp_lbl = asm.label();
+    let osr_fuel_tramp_lbl = asm.label();
+    let emit_osr_loops = crate::cranelift::can_compile_with_cranelift(validated);
     if total_funcs > 0 {
-        emit_shared_module_trampolines(&mut asm, fuel_tramp_lbl, trap_tramp_lbl);
+        emit_shared_module_trampolines(
+            &mut asm,
+            fuel_tramp_lbl,
+            trap_tramp_lbl,
+            emit_osr_loops.then_some(osr_fuel_tramp_lbl),
+        );
         check_compile_budget(&asm, config)?;
     }
     let func_labels: Vec<Label> = (0..total_funcs).map(|_| asm.label()).collect();
@@ -766,6 +804,7 @@ pub(crate) fn compile_to_pic(
     // 2. Emit every local function (`num_imported_funcs..total_funcs`).
     let mut pending_try_tables = Vec::new();
     let mut pending_stack_maps = Vec::new();
+    let mut osr_sites = Vec::new();
     for (local_i, body) in validated.module().codes.iter().enumerate() {
         let func_idx = validated.num_imported_funcs() + local_i;
         let sig = validated.func_type(func_idx as u32);
@@ -775,7 +814,15 @@ pub(crate) fn compile_to_pic(
             validated,
             func_labels: &func_labels,
             fuel_tramp_lbl,
+            osr_fuel_tramp_lbl,
             trap_tramp_lbl,
+            func_idx: func_idx as u32,
+            cur_pc: 0,
+            emit_osr_loops,
+            has_tail_call: body
+                .body
+                .iter()
+                .any(|i| matches!(i, Instr::ReturnCall(_) | Instr::ReturnCallIndirect { .. })),
             sig,
             declared_locals: &body.locals,
             layout,
@@ -789,7 +836,9 @@ pub(crate) fn compile_to_pic(
             ctrls: Vec::new(),
             pending_try_tables: &mut pending_try_tables,
             pending_stack_maps: &mut pending_stack_maps,
+            osr_sites: &mut osr_sites,
             cold_fuel_stubs: Vec::new(),
+            cold_osr_fuel_stubs: Vec::new(),
             oob_trap_lbl: None,
             config,
         };
@@ -864,6 +913,7 @@ pub(crate) fn compile_to_pic(
         catch_clauses,
         stack_maps,
         stack_map_offsets,
+        osr_sites,
     })
 }
 
@@ -1121,7 +1171,12 @@ impl CtrlEntry {
 ///    registers survive slice refills without hot-path spills.
 /// 2. `trap_tramp_lbl`: expects `TrapCode` in `esi`, reconciles live `FUEL`
 ///    into `store_rt.fuel_remaining`, sets `rdi = VMCTX`, and calls `rt_trap`.
-fn emit_shared_module_trampolines(asm: &mut Asm, fuel_tramp_lbl: Label, trap_tramp_lbl: Label) {
+fn emit_shared_module_trampolines(
+    asm: &mut Asm,
+    fuel_tramp_lbl: Label,
+    trap_tramp_lbl: Label,
+    osr_fuel_tramp_lbl: Option<Label>,
+) {
     // 1. PreserveAll fuel refill trampoline.
     // Entered via `call` from a 16-byte-aligned function frame (`rsp % 16 == 8`).
     // Pushing 9 volatile GPRs (72 bytes) restores 16-byte alignment (`8 + 72 = 80`).
@@ -1166,6 +1221,19 @@ fn emit_shared_module_trampolines(asm: &mut Asm, fuel_tramp_lbl: Label, trap_tra
     );
     asm.mov_rr64(Reg::Rdi, VMCTX);
     emit_call_helper(asm, offset_of!(RuntimeHelpers, trap));
+
+    // 3. Optional OSR loop-fuel tail-dispatch trampoline (entered via `call`
+    //    from a 16-byte-aligned T1 cold loop stub with all volatile regs dead).
+    if let Some(osr_lbl) = osr_fuel_tramp_lbl {
+        asm.bind(osr_lbl);
+        asm.load64(Reg::R11, VMCTX, offset_of!(VmCtx, helpers) as i32);
+        asm.load64(
+            Reg::R11,
+            Reg::R11,
+            offset_of!(RuntimeHelpers, loop_fuel_check) as i32,
+        );
+        asm.jmp_r(Reg::R11);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1411,7 +1479,12 @@ struct FuncCompiler<'a> {
     validated: &'a ValidatedModule,
     func_labels: &'a [Label],
     fuel_tramp_lbl: Label,
+    osr_fuel_tramp_lbl: Label,
     trap_tramp_lbl: Label,
+    func_idx: u32,
+    cur_pc: u32,
+    emit_osr_loops: bool,
+    has_tail_call: bool,
     sig: &'a FuncType,
     declared_locals: &'a [ValType],
     layout: FuncLayout,
@@ -1425,7 +1498,9 @@ struct FuncCompiler<'a> {
     ctrls: Vec<CtrlEntry>,
     pending_try_tables: &'a mut Vec<PendingTryTable>,
     pending_stack_maps: &'a mut Vec<PendingStackMap>,
+    osr_sites: &'a mut Vec<OsrLoopSite>,
     cold_fuel_stubs: Vec<(Label, Label)>,
+    cold_osr_fuel_stubs: Vec<(Label, Label, u32)>,
     oob_trap_lbl: Option<Label>,
     config: CompileConfig,
 }

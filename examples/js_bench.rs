@@ -691,6 +691,7 @@ fn run_sho_warm(
     js_mod: &Arc<Module>,
     case: &JsCase,
     runs: usize,
+    background_osr: bool,
 ) -> WarmRunResult {
     let (in_tx, in_rx) = kernel.create_channel(runs * 2 + 4, 2 * 1024 * 1024);
     let (out_tx, out_rx) = kernel.create_channel(runs * 2 + 4, 2 * 1024 * 1024);
@@ -701,12 +702,13 @@ fn run_sho_warm(
 
     let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
         .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module());
+        .with_linked_module("regexp", regexp_wasm_module())
+        .with_background_osr(background_osr);
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
         max_memory_pages: 2048,
-        ..InstanceConfig::default()
+        ..spec.config
     };
     spec.max_dynamic_code_bytes = 64 * 1024 * 1024;
     spec.max_dynamic_modules = 1024;
@@ -762,6 +764,7 @@ fn run_sho_steady(
     runs: usize,
     warmup: usize,
     iters_override: Option<usize>,
+    background_osr: bool,
 ) -> WarmRunResult {
     let iters = iters_override.unwrap_or(case.steady_iters).max(1);
     let (in_tx, in_rx) = kernel.create_channel(runs * 2 + 8, 2 * 1024 * 1024);
@@ -773,12 +776,13 @@ fn run_sho_steady(
 
     let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
         .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module());
+        .with_linked_module("regexp", regexp_wasm_module())
+        .with_background_osr(background_osr);
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
         max_memory_pages: 2048,
-        ..InstanceConfig::default()
+        ..spec.config
     };
     spec.max_dynamic_code_bytes = 64 * 1024 * 1024;
     spec.max_dynamic_modules = 1024;
@@ -1033,6 +1037,7 @@ fn main() {
     let mut iters_override: Option<usize> = None;
     let mut wasm_path: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut background_osr = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -1077,6 +1082,9 @@ fn main() {
             }
             "--json" => {
                 json_out = true;
+            }
+            "--no-osr" => {
+                background_osr = false;
             }
             other => {
                 panic!("unknown argument: {other}");
@@ -1126,15 +1134,23 @@ fn main() {
                 continue;
             }
             let r = if mode == "warm" {
-                run_sho_warm(&kernel, &js_mod, case, runs)
+                run_sho_warm(&kernel, &js_mod, case, runs, background_osr)
             } else {
-                run_sho_steady(&kernel, &js_mod, case, runs, warmup, iters_override)
+                run_sho_steady(
+                    &kernel,
+                    &js_mod,
+                    case,
+                    runs,
+                    warmup,
+                    iters_override,
+                    background_osr,
+                )
             };
             let med = median(r.samples_ms.clone());
             let min = r.samples_ms.iter().copied().fold(f64::INFINITY, f64::min);
             if json_out {
                 println!(
-                    "{{\"mode\":{},\"name\":{},\"category\":{},\"median_ms\":{:.6},\"min_ms\":{:.6},\"result\":{},\"samples_ms\":{},\"shomado_js_wasm_bytes\":{},\"shomado_js_x64_bytes\":{},\"fuel_consumed\":{},\"dynamic_compiles\":{},\"dynamic_wasm_bytes\":{},\"dynamic_x64_bytes\":{},\"dynamic_compile_ns\":{},\"dynamic_instantiate_ns\":{},\"dynamic_unload_ns\":{}}}",
+                    "{{\"mode\":{},\"name\":{},\"category\":{},\"median_ms\":{:.6},\"min_ms\":{:.6},\"result\":{},\"samples_ms\":{},\"shomado_js_wasm_bytes\":{},\"shomado_js_x64_bytes\":{},\"fuel_consumed\":{},\"dynamic_compiles\":{},\"dynamic_wasm_bytes\":{},\"dynamic_x64_bytes\":{},\"dynamic_compile_ns\":{},\"dynamic_instantiate_ns\":{},\"dynamic_unload_ns\":{},\"dynamic_bg_compiles\":{},\"osr_entries\":{}}}",
                     json_escape(&mode),
                     json_escape(case.name),
                     json_escape(case.category),
@@ -1150,16 +1166,20 @@ fn main() {
                     r.stats.dynamic_x64_bytes,
                     r.stats.dynamic_compile_ns,
                     r.stats.dynamic_instantiate_ns,
-                    r.stats.dynamic_unload_ns
+                    r.stats.dynamic_unload_ns,
+                    r.stats.dynamic_bg_compiles,
+                    r.stats.osr_entries
                 );
             } else {
                 println!(
-                    "{:<26} {:<6} median={:>8.3} ms  min={:>8.3} ms  x64_dyn={:>6} B  fuel={:>10}  res={}",
+                    "{:<26} {:<6} median={:>8.3} ms  min={:>8.3} ms  x64_dyn={:>6} B  bg={:>2} osr={:>2}  fuel={:>10}  res={}",
                     case.name,
                     mode,
                     med,
                     min,
                     r.stats.dynamic_x64_bytes,
+                    r.stats.dynamic_bg_compiles,
+                    r.stats.osr_entries,
                     r.stats.fuel_consumed,
                     r.result
                 );
@@ -1184,8 +1204,16 @@ fn main() {
         if !filter_cases.is_empty() && !filter_cases.iter().any(|c| c == case.name) {
             continue;
         }
-        let warm = run_sho_warm(&kernel, &js_mod, case, runs.min(3));
-        let steady = run_sho_steady(&kernel, &js_mod, case, runs.min(3), 1, iters_override);
+        let warm = run_sho_warm(&kernel, &js_mod, case, runs.min(3), background_osr);
+        let steady = run_sho_steady(
+            &kernel,
+            &js_mod,
+            case,
+            runs.min(3),
+            1,
+            iters_override,
+            background_osr,
+        );
         let dyn_x64_per_run = warm.stats.dynamic_x64_bytes / warm.stats.dynamic_compiles.max(1);
         println!(
             "{:<26} {:<12} {:>8.3} ms {:>8.3} ms {:>10}  {}",

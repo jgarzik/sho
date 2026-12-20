@@ -5,9 +5,13 @@
 //! Tier-2 optimizing JIT compilation while interoperating seamlessly with the
 //! fast baseline T1 emitter and `enter_jit`.
 
+mod bg;
 mod thunks;
 mod translate;
 
+pub(crate) use self::bg::{run_on_compiler_stack, submit_bg_compile};
+
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cranelift_codegen::binemit::Reloc;
@@ -33,8 +37,9 @@ use self::thunks::{
     emit_t1_to_clif_fast_thunk, emit_t1_to_clif_general_thunk, uses_fast_t1_to_clif_thunk,
 };
 use self::translate::{
-    NS_CLIF_TO_T1, NS_FUEL_TRAMP, NS_WASM_FUNC, build_general_t1_bridge_ir, build_import_stub_ir,
-    map_clif_trap, translate_function,
+    NS_CLIF_TO_T1, NS_FUEL_TRAMP, NS_OSR_ENTRY, NS_WASM_FUNC, build_general_t1_bridge_ir,
+    build_import_stub_ir, build_local_osr_callee_stub_ir, build_osr_bridge_ir, map_clif_trap,
+    translate_function, translate_function_osr,
 };
 
 #[inline]
@@ -160,6 +165,7 @@ enum RelocTargetId {
     WasmFunc(u32),
     FuelTramp,
     ClifToT1,
+    OsrEntry,
     DirectOffset(usize),
 }
 
@@ -247,6 +253,7 @@ impl<'a> PicBuilder<'a> {
                         NS_WASM_FUNC => RelocTargetId::WasmFunc(uname.index),
                         NS_FUEL_TRAMP => RelocTargetId::FuelTramp,
                         NS_CLIF_TO_T1 => RelocTargetId::ClifToT1,
+                        NS_OSR_ENTRY => RelocTargetId::OsrEntry,
                         _ => {
                             return Err(CompileError::LimitExceeded(
                                 "unknown Cranelift user reloc namespace",
@@ -370,6 +377,11 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
             RelocTargetId::WasmFunc(idx) => clif_body_offsets[idx as usize],
             RelocTargetId::FuelTramp => fuel_tramp_off,
             RelocTargetId::ClifToT1 => clif_to_t1_off,
+            RelocTargetId::OsrEntry => {
+                return Err(CompileError::LimitExceeded(
+                    "unexpected OSR reloc in whole-module compile",
+                ));
+            }
             RelocTargetId::DirectOffset(off) => off,
         };
         let disp = (target_off as i64) - (r.site_off as i64) + r.addend;
@@ -391,6 +403,7 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
         catch_clauses: Vec::new(),
         stack_maps: Vec::new(),
         stack_map_offsets: Vec::new(),
+        osr_sites: Vec::new(),
     })
 }
 
@@ -494,6 +507,7 @@ impl CompiledModule {
                 catch_clauses: pic.catch_clauses,
                 stack_maps: pic.stack_maps,
                 stack_map_offsets: pic.stack_map_offsets,
+                osr_sites: Vec::new(),
             })),
         ))
     }
@@ -509,6 +523,157 @@ impl CompiledModule {
         }
         Self::publish_cranelift_validated(validated, config)
     }
+}
+
+/// Standalone immutable PIC Cranelift artifact for a single targeted loop OSR
+/// entry point `(func_idx, loop_pc)`.
+pub(crate) struct OsrEntry {
+    arena: CodeArena,
+    traps: Vec<TrapSite>,
+    bridge_off: CodeOffset,
+}
+
+// SAFETY: `arena` is immutable RX (`Mmap`) and `bridge_off` points inside `arena`.
+unsafe impl Send for OsrEntry {}
+unsafe impl Sync for OsrEntry {}
+
+impl OsrEntry {
+    #[inline]
+    pub(crate) fn arena(&self) -> &CodeArena {
+        &self.arena
+    }
+
+    #[inline]
+    pub(crate) fn traps(&self) -> &[TrapSite] {
+        &self.traps
+    }
+
+    #[inline]
+    pub(crate) fn code_len(&self) -> usize {
+        self.arena.code_len()
+    }
+
+    #[inline]
+    pub(crate) fn bridge_fn(
+        &self,
+    ) -> unsafe extern "C" fn(*mut crate::runtime::VmCtx, *const u64) -> u64 {
+        // SAFETY: `bridge_off` was emitted by `build_osr_bridge_ir` with
+        // `CallConv::SystemV` signature `(vmctx: *mut VmCtx, state_ptr: *const u64) -> u64`.
+        unsafe { std::mem::transmute(self.arena.ptr_at(self.bridge_off)) }
+    }
+}
+
+/// Compiles a standalone PIC Cranelift OSR entry for local function `func_idx`
+/// entering at `Instr::Loop` index `loop_pc`.
+///
+/// Returns `Ok(None)` if the module or specific loop is ineligible for OSR.
+pub(crate) fn compile_osr_entry(
+    validated: &ValidatedModule,
+    func_idx: u32,
+    loop_pc: u32,
+    max_code_bytes: usize,
+) -> Result<Option<Arc<OsrEntry>>, CompileError> {
+    if !can_compile_with_cranelift(validated) {
+        return Ok(None);
+    }
+    let num_imported = validated.num_imported_funcs();
+    let Some(local_idx) = (func_idx as usize).checked_sub(num_imported) else {
+        return Ok(None);
+    };
+    let module = validated.module();
+    let Some(body) = module.codes.get(local_idx) else {
+        return Ok(None);
+    };
+
+    let isa = cached_isa()?;
+    let frontend_config = isa.frontend_config();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let Some(osr_func) =
+        translate_function_osr(validated, local_idx, loop_pc, &mut fb_ctx, frontend_config)
+    else {
+        return Ok(None);
+    };
+
+    let mut callees: Vec<u32> = Vec::new();
+    for instr in &body.body {
+        if let Instr::Call(idx) | Instr::ReturnCall(idx) = *instr
+            && !callees.contains(&idx)
+        {
+            callees.push(idx);
+        }
+    }
+    let needs_clif_to_t1 = body.body.iter().any(|i| {
+        matches!(
+            i,
+            Instr::Call(_)
+                | Instr::CallIndirect { .. }
+                | Instr::ReturnCall(_)
+                | Instr::ReturnCallIndirect { .. }
+        )
+    });
+
+    let mut pb = PicBuilder::new(isa, 4096, max_code_bytes);
+    let fuel_tramp_off = pb.emit_raw(&emit_fuel_tramp_clif())?;
+    let clif_to_t1_off = if needs_clif_to_t1 {
+        pb.emit_raw(&emit_clif_to_t1_tramp())?
+    } else {
+        0
+    };
+
+    let mut callee_offsets: HashMap<u32, usize> = HashMap::with_capacity(callees.len());
+    for &callee_idx in &callees {
+        let ft = validated.func_type(callee_idx);
+        let off = if (callee_idx as usize) < num_imported {
+            if let Some((stub_bytes, patch_rel)) = emit_clif_import_stub(callee_idx, ft) {
+                let stub_off = pb.emit_raw(&stub_bytes)?;
+                pb.relocs.push(PendingReloc {
+                    site_off: stub_off + patch_rel,
+                    addend: -4,
+                    target: RelocTargetId::ClifToT1,
+                });
+                stub_off
+            } else {
+                pb.ctx.func = build_import_stub_ir(callee_idx, ft, &mut fb_ctx, frontend_config);
+                pb.emit_clif_func()?
+            }
+        } else {
+            pb.ctx.func =
+                build_local_osr_callee_stub_ir(callee_idx, ft, &mut fb_ctx, frontend_config);
+            pb.emit_clif_func()?
+        };
+        callee_offsets.insert(callee_idx, off);
+    }
+
+    pb.ctx.func = osr_func;
+    let osr_entry_off = pb.emit_clif_func()?;
+
+    let ft = validated.func_type(func_idx);
+    pb.ctx.func = build_osr_bridge_ir(ft, &mut fb_ctx, frontend_config);
+    let bridge_off = pb.emit_clif_func()?;
+
+    for r in pb.relocs {
+        let target_off = match r.target {
+            RelocTargetId::WasmFunc(idx) => *callee_offsets
+                .get(&idx)
+                .ok_or(CompileError::LimitExceeded("missing OSR callee stub"))?,
+            RelocTargetId::FuelTramp => fuel_tramp_off,
+            RelocTargetId::ClifToT1 => clif_to_t1_off,
+            RelocTargetId::OsrEntry => osr_entry_off,
+            RelocTargetId::DirectOffset(off) => off,
+        };
+        let disp = (target_off as i64) - (r.site_off as i64) + r.addend;
+        let rel32 = i32::try_from(disp)
+            .map_err(|_| CompileError::LimitExceeded("PIC rel32 branch displacement overflow"))?;
+        pb.code[r.site_off..r.site_off + 4].copy_from_slice(&rel32.to_le_bytes());
+    }
+
+    pb.traps.sort_unstable_by_key(|t| t.pc_off);
+    let arena = CodeArena::publish(&pb.code).map_err(CompileError::Memory)?;
+    Ok(Some(Arc::new(OsrEntry {
+        arena,
+        traps: pb.traps,
+        bridge_off: CodeOffset(bridge_off),
+    })))
 }
 
 #[cfg(test)]
@@ -1332,5 +1497,101 @@ mod tests {
             store.call(id, "call0", &[Val::I32(100)]).unwrap(),
             vec![Val::I32(107)]
         );
+    }
+
+    #[test]
+    fn osr_ir_verifies_and_compiles_for_nested_loops_if_else_stack_and_calls() {
+        let wat = r#"
+        (module
+          (func $helper (param i32) (result i32)
+            (i32.add (local.get 0) (i32.const 3))
+          )
+          ;; func 1: nested loops (outer + inner), sibling call, floats
+          (func (export "nested") (param $n i32) (result f64)
+            (local $i i32) (local $j i32) (local $acc f64)
+            (loop $outer
+              (local.set $j (i32.const 0))
+              (loop $inner
+                (local.set $acc (f64.add (local.get $acc) (f64.convert_i32_s (call $helper (local.get $j)))))
+                (local.set $j (i32.add (local.get $j) (i32.const 1)))
+                (br_if $inner (i32.lt_s (local.get $j) (local.get $n)))
+              )
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $outer (i32.lt_s (local.get $i) (local.get $n)))
+            )
+            (local.get $acc)
+          )
+          ;; func 2: loop inside if/else with base_height=0 + loop block param + multi-value return
+          (func (export "if_param_mv") (param $cond i32) (param $n i32) (result i32 i64)
+            (local $acc i64)
+            (if (result i32) (local.get $cond)
+              (then
+                (i32.const 0)
+                (loop $lp (param i32) (result i32)
+                  (if (i32.and (local.get $n) (i32.const 1))
+                    (then (local.set $acc (i64.add (local.get $acc) (i64.const 1))))
+                    (else (local.set $acc (i64.add (local.get $acc) (i64.extend_i32_s (local.get $n)))))
+                  )
+                  (i32.add (i32.const 1))
+                  (local.tee $n)
+                  (br_if $lp (i32.lt_s (local.get $n) (i32.const 10)))
+                )
+                (if (i32.eq (local.get $n) (i32.const 10))
+                  (then (local.set $acc (i64.add (local.get $acc) (i64.const 5))))
+                  (else (local.set $acc (i64.add (local.get $acc) (i64.const 9))))
+                )
+              )
+              (else
+                (i32.const 7)
+              )
+            )
+            (i32.add (i32.const 100))
+            (local.get $acc)
+          )
+          ;; func 3: loop with base_height > 0 must be rejected (returns None)
+          (func (export "nonzero_base_rejected") (param $n i32) (result i32)
+            (local $i i32)
+            (i32.const 100)
+            (loop $lp
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+            )
+            (i32.add (local.get $i))
+          )
+        )"#;
+        let validated = validate_module(decode_module(&wat_bytes(wat)).unwrap()).unwrap();
+        let isa = cached_isa().unwrap();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut verified_loops = 0usize;
+        let mut rejected_loops = 0usize;
+
+        for (local_idx, body) in validated.module().codes.iter().enumerate() {
+            let func_idx = (validated.num_imported_funcs() + local_idx) as u32;
+            for (pc, instr) in body.body.iter().enumerate() {
+                if matches!(instr, Instr::Loop(_)) {
+                    match translate_function_osr(
+                        &validated,
+                        local_idx,
+                        pc as u32,
+                        &mut fb_ctx,
+                        isa.frontend_config(),
+                    ) {
+                        Some(func) => {
+                            cranelift_codegen::verifier::verify_function(&func, isa)
+                                .expect("OSR Cranelift IR must pass verifier");
+                            let entry =
+                                compile_osr_entry(&validated, func_idx, pc as u32, 1024 * 1024)
+                                    .expect("compile_osr_entry ok")
+                                    .expect("compile_osr_entry Some");
+                            assert!(entry.code_len() > 0);
+                            verified_loops += 1;
+                        }
+                        None => rejected_loops += 1,
+                    }
+                }
+            }
+        }
+        assert_eq!(verified_loops, 3);
+        assert_eq!(rejected_loops, 1);
     }
 }

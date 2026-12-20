@@ -5,18 +5,20 @@
 //! immutable compiled machine code via `Arc<CompiledModule>`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::binary::{
     DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, GcInstr, GlobalType,
     HeapType, ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemType, PackedType,
     RefType, SimdInstr, TableType, ValType,
 };
-use crate::compile::{CompiledBacking, CompiledModule};
+use crate::compile::{CompileConfig, CompiledBacking, CompiledModule, debug_tierup};
+use crate::cranelift::{OsrEntry, compile_osr_entry, submit_bg_compile};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, StackBounds, fiber_switch};
 use crate::gc::{
     DEFAULT_MAX_GC_BYTES, DEFAULT_MAX_GC_OBJECTS, GcAllocError, GcArrayData, GcHeap, GcObjKind,
@@ -71,6 +73,7 @@ pub(crate) use self::host::DynamicExportItem;
 pub use self::host::HostCaller;
 pub(crate) use self::instantiate::eval_const_expr_slot;
 use self::instantiate::*;
+pub(crate) use self::store::try_reserve_code_bytes;
 use self::store::*;
 pub use self::store::{Instance, Store};
 use self::val::*;

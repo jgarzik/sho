@@ -119,9 +119,62 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
         run_or_trap(ctx, || {
             let grant = refill_fuel_slice(ctx)?;
             let after = grant - 1;
-            (*(*ctx).store_rt).fuel_remaining = after;
+            let rt = (*ctx).store_rt;
+            (*rt).fuel_remaining = after;
+            if !(*rt).bg_ready_flag.is_null()
+                && (*(*rt).bg_ready_flag).load(Ordering::Acquire)
+                && let Some(drain) = (*rt).bg_drain_hook
+            {
+                drain(ctx);
+            }
             Ok(after)
         })
+    }
+}
+
+/// Called from cold out-of-line baseline T1 loop-header stubs when `r13`
+/// underflows.
+///
+/// Refills one fuel slice, drains any completed background Tier-2 modules, and
+/// checks whether a targeted Cranelift OSR entry for `(instance_id, site_id)`
+/// is ready. If ready, returns `(bridge_fn_ptr, state_ptr)` so the T1 cold stub
+/// invokes the OSR bridge directly with no Rust frame in the JIT `rbp` chain.
+pub(crate) unsafe extern "C" fn rt_loop_fuel_check(
+    ctx: *mut VmCtx,
+    site_id: u32,
+    frame_rbp: u64,
+    live_r14: u64,
+    live_r15: u64,
+) -> LoopFuelReturn {
+    let (after, osr_call) = unsafe {
+        run_or_trap(ctx, || {
+            let grant = refill_fuel_slice(ctx)?;
+            let after = grant - 1;
+            let rt = (*ctx).store_rt;
+            (*rt).fuel_remaining = after;
+            if !(*rt).bg_ready_flag.is_null()
+                && (*(*rt).bg_ready_flag).load(Ordering::Acquire)
+                && let Some(drain) = (*rt).bg_drain_hook
+            {
+                drain(ctx);
+            }
+            let inst_idx = (*ctx).instance_id as usize;
+            let store = &mut *(*rt).store;
+            let call = store
+                .prepare_osr_transition(inst_idx, site_id, frame_rbp, live_r14, live_r15, grant);
+            Ok((after, call))
+        })
+    };
+    if let Some((bridge_fn, state_ptr)) = osr_call {
+        LoopFuelReturn {
+            val: bridge_fn as usize as u64,
+            state_ptr: state_ptr as usize as u64,
+        }
+    } else {
+        LoopFuelReturn {
+            val: after,
+            state_ptr: 0,
+        }
     }
 }
 
@@ -460,7 +513,11 @@ pub(super) unsafe fn unwind_exception(
                 .find_code_module(cur_pc)
                 .map(|(start, compiled)| (start, compiled.fuel_in_r13()))
         };
-        if matches!(pc_info, Some((_, false))) {
+        // Only baseline T1 (`fuel_in_r13 == true`) frames save `VMCTX` at
+        // `[rbp - FRAME_OFF_VMCTX]` and own `try_table` catch clauses. Cranelift
+        // modules, OSR entries/bridges, and any unknown non-T1 PCs unwind cleanly
+        // via `[rbp]` without dereferencing `[rbp - 8]`.
+        if !matches!(pc_info, Some((_, true))) {
             if let Err(code) = unsafe { consume_fuel_units(ctx, 1) } {
                 if reclaim_if_unref {
                     unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };

@@ -156,6 +156,22 @@ per-function compilation and the O(1) scoped compiler scratch arena:
 | Warm eval | 25.95 ms | 0.13 ms | 0.005x | `36.5 ms` total JIT across 3 runs |
 | Steady hot | 0.0445 ms | 0.0127 ms | 0.29x | Inner helpers co-compiled |
 
+### Background Tier-2 and single-call OSR
+
+Measured with `--no-code-cache` (A/B `--no-osr` vs default OSR + async Tier-2,
+`shojs` release vs `node v26.15.0`; pass `SHO_DEBUG=tierup` to trace events):
+
+| Workload | `shojs --no-osr` | `shojs` (OSR) | OSR gain | `node` | `node / sho` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `nbody_single_5m` (JS f64 loop) | 171.13 ms | 71.60 ms | 2.39x | 71.73 ms | 1.00x |
+| `wasm_inst_50m` (`WebAssembly.Instance`) | 61.76 ms | 24.28 ms | 2.54x | 81.00 ms | 3.34x |
+| `single_loop_50m` (top-level JS loop) | 178.80 ms | 113.71 ms | 1.57x | 53.65 ms | 0.47x |
+| `const_bound_20m` (single-call JS fn) | 37.57 ms | 27.54 ms | 1.36x | 21.58 ms | 0.78x |
+| `nbody_warm_stall` (5 warm calls) | 6.49 ms | 5.98 ms | 1.08x | 16.65 ms | 2.78x |
+
+In-process warm-up stall on `nbody_warm_stall` drops from `7–10 ms` (sync
+foreground compile) to `0.00 ms` with `WASM_CTL_OPTIMIZE_MODULE_ASYNC`.
+
 ### Layer-A raw WASM
 
 | Kernel | `sho` ms | V8 ms | `v8 / sho` | Dyn x64 |
