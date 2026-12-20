@@ -3074,3 +3074,261 @@ fn phase2_audit_tier2_upgrade_eh_standalone_reftest_and_released_handles() {
     .unwrap();
     assert!(store3.instantiate(ok_mod, &Imports::new()).is_ok());
 }
+
+#[test]
+fn background_osr_executes_pinned_locals_nested_loops_multivalue_grow_and_traps() {
+    let wat = r#"
+    (module
+      (memory (export "mem") 1 4)
+      (func $bump (param i32) (result i32)
+        (i32.add (local.get 0) (i32.const 3))
+      )
+      ;; 1. 5 locals (exercises both r14/r15 pinned locals and spilled frame locals)
+      (func (export "five_locals") (param $n i64) (result i64)
+        (local $i i64) (local $a i64) (local $b i64) (local $c i64) (local $d i64)
+        (local.set $a (i64.const 1))
+        (local.set $b (i64.const 3))
+        (local.set $c (i64.const 7))
+        (local.set $d (i64.const 11))
+        (loop $lp
+          (local.set $a (i64.add (local.get $a) (local.get $i)))
+          (local.set $b (i64.xor (local.get $b) (local.get $a)))
+          (local.set $c (i64.add (local.get $c) (i64.mul (local.get $b) (i64.const 3))))
+          (local.set $d (i64.xor (local.get $d) (local.get $c)))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br_if $lp (i64.lt_u (local.get $i) (local.get $n)))
+        )
+        (i64.xor (i64.add (local.get $a) (local.get $b)) (i64.add (local.get $c) (local.get $d)))
+      )
+      ;; 2. Nested loops (inner OSR continues into outer loop) + sibling call + f64
+      (func (export "nested_f64") (param $outer_n i32) (param $inner_n i32) (result f64)
+        (local $i i32) (local $j i32) (local $acc f64)
+        (loop $outer
+          (local.set $j (i32.const 0))
+          (loop $inner
+            (local.set $acc
+              (f64.add (local.get $acc) (f64.convert_i32_s (call $bump (local.get $j)))))
+            (local.set $j (i32.add (local.get $j) (i32.const 1)))
+            (br_if $inner (i32.lt_s (local.get $j) (local.get $inner_n)))
+          )
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $outer (i32.lt_s (local.get $i) (local.get $outer_n)))
+        )
+        (local.get $acc)
+      )
+      ;; 3. Loop inside if/else with live operand stack underneath + loop block param + multi-value return
+      (func (export "if_stack_mv") (param $n i32) (result i32 i64)
+        (local $acc i64)
+        (local $cur i32)
+        (i32.const 100)
+        (if (result i32) (i32.gt_s (local.get $n) (i32.const 0))
+          (then
+            (i32.const 5)
+            (loop $lp (param i32) (result i32)
+              (local.set $acc (i64.add (local.get $acc) (i64.extend_i32_s (local.get $cur))))
+              (local.set $cur (i32.add (local.get $cur) (i32.const 1)))
+              (i32.add (i32.const 2))
+              (br_if $lp (i32.lt_s (local.get $cur) (local.get $n)))
+            )
+          )
+          (else
+            (i32.const 7)
+          )
+        )
+        (i32.add)
+        (local.get $acc)
+      )
+      ;; 4. memory.grow inside OSR loop (caller verifies grown memory via MEM0 reload)
+      (func $grow_loop (param $n i32) (result i32)
+        (local $i i32)
+        (loop $lp
+          (if (i32.eq (local.get $i) (i32.sub (local.get $n) (i32.const 1)))
+            (then
+              (drop (memory.grow (i32.const 1)))
+              (i32.store (i32.const 65536) (i32.const 7777))
+            )
+          )
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+        )
+        (i32.load (i32.const 65536))
+      )
+      (func (export "caller_after_grow") (param $n i32) (result i32)
+        (drop (call $grow_loop (local.get $n)))
+        (i32.load (i32.const 65536))
+      )
+      ;; 5. Traps inside OSR loop: mode 1 = div0, mode 2 = oob load
+      (func (export "trap_in_osr") (param $n i32) (param $mode i32) (result i32)
+        (local $i i32) (local $s i32)
+        (loop $lp
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (if (i32.eq (local.get $i) (i32.sub (local.get $n) (i32.const 1)))
+            (then
+              (if (i32.eq (local.get $mode) (i32.const 1))
+                (then (local.set $s (i32.div_s (local.get $s) (i32.const 0))))
+              )
+              (if (i32.eq (local.get $mode) (i32.const 2))
+                (then (local.set $s (i32.load (i32.const 0x40000))))
+              )
+            )
+          )
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+        )
+        (local.get $s)
+      )
+    )"#;
+
+    let wasm = wat_bytes(wat);
+    let t1_ref = CompiledModule::from_bytes(&wasm).unwrap();
+
+    // Baseline pure-T1 reference (background_osr = false).
+    let mut ref_store = Store::new(InstanceConfig {
+        fuel_slice: 2_000,
+        background_osr: false,
+        ..InstanceConfig::default()
+    });
+    let ref_id = ref_store
+        .instantiate(Arc::clone(&t1_ref), &Imports::new())
+        .unwrap();
+
+    // OSR-enabled store with small slice/threshold so every loop triggers OSR
+    // mid-execution well within ~200k iterations.
+    let mut osr_store = Store::new(InstanceConfig {
+        fuel_slice: 2_000,
+        background_osr: true,
+        osr_fuel_threshold: 4_000,
+        ..InstanceConfig::default()
+    });
+    let osr_id = osr_store
+        .instantiate(Arc::clone(&t1_ref), &Imports::new())
+        .unwrap();
+
+    // 1. Five locals + exact fuel equality on pure leaf loop!
+    let fuel_ref_before = ref_store.fuel_consumed();
+    let expected_five = ref_store
+        .call(ref_id, "five_locals", &[Val::I64(4_000_000)])
+        .unwrap();
+    let fuel_ref_delta = ref_store.fuel_consumed() - fuel_ref_before;
+
+    // Fresh store for five_locals so `five_locals` itself hasn't been upgraded yet.
+    let mut single_osr = Store::new(InstanceConfig {
+        fuel_slice: 10_000,
+        background_osr: true,
+        osr_fuel_threshold: 20_000,
+        ..InstanceConfig::default()
+    });
+    let single_id = single_osr
+        .instantiate(Arc::clone(&t1_ref), &Imports::new())
+        .unwrap();
+    let fuel_osr_before = single_osr.fuel_consumed();
+    let actual_five = single_osr
+        .call(single_id, "five_locals", &[Val::I64(4_000_000)])
+        .unwrap();
+    let fuel_osr_delta = single_osr.fuel_consumed() - fuel_osr_before;
+    assert_eq!(actual_five, expected_five);
+    assert!(
+        single_osr.osr_entries() >= 1,
+        "expected five_locals to OSR mid-loop (osr_entries={})",
+        single_osr.osr_entries()
+    );
+    assert_eq!(
+        fuel_osr_delta, fuel_ref_delta,
+        "OSR must preserve exact per-iteration fuel accounting"
+    );
+
+    // 2. Nested loops + sibling call + f64
+    let expected_nested = ref_store
+        .call(ref_id, "nested_f64", &[Val::I32(10), Val::I32(400_000)])
+        .unwrap();
+    let actual_nested = osr_store
+        .call(osr_id, "nested_f64", &[Val::I32(10), Val::I32(400_000)])
+        .unwrap();
+    assert_eq!(actual_nested, expected_nested);
+    assert!(osr_store.osr_entries() >= 1, "expected nested_f64 OSR");
+
+    // 3. Loop inside if/else with live stack value + block param + multi-value return
+    let mut mv_osr = Store::new(InstanceConfig {
+        fuel_slice: 10_000,
+        background_osr: true,
+        osr_fuel_threshold: 20_000,
+        ..InstanceConfig::default()
+    });
+    let mv_id = mv_osr
+        .instantiate(Arc::clone(&t1_ref), &Imports::new())
+        .unwrap();
+    let expected_mv = ref_store
+        .call(ref_id, "if_stack_mv", &[Val::I32(4_000_000)])
+        .unwrap();
+    let actual_mv = mv_osr
+        .call(mv_id, "if_stack_mv", &[Val::I32(4_000_000)])
+        .unwrap();
+    assert_eq!(actual_mv, expected_mv);
+    assert!(mv_osr.osr_entries() >= 1, "expected if_stack_mv OSR");
+
+    // 4. memory.grow inside OSR loop visible to T1 caller
+    let mut grow_osr = Store::new(InstanceConfig {
+        fuel_slice: 10_000,
+        background_osr: true,
+        osr_fuel_threshold: 20_000,
+        ..InstanceConfig::default()
+    });
+    let grow_id = grow_osr
+        .instantiate(Arc::clone(&t1_ref), &Imports::new())
+        .unwrap();
+    let grow_res = grow_osr
+        .call(grow_id, "caller_after_grow", &[Val::I32(4_000_000)])
+        .unwrap();
+    assert_eq!(grow_res, vec![Val::I32(7777)]);
+    assert!(grow_osr.osr_entries() >= 1, "expected grow_loop OSR");
+
+    // 5a. IntegerDivideByZero (`ud2` / SIGILL) trap inside OSR code
+    let mut trap_osr = Store::new(InstanceConfig {
+        fuel_slice: 10_000,
+        background_osr: true,
+        osr_fuel_threshold: 20_000,
+        ..InstanceConfig::default()
+    });
+    let trap_id = trap_osr
+        .instantiate(Arc::clone(&t1_ref), &Imports::new())
+        .unwrap();
+    assert_eq!(
+        trap_osr.call(trap_id, "trap_in_osr", &[Val::I32(15_000_000), Val::I32(1)]),
+        Err(LinkError::Trap(Trap::IntegerDivideByZero))
+    );
+    assert!(trap_osr.osr_entries() >= 1, "expected trap_in_osr div0 OSR");
+
+    // 5b. MemoryOutOfBounds (SIGSEGV) trap inside OSR code
+    let mut oob_osr = Store::new(InstanceConfig {
+        fuel_slice: 10_000,
+        background_osr: true,
+        osr_fuel_threshold: 20_000,
+        ..InstanceConfig::default()
+    });
+    let oob_id = oob_osr
+        .instantiate(Arc::clone(&t1_ref), &Imports::new())
+        .unwrap();
+    assert_eq!(
+        oob_osr.call(oob_id, "trap_in_osr", &[Val::I32(15_000_000), Val::I32(2)]),
+        Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+    );
+    assert!(oob_osr.osr_entries() >= 1, "expected trap_in_osr oob OSR");
+
+    // 5c. OutOfFuel trap inside OSR code
+    let mut fuel_osr = Store::new(InstanceConfig {
+        fuel_budget: 10_000_000,
+        fuel_slice: 10_000,
+        background_osr: true,
+        osr_fuel_threshold: 20_000,
+        ..InstanceConfig::default()
+    });
+    let fuel_id = fuel_osr
+        .instantiate(Arc::clone(&t1_ref), &Imports::new())
+        .unwrap();
+    assert_eq!(
+        fuel_osr.call(fuel_id, "five_locals", &[Val::I64(20_000_000)]),
+        Err(LinkError::Trap(Trap::OutOfFuel))
+    );
+    assert_eq!(fuel_osr.fuel_remaining(), 0);
+    assert!(fuel_osr.osr_entries() >= 1, "expected fuel_osr OSR");
+}

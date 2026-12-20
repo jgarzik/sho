@@ -132,6 +132,57 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
     }
 }
 
+/// Called from cold out-of-line baseline T1 loop-header stubs when `r13`
+/// underflows.
+///
+/// Refills one fuel slice, drains any completed background Tier-2 modules, and
+/// checks whether a targeted Cranelift OSR entry for `(instance_id, site_id)`
+/// is ready. If ready, transfers execution into the OSR bridge (which runs the
+/// rest of the function to completion) and returns `did_osr = 1` with the
+/// primary return value in `val`.
+pub(crate) unsafe extern "C" fn rt_loop_fuel_check(
+    ctx: *mut VmCtx,
+    site_id: u32,
+    frame_rbp: u64,
+    live_r14: u64,
+    live_r15: u64,
+) -> LoopFuelReturn {
+    let (after, osr_call) = unsafe {
+        run_or_trap(ctx, || {
+            let grant = refill_fuel_slice(ctx)?;
+            let after = grant - 1;
+            let rt = (*ctx).store_rt;
+            (*rt).fuel_remaining = after;
+            if !(*rt).bg_ready_flag.is_null()
+                && (*(*rt).bg_ready_flag).load(Ordering::Acquire)
+                && let Some(drain) = (*rt).bg_drain_hook
+            {
+                drain(ctx);
+            }
+            let inst_idx = (*ctx).instance_id as usize;
+            let store = &mut *(*rt).store;
+            let call = store
+                .prepare_osr_transition(inst_idx, site_id, frame_rbp, live_r14, live_r15, grant);
+            Ok((after, call))
+        })
+    };
+    if let Some((bridge_fn, state_ptr)) = osr_call {
+        // SAFETY: Zero owned Rust values remain on this C stack frame; any trap
+        // inside `bridge_fn` unwinds cleanly to `enter_jit`. `state_ptr` points
+        // into `store.osr_state_buf`, consumed entirely in `osr_load_block`.
+        let ret0 = unsafe { bridge_fn(ctx, state_ptr) };
+        LoopFuelReturn {
+            val: ret0,
+            did_osr: 1,
+        }
+    } else {
+        LoopFuelReturn {
+            val: after,
+            did_osr: 0,
+        }
+    }
+}
+
 /// Dispatches an imported or indirectly called host function using stack-backed
 /// argument and result buffers on the common (`<= 8` args / `<= 8` results) path.
 ///

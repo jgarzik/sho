@@ -1174,9 +1174,18 @@ impl Store {
         vmctx.func_addrs = func_addrs.as_ptr();
         vmctx.import_targets = import_targets.as_ptr();
 
+        let t1_osr_module = if compiled.fuel_in_r13() && !compiled.osr_sites().is_empty() {
+            Some(Arc::clone(&compiled))
+        } else {
+            None
+        };
         self.instances.push(InstanceState {
             ctx: vmctx,
             compiled,
+            t1_osr_module,
+            t1_loop_fuel: 0,
+            osr_sites_state: HashMap::new(),
+            osr_module_upgrade_requested: false,
             memory_ids: memory_ids.into_boxed_slice(),
             memory_ptrs,
             table_ids: table_ids.into_boxed_slice(),

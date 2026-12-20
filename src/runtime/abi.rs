@@ -433,6 +433,19 @@ pub(crate) struct RuntimeHelpers {
     pub gc_array_init_data: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32, u32, u32),
     pub gc_array_init_elem: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32, u32, u32),
     pub gc_ref_test: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
+    pub loop_fuel_check: unsafe extern "C" fn(*mut VmCtx, u32, u64, u64, u64) -> LoopFuelReturn,
+}
+
+/// Two-register (`rax`, `rdx`) SysV return value from `rt_loop_fuel_check`.
+///
+/// When `did_osr == 0`, `val` holds the refilled `r13` fuel count and T1
+/// resumes the loop body. When `did_osr != 0`, Cranelift OSR executed the rest
+/// of the function to completion and `val` holds the primary return value.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoopFuelReturn {
+    pub val: u64,
+    pub did_osr: u64,
 }
 
 /// Process-global immutable runtime helper table shared by all instances.
@@ -504,6 +517,7 @@ pub(crate) static RUNTIME_HELPERS: RuntimeHelpers = RuntimeHelpers {
     gc_array_init_data: rt_gc_array_init_data,
     gc_array_init_elem: rt_gc_array_init_elem,
     gc_ref_test: rt_gc_ref_test,
+    loop_fuel_check: rt_loop_fuel_check,
 };
 
 /// Store-wide execution state shared by every [`VmCtx`] inside a [`Store`].
@@ -697,10 +711,98 @@ pub(super) fn next_store_id() -> u64 {
     id
 }
 
+pub(super) const MAX_STORE_INFLIGHT_OSR: usize = 4;
+pub(super) const DEFAULT_MAX_OSR_CODE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const OSR_CODE_PAGE_BYTES: usize = 4096;
+
+pub(super) enum OsrSiteState {
+    Compiling,
+    Ready(Arc<OsrEntry>),
+    Ineligible,
+}
+
+pub(super) enum OsrJobResult {
+    Osr {
+        inst_idx: usize,
+        func_idx: u32,
+        loop_pc: u32,
+        entry: Option<Arc<OsrEntry>>,
+        elapsed_ns: u64,
+        mapped_bytes: usize,
+    },
+    ModuleUpgrade {
+        inst_idx: usize,
+        module: Arc<CompiledModule>,
+        elapsed_ns: u64,
+        mapped_bytes: usize,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct OsrMailboxInner {
+    pub(super) ready: VecDeque<OsrJobResult>,
+    pub(super) in_flight: usize,
+}
+
+pub(super) struct OsrMailbox {
+    pub(super) has_ready: AtomicBool,
+    pub(super) cancelled: AtomicBool,
+    pub(super) inner: Mutex<OsrMailboxInner>,
+}
+
+impl OsrMailbox {
+    pub(super) fn new() -> Self {
+        Self {
+            has_ready: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            inner: Mutex::new(OsrMailboxInner::default()),
+        }
+    }
+
+    pub(super) fn try_reserve_slot(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.in_flight >= MAX_STORE_INFLIGHT_OSR {
+            return false;
+        }
+        g.in_flight += 1;
+        true
+    }
+
+    pub(super) fn push_result(&self, res: OsrJobResult, release_slot: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if release_slot {
+            g.in_flight = g.in_flight.saturating_sub(1);
+        }
+        if !self.cancelled.load(Ordering::Acquire) {
+            g.ready.push_back(res);
+            self.has_ready.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn cancel_slot(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.in_flight = g.in_flight.saturating_sub(1);
+    }
+
+    pub(super) fn take_ready(&self) -> Vec<OsrJobResult> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let drained: Vec<OsrJobResult> = g.ready.drain(..).collect();
+        self.has_ready.store(false, Ordering::Release);
+        drained
+    }
+}
+
 pub(super) struct InstanceState {
     /// Declared first so `ctx` drops before the backing slices it points to.
     pub(super) ctx: Box<VmCtx>,
     pub(super) compiled: Arc<CompiledModule>,
+    /// Preserved baseline T1 module when instantiated with `osr_sites`, kept
+    /// alive even after `upgrade_instance_code` replaces `compiled` so active
+    /// T1 frames can still look up their `OsrLoopSite` descriptors.
+    pub(super) t1_osr_module: Option<Arc<CompiledModule>>,
+    pub(super) t1_loop_fuel: u64,
+    pub(super) osr_sites_state: HashMap<(u32, u32), OsrSiteState>,
+    pub(super) osr_module_upgrade_requested: bool,
     pub(super) memory_ids: Box<[u32]>,
     /// Backing storage pointed to by `ctx.memories` (kept alive for `ctx`).
     #[allow(dead_code)]

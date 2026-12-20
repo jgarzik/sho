@@ -354,6 +354,7 @@ pub(crate) fn decode_cached_pic(
         catch_clauses: Vec::new(),
         stack_maps: Vec::new(),
         stack_map_offsets: Vec::new(),
+        osr_sites: Vec::new(),
     })
 }
 
@@ -426,6 +427,7 @@ mod tests {
             catch_clauses: Vec::new(),
             stack_maps: Vec::new(),
             stack_map_offsets: Vec::new(),
+            osr_sites: Vec::new(),
         };
         let encoded = encode_cached_pic(&key, &pic).expect("encode");
         let decoded = decode_cached_pic(&encoded, &key, 2, 1, 1024).expect("decode");

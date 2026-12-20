@@ -639,6 +639,7 @@ impl Kernel {
         instance.set_stack_bounds(stack.bounds());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
         instance.set_bg_drain_hook(bg_ready_ptr, Some(kernel_bg_drain_hook));
+        instance.set_max_osr_code_bytes(spec.max_dynamic_code_bytes);
         instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
         let trap_frame_ptr = instance.trap_frame_ptr();
 
@@ -838,7 +839,8 @@ pub(super) fn finish_domain(
     lock_unpoisoned(&exec.caps).close_all();
     let logs = std::mem::take(&mut lock_unpoisoned(&exec.logs).entries);
     let fuel_consumed = exec.instance.fuel_consumed();
-    let stats = lock_unpoisoned(&exec.dynamic_code).snapshot_stats(fuel_consumed);
+    let osr_entries = exec.instance.osr_entries();
+    let stats = lock_unpoisoned(&exec.dynamic_code).snapshot_stats(fuel_consumed, osr_entries);
     let outcome = DomainOutcome {
         result,
         logs,

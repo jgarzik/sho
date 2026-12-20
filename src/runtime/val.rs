@@ -661,6 +661,12 @@ pub struct InstanceConfig {
     pub fuel_budget: u64,
     /// Fuel per preemption slice.
     pub fuel_slice: u64,
+    /// Enable automatic background Cranelift OSR on hot baseline T1 loops
+    /// (`false` by default for raw `Store::new`, enabled by default on `DomainSpec`).
+    pub background_osr: bool,
+    /// Slice-size-invariant cumulative T1 loop fuel units before enqueueing a
+    /// background OSR entry compile (default: [`DEFAULT_FUEL_SLICE`]).
+    pub osr_fuel_threshold: u64,
 }
 
 impl Default for InstanceConfig {
@@ -674,6 +680,8 @@ impl Default for InstanceConfig {
             stack_bytes: DEFAULT_FIBER_STACK_BYTES,
             fuel_budget: u64::MAX,
             fuel_slice: DEFAULT_FUEL_SLICE,
+            background_osr: false,
+            osr_fuel_threshold: DEFAULT_FUEL_SLICE,
         }
     }
 }

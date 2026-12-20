@@ -3743,6 +3743,48 @@ fn dynamic_module_async_background_tier_up_and_safepoint_install() {
 }
 
 #[test]
+fn kernel_domain_hot_loop_osr_and_opt_out() {
+    let kernel = Kernel::new(1);
+    let wat = r#"
+    (module
+      (func (export "run") (param $n i64) (result i64)
+        (local $i i64) (local $s i64)
+        (loop $lp
+          (local.set $s (i64.add (local.get $s) (local.get $i)))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br_if $lp (i64.lt_u (local.get $i) (local.get $n)))
+        )
+        (local.get $s)
+      )
+    )"#;
+    let t1 = CompiledModule::from_bytes(&wat_bytes(wat)).unwrap();
+    let n = 12_000_000i64;
+    let expected = n * (n - 1) / 2;
+
+    // Default DomainSpec has background_osr enabled.
+    let mut spec_on = DomainSpec::new(Arc::clone(&t1), "run");
+    spec_on.args = vec![Val::I64(n)];
+    spec_on.config.fuel_slice = 50_000;
+    spec_on.config.osr_fuel_threshold = 50_000;
+    let out_on = kernel.spawn(spec_on).unwrap().join();
+    assert_eq!(out_on.result, Ok(vec![Val::I64(expected)]));
+    assert!(
+        out_on.stats.osr_entries >= 1,
+        "expected OSR entry on hot kernel domain loop, got {}",
+        out_on.stats.osr_entries
+    );
+
+    // Explicit opt-out disables OSR cleanly.
+    let mut spec_off = DomainSpec::new(t1, "run").with_background_osr(false);
+    spec_off.args = vec![Val::I64(n)];
+    spec_off.config.fuel_slice = 50_000;
+    spec_off.config.osr_fuel_threshold = 50_000;
+    let out_off = kernel.spawn(spec_off).unwrap().join();
+    assert_eq!(out_off.result, Ok(vec![Val::I64(expected)]));
+    assert_eq!(out_off.stats.osr_entries, 0);
+}
+
+#[test]
 fn wasm_ctl_load_precompiled_returns_metadata_and_instantiates_linked_to_caller() {
     let kernel = Kernel::new(1);
     let child_wat = r#"

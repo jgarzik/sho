@@ -526,11 +526,15 @@ pub struct DomainSpec {
 
 impl DomainSpec {
     pub fn new(module: Arc<CompiledModule>, entry_export: impl Into<String>) -> Self {
+        let config = InstanceConfig {
+            background_osr: true,
+            ..InstanceConfig::default()
+        };
         Self {
             module,
             entry_export: entry_export.into(),
             args: Vec::new(),
-            config: InstanceConfig::default(),
+            config,
             extra_imports: Imports::new(),
             linked_modules: Vec::new(),
             precompiled_modules: Vec::new(),
@@ -553,6 +557,13 @@ impl DomainSpec {
     /// Cranelift Tier-2 compilations inside this domain.
     pub fn with_code_cache(mut self, cache: Arc<dyn crate::cache::CodeCache>) -> Self {
         self.code_cache = Some(cache);
+        self
+    }
+
+    /// Enables or disables automatic background Cranelift OSR on hot baseline
+    /// T1 loops inside this domain (enabled by default).
+    pub fn with_background_osr(mut self, enabled: bool) -> Self {
+        self.config.background_osr = enabled;
         self
     }
 
@@ -826,7 +837,7 @@ impl DomainDynamicCodeState {
         }
     }
 
-    pub(super) fn snapshot_stats(&self, fuel_consumed: u64) -> DomainStats {
+    pub(super) fn snapshot_stats(&self, fuel_consumed: u64, osr_entries: u64) -> DomainStats {
         DomainStats {
             fuel_consumed,
             dynamic_compiles: self.compile_count,
@@ -838,7 +849,7 @@ impl DomainDynamicCodeState {
             dynamic_instantiate_ns: self.instantiate_ns,
             dynamic_unload_ns: self.unload_ns,
             dynamic_bg_compiles: self.bg_compiles,
-            osr_entries: 0,
+            osr_entries,
         }
     }
 }
