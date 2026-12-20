@@ -365,9 +365,10 @@ Workspace layout avoids hyper-splitting while isolating guest components:
     inline `PropSlots` with heap spillover, O(1) hashed hidden-class shapes
     and dictionary-mode (`DictProps`) fallback for large or mutated objects,
     dense unboxed `i32`/`f64` array storage, a single-threaded small-object
-    slab allocator (`SmallSlabAlloc`) on `wasm32`, a fixed linear-memory
-    shadow root stack managed via RAII `ShadowScope` / `GcInhibitGuard`, and
-    an iterative mark-sweep GC with ephemeron `WeakMap`/`WeakSet` collection,
+    slab allocator (`SmallSlabAlloc`) with an O(1) scoped 512 KiB compiler
+    scratch bump arena on `wasm32`, a fixed linear-memory shadow root stack
+    managed via RAII `ShadowScope` / `GcInhibitGuard`, and an iterative
+    mark-sweep GC with ephemeron `WeakMap`/`WeakSet` collection,
     `WeakRef`/`FinalizationRegistry`, and byte-budget triggers.
   - **Host extension interface (`wasm/js/src/ext.rs`) and opt-in Node host
     (`wasm/js/src/node/`):** exposes domain-agnostic opaque host objects
@@ -380,7 +381,10 @@ Workspace layout avoids hyper-splitting while isolating guest components:
     loaders, unified `sho.ring_enter` event loop, and lazily compiled `node:*`
     Tier 1/2 modules while remaining completely inactive for pure ECMA-262
     embedders.
-  - **Compilation and async runtime:** compiles scripts, ES modules (live
+  - **Compilation and async runtime:** parses cold non-IIFE block functions in
+    larger scripts via single-parser `PreParser` mode (retaining zero cold AST
+    nodes and delazifying on first invocation via `FLAG_LAZY` with sibling
+    caching and transitive GC liveness) and compiles scripts, ES modules (live
     bindings, cycles, dynamic `import()`), direct `eval`, ES6
     `NamedEvaluation`, pooled state-machine generators, and `async`/`await` +
     async iteration into dynamic WebAssembly modules over `sho.ring_enter`

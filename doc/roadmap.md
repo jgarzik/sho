@@ -11,12 +11,6 @@ TurboFan. Every optimization follows an A/B loop measured with
 [benchmark.md](benchmark.md) and keeps correctness, strict W^X, and SFI
 isolation intact:
 
-- **Lazy per-function compilation:** Parse cold function bodies to source
-  ranges and emit stubs that compile AST -> WASM -> x86-64 on first invocation,
-  avoiding upfront codegen for large modules with unused functions.
-- **Compiler scratch arena allocator:** Use a dedicated bump/arena allocator
-  for short-lived AST, IR, and Wasm-emit scratch allocations in
-  `shomado_js.wasm` (complementing `SmallSlabAlloc`).
 - **Background/OSR tier-up:** Compile hot dynamic modules on a worker thread
   or at hot loop back-edges so single-call long loops promote mid-loop without
   blocking execution.

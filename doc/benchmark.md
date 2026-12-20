@@ -144,6 +144,18 @@ warmed steady-state timings excluding process startup, `shojs` release vs
 | `macro_sieve_50k` | 4.31 ms | 4.26x | 0.49 ms | 0.48x | 6,086 B |
 | **Geomean (excl. startup)** | — | **2.92x** | — | **0.18x** | — |
 
+### Large cold bundle (`large_cold_bundle_300fn`)
+
+Captured at `sho` commit `70ae0c7` on the same host (`290 KiB`, 300 outer +
+300 inner functions, 10% invoked, `node v26.15.0`) exercising `PreParser` lazy
+per-function compilation and the O(1) scoped compiler scratch arena:
+
+| Mode | `shojs` | `node` | `node / sho` | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| Cold CLI | 35.96 ms | 17.61 ms | 0.49x | RSS `40.3 MiB` vs Node `45.6 MiB` |
+| Warm eval | 25.95 ms | 0.13 ms | 0.005x | `36.5 ms` total JIT across 3 runs |
+| Steady hot | 0.0445 ms | 0.0127 ms | 0.29x | Inner helpers co-compiled |
+
 ### Layer-A raw WASM
 
 | Kernel | `sho` ms | V8 ms | `v8 / sho` | Dyn x64 |
