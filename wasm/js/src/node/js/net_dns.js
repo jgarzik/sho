@@ -238,7 +238,11 @@
           }
           if (this._timeoutMs > 0) this._resetTimeout();
           this.bytesRead += status;
-          this.push(data);
+          if (this._flowing && !this._paused && !this._encoding && (this._buf === null || this._bufHead >= this._buf.length)) {
+            this._emit1('data', data);
+          } else {
+            this.push(data);
+          }
           if (!this._closed && !this.destroyed && !this._ended) {
             this._startRecv();
           }

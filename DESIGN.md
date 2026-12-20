@@ -239,7 +239,7 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
 - **Sole persistent guest ABI (`sho.ring_enter`).** Guests invoke one import,
   `sho.ring_enter(sq_ptr, sq_len, cq_ptr, cq_cap, min_complete) -> i32`,
   submitting 32-byte `GuestSqe`s and reaping 16-byte `GuestCqe`s (`OP_LOG`,
-  `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_TIMEOUT`, `OP_CANCEL`,
+  `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_IPC_CALL`, `OP_TIMEOUT`, `OP_CANCEL`,
   `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
   `OP_CLOCK_NOW`, `OP_MODULE_CALL`, `OP_WASM_CTL`, `OP_RANDOM_BYTES`,
   `OP_IO_CLOSE`, `OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`).
@@ -252,6 +252,11 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   linear memory pinned via `Arc<MmapRegion>` until the final CQE (with
   per-domain in-flight byte quotas `MAX_DOMAIN_INFLIGHT_IO_BYTES` and raw
   pointer host access avoiding whole-memory `&mut [u8]` aliasing).
+  `OP_IPC_CALL` invokes a registered synchronous [`ServiceHandler`] capability
+  inline on the calling worker directly from borrowed guest request memory
+  (zero OS thread hop, preserving the exact serialized boundary for future
+  cross-process brokers) and stashes oversized replies atomically for
+  `IPC_CALL_DRAIN_REPLY` on `RING_EBUFFER_TOO_SMALL` (`-5`).
   `OP_IPC_RECV` keeps oversized messages queued atomically, returning
   `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required byte length in
   `GuestCqe.aux`; OS syscall failures map to `RING_*` / `RING_EIO` (`-10`)
@@ -261,7 +266,9 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, `READ`, `WRITE`, `STATX`,
   `READDIR`, `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `FSYNC`, `CLOSE`),
   TCP/UDP/Unix sockets (`SOCKET`, `BIND`, `LISTEN`, single-shot and
-  `IORING_ACCEPT_MULTISHOT` `ACCEPT`, `CONNECT`, `SEND`/`SENDMSG`,
+  `IORING_ACCEPT_MULTISHOT` `ACCEPT`, `CONNECT`, `SEND`/`SENDMSG` with a
+  non-blocking `MSG_DONTWAIT | MSG_NOSIGNAL` fast path and optional
+  `NET_SEND_NONBLOCK` when no async send is pending on the socket,
   `RECV`/`RECVMSG`, `SHUTDOWN`, `SOCKOPT`), and async `pidfd` child waits
   (`POLL_ADD`) execute on each worker's single-issuer `io_uring` ring, with
   solo-worker direct `io_uring_enter(to_submit, 1, GETEVENTS)` avoiding fiber
@@ -327,17 +334,18 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   HMAC-SHA256 authenticated disk cache (`shojs/src/code_cache.rs`, using
   `dir_fd` `*at` syscalls and disabled automatically when sandbox FS grants
   overlap the cache directory), runs a pure-Rust `HostServiceBroker`
-  (`shojs/src/service/`) with an in-repo `rustls` `CryptoProvider`
-  (`shojs/src/tls_provider.rs`) over bounded IPC for TLS 1.2/1.3, RustCrypto,
-  `flate2`, OS metadata, and `node:worker_threads` SMP domains, launches all
-  script/module/REPL/worker domains through a unified RAII `NodeDomain`
-  (`shojs/src/runner.rs`), and maps `--deny-*`/`--allow-*`/`--env-file`/
-  `--fuel`/`--no-code-cache`/`--code-cache-dir`/`--no-osr` flags onto
-  `shoken`'s default-deny `CapTable` and domain config (`shojs/src/sandbox.rs`). Supports CommonJS
-  (`require`, `package.json` `exports`/`imports`/`main`/`type`,
-  `node_modules`), ESM (`node:*`, `.json`, `.wasm`, CJS interop),
-  `-r`/`--require`, `--conditions`, shebangs, raw `.wasm`, and an interactive
-  REPL (including `worker_threads`).
+  (`shojs/src/service/`) inline via `OP_IPC_CALL` with an in-repo `rustls`
+  `CryptoProvider` (`shojs/src/tls_provider.rs`), cached `ClientConfig`/
+  `ServerConfig` TLS 1.3 session resumption, RustCrypto, `flate2`, OS metadata,
+  and `node:worker_threads` SMP domains, launches all script/module/REPL/worker
+  domains through a unified RAII `NodeDomain` (`shojs/src/runner.rs`), and maps
+  `--deny-*`/`--allow-*`/`--env-file`/`--fuel`/`--no-code-cache`/
+  `--code-cache-dir`/`--no-osr` flags onto `shoken`'s default-deny `CapTable`
+  and domain config (`shojs/src/sandbox.rs`). Supports CommonJS (`require`,
+  `package.json` `exports`/`imports`/`main`/`type`, `node_modules`), ESM
+  (`node:*`, `.json`, `.wasm`, CJS interop), `-r`/`--require`, `--conditions`,
+  shebangs, raw `.wasm`, HTTP/HTTPS keep-alive connection pooling, and an
+  interactive REPL (including `worker_threads`).
 - `wasm/unicode`: standalone `wasm32-unknown-unknown` zero-dependency
   pure-Rust Unicode 17.0.0 property and simple case-folding component exposing
   Core 1.0 scalar `u_*` exports covering all ECMA-262 binary code-point

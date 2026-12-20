@@ -399,11 +399,13 @@ mod tests {
 
     #[test]
     fn host_service_broker_zlib_crypto_and_os_round_trip() {
-        let kernel = Kernel::new(1);
-        let (req_tx, req_rx) = kernel.create_channel(8, 1024 * 1024);
-        let (rep_tx, rep_rx) = kernel.create_channel(8, 1024 * 1024);
-        let broker = HostServiceBroker::new(Instant::now(), SandboxPolicy::default(), None, None);
-        let th = std::thread::spawn(move || broker.run_loop(req_rx, rep_tx));
+        let mut broker =
+            HostServiceBroker::new(Instant::now(), SandboxPolicy::default(), None, None);
+        let call = |b: &mut HostServiceBroker, req: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            b.dispatch_into(req, &mut out);
+            out
+        };
 
         // 1. Gzip + gunzip round-trip via pure-Rust flate2.
         let mut gz_req = Vec::new();
@@ -411,8 +413,7 @@ mod tests {
         gz_req.push(0); // gzip
         gz_req.push(6); // level
         gz_req.extend_from_slice(b"hello pure-rust zlib in shojs!");
-        req_tx.send_blocking(gz_req).unwrap();
-        let gz_rep = rep_rx.recv_blocking().unwrap();
+        let gz_rep = call(&mut broker, &gz_req);
         assert_eq!(gz_rep[0], 0);
         let compressed = &gz_rep[1..];
 
@@ -421,8 +422,7 @@ mod tests {
         ungz_req.push(1); // gunzip
         ungz_req.push(0);
         ungz_req.extend_from_slice(compressed);
-        req_tx.send_blocking(ungz_req).unwrap();
-        let ungz_rep = rep_rx.recv_blocking().unwrap();
+        let ungz_rep = call(&mut broker, &ungz_req);
         assert_eq!(ungz_rep[0], 0);
         assert_eq!(&ungz_rep[1..], b"hello pure-rust zlib in shojs!");
 
@@ -432,42 +432,27 @@ mod tests {
         h_req.push(6);
         h_req.extend_from_slice(b"sha256");
         h_req.extend_from_slice(b"abc");
-        req_tx.send_blocking(h_req).unwrap();
-        let h_rep = rep_rx.recv_blocking().unwrap();
+        let h_rep = call(&mut broker, &h_req);
         assert_eq!(h_rep[0], 0);
         assert_eq!(h_rep[1..].len(), 32);
         assert_eq!(h_rep[1], 0xba);
         assert_eq!(h_rep[2], 0x78);
 
         // 3. OS info (unrestricted + `--allow-env`-gated broker check).
-        req_tx
-            .send_blocking(service::SVC_OS_INFO.to_le_bytes().to_vec())
-            .unwrap();
-        let os_rep = rep_rx.recv_blocking().unwrap();
+        let os_rep = call(&mut broker, &service::SVC_OS_INFO.to_le_bytes());
         assert_eq!(os_rep[0], 0);
         assert!(os_rep.len() > 60);
 
-        drop(req_tx);
-        th.join().unwrap();
-
-        let (req_tx2, req_rx2) = kernel.create_channel(4, 64 * 1024);
-        let (rep_tx2, rep_rx2) = kernel.create_channel(4, 64 * 1024);
         let restricted = SandboxPolicy {
             allow_env: vec!["ONLY_ALLOWED".to_owned()],
             ..SandboxPolicy::default()
         };
-        let broker2 = HostServiceBroker::new(Instant::now(), restricted, None, None);
-        let th2 = std::thread::spawn(move || broker2.run_loop(req_rx2, rep_tx2));
-        req_tx2
-            .send_blocking(service::SVC_OS_INFO.to_le_bytes().to_vec())
-            .unwrap();
-        let os_rep2 = rep_rx2.recv_blocking().unwrap();
+        let mut broker2 = HostServiceBroker::new(Instant::now(), restricted, None, None);
+        let os_rep2 = call(&mut broker2, &service::SVC_OS_INFO.to_le_bytes());
         assert_eq!(os_rep2[0], 0);
         let os_json = std::str::from_utf8(&os_rep2[1..]).unwrap();
         assert!(os_json.contains("\"homedir\":\"\""), "got: {os_json}");
         assert!(os_json.contains("\"tmpdir\":\"/tmp\""), "got: {os_json}");
-        drop(req_tx2);
-        th2.join().unwrap();
     }
 
     #[test]
@@ -665,7 +650,6 @@ mod tests {
 
     #[test]
     fn broker_hardens_zlib_eviction_chdir_oracle_and_tls_limits() {
-        let kernel = Kernel::new(1);
         let base = std::env::temp_dir().join(format!("shojs_broker_audit_{}", std::process::id()));
         let allowed = base.join("allowed");
         let secret_file = base.join("secret.txt");
@@ -675,28 +659,28 @@ mod tests {
         std::fs::write(&secret_file, "topsecret").unwrap();
         std::os::unix::fs::symlink(&secret_file, &escape_link).unwrap();
 
-        let (req_tx, req_rx) = kernel.create_channel(8, 16 * 1024 * 1024);
-        let (rep_tx, rep_rx) = kernel.create_channel(8, 16 * 1024 * 1024);
         let policy = SandboxPolicy {
             allow_read: vec![std::fs::canonicalize(&allowed).unwrap()],
             ..SandboxPolicy::default()
         };
-        let broker = HostServiceBroker::new(Instant::now(), policy, None, None);
-        let th = std::thread::spawn(move || broker.run_loop(req_rx, rep_tx));
+        let mut broker = HostServiceBroker::new(Instant::now(), policy, None, None);
+        let call = |b: &mut HostServiceBroker, req: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            b.dispatch_into(req, &mut out);
+            out
+        };
 
         // 1. Relative chdir/realpath paths are rejected cleanly.
         let mut rel_chdir = service::SVC_CHDIR.to_le_bytes().to_vec();
         rel_chdir.extend_from_slice(b"relative/path");
-        req_tx.send_blocking(rel_chdir).unwrap();
-        let rep = rep_rx.recv_blocking().unwrap();
+        let rep = call(&mut broker, &rel_chdir);
         assert_eq!(rep[0], 1);
         assert!(String::from_utf8_lossy(&rep[1..]).contains("EINVAL"));
 
         // 2. Symlink to a file outside `--allow-read` returns EPERM (not ENOTDIR oracle).
         let mut esc_chdir = service::SVC_CHDIR.to_le_bytes().to_vec();
         esc_chdir.extend_from_slice(escape_link.to_string_lossy().as_bytes());
-        req_tx.send_blocking(esc_chdir).unwrap();
-        let rep = rep_rx.recv_blocking().unwrap();
+        let rep = call(&mut broker, &esc_chdir);
         assert_eq!(rep[0], 1);
         let msg = String::from_utf8_lossy(&rep[1..]);
         assert!(msg.contains("EPERM"), "expected EPERM, got: {msg}");
@@ -704,8 +688,7 @@ mod tests {
         // 3. Streaming zlib error evicts the poisoned session immediately.
         let mut open_req = service::SVC_ZLIB_OPEN.to_le_bytes().to_vec();
         open_req.extend_from_slice(&[1u8, 0u8]); // gunzip stream
-        req_tx.send_blocking(open_req).unwrap();
-        let open_rep = rep_rx.recv_blocking().unwrap();
+        let open_rep = call(&mut broker, &open_req);
         assert_eq!(open_rep[0], 0);
         let zid = u32::from_le_bytes(open_rep[1..5].try_into().unwrap());
 
@@ -713,13 +696,11 @@ mod tests {
         bad_feed.extend_from_slice(&zid.to_le_bytes());
         bad_feed.push(0); // finish = false
         bad_feed.extend_from_slice(b"not-valid-gzip-bytes");
-        req_tx.send_blocking(bad_feed.clone()).unwrap();
-        let feed_rep = rep_rx.recv_blocking().unwrap();
+        let feed_rep = call(&mut broker, &bad_feed);
         assert_eq!(feed_rep[0], 1);
 
         // Feeding the evicted session again reports unknown session.
-        req_tx.send_blocking(bad_feed).unwrap();
-        let feed_rep2 = rep_rx.recv_blocking().unwrap();
+        let feed_rep2 = call(&mut broker, &bad_feed);
         assert_eq!(feed_rep2[0], 1);
         assert!(
             String::from_utf8_lossy(&feed_rep2[1..]).contains("unknown zlib session"),
@@ -734,8 +715,7 @@ mod tests {
         tls_new.extend_from_slice(b"localhost");
         tls_new.extend_from_slice(&(0u32).to_le_bytes()); // ca_pem
         tls_new.extend_from_slice(&(0u16).to_le_bytes()); // alpn
-        req_tx.send_blocking(tls_new).unwrap();
-        let tls_rep = rep_rx.recv_blocking().unwrap();
+        let tls_rep = call(&mut broker, &tls_new);
         assert_eq!(tls_rep[0], 0);
         let tid = u32::from_le_bytes(tls_rep[1..5].try_into().unwrap());
 
@@ -746,8 +726,7 @@ mod tests {
         tls_feed.extend_from_slice(&(oversized.len() as u32).to_le_bytes());
         tls_feed.extend_from_slice(&oversized);
         tls_feed.extend_from_slice(&0u32.to_le_bytes());
-        req_tx.send_blocking(tls_feed).unwrap();
-        let feed_res = rep_rx.recv_blocking().unwrap();
+        let feed_res = call(&mut broker, &tls_feed);
         assert_eq!(feed_res[0], 1);
         assert!(
             String::from_utf8_lossy(&feed_res[1..]).contains("exceeds 4 MiB"),
@@ -755,8 +734,6 @@ mod tests {
             String::from_utf8_lossy(&feed_res[1..])
         );
 
-        drop(req_tx);
-        th.join().unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

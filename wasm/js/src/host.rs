@@ -45,6 +45,9 @@ pub const OP_PROC_INFO: u16 = 33;
 pub const OP_PROC_SPAWN: u16 = 34;
 pub const OP_PROC_WAIT: u16 = 35;
 pub const OP_PROC_KILL: u16 = 36;
+pub const OP_IPC_CALL: u16 = 37;
+
+pub const IPC_CALL_DRAIN_REPLY: u16 = 1 << 0;
 
 pub const RING_OK: i32 = 0;
 pub const RING_MORE: i32 = 1;
@@ -82,6 +85,7 @@ pub const NET_SOCK_STREAM: u16 = 1 << 8;
 pub const NET_SOCK_DGRAM: u16 = 2 << 8;
 pub const NET_ACCEPT_MULTISHOT: u16 = 1 << 0;
 pub const NET_MSG_ADDR: u16 = 1 << 0;
+pub const NET_SEND_NONBLOCK: u16 = 1 << 1;
 pub const NET_SHUT_RD: u16 = 0;
 pub const NET_SHUT_WR: u16 = 1;
 pub const NET_SHUT_RDWR: u16 = 2;
@@ -401,6 +405,64 @@ pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_ipc_send(_handle: i32, _data: &[u8]) -> i32 {
     -1
+}
+
+/// Executes a synchronous request-reply `OP_IPC_CALL` on a host service
+/// capability `handle`, transparently growing `resp` and issuing
+/// `IPC_CALL_DRAIN_REPLY` on `RING_EBUFFER_TOO_SMALL` (`-5`).
+#[cfg(target_arch = "wasm32")]
+pub fn host_ipc_call(handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32 {
+    const MAX_SVC_GROW_BYTES: usize = 16 * 1024 * 1024;
+    if resp.len() < 64 * 1024 {
+        resp.resize(64 * 1024, 0);
+    }
+    let arg = ((resp.len() as u64) << 32) | (resp.as_mut_ptr() as u32 as u64);
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_IPC_CALL,
+        flags: 0,
+        handle,
+        ptr: req.as_ptr() as u32,
+        len: req.len() as u32,
+        arg,
+        user_data: 0,
+    });
+    if cqe.status == RING_EBUFFER_TOO_SMALL {
+        let needed = cqe.aux as usize;
+        if needed == 0 || needed > MAX_SVC_GROW_BYTES {
+            // Explicitly discard the oversized buffered reply (`resp_cap == 0`)
+            // so the service endpoint never remains wedged.
+            let _ = ring_submit_one(GuestSqe {
+                opcode: OP_IPC_CALL,
+                flags: IPC_CALL_DRAIN_REPLY,
+                handle,
+                ptr: 0,
+                len: 0,
+                arg: 0,
+                user_data: 0,
+            });
+            return RING_EBUFFER_TOO_SMALL;
+        }
+        if resp.len() < needed {
+            resp.resize(needed, 0);
+        }
+        let drain_arg = ((resp.len() as u64) << 32) | (resp.as_mut_ptr() as u32 as u64);
+        return ring_submit_one(GuestSqe {
+            opcode: OP_IPC_CALL,
+            flags: IPC_CALL_DRAIN_REPLY,
+            handle,
+            ptr: 0,
+            len: 0,
+            arg: drain_arg,
+            user_data: 0,
+        })
+        .status;
+    }
+    cqe.status
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_ipc_call(_handle: u32, _req: &[u8], _resp: &mut Vec<u8>) -> i32 {
+    RING_ECLOSED
 }
 
 /// Receives one complete IPC message into `buf`, transparently growing `buf`

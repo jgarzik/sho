@@ -493,6 +493,7 @@ pub(super) fn handle_guest_net_send(
 ) -> Result<Option<GuestCqe>, Trap> {
     let handle = CapHandle::from_raw(sqe.handle);
     let with_addr = (sqe.flags & NET_MSG_ADDR) != 0;
+    let nonblock_only = (sqe.flags & NET_SEND_NONBLOCK) != 0;
     if !with_addr {
         let (fd, _, _, _) = match lock_unpoisoned(caps).get_socket(handle, Rights::NET_SEND) {
             Ok(v) => v,
@@ -512,6 +513,56 @@ pub(super) fn handle_guest_net_send(
                 aux: 0,
             }));
         }
+        let raw_fd = fd.as_raw_fd();
+
+        // Fast path: when no earlier async send is pending on this socket, try
+        // a direct non-blocking `send(MSG_DONTWAIT | MSG_NOSIGNAL)` straight
+        // from guest memory before allocating `io_uring` state.
+        let mut fuel_charged = false;
+        if !lock_unpoisoned(ring_state).has_pending_net_send(handle) {
+            if !validate_guest_range(caller, sqe.ptr, len) {
+                return Ok(Some(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                }));
+            }
+            // Charge fuel BEFORE transmitting bytes on the wire so an
+            // out-of-fuel domain traps without performing network side effects.
+            caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+            fuel_charged = true;
+            let Ok(ptr) = caller.guest_ptr(sqe.ptr, len) else {
+                return Ok(Some(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                }));
+            };
+            // SAFETY: `ptr` points to `[sqe.ptr, sqe.ptr + len)` in committed
+            // linear memory and the guest fiber is paused inside `ring_enter`.
+            let n = unsafe {
+                libc::send(
+                    raw_fd,
+                    ptr.cast::<libc::c_void>(),
+                    len,
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n >= 0 {
+                return Ok(Some(GuestCqe::new(sqe.user_data, n as i32, 0)));
+            }
+            let errno = crate::io::last_errno();
+            if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::EINTR {
+                if nonblock_only {
+                    return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EAGAIN)));
+                }
+            } else {
+                return Ok(Some(os_errno_to_cqe(sqe.user_data, errno)));
+            }
+        } else if nonblock_only {
+            return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EAGAIN)));
+        }
+
         let Some((mem_pin, guest_ptr)) = caller.pin_guest_range(sqe.ptr, len) else {
             return Ok(Some(GuestCqe {
                 user_data: sqe.user_data,
@@ -526,8 +577,9 @@ pub(super) fn handle_guest_net_send(
                 aux: 0,
             }));
         };
-        caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
-        let raw_fd = fd.as_raw_fd();
+        if !fuel_charged {
+            caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+        }
         let resources = IoOpResources::Send {
             _fd: fd,
             _mem: mem_pin,

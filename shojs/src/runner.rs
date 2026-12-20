@@ -21,7 +21,7 @@ use crate::cli::{
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 use crate::service::{
     ActiveWorkerLease, EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, HostServiceBroker,
-    WorkerSpawnCtx,
+    SharedServiceBroker, WorkerSpawnCtx,
 };
 
 /// Shared execution options for CLI script, module, WASM, and REPL entrypoints.
@@ -129,7 +129,6 @@ struct NodeDomainConfig<'a> {
     in_slots: usize,
     in_max_msg: usize,
     out_slots: usize,
-    svc_thread_name: String,
     log_sink: Arc<dyn Fn(&str) + Send + Sync>,
     unlimited_logs: bool,
     conditions: Vec<String>,
@@ -146,19 +145,18 @@ enum BootOutcome {
 }
 
 /// RAII wrapper around a running Node-compatible `shomado_js` guest domain and
-/// its paired [`HostServiceBroker`] thread.
+/// its paired inline [`SharedServiceBroker`].
 ///
 /// Dropping a `NodeDomain` without calling [`Self::finish`] (or
 /// [`Self::into_parts`]) closes its input channel, cancels and joins the guest
-/// domain (bounded), and joins the host service thread when the domain exits so
-/// early-return error paths never leak background threads or live domains.
+/// domain (bounded), and shuts down the host service broker on the host thread
+/// so early-return error paths never leak child workers or live domains.
 struct NodeDomain {
     in_tx: Option<ChannelEndpoint>,
     out_rx: Option<ChannelEndpoint>,
     domain: Option<DomainHandle>,
-    svc_thread: Option<JoinHandle<()>>,
-    h_svc_req: u32,
-    h_svc_rep: u32,
+    broker: Option<SharedServiceBroker>,
+    h_svc: u32,
     h_evt_rx: u32,
     h_parent_rx: u32,
     h_parent_tx: u32,
@@ -179,8 +177,6 @@ impl NodeDomain {
     fn spawn(cfg: NodeDomainConfig<'_>) -> Result<Self, CliError> {
         let (in_tx, in_rx) = cfg.kernel.create_channel(cfg.in_slots, cfg.in_max_msg);
         let (out_tx, out_rx) = cfg.kernel.create_channel(cfg.out_slots, 4 * 1024 * 1024);
-        let (svc_req_tx, svc_req_rx) = cfg.kernel.create_channel(16, 16 * 1024 * 1024);
-        let (svc_rep_tx, svc_rep_rx) = cfg.kernel.create_channel(16, 16 * 1024 * 1024);
         let (evt_tx, evt_rx) = cfg.kernel.create_channel(64, 16 * 1024 * 1024);
 
         let mut caps = CapTable::new();
@@ -197,12 +193,6 @@ impl NodeDomain {
             .map_err(|e| CliError::Runtime(e.to_string()))?;
         let h_out = caps
             .insert(out_tx)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
-        let h_svc_req = caps
-            .insert(svc_req_tx)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
-        let h_svc_rep = caps
-            .insert(svc_rep_rx)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
         let h_evt_rx = caps
             .insert(evt_rx)
@@ -232,16 +222,15 @@ impl NodeDomain {
             code_cache: cfg.code_cache.clone(),
             no_osr: cfg.no_osr,
         };
-        let broker = HostServiceBroker::new(
+        let broker = SharedServiceBroker::new(HostServiceBroker::new(
             Instant::now(),
             cfg.policy.clone(),
             Some(spawn_ctx),
             Some(evt_tx),
-        );
-        let svc_thread = std::thread::Builder::new()
-            .name(cfg.svc_thread_name)
-            .spawn(move || broker.run_loop(svc_req_rx, svc_rep_tx))
-            .map_err(|e| CliError::Runtime(format!("failed to spawn host service thread: {e}")))?;
+        ));
+        let h_svc = caps
+            .insert_service(broker.clone(), 16 * 1024 * 1024, 16 * 1024 * 1024)
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
 
         let mut spec = DomainSpec::new(cfg.modules.js, "eval_ipc")
             .with_linked_module("unicode", cfg.modules.unicode)
@@ -274,9 +263,7 @@ impl NodeDomain {
         let domain = match cfg.kernel.spawn(spec) {
             Ok(h) => h,
             Err(e) => {
-                // `spec` (and its `caps` holding `svc_req_tx`) has already been dropped,
-                // so `svc_thread` will wake and exit immediately.
-                let _ = svc_thread.join();
+                broker.shutdown();
                 return Err(CliError::Runtime(e.to_string()));
             }
         };
@@ -285,9 +272,8 @@ impl NodeDomain {
             in_tx: Some(in_tx),
             out_rx: Some(out_rx),
             domain: Some(domain),
-            svc_thread: Some(svc_thread),
-            h_svc_req: h_svc_req.raw(),
-            h_svc_rep: h_svc_rep.raw(),
+            broker: Some(broker),
+            h_svc: h_svc.raw(),
             h_evt_rx: h_evt_rx.raw(),
             h_parent_rx,
             h_parent_tx,
@@ -297,8 +283,7 @@ impl NodeDomain {
 
     fn boot_envelope(&self, params: &BootParams<'_>) -> Vec<u8> {
         format_node_boot_envelope(
-            self.h_svc_req,
-            self.h_svc_rep,
+            self.h_svc,
             self.h_evt_rx,
             self.h_parent_rx,
             self.h_parent_tx,
@@ -354,12 +339,12 @@ impl NodeDomain {
     }
 
     /// Gracefully shuts down the domain by closing its input channel, joining
-    /// the domain to completion, and joining the host service thread.
+    /// the domain to completion, and shutting down the host service broker.
     fn finish(mut self) -> (DomainOutcome, ChannelEndpoint) {
         self.in_tx.take();
         let outcome = self.domain.take().expect("domain present").join();
-        if let Some(th) = self.svc_thread.take() {
-            let _ = th.join();
+        if let Some(broker) = self.broker.take() {
+            broker.shutdown();
         }
         let out_rx = self.out_rx.take().expect("out_rx present");
         (outcome, out_rx)
@@ -383,13 +368,13 @@ impl NodeDomain {
         ChannelEndpoint,
         ChannelEndpoint,
         DomainHandle,
-        JoinHandle<()>,
+        SharedServiceBroker,
     ) {
         let in_tx = self.in_tx.take().expect("in_tx present");
         let out_rx = self.out_rx.take().expect("out_rx present");
         let domain = self.domain.take().expect("domain present");
-        let svc_thread = self.svc_thread.take().expect("svc_thread present");
-        (in_tx, out_rx, domain, svc_thread)
+        let broker = self.broker.take().expect("broker present");
+        (in_tx, out_rx, domain, broker)
     }
 }
 
@@ -403,12 +388,10 @@ impl Drop for NodeDomain {
             }
             None => true,
         };
-        // Only join `svc_thread` if the guest domain exited cleanly (so its
-        // `svc_req_tx` dropped and `run_loop` is guaranteed to unblock).
-        if let Some(th) = self.svc_thread.take()
+        if let Some(broker) = self.broker.take()
             && exited
         {
-            let _ = th.join();
+            broker.shutdown();
         }
     }
 }
@@ -418,8 +401,7 @@ fn sanitize_boot_line_value(raw: &str) -> String {
 }
 
 fn format_node_boot_envelope(
-    svc_req: u32,
-    svc_rep: u32,
+    svc_call: u32,
     evt_rx: u32,
     parent_rx: u32,
     parent_tx: u32,
@@ -427,8 +409,7 @@ fn format_node_boot_envelope(
     params: &BootParams<'_>,
 ) -> Vec<u8> {
     let mut s = String::from("\0NODE_HOST\n");
-    s.push_str(&format!("svc_req={svc_req}\n"));
-    s.push_str(&format!("svc_rep={svc_rep}\n"));
+    s.push_str(&format!("svc_call={svc_call}\n"));
     s.push_str(&format!("evt_rx={evt_rx}\n"));
     s.push_str(&format!("parent_rx={parent_rx}\n"));
     s.push_str(&format!("parent_tx={parent_tx}\n"));
@@ -487,15 +468,15 @@ impl Drop for WorkerDriverGuard {
 /// `fwd_thread` or `driver_thread` never leaks a live domain or helper thread.
 struct WorkerSpawnGuard {
     domain: Option<DomainHandle>,
-    svc_thread: Option<JoinHandle<()>>,
+    broker: Option<SharedServiceBroker>,
     fwd_thread: Option<JoinHandle<()>>,
 }
 
 impl WorkerSpawnGuard {
-    fn disarm(mut self) -> (DomainHandle, JoinHandle<()>, JoinHandle<()>) {
+    fn disarm(mut self) -> (DomainHandle, SharedServiceBroker, JoinHandle<()>) {
         (
             self.domain.take().expect("domain present"),
-            self.svc_thread.take().expect("svc_thread present"),
+            self.broker.take().expect("broker present"),
             self.fwd_thread.take().expect("fwd_thread present"),
         )
     }
@@ -511,8 +492,8 @@ impl Drop for WorkerSpawnGuard {
             None => true,
         };
         if exited {
-            if let Some(th) = self.svc_thread.take() {
-                let _ = th.join();
+            if let Some(broker) = self.broker.take() {
+                broker.shutdown();
             }
             if let Some(th) = self.fwd_thread.take() {
                 let _ = th.join();
@@ -643,7 +624,6 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         in_slots: 8,
         in_max_msg: 16 * 1024 * 1024,
         out_slots: 8,
-        svc_thread_name: format!("shojs-worker-svc-{worker_id}"),
         log_sink: default_log_sink(),
         unlimited_logs: false,
         conditions: ctx.conditions.clone(),
@@ -670,10 +650,10 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         mode,
         print_result: false,
     });
-    let (in_tx, out_rx, domain_handle, svc_thread) = node_domain.into_parts();
+    let (in_tx, out_rx, domain_handle, broker) = node_domain.into_parts();
     let mut setup_guard = WorkerSpawnGuard {
         domain: Some(domain_handle),
-        svc_thread: Some(svc_thread),
+        broker: Some(broker),
         fwd_thread: None,
     };
 
@@ -697,9 +677,9 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
     let finished = Arc::new(AtomicBool::new(false));
     let finished_bg = Arc::clone(&finished);
     let worker_entry_spec = entry_path;
-    // Hand off `(svc_thread, fwd_thread)` via a 1-slot channel only AFTER
-    // `driver_thread` spawns so `setup_guard` still owns & joins them on error.
-    let (handoff_tx, handoff_rx) = mpsc::sync_channel::<(JoinHandle<()>, JoinHandle<()>)>(1);
+    // Hand off `(broker, fwd_thread)` via a 1-slot channel only AFTER
+    // `driver_thread` spawns so `setup_guard` still owns & cleans them on error.
+    let (handoff_tx, handoff_rx) = mpsc::sync_channel::<(SharedServiceBroker, JoinHandle<()>)>(1);
 
     let driver_thread = std::thread::Builder::new()
         .name(format!("shojs-worker-run-{worker_id}"))
@@ -716,12 +696,13 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
                 worker_entry_spec.as_deref(),
                 script_body,
             );
-            // Wait for the guest's `from_worker_tx` and `svc_req_tx` to close
-            // as the domain exits, ensuring every queued `EVT_WORKER_MSG` is
-            // delivered to `parent_evt_tx` strictly before `EVT_WORKER_ERR`/`EXIT`.
-            if let Ok((svc_th, fwd_th)) = handoff_rx.recv() {
-                let _ = svc_th.join();
+            // Wait for the guest's `from_worker_tx` to close as the domain
+            // exits, ensuring every queued `EVT_WORKER_MSG` is delivered to
+            // `parent_evt_tx` strictly before `EVT_WORKER_ERR`/`EXIT`, then
+            // shut down any nested child workers owned by `broker`.
+            if let Ok((worker_broker, fwd_th)) = handoff_rx.recv() {
                 let _ = fwd_th.join();
+                worker_broker.shutdown();
             }
             if let Some(err_msg) = err_opt {
                 send_worker_err(&parent_evt_tx, worker_id, &err_msg);
@@ -730,8 +711,8 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         })
         .map_err(|e| format!("failed to spawn worker driver: {e}"))?;
 
-    let (domain, svc_th, fwd_th) = setup_guard.disarm();
-    let _ = handoff_tx.send((svc_th, fwd_th));
+    let (domain, worker_broker, fwd_th) = setup_guard.disarm();
+    let _ = handoff_tx.send((worker_broker, fwd_th));
 
     Ok(WorkerLaunchHandles {
         domain,
@@ -889,7 +870,6 @@ pub(crate) fn run_js_script(
         in_slots: 8,
         in_max_msg: script.len().max(128 * 1024),
         out_slots: 8,
-        svc_thread_name: "shojs-host-svc".to_owned(),
         log_sink: default_log_sink(),
         unlimited_logs: false,
         conditions: opts.conditions.to_vec(),
@@ -1288,7 +1268,6 @@ pub(crate) fn run_js_module(
         in_slots: bundle.len() + 8,
         in_max_msg: max_msg,
         out_slots: bundle.len() + 8,
-        svc_thread_name: "shojs-host-svc".to_owned(),
         log_sink: default_log_sink(),
         unlimited_logs: false,
         conditions: opts.conditions.to_vec(),
@@ -1388,7 +1367,6 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         in_slots: 8,
         in_max_msg: 256 * 1024,
         out_slots: 8,
-        svc_thread_name: "shojs-repl-svc".to_owned(),
         log_sink,
         unlimited_logs: true,
         conditions: opts.conditions.to_vec(),

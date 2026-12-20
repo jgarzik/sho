@@ -166,37 +166,77 @@
     }
     addListener(type, listener) {
       if (typeof listener !== 'function') throw new TypeError('The "listener" argument must be of type Function');
-      if (!this._events) this._events = Object.create(null);
-      if (this._events.newListener) this.emit('newListener', type, listener.listener || listener);
-      const list = this._events[type];
-      if (!list) this._events[type] = [listener];
-      else list.push(listener);
+      let ev = this._events;
+      if (!ev) {
+        ev = Object.create(null);
+        this._events = ev;
+      } else if (ev.newListener) {
+        this.emit('newListener', type, listener.listener || listener);
+        ev = this._events;
+        if (!ev) {
+          ev = Object.create(null);
+          this._events = ev;
+        }
+      }
+      const existing = ev[type];
+      if (existing === undefined) {
+        ev[type] = listener;
+      } else if (typeof existing === 'function') {
+        ev[type] = [existing, listener];
+      } else {
+        existing.push(listener);
+      }
       return this;
     }
     prependListener(type, listener) {
       if (typeof listener !== 'function') throw new TypeError('The "listener" argument must be of type Function');
-      if (!this._events) this._events = Object.create(null);
-      if (this._events.newListener) this.emit('newListener', type, listener.listener || listener);
-      const list = this._events[type];
-      if (!list) this._events[type] = [listener];
-      else list.unshift(listener);
+      let ev = this._events;
+      if (!ev) {
+        ev = Object.create(null);
+        this._events = ev;
+      } else if (ev.newListener) {
+        this.emit('newListener', type, listener.listener || listener);
+        ev = this._events;
+        if (!ev) {
+          ev = Object.create(null);
+          this._events = ev;
+        }
+      }
+      const existing = ev[type];
+      if (existing === undefined) {
+        ev[type] = listener;
+      } else if (typeof existing === 'function') {
+        ev[type] = [listener, existing];
+      } else {
+        existing.unshift(listener);
+      }
       return this;
     }
     once(type, listener) {
       if (typeof listener !== 'function') throw new TypeError('The "listener" argument must be of type Function');
-      const wrapped = (...args) => {
-        this.removeListener(type, wrapped);
-        return listener.apply(this, args);
-      };
+      const self = this;
+      function wrapped(a, b) {
+        self.removeListener(type, wrapped);
+        const n = arguments.length;
+        if (n === 0) return listener.call(self);
+        if (n === 1) return listener.call(self, a);
+        if (n === 2) return listener.call(self, a, b);
+        return listener.apply(self, arguments);
+      }
       wrapped.listener = listener;
       return this.on(type, wrapped);
     }
     prependOnceListener(type, listener) {
       if (typeof listener !== 'function') throw new TypeError('The "listener" argument must be of type Function');
-      const wrapped = (...args) => {
-        this.removeListener(type, wrapped);
-        return listener.apply(this, args);
-      };
+      const self = this;
+      function wrapped(a, b) {
+        self.removeListener(type, wrapped);
+        const n = arguments.length;
+        if (n === 0) return listener.call(self);
+        if (n === 1) return listener.call(self, a);
+        if (n === 2) return listener.call(self, a, b);
+        return listener.apply(self, arguments);
+      }
       wrapped.listener = listener;
       return this.prependListener(type, wrapped);
     }
@@ -204,13 +244,23 @@
       return this.removeListener(type, listener);
     }
     removeListener(type, listener) {
-      if (!this._events || !this._events[type]) return this;
-      const list = this._events[type];
-      for (let i = list.length - 1; i >= 0; i--) {
-        if (list[i] === listener || list[i].listener === listener) {
-          list.splice(i, 1);
-          if (list.length === 0) delete this._events[type];
-          if (this._events.removeListener) this.emit('removeListener', type, listener);
+      const ev = this._events;
+      if (!ev) return this;
+      const entry = ev[type];
+      if (entry === undefined) return this;
+      if (typeof entry === 'function') {
+        if (entry === listener || entry.listener === listener) {
+          delete ev[type];
+          if (ev.removeListener) this.emit('removeListener', type, listener);
+        }
+        return this;
+      }
+      for (let i = entry.length - 1; i >= 0; i--) {
+        if (entry[i] === listener || entry[i].listener === listener) {
+          entry.splice(i, 1);
+          if (entry.length === 0) delete ev[type];
+          else if (entry.length === 1) ev[type] = entry[0];
+          if (ev.removeListener) this.emit('removeListener', type, listener);
           break;
         }
       }
@@ -226,16 +276,21 @@
       return this;
     }
     listeners(type) {
-      if (!this._events || !this._events[type]) return [];
-      return this._events[type].map((fn) => fn.listener || fn);
+      const entry = this._events && this._events[type];
+      if (!entry) return [];
+      if (typeof entry === 'function') return [entry.listener || entry];
+      return entry.map((fn) => fn.listener || fn);
     }
     rawListeners(type) {
-      if (!this._events || !this._events[type]) return [];
-      return this._events[type].slice();
+      const entry = this._events && this._events[type];
+      if (!entry) return [];
+      if (typeof entry === 'function') return [entry];
+      return entry.slice();
     }
     listenerCount(type) {
-      if (!this._events || !this._events[type]) return 0;
-      return this._events[type].length;
+      const entry = this._events && this._events[type];
+      if (!entry) return 0;
+      return typeof entry === 'function' ? 1 : entry.length;
     }
     eventNames() {
       if (!this._events) return [];
@@ -243,8 +298,8 @@
     }
     emit(type, ...args) {
       const ev = this._events;
-      const list = ev && ev[type];
-      if (!list || list.length === 0) {
+      const entry = ev && ev[type];
+      if (!entry) {
         if (type === 'error') {
           const err = args[0];
           if (err instanceof Error) throw err;
@@ -252,11 +307,11 @@
         }
         return false;
       }
-      if (list.length === 1) {
-        list[0].apply(this, args);
+      if (typeof entry === 'function') {
+        entry.apply(this, args);
         return true;
       }
-      const copy = list.slice();
+      const copy = entry.slice();
       for (let i = 0; i < copy.length; i++) {
         copy[i].apply(this, args);
       }
@@ -264,52 +319,52 @@
     }
     _emit0(type) {
       const ev = this._events;
-      const list = ev && ev[type];
-      if (!list || list.length === 0) {
+      const entry = ev && ev[type];
+      if (!entry) {
         if (type === 'error') throw new Error('Unhandled error.');
         return false;
       }
-      if (list.length === 1) {
-        list[0].call(this);
+      if (typeof entry === 'function') {
+        entry.call(this);
         return true;
       }
-      const copy = list.slice();
+      const copy = entry.slice();
       for (let i = 0; i < copy.length; i++) copy[i].call(this);
       return true;
     }
     _emit1(type, a1) {
       const ev = this._events;
-      const list = ev && ev[type];
-      if (!list || list.length === 0) {
+      const entry = ev && ev[type];
+      if (!entry) {
         if (type === 'error') {
           if (a1 instanceof Error) throw a1;
           throw new Error(`Unhandled error.${a1 !== undefined ? ` (${String(a1)})` : ''}`);
         }
         return false;
       }
-      if (list.length === 1) {
-        list[0].call(this, a1);
+      if (typeof entry === 'function') {
+        entry.call(this, a1);
         return true;
       }
-      const copy = list.slice();
+      const copy = entry.slice();
       for (let i = 0; i < copy.length; i++) copy[i].call(this, a1);
       return true;
     }
     _emit2(type, a1, a2) {
       const ev = this._events;
-      const list = ev && ev[type];
-      if (!list || list.length === 0) {
+      const entry = ev && ev[type];
+      if (!entry) {
         if (type === 'error') {
           if (a1 instanceof Error) throw a1;
           throw new Error(`Unhandled error.${a1 !== undefined ? ` (${String(a1)})` : ''}`);
         }
         return false;
       }
-      if (list.length === 1) {
-        list[0].call(this, a1, a2);
+      if (typeof entry === 'function') {
+        entry.call(this, a1, a2);
         return true;
       }
-      const copy = list.slice();
+      const copy = entry.slice();
       for (let i = 0; i < copy.length; i++) copy[i].call(this, a1, a2);
       return true;
     }

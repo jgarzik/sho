@@ -14,9 +14,9 @@ use crate::runtime::Runtime;
 use crate::value::{JsResult, JsThrow, JsValue};
 
 use super::{
-    arg_bool, arg_f64, arg_str, arg_u32, cqe_err, extract_bytes, on_async_accept_cb,
-    on_async_dns_cb, on_async_read_cb, on_async_status_cb, set_prop, throw_msg_error,
-    throw_sys_error,
+    arg_bool, arg_f64, arg_str, arg_u32, borrow_js_bytes, cqe_err, extract_bytes, js_buf_slice,
+    on_async_accept_cb, on_async_dns_cb, on_async_read_cb, on_async_status_cb, set_prop,
+    throw_msg_error, throw_sys_error,
 };
 
 // ---------------------------------------------------------------------------
@@ -390,7 +390,18 @@ pub(super) fn b_net_send(
     _: bool,
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
-    let buf = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let buf_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let buf = if let Some((bref, base, base_end)) = borrow_js_bytes(rt, buf_val) {
+        let needed = base_end - base;
+        let mut pooled = rt
+            .node
+            .as_mut()
+            .map_or_else(|| Vec::with_capacity(needed), |n| n.take_send_buf(needed));
+        pooled.extend_from_slice(js_buf_slice(rt, bref, base, base_end));
+        pooled
+    } else {
+        extract_bytes(rt, buf_val)?
+    };
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let ptr = buf.as_ptr() as u32;
     let len = buf.len().min(MAX_IO_CHUNK_BYTES) as u32;

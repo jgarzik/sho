@@ -34,6 +34,9 @@ pub(super) enum PendingGuestSqe {
         /// CQE is reaped so the guest cannot reuse the buffer while the kernel
         /// is still reading/writing it.
         uses_guest_dma: bool,
+        /// True for `Send` / `SendMsg` ops so synchronous non-blocking sends
+        /// never overtake an in-flight `io_uring` send on the same socket.
+        is_net_send: bool,
     },
     BlockingIo {
         user_data: u64,
@@ -117,6 +120,45 @@ pub(super) struct DomainRingState {
     pub(super) completed_io: VecDeque<CompletedIo>,
     pub(super) inflight_io_bytes: Arc<AtomicUsize>,
     pub(super) blocking_in_flight: Arc<AtomicUsize>,
+    pub(super) inflight_net_sends: usize,
+}
+
+impl DomainRingState {
+    #[inline]
+    pub(super) fn has_pending_net_send(&self, handle: CapHandle) -> bool {
+        self.inflight_net_sends > 0
+            && self.pending.iter().any(|op| {
+                matches!(
+                    op,
+                    PendingGuestSqe::AsyncIo {
+                        target_handle: Some(h),
+                        is_net_send: true,
+                        ..
+                    } if *h == handle
+                )
+            })
+    }
+
+    pub(super) fn remove_pending_io(&mut self, io_id: u64) -> bool {
+        if let Some(pos) = self
+            .pending
+            .iter()
+            .position(|p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id))
+        {
+            if matches!(
+                self.pending.swap_remove(pos),
+                PendingGuestSqe::AsyncIo {
+                    is_net_send: true,
+                    ..
+                }
+            ) {
+                self.inflight_net_sends = self.inflight_net_sends.saturating_sub(1);
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl DomainRingState {
@@ -197,6 +239,7 @@ impl DomainRingState {
                 }
             }
         }
+        self.inflight_net_sends = 0;
         self.ready_cqes.clear();
         self.completed_io.clear();
     }
@@ -458,10 +501,7 @@ impl WorkerIoCtx {
                 // CQE has been reaped so the guest buffer is safe to reuse.
                 let delivered = {
                     let mut rs = lock_unpoisoned(&entry.ring_state);
-                    if let Some(pos) = rs.pending.iter().position(
-                        |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
-                    ) {
-                        rs.pending.swap_remove(pos);
+                    if rs.remove_pending_io(io_id) {
                         rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe::err(
                             entry.user_data,
                             RING_ECANCELED,
@@ -489,10 +529,7 @@ impl WorkerIoCtx {
             let mut rs = lock_unpoisoned(&entry.ring_state);
             if entry.cancelled.load(Ordering::SeqCst) {
                 let delivered = if uses_guest_dma {
-                    if let Some(pos) = rs.pending.iter().position(
-                        |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
-                    ) {
-                        rs.pending.swap_remove(pos);
+                    if rs.remove_pending_io(io_id) {
                         rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe::err(
                             entry.user_data,
                             RING_ECANCELED,
@@ -506,11 +543,7 @@ impl WorkerIoCtx {
                 };
                 (true, delivered)
             } else {
-                if let Some(pos) = rs.pending.iter().position(
-                    |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
-                ) {
-                    rs.pending.swap_remove(pos);
-                }
+                rs.remove_pending_io(io_id);
                 rs.completed_io.push_back(completed);
                 (false, true)
             }
@@ -1061,6 +1094,10 @@ where
         let io_id = ctx.shared.alloc_io_id();
         let cancelled = Arc::new(AtomicBool::new(false));
         let uses_guest_dma = resources.uses_guest_dma();
+        let is_net_send = matches!(
+            resources,
+            IoOpResources::Send { .. } | IoOpResources::SendMsg { .. }
+        );
         let entry = InFlightIo {
             domain_slot: Arc::downgrade(&ctx.slot),
             ring_state: Arc::clone(ring_state),
@@ -1089,16 +1126,19 @@ where
             let _ = io_ctx.in_flight.remove(&io_id);
             return Err(GuestCqe::err(user_data, RING_ELIMIT));
         }
-        lock_unpoisoned(ring_state)
-            .pending
-            .push(PendingGuestSqe::AsyncIo {
-                user_data,
-                io_id,
-                owner_worker: worker_id,
-                target_handle,
-                cancelled,
-                uses_guest_dma,
-            });
+        let mut rs = lock_unpoisoned(ring_state);
+        if is_net_send {
+            rs.inflight_net_sends += 1;
+        }
+        rs.pending.push(PendingGuestSqe::AsyncIo {
+            user_data,
+            io_id,
+            owner_worker: worker_id,
+            target_handle,
+            cancelled,
+            uses_guest_dma,
+            is_net_send,
+        });
         Ok(())
     })
 }

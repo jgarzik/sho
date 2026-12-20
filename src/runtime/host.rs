@@ -105,9 +105,9 @@ impl<'a> HostCaller<'a> {
         }
     }
 
-    /// Reads a UTF-8 slice from linear memory `0` over `[ptr, ptr + len)`
-    /// without forming a whole-memory slice borrow.
-    pub fn read_str(&self, ptr: u32, len: u32) -> Result<&str, GuestMemoryError> {
+    /// Validates `[ptr, ptr + len)` in linear memory `0` and returns a raw
+    /// pointer to the start of the range without creating a `&[u8]` borrow.
+    pub(crate) fn guest_ptr(&self, ptr: u32, len: usize) -> Result<*const u8, GuestMemoryError> {
         let inst_id = self.caller_inst_id.ok_or(GuestMemoryError::MissingMemory)?;
         let addr = *self
             .store
@@ -117,20 +117,51 @@ impl<'a> HostCaller<'a> {
             .ok_or(GuestMemoryError::MissingMemory)? as usize;
         let mem = &self.store.memories[addr].mem;
         let start = ptr as usize;
-        let byte_len = len as usize;
         let end = start
-            .checked_add(byte_len)
+            .checked_add(len)
             .ok_or(GuestMemoryError::PointerOverflow)?;
         if end > mem.byte_len() {
             return Err(GuestMemoryError::OutOfBounds);
         }
-        let bytes = if byte_len == 0 {
-            &[][..]
+        if len == 0 {
+            Ok(std::ptr::NonNull::<u8>::dangling().as_ptr())
+        } else {
+            // SAFETY: `[start, end)` lies strictly within committed linear memory.
+            Ok(unsafe { mem.base_ptr().add(start) })
+        }
+    }
+
+    /// Borrows a byte slice from linear memory `0` over `[ptr, ptr + len)`
+    /// without allocating or forming a whole-memory slice borrow.
+    pub(crate) fn read_slice(&self, ptr: u32, len: usize) -> Result<&[u8], GuestMemoryError> {
+        let inst_id = self.caller_inst_id.ok_or(GuestMemoryError::MissingMemory)?;
+        let addr = *self
+            .store
+            .instances
+            .get(inst_id)
+            .and_then(|i| i.memory_ids.first())
+            .ok_or(GuestMemoryError::MissingMemory)? as usize;
+        let mem = &self.store.memories[addr].mem;
+        let start = ptr as usize;
+        let end = start
+            .checked_add(len)
+            .ok_or(GuestMemoryError::PointerOverflow)?;
+        if end > mem.byte_len() {
+            return Err(GuestMemoryError::OutOfBounds);
+        }
+        if len == 0 {
+            Ok(&[])
         } else {
             // SAFETY: `[start, end)` lies strictly inside committed readable linear
             // memory; narrowing to `[start, end)` avoids aliasing disjoint DMA pages.
-            unsafe { std::slice::from_raw_parts(mem.base_ptr().add(start), byte_len) }
-        };
+            Ok(unsafe { std::slice::from_raw_parts(mem.base_ptr().add(start), len) })
+        }
+    }
+
+    /// Reads a UTF-8 slice from linear memory `0` over `[ptr, ptr + len)`
+    /// without forming a whole-memory slice borrow.
+    pub fn read_str(&self, ptr: u32, len: u32) -> Result<&str, GuestMemoryError> {
+        let bytes = self.read_slice(ptr, len as usize)?;
         std::str::from_utf8(bytes).map_err(|_| GuestMemoryError::InvalidUtf8)
     }
 

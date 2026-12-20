@@ -172,10 +172,16 @@ fn validate_header_value_val(rt: &mut Runtime, name: &str, val: JsValue) -> JsRe
     Ok(())
 }
 
-/// Allocates a JS string from raw HTTP Latin-1 bytes without intermediate `String`
-/// heap allocation on the ASCII fast path.
+/// Allocates a JS string from raw HTTP Latin-1 bytes, reusing cached common
+/// HTTP string atoms when matched and avoiding intermediate `String` allocation
+/// on the ASCII fast path.
 #[inline]
 fn alloc_latin1_js_string(rt: &mut Runtime, bytes: &[u8]) -> JsValue {
+    if let Some(atoms) = rt.node.as_ref().and_then(|n| n.http_atoms.as_ref())
+        && let Some(cached) = atoms.lookup_str(bytes)
+    {
+        return cached;
+    }
     if bytes.is_ascii() {
         // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
         let s = unsafe { std::str::from_utf8_unchecked(bytes) };
@@ -186,9 +192,14 @@ fn alloc_latin1_js_string(rt: &mut Runtime, bytes: &[u8]) -> JsValue {
 }
 
 /// Interns an ASCII HTTP header name in lowercase without heap-allocating a `String`
-/// for names up to 64 bytes.
+/// for names up to 64 bytes (using cached common header `SymId`s first).
 #[inline]
 fn intern_lowercase_header(rt: &mut Runtime, key_b: &[u8]) -> crate::value::SymId {
+    if let Some(atoms) = rt.node.as_ref().and_then(|n| n.http_atoms.as_ref())
+        && let Some(sym) = atoms.lookup_header_sym(key_b)
+    {
+        return sym;
+    }
     let mut stack = [0u8; 64];
     if key_b.len() <= stack.len() {
         for (dst, &src) in stack[..key_b.len()].iter_mut().zip(key_b) {
@@ -204,6 +215,189 @@ fn intern_lowercase_header(rt: &mut Runtime, key_b: &[u8]) -> crate::value::SymI
             .collect();
         rt.interner.intern(&owned)
     }
+}
+
+fn ensure_http_atoms(rt: &mut Runtime) {
+    if rt.node.as_ref().is_some_and(|n| n.http_atoms.is_none()) {
+        let cache = Box::new(crate::node::HttpAtomCache::init(rt));
+        if let Some(node) = rt.node.as_mut() {
+            node.http_atoms = Some(cache);
+        }
+    }
+}
+
+/// Fast-path header object validator and flattener for `writeHead(code, obj)`
+/// and `new ClientRequest({ headers: obj })`.
+///
+/// For plain ordinary objects without index properties or accessors, validates
+/// every own enumerable header name and value in one Rust pass (zero
+/// `Object.keys()` Array, zero JS `toLowerCase()`, zero per-header tuple
+/// arrays) and returns a flat Array `[k0, v0, k1, v1, ..., flags]` where:
+/// - bit 0 (1): `content-length` present
+/// - bit 1 (2): `transfer-encoding` present
+/// - bit 2 (4): `transfer-encoding` ends with `chunked`
+/// - bit 3 (8): `connection` present
+/// - bit 4 (16): `connection` contains `close`
+/// - bit 5 (32): `host` present
+///
+/// Returns `null` for non-ordinary/Proxy/accessor/indexed objects so JS falls
+/// back cleanly to the general `Object.keys` + `setHeader` loop.
+pub(super) fn b_http_collect_headers(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let hdrs_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(obj_ref) = hdrs_val.as_object_ref() else {
+        return Ok(JsValue::NULL);
+    };
+    ensure_http_atoms(rt);
+
+    // Collect `(key_sym, val)` pairs from ordinary objects with no accessors/indices.
+    let mut raw_entries: Vec<(crate::value::SymId, JsValue)> = Vec::new();
+    let fast_ok = {
+        let obj = rt.heap.get_object(obj_ref);
+        if !matches!(obj.kind, ObjectKind::Ordinary) || obj.has_index_props {
+            false
+        } else {
+            let mut ok = true;
+            obj.for_each_own_prop(&rt.shapes, |p| {
+                if !ok || !p.attrs.enumerable() || p.key.is_symbol() {
+                    return;
+                }
+                if p.attrs.is_accessor() {
+                    ok = false;
+                    return;
+                }
+                if let Some(&val) = obj.slots.get(p.slot as usize)
+                    && !val.is_empty()
+                {
+                    raw_entries.push((p.key, val));
+                }
+            });
+            ok
+        }
+    };
+    if !fast_ok {
+        return Ok(JsValue::NULL);
+    }
+
+    // Validate names/values, deduplicate case-insensitively (last write wins),
+    // and compute header flags in one pass.
+    let mut flags: i32 = 0;
+    let mut dedup: Vec<(crate::value::SymId, JsValue)> = Vec::with_capacity(raw_entries.len());
+    for (key_sym, val) in raw_entries {
+        let Some(key_str) = rt.interner.try_get(key_sym) else {
+            return Ok(JsValue::NULL);
+        };
+        let kb = key_str.as_bytes();
+        if kb.is_empty() || !kb.iter().copied().all(is_tchar) {
+            let msg = format!("Invalid HTTP header name: {key_str}");
+            rt.throw_type_error(&msg);
+            return Err(JsThrow);
+        }
+        // Validate value (fast path for ASCII string / number / bool; bail to JS
+        // fallback for exotic objects/arrays so `toString()` / array handling stays unified).
+        let val_ascii_owned: Option<Vec<u8>> = if val.is_number() || val.is_bool() {
+            None
+        } else if let Some(vref) = val.as_string_ref() {
+            let Some(va) = rt.heap.get_string(vref).as_ascii_str() else {
+                return Ok(JsValue::NULL);
+            };
+            if va.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                let msg = format!("Invalid characters in HTTP header \"{key_str}\"");
+                rt.throw_type_error(&msg);
+                return Err(JsThrow);
+            }
+            if kb.eq_ignore_ascii_case(b"connection")
+                || kb.eq_ignore_ascii_case(b"transfer-encoding")
+            {
+                Some(va.as_bytes().to_vec())
+            } else {
+                None
+            }
+        } else {
+            return Ok(JsValue::NULL);
+        };
+
+        if kb.eq_ignore_ascii_case(b"content-length") {
+            flags |= 1;
+        } else if kb.eq_ignore_ascii_case(b"transfer-encoding") {
+            flags |= 2;
+            flags &= !4;
+            if let Some(ref vb) = val_ascii_owned {
+                let last_tok = vb
+                    .split(|&b| b == b',')
+                    .map(trim_ows)
+                    .rfind(|s| !s.is_empty());
+                if last_tok.is_some_and(|t| t.eq_ignore_ascii_case(b"chunked")) {
+                    flags |= 4;
+                }
+            }
+        } else if kb.eq_ignore_ascii_case(b"connection") {
+            flags |= 8;
+            flags &= !16;
+            if let Some(ref vb) = val_ascii_owned
+                && has_conn_token_bytes(vb, b"close")
+            {
+                flags |= 16;
+            }
+        } else if kb.eq_ignore_ascii_case(b"host") {
+            flags |= 32;
+        }
+
+        if let Some(pos) = dedup.iter().position(|&(prev_sym, _)| {
+            rt.interner
+                .try_get(prev_sym)
+                .is_some_and(|ps| ps.as_bytes().eq_ignore_ascii_case(kb))
+        }) {
+            dedup[pos] = (key_sym, val);
+        } else {
+            dedup.push((key_sym, val));
+        }
+    }
+
+    let mut rt = rt.shadow_scope();
+    let arr_val = rt.alloc_boxed_array_with_capacity(dedup.len() * 2 + 1);
+    rt.root(arr_val)?;
+    let arr_ref = arr_val.as_object_ref().expect("array");
+    for (key_sym, val) in dedup {
+        let cached_ks = rt.interner.try_get(key_sym).and_then(|s| {
+            rt.node
+                .as_ref()
+                .and_then(|n| n.http_atoms.as_ref())
+                .and_then(|a| a.lookup_str(s.as_bytes()))
+        });
+        let ks = if let Some(v) = cached_ks {
+            v
+        } else {
+            let mut stack = [0u8; 64];
+            let len = rt.interner.try_get(key_sym).map_or(0, str::len);
+            if len <= stack.len() {
+                if let Some(s) = rt.interner.try_get(key_sym) {
+                    stack[..len].copy_from_slice(s.as_bytes());
+                }
+                alloc_latin1_js_string(&mut rt, &stack[..len])
+            } else {
+                let owned = rt
+                    .interner
+                    .try_get(key_sym)
+                    .expect("valid sym")
+                    .as_bytes()
+                    .to_vec();
+                alloc_latin1_js_string(&mut rt, &owned)
+            }
+        };
+        if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(arr_ref).kind {
+            arr.push(ks);
+            arr.push(val);
+        }
+    }
+    if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(arr_ref).kind {
+        arr.push(JsValue::from_i32(flags));
+    }
+    Ok(arr_val)
 }
 
 /// Validates an HTTP header name and value (or array of values) without regexes
@@ -618,6 +812,7 @@ pub(super) fn b_http_parse_head(
 
     // Phase 2: materialize compact JS result objects directly from `head_buf`,
     // sharing each allocated `JsString` between `rawHeaders` and `headers[lk]`.
+    ensure_http_atoms(rt);
     let mut rt = rt.shadow_scope();
     let res_ref = rt.alloc_ordinary_ref();
     let res_val = JsValue::from_object(res_ref);

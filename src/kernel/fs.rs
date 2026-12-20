@@ -34,6 +34,7 @@ pub(super) fn handle_guest_io_close(
                     target_handle: Some(h),
                     cancelled,
                     uses_guest_dma,
+                    is_net_send,
                 } if h == handle => {
                     let already = cancelled.swap(true, Ordering::SeqCst);
                     if !already {
@@ -47,10 +48,16 @@ pub(super) fn handle_guest_io_close(
                             target_handle: Some(h),
                             cancelled,
                             uses_guest_dma,
+                            is_net_send,
                         });
-                    } else if !already {
-                        rs.ready_cqes
-                            .push_back(GuestCqe::err(user_data, RING_ECANCELED));
+                    } else {
+                        if is_net_send {
+                            rs.inflight_net_sends = rs.inflight_net_sends.saturating_sub(1);
+                        }
+                        if !already {
+                            rs.ready_cqes
+                                .push_back(GuestCqe::err(user_data, RING_ECANCELED));
+                        }
                     }
                 }
                 PendingGuestSqe::BlockingIo {

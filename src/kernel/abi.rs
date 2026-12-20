@@ -159,6 +159,16 @@ pub const OP_PROC_SPAWN: u16 = 34;
 pub const OP_PROC_WAIT: u16 = 35;
 /// `GuestSqe.opcode`: deliver signal `arg` (`1..=64`) to child `Process` `handle` via `pidfd_send_signal(2)`.
 pub const OP_PROC_KILL: u16 = 36;
+/// `GuestSqe.opcode`: synchronous request-reply call on a host [`crate::ServiceHandler`]
+/// capability `handle`. `(ptr, len)` holds the request bytes; `arg` packs
+/// `(resp_cap << 32) | resp_ptr`. On overflow, returns `RING_EBUFFER_TOO_SMALL`
+/// with required byte length in `aux`, stashing the reply for a follow-up call
+/// with `flags = IPC_CALL_DRAIN_REPLY`.
+pub const OP_IPC_CALL: u16 = 37;
+
+/// `OP_IPC_CALL` flag: copy a previously stashed overflow reply into `(resp_ptr, resp_cap)`
+/// without re-invoking the service handler (`len` must be `0`).
+pub const IPC_CALL_DRAIN_REPLY: u16 = 1 << 0;
 
 /// `OP_PROC_INFO` sub-operations (`flags`).
 pub const PROC_INFO_ARGV: u16 = 1;
@@ -188,6 +198,11 @@ pub const NET_SOCK_DGRAM: u16 = 2 << 8;
 pub const NET_ACCEPT_MULTISHOT: u16 = 1 << 0;
 /// `OP_NET_SEND` / `OP_NET_RECV` flag: pass a 16-byte `[addr_ptr, addr_len, data_ptr, data_len]` descriptor.
 pub const NET_MSG_ADDR: u16 = 1 << 0;
+/// `OP_NET_SEND` flag (connected sockets only): perform a non-blocking
+/// `send(MSG_DONTWAIT | MSG_NOSIGNAL)` and return immediately (`EAGAIN` in
+/// `aux` with `RING_EIO` status when the kernel send buffer is full or another
+/// async send is already in flight on this socket) without submitting to `io_uring`.
+pub const NET_SEND_NONBLOCK: u16 = 1 << 1;
 /// `OP_NET_SHUTDOWN` flags.
 pub const NET_SHUT_RD: u16 = 0;
 pub const NET_SHUT_WR: u16 = 1;

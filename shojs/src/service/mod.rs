@@ -16,9 +16,11 @@ mod zlib;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use shoken::ChannelEndpoint;
+use rustls::{ClientConfig, ServerConfig};
+use shoken::{ChannelEndpoint, ServiceHandler};
 
 use crate::sandbox::SandboxPolicy;
 
@@ -284,11 +286,14 @@ impl<'a> SliceReader<'a> {
     }
 }
 
-/// Per-domain host service state running on a lightweight broker thread until
-/// the guest domain closes `svc_req_rx`.
+/// Per-domain host service state invoked inline via `shoken` `OP_IPC_CALL`
+/// (zero OS thread hop) through [`SharedServiceBroker`].
 pub(crate) struct HostServiceBroker {
     start: Instant,
     tls_sessions: SessionTable<TlsSession>,
+    tls_client_configs: HashMap<[u8; 32], Arc<ClientConfig>>,
+    tls_server_configs: HashMap<[u8; 32], Arc<ServerConfig>>,
+    tls_plain_scratch: Box<[u8]>,
     zlib_sessions: SessionTable<ZlibStreamSession>,
     workers: HashMap<u32, SpawnedWorker>,
     /// Workers whose guest domains have been stopped via `terminate()` while
@@ -303,6 +308,38 @@ pub(crate) struct HostServiceBroker {
     policy: SandboxPolicy,
 }
 
+/// Thread-safe handle to a domain's [`HostServiceBroker`] shared between
+/// `CapTable::insert_service` (for inline `OP_IPC_CALL` dispatch on worker
+/// threads) and `NodeDomain` (for deterministic host-thread teardown after
+/// `domain.join()`, avoiding worker-thread join deadlocks under `--workers 1`).
+#[derive(Clone)]
+pub(crate) struct SharedServiceBroker {
+    inner: Arc<Mutex<HostServiceBroker>>,
+}
+
+impl SharedServiceBroker {
+    pub(crate) fn new(broker: HostServiceBroker) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(broker)),
+        }
+    }
+
+    /// Cancels and joins all child `node:worker_threads` domains and clears
+    /// cached host sessions. Must be called from a host/driver thread after the
+    /// owning guest domain has exited.
+    pub(crate) fn shutdown(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.shutdown();
+    }
+}
+
+impl ServiceHandler for SharedServiceBroker {
+    fn call(&mut self, req: &[u8], out: &mut Vec<u8>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.dispatch_into(req, out);
+    }
+}
+
 impl HostServiceBroker {
     pub(crate) fn new(
         start: Instant,
@@ -313,6 +350,9 @@ impl HostServiceBroker {
         Self {
             start,
             tls_sessions: SessionTable::new(MAX_TLS_SESSIONS, "too many concurrent TLS sessions"),
+            tls_client_configs: HashMap::new(),
+            tls_server_configs: HashMap::new(),
+            tls_plain_scratch: vec![0u8; 32 * 1024].into_boxed_slice(),
             zlib_sessions: SessionTable::new(MAX_ZLIB_SESSIONS, "too many concurrent zlib streams"),
             workers: HashMap::new(),
             draining_workers: Vec::new(),
@@ -323,75 +363,73 @@ impl HostServiceBroker {
         }
     }
 
-    /// Serves service requests from `req_rx`, sending responses on `rep_tx`,
-    /// until the guest closes `req_rx`.
-    pub(crate) fn run_loop(mut self, req_rx: ChannelEndpoint, rep_tx: ChannelEndpoint) {
-        while let Ok(req) = req_rx.recv_blocking() {
-            let mut resp = self.dispatch(&req);
-            if resp.len() > MAX_SVC_REPLY_BYTES {
-                resp = err_frame("host service response exceeds maximum IPC frame size");
-            }
-            if rep_tx.send_blocking(resp).is_err() {
-                break;
-            }
-        }
-        // Dropping `self.workers` and `self.draining_workers` triggers RAII
-        // `SpawnedWorker::drop` on every remaining worker after the parent
-        // domain has closed `svc_req` and `evt_rx`.
+    /// Drops child workers, TLS/zlib sessions, and cached configs on domain teardown.
+    pub(crate) fn shutdown(&mut self) {
         self.workers.clear();
         self.draining_workers.clear();
+        self.tls_sessions = SessionTable::new(MAX_TLS_SESSIONS, "too many concurrent TLS sessions");
+        self.zlib_sessions =
+            SessionTable::new(MAX_ZLIB_SESSIONS, "too many concurrent zlib streams");
+        self.tls_client_configs.clear();
+        self.tls_server_configs.clear();
     }
 
-    fn dispatch(&mut self, req: &[u8]) -> Vec<u8> {
+    pub(crate) fn dispatch_into(&mut self, req: &[u8], out: &mut Vec<u8>) {
+        out.clear();
         let Some((hdr, body)) = req.split_at_checked(2) else {
-            return err_frame("malformed service request");
+            write_err_frame(out, "malformed service request");
+            return;
         };
         let op = u16::from_le_bytes([hdr[0], hdr[1]]);
         // Pre-prefix the reply buffer with status byte `0` (OK) so handlers
         // stream payloads directly into `out` without a second allocation/copy.
-        let mut out = vec![0u8];
+        out.push(0u8);
         let res = match op {
-            SVC_ZLIB_OP => zlib::handle_zlib(body, &mut out),
-            SVC_ZLIB_OPEN => self.handle_zlib_open(body, &mut out),
-            SVC_ZLIB_FEED => self.handle_zlib_feed(body, &mut out),
+            SVC_ZLIB_OP => zlib::handle_zlib(body, out),
+            SVC_ZLIB_OPEN => self.handle_zlib_open(body, out),
+            SVC_ZLIB_FEED => self.handle_zlib_feed(body, out),
             SVC_ZLIB_CLOSE => self.handle_zlib_close(body),
-            SVC_CRYPTO_HASH => crypto::handle_crypto_hash(body, &mut out),
-            SVC_CRYPTO_HMAC => crypto::handle_crypto_hmac(body, &mut out),
-            SVC_CRYPTO_PBKDF2 => crypto::handle_crypto_pbkdf2(body, &mut out),
-            SVC_CRYPTO_HKDF => crypto::handle_crypto_hkdf(body, &mut out),
-            SVC_CRYPTO_SCRYPT => crypto::handle_crypto_scrypt(body, &mut out),
-            SVC_CRYPTO_CIPHER => crypto::handle_crypto_cipher(body, &mut out),
-            SVC_CRYPTO_KEYGEN => crypto::handle_crypto_keygen(body, &mut out),
-            SVC_CRYPTO_SIGN => crypto::handle_crypto_sign(body, &mut out),
-            SVC_CRYPTO_VERIFY => crypto::handle_crypto_verify(body, &mut out),
-            SVC_CRYPTO_DH => crypto::handle_crypto_dh(body, &mut out),
-            SVC_TLS_CLIENT_NEW => self.handle_tls_client_new(body, &mut out),
-            SVC_TLS_SERVER_NEW => self.handle_tls_server_new(body, &mut out),
-            SVC_TLS_FEED => self.handle_tls_feed(body, &mut out),
-            SVC_TLS_CLOSE => self.handle_tls_close(body, &mut out),
-            SVC_WORKER_SPAWN => self.handle_worker_spawn(body, &mut out),
+            SVC_CRYPTO_HASH => crypto::handle_crypto_hash(body, out),
+            SVC_CRYPTO_HMAC => crypto::handle_crypto_hmac(body, out),
+            SVC_CRYPTO_PBKDF2 => crypto::handle_crypto_pbkdf2(body, out),
+            SVC_CRYPTO_HKDF => crypto::handle_crypto_hkdf(body, out),
+            SVC_CRYPTO_SCRYPT => crypto::handle_crypto_scrypt(body, out),
+            SVC_CRYPTO_CIPHER => crypto::handle_crypto_cipher(body, out),
+            SVC_CRYPTO_KEYGEN => crypto::handle_crypto_keygen(body, out),
+            SVC_CRYPTO_SIGN => crypto::handle_crypto_sign(body, out),
+            SVC_CRYPTO_VERIFY => crypto::handle_crypto_verify(body, out),
+            SVC_CRYPTO_DH => crypto::handle_crypto_dh(body, out),
+            SVC_TLS_CLIENT_NEW => self.handle_tls_client_new(body, out),
+            SVC_TLS_SERVER_NEW => self.handle_tls_server_new(body, out),
+            SVC_TLS_FEED => self.handle_tls_feed(body, out),
+            SVC_TLS_CLOSE => self.handle_tls_close(body, out),
+            SVC_WORKER_SPAWN => self.handle_worker_spawn(body, out),
             SVC_WORKER_POST => self.handle_worker_post(body),
             SVC_WORKER_TERMINATE => self.handle_worker_terminate(body),
             SVC_OS_INFO => {
-                self.handle_os_info(&mut out);
+                self.handle_os_info(out);
                 Ok(())
             }
-            SVC_CHDIR => self.handle_chdir(body, &mut out),
-            SVC_REALPATH => self.handle_realpath(body, &mut out),
+            SVC_CHDIR => self.handle_chdir(body, out),
+            SVC_REALPATH => self.handle_realpath(body, out),
             _ => Err(ServiceError::new(format!(
                 "unknown host service opcode {op}"
             ))),
         };
         match res {
-            Ok(()) => out,
-            Err(err) => err_frame(&err.0),
+            Ok(()) => {
+                if out.len() > MAX_SVC_REPLY_BYTES {
+                    write_err_frame(out, "host service response exceeds maximum IPC frame size");
+                }
+            }
+            Err(err) => write_err_frame(out, &err.0),
         }
     }
 }
 
-fn err_frame(msg: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + msg.len());
+fn write_err_frame(out: &mut Vec<u8>, msg: &str) {
+    out.clear();
+    out.reserve(1 + msg.len());
     out.push(1);
     out.extend_from_slice(msg.as_bytes());
-    out
 }

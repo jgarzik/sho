@@ -4,19 +4,7 @@ Remaining work in dependency and priority order, nearest first. Each milestone
 builds on the previous one and keeps `cargo test --workspace` green. Current
 architecture lives in [DESIGN.md](../DESIGN.md).
 
-## 1. Steady-state JS throughput and I/O tuning
-
-Close the remaining steady-state JS and small-packet I/O gap against V8
-TurboFan. Every optimization follows an A/B loop measured with
-[benchmark.md](benchmark.md) and keeps correctness, strict W^X, and SFI
-isolation intact:
-
-- **TLS/HTTPS and small-packet I/O tuning:** Eliminate remaining IPC/copy
-  overhead on TLS/HTTPS streams and trim per-request `ClientRequest` /
-  `ServerResponse` / `IncomingMessage` JS object overhead on sustained
-  keep-alive HTTP and small-packet TCP ping-pong workloads.
-
-## 2. Product packaging (`shoken`, `shomado`, `shojs`), Windows I/O, and WASI
+## 1. Product packaging (`shoken`, `shomado`, `shojs`), Windows I/O, and WASI
 
 Formalize the multi-product catalog, native OS backends, and standards adapters:
 
@@ -32,7 +20,7 @@ Formalize the multi-product catalog, native OS backends, and standards adapters:
   async `wasi:http`, `wasi:sockets`, `wasi:filesystem`) directly over
   `sho.ring_enter`'s async host I/O opcodes.
 
-## 3. Two-tier OS-process isolation and hardening
+## 2. Two-tier OS-process isolation and hardening
 
 Plug the macro security boundary behind `ChannelTransport` and `sho.ring_enter`
 for multi-origin untrusted web content without changing guest WASM code:
@@ -46,7 +34,7 @@ for multi-origin untrusted web content without changing guest WASM code:
 - **Native-code verification:** Structural verification of emitted x86-64-v3
   code (SFI invariants, no raw jumps or unguarded memory accesses).
 
-## 4. `shomado` browser modules and `websho` headless browser
+## 3. `shomado` browser modules and `websho` headless browser
 
 Assemble the headless browser from modular `shomado` `.wasm` components (see
 [document-engine.md](document-engine.md) for the implemented

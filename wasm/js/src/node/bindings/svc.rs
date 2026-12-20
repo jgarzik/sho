@@ -12,8 +12,9 @@ use crate::runtime::Runtime;
 use crate::value::{JsResult, JsValue};
 
 use super::{
-    alloc_buffer, alloc_uint8_array, arg_bool, arg_f64, arg_str, arg_u32, extract_bytes,
-    on_worker_evt_ipc, resolve_cap_for_js, set_prop, throw_msg_error, throw_sys_error,
+    alloc_buffer, alloc_uint8_array, arg_bool, arg_f64, arg_str, arg_u32, borrow_js_bytes,
+    extract_bytes, js_buf_slice, on_worker_evt_ipc, resolve_cap_for_js, set_prop, throw_msg_error,
+    throw_sys_error,
 };
 
 // ---------------------------------------------------------------------------
@@ -440,54 +441,148 @@ pub(super) fn b_tls_feed(
     _: bool,
 ) -> JsResult<JsValue> {
     let id = arg_u32(rt, args, 0, 0)?;
-    let net_in = if args.get(1).is_none_or(|v| v.is_undefined() || v.is_null()) {
-        Vec::new()
+    let net_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let app_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Borrow Buffer/TypedArray bytes directly without per-call Vec cloning;
+    // fall back to `extract_bytes` only for string/coercible inputs. If
+    // `app_arg` triggers user JS coercion (`toString()`/`valueOf()`), re-verify
+    // `net_arg` so a re-entrant ArrayBuffer detach/resize cannot yield a stale span.
+    let net_present = !net_arg.is_undefined() && !net_arg.is_null();
+    let app_present = !app_arg.is_undefined() && !app_arg.is_null();
+    let mut net_borrow = if net_present {
+        borrow_js_bytes(rt, net_arg)
     } else {
-        extract_bytes(rt, args[1])?
+        None
     };
-    let app_in = if args.get(2).is_none_or(|v| v.is_undefined() || v.is_null()) {
-        Vec::new()
+    let net_owned = if net_present && net_borrow.is_none() {
+        Some(extract_bytes(rt, net_arg)?)
     } else {
-        extract_bytes(rt, args[2])?
+        None
     };
-    let mut wr = WireWriter::with_capacity(12 + net_in.len() + app_in.len());
-    wr.push_u32(id);
-    wr.push_len32_bytes(&app_in);
-    wr.push_len32_bytes(&net_in);
-    let out = call_svc(rt, SVC_TLS_FEED, wr.as_slice())?;
-    let mut rd = WireReader::new(&out);
-    let handshake_done = rd
-        .read_u8()
-        .ok_or_else(|| throw_msg_error(rt, "malformed TLS feed response"))?
-        != 0;
-    let peer_eof = rd
-        .read_u8()
-        .ok_or_else(|| throw_msg_error(rt, "malformed TLS feed response"))?
-        != 0;
-    let app_out = rd
-        .read_len32_bytes()
-        .ok_or_else(|| throw_msg_error(rt, "truncated TLS feed response"))?
-        .to_vec();
-    let net_out = rd
-        .read_len32_bytes()
-        .ok_or_else(|| throw_msg_error(rt, "truncated TLS feed net response"))?
-        .to_vec();
+    let app_borrow = if app_present {
+        borrow_js_bytes(rt, app_arg)
+    } else {
+        None
+    };
+    let app_owned = if app_present && app_borrow.is_none() {
+        let bytes = extract_bytes(rt, app_arg)?;
+        if net_borrow.is_some() {
+            net_borrow = borrow_js_bytes(rt, net_arg);
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    struct TlsFeedReply {
+        handshake_done: bool,
+        peer_eof: bool,
+        app_out: Option<Vec<u8>>,
+        net_out: Option<Vec<u8>>,
+    }
+
+    let parsed = {
+        let Some(node) = rt.node.as_ref() else {
+            return Err(throw_msg_error(rt, "node host service unavailable"));
+        };
+        let net_slice: &[u8] = if let Some((bref, start, end)) = net_borrow {
+            js_buf_slice(rt, bref, start, end)
+        } else if let Some(ref v) = net_owned {
+            v.as_slice()
+        } else {
+            &[]
+        };
+        let app_slice: &[u8] = if let Some((bref, start, end)) = app_borrow {
+            js_buf_slice(rt, bref, start, end)
+        } else if let Some(ref v) = app_owned {
+            v.as_slice()
+        } else {
+            &[]
+        };
+        node.service_call_with(
+            SVC_TLS_FEED,
+            |buf| {
+                buf.reserve(12 + app_slice.len() + net_slice.len());
+                buf.extend_from_slice(&id.to_le_bytes());
+                buf.extend_from_slice(&(app_slice.len() as u32).to_le_bytes());
+                buf.extend_from_slice(app_slice);
+                buf.extend_from_slice(&(net_slice.len() as u32).to_le_bytes());
+                buf.extend_from_slice(net_slice);
+            },
+            |out| -> Result<TlsFeedReply, &'static str> {
+                let mut rd = WireReader::new(out);
+                let handshake_done = rd.read_u8().ok_or("malformed TLS feed response")? != 0;
+                let peer_eof = rd.read_u8().ok_or("malformed TLS feed response")? != 0;
+                let app_bytes = rd.read_len32_bytes().ok_or("truncated TLS feed response")?;
+                let net_bytes = rd
+                    .read_len32_bytes()
+                    .ok_or("truncated TLS feed net response")?;
+                let app_out = (!app_bytes.is_empty()).then(|| app_bytes.to_vec());
+                let net_out = (!net_bytes.is_empty()).then(|| net_bytes.to_vec());
+                Ok(TlsFeedReply {
+                    handshake_done,
+                    peer_eof,
+                    app_out,
+                    net_out,
+                })
+            },
+        )
+    };
+    let TlsFeedReply {
+        handshake_done,
+        peer_eof,
+        app_out,
+        net_out,
+    } = match parsed {
+        Ok(Ok(v)) => v,
+        Ok(Err(msg)) => return Err(throw_msg_error(rt, msg)),
+        Err(err) => return Err(throw_msg_error(rt, &err)),
+    };
+
     let mut rt = rt.shadow_scope();
     let r = rt.alloc_ordinary_ref();
     let obj = JsValue::from_object(r);
     rt.root(obj)?;
-    let net_u8 = alloc_uint8_array(&mut rt, net_out)?;
-    rt.root(net_u8)?;
-    let app_u8 = alloc_uint8_array(&mut rt, app_out)?;
-    set_prop(
-        &mut rt,
-        r,
-        "handshakeDone",
-        JsValue::from_bool(handshake_done),
-    );
-    set_prop(&mut rt, r, "eof", JsValue::from_bool(peer_eof));
-    set_prop(&mut rt, r, "netOut", net_u8);
-    set_prop(&mut rt, r, "appOut", app_u8);
+    let net_buf = match net_out {
+        Some(v) => {
+            let b = alloc_buffer(&mut rt, v)?;
+            rt.root(b)?;
+            b
+        }
+        None => JsValue::NULL,
+    };
+    let app_buf = match app_out {
+        Some(v) => {
+            let b = alloc_buffer(&mut rt, v)?;
+            rt.root(b)?;
+            b
+        }
+        None => JsValue::NULL,
+    };
+    let shape = if let Some(cached) = rt.node.as_ref().and_then(|n| n.tls_feed_shape) {
+        cached
+    } else {
+        let mut s = crate::gc::ShapeTable::EMPTY;
+        for name in ["handshakeDone", "eof", "netOut", "appOut"] {
+            let sym = rt.interner.intern(name);
+            let (next, _) =
+                rt.shapes
+                    .transition_add(s, sym, crate::gc::PropertyAttrs::DATA_DEFAULT);
+            s = next;
+        }
+        if let Some(node) = rt.node.as_mut() {
+            node.tls_feed_shape = Some(s);
+        }
+        s
+    };
+    let o = rt.heap.get_object_mut(r);
+    o.shape = shape;
+    o.slots.resize(4, JsValue::UNDEFINED);
+    o.slots[0] = JsValue::from_bool(handshake_done);
+    o.slots[1] = JsValue::from_bool(peer_eof);
+    o.slots[2] = net_buf;
+    o.slots[3] = app_buf;
     Ok(obj)
 }
 
