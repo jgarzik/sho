@@ -22,8 +22,8 @@ use crate::host::{
     OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
     RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO,
     RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK, host_clock_now_ms,
-    host_drain_stashed_cqes, host_ipc_recv, host_ipc_send, host_ring_enter, host_ring_submit_one,
-    host_stash_cqes, host_unstash_cqes_front,
+    host_drain_stashed_cqes, host_ipc_call, host_ring_enter, host_ring_submit_one, host_stash_cqes,
+    host_unstash_cqes_front,
 };
 use crate::runtime::{Runtime, TimerEntry};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId, format_number};
@@ -62,8 +62,7 @@ pub const EVT_WORKER_ERR: u8 = 3;
 /// Parsed `\0NODE_HOST\n...` boot configuration sent by `shojs`.
 #[derive(Clone, Debug, Default)]
 pub struct NodeBootConfig {
-    pub svc_req: u32,
-    pub svc_rep: u32,
+    pub svc_call: u32,
     pub evt_rx: u32,
     pub parent_rx: u32,
     pub parent_tx: u32,
@@ -88,8 +87,7 @@ impl NodeBootConfig {
                 continue;
             };
             match k {
-                "svc_req" => cfg.svc_req = v.parse().unwrap_or(0),
-                "svc_rep" => cfg.svc_rep = v.parse().unwrap_or(0),
+                "svc_call" => cfg.svc_call = v.parse().unwrap_or(0),
                 "evt_rx" => cfg.evt_rx = v.parse().unwrap_or(0),
                 "parent_rx" => cfg.parent_rx = v.parse().unwrap_or(0),
                 "parent_tx" => cfg.parent_tx = v.parse().unwrap_or(0),
@@ -384,6 +382,8 @@ pub struct NodeState {
     pub stats_shape: Option<crate::value::ShapeId>,
     /// Cached hidden-class `ShapeId` for 11-field `httpParseHead` result objects.
     pub http_head_shape: Option<crate::value::ShapeId>,
+    /// Cached hidden-class `ShapeId` for 4-field `tlsFeed` result objects.
+    pub tls_feed_shape: Option<crate::value::ShapeId>,
     /// Active `OP_TIMEOUT` user_data currently armed in kernel ring for timers.
     pub armed_timer_ud: Option<u64>,
     /// Deadline (epoch ms) corresponding to `armed_timer_ud`, kept armed across
@@ -450,6 +450,7 @@ impl NodeState {
             readdir_scratch: Vec::new(),
             stats_shape: None,
             http_head_shape: None,
+            tls_feed_shape: None,
             armed_timer_ud: None,
             armed_timer_due_ms: None,
             roots: FxHashMap::default(),
@@ -547,30 +548,63 @@ impl NodeState {
         }
     }
 
-    /// Calls the `shojs` pure-Rust host service broker over the dedicated IPC channel.
-    pub fn service_call(&self, op: u16, body: &[u8]) -> Result<Vec<u8>, String> {
-        if self.boot.svc_req == 0 || self.boot.svc_rep == 0 {
+    /// Invokes the `shojs` pure-Rust host service broker inline via
+    /// `OP_IPC_CALL`, reusing thread-local request/response scratch buffers
+    /// to avoid per-call heap allocations and `resp.remove(0)` memmoves.
+    pub fn service_call_with<R>(
+        &self,
+        op: u16,
+        fill_body: impl FnOnce(&mut Vec<u8>),
+        parse_ok: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, String> {
+        const MAX_RETAINED_SCRATCH: usize = 256 * 1024;
+        thread_local! {
+            static SVC_REQ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static SVC_RESP_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if self.boot.svc_call == 0 {
             return Err("host service channel unavailable".to_owned());
         }
-        let mut frame = Vec::with_capacity(2 + body.len());
-        frame.extend_from_slice(&op.to_le_bytes());
-        frame.extend_from_slice(body);
-        let st = host_ipc_send(self.boot.svc_req as i32, &frame);
-        if st < 0 {
-            return Err(format!("service send failed (ring status {st})"));
-        }
-        let mut resp = vec![0u8; 16 * 1024];
-        let n = host_ipc_recv(self.boot.svc_rep as i32, &mut resp);
-        if n <= 0 {
-            return Err(format!("service recv failed (ring status {n})"));
-        }
-        resp.truncate(n as usize);
-        if resp[0] == 0 {
-            resp.remove(0);
-            Ok(resp)
-        } else {
-            Err(String::from_utf8_lossy(&resp[1..]).into_owned())
-        }
+        SVC_REQ_SCRATCH.with(|req_cell| {
+            SVC_RESP_SCRATCH.with(|resp_cell| {
+                let mut req = req_cell.borrow_mut();
+                req.clear();
+                req.extend_from_slice(&op.to_le_bytes());
+                fill_body(&mut req);
+                let mut resp = resp_cell.borrow_mut();
+                let n = host_ipc_call(self.boot.svc_call, &req, &mut resp);
+                if req.capacity() > MAX_RETAINED_SCRATCH {
+                    req.clear();
+                    req.shrink_to(64 * 1024);
+                }
+                let out = if n <= 0 {
+                    Err(format!("service call failed (ring status {n})"))
+                } else {
+                    let slice = &resp[..n as usize];
+                    if slice[0] == 0 {
+                        Ok(parse_ok(&slice[1..]))
+                    } else {
+                        Err(String::from_utf8_lossy(&slice[1..]).into_owned())
+                    }
+                };
+                if resp.len() > MAX_RETAINED_SCRATCH {
+                    resp.truncate(64 * 1024);
+                    resp.shrink_to(64 * 1024);
+                }
+                out
+            })
+        })
+    }
+
+    /// Calls the `shojs` pure-Rust host service broker over `OP_IPC_CALL`.
+    pub fn service_call(&self, op: u16, body: &[u8]) -> Result<Vec<u8>, String> {
+        self.service_call_with(
+            op,
+            |buf| buf.extend_from_slice(body),
+            |ok_payload| ok_payload.to_vec(),
+        )
     }
 
     /// Resolves a POSIX path (relative to `self.cwd` or absolute) against the

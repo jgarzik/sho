@@ -4309,3 +4309,106 @@ fn code_cache_disabled_when_sandbox_overlaps_cache_dir() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn https_keepalive_pooling_trust_isolation_and_single_worker_terminate() {
+    let script = r#"
+const assert = require('node:assert/strict');
+const https = require('node:https');
+const { Worker } = require('node:worker_threads');
+
+const TEST_CA = `-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUMF7CsE9ZbWeWQlXaekMpwMlDrjAwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJU2hvVGVzdENBMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEV0onoVwTr1T7wt3qD1v+phBE7KEWVFMs2sQPfBWptKaV1WwaEWWRnJte
+sTZHsmL8JMRYKAs+fFpxqSriwUpLEqNjMGEwHQYDVR0OBBYEFHWWOv097MLYNcvs
+iu5zfk0aNSnjMB8GA1UdIwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMA8GA1Ud
+EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCIGx3
+S/W8F/H5T4PR6aJ3jn2qva8dxa1dfs0psQb88JCKAiEAulJEn/z6XAcBpC/yJ47y
+XCyH+77dqdO847SwamOOvAE=
+-----END CERTIFICATE-----`;
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBvDCCAWOgAwIBAgIUGRVsNCfoE2+SUUsqPHQrI8+j1kgwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEiEotJ0DBLuGh8nl8Y+nFfKgLFaRfM1onnL/mTvwGm6B4HKLsAXkqYzus
+gkj5KY0+3It2DJpXo55wResIzDlzlKOBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1Ud
+DwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFEqgLX2pNDCTga1dK0TA8F3uzCpqMB8GA1Ud
+IwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMAoGCCqGSM49BAMCA0cAMEQCID2L
+Q1Ur/Kbyh+fsiM4kHvwe+spqSARlclMtItZrO+RFAiBHk0+XaSt/L428OYDPIE4C
+qREolDAzWDO3ADk+YNLNaA==
+-----END CERTIFICATE-----`;
+const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNOIpTCrjAubTZQYT
+AENxkNaPhGvbk5dIkZqU5y0IjcGhRANCAASISi0nQMEu4aHyeXxj6cV8qAsVpF8z
+Wiecv+ZO/AaboHgcouwBeSpjO6yCSPkpjT7ci3YMmlejnnBF6wjMOXOU
+-----END PRIVATE KEY-----`;
+
+function doReq(opts) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(opts, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c.toString('utf8'); });
+      res.on('end', () => resolve({ status: res.statusCode, body, sock: res.socket }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+(async () => {
+  let serverConns = 0;
+  const srv = https.createServer({ cert: TEST_CERT, key: TEST_KEY }, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok:' + req.url);
+  });
+  srv.on('secureConnection', () => { serverConns++; });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  // 1. Agent-scoped HTTPS keep-alive reuses the exact same TLSSocket and inherits `ca`.
+  const agent = new https.Agent({ keepAlive: true, ca: TEST_CA });
+  const r1 = await doReq({ host: '127.0.0.1', port, servername: 'localhost', agent, path: '/1' });
+  const r2 = await doReq({ host: '127.0.0.1', port, servername: 'localhost', agent, path: '/2' });
+  assert.strictEqual(r1.body, 'ok:/1');
+  assert.strictEqual(r2.body, 'ok:/2');
+  assert.strictEqual(r1.sock, r2.sock, 'HTTPS keep-alive must reuse pooled TLSSocket');
+  assert.strictEqual(serverConns, 1, 'server should observe only 1 TLS handshake for reused socket');
+  agent.destroy();
+
+  // 2. Trust isolation: a pooled `rejectUnauthorized: false` socket must NEVER be
+  //    reused by a subsequent `rejectUnauthorized: true` request without a matching CA.
+  const u1 = await doReq({ host: '127.0.0.1', port, servername: 'localhost', rejectUnauthorized: false, path: '/unauth' });
+  assert.strictEqual(u1.body, 'ok:/unauth');
+  let rejected = false;
+  try {
+    await doReq({ host: '127.0.0.1', port, servername: 'localhost', rejectUnauthorized: true, path: '/must-fail' });
+  } catch (_) {
+    rejected = true;
+  }
+  assert.strictEqual(rejected, true, 'verified HTTPS request must never reuse unverified pooled socket');
+
+  // 3. `worker.terminate()` on `--workers 1` must never deadlock inline OP_IPC_CALL.
+  const w = new Worker('setInterval(() => {}, 1000);', { eval: true });
+  const code = await w.terminate();
+  assert.strictEqual(typeof code, 'number');
+
+  await new Promise((r) => srv.close(r));
+  console.log('HTTPS_POOL_AND_TERM_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+
+    let out = run_shojs(&["--workers", "1", "-e", script], None);
+    assert!(
+        out.status.success(),
+        "https_keepalive_pooling_trust_isolation_and_single_worker_terminate failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "HTTPS_POOL_AND_TERM_OK"
+    );
+}

@@ -80,16 +80,16 @@
         this.destroy(err);
         return;
       }
-      if (res.netOut && res.netOut.length > 0 && !this._raw.destroyed) {
-        this._raw.write(Buffer.from(res.netOut));
+      if (res.netOut !== null && res.netOut.length > 0 && !this._raw.destroyed) {
+        this._raw.write(res.netOut);
       }
       if (res.handshakeDone && !this._handshakeDone) {
         this._handshakeDone = true;
         this.emit('secureConnect');
         this._flushPending();
       }
-      if (res.appOut && res.appOut.length > 0) {
-        this.push(Buffer.from(res.appOut));
+      if (res.appOut !== null && res.appOut.length > 0) {
+        this.push(res.appOut);
       }
       if (res.eof) {
         this.push(null);
@@ -118,6 +118,8 @@
       }
     }
     address() { return this._raw.address(); }
+    setNoDelay(enable = true) { this._raw.setNoDelay(enable); return this; }
+    setKeepAlive(enable = false) { this._raw.setKeepAlive(enable); return this; }
     ref() { this._raw.ref(); return this; }
     unref() { this._raw.unref(); return this; }
     destroy(err) {
@@ -646,13 +648,23 @@
       evictPooledSocket(sock);
     });
   }
+  let nextAgentId = 1;
+  function isPoolableSocket(sock) {
+    if (sock.destroyed || sock.readableEnded || sock.writableEnded || sock.writableFinished) {
+      return false;
+    }
+    if (sock.encrypted) {
+      return Boolean(!sock._tlsClosed && sock._raw && !sock._raw.destroyed && !sock._raw._closed && sock._raw._fd);
+    }
+    return Boolean(!sock._closed && sock._fd);
+  }
   function acquirePooledHttpSocket(key) {
     const list = httpKeepAlivePool.get(key);
     if (!list) return null;
     while (list.length > 0) {
       const sock = list.pop();
       sock._httpPoolKey = null;
-      if (!sock.destroyed && !sock._closed && !sock.readableEnded && !sock.writableEnded && !sock.writableFinished && sock._fd) {
+      if (isPoolableSocket(sock)) {
         if (list.length === 0) httpKeepAlivePool.delete(key);
         sock.ref();
         return sock;
@@ -662,7 +674,7 @@
     return null;
   }
   function releasePooledHttpSocket(key, sock) {
-    if (sock.destroyed || sock._closed || sock.readableEnded || sock.writableEnded || sock.writableFinished || !sock._fd) return;
+    if (!isPoolableSocket(sock)) return;
     let list = httpKeepAlivePool.get(key);
     if (!list) {
       list = [];
@@ -676,6 +688,18 @@
     sock._httpPoolKey = key;
     sock.unref();
     list.push(sock);
+  }
+  function destroyPooledSocketsForAgent(agentPrefix) {
+    for (const [key, list] of Array.from(httpKeepAlivePool.entries())) {
+      if (key.startsWith(agentPrefix)) {
+        httpKeepAlivePool.delete(key);
+        for (let i = 0; i < list.length; i++) {
+          const s = list[i];
+          s._httpPoolKey = null;
+          try { s.destroy(); } catch (_) {}
+        }
+      }
+    }
   }
 
   class HttpClientExchange {
@@ -749,7 +773,9 @@
               autoSelectFamily: req._autoSelectFamily,
               lookup: req._lookup,
             });
-        if (!req._isHttps) {
+        if (req._isHttps) {
+          if (sock._raw) sock._raw.once('connect', () => sock.setNoDelay(true));
+        } else {
           sock.once('connect', () => sock.setNoDelay(true));
         }
       }
@@ -877,10 +903,16 @@
       // Snapshot scalar/callback request options at construction so caller
       // mutations to `opts` after `http.request(opts)` cannot alter in-flight
       // requests or keep-alive retries (zero extra wrapper object allocation).
+      const agentOpts = (opts.agent && typeof opts.agent === 'object' && opts.agent.options) || null;
       this._agent = opts.agent;
-      this._servername = opts.servername;
-      this._rejectUnauthorized = opts.rejectUnauthorized !== false;
-      this._ca = opts.ca;
+      this._servername = opts.servername !== undefined
+        ? opts.servername
+        : (agentOpts && agentOpts.servername);
+      const rejectOpt = opts.rejectUnauthorized !== undefined
+        ? opts.rejectUnauthorized
+        : (agentOpts && agentOpts.rejectUnauthorized);
+      this._rejectUnauthorized = rejectOpt !== false;
+      this._ca = opts.ca !== undefined ? opts.ca : (agentOpts && agentOpts.ca);
       this._family = opts.family;
       this._autoSelectFamily = opts.autoSelectFamily;
       this._lookup = opts.lookup;
@@ -904,8 +936,9 @@
         this._hdrs.host = ['Host', hostVal];
       }
       if (this._hdrs.connection === undefined) {
+        const disableKa = this._agent === false || (agentOpts && agentOpts.keepAlive === false);
         this._hdrOrder.push('connection');
-        this._hdrs.connection = ['Connection', this._isHttps ? 'close' : 'keep-alive'];
+        this._hdrs.connection = ['Connection', disableKa ? 'close' : 'keep-alive'];
       }
       this._bodyChunks = null;
       this._sent = false;
@@ -962,12 +995,29 @@
       const connectHost = this.host.startsWith('[') && this.host.endsWith(']')
         ? this.host.slice(1, -1)
         : this.host;
-      const canPool = !this._isHttps
-        && !hasConnToken(this.getHeader('connection'), 'close')
+      const agentOpts = (this._agent && typeof this._agent === 'object' && this._agent.options) || null;
+      const agentId = (this._agent && typeof this._agent === 'object' && this._agent._id) ? this._agent._id : 0;
+      const canPool = !hasConnToken(this.getHeader('connection'), 'close')
         && this._agent !== false
+        && !(agentOpts && agentOpts.keepAlive === false)
         && !this._lookup
         && !this._family;
-      const poolKey = canPool ? `${connectHost}:${this.port}` : null;
+      let poolKey = null;
+      if (canPool) {
+        if (this._isHttps) {
+          const sni = this._servername || connectHost;
+          const caKey = this._ca == null
+            ? 'n:'
+            : 'c:' + (typeof this._ca === 'string'
+                ? this._ca
+                : (this._ca instanceof Uint8Array
+                    ? Buffer.from(this._ca.buffer, this._ca.byteOffset, this._ca.byteLength).toString('latin1')
+                    : String(this._ca)));
+          poolKey = `a${agentId}|https|${connectHost}|${this.port}|${sni}|${this._rejectUnauthorized ? 1 : 0}|${caKey}`;
+        } else {
+          poolKey = `a${agentId}|http|${connectHost}|${this.port}`;
+        }
+      }
 
       const ex = new HttpClientExchange(this, payload, connectHost, poolKey);
       ex.sendAttempt(true);
@@ -1128,7 +1178,15 @@
     throw new TypeError('Too many redirects');
   };
 
-  class Agent { constructor(opts) { this.options = opts || {}; } destroy() {} }
+  class Agent {
+    constructor(opts) {
+      this.options = opts || {};
+      this._id = nextAgentId++;
+    }
+    destroy() {
+      destroyPooledSocketsForAgent(`a${this._id}|`);
+    }
+  }
   const httpModule = {
     METHODS, STATUS_CODES, IncomingMessage, ServerResponse, ClientRequest,
     Server: HttpServer, Agent, globalAgent: new Agent(),

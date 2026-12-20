@@ -281,10 +281,16 @@ impl HostServiceBroker {
         let mut r = SliceReader::new(body);
         let worker_id = r.read_u32()?;
         if let Some(mut w) = self.workers.remove(&worker_id) {
-            let exited = w.stop_domain_and_tx(true, Duration::from_secs(2));
+            // Cancel non-blockingly so calling `terminate()` from an inline
+            // `OP_IPC_CALL` on a single-worker kernel (`--workers 1`) never
+            // blocks waiting for the cancelled child domain to be scheduled.
+            w.to_worker_queue.take();
+            if let Some(domain) = w.domain.as_ref() {
+                domain.cancel();
+            }
             if w.finished.load(Ordering::Acquire) {
                 w.shutdown(false, Duration::from_millis(50));
-            } else if exited {
+            } else {
                 self.draining_workers.push(w);
             }
         }
