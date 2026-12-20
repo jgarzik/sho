@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Sustained File I/O and Networking (Plain TCP + HTTP/1.1) A/B benchmark harness.
+"""Sustained File I/O and Networking (Plain TCP + HTTP/1.1 + TLS + HTTPS) A/B benchmark harness.
 
-Compares `shojs` against `node` (V8 + libuv + llhttp) on steady-state in-process
-workloads (excluding process startup via in-script warmup + hrtime timing) and
-verifies byte-exact output checksums on every case.
+Compares `shojs` against `node` (V8 + libuv + llhttp + OpenSSL) on steady-state
+in-process workloads (excluding process startup via in-script warmup + hrtime
+timing) and verifies byte-exact output checksums on every case.
 
 All speedup ratios are reported as `node_ms / shojs_ms`, where:
   > 1.00x means `shojs` is faster than Node.js
@@ -20,6 +20,38 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+TLS_TEST_CERTS_JS = r"""
+const TEST_CA = `-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUMF7CsE9ZbWeWQlXaekMpwMlDrjAwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJU2hvVGVzdENBMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEV0onoVwTr1T7wt3qD1v+phBE7KEWVFMs2sQPfBWptKaV1WwaEWWRnJte
+sTZHsmL8JMRYKAs+fFpxqSriwUpLEqNjMGEwHQYDVR0OBBYEFHWWOv097MLYNcvs
+iu5zfk0aNSnjMB8GA1UdIwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMA8GA1Ud
+EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCIGx3
+S/W8F/H5T4PR6aJ3jn2qva8dxa1dfs0psQb88JCKAiEAulJEn/z6XAcBpC/yJ47y
+XCyH+77dqdO847SwamOOvAE=
+-----END CERTIFICATE-----`;
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBvDCCAWOgAwIBAgIUGRVsNCfoE2+SUUsqPHQrI8+j1kgwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEiEotJ0DBLuGh8nl8Y+nFfKgLFaRfM1onnL/mTvwGm6B4HKLsAXkqYzus
+gkj5KY0+3It2DJpXo55wResIzDlzlKOBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1Ud
+DwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFEqgLX2pNDCTga1dK0TA8F3uzCpqMB8GA1Ud
+IwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMAoGCCqGSM49BAMCA0cAMEQCID2L
+Q1Ur/Kbyh+fsiM4kHvwe+spqSARlclMtItZrO+RFAiBHk0+XaSt/L428OYDPIE4C
+qREolDAzWDO3ADk+YNLNaA==
+-----END CERTIFICATE-----`;
+const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNOIpTCrjAubTZQYT
+AENxkNaPhGvbk5dIkZqU5y0IjcGhRANCAASISi0nQMEu4aHyeXxj6cV8qAsVpF8z
+Wiecv+ZO/AaboHgcouwBeSpjO6yCSPkpjT7ci3YMmlejnnBF6wjMOXOU
+-----END PRIVATE KEY-----`;
+"""
 
 
 BENCHMARKS = [
@@ -479,6 +511,253 @@ const http = require('node:http');
   await runWave(2, 5); // warmup
   const t0 = process.hrtime.bigint();
   const check = await runWave(4, 25);
+  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+
+  await new Promise((r) => srv.close(r));
+  console.log(JSON.stringify({ elapsedMs, check }));
+})().catch((e) => { console.error(e); process.exit(1); });
+""",
+    ),
+    (
+        "tls_ping_pong_rtt",
+        "TLS echo ping-pong 2000x64B",
+        TLS_TEST_CERTS_JS
+        + r"""
+const tls = require('node:tls');
+
+(async () => {
+  const srv = tls.createServer({ cert: TEST_CERT, key: TEST_KEY }, (sock) => {
+    if (typeof sock.setNoDelay === 'function') sock.setNoDelay(true);
+    sock.on('data', (chunk) => sock.write(chunk));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  const client = tls.connect({ host: '127.0.0.1', port, servername: 'localhost', ca: TEST_CA });
+  if (typeof client.setNoDelay === 'function') client.setNoDelay(true);
+  await new Promise((r, rej) => {
+    client.once('secureConnect', r);
+    client.once('error', rej);
+  });
+
+  const msg = Buffer.alloc(64, 0x71);
+  function runPingPong(rounds) {
+    return new Promise((resolve, reject) => {
+      let done = 0;
+      let recv = 0;
+      let totalBytes = 0;
+      const onData = (c) => {
+        recv += c.length;
+        totalBytes += c.length;
+        if (recv >= 64) {
+          recv -= 64;
+          done++;
+          if (done === rounds) {
+            client.off('data', onData);
+            client.off('error', reject);
+            resolve(totalBytes);
+          } else {
+            client.write(msg);
+          }
+        }
+      };
+      client.on('data', onData);
+      client.on('error', reject);
+      client.write(msg);
+    });
+  }
+
+  await runPingPong(100); // warmup
+  const t0 = process.hrtime.bigint();
+  const check = await runPingPong(2000);
+  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+
+  client.destroy();
+  await new Promise((r) => srv.close(r));
+  console.log(JSON.stringify({ elapsedMs, check }));
+})().catch((e) => { console.error(e); process.exit(1); });
+""",
+    ),
+    (
+        "tls_bulk_stream",
+        "TLS loopback bulk 32MiB (64KiB chunks)",
+        TLS_TEST_CERTS_JS
+        + r"""
+const tls = require('node:tls');
+
+(async () => {
+  const CHUNK = 65536;
+  const CHUNKS = 512; // 32 MiB
+  const payload = Buffer.alloc(CHUNK, 0x35);
+
+  function streamOnce(nChunks) {
+    return new Promise((resolve, reject) => {
+      let serverBytes = 0;
+      const srv = tls.createServer({ cert: TEST_CERT, key: TEST_KEY }, (sock) => {
+        sock.on('data', (c) => { serverBytes += c.length; });
+        sock.on('end', () => {
+          sock.end();
+          srv.close(() => resolve(serverBytes));
+        });
+        sock.on('error', reject);
+      });
+      srv.listen(0, '127.0.0.1', () => {
+        const port = srv.address().port;
+        const client = tls.connect({ host: '127.0.0.1', port, servername: 'localhost', ca: TEST_CA }, () => {
+          let sent = 0;
+          function pump() {
+            while (sent < nChunks) {
+              sent++;
+              const ok = client.write(payload);
+              if (!ok) {
+                client.once('drain', pump);
+                return;
+              }
+            }
+            client.end();
+          }
+          pump();
+        });
+        client.on('error', reject);
+      });
+    });
+  }
+
+  await streamOnce(32); // warmup
+  const t0 = process.hrtime.bigint();
+  const check = await streamOnce(CHUNKS);
+  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+  console.log(JSON.stringify({ elapsedMs, check }));
+})().catch((e) => { console.error(e); process.exit(1); });
+""",
+    ),
+    (
+        "https_keepalive_rps",
+        "HTTPS/1.1 keep-alive 16 clients x 100 reqs",
+        TLS_TEST_CERTS_JS
+        + r"""
+const https = require('node:https');
+
+(async () => {
+  const srv = https.createServer({ cert: TEST_CERT, key: TEST_KEY }, (req, res) => {
+    const body = JSON.stringify({ ok: true, url: req.url });
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(body),
+    });
+    res.end(body);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const agent = new https.Agent({ keepAlive: true, maxSockets: 32, ca: TEST_CA });
+
+  function reqOnce(pathStr) {
+    return new Promise((resolve, reject) => {
+      const req = https.request(
+        {
+          host: '127.0.0.1',
+          port,
+          servername: 'localhost',
+          ca: TEST_CA,
+          agent,
+          path: pathStr,
+          method: 'GET',
+          headers: { Connection: 'keep-alive' },
+        },
+        (res) => {
+          let bytes = 0;
+          res.on('data', (c) => { bytes += c.length; });
+          res.on('end', () => resolve(res.statusCode === 200 ? bytes : -1));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  async function runClients(nClients, perClient) {
+    const sums = await Promise.all(Array.from({ length: nClients }, async (_, cid) => {
+      let s = 0;
+      for (let i = 0; i < perClient; i++) {
+        s += await reqOnce(`/api/item/${cid}/${i}`);
+      }
+      return s;
+    }));
+    let total = 0;
+    for (let i = 0; i < sums.length; i++) total += sums[i];
+    return total;
+  }
+
+  await runClients(4, 10); // warmup
+  const t0 = process.hrtime.bigint();
+  const check = await runClients(16, 100);
+  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+
+  agent.destroy();
+  await new Promise((r) => srv.close(r));
+  console.log(JSON.stringify({ elapsedMs, check }));
+})().catch((e) => { console.error(e); process.exit(1); });
+""",
+    ),
+    (
+        "https_handshake_conn",
+        "HTTPS/1.1 fresh-conn 200 reqs (TLS handshake)",
+        TLS_TEST_CERTS_JS
+        + r"""
+const https = require('node:https');
+
+(async () => {
+  const srv = https.createServer({ cert: TEST_CERT, key: TEST_KEY }, (req, res) => {
+    const body = JSON.stringify({ ok: true, url: req.url });
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(body),
+    });
+    res.end(body);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  function reqOnce(idx) {
+    return new Promise((resolve, reject) => {
+      const req = https.request(
+        {
+          host: '127.0.0.1',
+          port,
+          servername: 'localhost',
+          ca: TEST_CA,
+          agent: false,
+          path: '/hs/' + idx,
+          method: 'GET',
+          headers: { Connection: 'close' },
+        },
+        (res) => {
+          let bytes = 0;
+          res.on('data', (c) => { bytes += c.length; });
+          res.on('end', () => resolve(res.statusCode === 200 ? bytes : -1));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  async function runWave(nClients, perClient) {
+    const sums = await Promise.all(Array.from({ length: nClients }, async (_, cid) => {
+      let s = 0;
+      for (let i = 0; i < perClient; i++) {
+        s += await reqOnce(cid * 1000 + i);
+      }
+      return s;
+    }));
+    let total = 0;
+    for (let i = 0; i < sums.length; i++) total += sums[i];
+    return total;
+  }
+
+  await runWave(2, 5); // warmup
+  const t0 = process.hrtime.bigint();
+  const check = await runWave(4, 50);
   const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
 
   await new Promise((r) => srv.close(r));
