@@ -155,6 +155,19 @@ baseline emitter with no interpreter:
   prologues via a `PreserveAll` refill stub and interoperate seamlessly with T1
   via tiny adapter thunks plus zero-thunk `clif_delta` / `clif_entry_ptr` fast
   paths.
+- **Background Tier-2 compilation and targeted WASM loop OSR.** A bounded lazy
+  Cranelift worker pool (`1..=2` threads with 8 MiB stacks) compiles hot
+  dynamic modules asynchronously (`WASM_CTL_OPTIMIZE_MODULE_ASYNC`) and
+  auto-installs upgraded code into live instances at domain safepoints
+  (`sho.ring_enter` entry and fuel-slice refills via a lock-free atomic flag).
+  Baseline T1 modules eligible for Cranelift also emit zero-hot-overhead
+  `OsrLoopSite` cold loop fuel stubs (`rt_loop_fuel_check`). Once cumulative
+  T1 loop fuel crosses `osr_fuel_threshold` (enabled by default on
+  `DomainSpec`, opt-in on `Store`), the background pool compiles a standalone
+  100% PIC Cranelift OSR entry for that `(func_idx, loop_pc)` (followed by
+  whole-module upgrade for multi-function modules) and transfers live T1
+  locals, pinned `r14`/`r15` values, and operand-stack slots mid-loop with
+  exact 1:1 fuel parity (`SHO_DEBUG=tierup` traces tier-up and OSR events).
 - **RAII memory and zero-allocation host ABI.** All `mmap`, `mprotect`, and
   `munmap` syscalls go through an RAII `MmapRegion` with a W^X `Prot` enum (no
   `RWX` variant) under `#![deny(unsafe_op_in_unsafe_fn)]`. Host callbacks
@@ -316,8 +329,8 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   `flate2`, OS metadata, and `node:worker_threads` SMP domains, launches all
   script/module/REPL/worker domains through a unified RAII `NodeDomain`
   (`shojs/src/runner.rs`), and maps `--deny-*`/`--allow-*`/`--env-file`/
-  `--fuel`/`--no-code-cache`/`--code-cache-dir` flags onto `shoken`'s
-  default-deny `CapTable` (`shojs/src/sandbox.rs`). Supports CommonJS
+  `--fuel`/`--no-code-cache`/`--code-cache-dir`/`--no-osr` flags onto
+  `shoken`'s default-deny `CapTable` and domain config (`shojs/src/sandbox.rs`). Supports CommonJS
   (`require`, `package.json` `exports`/`imports`/`main`/`type`,
   `node_modules`), ESM (`node:*`, `.json`, `.wasm`, CJS interop),
   `-r`/`--require`, `--conditions`, shebangs, raw `.wasm`, and an interactive
@@ -395,9 +408,9 @@ Workspace layout avoids hyper-splitting while isolating guest components:
     `Map`/`Set`, `Promise.then`, `Math`, and string fast paths, zero-copy
     HTTP header parsing, fast register-ABI entry points
     (`(rt, env, this, a0..a_{k-1}) -> i64`) with direct static calls and lazy
-    `ShadowStack` frames, and automatic Tier-1 -> Cranelift Tier-2 promotion
-    (`WASM_CTL_OPTIMIZE_MODULE`) for hot scripts, alongside pooled direct
-    `Promise` reactions/microtasks, `OP_TIMEOUT` timers, `ShadowRealm`
+    `ShadowStack` frames, and non-blocking background Tier-1 -> Cranelift
+    Tier-2 promotion (`WASM_CTL_OPTIMIZE_MODULE_ASYNC`) plus mid-loop OSR for
+    hot scripts, alongside pooled direct `Promise` reactions/microtasks, `OP_TIMEOUT` timers, `ShadowRealm`
     isolation, and the `WebAssembly` JS API (full `importObject` linking with
     re-entrant JS callbacks, host-backed shared `Memory`/`Table`/`Global`,
     synthesized `funcref` wrappers, GC-reclaimed `externref` handles,
