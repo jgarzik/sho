@@ -31,9 +31,10 @@ runtime overhead:
 `scripts/bench_vs_node.py` runs matched Node.js workloads (cold startup, JS
 compute + JSON, filesystem I/O, crypto + zlib, and HTTP/1.1 loopback server +
 `fetch`) on both `shojs` and `node` with byte-exact output checks.
-`scripts/bench_io_vs_node.py` isolates sustained in-process File I/O, TCP, and
-HTTP/1.1 throughput and latency (excluding process startup via warmup +
-`process.hrtime.bigint()`) with byte-exact checksum verification.
+`scripts/bench_io_vs_node.py` isolates sustained in-process File I/O, TCP,
+HTTP/1.1, TLS 1.3, and HTTPS/1.1 throughput and latency (excluding process
+startup via warmup + `process.hrtime.bigint()`) with byte-exact checksum
+verification.
 
 Passing `--perf` collects Linux `perf stat` counters (`cycles`, `instructions`,
 IPC, `branches`, `branch-misses`, `cache-references`, `cache-misses`) and
@@ -100,25 +101,42 @@ x86-64-v3 Linux host (`shojs` release vs `node v26.15.0`):
 | Crypto SHA-256 + Zlib gzip (50x) | 8.66 | 24.63 | 2.84x |
 | HTTP/1.1 loopback server + `fetch` (50 reqs) | 15.38 | 59.14 | 3.85x |
 
-### Sustained File I/O, TCP, and HTTP/1.1 A/B snapshot
+### Sustained File I/O, TCP, HTTP/1.1, TLS, and HTTPS A/B snapshot
 
 Captured with `python3 scripts/bench_io_vs_node.py --runs 5` (in-process
 warmed steady-state timings excluding process startup, `shojs` release vs
-`node v26.15.0`, `node / shojs` where `>1.0x` means `shojs` is faster):
+`node v26.15.0`, `node / shojs` where `>1.0x` means `shojs` is faster), after
+inline `OP_IPC_CALL` service dispatch, non-blocking `OP_NET_SEND`, cached
+`rustls` `ClientConfig`/`ServerConfig` TLS 1.3 session resumption, HTTPS
+keep-alive pooling, `HttpAtomCache` + `b.httpCollectHeaders`, single-listener
+`EventEmitter`, and pooled `send_buf_pool`:
 
 | Benchmark | `shojs` (ms) | `node` (ms) | `node / shojs` |
 | :--- | ---: | ---: | ---: |
-| FS sync write+read 1000x4KiB | 22.00 | 15.97 | 0.73x |
-| FS sync stat(2000x) + readdir(200x100) | 7.00 | 6.35 | 0.91x |
-| FS sync 32MiB write+read (64KiB chunks) | 16.00 | 15.99 | 1.00x |
-| FS async promises.readFile 8x128x16KiB | 8.00 | 3.88 | 0.48x |
-| FS stream ReadStream->WriteStream 16MiB | 18.00 | 11.46 | 0.64x |
-| TCP echo ping-pong 2000x64B | 22.00 | 14.33 | 0.65x |
-| TCP loopback bulk 32MiB (64KiB chunks) | 9.00 | 15.20 | 1.69x |
-| TCP 100 concurrent sockets x 20 echoes | 40.00 | 37.94 | 0.95x |
-| HTTP/1.1 keep-alive 16 clients x 100 reqs | 80.00 | 46.12 | 0.58x |
-| HTTP/1.1 chunked 100 reqs x 16x8KiB (12.8MiB) | 19.00 | 14.54 | 0.77x |
-| **Geomean (10 cases)** | — | — | **0.79x** |
+| FS sync write+read 1000x4KiB | 20.00 | 15.33 | 0.77x |
+| FS sync stat(2000x) + readdir(200x100) | 7.00 | 5.87 | 0.84x |
+| FS sync 32MiB write+read (64KiB chunks) | 17.00 | 15.08 | 0.89x |
+| FS async promises.readFile 8x128x16KiB | 7.00 | 6.20 | 0.89x |
+| FS stream ReadStream->WriteStream 16MiB | 11.00 | 12.07 | 1.10x |
+| TCP echo ping-pong 2000x64B | 20.00 | 13.79 | 0.69x |
+| TCP loopback bulk 32MiB (64KiB chunks) | 8.00 | 18.13 | 2.27x |
+| TCP 100 concurrent sockets x 20 echoes | 44.00 | 43.29 | 0.98x |
+| HTTP/1.1 keep-alive 16 clients x 100 reqs | 63.00 | 47.81 | 0.76x |
+| HTTP/1.1 chunked 100 reqs x 16x8KiB (12.8MiB) | 18.00 | 14.27 | 0.79x |
+| TLS echo ping-pong 2000x64B | 37.00 | 16.19 | 0.44x |
+| TLS loopback bulk 32MiB (64KiB chunks) | 55.00 | 25.11 | 0.46x |
+| HTTPS/1.1 keep-alive 16 clients x 100 reqs | 97.00 | 69.90 | 0.72x |
+| HTTPS/1.1 fresh-conn 200 reqs (TLS handshake) | 306.00 | 230.13 | 0.75x |
+| **Geomean (14 cases)** | — | — | **0.81x** |
+
+Compared against the pre-tuning baseline on the same host, `HTTPS/1.1
+keep-alive` improved `34.4x` (`3339 ms` -> `97 ms`), `TLS echo ping-pong`
+improved `2.78x` (`103 ms` -> `37 ms`, cutting context switches from `26,224`
+to `21`), `TLS loopback bulk` improved `1.51x` (`83 ms` -> `55 ms`), `HTTPS/1.1
+fresh-conn` improved `1.42x` (`436 ms` -> `306 ms`), `HTTP/1.1 keep-alive`
+improved `1.32x` (`83 ms` -> `63 ms`), `TCP echo ping-pong` improved `1.15x`
+(`23 ms` -> `20 ms`), and cold startup (`scripts/bench_vs_node.py`) dropped
+from `4.31 ms` to `3.91 ms` (`4.97x` faster than Node `19.42 ms`).
 
 ### Cold CLI and steady JS
 
