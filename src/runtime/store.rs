@@ -59,6 +59,9 @@ pub struct Store {
     /// Saved `active_jit_chains` for paused cooperative sub-fibers (`0` = main domain fiber,
     /// `fiber_id >= 1` = sub-fiber) so WasmGC traces every suspended fiber's JIT stack frames.
     pub(super) suspended_jit_chains: HashMap<u32, Vec<(u64, u64)>>,
+    /// Saved `active_temp_roots` for paused cooperative sub-fibers so sub-fiber
+    /// completion never wipes parent/sibling temporary GC roots.
+    pub(super) suspended_temp_roots: HashMap<u32, Vec<RawVal>>,
     /// Temporary GC roots pinned while inside host callbacks or helper allocations.
     pub(super) active_temp_roots: Vec<RawVal>,
     pub(super) code_ranges: Vec<CodeRange>,
@@ -149,6 +152,7 @@ impl Store {
             gc: GcHeap::new(config.max_gc_objects, config.max_gc_bytes),
             active_jit_chains: Vec::new(),
             suspended_jit_chains: HashMap::new(),
+            suspended_temp_roots: HashMap::new(),
             active_temp_roots: Vec::new(),
             code_ranges: Vec::new(),
             mem_slabs: Vec::new(),
@@ -352,6 +356,12 @@ impl Store {
                     // JIT frames on their pinned `FiberStack`s until resumed or unwound.
                     unsafe { self.trace_jit_chain(rbp, ret_pc) };
                 }
+            }
+        }
+        // Trace suspended cooperative sub-fiber temporary GC roots.
+        for roots in self.suspended_temp_roots.values() {
+            for &raw in roots {
+                self.gc.mark_raw(raw);
             }
         }
 
@@ -2242,23 +2252,30 @@ impl Store {
         self.sync_runtime_pointers();
     }
 
-    /// Moves the current fiber's `active_jit_chains` into `suspended_jit_chains`
-    /// under `key` so WasmGC continues tracing it while another fiber runs.
+    /// Moves the current fiber's `active_jit_chains` and `active_temp_roots`
+    /// into suspended maps under `key` so WasmGC continues tracing them while
+    /// another fiber runs and sub-fiber exits never clear sibling temp roots.
     pub(crate) fn suspend_active_jit_chain(&mut self, key: u32) {
         let chain = std::mem::take(&mut self.active_jit_chains);
         if !chain.is_empty() {
             self.suspended_jit_chains.insert(key, chain);
         }
+        let temp_roots = std::mem::take(&mut self.active_temp_roots);
+        if !temp_roots.is_empty() {
+            self.suspended_temp_roots.insert(key, temp_roots);
+        }
     }
 
-    /// Restores `key`'s paused `active_jit_chains` back onto the running fiber.
+    /// Restores `key`'s paused `active_jit_chains` and `active_temp_roots`.
     pub(crate) fn resume_active_jit_chain(&mut self, key: u32) {
         self.active_jit_chains = self.suspended_jit_chains.remove(&key).unwrap_or_default();
+        self.active_temp_roots = self.suspended_temp_roots.remove(&key).unwrap_or_default();
     }
 
-    /// Drops any suspended JIT chain metadata for a retired sub-fiber `key`.
+    /// Drops any suspended JIT chain and temp root metadata for a retired sub-fiber `key`.
     pub(crate) fn drop_suspended_jit_chain(&mut self, key: u32) {
         self.suspended_jit_chains.remove(&key);
+        self.suspended_temp_roots.remove(&key);
     }
 
     /// Validates `args` against `func_addr`'s canonical signature, returning the

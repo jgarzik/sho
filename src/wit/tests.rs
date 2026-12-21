@@ -739,4 +739,42 @@ world svc {
         )),
         "expected FuncAsyncMismatch, got {errs:?}"
     );
+
+    // Interface-level async mismatch (exported interface function sync vs WIT `async func`)
+    // must also be caught by `validate_component_against_world`.
+    let iface_wit = r#"
+        package demo:http03@0.3.0;
+        interface handler {
+            handle: async func(x: u32) -> u32;
+        }
+        world proxy {
+            export handler;
+        }
+    "#;
+    let iface_res = Resolve::parse_str(iface_wit).expect("parse iface_wit");
+    let bad_iface_wat = r#"(component
+      (core module $m (func (export "h") (param i32) (result i32) local.get 0))
+      (core instance $i (instantiate $m))
+      (alias core export $i "h" (core func $h))
+      (type $sf (func (param "x" u32) (result u32)))
+      (func $fl (type $sf) (canon lift (core func $h)))
+      (instance $inst (export "handle" (func $fl)))
+      (export "demo:http03/handler@0.3.0" (instance $inst))
+    )"#;
+    let buf3 = wast::parser::ParseBuffer::new(bad_iface_wat).unwrap();
+    let mut c3 = wast::parser::parse::<wast::Wat<'_>>(&buf3).unwrap();
+    let comp3 = decode_component(&c3.encode().unwrap()).unwrap();
+    let errs3 = validate_component_against_world(&comp3, &iface_res, Some("proxy")).unwrap_err();
+    assert!(
+        errs3.iter().any(|e| matches!(
+            e,
+            ConformanceError::FuncAsyncMismatch {
+                direction: "export",
+                expected_async: true,
+                actual_async: false,
+                ..
+            }
+        )),
+        "expected interface-level FuncAsyncMismatch, got {errs3:?}"
+    );
 }

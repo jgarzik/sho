@@ -848,7 +848,7 @@ pub(super) struct DomainDynamicCodeState {
     pub(super) memories: HashMap<u32, crate::runtime::MemoryHandle>,
     pub(super) tables: HashMap<u32, crate::runtime::TableHandle>,
     pub(super) globals: HashMap<u32, crate::runtime::GlobalHandle>,
-    pub(super) sub_fibers: HashMap<u32, Box<SubFiberExec>>,
+    pub(super) sub_fibers: HashMap<u32, RawSubFiberExec>,
     pub(super) active_sub_fibers: Vec<u32>,
     pub(super) free_table_slots: Vec<(u32, u32)>,
     pub(super) funcref_slot_cache: HashMap<(u32, u32), u32>,

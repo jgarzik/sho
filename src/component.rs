@@ -1731,7 +1731,10 @@ impl<'a> Reader<'a> {
 
     fn read_canon_opts(&mut self) -> Result<Vec<CanonOpt>, ComponentError> {
         let n = self.read_vec_len()?;
-        let mut opts = Vec::with_capacity(self.bounded_cap(n));
+        if n > 64 {
+            return Err(ComponentError::LimitExceeded("too many canonical options"));
+        }
+        let mut opts = Vec::with_capacity(n);
         for _ in 0..n {
             match self.read_u8()? {
                 0x00 => opts.push(CanonOpt::Encoding(StringEncoding::Utf8)),

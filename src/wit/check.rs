@@ -290,16 +290,38 @@ fn check_import_desc(
                 for decl in decls {
                     if let InstanceDecl::Export {
                         name: member,
-                        desc: ExternDesc::Func(_),
+                        desc: ExternDesc::Func(fn_ty_idx),
                     } = decl
-                        && !funcs.contains_key(member)
-                        && !member.starts_with("[resource-")
                     {
-                        errors.push(ConformanceError::MissingInterfaceMember {
-                            direction: "import",
-                            interface: name.to_owned(),
-                            member: member.clone(),
-                        });
+                        if let Some(expected_fn) = funcs.get(member) {
+                            if let Some(Some(ComponentType::Func(cft))) =
+                                type_space.get(*fn_ty_idx as usize)
+                            {
+                                let full_name = format!("{name}#{member}");
+                                if cft.params.len() != expected_fn.params.len() {
+                                    errors.push(ConformanceError::FuncArityMismatch {
+                                        direction: "import",
+                                        name: full_name.clone(),
+                                        expected_params: expected_fn.params.len(),
+                                        actual_params: cft.params.len(),
+                                    });
+                                }
+                                if cft.is_async != expected_fn.is_async {
+                                    errors.push(ConformanceError::FuncAsyncMismatch {
+                                        direction: "import",
+                                        name: full_name,
+                                        expected_async: expected_fn.is_async,
+                                        actual_async: cft.is_async,
+                                    });
+                                }
+                            }
+                        } else if !member.starts_with("[resource-") {
+                            errors.push(ConformanceError::MissingInterfaceMember {
+                                direction: "import",
+                                interface: name.to_owned(),
+                                member: member.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -374,10 +396,12 @@ fn exported_func_type_idx(comp: &Component, func_idx: u32) -> Option<u32> {
     func_types.get(func_idx as usize).copied().flatten()
 }
 
+type InstanceFuncExports<'a> = Vec<(&'a str, Option<u32>)>;
+
 fn instance_type_func_exports<'a>(
     type_space: &[Option<&'a ComponentType>],
     ty_idx: u32,
-) -> Option<Vec<&'a str>> {
+) -> Option<InstanceFuncExports<'a>> {
     if let Some(Some(ComponentType::Instance(decls))) = type_space.get(ty_idx as usize) {
         Some(
             decls
@@ -385,8 +409,8 @@ fn instance_type_func_exports<'a>(
                 .filter_map(|d| match d {
                     InstanceDecl::Export {
                         name,
-                        desc: ExternDesc::Func(_),
-                    } => Some(name.as_str()),
+                        desc: ExternDesc::Func(fn_ty_idx),
+                    } => Some((name.as_str(), Some(*fn_ty_idx))),
                     _ => None,
                 })
                 .collect(),
@@ -400,8 +424,8 @@ fn exported_instance_members<'a>(
     comp: &'a Component,
     type_space: &[Option<&'a ComponentType>],
     inst_idx: u32,
-) -> Option<Vec<&'a str>> {
-    let mut inst_members: Vec<Option<Vec<&'a str>>> = Vec::new();
+) -> Option<InstanceFuncExports<'a>> {
+    let mut inst_members: Vec<Option<InstanceFuncExports<'a>>> = Vec::new();
     for item in &comp.items {
         match *item {
             crate::component::ComponentItem::Import(i) => {
@@ -414,7 +438,7 @@ fn exported_instance_members<'a>(
                     ComponentInstance::FromExports(exps) => Some(
                         exps.iter()
                             .filter(|(_, s, _)| *s == Sort::Func)
-                            .map(|(n, _, _)| n.as_str())
+                            .map(|(n, _, fidx)| (n.as_str(), exported_func_type_idx(comp, *fidx)))
                             .collect(),
                     ),
                     ComponentInstance::Instantiate { .. } => None,
@@ -457,26 +481,44 @@ fn check_export_sort(
 ) {
     match (expected, sort) {
         (WorldExtern::Interface { funcs, .. }, Sort::Instance) => {
-            if let Some(ExternDesc::Instance(ty_idx)) = desc
-                && let Some(exported_names) = instance_type_func_exports(type_space, *ty_idx)
-            {
-                for fn_name in funcs.keys() {
-                    if !exported_names.contains(&fn_name.as_str()) {
-                        errors.push(ConformanceError::MissingInterfaceMember {
-                            direction: "export",
-                            interface: name.to_owned(),
-                            member: fn_name.clone(),
-                        });
-                    }
+            let exported_funcs = match desc {
+                Some(ExternDesc::Instance(ty_idx)) => {
+                    instance_type_func_exports(type_space, *ty_idx)
                 }
-            } else if let Some(exported_names) = exported_instance_members(comp, type_space, idx) {
-                for fn_name in funcs.keys() {
-                    if !exported_names.contains(&fn_name.as_str()) {
-                        errors.push(ConformanceError::MissingInterfaceMember {
+                _ => exported_instance_members(comp, type_space, idx),
+            };
+            if let Some(exported_funcs) = exported_funcs {
+                for (fn_name, expected_fn) in funcs {
+                    match exported_funcs.iter().find(|(n, _)| *n == fn_name.as_str()) {
+                        None => errors.push(ConformanceError::MissingInterfaceMember {
                             direction: "export",
                             interface: name.to_owned(),
                             member: fn_name.clone(),
-                        });
+                        }),
+                        Some((_, Some(fn_ty_idx))) => {
+                            if let Some(Some(ComponentType::Func(cft))) =
+                                type_space.get(*fn_ty_idx as usize)
+                            {
+                                let full_name = format!("{name}#{fn_name}");
+                                if cft.params.len() != expected_fn.params.len() {
+                                    errors.push(ConformanceError::FuncArityMismatch {
+                                        direction: "export",
+                                        name: full_name.clone(),
+                                        expected_params: expected_fn.params.len(),
+                                        actual_params: cft.params.len(),
+                                    });
+                                }
+                                if cft.is_async != expected_fn.is_async {
+                                    errors.push(ConformanceError::FuncAsyncMismatch {
+                                        direction: "export",
+                                        name: full_name,
+                                        expected_async: expected_fn.is_async,
+                                        actual_async: cft.is_async,
+                                    });
+                                }
+                            }
+                        }
+                        Some((_, None)) => {}
                     }
                 }
             }

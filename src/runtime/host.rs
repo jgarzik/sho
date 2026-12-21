@@ -1071,13 +1071,6 @@ impl<'a> HostCaller<'a> {
         })
     }
 
-    /// Returns the raw `*mut Store` owned by the domain for cooperative
-    /// sub-fiber switching (`WASM_CTL_FIBER_*`).
-    #[inline]
-    pub(crate) fn raw_store_ptr(&mut self) -> *mut Store {
-        self.store.store_rt.store
-    }
-
     /// Validates `args` against `func_addr` before spawning a cooperative sub-fiber.
     #[inline]
     pub(crate) fn validate_func_args_for_fiber(

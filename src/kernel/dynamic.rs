@@ -1260,7 +1260,8 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
                             .read_instance_memory0(js_inst_id, buf_ptr, wire_len)
                             .ok_or_else(|| HostError::new("js import memory read fault"))
                     })();
-                    if !inner_caller.is_cancelled()
+                    if call_result.is_ok()
+                        && !inner_caller.is_cancelled()
                         && let Err(fe) = inner_caller.call_func_by_addr(
                             free_addr,
                             &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
