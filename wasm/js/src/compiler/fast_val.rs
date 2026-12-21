@@ -197,7 +197,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_faddr);
         self.body.local_get(tmp);
         self.body.i64_store(3, s_slot * 8);
-        let f = self.mc.import_fn("js_rt_unary", 4, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::Unary);
         self.body.local_get(P_RT);
         self.body.i32_const(crate::abi::UNOP_POS as i32);
         self.emit_abs_slot(s_slot);
@@ -240,7 +240,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_faddr);
         self.body.i64_const(V_INT_BIAS as i64);
         self.body.i64_store(3, z_slot * 8);
-        let f = self.mc.import_fn("js_rt_binop", 5, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
         self.body.local_get(P_RT);
         self.body.i32_const(crate::abi::BINOP_BIT_OR as i32);
         self.emit_abs_slot(s_slot);
@@ -697,7 +697,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(self.l_faddr);
                 self.body.local_get(arg_val);
                 self.body.i64_store(3, s_slot * 8);
-                let f = self.mc.import_fn("js_rt_unary", 4, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::Unary);
                 self.body.local_get(P_RT);
                 self.body.i32_const(crate::abi::UNOP_NEG as i32);
                 self.emit_abs_slot(s_slot);
@@ -781,7 +781,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.local_get(self.l_faddr);
                     self.body.local_get(arg_val);
                     self.body.i64_store(3, a_slot * 8);
-                    let f_math = self.mc.import_fn("js_rt_math_unary", 4, true);
+                    let f_math = self.mc.import_rt(crate::rt_abi::RtFn::MathUnary);
                     self.body.local_get(P_RT);
                     self.body.i32_const(math_op as i32);
                     self.emit_abs_slot(a_slot);
@@ -1218,7 +1218,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.body.else_op();
                             let mark = self.save_temps();
                             let new_slot = self.alloc_slot();
-                            let f_inc = self.mc.import_fn("js_rt_inc_dec", 4, true);
+                            let f_inc = self.mc.import_rt(crate::rt_abi::RtFn::IncDec);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(slot);
                             self.emit_abs_slot(new_slot);
@@ -1808,15 +1808,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(fast_kind);
         self.body.if_void();
         self.wasm_depth += 1;
-        let f_get = self.mc.import_fn_sig_ret(
-            "js_rt_map_get_fast",
-            &[
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I64,
-            ],
-            &[crate::wasm_emit::WasmType::I64],
-        );
+        let f_get = self.mc.import_rt(crate::rt_abi::RtFn::MapGetFast);
         self.body.local_get(P_RT);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
@@ -1880,16 +1872,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(fast_kind);
         self.body.if_void();
         self.wasm_depth += 1;
-        let f_set = self.mc.import_fn_sig_ret(
-            "js_rt_map_set_fast",
-            &[
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I64,
-                crate::wasm_emit::WasmType::I64,
-            ],
-            &[],
-        );
+        let f_set = self.mc.import_rt(crate::rt_abi::RtFn::MapSetFast);
         self.body.local_get(P_RT);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
@@ -1946,15 +1929,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(fast_kind);
         self.body.if_void();
         self.wasm_depth += 1;
-        let f_add = self.mc.import_fn_sig_ret(
-            "js_rt_set_add_fast",
-            &[
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I64,
-            ],
-            &[],
-        );
+        let f_add = self.mc.import_rt(crate::rt_abi::RtFn::SetAddFast);
         self.body.local_get(P_RT);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
@@ -2060,23 +2035,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(kind_tmp);
         self.body.if_void();
         self.wasm_depth += 1;
-        let map_fn_name = if is_delete {
-            "js_rt_map_delete_fast"
+        let map_fn = if is_delete {
+            crate::rt_abi::RtFn::MapDeleteFast
         } else {
-            "js_rt_map_has_fast"
+            crate::rt_abi::RtFn::MapHasFast
         };
-        let set_fn_name = if is_delete {
-            "js_rt_set_delete_fast"
+        let set_fn = if is_delete {
+            crate::rt_abi::RtFn::SetDeleteFast
         } else {
-            "js_rt_set_has_fast"
+            crate::rt_abi::RtFn::SetHasFast
         };
-        let sig = &[
-            crate::wasm_emit::WasmType::I32,
-            crate::wasm_emit::WasmType::I32,
-            crate::wasm_emit::WasmType::I64,
-        ];
-        let f_map = self.mc.import_fn_sig(map_fn_name, sig, true);
-        let f_set = self.mc.import_fn_sig(set_fn_name, sig, true);
+        let f_map = self.mc.import_rt(map_fn);
+        let f_set = self.mc.import_rt(set_fn);
         self.body.local_get(kind_tmp);
         self.body.i32_const(1);
         self.body.i32_eq();
@@ -2161,16 +2131,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(fast_kind);
         self.body.if_void();
         self.wasm_depth += 1;
-        let f_then = self.mc.import_fn_sig_ret(
-            "js_rt_promise_then_fast",
-            &[
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I64,
-                crate::wasm_emit::WasmType::I64,
-            ],
-            &[crate::wasm_emit::WasmType::I64],
-        );
+        let f_then = self.mc.import_rt(crate::rt_abi::RtFn::PromiseThenFast);
         self.body.local_get(P_RT);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
@@ -2431,7 +2392,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_faddr);
         self.body.local_get(val_loc);
         self.body.i64_store(3, v_slot * 8);
-        let f_push = self.mc.import_fn("js_rt_array_push_intrinsic", 4, true);
+        let f_push = self.mc.import_rt(crate::rt_abi::RtFn::ArrayPushIntrinsic);
         self.body.local_get(P_RT);
         self.emit_abs_slot(a_slot);
         self.emit_abs_slot(v_slot);
@@ -2595,7 +2556,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i64_add();
         }
         self.body.i64_store(3, i_slot * 8);
-        let f_cc = self.mc.import_fn("js_rt_str_char_code_at", 4, true);
+        let f_cc = self.mc.import_rt(crate::rt_abi::RtFn::StrCharCodeAt);
         self.body.local_get(P_RT);
         self.emit_abs_slot(s_slot);
         self.emit_abs_slot(i_slot);
@@ -2676,7 +2637,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(fast_kind);
         self.body.if_void();
         self.wasm_depth += 1;
-        let f_sl = self.mc.import_fn("js_rt_str_slice", 5, true);
+        let f_sl = self.mc.import_rt(crate::rt_abi::RtFn::StrSlice);
         self.body.local_get(P_RT);
         self.emit_abs_slot(s_slot);
         self.emit_abs_slot(args_base);
@@ -2744,7 +2705,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(fast_kind);
         self.body.if_void();
         self.wasm_depth += 1;
-        let f_io = self.mc.import_fn("js_rt_str_index_of", 4, true);
+        let f_io = self.mc.import_rt(crate::rt_abi::RtFn::StrIndexOf);
         self.body.local_get(P_RT);
         self.emit_abs_slot(s_slot);
         self.emit_abs_slot(args_base);
@@ -2798,7 +2759,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Cold fallback (TDZ ReferenceError).
         let mark = self.save_temps();
         let dst_slot = self.alloc_slot();
-        let f = self.mc.import_fn("js_rt_env_get", 5, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::EnvGet);
         self.body.local_get(P_RT);
         self.body.local_get(self.l_cur_env);
         self.body.i32_const(0);
@@ -2850,17 +2811,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_faddr);
         self.body.local_get(val_loc);
         self.body.i64_store(3, src_slot * 8);
-        let f = self.mc.import_fn_sig(
-            "js_rt_env_set",
-            &[
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I64,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I32,
-            ],
-            true,
-        );
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::EnvSet);
         let hops_slot = u64::from(slot) << 32;
         self.body.local_get(P_RT);
         self.body.local_get(self.l_cur_env);
@@ -3344,7 +3295,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
 
         // 8. Cold fallback: `js_rt_call`.
-        self.emit_call_helper("js_rt_call", callee_slot, this_slot, args_base, argc, dst);
+        self.emit_call_helper(
+            crate::rt_abi::RtFn::Call,
+            callee_slot,
+            this_slot,
+            args_base,
+            argc,
+            dst,
+        );
         self.emit_check_throw();
 
         self.body.end(); // $done
@@ -3404,7 +3362,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_faddr);
         self.body.local_get(val_loc);
         self.body.i64_store(3, tmp * 8);
-        let f_to_bool = self.mc.import_fn("js_rt_to_bool", 2, true);
+        let f_to_bool = self.mc.import_rt(crate::rt_abi::RtFn::ToBool);
         self.body.local_get(P_RT);
         self.emit_abs_slot(tmp);
         self.body.call(f_to_bool);
@@ -3511,17 +3469,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     ) {
         let ic_off = ic * crate::gc::FAST_IC_STRIDE;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
-        let f = self.mc.import_fn_sig(
-            "js_rt_get_prop_ic",
-            &[
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I64,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I32,
-            ],
-            true,
-        );
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::GetPropIc);
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -4001,17 +3949,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let ic_off = ic * crate::gc::FAST_IC_STRIDE;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
         let strict_hi = if self.is_strict { 1u64 << 32 } else { 0u64 };
-        let f = self.mc.import_fn_sig(
-            "js_rt_set_prop_ic",
-            &[
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I64,
-                crate::wasm_emit::WasmType::I32,
-                crate::wasm_emit::WasmType::I64,
-                crate::wasm_emit::WasmType::I32,
-            ],
-            true,
-        );
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::SetPropIc);
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -4133,7 +4071,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i64_const((strict_hi | (id as u64)) as i64);
             }
             SymRef::Portable(idx) => {
-                let fs = self.mc.import_fn("js_rt_script_sym", 3, true);
+                let fs = self.mc.import_rt(crate::rt_abi::RtFn::ScriptSym);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(idx as i32);
@@ -4156,7 +4094,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     /// Dense-array GET fast path when `idx_val` is already an unboxed signed `i64`.
     pub(super) fn emit_get_elem_fast_int_val(&mut self, obj_val: u32, idx_val: u32, res_loc: u32) {
-        let f = self.mc.import_fn("js_rt_get_elem", 4, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::GetElem);
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -4223,7 +4161,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     /// Dense-array SET fast path when `idx_val` is already an unboxed signed `i64`.
     pub(super) fn emit_set_elem_fast_int_val(&mut self, obj_val: u32, idx_val: u32, val_loc: u32) {
-        let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::SetElem);
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -4337,7 +4275,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     pub(super) fn emit_get_elem_fast_val(&mut self, obj_val: u32, key_val: u32, res_loc: u32) {
-        let f = self.mc.import_fn("js_rt_get_elem", 4, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::GetElem);
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -4409,7 +4347,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     pub(super) fn emit_set_elem_fast_val(&mut self, obj_val: u32, key_val: u32, val_loc: u32) {
-        let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::SetElem);
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -4491,7 +4429,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// into `res_loc`, falling back to `js_rt_global_get` on TDZ (`V_EMPTY`),
     /// undeclared cells, or `vm.runInContext` sandbox swaps (`global_lex_len == 0`).
     pub(super) fn emit_global_lex_get_val(&mut self, sym: SymRef, cell_idx: u32, res_loc: u32) {
-        let f = self.mc.import_fn("js_rt_global_get", 3, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::GlobalGet);
         let byte_off = cell_idx * crate::gc::GLOBAL_LEX_CELL_STRIDE;
 
         self.body.block_void();
@@ -4535,7 +4473,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// `js_rt_global_set` on `const` TypeError, TDZ, undeclared cells, or
     /// `vm.runInContext`.
     pub(super) fn emit_global_lex_set_val(&mut self, sym: SymRef, cell_idx: u32, val_loc: u32) {
-        let f = self.mc.import_fn("js_rt_global_set", 4, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::GlobalSet);
         let byte_off = cell_idx * crate::gc::GLOBAL_LEX_CELL_STRIDE;
 
         self.body.block_void();
@@ -5052,7 +4990,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_faddr);
         self.body.local_get(r_val);
         self.body.i64_store(3, r_slot * 8);
-        let f = self.mc.import_fn("js_rt_binop", 5, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
         self.body.local_get(P_RT);
         self.body.i32_const(code as i32);
         self.emit_abs_slot(l_slot);
@@ -5131,7 +5069,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_faddr);
         self.body.local_get(r_val);
         self.body.i64_store(3, r_slot * 8);
-        let f = self.mc.import_fn("js_rt_binop", 5, true);
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
         self.body.local_get(P_RT);
         self.body.i32_const(code as i32);
         self.emit_abs_slot(l_slot);

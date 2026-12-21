@@ -249,7 +249,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Stmt::Throw(expr) => {
                 let tmp = self.alloc_slot();
                 self.compile_expr(expr, tmp)?;
-                let f = self.mc.import_fn("js_rt_throw", 2, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::Throw);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(tmp);
                 self.body.call(f);
@@ -285,7 +285,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let tmp = self.alloc_slot();
                         let env_snap = self.all_envs_snapshot();
                         let child = self.mc.compile_nested_function(f, &env_snap, true, false)?;
-                        let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                        let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
                         self.body.local_get(P_RT);
                         self.body.i32_const(self.mc.script_id as i32);
                         self.body.i32_const(child as i32);
@@ -342,7 +342,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let env_snap = self.all_envs_snapshot();
                 let child_idx = self.mc.compile_nested_function(f, &env_snap, true, false)?;
                 let tmp = self.alloc_slot();
-                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(child_idx as i32);
@@ -546,7 +546,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Per-iteration env clone BEFORE update so closures captured during this
         // iteration keep this iteration's binding values (ES6 14.7.4.3).
         if let Some(root_slot) = env_root_for_clone {
-            let f_clone = self.mc.import_fn("js_rt_env_clone", 3, true);
+            let f_clone = self.mc.import_rt(crate::rt_abi::RtFn::EnvClone);
             self.body.local_get(P_RT);
             self.body.local_get(self.l_cur_env);
             self.emit_abs_slot(root_slot);
@@ -589,7 +589,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let item_slot = self.alloc_slot();
         self.compile_expr(right, rhs_slot)?;
 
-        let f_iter = self.mc.import_fn("js_rt_for_in_keys", 3, true);
+        let f_iter = self.mc.import_rt(crate::rt_abi::RtFn::ForInKeys);
         self.body.local_get(P_RT);
         self.emit_abs_slot(rhs_slot);
         self.emit_abs_slot(arr_slot);
@@ -598,7 +598,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         let l_len = self.add_i32_local();
         let l_idx = self.add_i32_local();
-        let f_len = self.mc.import_fn("js_rt_array_len", 2, true);
+        let f_len = self.mc.import_rt(crate::rt_abi::RtFn::ArrayLen);
         self.body.local_get(P_RT);
         self.emit_abs_slot(arr_slot);
         self.body.call(f_len);
@@ -625,7 +625,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_eqz();
         self.body.br_if(self.wasm_depth - break_depth);
 
-        let f_get = self.mc.import_fn("js_rt_array_get_unchecked", 4, false);
+        let f_get = self.mc.import_rt(crate::rt_abi::RtFn::ArrayGetUnchecked);
         self.body.local_get(P_RT);
         self.emit_abs_slot(arr_slot);
         self.body.local_get(l_idx);
@@ -713,7 +713,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let item_slot = self.alloc_slot();
         self.compile_expr(right, rhs_slot)?;
 
-        let f_open = self.mc.import_fn("js_rt_iter_open", 4, true);
+        let f_open = self.mc.import_rt(crate::rt_abi::RtFn::IterOpen);
         self.body.local_get(P_RT);
         self.emit_abs_slot(rhs_slot);
         self.emit_abs_slot(iter_slot);
@@ -747,7 +747,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let loop_depth = self.wasm_depth;
 
         // Step iterator: 0 = value, 1 = done, 2 = next() threw (do NOT close iterator).
-        let f_step = self.mc.import_fn("js_rt_iter_step", 4, true);
+        let f_step = self.mc.import_rt(crate::rt_abi::RtFn::IterStep);
         self.body.local_get(P_RT);
         self.emit_abs_slot(iter_slot);
         self.emit_abs_slot(next_slot);
@@ -846,7 +846,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     pub(super) fn emit_iter_close_if_open(&mut self, iter_slot: u32, l_iter_open: u32) {
         let l_is_throw = self.add_i32_local();
         let l_close_status = self.add_i32_local();
-        let f_close = self.mc.import_fn("js_rt_iter_close", 3, true);
+        let f_close = self.mc.import_rt(crate::rt_abi::RtFn::IterClose);
 
         self.body.local_get(l_iter_open);
         self.body.if_void();
@@ -997,7 +997,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let env_snap = self.all_envs_snapshot();
                 let child_idx = self.mc.compile_nested_function(f, &env_snap, true, false)?;
                 let tmp = self.alloc_slot();
-                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(child_idx as i32);
@@ -1174,7 +1174,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // 2. Catch block (if present, `$abrupt == ABRUPT_THROW`, and not exiting via `process.exit`)
         if let Some((pat, cbody)) = catch {
-            let f_exiting = self.mc.import_fn("js_rt_is_exiting", 1, true);
+            let f_exiting = self.mc.import_rt(crate::rt_abi::RtFn::IsExiting);
             self.body.local_get(self.l_abrupt);
             self.body.i32_const(ABRUPT_THROW);
             self.body.i32_eq();
@@ -1189,7 +1189,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_set(self.l_abrupt);
 
             let exc_slot = self.alloc_slot();
-            let f_take = self.mc.import_fn("js_rt_take_exception", 2, false);
+            let f_take = self.mc.import_rt(crate::rt_abi::RtFn::TakeException);
             self.body.local_get(P_RT);
             self.emit_abs_slot(exc_slot);
             self.body.call(f_take);
@@ -1236,7 +1236,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // 3. Finally block (skipped when unwinding an uncatchable `process.exit()`)
         if let Some(fbody) = finally {
-            let f_exiting = self.mc.import_fn("js_rt_is_exiting", 1, true);
+            let f_exiting = self.mc.import_rt(crate::rt_abi::RtFn::IsExiting);
             self.body.local_get(self.l_abrupt);
             self.body.i32_const(ABRUPT_THROW);
             self.body.i32_ne();
@@ -1257,7 +1257,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i32_eq();
             self.body.if_void();
             self.wasm_depth += 1;
-            let f_take = self.mc.import_fn("js_rt_take_exception", 2, false);
+            let f_take = self.mc.import_rt(crate::rt_abi::RtFn::TakeException);
             self.body.local_get(P_RT);
             self.emit_abs_slot(saved_exc_slot);
             self.body.call(f_take);
@@ -1292,7 +1292,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i32_eq();
             self.body.if_void();
             self.wasm_depth += 1;
-            let f_restore = self.mc.import_fn("js_rt_restore_exception", 2, false);
+            let f_restore = self.mc.import_rt(crate::rt_abi::RtFn::RestoreException);
             self.body.local_get(P_RT);
             self.emit_abs_slot(saved_exc_slot);
             self.body.call(f_restore);

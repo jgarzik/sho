@@ -29,6 +29,7 @@ pub mod parser;
 pub mod proxy;
 pub mod regexp_bridge;
 pub mod regexp_builtins;
+pub mod rt_abi;
 pub mod runtime;
 pub mod shadow_realm;
 pub(crate) mod slab_alloc;

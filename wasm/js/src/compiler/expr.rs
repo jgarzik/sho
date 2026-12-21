@@ -147,7 +147,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let bi = crate::bigint::JsBigInt::parse_literal(raw)
                     .ok_or_else(|| format!("SyntaxError: invalid BigInt literal `{raw}n`"))?;
                 let idx = self.mc.intern_bigint_const(bi);
-                let f = self.mc.import_fn("js_rt_const_bigint", 4, false);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::ConstBigint);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(idx as i32);
@@ -162,7 +162,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::RegExp { pattern, flags } => {
                 let pat_idx = self.mc.intern_str_const(pattern);
                 let flags_idx = self.mc.intern_str_const(flags);
-                let f = self.mc.import_fn("js_rt_new_regexp", 5, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::NewRegexp);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(pat_idx as i32);
@@ -195,7 +195,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_store_undefined(dst);
                     Ok(())
                 } else {
-                    let f = self.mc.import_fn("js_rt_get_new_target", 2, false);
+                    let f = self.mc.import_rt(crate::rt_abi::RtFn::GetNewTarget);
                     self.body.local_get(P_RT);
                     self.emit_abs_slot(dst);
                     self.body.call(f);
@@ -203,7 +203,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
             }
             Expr::ImportMeta => {
-                let f = self.mc.import_fn("js_rt_module_meta", 3, false);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::ModuleMeta);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.emit_abs_slot(dst);
@@ -213,7 +213,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::DynamicImport(spec_expr) => {
                 let spec_slot = self.alloc_slot();
                 self.compile_expr(spec_expr, spec_slot)?;
-                let f = self.mc.import_fn("js_rt_dynamic_import", 4, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::DynamicImport);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.emit_abs_slot(spec_slot);
@@ -224,7 +224,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Ident(name) => self.emit_var_get(name, dst),
             Expr::Array(elems) => {
-                let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
+                let f_new = self.mc.import_rt(crate::rt_abi::RtFn::NewArray);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(dst);
                 self.body.call(f_new);
@@ -232,14 +232,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 for el in elems {
                     match el {
                         ArrayElem::Hole => {
-                            let f = self.mc.import_fn("js_rt_array_push_hole", 2, false);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::ArrayPushHole);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.body.call(f);
                         }
                         ArrayElem::Expr(e) => {
                             self.compile_expr(e, elem_tmp)?;
-                            let f = self.mc.import_fn("js_rt_array_push", 3, false);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::ArrayPush);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_abs_slot(elem_tmp);
@@ -247,7 +247,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                         ArrayElem::Spread(e) => {
                             self.compile_expr(e, elem_tmp)?;
-                            let f = self.mc.import_fn("js_rt_array_spread", 3, true);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::ArraySpread);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_abs_slot(elem_tmp);
@@ -345,12 +345,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.mc.const_shapes.push(sym_idxs);
                         Ok(shape_idx)
                     };
-                    let f_new = self.mc.import_fn("js_rt_new_object_shape", 5, false);
+                    let f_new = self.mc.import_rt(crate::rt_abi::RtFn::NewObjectShape);
                     self.body.local_get(P_RT);
                     match shape_expr {
                         Err(shape_id) => self.body.i32_const(shape_id as i32),
                         Ok(shape_idx) => {
-                            let f_sh = self.mc.import_fn("js_rt_script_shape", 3, true);
+                            let f_sh = self.mc.import_rt(crate::rt_abi::RtFn::ScriptShape);
                             self.body.local_get(P_RT);
                             self.body.i32_const(self.mc.script_id as i32);
                             self.body.i32_const(shape_idx as i32);
@@ -364,7 +364,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     return Ok(());
                 }
 
-                let f_new = self.mc.import_fn("js_rt_new_object", 2, false);
+                let f_new = self.mc.import_rt(crate::rt_abi::RtFn::NewObject);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(dst);
                 self.body.call(f_new);
@@ -375,7 +375,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         ObjProp::Prop(PropKey::Ident(k), v) if k != "__proto__" => {
                             let sym = self.mc.intern_sym(k);
                             self.compile_expr_named_sym(v, val_slot, sym)?;
-                            let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::DefinePropSym);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_sym_ref(sym);
@@ -387,7 +387,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         {
                             let sym = self.mc.intern_js_sym(k);
                             self.compile_expr_named_sym(v, val_slot, sym)?;
-                            let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::DefinePropSym);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_sym_ref(sym);
@@ -400,14 +400,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.compile_prop_key_to_slot(k, key_slot)?;
                             self.compile_expr(v, val_slot)?;
                             if !is_proto_lit && is_anonymous_fn_def(v) {
-                                let f_nm = self.mc.import_fn("js_rt_set_fn_name_val", 3, true);
+                                let f_nm = self.mc.import_rt(crate::rt_abi::RtFn::SetFnNameVal);
                                 self.body.local_get(P_RT);
                                 self.emit_abs_slot(val_slot);
                                 self.emit_abs_slot(key_slot);
                                 self.body.call(f_nm);
                                 self.emit_check_throw();
                             }
-                            let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::SetElem);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_abs_slot(key_slot);
@@ -422,14 +422,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             let child = self
                                 .mc
                                 .compile_nested_function(func, &env_snap, false, false)?;
-                            let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                            let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
                             self.body.local_get(P_RT);
                             self.body.i32_const(self.mc.script_id as i32);
                             self.body.i32_const(child as i32);
                             self.body.local_get(self.l_cur_env);
                             self.emit_abs_slot(val_slot);
                             self.body.call(f_mk);
-                            let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::SetElem);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_abs_slot(key_slot);
@@ -445,14 +445,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             let child = self
                                 .mc
                                 .compile_nested_function(func, &env_snap, false, false)?;
-                            let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                            let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
                             self.body.local_get(P_RT);
                             self.body.i32_const(self.mc.script_id as i32);
                             self.body.i32_const(child as i32);
                             self.body.local_get(self.l_cur_env);
                             self.emit_abs_slot(val_slot);
                             self.body.call(f_mk);
-                            let f = self.mc.import_fn("js_rt_define_accessor", 5, true);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::DefineAccessor);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_abs_slot(key_slot);
@@ -463,7 +463,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                         ObjProp::Spread(e) => {
                             self.compile_expr(e, val_slot)?;
-                            let f = self.mc.import_fn("js_rt_object_spread", 3, true);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::ObjectSpread);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_abs_slot(val_slot);
@@ -481,7 +481,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Template { quasis, exprs } => {
                 self.emit_const_js_str(&quasis[0], dst);
-                let f_cat = self.mc.import_fn("js_rt_concat_str", 4, true);
+                let f_cat = self.mc.import_rt(crate::rt_abi::RtFn::ConcatStr);
                 let tmp = self.alloc_slot();
                 for (i, e) in exprs.iter().enumerate() {
                     self.compile_expr(e, tmp)?;
@@ -534,19 +534,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let site_idx = self.mc.intern_template_site(cooked.clone(), raw.clone());
                 let arr_slot = self.alloc_slot();
                 let elem_tmp = self.alloc_slot();
-                let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
+                let f_new = self.mc.import_rt(crate::rt_abi::RtFn::NewArray);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(arr_slot);
                 self.body.call(f_new);
 
-                let f_tpl = self.mc.import_fn("js_rt_get_template_obj", 4, false);
+                let f_tpl = self.mc.import_rt(crate::rt_abi::RtFn::GetTemplateObj);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(site_idx as i32);
                 self.emit_abs_slot(elem_tmp);
                 self.body.call(f_tpl);
 
-                let f_push = self.mc.import_fn("js_rt_array_push", 3, false);
+                let f_push = self.mc.import_rt(crate::rt_abi::RtFn::ArrayPush);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(arr_slot);
                 self.emit_abs_slot(elem_tmp);
@@ -560,7 +560,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.call(f_push);
                 }
 
-                let f_call = self.mc.import_fn("js_rt_call_spread", 5, true);
+                let f_call = self.mc.import_rt(crate::rt_abi::RtFn::CallSpread);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(callee_slot);
                 self.emit_abs_slot(this_slot);
@@ -584,7 +584,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     false,
                     None,
                 )?;
-                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(child as i32);
@@ -607,7 +607,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     false,
                     None,
                 )?;
-                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(child as i32);
@@ -640,7 +640,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let pvar = format!("\0priv:{name}");
                 self.emit_var_get(&pvar, priv_slot)?;
                 self.compile_expr(rhs, obj_slot)?;
-                let f = self.mc.import_fn("js_rt_private_has", 4, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::PrivateHas);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(obj_slot);
                 self.emit_abs_slot(priv_slot);
@@ -820,7 +820,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 if self.is_arrow && self.resolve_var("$new_target").is_some() {
                     self.emit_var_get("$new_target", nt_slot)?;
                 } else {
-                    let f_nt = self.mc.import_fn("js_rt_get_new_target", 2, false);
+                    let f_nt = self.mc.import_rt(crate::rt_abi::RtFn::GetNewTarget);
                     self.body.local_get(P_RT);
                     self.emit_abs_slot(nt_slot);
                     self.body.call(f_nt);
@@ -844,7 +844,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.i32_eqz();
                     self.body.if_void();
                     self.wasm_depth += 1;
-                    self.emit_call_helper("js_rt_call", init_fn_slot, dst, dummy_dst, 0, dummy_dst);
+                    self.emit_call_helper(
+                        crate::rt_abi::RtFn::Call,
+                        init_fn_slot,
+                        dst,
+                        dummy_dst,
+                        0,
+                        dummy_dst,
+                    );
                     self.emit_check_throw();
                     self.body.end();
                     self.wasm_depth -= 1;
@@ -866,12 +873,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         ));
                     }
                 }
-                let helper_name = if self.in_static_class_member {
-                    "js_rt_get_super_prop_static"
+                let helper = if self.in_static_class_member {
+                    crate::rt_abi::RtFn::GetSuperPropStatic
                 } else {
-                    "js_rt_get_super_prop"
+                    crate::rt_abi::RtFn::GetSuperProp
                 };
-                let f = self.mc.import_fn(helper_name, 5, true);
+                let f = self.mc.import_rt(helper);
                 let arrow_this_slot = if self.uses_captured_this {
                     let s = self.alloc_slot();
                     self.emit_var_get("$this", s)?;
@@ -937,7 +944,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_gen_suspend(val_slot, resume_bb, SuspendKind::Yield);
 
             self.switch_gen_block(resume_bb);
-            let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
+            let f_info = self.mc.import_rt(crate::rt_abi::RtFn::GenResumeInfo);
             self.body.local_get(P_RT);
             self.emit_p_this();
             self.emit_abs_slot(dst);
@@ -1022,7 +1029,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let out_slot = self.alloc_slot();
         self.compile_expr(expr, rhs_slot)?;
 
-        let f_open = self.mc.import_fn("js_rt_iter_open", 4, true);
+        let f_open = self.mc.import_rt(crate::rt_abi::RtFn::IterOpen);
         self.body.local_get(P_RT);
         self.emit_abs_slot(rhs_slot);
         self.emit_abs_slot(iter_slot);
@@ -1039,7 +1046,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(step_bb);
 
         self.switch_gen_block(step_bb);
-        let f_dstep = self.mc.import_fn("js_rt_gen_delegate_step", 6, true);
+        let f_dstep = self.mc.import_rt(crate::rt_abi::RtFn::GenDelegateStep);
         self.body.local_get(P_RT);
         self.emit_abs_slot(iter_slot);
         self.emit_abs_slot(next_slot);
@@ -1088,7 +1095,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(unwind_pc);
 
         self.switch_gen_block(resume_bb);
-        let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
+        let f_info = self.mc.import_rt(crate::rt_abi::RtFn::GenResumeInfo);
         self.body.local_get(P_RT);
         self.emit_p_this();
         self.emit_abs_slot(send_slot);
@@ -1113,7 +1120,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let is_ret_slot = self.alloc_slot();
         self.compile_expr(expr, rhs_slot)?;
 
-        let f_open = self.mc.import_fn("js_rt_async_iter_open", 4, true);
+        let f_open = self.mc.import_rt(crate::rt_abi::RtFn::AsyncIterOpen);
         self.body.local_get(P_RT);
         self.emit_abs_slot(rhs_slot);
         self.emit_abs_slot(iter_slot);
@@ -1133,7 +1140,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(step_bb);
 
         self.switch_gen_block(step_bb);
-        let f_dcall = self.mc.import_fn("js_rt_async_delegate_call", 6, true);
+        let f_dcall = self.mc.import_rt(crate::rt_abi::RtFn::AsyncDelegateCall);
         self.body.local_get(P_RT);
         self.emit_abs_slot(iter_slot);
         self.emit_abs_slot(next_slot);
@@ -1192,7 +1199,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Path 0/1: await inner result, unpack done/value, either finish or yield value.
         self.switch_gen_block(await_res_bb);
         self.emit_await_slot(res_slot, res_slot);
-        let f_unpack = self.mc.import_fn("js_rt_iter_unpack", 4, true);
+        let f_unpack = self.mc.import_rt(crate::rt_abi::RtFn::IterUnpack);
         self.body.local_get(P_RT);
         self.emit_abs_slot(res_slot);
         self.emit_abs_slot(out_slot);
@@ -1246,12 +1253,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Path 4: inner iterator lacks `.throw()` -> finish AsyncIteratorClose then throw TypeError.
         self.switch_gen_block(await_close_throw_bb);
         self.emit_await_slot(res_slot, res_slot);
-        let f_check_obj = self.mc.import_fn("js_rt_check_is_object", 2, true);
+        let f_check_obj = self.mc.import_rt(crate::rt_abi::RtFn::CheckIsObject);
         self.body.local_get(P_RT);
         self.emit_abs_slot(res_slot);
         self.body.call(f_check_obj);
         self.emit_check_throw();
-        let f_no_throw = self.mc.import_fn("js_rt_throw_no_iter_throw", 1, false);
+        let f_no_throw = self.mc.import_rt(crate::rt_abi::RtFn::ThrowNoIterThrow);
         self.body.local_get(P_RT);
         self.body.call(f_no_throw);
         self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
@@ -1260,7 +1267,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Resumed after yielding a delegated value.
         self.switch_gen_block(resume_bb);
-        let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
+        let f_info = self.mc.import_rt(crate::rt_abi::RtFn::GenResumeInfo);
         self.body.local_get(P_RT);
         self.emit_p_this();
         self.emit_abs_slot(send_slot);
@@ -1374,7 +1381,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         let brand_slot = self.alloc_slot();
         if has_instance_brand {
-            let f_brand = self.mc.import_fn("js_rt_alloc_private_brand", 2, false);
+            let f_brand = self.mc.import_rt(crate::rt_abi::RtFn::AllocPrivateBrand);
             self.body.local_get(P_RT);
             self.emit_abs_slot(brand_slot);
             self.body.call(f_brand);
@@ -1424,7 +1431,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             true,
             None,
         )?;
-        let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+        let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
         self.body.local_get(P_RT);
         self.body.i32_const(self.mc.script_id as i32);
         self.body.i32_const(ctor_idx as i32);
@@ -1432,7 +1439,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_abs_slot(dst);
         self.body.call(f_mk);
 
-        let f_setup = self.mc.import_fn("js_rt_setup_class", 4, true);
+        let f_setup = self.mc.import_rt(crate::rt_abi::RtFn::SetupClass);
         self.body.local_get(P_RT);
         self.emit_abs_slot(dst);
         self.emit_abs_slot(sup_slot);
@@ -1443,7 +1450,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Allocate PrivateName records for all declared private elements.
         let priv_tmp = self.alloc_slot();
         if !priv_specs.is_empty() {
-            let f_pn = self.mc.import_fn("js_rt_new_private_name", 6, false);
+            let f_pn = self.mc.import_rt(crate::rt_abi::RtFn::NewPrivateName);
             for (pname, is_static, kind_tag) in &priv_specs {
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(brand_slot);
@@ -1458,7 +1465,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         let proto_slot = self.alloc_slot();
         let sym_proto = self.mc.intern_sym("prototype");
-        let f_get_prop = self.mc.import_fn("js_rt_get_prop", 4, true);
+        let f_get_prop = self.mc.import_rt(crate::rt_abi::RtFn::GetProp);
         self.body.local_get(P_RT);
         self.emit_abs_slot(dst);
         self.emit_sym_ref(sym_proto);
@@ -1503,7 +1510,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                                 ClassElemKind::Setter => 2,
                             };
                             let f_set_priv =
-                                self.mc.import_fn("js_rt_set_private_elem_fn", 4, false);
+                                self.mc.import_rt(crate::rt_abi::RtFn::SetPrivateElemFn);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(key_slot);
                             self.emit_abs_slot(fn_slot);
@@ -1514,7 +1521,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let target_slot = if *is_static { dst } else { proto_slot };
                         match kind {
                             ClassElemKind::Method => {
-                                let f_def = self.mc.import_fn("js_rt_define_class_method", 4, true);
+                                let f_def =
+                                    self.mc.import_rt(crate::rt_abi::RtFn::DefineClassMethod);
                                 self.body.local_get(P_RT);
                                 self.emit_abs_slot(target_slot);
                                 self.emit_abs_slot(key_slot);
@@ -1523,7 +1531,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                                 self.emit_check_throw();
                             }
                             ClassElemKind::Getter | ClassElemKind::Setter => {
-                                let f_acc = self.mc.import_fn("js_rt_define_accessor", 5, true);
+                                let f_acc = self.mc.import_rt(crate::rt_abi::RtFn::DefineAccessor);
                                 self.body.local_get(P_RT);
                                 self.emit_abs_slot(target_slot);
                                 self.emit_abs_slot(key_slot);
@@ -1547,7 +1555,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         && let PropKey::Computed(key_expr) = key
                     {
                         self.compile_expr(key_expr, key_slot)?;
-                        let f_pk = self.mc.import_fn("js_rt_to_prop_key_val", 3, true);
+                        let f_pk = self.mc.import_rt(crate::rt_abi::RtFn::ToPropKeyVal);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(key_slot);
                         self.emit_abs_slot(key_slot);
@@ -1623,7 +1631,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_abs_slot(fn_slot);
                         self.body.call(f_mk);
 
-                        self.emit_call_helper("js_rt_call", fn_slot, dst, dummy_args, 0, val_slot);
+                        self.emit_call_helper(
+                            crate::rt_abi::RtFn::Call,
+                            fn_slot,
+                            dst,
+                            dummy_args,
+                            0,
+                            val_slot,
+                        );
                         self.emit_check_throw();
                     } else {
                         self.emit_store_undefined(val_slot);
@@ -1631,7 +1646,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     if *is_private {
                         if let PropKey::Private(pname) = key {
                             self.emit_var_get(&format!("\0priv:{pname}"), key_slot)?;
-                            let f_add = self.mc.import_fn("js_rt_private_field_add", 4, true);
+                            let f_add = self.mc.import_rt(crate::rt_abi::RtFn::PrivateFieldAdd);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
                             self.emit_abs_slot(key_slot);
@@ -1645,7 +1660,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         } else {
                             self.compile_prop_key_to_slot(key, key_slot)?;
                         }
-                        let f_def = self.mc.import_fn("js_rt_define_data_prop", 4, true);
+                        let f_def = self.mc.import_rt(crate::rt_abi::RtFn::DefineDataProp);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(dst);
                         self.emit_abs_slot(key_slot);
@@ -1678,7 +1693,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_abs_slot(fn_slot);
                     self.body.call(f_mk);
 
-                    self.emit_call_helper("js_rt_call", fn_slot, dst, dummy_args, 0, val_slot);
+                    self.emit_call_helper(
+                        crate::rt_abi::RtFn::Call,
+                        fn_slot,
+                        dst,
+                        dummy_args,
+                        0,
+                        val_slot,
+                    );
                     self.emit_check_throw();
                 }
                 _ => {}
@@ -1710,7 +1732,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             MemberProp::Private(name) => {
                 let priv_slot = self.alloc_slot();
                 self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
-                let f = self.mc.import_fn("js_rt_private_get", 4, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::PrivateGet);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(obj_slot);
                 self.emit_abs_slot(priv_slot);
@@ -1735,7 +1757,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         {
             let sym = self.mc.intern_sym(name);
             if self.has_direct_eval || self.is_direct_eval {
-                let f = self.mc.import_fn("js_rt_env_or_global_typeof", 4, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::EnvOrGlobalTypeof);
                 self.body.local_get(P_RT);
                 self.body.local_get(self.l_cur_env);
                 self.emit_sym_ref(sym);
@@ -1743,7 +1765,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.call(f);
                 self.emit_check_throw();
             } else {
-                let f = self.mc.import_fn("js_rt_global_typeof", 3, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::GlobalTypeof);
                 self.body.local_get(P_RT);
                 self.emit_sym_ref(sym);
                 self.emit_abs_slot(dst);
@@ -1767,7 +1789,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             return Err("SyntaxError: Private fields can not be deleted".to_owned());
                         }
                     }
-                    let f = self.mc.import_fn("js_rt_delete_elem", 5, true);
+                    let f = self.mc.import_rt(crate::rt_abi::RtFn::DeleteElem);
                     self.body.local_get(P_RT);
                     self.emit_abs_slot(obj_slot);
                     self.emit_abs_slot(key_slot);
@@ -1844,7 +1866,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.f64_neg();
                 self.body.f64_store(3, d_off);
                 self.body.else_op();
-                let f = self.mc.import_fn("js_rt_unary", 4, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::Unary);
                 self.body.local_get(P_RT);
                 self.body.i32_const(UNOP_NEG as i32);
                 self.emit_abs_slot(src);
@@ -1867,7 +1889,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     UnaryOp::Neg => UNOP_NEG,
                     UnaryOp::Delete => unreachable!(),
                 };
-                let f = self.mc.import_fn("js_rt_unary", 4, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::Unary);
                 self.body.local_get(P_RT);
                 self.body.i32_const(code as i32);
                 self.emit_abs_slot(src);
@@ -2250,7 +2272,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
 
                 self.body.else_op();
-                let f = self.mc.import_fn("js_rt_binop", 5, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
                 self.body.local_get(P_RT);
                 self.body.i32_const(code as i32);
                 self.emit_abs_slot(lhs);
@@ -2261,7 +2283,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.end();
                 self.wasm_depth -= 1;
             } else {
-                let f = self.mc.import_fn("js_rt_binop", 5, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
                 self.body.local_get(P_RT);
                 self.body.i32_const(code as i32);
                 self.emit_abs_slot(lhs);
@@ -2274,7 +2296,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.end();
             self.wasm_depth -= 1;
         } else {
-            let f = self.mc.import_fn("js_rt_binop", 5, true);
+            let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
             self.body.local_get(P_RT);
             self.body.i32_const(code as i32);
             self.emit_abs_slot(lhs);
@@ -2328,7 +2350,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     MemberProp::Private(name) => {
                         let priv_slot = self.alloc_slot();
                         self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
-                        let f_get = self.mc.import_fn("js_rt_private_get", 4, true);
+                        let f_get = self.mc.import_rt(crate::rt_abi::RtFn::PrivateGet);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(obj_slot);
                         self.emit_abs_slot(priv_slot);
@@ -2338,7 +2360,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
                         self.emit_to_number_and_add(old_num, new_num, delta);
 
-                        let f_set = self.mc.import_fn("js_rt_private_set", 4, true);
+                        let f_set = self.mc.import_rt(crate::rt_abi::RtFn::PrivateSet);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(obj_slot);
                         self.emit_abs_slot(priv_slot);
@@ -2394,7 +2416,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.f64_store(3, n_off);
         self.body.else_op();
         // Slow path: coerce non-number or handle Int50 boundary overflow
-        let f_inc = self.mc.import_fn("js_rt_inc_dec", 4, true);
+        let f_inc = self.mc.import_rt(crate::rt_abi::RtFn::IncDec);
         self.body.local_get(P_RT);
         self.emit_abs_slot(old_slot);
         self.emit_abs_slot(new_slot);
@@ -2443,7 +2465,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             let priv_slot = self.alloc_slot();
                             self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
                             self.compile_expr(right, dst)?;
-                            let f = self.mc.import_fn("js_rt_private_set", 4, true);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::PrivateSet);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(obj_slot);
                             self.emit_abs_slot(priv_slot);
@@ -2507,7 +2529,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     MemberProp::Private(name) => {
                         let priv_slot = self.alloc_slot();
                         self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
-                        let f_get = self.mc.import_fn("js_rt_private_get", 4, true);
+                        let f_get = self.mc.import_rt(crate::rt_abi::RtFn::PrivateGet);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(obj_slot);
                         self.emit_abs_slot(priv_slot);
@@ -2522,7 +2544,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             rhs_slot,
                             dst,
                             |this, val_slot| {
-                                let f_set = this.mc.import_fn("js_rt_private_set", 4, true);
+                                let f_set = this.mc.import_rt(crate::rt_abi::RtFn::PrivateSet);
                                 this.body.local_get(P_RT);
                                 this.emit_abs_slot(obj_slot);
                                 this.emit_abs_slot(priv_slot);
@@ -2657,7 +2679,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     MemberProp::Private(name) => {
                         let priv_slot = self.alloc_slot();
                         self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
-                        let f = self.mc.import_fn("js_rt_private_set", 4, true);
+                        let f = self.mc.import_rt(crate::rt_abi::RtFn::PrivateSet);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(obj_slot);
                         self.emit_abs_slot(priv_slot);
@@ -2741,7 +2763,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.else_op();
             // Non-numeric arg: invoke original intrinsic Math.<op> (handles ToNumber / valueOf).
             self.wasm_depth += 2;
-            let f_math = self.mc.import_fn("js_rt_math_unary", 4, true);
+            let f_math = self.mc.import_rt(crate::rt_abi::RtFn::MathUnary);
             self.body.local_get(P_RT);
             self.body.i32_const(math_op as i32);
             self.emit_abs_slot(arg_slot);
@@ -2784,7 +2806,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_copy_this_to_rel(this_slot);
             }
             let arr_slot = self.alloc_slot();
-            let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
+            let f_new = self.mc.import_rt(crate::rt_abi::RtFn::NewArray);
             self.body.local_get(P_RT);
             self.emit_abs_slot(arr_slot);
             self.body.call(f_new);
@@ -2793,7 +2815,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 match a {
                     CallArg::Expr(e) => {
                         self.compile_expr(e, elem_tmp)?;
-                        let f = self.mc.import_fn("js_rt_array_push", 3, false);
+                        let f = self.mc.import_rt(crate::rt_abi::RtFn::ArrayPush);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(arr_slot);
                         self.emit_abs_slot(elem_tmp);
@@ -2801,7 +2823,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                     CallArg::Spread(e) => {
                         self.compile_expr(e, elem_tmp)?;
-                        let f = self.mc.import_fn("js_rt_array_spread", 3, true);
+                        let f = self.mc.import_rt(crate::rt_abi::RtFn::ArraySpread);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(arr_slot);
                         self.emit_abs_slot(elem_tmp);
@@ -2810,7 +2832,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                 }
             }
-            let f_eval = self.mc.import_fn("js_rt_direct_eval", 7, true);
+            let f_eval = self.mc.import_rt(crate::rt_abi::RtFn::DirectEval);
             self.body.local_get(P_RT);
             self.emit_abs_slot(callee_slot);
             self.emit_abs_slot(this_slot);
@@ -2957,7 +2979,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         if has_spread {
             let arr_slot = self.alloc_slot();
-            let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
+            let f_new = self.mc.import_rt(crate::rt_abi::RtFn::NewArray);
             self.body.local_get(P_RT);
             self.emit_abs_slot(arr_slot);
             self.body.call(f_new);
@@ -2966,7 +2988,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 match a {
                     CallArg::Expr(e) => {
                         self.compile_expr(e, elem_tmp)?;
-                        let f = self.mc.import_fn("js_rt_array_push", 3, false);
+                        let f = self.mc.import_rt(crate::rt_abi::RtFn::ArrayPush);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(arr_slot);
                         self.emit_abs_slot(elem_tmp);
@@ -2974,7 +2996,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                     CallArg::Spread(e) => {
                         self.compile_expr(e, elem_tmp)?;
-                        let f = self.mc.import_fn("js_rt_array_spread", 3, true);
+                        let f = self.mc.import_rt(crate::rt_abi::RtFn::ArraySpread);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(arr_slot);
                         self.emit_abs_slot(elem_tmp);
@@ -2985,7 +3007,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             match kind {
                 InvokeKind::Construct => {
-                    let f = self.mc.import_fn("js_rt_construct_spread", 4, true);
+                    let f = self.mc.import_rt(crate::rt_abi::RtFn::ConstructSpread);
                     self.body.local_get(P_RT);
                     self.emit_abs_slot(callee_slot);
                     self.emit_abs_slot(arr_slot);
@@ -2993,12 +3015,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.call(f);
                 }
                 InvokeKind::Call | InvokeKind::SuperCall => {
-                    let name = if matches!(kind, InvokeKind::SuperCall) {
-                        "js_rt_super_call_spread"
+                    let helper = if matches!(kind, InvokeKind::SuperCall) {
+                        crate::rt_abi::RtFn::SuperCallSpread
                     } else {
-                        "js_rt_call_spread"
+                        crate::rt_abi::RtFn::CallSpread
                     };
-                    let f = self.mc.import_fn(name, 5, true);
+                    let f = self.mc.import_rt(helper);
                     self.body.local_get(P_RT);
                     self.emit_abs_slot(callee_slot);
                     self.emit_abs_slot(this_slot);
@@ -3019,7 +3041,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         match kind {
             InvokeKind::Construct => {
-                let f = self.mc.import_fn("js_rt_construct", 5, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::Construct);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(callee_slot);
                 self.emit_abs_slot(args_base);
@@ -3030,7 +3052,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             InvokeKind::SuperCall => {
                 self.emit_call_helper(
-                    "js_rt_super_call",
+                    crate::rt_abi::RtFn::SuperCall,
                     callee_slot,
                     this_slot,
                     args_base,
@@ -3044,7 +3066,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_call_fast(callee_slot, this_slot, args_base, argc, dst);
                 } else {
                     self.emit_call_helper(
-                        "js_rt_call",
+                        crate::rt_abi::RtFn::Call,
                         callee_slot,
                         this_slot,
                         args_base,
