@@ -4982,3 +4982,361 @@ fn ring_fs_stat_dot_nofollow_leaf_only_and_abs_symlink_rejected() {
     assert!(!sandbox.join("bad_link").exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cooperative_sub_fibers_interleave_stacks_enforce_quotas_and_isolate_traps() {
+    let kernel = Kernel::new(2);
+    let op_spawn = (OP_WASM_CTL as u32) | ((WASM_CTL_FIBER_SPAWN as u32) << 16);
+    let op_resume = (OP_WASM_CTL as u32) | ((WASM_CTL_FIBER_RESUME as u32) << 16);
+    let op_yield = (OP_WASM_CTL as u32) | ((WASM_CTL_FIBER_YIELD as u32) << 16);
+    let op_drop = (OP_WASM_CTL as u32) | ((WASM_CTL_FIBER_DROP as u32) << 16);
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (table (export "__indirect_function_table") 4 funcref)
+          (elem (i32.const 0) $worker $trapper $yielder $bench_worker)
+
+          (func $ring_one (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+
+          (func $cqe_aux (result i32)
+            (i32.load (i32.const 0x20c))
+          )
+
+          ;; Slot 0: stackful worker taking $seed, yielding twice while preserving locals on stack.
+          (func $worker (param $seed i32) (result i32)
+            (local $acc i32)
+            (local.set $acc (i32.add (local.get $seed) (i32.const 10)))
+            ;; Yield 1: send ($seed, $acc, 1, 0) via 0x300
+            (i32.store (i32.const 0x300) (local.get $seed))
+            (i32.store (i32.const 0x304) (local.get $acc))
+            (i32.store (i32.const 0x308) (i32.const 1))
+            (i32.store (i32.const 0x30c) (i32.const 0))
+            (if (i32.ne (call $ring_one (i32.const {op_yield}) (i32.const 0) (i32.const 0x300) (i32.const 16)) (i32.const 0))
+              (then (unreachable)))
+            ;; Resume 1 payload received in 0x300[0]
+            (local.set $acc (i32.add (local.get $acc) (i32.load (i32.const 0x300))))
+
+            ;; Yield 2: send ($seed, $acc, 2, 0)
+            (i32.store (i32.const 0x300) (local.get $seed))
+            (i32.store (i32.const 0x304) (local.get $acc))
+            (i32.store (i32.const 0x308) (i32.const 2))
+            (i32.store (i32.const 0x30c) (i32.const 0))
+            (if (i32.ne (call $ring_one (i32.const {op_yield}) (i32.const 0) (i32.const 0x300) (i32.const 16)) (i32.const 0))
+              (then (unreachable)))
+            (i32.add (local.get $acc) (i32.load (i32.const 0x300)))
+          )
+
+          ;; Slot 1: yields once then traps with unreachable.
+          (func $trapper
+            (i32.store (i32.const 0x320) (i32.const 77))
+            (drop (call $ring_one (i32.const {op_yield}) (i32.const 0) (i32.const 0x320) (i32.const 16)))
+            (unreachable)
+          )
+
+          ;; Slot 2: yields forever until dropped/unwound.
+          (func $yielder
+            (loop $l
+              (i32.store (i32.const 0x340) (i32.const 99))
+              (drop (call $ring_one (i32.const {op_yield}) (i32.const 0) (i32.const 0x340) (i32.const 16)))
+              (br $l)
+            )
+          )
+
+          ;; Slot 3: tight cooperative yield loop for latency measurement.
+          (func $bench_worker (param $iters i32) (result i32)
+            (local $i i32)
+            (loop $l
+              (if (i32.lt_u (local.get $i) (local.get $iters))
+                (then
+                  (i32.store (i32.const 0x360) (local.get $i))
+                  (drop (call $ring_one (i32.const {op_yield}) (i32.const 0) (i32.const 0x360) (i32.const 16)))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $l)))
+            )
+            (local.get $i)
+          )
+
+          (func $spawn_i32 (param $slot i32) (param $arg i32) (result i32)
+            ;; [argc=1, reserved=0, tag=0(i32), flags=0, pad=0, val=arg]
+            (i32.store (i32.const 0x400) (i32.const 1))
+            (i32.store (i32.const 0x404) (i32.const 0))
+            (i64.store (i32.const 0x408) (i64.const 0))
+            (i64.store (i32.const 0x410) (i64.extend_i32_u (local.get $arg)))
+            (if (i32.ne (call $ring_one (i32.const {op_spawn}) (local.get $slot) (i32.const 0x400) (i32.const 24)) (i32.const 0))
+              (then (return (i32.const -1))))
+            (call $cqe_aux)
+          )
+
+          (func (export "run") (result i32)
+            (local $f1 i32)
+            (local $f2 i32)
+            (local $f3 i32)
+            (local $r1 i32)
+            (local $r2 i32)
+
+            ;; 1. Calling YIELD outside a sub-fiber must return RING_EINVAL.
+            (if (i32.ne (call $ring_one (i32.const {op_yield}) (i32.const 0) (i32.const 0x500) (i32.const 16)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -10))))
+
+            ;; 2. Spawn 2 concurrent stackful workers (max_sub_fibers = 2).
+            (local.set $f1 (call $spawn_i32 (i32.const 0) (i32.const 100)))
+            (local.set $f2 (call $spawn_i32 (i32.const 0) (i32.const 200)))
+            (if (i32.or (i32.le_s (local.get $f1) (i32.const 0)) (i32.le_s (local.get $f2) (i32.const 0)))
+              (then (return (i32.const -11))))
+
+            ;; 3. Third spawn hits max_sub_fibers=2 -> RING_ELIMIT.
+            (if (i32.ne (call $ring_one (i32.const {op_spawn}) (i32.const 1) (i32.const 0) (i32.const 0)) (i32.const {RING_ELIMIT}))
+              (then (return (i32.const -12))))
+
+            ;; 4. Interleave f1 and f2 across yields:
+            ;;    f1: 100 + 10 = 110 -> yield 1 -> +5 = 115 -> yield 2 -> +7 = 122
+            ;;    f2: 200 + 10 = 210 -> yield 1 -> +30 = 240 -> yield 2 -> +40 = 280
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f1) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -13))))
+            (if (i32.ne (call $cqe_aux) (i32.const {FIBER_STATUS_YIELDED}))
+              (then (return (i32.const -14))))
+            (if (i32.ne (i32.load (i32.const 0x504)) (i32.const 110))
+              (then (return (i32.const -15))))
+
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f2) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -16))))
+            (if (i32.ne (i32.load (i32.const 0x504)) (i32.const 210))
+              (then (return (i32.const -17))))
+
+            ;; Resume f1 with +5 -> yields 115
+            (i32.store (i32.const 0x500) (i32.const 5))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f1) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -18))))
+            (if (i32.ne (i32.load (i32.const 0x504)) (i32.const 115))
+              (then (return (i32.const -19))))
+
+            ;; Resume f2 with +30 -> yields 240
+            (i32.store (i32.const 0x500) (i32.const 30))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f2) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -20))))
+            (if (i32.ne (i32.load (i32.const 0x504)) (i32.const 240))
+              (then (return (i32.const -21))))
+
+            ;; Finish f1 with +7 -> returns 122
+            (i32.store (i32.const 0x500) (i32.const 7))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f1) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -22))))
+            (if (i32.ne (call $cqe_aux) (i32.const {FIBER_STATUS_FINISHED}))
+              (then (return (i32.const -23))))
+            (local.set $r1 (i32.load (i32.const 0x510)))
+
+            ;; Finish f2 with +40 -> returns 280
+            (i32.store (i32.const 0x500) (i32.const 40))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f2) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -24))))
+            (if (i32.ne (call $cqe_aux) (i32.const {FIBER_STATUS_FINISHED}))
+              (then (return (i32.const -25))))
+            (local.set $r2 (i32.load (i32.const 0x510)))
+
+            ;; Drop f1 & f2 to reclaim quota slots.
+            (if (i32.ne (call $ring_one (i32.const {op_drop}) (local.get $f1) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -26))))
+            (if (i32.ne (call $ring_one (i32.const {op_drop}) (local.get $f2) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -27))))
+
+            ;; 5. Trap isolation: trapper yields once, then unreachable -> RING_ETRAP without killing domain.
+            (if (i32.ne (call $ring_one (i32.const {op_spawn}) (i32.const 1) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -28))))
+            (local.set $f3 (call $cqe_aux))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f3) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -29))))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f3) (i32.const 0x500) (i32.const 32)) (i32.const {RING_ETRAP}))
+              (then (return (i32.const -30))))
+            (drop (call $ring_one (i32.const {op_drop}) (local.get $f3) (i32.const 0) (i32.const 0)))
+
+            ;; 6. Drop a suspended sub-fiber mid-yield (must unwind cleanly without cancelling domain),
+            ;;    plus leave a second suspended sub-fiber alive for domain-exit cleanup.
+            (if (i32.ne (call $ring_one (i32.const {op_spawn}) (i32.const 2) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -31))))
+            (local.set $f1 (call $cqe_aux))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f1) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -32))))
+            (if (i32.ne (call $ring_one (i32.const {op_drop}) (local.get $f1) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -33))))
+
+            (if (i32.ne (call $ring_one (i32.const {op_spawn}) (i32.const 2) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -34))))
+            (local.set $f2 (call $cqe_aux))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f2) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -35))))
+
+            ;; Return r1 + r2 = 122 + 280 = 402 (while f2 is still suspended -> cleaned up on exit!).
+            (i32.add (local.get $r1) (local.get $r2))
+          )
+
+          (func (export "bench") (param $iters i32) (result i32)
+            (local $f i32)
+            (local.set $f (call $spawn_i32 (i32.const 3) (local.get $iters)))
+            (if (i32.le_s (local.get $f) (i32.const 0)) (then (return (i32.const -1))))
+            (loop $l
+              (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+                (then (return (i32.const -2))))
+              (if (i32.eq (call $cqe_aux) (i32.const {FIBER_STATUS_YIELDED}))
+                (then (br $l)))
+            )
+            (drop (call $ring_one (i32.const {op_drop}) (local.get $f) (i32.const 0) (i32.const 0)))
+            (i32.load (i32.const 0x510))
+          )
+        )"#
+    );
+
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(Arc::clone(&m), "run").with_max_sub_fibers(2);
+    spec.caps.set_allow_code_load(true);
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(402)]));
+
+    // Measure 2,000 cooperative yield/resume round-trips and verify exact return value.
+    let t0 = Instant::now();
+    let mut bspec = DomainSpec::new(m, "bench");
+    bspec.caps.set_allow_code_load(true);
+    bspec.args = vec![Val::I32(2_000)];
+    let bout = kernel.spawn(bspec).unwrap().join();
+    let elapsed = t0.elapsed();
+    assert_eq!(bout.result, Ok(vec![Val::I32(2_000)]));
+    eprintln!(
+        "sub-fiber 2000 yield/resume round-trips: {:?} ({:.1} ns/switch)",
+        elapsed,
+        elapsed.as_nanos() as f64 / 2_000.0
+    );
+}
+
+#[test]
+fn cooperative_sub_fibers_handle_stack_overflow_fuel_exhaustion_and_nesting() {
+    let kernel = Kernel::new(2);
+    let op_spawn = (OP_WASM_CTL as u32) | ((WASM_CTL_FIBER_SPAWN as u32) << 16);
+    let op_resume = (OP_WASM_CTL as u32) | ((WASM_CTL_FIBER_RESUME as u32) << 16);
+    let op_yield = (OP_WASM_CTL as u32) | ((WASM_CTL_FIBER_YIELD as u32) << 16);
+    let op_drop = (OP_WASM_CTL as u32) | ((WASM_CTL_FIBER_DROP as u32) << 16);
+    let stack_overflow_code = TrapCode::CallStackExhausted as u32;
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (table (export "__indirect_function_table") 4 funcref)
+          (elem (i32.const 0) $recurse $spin $inner $outer)
+
+          (func $ring_one (param $op i32) (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store (i32.const 0x100) (local.get $op))
+            (i32.store (i32.const 0x104) (local.get $h))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+
+          (func $cqe_aux (result i32)
+            (i32.load (i32.const 0x20c))
+          )
+
+          ;; Slot 0: unbounded recursion triggers CallStackExhausted inside sub-fiber.
+          (func $recurse (param $n i32) (result i32)
+            (i32.add (i32.const 1) (call $recurse (i32.add (local.get $n) (i32.const 1))))
+          )
+
+          ;; Slot 1: infinite loop exhausts domain fuel inside sub-fiber.
+          (func $spin
+            (loop $l (br $l))
+          )
+
+          ;; Slot 2: inner sub-fiber yields once then returns 42.
+          (func $inner (result i32)
+            (i32.store (i32.const 0x300) (i32.const 11))
+            (drop (call $ring_one (i32.const {op_yield}) (i32.const 0) (i32.const 0x300) (i32.const 16)))
+            (i32.add (i32.const 42) (i32.load (i32.const 0x300)))
+          )
+
+          ;; Slot 3: outer sub-fiber spawns/resumes inner, yields to main, finishes inner.
+          (func $outer (result i32)
+            (local $in_f i32)
+            (if (i32.ne (call $ring_one (i32.const {op_spawn}) (i32.const 2) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -1))))
+            (local.set $in_f (call $cqe_aux))
+            ;; First resume of inner -> yields 11
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $in_f) (i32.const 0x320) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -2))))
+            ;; Yield outer to main with 11
+            (i32.store (i32.const 0x340) (i32.load (i32.const 0x320)))
+            (drop (call $ring_one (i32.const {op_yield}) (i32.const 0) (i32.const 0x340) (i32.const 16)))
+            ;; Pass main's resume payload into inner -> inner returns 42 + payload
+            (i32.store (i32.const 0x320) (i32.load (i32.const 0x340)))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $in_f) (i32.const 0x320) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -3))))
+            (drop (call $ring_one (i32.const {op_drop}) (local.get $in_f) (i32.const 0) (i32.const 0)))
+            (i32.load (i32.const 0x330))
+          )
+
+          (func (export "test_overflow_and_nest") (result i32)
+            (local $f i32)
+            ;; 1. Spawn $recurse(0) on sub-fiber and verify CallStackExhausted is caught as RING_ETRAP.
+            (i32.store (i32.const 0x400) (i32.const 1))
+            (i32.store (i32.const 0x404) (i32.const 0))
+            (i64.store (i32.const 0x408) (i64.const 0))
+            (i64.store (i32.const 0x410) (i64.const 0))
+            (if (i32.ne (call $ring_one (i32.const {op_spawn}) (i32.const 0) (i32.const 0x400) (i32.const 24)) (i32.const 0))
+              (then (return (i32.const -1))))
+            (local.set $f (call $cqe_aux))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f) (i32.const 0x500) (i32.const 32)) (i32.const {RING_ETRAP}))
+              (then (return (i32.const -2))))
+            (if (i32.ne (call $cqe_aux) (i32.const {stack_overflow_code}))
+              (then (return (i32.const -3))))
+            (drop (call $ring_one (i32.const {op_drop}) (local.get $f) (i32.const 0) (i32.const 0)))
+
+            ;; 2. Nested sub-fibers: main -> outer -> inner.
+            (if (i32.ne (call $ring_one (i32.const {op_spawn}) (i32.const 3) (i32.const 0) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -4))))
+            (local.set $f (call $cqe_aux))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -5))))
+            (if (i32.ne (i32.load (i32.const 0x500)) (i32.const 11))
+              (then (return (i32.const -6))))
+            (i32.store (i32.const 0x500) (i32.const 8))
+            (if (i32.ne (call $ring_one (i32.const {op_resume}) (local.get $f) (i32.const 0x500) (i32.const 32)) (i32.const 0))
+              (then (return (i32.const -7))))
+            (drop (call $ring_one (i32.const {op_drop}) (local.get $f) (i32.const 0) (i32.const 0)))
+            ;; 42 + 8 = 50
+            (i32.load (i32.const 0x510))
+          )
+
+          (func (export "test_fuel") (result i32)
+            (local $f i32)
+            (drop (call $ring_one (i32.const {op_spawn}) (i32.const 1) (i32.const 0) (i32.const 0)))
+            (local.set $f (call $cqe_aux))
+            (drop (call $ring_one (i32.const {op_resume}) (local.get $f) (i32.const 0x500) (i32.const 32)))
+            (i32.const 1)
+          )
+        )"#
+    );
+
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(Arc::clone(&m), "test_overflow_and_nest")
+        .with_sub_fiber_stack_bytes(64 * 1024);
+    spec.caps.set_allow_code_load(true);
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(50)]));
+
+    let mut fspec = DomainSpec::new(m, "test_fuel");
+    fspec.caps.set_allow_code_load(true);
+    fspec.config.fuel_budget = 2_000;
+    let fout = kernel.spawn(fspec).unwrap().join();
+    assert_eq!(fout.result, Err(Trap::OutOfFuel));
+}

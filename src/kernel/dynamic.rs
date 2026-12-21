@@ -554,6 +554,10 @@ pub(super) fn handle_guest_wasm_ctl(
         WASM_CTL_LOAD_PRECOMPILED => {
             handle_guest_wasm_ctl_load_precompiled(caller, dynamic_code, sqe)
         }
+        WASM_CTL_FIBER_SPAWN => handle_wasm_ctl_fiber_spawn(caller, dynamic_code, sqe),
+        WASM_CTL_FIBER_RESUME => handle_wasm_ctl_fiber_resume(caller, dynamic_code, sqe),
+        WASM_CTL_FIBER_YIELD => handle_wasm_ctl_fiber_yield(caller, dynamic_code, sqe),
+        WASM_CTL_FIBER_DROP => handle_wasm_ctl_fiber_drop(caller, dynamic_code, sqe),
         _ => Ok(GuestCqe::err(sqe.user_data, RING_EINVAL)),
     }
 }
@@ -1256,7 +1260,8 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
                             .read_instance_memory0(js_inst_id, buf_ptr, wire_len)
                             .ok_or_else(|| HostError::new("js import memory read fault"))
                     })();
-                    if !inner_caller.is_cancelled()
+                    if call_result.is_ok()
+                        && !inner_caller.is_cancelled()
                         && let Err(fe) = inner_caller.call_func_by_addr(
                             free_addr,
                             &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],

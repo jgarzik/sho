@@ -16,9 +16,9 @@ pub const COMPONENT_PREAMBLE: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x0
 
 /// Magic prefix for the compact validated execution plan passed to `shomado-wasi`.
 pub const PLAN_MAGIC: [u8; 4] = *b"SHCP";
-/// Plan binary format version (`SHCP` v2: supports nested components,
-/// `AliasTarget::Outer`, `ComponentStart`, and full compound Canonical ABI types).
-pub const PLAN_VERSION: u32 = 2;
+/// Plan binary format version (`SHCP` v3: adds Component Model Async types,
+/// `async`/`callback` canonical options, and async canonical builtins).
+pub const PLAN_VERSION: u32 = 3;
 
 /// Returns `true` when `bytes` begins with the WebAssembly Component Model preamble.
 #[inline]
@@ -170,6 +170,7 @@ pub enum PrimValType {
     F64 = 0x75,
     Char = 0x74,
     String = 0x73,
+    ErrorContext = 0x64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,10 +195,13 @@ pub enum DefinedType {
     },
     Own(u32),
     Borrow(u32),
+    Future(Option<ComponentValType>),
+    Stream(Option<ComponentValType>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentFuncType {
+    pub is_async: bool,
     pub params: Vec<(String, ComponentValType)>,
     pub result: Option<ComponentValType>,
 }
@@ -306,6 +310,8 @@ pub enum CanonOpt {
     Memory(u32),
     Realloc(u32),
     PostReturn(u32),
+    Async,
+    Callback(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,6 +334,92 @@ pub enum Canon {
     ResourceRep {
         type_idx: u32,
     },
+    TaskCancel,
+    SubtaskCancel {
+        async_: bool,
+    },
+    TaskReturn {
+        result: Option<ComponentValType>,
+        opts: Vec<CanonOpt>,
+    },
+    ContextGet {
+        ty: u8,
+        slot: u32,
+    },
+    ContextSet {
+        ty: u8,
+        slot: u32,
+    },
+    ThreadYield,
+    SubtaskDrop,
+    StreamNew {
+        type_idx: u32,
+    },
+    StreamRead {
+        type_idx: u32,
+        opts: Vec<CanonOpt>,
+    },
+    StreamWrite {
+        type_idx: u32,
+        opts: Vec<CanonOpt>,
+    },
+    StreamCancelRead {
+        type_idx: u32,
+        async_: bool,
+    },
+    StreamCancelWrite {
+        type_idx: u32,
+        async_: bool,
+    },
+    StreamDropReadable {
+        type_idx: u32,
+    },
+    StreamDropWritable {
+        type_idx: u32,
+    },
+    FutureNew {
+        type_idx: u32,
+    },
+    FutureRead {
+        type_idx: u32,
+        opts: Vec<CanonOpt>,
+    },
+    FutureWrite {
+        type_idx: u32,
+        opts: Vec<CanonOpt>,
+    },
+    FutureCancelRead {
+        type_idx: u32,
+        async_: bool,
+    },
+    FutureCancelWrite {
+        type_idx: u32,
+        async_: bool,
+    },
+    FutureDropReadable {
+        type_idx: u32,
+    },
+    FutureDropWritable {
+        type_idx: u32,
+    },
+    ErrorContextNew {
+        opts: Vec<CanonOpt>,
+    },
+    ErrorContextDebugMessage {
+        opts: Vec<CanonOpt>,
+    },
+    ErrorContextDrop,
+    WaitableSetNew,
+    WaitableSetWait {
+        memory: u32,
+    },
+    WaitableSetPoll {
+        memory: u32,
+    },
+    WaitableSetDrop,
+    WaitableJoin,
+    BackpressureInc,
+    BackpressureDec,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -780,6 +872,11 @@ fn validate_component_indices(comp: &Component, depth: usize) -> Result<(), Comp
                         DefinedType::Own(r) | DefinedType::Borrow(r) => {
                             sp.check_sort(Sort::Type, *r)?;
                         }
+                        DefinedType::Future(opt) | DefinedType::Stream(opt) => {
+                            if let Some(vt) = opt {
+                                sp.check_valtype(*vt)?;
+                            }
+                        }
                     },
                     ComponentType::Func(ft) => {
                         for (_, vt) in &ft.params {
@@ -816,8 +913,55 @@ fn validate_component_indices(comp: &Component, depth: usize) -> Result<(), Comp
                 }
                 Canon::ResourceNew { type_idx }
                 | Canon::ResourceDrop { type_idx }
-                | Canon::ResourceRep { type_idx } => {
+                | Canon::ResourceRep { type_idx }
+                | Canon::StreamNew { type_idx }
+                | Canon::StreamCancelRead { type_idx, .. }
+                | Canon::StreamCancelWrite { type_idx, .. }
+                | Canon::StreamDropReadable { type_idx }
+                | Canon::StreamDropWritable { type_idx }
+                | Canon::FutureNew { type_idx }
+                | Canon::FutureCancelRead { type_idx, .. }
+                | Canon::FutureCancelWrite { type_idx, .. }
+                | Canon::FutureDropReadable { type_idx }
+                | Canon::FutureDropWritable { type_idx } => {
                     sp.check_sort(Sort::Type, *type_idx)?;
+                    sp.core_funcs += 1;
+                }
+                Canon::StreamRead { type_idx, opts }
+                | Canon::StreamWrite { type_idx, opts }
+                | Canon::FutureRead { type_idx, opts }
+                | Canon::FutureWrite { type_idx, opts } => {
+                    sp.check_sort(Sort::Type, *type_idx)?;
+                    check_canon_opts(&sp, opts)?;
+                    sp.core_funcs += 1;
+                }
+                Canon::TaskReturn { result, opts } => {
+                    if let Some(vt) = result {
+                        sp.check_valtype(*vt)?;
+                    }
+                    check_canon_opts(&sp, opts)?;
+                    sp.core_funcs += 1;
+                }
+                Canon::ErrorContextNew { opts } | Canon::ErrorContextDebugMessage { opts } => {
+                    check_canon_opts(&sp, opts)?;
+                    sp.core_funcs += 1;
+                }
+                Canon::WaitableSetWait { memory } | Canon::WaitableSetPoll { memory } => {
+                    sp.check_sort(Sort::Core(CoreSort::Memory), *memory)?;
+                    sp.core_funcs += 1;
+                }
+                Canon::TaskCancel
+                | Canon::SubtaskCancel { .. }
+                | Canon::ContextGet { .. }
+                | Canon::ContextSet { .. }
+                | Canon::ThreadYield
+                | Canon::SubtaskDrop
+                | Canon::ErrorContextDrop
+                | Canon::WaitableSetNew
+                | Canon::WaitableSetDrop
+                | Canon::WaitableJoin
+                | Canon::BackpressureInc
+                | Canon::BackpressureDec => {
                     sp.core_funcs += 1;
                 }
             },
@@ -858,9 +1002,9 @@ fn validate_component_indices(comp: &Component, depth: usize) -> Result<(), Comp
 fn check_canon_opts(sp: &IndexSpaces, opts: &[CanonOpt]) -> Result<(), ComponentError> {
     for opt in opts {
         match *opt {
-            CanonOpt::Encoding(_) => {}
+            CanonOpt::Encoding(_) | CanonOpt::Async => {}
             CanonOpt::Memory(m) => sp.check_sort(Sort::Core(CoreSort::Memory), m)?,
-            CanonOpt::Realloc(f) | CanonOpt::PostReturn(f) => {
+            CanonOpt::Realloc(f) | CanonOpt::PostReturn(f) | CanonOpt::Callback(f) => {
                 sp.check_sort(Sort::Core(CoreSort::Func), f)?;
             }
         }
@@ -1068,6 +1212,7 @@ impl<'a> Reader<'a> {
             0x75 => Ok(PrimValType::F64),
             0x74 => Ok(PrimValType::Char),
             0x73 => Ok(PrimValType::String),
+            0x64 => Ok(PrimValType::ErrorContext),
             other => Err(ComponentError::Malformed(format!(
                 "invalid primitive valtype 0x{other:02x}"
             ))),
@@ -1076,7 +1221,7 @@ impl<'a> Reader<'a> {
 
     fn read_valtype(&mut self) -> Result<ComponentValType, ComponentError> {
         let first = self.peek_u8()?;
-        if (0x73..=0x7f).contains(&first) {
+        if (0x73..=0x7f).contains(&first) || first == 0x64 {
             let b = self.read_u8()?;
             return Ok(ComponentValType::Primitive(self.read_prim_valtype(b)?));
         }
@@ -1302,7 +1447,7 @@ impl<'a> Reader<'a> {
     fn read_component_type_inner(&mut self) -> Result<ComponentType, ComponentError> {
         let tag = self.read_u8()?;
         match tag {
-            0x73..=0x7f => Ok(ComponentType::Defined(DefinedType::Primitive(
+            0x73..=0x7f | 0x64 => Ok(ComponentType::Defined(DefinedType::Primitive(
                 self.read_prim_valtype(tag)?,
             ))),
             0x72 => {
@@ -1400,7 +1545,32 @@ impl<'a> Reader<'a> {
             0x68 => Ok(ComponentType::Defined(DefinedType::Borrow(
                 self.read_u32()?,
             ))),
-            0x40 => {
+            0x65 => {
+                let payload = match self.read_u8()? {
+                    0x00 => None,
+                    0x01 => Some(self.read_valtype()?),
+                    other => {
+                        return Err(ComponentError::Malformed(format!(
+                            "invalid future payload flag 0x{other:02x}"
+                        )));
+                    }
+                };
+                Ok(ComponentType::Defined(DefinedType::Future(payload)))
+            }
+            0x66 => {
+                let payload = match self.read_u8()? {
+                    0x00 => None,
+                    0x01 => Some(self.read_valtype()?),
+                    other => {
+                        return Err(ComponentError::Malformed(format!(
+                            "invalid stream payload flag 0x{other:02x}"
+                        )));
+                    }
+                };
+                Ok(ComponentType::Defined(DefinedType::Stream(payload)))
+            }
+            0x40 | 0x43 => {
+                let is_async = tag == 0x43;
                 let np = self.read_vec_len()?;
                 let mut params = Vec::with_capacity(self.bounded_cap(np));
                 for _ in 0..np {
@@ -1408,24 +1578,12 @@ impl<'a> Reader<'a> {
                     let vt = self.read_valtype()?;
                     params.push((name, vt));
                 }
-                let result = match self.read_u8()? {
-                    0x00 => Some(self.read_valtype()?),
-                    0x01 => {
-                        let nr = self.read_vec_len()?;
-                        if nr != 0 {
-                            return Err(ComponentError::UnsupportedFeature(
-                                "multi-result component functions".to_owned(),
-                            ));
-                        }
-                        None
-                    }
-                    other => {
-                        return Err(ComponentError::Malformed(format!(
-                            "invalid func resultlist tag 0x{other:02x}"
-                        )));
-                    }
-                };
-                Ok(ComponentType::Func(ComponentFuncType { params, result }))
+                let result = self.read_resultlist()?;
+                Ok(ComponentType::Func(ComponentFuncType {
+                    is_async,
+                    params,
+                    result,
+                }))
             }
             0x41 => {
                 let n = self.read_vec_len()?;
@@ -1534,9 +1692,49 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn read_resultlist(&mut self) -> Result<Option<ComponentValType>, ComponentError> {
+        match self.read_u8()? {
+            0x00 => Ok(Some(self.read_valtype()?)),
+            0x01 => {
+                let nr = self.read_vec_len()?;
+                if nr != 0 {
+                    return Err(ComponentError::UnsupportedFeature(
+                        "multi-result component functions".to_owned(),
+                    ));
+                }
+                Ok(None)
+            }
+            other => Err(ComponentError::Malformed(format!(
+                "invalid resultlist tag 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_bool_flag(&mut self, what: &str) -> Result<bool, ComponentError> {
+        match self.read_u8()? {
+            0x00 => Ok(false),
+            0x01 => Ok(true),
+            other => Err(ComponentError::Malformed(format!(
+                "invalid {what} flag 0x{other:02x}"
+            ))),
+        }
+    }
+
+    fn read_zero_flag(&mut self, what: &str) -> Result<(), ComponentError> {
+        match self.read_u8()? {
+            0x00 => Ok(()),
+            other => Err(ComponentError::Malformed(format!(
+                "invalid {what} zero byte 0x{other:02x}"
+            ))),
+        }
+    }
+
     fn read_canon_opts(&mut self) -> Result<Vec<CanonOpt>, ComponentError> {
         let n = self.read_vec_len()?;
-        let mut opts = Vec::with_capacity(self.bounded_cap(n));
+        if n > 64 {
+            return Err(ComponentError::LimitExceeded("too many canonical options"));
+        }
+        let mut opts = Vec::with_capacity(n);
         for _ in 0..n {
             match self.read_u8()? {
                 0x00 => opts.push(CanonOpt::Encoding(StringEncoding::Utf8)),
@@ -1545,6 +1743,8 @@ impl<'a> Reader<'a> {
                 0x03 => opts.push(CanonOpt::Memory(self.read_u32()?)),
                 0x04 => opts.push(CanonOpt::Realloc(self.read_u32()?)),
                 0x05 => opts.push(CanonOpt::PostReturn(self.read_u32()?)),
+                0x06 => opts.push(CanonOpt::Async),
+                0x07 => opts.push(CanonOpt::Callback(self.read_u32()?)),
                 other => {
                     return Err(ComponentError::UnsupportedFeature(format!(
                         "canonical option 0x{other:02x}"
@@ -1593,6 +1793,121 @@ impl<'a> Reader<'a> {
             0x04 => Ok(Canon::ResourceRep {
                 type_idx: self.read_u32()?,
             }),
+            0x05 => Ok(Canon::TaskCancel),
+            0x06 => Ok(Canon::SubtaskCancel {
+                async_: self.read_bool_flag("subtask.cancel async")?,
+            }),
+            0x09 => {
+                let result = self.read_resultlist()?;
+                let opts = self.read_canon_opts()?;
+                Ok(Canon::TaskReturn { result, opts })
+            }
+            0x0a => {
+                let ty = self.read_u8()?;
+                if ty != 0x7f {
+                    return Err(ComponentError::Malformed(format!(
+                        "invalid context.get valtype 0x{ty:02x} (expected 0x7f i32)"
+                    )));
+                }
+                let slot = self.read_u32()?;
+                Ok(Canon::ContextGet { ty, slot })
+            }
+            0x0b => {
+                let ty = self.read_u8()?;
+                if ty != 0x7f {
+                    return Err(ComponentError::Malformed(format!(
+                        "invalid context.set valtype 0x{ty:02x} (expected 0x7f i32)"
+                    )));
+                }
+                let slot = self.read_u32()?;
+                Ok(Canon::ContextSet { ty, slot })
+            }
+            0x0c => {
+                self.read_zero_flag("thread.yield")?;
+                Ok(Canon::ThreadYield)
+            }
+            0x0d => Ok(Canon::SubtaskDrop),
+            0x0e => Ok(Canon::StreamNew {
+                type_idx: self.read_u32()?,
+            }),
+            0x0f => {
+                let type_idx = self.read_u32()?;
+                let opts = self.read_canon_opts()?;
+                Ok(Canon::StreamRead { type_idx, opts })
+            }
+            0x10 => {
+                let type_idx = self.read_u32()?;
+                let opts = self.read_canon_opts()?;
+                Ok(Canon::StreamWrite { type_idx, opts })
+            }
+            0x11 => Ok(Canon::StreamCancelRead {
+                type_idx: self.read_u32()?,
+                async_: self.read_bool_flag("stream.cancel-read async")?,
+            }),
+            0x12 => Ok(Canon::StreamCancelWrite {
+                type_idx: self.read_u32()?,
+                async_: self.read_bool_flag("stream.cancel-write async")?,
+            }),
+            0x13 => Ok(Canon::StreamDropReadable {
+                type_idx: self.read_u32()?,
+            }),
+            0x14 => Ok(Canon::StreamDropWritable {
+                type_idx: self.read_u32()?,
+            }),
+            0x15 => Ok(Canon::FutureNew {
+                type_idx: self.read_u32()?,
+            }),
+            0x16 => {
+                let type_idx = self.read_u32()?;
+                let opts = self.read_canon_opts()?;
+                Ok(Canon::FutureRead { type_idx, opts })
+            }
+            0x17 => {
+                let type_idx = self.read_u32()?;
+                let opts = self.read_canon_opts()?;
+                Ok(Canon::FutureWrite { type_idx, opts })
+            }
+            0x18 => Ok(Canon::FutureCancelRead {
+                type_idx: self.read_u32()?,
+                async_: self.read_bool_flag("future.cancel-read async")?,
+            }),
+            0x19 => Ok(Canon::FutureCancelWrite {
+                type_idx: self.read_u32()?,
+                async_: self.read_bool_flag("future.cancel-write async")?,
+            }),
+            0x1a => Ok(Canon::FutureDropReadable {
+                type_idx: self.read_u32()?,
+            }),
+            0x1b => Ok(Canon::FutureDropWritable {
+                type_idx: self.read_u32()?,
+            }),
+            0x1c => Ok(Canon::ErrorContextNew {
+                opts: self.read_canon_opts()?,
+            }),
+            0x1d => Ok(Canon::ErrorContextDebugMessage {
+                opts: self.read_canon_opts()?,
+            }),
+            0x1e => Ok(Canon::ErrorContextDrop),
+            0x1f => Ok(Canon::WaitableSetNew),
+            0x20 => {
+                self.read_zero_flag("waitable-set.wait")?;
+                Ok(Canon::WaitableSetWait {
+                    memory: self.read_u32()?,
+                })
+            }
+            0x21 => {
+                self.read_zero_flag("waitable-set.poll")?;
+                Ok(Canon::WaitableSetPoll {
+                    memory: self.read_u32()?,
+                })
+            }
+            0x22 => Ok(Canon::WaitableSetDrop),
+            0x23 => Ok(Canon::WaitableJoin),
+            0x24 => Ok(Canon::BackpressureInc),
+            0x25 => Ok(Canon::BackpressureDec),
+            other @ 0x26..=0x2b => Err(ComponentError::UnsupportedFeature(format!(
+                "component model threading canonical operation 0x{other:02x}"
+            ))),
             other => Err(ComponentError::UnsupportedFeature(format!(
                 "canonical operation 0x{other:02x}"
             ))),
@@ -1795,6 +2110,120 @@ impl Component {
                             out.push(4);
                             push_u32(out, *type_idx);
                         }
+                        Canon::TaskCancel => out.push(5),
+                        Canon::SubtaskCancel { async_ } => {
+                            out.push(6);
+                            out.push(u8::from(*async_));
+                        }
+                        Canon::TaskReturn { result, opts } => {
+                            out.push(7);
+                            match result {
+                                None => out.push(0),
+                                Some(vt) => {
+                                    out.push(1);
+                                    push_valtype(out, *vt);
+                                }
+                            }
+                            encode_canon_opts(out, opts);
+                        }
+                        Canon::ContextGet { ty, slot } => {
+                            out.push(8);
+                            out.push(*ty);
+                            push_u32(out, *slot);
+                        }
+                        Canon::ContextSet { ty, slot } => {
+                            out.push(9);
+                            out.push(*ty);
+                            push_u32(out, *slot);
+                        }
+                        Canon::ThreadYield => out.push(10),
+                        Canon::SubtaskDrop => out.push(11),
+                        Canon::StreamNew { type_idx } => {
+                            out.push(12);
+                            push_u32(out, *type_idx);
+                        }
+                        Canon::StreamRead { type_idx, opts } => {
+                            out.push(13);
+                            push_u32(out, *type_idx);
+                            encode_canon_opts(out, opts);
+                        }
+                        Canon::StreamWrite { type_idx, opts } => {
+                            out.push(14);
+                            push_u32(out, *type_idx);
+                            encode_canon_opts(out, opts);
+                        }
+                        Canon::StreamCancelRead { type_idx, async_ } => {
+                            out.push(15);
+                            push_u32(out, *type_idx);
+                            out.push(u8::from(*async_));
+                        }
+                        Canon::StreamCancelWrite { type_idx, async_ } => {
+                            out.push(16);
+                            push_u32(out, *type_idx);
+                            out.push(u8::from(*async_));
+                        }
+                        Canon::StreamDropReadable { type_idx } => {
+                            out.push(17);
+                            push_u32(out, *type_idx);
+                        }
+                        Canon::StreamDropWritable { type_idx } => {
+                            out.push(18);
+                            push_u32(out, *type_idx);
+                        }
+                        Canon::FutureNew { type_idx } => {
+                            out.push(19);
+                            push_u32(out, *type_idx);
+                        }
+                        Canon::FutureRead { type_idx, opts } => {
+                            out.push(20);
+                            push_u32(out, *type_idx);
+                            encode_canon_opts(out, opts);
+                        }
+                        Canon::FutureWrite { type_idx, opts } => {
+                            out.push(21);
+                            push_u32(out, *type_idx);
+                            encode_canon_opts(out, opts);
+                        }
+                        Canon::FutureCancelRead { type_idx, async_ } => {
+                            out.push(22);
+                            push_u32(out, *type_idx);
+                            out.push(u8::from(*async_));
+                        }
+                        Canon::FutureCancelWrite { type_idx, async_ } => {
+                            out.push(23);
+                            push_u32(out, *type_idx);
+                            out.push(u8::from(*async_));
+                        }
+                        Canon::FutureDropReadable { type_idx } => {
+                            out.push(24);
+                            push_u32(out, *type_idx);
+                        }
+                        Canon::FutureDropWritable { type_idx } => {
+                            out.push(25);
+                            push_u32(out, *type_idx);
+                        }
+                        Canon::ErrorContextNew { opts } => {
+                            out.push(26);
+                            encode_canon_opts(out, opts);
+                        }
+                        Canon::ErrorContextDebugMessage { opts } => {
+                            out.push(27);
+                            encode_canon_opts(out, opts);
+                        }
+                        Canon::ErrorContextDrop => out.push(28),
+                        Canon::WaitableSetNew => out.push(29),
+                        Canon::WaitableSetWait { memory } => {
+                            out.push(30);
+                            push_u32(out, *memory);
+                        }
+                        Canon::WaitableSetPoll { memory } => {
+                            out.push(31);
+                            push_u32(out, *memory);
+                        }
+                        Canon::WaitableSetDrop => out.push(32),
+                        Canon::WaitableJoin => out.push(33),
+                        Canon::BackpressureInc => out.push(34),
+                        Canon::BackpressureDec => out.push(35),
                     }
                 }
                 ComponentItem::Start => {
@@ -1918,6 +2347,11 @@ fn encode_canon_opts(out: &mut Vec<u8>, opts: &[CanonOpt]) {
                 out.push(5);
                 push_u32(out, f);
             }
+            CanonOpt::Async => out.push(6),
+            CanonOpt::Callback(f) => {
+                out.push(7);
+                push_u32(out, f);
+            }
         }
     }
 }
@@ -2007,10 +2441,31 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
                     out.push(10);
                     push_u32(out, *r);
                 }
+                DefinedType::Future(opt) => {
+                    out.push(11);
+                    match opt {
+                        None => out.push(0),
+                        Some(vt) => {
+                            out.push(1);
+                            push_valtype(out, *vt);
+                        }
+                    }
+                }
+                DefinedType::Stream(opt) => {
+                    out.push(12);
+                    match opt {
+                        None => out.push(0),
+                        Some(vt) => {
+                            out.push(1);
+                            push_valtype(out, *vt);
+                        }
+                    }
+                }
             }
         }
         ComponentType::Func(ft) => {
             out.push(1);
+            out.push(u8::from(ft.is_async));
             push_u32(out, ft.params.len() as u32);
             for (name, vt) in &ft.params {
                 push_str(out, name);
@@ -2037,18 +2492,41 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
         }
         ComponentType::Instance(decls) => {
             out.push(3);
-            // Export only top-level named exports of the instance type for runtime matching.
-            let exps: Vec<_> = decls
-                .iter()
-                .filter_map(|d| match d {
-                    InstanceDecl::Export { name, desc } => Some((name, desc)),
-                    _ => None,
-                })
-                .collect();
-            push_u32(out, exps.len() as u32);
-            for (name, desc) in exps {
-                push_str(out, name);
-                encode_extern_desc(out, desc);
+            push_u32(out, decls.len() as u32);
+            for decl in decls {
+                match decl {
+                    InstanceDecl::CoreType(_) => out.push(0),
+                    InstanceDecl::Type(ct) => {
+                        out.push(1);
+                        encode_component_type(out, ct);
+                    }
+                    InstanceDecl::Alias(a) => {
+                        out.push(2);
+                        push_sort(out, a.sort);
+                        match &a.target {
+                            AliasTarget::Export { instance_idx, name } => {
+                                out.push(0);
+                                push_u32(out, *instance_idx);
+                                push_str(out, name);
+                            }
+                            AliasTarget::CoreExport { instance_idx, name } => {
+                                out.push(1);
+                                push_u32(out, *instance_idx);
+                                push_str(out, name);
+                            }
+                            AliasTarget::Outer { count, index } => {
+                                out.push(2);
+                                push_u32(out, *count);
+                                push_u32(out, *index);
+                            }
+                        }
+                    }
+                    InstanceDecl::Export { name, desc } => {
+                        out.push(3);
+                        push_str(out, name);
+                        encode_extern_desc(out, desc);
+                    }
+                }
             }
         }
         ComponentType::Component(_) => {
@@ -2319,7 +2797,159 @@ mod tests {
         let decoded_outer = decode_component(&outer).expect("decode nested component");
         assert_eq!(decoded_outer.components.len(), 1);
         assert!(decoded_outer.components[0].start.is_some());
-        let nested_plan = decoded_outer.encode_plan().expect("encode nested SHCP v2");
+        let nested_plan = decoded_outer.encode_plan().expect("encode nested SHCP v3");
         assert_eq!(&nested_plan[..4], &PLAN_MAGIC);
+    }
+
+    fn component_wat_bytes(src: &str) -> Vec<u8> {
+        wat_bytes(src)
+    }
+
+    #[test]
+    fn decode_and_encode_all_component_model_async_types_and_builtins() {
+        let bytes = component_wat_bytes(
+            r#"(component
+              (core module $m
+                (memory (export "mem") 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+                (func (export "f") (param i32) (result i32) i32.const 0)
+                (func (export "cb") (param i32 i32 i32) (result i32) i32.const 0)
+              )
+              (core instance $i (instantiate $m))
+              (alias core export $i "mem" (core memory $mem))
+              (alias core export $i "realloc" (core func $realloc))
+              (alias core export $i "f" (core func $f))
+              (alias core export $i "cb" (core func $cb))
+
+              (type $ec error-context)
+              (type $fu (future))
+              (type $fu8 (future u8))
+              (type $st (stream))
+              (type $st8 (stream u8))
+              (type $af (func async (param "a" u32) (param "e" error-context) (result u32)))
+
+              (func $lifted (type $af) (canon lift (core func $f) async (callback $cb) (memory $mem) (realloc $realloc)))
+              (core func $lowered (canon lower (func $lifted) async (memory $mem) (realloc $realloc)))
+
+              (core func $tr (canon task.return (result u32) (memory $mem)))
+              (core func $tr0 (canon task.return))
+              (core func $tc (canon task.cancel))
+              (core func $bp_inc (canon backpressure.inc))
+              (core func $bp_dec (canon backpressure.dec))
+              (core func $cg (canon context.get i32 0))
+              (core func $cs (canon context.set i32 0))
+              (core func $ty (canon thread.yield))
+              (core func $sd (canon subtask.drop))
+              (core func $sc (canon subtask.cancel))
+              (core func $sca (canon subtask.cancel async))
+
+              (core func $sn (canon stream.new $st8))
+              (core func $sr (canon stream.read $st8 (memory $mem)))
+              (core func $sra (canon stream.read $st8 async (memory $mem)))
+              (core func $sw (canon stream.write $st8 (memory $mem)))
+              (core func $swa (canon stream.write $st8 async (memory $mem)))
+              (core func $scr (canon stream.cancel-read $st8))
+              (core func $scra (canon stream.cancel-read $st8 async))
+              (core func $scw (canon stream.cancel-write $st8))
+              (core func $scwa (canon stream.cancel-write $st8 async))
+              (core func $sdr (canon stream.drop-readable $st8))
+              (core func $sdw (canon stream.drop-writable $st8))
+
+              (core func $fn (canon future.new $fu8))
+              (core func $fr (canon future.read $fu8 (memory $mem)))
+              (core func $fra (canon future.read $fu8 async (memory $mem)))
+              (core func $fw (canon future.write $fu8 (memory $mem)))
+              (core func $fwa (canon future.write $fu8 async (memory $mem)))
+              (core func $fcr (canon future.cancel-read $fu8))
+              (core func $fcra (canon future.cancel-read $fu8 async))
+              (core func $fcw (canon future.cancel-write $fu8))
+              (core func $fcwa (canon future.cancel-write $fu8 async))
+              (core func $fdr (canon future.drop-readable $fu8))
+              (core func $fdw (canon future.drop-writable $fu8))
+
+              (core func $en (canon error-context.new (memory $mem)))
+              (core func $edm (canon error-context.debug-message (memory $mem) (realloc $realloc)))
+              (core func $ed (canon error-context.drop))
+
+              (core func $wsn (canon waitable-set.new))
+              (core func $wsw (canon waitable-set.wait (memory $mem)))
+              (core func $wsp (canon waitable-set.poll (memory $mem)))
+              (core func $wsd (canon waitable-set.drop))
+              (core func $wj (canon waitable.join))
+              (export "run" (func $lifted))
+            )"#,
+        );
+
+        let decoded = decode_component(&bytes).expect("decode cm-async component");
+        assert_eq!(decoded.types.len(), 6);
+        assert_eq!(
+            decoded.types[0],
+            ComponentType::Defined(DefinedType::Primitive(PrimValType::ErrorContext))
+        );
+        assert_eq!(
+            decoded.types[1],
+            ComponentType::Defined(DefinedType::Future(None))
+        );
+        assert_eq!(
+            decoded.types[2],
+            ComponentType::Defined(DefinedType::Future(Some(ComponentValType::Primitive(
+                PrimValType::U8
+            ))))
+        );
+        assert_eq!(
+            decoded.types[3],
+            ComponentType::Defined(DefinedType::Stream(None))
+        );
+        assert_eq!(
+            decoded.types[4],
+            ComponentType::Defined(DefinedType::Stream(Some(ComponentValType::Primitive(
+                PrimValType::U8
+            ))))
+        );
+        match &decoded.types[5] {
+            ComponentType::Func(ft) => {
+                assert!(ft.is_async);
+                assert_eq!(ft.params.len(), 2);
+                assert_eq!(
+                    ft.params[1].1,
+                    ComponentValType::Primitive(PrimValType::ErrorContext)
+                );
+            }
+            other => panic!("expected async func type, got {other:?}"),
+        }
+        assert_eq!(decoded.canons.len(), 43);
+        let plan = decoded.encode_plan().expect("encode SHCP v3 plan");
+        assert_eq!(&plan[..4], &PLAN_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(plan[4..8].try_into().unwrap()),
+            PLAN_VERSION
+        );
+    }
+
+    #[test]
+    fn reject_cm_threading_and_legacy_cancellable_flags() {
+        // cm-threading opcode 0x26 (`thread.index`) must fail explicitly.
+        let mut th = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut th, 8, &[1, 0x26]);
+        assert!(matches!(
+            decode_component(&th),
+            Err(ComponentError::UnsupportedFeature(_))
+        ));
+
+        // Legacy cancellable byte 0x01 on `thread.yield` (0x0c) must be rejected.
+        let mut bad_yield = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut bad_yield, 8, &[1, 0x0c, 0x01]);
+        assert!(matches!(
+            decode_component(&bad_yield),
+            Err(ComponentError::Malformed(_))
+        ));
+
+        // Legacy cancellable byte 0x01 on `waitable-set.wait` (0x20) must be rejected.
+        let mut bad_wait = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut bad_wait, 8, &[1, 0x20, 0x01, 0x00]);
+        assert!(matches!(
+            decode_component(&bad_wait),
+            Err(ComponentError::Malformed(_))
+        ));
     }
 }

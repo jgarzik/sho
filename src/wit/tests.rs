@@ -664,3 +664,117 @@ world w {
 "#;
     assert!(Resolve::parse_str(bad_inline).is_err());
 }
+
+#[test]
+fn wit_parses_wasi03_error_context_and_checks_async_conformance() {
+    let wit = r#"
+package demo:wasi03@0.3.0;
+
+interface io {
+  copy: async func(src: stream<u8>, done: future<result<_, error-context>>) -> result<u64, error-context>;
+}
+
+world svc {
+  import io;
+  export run: async func(x: u32) -> result<u32, error-context>;
+}
+"#;
+    let resolve = Resolve::parse_str(wit).expect("parse WASI 0.3 WIT");
+    let world = resolve.select_world(Some("svc")).expect("select svc world");
+    match world.exports.get("run") {
+        Some(WorldExtern::Func(f)) => assert!(f.is_async),
+        other => panic!("expected async run export, got {other:?}"),
+    }
+
+    // Matching component with async func export (0x43) passes conformance.
+    let matching_wat = r#"(component
+      (core module $m
+        (func (export "f") (param i32) (result i32) i32.const 0)
+      )
+      (core instance $i (instantiate $m))
+      (alias core export $i "f" (core func $f))
+      (type $empty_inst (instance))
+      (import "demo:wasi03/io@0.3.0" (instance $io (type $empty_inst)))
+      (type $res (result u32 (error error-context)))
+      (type $af (func async (param "x" u32) (result $res)))
+      (func $run (type $af) (canon lift (core func $f) async))
+      (export "run" (func $run))
+    )"#;
+    let buf = wast::parser::ParseBuffer::new(matching_wat).unwrap();
+    let mut c = wast::parser::parse::<wast::Wat<'_>>(&buf).unwrap();
+    let comp = decode_component(&c.encode().unwrap()).unwrap();
+    let report = validate_component_against_world(&comp, &resolve, Some("svc"))
+        .expect("matching async component must conform");
+    assert_eq!(report.checked_exports, 1);
+
+    // Non-async func export (0x40) against WIT `async func` must fail with FuncAsyncMismatch.
+    let sync_wat = r#"(component
+      (core module $m
+        (memory (export "mem") 1)
+        (func (export "f") (param i32) (result i32) i32.const 0)
+      )
+      (core instance $i (instantiate $m))
+      (alias core export $i "mem" (core memory $mem))
+      (alias core export $i "f" (core func $f))
+      (type $empty_inst (instance))
+      (import "demo:wasi03/io@0.3.0" (instance $io (type $empty_inst)))
+      (type $res (result u32 (error error-context)))
+      (type $sf (func (param "x" u32) (result $res)))
+      (func $run (type $sf) (canon lift (core func $f) (memory $mem)))
+      (export "run" (func $run))
+    )"#;
+    let buf2 = wast::parser::ParseBuffer::new(sync_wat).unwrap();
+    let mut c2 = wast::parser::parse::<wast::Wat<'_>>(&buf2).unwrap();
+    let comp2 = decode_component(&c2.encode().unwrap()).unwrap();
+    let errs = validate_component_against_world(&comp2, &resolve, Some("svc")).unwrap_err();
+    assert!(
+        errs.iter().any(|e| matches!(
+            e,
+            ConformanceError::FuncAsyncMismatch {
+                direction: "export",
+                expected_async: true,
+                actual_async: false,
+                ..
+            }
+        )),
+        "expected FuncAsyncMismatch, got {errs:?}"
+    );
+
+    // Interface-level async mismatch (exported interface function sync vs WIT `async func`)
+    // must also be caught by `validate_component_against_world`.
+    let iface_wit = r#"
+        package demo:http03@0.3.0;
+        interface handler {
+            handle: async func(x: u32) -> u32;
+        }
+        world proxy {
+            export handler;
+        }
+    "#;
+    let iface_res = Resolve::parse_str(iface_wit).expect("parse iface_wit");
+    let bad_iface_wat = r#"(component
+      (core module $m (func (export "h") (param i32) (result i32) local.get 0))
+      (core instance $i (instantiate $m))
+      (alias core export $i "h" (core func $h))
+      (type $sf (func (param "x" u32) (result u32)))
+      (func $fl (type $sf) (canon lift (core func $h)))
+      (instance $inst (export "handle" (func $fl)))
+      (export "demo:http03/handler@0.3.0" (instance $inst))
+    )"#;
+    let buf3 = wast::parser::ParseBuffer::new(bad_iface_wat).unwrap();
+    let mut c3 = wast::parser::parse::<wast::Wat<'_>>(&buf3).unwrap();
+    let comp3 = decode_component(&c3.encode().unwrap()).unwrap();
+    let errs3 = validate_component_against_world(&comp3, &iface_res, Some("proxy")).unwrap_err();
+    assert!(
+        errs3.iter().any(|e| matches!(
+            e,
+            ConformanceError::FuncAsyncMismatch {
+                direction: "export",
+                expected_async: true,
+                actual_async: false,
+                ..
+            }
+        )),
+        "expected interface-level FuncAsyncMismatch, got {errs3:?}"
+    );
+}

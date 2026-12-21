@@ -1070,6 +1070,62 @@ impl<'a> HostCaller<'a> {
             exports,
         })
     }
+
+    /// Validates `args` against `func_addr` before spawning a cooperative sub-fiber.
+    #[inline]
+    pub(crate) fn validate_func_args_for_fiber(
+        &self,
+        func_addr: u32,
+        args: &[Val],
+    ) -> Result<usize, LinkError> {
+        self.store.validate_func_args_for_fiber(func_addr, args)
+    }
+
+    #[inline]
+    pub(crate) fn snapshot_fiber_ctx(&mut self) -> FiberExecSnapshot {
+        self.store.snapshot_fiber_ctx()
+    }
+
+    #[inline]
+    pub(crate) fn restore_fiber_ctx(&mut self, snap: FiberExecSnapshot) {
+        self.store.restore_fiber_ctx(snap);
+    }
+
+    #[inline]
+    pub(crate) fn enter_fresh_sub_fiber_ctx(&mut self, bounds: StackBounds) {
+        self.store.enter_fresh_sub_fiber_ctx(bounds);
+    }
+
+    #[inline]
+    pub(crate) fn suspend_active_jit_chain(&mut self, key: u32) {
+        self.store.suspend_active_jit_chain(key);
+    }
+
+    #[inline]
+    pub(crate) fn resume_active_jit_chain(&mut self, key: u32) {
+        self.store.resume_active_jit_chain(key);
+    }
+
+    #[inline]
+    pub(crate) fn drop_suspended_jit_chain(&mut self, key: u32) {
+        self.store.drop_suspended_jit_chain(key);
+    }
+
+    #[inline]
+    pub(crate) fn caller_shadow_sp_global(&self) -> Option<u32> {
+        let inst = self.caller_instance()?;
+        self.store.instance_shadow_sp_global(inst)
+    }
+
+    #[inline]
+    pub(crate) fn read_i32_global_raw(&self, gaddr: u32) -> i32 {
+        self.store.read_i32_global_raw(gaddr)
+    }
+
+    #[inline]
+    pub(crate) fn write_i32_global_raw(&mut self, gaddr: u32, val: i32) {
+        self.store.write_i32_global_raw(gaddr, val);
+    }
 }
 
 pub(crate) enum DynamicExportItem {

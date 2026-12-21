@@ -92,7 +92,7 @@ fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
         || (sqe.opcode == OP_MODULE_COMPILE && (sqe.flags & !MODULE_COMPILE_OPTIMIZE) == 0)
         || (sqe.opcode == OP_MODULE_INSTANTIATE && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
         || (sqe.opcode == OP_WASM_CTL
-            && (WASM_CTL_MEM_NEW..=WASM_CTL_OPTIMIZE_MODULE_ASYNC).contains(&sqe.flags))
+            && (WASM_CTL_MEM_NEW..=WASM_CTL_FIBER_DROP).contains(&sqe.flags))
         || (sqe.opcode == OP_CLOCK_NOW && sqe.flags <= CLOCK_MONOTONIC_RES)
         || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
         || (sqe.opcode == OP_FS_WRITE && (sqe.flags & !FS_WRITE_APPEND) == 0)

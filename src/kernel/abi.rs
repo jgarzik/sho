@@ -352,6 +352,33 @@ pub const WASM_CTL_LOAD_PRECOMPILED: u16 = 19;
 /// domain safepoint (fuel refill or `sho.ring_enter`).
 pub const WASM_CTL_OPTIMIZE_MODULE_ASYNC: u16 = 20;
 
+/// `OP_WASM_CTL` sub-op: spawn a bounded cooperative sub-fiber (`handle =
+/// table_slot`, optional `[argc, retc, args...]` in `(ptr, len)`), returning
+/// a non-zero `fiber_id` in `aux`.
+pub const WASM_CTL_FIBER_SPAWN: u16 = 21;
+/// `OP_WASM_CTL` sub-op: resume cooperative sub-fiber `handle = fiber_id` with
+/// a 16-byte resume payload in `ptr[0..16]`. Returns `aux = FIBER_STATUS_YIELDED`
+/// (16-byte yield payload written to `ptr[0..16]`) or `aux = FIBER_STATUS_FINISHED`
+/// (`[retc, 0, vals...]` written to `ptr`), or `RING_ETRAP` on guest trap.
+pub const WASM_CTL_FIBER_RESUME: u16 = 22;
+/// `OP_WASM_CTL` sub-op: cooperatively yield from the currently active
+/// sub-fiber back to its parent, delivering 16 bytes from `ptr[0..16]` and
+/// receiving the parent's 16-byte resume payload back into `ptr[0..16]`.
+pub const WASM_CTL_FIBER_YIELD: u16 = 23;
+/// `OP_WASM_CTL` sub-op: drop sub-fiber `handle = fiber_id` (cleanly unwinding
+/// it with `Trap::Cancelled` first if currently suspended).
+pub const WASM_CTL_FIBER_DROP: u16 = 24;
+
+/// `WASM_CTL_FIBER_RESUME` `GuestCqe.aux`: sub-fiber returned normally.
+pub const FIBER_STATUS_FINISHED: u32 = 0;
+/// `WASM_CTL_FIBER_RESUME` `GuestCqe.aux`: sub-fiber suspended via `WASM_CTL_FIBER_YIELD`.
+pub const FIBER_STATUS_YIELDED: u32 = 1;
+
+/// Default maximum concurrent cooperative sub-fibers per domain.
+pub const DEFAULT_MAX_SUB_FIBERS: usize = 64;
+/// Default stack size per cooperative sub-fiber (256 KiB).
+pub const DEFAULT_SUB_FIBER_STACK_BYTES: usize = DEFAULT_FIBER_STACK_BYTES;
+
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
 /// Invalid or denied capability handle / missing log permission.
@@ -591,6 +618,10 @@ pub struct DomainSpec {
     pub max_dynamic_instances: usize,
     /// Maximum cumulative dynamic instantiation heap footprint (default: 16 MiB).
     pub max_dynamic_instance_bytes: usize,
+    /// Maximum concurrently live cooperative sub-fibers per domain (default: 64).
+    pub max_sub_fibers: usize,
+    /// Guarded usable stack size per cooperative sub-fiber (default: 256 KiB).
+    pub sub_fiber_stack_bytes: usize,
     /// Optional authenticated code cache used for dynamic Cranelift Tier-2
     /// compilation (`MODULE_COMPILE_OPTIMIZE` and `WASM_CTL_OPTIMIZE_MODULE`).
     pub code_cache: Option<Arc<dyn crate::cache::CodeCache>>,
@@ -621,8 +652,22 @@ impl DomainSpec {
             max_dynamic_code_bytes: DEFAULT_MAX_DYNAMIC_CODE_BYTES,
             max_dynamic_instances: DEFAULT_MAX_DYNAMIC_INSTANCES,
             max_dynamic_instance_bytes: DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES,
+            max_sub_fibers: DEFAULT_MAX_SUB_FIBERS,
+            sub_fiber_stack_bytes: DEFAULT_SUB_FIBER_STACK_BYTES,
             code_cache: None,
         }
+    }
+
+    /// Configures the maximum number of concurrently live cooperative sub-fibers.
+    pub fn with_max_sub_fibers(mut self, limit: usize) -> Self {
+        self.max_sub_fibers = limit;
+        self
+    }
+
+    /// Configures the guarded usable stack size for each cooperative sub-fiber.
+    pub fn with_sub_fiber_stack_bytes(mut self, bytes: usize) -> Self {
+        self.sub_fiber_stack_bytes = bytes;
+        self
     }
 
     /// Attaches an authenticated [`crate::cache::CodeCache`] used for dynamic
@@ -797,11 +842,14 @@ pub(super) const DYNAMIC_CODE_PAGE_BYTES: usize = 4096;
 pub(super) struct DomainDynamicCodeState {
     pub(super) next_id: u32,
     pub(super) next_res_id: u32,
+    pub(super) next_fiber_id: u32,
     pub(super) modules: HashMap<u32, DynamicModuleEntry>,
     pub(super) precompiled: HashMap<u32, (PrecompiledModule, &'static [u8])>,
     pub(super) memories: HashMap<u32, crate::runtime::MemoryHandle>,
     pub(super) tables: HashMap<u32, crate::runtime::TableHandle>,
     pub(super) globals: HashMap<u32, crate::runtime::GlobalHandle>,
+    pub(super) sub_fibers: HashMap<u32, RawSubFiberExec>,
+    pub(super) active_sub_fibers: Vec<u32>,
     pub(super) free_table_slots: Vec<(u32, u32)>,
     pub(super) funcref_slot_cache: HashMap<(u32, u32), u32>,
     pub(super) slot_owner: HashMap<(u32, u32), u32>,
@@ -819,6 +867,8 @@ pub(super) struct DomainDynamicCodeState {
     pub(super) max_code_bytes: usize,
     pub(super) max_instances: usize,
     pub(super) max_instance_bytes: usize,
+    pub(super) max_sub_fibers: usize,
+    pub(super) sub_fiber_stack_bytes: usize,
     pub(super) compile_count: u64,
     pub(super) instantiate_count: u64,
     pub(super) unload_count: u64,
@@ -839,12 +889,15 @@ impl Drop for DomainDynamicCodeState {
 }
 
 impl DomainDynamicCodeState {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         max_modules: usize,
         max_module_bytes: usize,
         max_code_bytes: usize,
         max_instances: usize,
         max_instance_bytes: usize,
+        max_sub_fibers: usize,
+        sub_fiber_stack_bytes: usize,
         precompiled_modules: Vec<(u32, PrecompiledModule, &'static [u8])>,
         code_cache: Option<Arc<dyn crate::cache::CodeCache>>,
     ) -> Self {
@@ -855,11 +908,14 @@ impl DomainDynamicCodeState {
         Self {
             next_id: 1,
             next_res_id: 1,
+            next_fiber_id: 1,
             modules: HashMap::new(),
             precompiled,
             memories: HashMap::new(),
             tables: HashMap::new(),
             globals: HashMap::new(),
+            sub_fibers: HashMap::new(),
+            active_sub_fibers: Vec::new(),
             free_table_slots: Vec::new(),
             funcref_slot_cache: HashMap::new(),
             slot_owner: HashMap::new(),
@@ -872,6 +928,8 @@ impl DomainDynamicCodeState {
             max_code_bytes,
             max_instances,
             max_instance_bytes,
+            max_sub_fibers,
+            sub_fiber_stack_bytes,
             compile_count: 0,
             instantiate_count: 0,
             unload_count: 0,

@@ -1,20 +1,29 @@
-//! Component Model `SHCP` v2 execution engine supporting nested component
-//! instantiation, `AliasTarget::Outer`, component `start`, and full
-//! cross-component Canonical ABI marshaling.
+//! Component Model `SHCP` v3 execution engine supporting nested component
+//! instantiation, `AliasTarget::Outer`, component `start`, Component Model
+//! Async, and full cross-component Canonical ABI marshaling.
 
 use std::collections::BTreeMap;
 
+use crate::async_abi::{
+    AsyncLiftedTarget, AsyncState, BLOCKED, CallerResultSink, GuestIoBuf, SUBTASK_RETURNED,
+    YIELD_TAG_SYNC_FUTURE_READ, YIELD_TAG_SYNC_FUTURE_WRITE, YIELD_TAG_SYNC_STREAM_READ,
+    YIELD_TAG_SYNC_STREAM_WRITE, YIELD_TAG_SYNC_SUBTASK_CANCEL, YIELD_TAG_SYNC_SUBTASK_WAIT,
+    YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, lower_error_context_debug_message, pack_subtask_start,
+};
 use crate::canon::{
-    BorrowGuard, CanonVal, LiftCtx, LowerCtx, ResolvedFuncType, cabi_alloc,
-    lift_lifted_call_result, lift_lowered_call_args, lower_lifted_call_params,
-    lower_lowered_call_result, resolve_func_type, validate_and_borrow_resources, write_cabi_bytes,
-    write_cabi_string,
+    BorrowGuard, CanonVal, LiftCtx, LowerCtx, MAX_FLAT_ASYNC_PARAMS, ResolvedFuncType,
+    ResolvedType, cabi_alloc, flatten_params, lift_async_lowered_call_args,
+    lift_lifted_call_result, lift_lowered_call_args, lift_task_return_value,
+    lower_lifted_call_params, lower_lowered_call_result, read_cabi_string_budgeted,
+    resolve_func_type, resolve_val_type, size_align, store_flat_result_to_mem,
+    unpack_async_indirect_params_to_flat, validate_and_borrow_resources, validate_return_resource,
+    write_cabi_bytes, write_cabi_string,
 };
 use crate::core_scan::scan_core_module;
 use crate::host::{CoreVal, guest_mem_write, module_call, module_compile, proc_stdio_handles};
 use crate::plan::{
     DecodedPlan, HostResourceKind, PlanAliasTarget, PlanCanon, PlanCompInstance, PlanComponent,
-    PlanCoreInstance, PlanItem, PlanSort, PlanType, PlanValType, StringEncoding,
+    PlanCoreInstance, PlanInstanceDecl, PlanItem, PlanSort, PlanType, PlanValType, StringEncoding,
 };
 use crate::preview1::PreopenSpec;
 use crate::resources::{HostResource, ResourceTable};
@@ -41,8 +50,12 @@ fn map_host_resource(iface: &str, name: &str) -> Option<HostResourceKind> {
             Some(HostResourceKind::DirectoryEntryStream)
         }
         ("wasi:sockets/network", "network") => Some(HostResourceKind::Network),
-        ("wasi:sockets/tcp", "tcp-socket") => Some(HostResourceKind::TcpSocket),
-        ("wasi:sockets/udp", "udp-socket") => Some(HostResourceKind::UdpSocket),
+        ("wasi:sockets/tcp", "tcp-socket") | ("wasi:sockets/types", "tcp-socket") => {
+            Some(HostResourceKind::TcpSocket)
+        }
+        ("wasi:sockets/udp", "udp-socket") | ("wasi:sockets/types", "udp-socket") => {
+            Some(HostResourceKind::UdpSocket)
+        }
         ("wasi:sockets/udp", "incoming-datagram-stream") => {
             Some(HostResourceKind::IncomingDatagramStream)
         }
@@ -65,6 +78,8 @@ fn map_host_resource(iface: &str, name: &str) -> Option<HostResourceKind> {
         ("wasi:http/types", "future-incoming-response") => {
             Some(HostResourceKind::HttpFutureIncomingResponse)
         }
+        ("wasi:http/types", "request") => Some(HostResourceKind::HttpRequest),
+        ("wasi:http/types", "response") => Some(HostResourceKind::HttpResponse),
         _ => None,
     }
 }
@@ -94,6 +109,8 @@ struct CompRef {
 struct LiftedFunc {
     scope_idx: usize,
     core_func_slot: u32,
+    callback_slot: Option<u32>,
+    is_async: bool,
     mem_id: Option<u32>,
     realloc_slot: Option<u32>,
     post_return_slot: Option<u32>,
@@ -104,13 +121,21 @@ struct LiftedFunc {
 
 #[derive(Clone, Debug)]
 enum CompFunc {
-    Host { interface: String, name: String },
+    Host {
+        interface: String,
+        name: String,
+        sig: Option<ResolvedFuncType>,
+    },
     Lifted(Box<LiftedFunc>),
 }
 
 #[derive(Clone, Debug)]
 enum CompInstanceVal {
-    HostInterface(String),
+    HostInterface {
+        name: String,
+        func_sigs: BTreeMap<String, ResolvedFuncType>,
+        type_exports: BTreeMap<String, PlanType>,
+    },
     Exports {
         owner_scope: usize,
         entries: BTreeMap<String, (PlanSort, u32)>,
@@ -132,15 +157,18 @@ enum LoweredAction {
     HostCall {
         interface: String,
         name: String,
+        sig: Option<ResolvedFuncType>,
         mem_id: Option<u32>,
         realloc_slot: Option<u32>,
         encoding: StringEncoding,
+        is_async: bool,
     },
     CrossCall {
         callee: Box<LiftedFunc>,
         caller_mem_id: Option<u32>,
         caller_realloc_slot: Option<u32>,
         caller_encoding: StringEncoding,
+        caller_async: bool,
     },
     ResourceNew {
         type_id: u32,
@@ -152,6 +180,87 @@ enum LoweredAction {
     HostResourceDrop(HostResourceKind),
     ResourceRep {
         type_id: u32,
+    },
+    TaskCancel,
+    SubtaskCancel {
+        is_async: bool,
+    },
+    TaskReturn {
+        result_ty: Option<ResolvedType>,
+        mem_id: Option<u32>,
+        encoding: StringEncoding,
+    },
+    ContextGet {
+        slot: u32,
+    },
+    ContextSet {
+        slot: u32,
+    },
+    ThreadYield,
+    SubtaskDrop,
+    StreamNew {
+        elem_ty: Option<ResolvedType>,
+    },
+    StreamRead {
+        mem_id: Option<u32>,
+        realloc_slot: Option<u32>,
+        encoding: StringEncoding,
+        is_async: bool,
+    },
+    StreamWrite {
+        mem_id: Option<u32>,
+        realloc_slot: Option<u32>,
+        encoding: StringEncoding,
+        is_async: bool,
+    },
+    StreamCancelRead,
+    StreamCancelWrite,
+    StreamDropReadable,
+    StreamDropWritable,
+    FutureNew {
+        elem_ty: Option<ResolvedType>,
+    },
+    FutureRead {
+        elem_ty: Option<ResolvedType>,
+        mem_id: Option<u32>,
+        realloc_slot: Option<u32>,
+        encoding: StringEncoding,
+        is_async: bool,
+    },
+    FutureWrite {
+        mem_id: Option<u32>,
+        realloc_slot: Option<u32>,
+        encoding: StringEncoding,
+        is_async: bool,
+    },
+    FutureCancelRead,
+    FutureCancelWrite,
+    FutureDropReadable,
+    FutureDropWritable,
+    ErrorContextNew {
+        mem_id: Option<u32>,
+        encoding: StringEncoding,
+    },
+    ErrorContextDebugMessage {
+        mem_id: Option<u32>,
+        realloc_slot: Option<u32>,
+        encoding: StringEncoding,
+    },
+    ErrorContextDrop,
+    WaitableSetNew,
+    WaitableSetWait {
+        mem_id: u32,
+    },
+    WaitableSetPoll {
+        mem_id: u32,
+    },
+    WaitableSetDrop,
+    WaitableJoin,
+    BackpressureInc {
+        scope_idx: usize,
+    },
+    BackpressureDec {
+        scope_idx: usize,
     },
 }
 
@@ -245,6 +354,31 @@ pub struct PreparedCrossCall {
     pub arg_vals: Vec<CanonVal>,
     pub borrowed_handles: Vec<BorrowGuard>,
     pub moved_own_handles: Vec<u32>,
+    pub return_subtask_returned: bool,
+}
+
+/// Resolved HTTP server handler export (`V02` sync or `V03` async).
+pub enum ResolvedHttpHandler {
+    V02 {
+        slot: u32,
+        post_return_slot: Option<u32>,
+    },
+    V03 {
+        target: AsyncLiftedTarget,
+    },
+}
+
+/// Resolved root entry export (`Sync` for WASI 0.2 or `Async` for WASI 0.3).
+pub enum ResolvedRunEntry {
+    Sync {
+        slot: u32,
+        post_return_slot: Option<u32>,
+        returns_result: bool,
+    },
+    Async {
+        target: AsyncLiftedTarget,
+        returns_result: bool,
+    },
 }
 
 /// Deferred guest callback / Canonical ABI allocation step returned by
@@ -359,6 +493,70 @@ pub enum DispatchStep {
         prefix: Vec<u8>,
         text: String,
     },
+    ErrorContextDebugMessage {
+        mem_id: u32,
+        realloc: Option<u32>,
+        encoding: StringEncoding,
+        retptr: u32,
+        msg: String,
+    },
+    /// Yield from a stackful sub-fiber back to the cooperative async scheduler.
+    FiberYieldWait {
+        tag: u32,
+        handle: u32,
+        mem_id: Option<u32>,
+        retptr: u32,
+    },
+    /// Yield from a stackful sub-fiber waiting for a synchronous cross-component
+    /// call into an async lifted callee, lowering its result upon resume.
+    FiberYieldSyncCall {
+        handle: u32,
+        child_task_id: u32,
+        caller_lower: LowerCtx,
+        result_ty: Option<ResolvedType>,
+        caller_retptr: Option<u32>,
+    },
+    /// Drive the cooperative async scheduler on the main fiber until `ws_h` fires.
+    DriveWaitableSet {
+        ws_h: u32,
+        mem_id: u32,
+        retptr: u32,
+    },
+    /// Perform a single non-blocking scheduler/ring poll for `waitable-set.poll`.
+    DrivePollOnce {
+        ws_h: u32,
+        mem_id: u32,
+        retptr: u32,
+    },
+    /// Drive the cooperative async scheduler on the main fiber until a sync
+    /// stream/future/subtask operation finishes.
+    DriveSyncWait {
+        tag: u32,
+        handle: u32,
+        caller_lower: Option<LowerCtx>,
+        result_ty: Option<ResolvedType>,
+        caller_retptr: Option<u32>,
+    },
+    WriteOkRawListRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        align: u32,
+        elem_count: u32,
+        raw: Vec<u8>,
+    },
+    WriteUdpRecv03Retptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        addr: [u8; 32],
+        data: Vec<u8>,
+    },
+    /// Executes inner deferred write outside `ACTIVE` and returns `SUBTASK_RETURNED`.
+    AsyncSubtaskReturned(Box<DispatchStep>),
+    /// Directly returns a packed async subtask status/handle (`SUBTASK_RETURNED`
+    /// or `pack_subtask_start(SUBTASK_STARTED, h)`) from a host call.
+    AsyncSubtaskStatus(u32),
 }
 
 pub struct ComponentRuntime {
@@ -367,6 +565,7 @@ pub struct ComponentRuntime {
     compiled_modules: BTreeMap<CoreModuleRef, u32>,
     lowered: Vec<LoweredAction>,
     pub resources: ResourceTable,
+    pub async_state: AsyncState,
     next_resource_type_id: u32,
     pub preopens: Vec<PreopenSpec>,
     pub stdio_caps: [u32; 3],
@@ -393,6 +592,7 @@ impl ComponentRuntime {
             compiled_modules: BTreeMap::new(),
             lowered: Vec::new(),
             resources: ResourceTable::default(),
+            async_state: AsyncState::new(),
             next_resource_type_id: 1,
             preopens,
             stdio_caps: proc_stdio_handles(),
@@ -423,12 +623,12 @@ impl ComponentRuntime {
         id
     }
 
-    /// Resolves `wasi:http/incoming-handler#handle` core function slot for `--serve`.
-    pub fn resolve_http_incoming_handler(&self) -> Result<(u32, Option<u32>), String> {
+    /// Resolves `wasi:http/incoming-handler#handle` (WASI 0.2) or
+    /// `wasi:http/handler#handle` (WASI 0.3 async) for `--serve`.
+    pub fn resolve_http_handler(&self) -> Result<ResolvedHttpHandler, String> {
         let root = &self.scopes[0];
         for (name, &(sort, idx)) in &root.comp_exports {
             if sort == PlanSort::Instance
-                && strip_interface_version(name) == "wasi:http/incoming-handler"
                 && let Some(CompInstanceVal::Exports {
                     owner_scope,
                     entries,
@@ -437,10 +637,33 @@ impl ComponentRuntime {
                 && let Some(CompFunc::Lifted(lifted)) =
                     self.scopes[*owner_scope].comp_funcs.get(fidx as usize)
             {
-                return Ok((lifted.core_func_slot, lifted.post_return_slot));
+                let clean = strip_interface_version(name);
+                if clean == "wasi:http/incoming-handler" {
+                    return Ok(ResolvedHttpHandler::V02 {
+                        slot: lifted.core_func_slot,
+                        post_return_slot: lifted.post_return_slot,
+                    });
+                }
+                if clean == "wasi:http/handler" {
+                    return Ok(ResolvedHttpHandler::V03 {
+                        target: AsyncLiftedTarget {
+                            scope_idx: lifted.scope_idx,
+                            core_func_slot: lifted.core_func_slot,
+                            callback_slot: lifted.callback_slot,
+                            mem_id: lifted.mem_id,
+                            realloc_slot: lifted.realloc_slot,
+                            post_return_slot: lifted.post_return_slot,
+                            encoding: lifted.encoding,
+                            sig: lifted.sig.clone(),
+                        },
+                    });
+                }
             }
         }
-        Err("component does not export `wasi:http/incoming-handler`".to_owned())
+        Err(
+            "component does not export `wasi:http/incoming-handler` or `wasi:http/handler`"
+                .to_owned(),
+        )
     }
 
     /// Drives the iterative component instantiation stack until either a core
@@ -703,6 +926,97 @@ impl ComponentRuntime {
         Ok(())
     }
 
+    fn resolve_host_instance_type(
+        &mut self,
+        scope_idx: usize,
+        iface: &str,
+        ty_idx: u32,
+    ) -> (
+        BTreeMap<String, ResolvedFuncType>,
+        BTreeMap<String, PlanType>,
+    ) {
+        let mut func_sigs = BTreeMap::new();
+        let mut type_exports = BTreeMap::new();
+        let decls = match self.scopes[scope_idx].comp_types.get(ty_idx as usize) {
+            Some(PlanType::Instance(d)) => d.clone(),
+            _ => return (func_sigs, type_exports),
+        };
+        let mut local_types: Vec<PlanType> = Vec::new();
+        for decl in decls {
+            match decl {
+                PlanInstanceDecl::CoreType => {}
+                PlanInstanceDecl::Type(pt) => local_types.push(pt),
+                PlanInstanceDecl::Alias {
+                    sort: PlanSort::Type,
+                    target,
+                } => {
+                    let resolved = match target {
+                        PlanAliasTarget::Outer { count: 0, index } => {
+                            resolve_type_for_transfer(&local_types, index).ok()
+                        }
+                        PlanAliasTarget::Outer { count, index } => {
+                            let mut cur = Some(scope_idx);
+                            for _ in 1..count {
+                                cur = cur.and_then(|s| self.scopes[s].parent_scope);
+                            }
+                            cur.and_then(|s| {
+                                resolve_type_for_transfer(&self.scopes[s].comp_types, index).ok()
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(ty) = resolved {
+                        local_types.push(ty);
+                    } else {
+                        local_types.push(PlanType::Component);
+                    }
+                }
+                PlanInstanceDecl::Alias { .. } => {}
+                PlanInstanceDecl::Export {
+                    name: member,
+                    desc_kind,
+                    desc_idx,
+                } => match desc_kind {
+                    3 => {
+                        let ty = if let Some(eq_idx) = desc_idx {
+                            resolve_type_for_transfer(&local_types, eq_idx)
+                                .unwrap_or(PlanType::Component)
+                        } else if let Some(kind) = map_host_resource(iface, &member) {
+                            PlanType::HostResource(kind)
+                        } else {
+                            let type_id = self.next_resource_type_id;
+                            self.next_resource_type_id =
+                                self.next_resource_type_id.saturating_add(1);
+                            PlanType::RuntimeResource {
+                                type_id,
+                                dtor_slot: None,
+                                defining_scope: None,
+                            }
+                        };
+                        local_types.push(ty.clone());
+                        type_exports.insert(member, ty);
+                    }
+                    1 => {
+                        if let Some(fty) = desc_idx {
+                            let sig = match local_types.get(fty as usize) {
+                                Some(PlanType::Func(ft)) => {
+                                    resolve_func_type(ft, &local_types).ok()
+                                }
+                                Some(PlanType::ResolvedFunc(rft)) => Some(rft.clone()),
+                                _ => None,
+                            };
+                            if let Some(s) = sig {
+                                func_sigs.insert(member, s);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        (func_sigs, type_exports)
+    }
+
     fn bind_root_host_import(
         &mut self,
         scope_idx: usize,
@@ -711,10 +1025,21 @@ impl ComponentRuntime {
         desc_idx: Option<u32>,
     ) -> Result<(), String> {
         match desc_kind {
-            1 => self.scopes[scope_idx].comp_funcs.push(CompFunc::Host {
-                interface: String::new(),
-                name: name.to_owned(),
-            }),
+            1 => {
+                let sig = desc_idx.and_then(|fty| {
+                    let scope = &self.scopes[scope_idx];
+                    match scope.comp_types.get(fty as usize) {
+                        Some(PlanType::Func(ft)) => resolve_func_type(ft, &scope.comp_types).ok(),
+                        Some(PlanType::ResolvedFunc(rft)) => Some(rft.clone()),
+                        _ => None,
+                    }
+                });
+                self.scopes[scope_idx].comp_funcs.push(CompFunc::Host {
+                    interface: String::new(),
+                    name: name.to_owned(),
+                    sig,
+                });
+            }
             3 => {
                 let ty = if let Some(eq_idx) = desc_idx {
                     resolve_type_for_transfer(&self.scopes[scope_idx].comp_types, eq_idx)?
@@ -729,9 +1054,19 @@ impl ComponentRuntime {
                 };
                 self.scopes[scope_idx].comp_types.push(ty);
             }
-            5 => self.scopes[scope_idx]
-                .comp_instances
-                .push(CompInstanceVal::HostInterface(name.to_owned())),
+            5 => {
+                let (func_sigs, type_exports) = match desc_idx {
+                    Some(ty_idx) => self.resolve_host_instance_type(scope_idx, name, ty_idx),
+                    None => (BTreeMap::new(), BTreeMap::new()),
+                };
+                self.scopes[scope_idx]
+                    .comp_instances
+                    .push(CompInstanceVal::HostInterface {
+                        name: name.to_owned(),
+                        func_sigs,
+                        type_exports,
+                    });
+            }
             other => {
                 return Err(format!(
                     "unsupported root component import `{name}` (desc kind {other})"
@@ -800,15 +1135,33 @@ impl ComponentRuntime {
                     .ok_or_else(|| format!("invalid instance index {instance_idx}"))?
                     .clone();
                 match (sort, inst) {
-                    (PlanSort::Func, CompInstanceVal::HostInterface(iface)) => {
+                    (
+                        PlanSort::Func,
+                        CompInstanceVal::HostInterface {
+                            name: iface,
+                            func_sigs,
+                            ..
+                        },
+                    ) => {
+                        let sig = func_sigs.get(&name).cloned();
                         self.scopes[scope_idx].comp_funcs.push(CompFunc::Host {
                             interface: iface,
                             name,
+                            sig,
                         });
                     }
-                    (PlanSort::Type, CompInstanceVal::HostInterface(iface)) => {
+                    (
+                        PlanSort::Type,
+                        CompInstanceVal::HostInterface {
+                            name: iface,
+                            type_exports,
+                            ..
+                        },
+                    ) => {
                         let ty = if let Some(kind) = map_host_resource(&iface, &name) {
                             PlanType::HostResource(kind)
+                        } else if let Some(exported) = type_exports.get(&name) {
+                            exported.clone()
                         } else {
                             let type_id = self.next_resource_type_id;
                             self.next_resource_type_id =
@@ -939,6 +1292,23 @@ impl ComponentRuntime {
     }
 
     fn execute_canon(&mut self, scope_idx: usize, canon: PlanCanon) -> Result<(), String> {
+        let resolve_mem = |scope: &ComponentScope, m: Option<u32>| {
+            m.and_then(|mi| scope.core_memories.get(mi as usize).copied())
+        };
+        let resolve_fn = |scope: &ComponentScope, f: Option<u32>| {
+            f.and_then(|fi| match scope.core_funcs.get(fi as usize).copied() {
+                Some(CoreExternVal::FuncSlot(s)) => Some(s),
+                _ => None,
+            })
+        };
+        let push_cb = |rt: &mut Self, scope_idx: usize, action: LoweredAction| {
+            let cb_id = COMPONENT_CB_BASE + rt.lowered.len() as u32;
+            rt.lowered.push(action);
+            rt.scopes[scope_idx]
+                .core_funcs
+                .push(CoreExternVal::HostCb(cb_id));
+        };
+
         match canon {
             PlanCanon::Lift {
                 core_func_idx,
@@ -960,26 +1330,21 @@ impl ComponentRuntime {
                 };
                 let returns_result =
                     matches!(sig.result, Some(crate::canon::ResolvedType::Result { .. }));
-                let mem_id = opts
-                    .memory
-                    .and_then(|mi| scope.core_memories.get(mi as usize).copied());
-                let realloc_slot =
-                    opts.realloc
-                        .and_then(|fi| match scope.core_funcs.get(fi as usize).copied() {
-                            Some(CoreExternVal::FuncSlot(s)) => Some(s),
-                            _ => None,
-                        });
-                let post_return_slot = opts.post_return.and_then(|fi| {
-                    match scope.core_funcs.get(fi as usize).copied() {
-                        Some(CoreExternVal::FuncSlot(s)) => Some(s),
-                        _ => None,
-                    }
-                });
+                let mem_id = resolve_mem(scope, opts.memory);
+                let realloc_slot = resolve_fn(scope, opts.realloc);
+                let post_return_slot = resolve_fn(scope, opts.post_return);
+                let callback_slot = resolve_fn(scope, opts.callback);
+                // Derive lift calling convention strictly from `opts.is_async`:
+                // an `async func` type lifted without `async` uses sync core ABI
+                // (returning directly rather than calling `task.return`).
+                let is_async = opts.is_async;
                 self.scopes[scope_idx]
                     .comp_funcs
                     .push(CompFunc::Lifted(Box::new(LiftedFunc {
                         scope_idx,
                         core_func_slot: slot,
+                        callback_slot,
+                        is_async,
                         mem_id,
                         realloc_slot,
                         post_return_slot,
@@ -995,35 +1360,31 @@ impl ComponentRuntime {
                     .get(func_idx as usize)
                     .ok_or_else(|| format!("invalid component func {func_idx}"))?
                     .clone();
-                let mem_id = opts
-                    .memory
-                    .and_then(|mi| scope.core_memories.get(mi as usize).copied());
-                let realloc_slot =
-                    opts.realloc
-                        .and_then(|fi| match scope.core_funcs.get(fi as usize).copied() {
-                            Some(CoreExternVal::FuncSlot(s)) => Some(s),
-                            _ => None,
-                        });
-                let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
+                let mem_id = resolve_mem(scope, opts.memory);
+                let realloc_slot = resolve_fn(scope, opts.realloc);
                 let action = match cf {
-                    CompFunc::Host { interface, name } => LoweredAction::HostCall {
+                    CompFunc::Host {
                         interface,
                         name,
+                        sig,
+                    } => LoweredAction::HostCall {
+                        interface,
+                        name,
+                        sig,
                         mem_id,
                         realloc_slot,
                         encoding: opts.encoding,
+                        is_async: opts.is_async,
                     },
                     CompFunc::Lifted(callee) => LoweredAction::CrossCall {
                         callee,
                         caller_mem_id: mem_id,
                         caller_realloc_slot: realloc_slot,
                         caller_encoding: opts.encoding,
+                        caller_async: opts.is_async,
                     },
                 };
-                self.lowered.push(action);
-                self.scopes[scope_idx]
-                    .core_funcs
-                    .push(CoreExternVal::HostCb(cb_id));
+                push_cb(self, scope_idx, action);
             }
             PlanCanon::ResourceNew { type_idx } => {
                 let (type_id, dtor_slot) =
@@ -1037,15 +1398,13 @@ impl ComponentRuntime {
                             ));
                         }
                     };
-                let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
-                self.lowered
-                    .push(LoweredAction::ResourceNew { type_id, dtor_slot });
-                self.scopes[scope_idx]
-                    .core_funcs
-                    .push(CoreExternVal::HostCb(cb_id));
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::ResourceNew { type_id, dtor_slot },
+                );
             }
             PlanCanon::ResourceDrop { type_idx } => {
-                let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
                 let action = match self.scopes[scope_idx].comp_types.get(type_idx as usize) {
                     Some(PlanType::HostResource(kind)) => LoweredAction::HostResourceDrop(*kind),
                     Some(PlanType::RuntimeResource { type_id, .. }) => {
@@ -1057,10 +1416,7 @@ impl ComponentRuntime {
                         ));
                     }
                 };
-                self.lowered.push(action);
-                self.scopes[scope_idx]
-                    .core_funcs
-                    .push(CoreExternVal::HostCb(cb_id));
+                push_cb(self, scope_idx, action);
             }
             PlanCanon::ResourceRep { type_idx } => {
                 let type_id = match self.scopes[scope_idx].comp_types.get(type_idx as usize) {
@@ -1071,11 +1427,218 @@ impl ComponentRuntime {
                         ));
                     }
                 };
-                let cb_id = COMPONENT_CB_BASE + self.lowered.len() as u32;
-                self.lowered.push(LoweredAction::ResourceRep { type_id });
-                self.scopes[scope_idx]
-                    .core_funcs
-                    .push(CoreExternVal::HostCb(cb_id));
+                push_cb(self, scope_idx, LoweredAction::ResourceRep { type_id });
+            }
+            PlanCanon::TaskCancel => push_cb(self, scope_idx, LoweredAction::TaskCancel),
+            PlanCanon::SubtaskCancel { async_ } => {
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::SubtaskCancel { is_async: async_ },
+                );
+            }
+            PlanCanon::TaskReturn { result, opts } => {
+                let scope = &self.scopes[scope_idx];
+                let result_ty = match result {
+                    None => None,
+                    Some(vt) => Some(resolve_val_type(vt, &scope.comp_types, 0)?),
+                };
+                let mem_id = resolve_mem(scope, opts.memory);
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::TaskReturn {
+                        result_ty,
+                        mem_id,
+                        encoding: opts.encoding,
+                    },
+                );
+            }
+            PlanCanon::ContextGet { slot, .. } => {
+                push_cb(self, scope_idx, LoweredAction::ContextGet { slot });
+            }
+            PlanCanon::ContextSet { slot, .. } => {
+                push_cb(self, scope_idx, LoweredAction::ContextSet { slot });
+            }
+            PlanCanon::ThreadYield => push_cb(self, scope_idx, LoweredAction::ThreadYield),
+            PlanCanon::SubtaskDrop => push_cb(self, scope_idx, LoweredAction::SubtaskDrop),
+            PlanCanon::StreamNew { type_idx } => {
+                let scope = &self.scopes[scope_idx];
+                let elem_ty =
+                    match resolve_val_type(PlanValType::Defined(type_idx), &scope.comp_types, 0)? {
+                        ResolvedType::Stream(inner) => inner.map(|b| *b),
+                        other => {
+                            return Err(format!(
+                                "stream.new type {type_idx} is not a stream (got {other:?})"
+                            ));
+                        }
+                    };
+                push_cb(self, scope_idx, LoweredAction::StreamNew { elem_ty });
+            }
+            PlanCanon::StreamRead { opts, .. } => {
+                let scope = &self.scopes[scope_idx];
+                let mem_id = resolve_mem(scope, opts.memory);
+                let realloc_slot = resolve_fn(scope, opts.realloc);
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::StreamRead {
+                        mem_id,
+                        realloc_slot,
+                        encoding: opts.encoding,
+                        is_async: opts.is_async,
+                    },
+                );
+            }
+            PlanCanon::StreamWrite { opts, .. } => {
+                let scope = &self.scopes[scope_idx];
+                let mem_id = resolve_mem(scope, opts.memory);
+                let realloc_slot = resolve_fn(scope, opts.realloc);
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::StreamWrite {
+                        mem_id,
+                        realloc_slot,
+                        encoding: opts.encoding,
+                        is_async: opts.is_async,
+                    },
+                );
+            }
+            PlanCanon::StreamCancelRead { .. } => {
+                push_cb(self, scope_idx, LoweredAction::StreamCancelRead);
+            }
+            PlanCanon::StreamCancelWrite { .. } => {
+                push_cb(self, scope_idx, LoweredAction::StreamCancelWrite);
+            }
+            PlanCanon::StreamDropReadable { .. } => {
+                push_cb(self, scope_idx, LoweredAction::StreamDropReadable);
+            }
+            PlanCanon::StreamDropWritable { .. } => {
+                push_cb(self, scope_idx, LoweredAction::StreamDropWritable);
+            }
+            PlanCanon::FutureNew { type_idx } => {
+                let scope = &self.scopes[scope_idx];
+                let elem_ty =
+                    match resolve_val_type(PlanValType::Defined(type_idx), &scope.comp_types, 0)? {
+                        ResolvedType::Future(inner) => inner.map(|b| *b),
+                        other => {
+                            return Err(format!(
+                                "future.new type {type_idx} is not a future (got {other:?})"
+                            ));
+                        }
+                    };
+                push_cb(self, scope_idx, LoweredAction::FutureNew { elem_ty });
+            }
+            PlanCanon::FutureRead { type_idx, opts } => {
+                let scope = &self.scopes[scope_idx];
+                let elem_ty =
+                    match resolve_val_type(PlanValType::Defined(type_idx), &scope.comp_types, 0)? {
+                        ResolvedType::Future(inner) => inner.map(|b| *b),
+                        _ => None,
+                    };
+                let mem_id = resolve_mem(scope, opts.memory);
+                let realloc_slot = resolve_fn(scope, opts.realloc);
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::FutureRead {
+                        elem_ty,
+                        mem_id,
+                        realloc_slot,
+                        encoding: opts.encoding,
+                        is_async: opts.is_async,
+                    },
+                );
+            }
+            PlanCanon::FutureWrite { opts, .. } => {
+                let scope = &self.scopes[scope_idx];
+                let mem_id = resolve_mem(scope, opts.memory);
+                let realloc_slot = resolve_fn(scope, opts.realloc);
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::FutureWrite {
+                        mem_id,
+                        realloc_slot,
+                        encoding: opts.encoding,
+                        is_async: opts.is_async,
+                    },
+                );
+            }
+            PlanCanon::FutureCancelRead { .. } => {
+                push_cb(self, scope_idx, LoweredAction::FutureCancelRead);
+            }
+            PlanCanon::FutureCancelWrite { .. } => {
+                push_cb(self, scope_idx, LoweredAction::FutureCancelWrite);
+            }
+            PlanCanon::FutureDropReadable { .. } => {
+                push_cb(self, scope_idx, LoweredAction::FutureDropReadable);
+            }
+            PlanCanon::FutureDropWritable { .. } => {
+                push_cb(self, scope_idx, LoweredAction::FutureDropWritable);
+            }
+            PlanCanon::ErrorContextNew { opts } => {
+                let scope = &self.scopes[scope_idx];
+                let mem_id = resolve_mem(scope, opts.memory);
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::ErrorContextNew {
+                        mem_id,
+                        encoding: opts.encoding,
+                    },
+                );
+            }
+            PlanCanon::ErrorContextDebugMessage { opts } => {
+                let scope = &self.scopes[scope_idx];
+                let mem_id = resolve_mem(scope, opts.memory);
+                let realloc_slot = resolve_fn(scope, opts.realloc);
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::ErrorContextDebugMessage {
+                        mem_id,
+                        realloc_slot,
+                        encoding: opts.encoding,
+                    },
+                );
+            }
+            PlanCanon::ErrorContextDrop => {
+                push_cb(self, scope_idx, LoweredAction::ErrorContextDrop);
+            }
+            PlanCanon::WaitableSetNew => push_cb(self, scope_idx, LoweredAction::WaitableSetNew),
+            PlanCanon::WaitableSetWait { memory } => {
+                let mem_id = self.scopes[scope_idx]
+                    .core_memories
+                    .get(memory as usize)
+                    .copied()
+                    .ok_or_else(|| format!("invalid waitable-set.wait memory {memory}"))?;
+                push_cb(self, scope_idx, LoweredAction::WaitableSetWait { mem_id });
+            }
+            PlanCanon::WaitableSetPoll { memory } => {
+                let mem_id = self.scopes[scope_idx]
+                    .core_memories
+                    .get(memory as usize)
+                    .copied()
+                    .ok_or_else(|| format!("invalid waitable-set.poll memory {memory}"))?;
+                push_cb(self, scope_idx, LoweredAction::WaitableSetPoll { mem_id });
+            }
+            PlanCanon::WaitableSetDrop => push_cb(self, scope_idx, LoweredAction::WaitableSetDrop),
+            PlanCanon::WaitableJoin => push_cb(self, scope_idx, LoweredAction::WaitableJoin),
+            PlanCanon::BackpressureInc => {
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::BackpressureInc { scope_idx },
+                );
+            }
+            PlanCanon::BackpressureDec => {
+                push_cb(
+                    self,
+                    scope_idx,
+                    LoweredAction::BackpressureDec { scope_idx },
+                );
             }
         }
         Ok(())
@@ -1283,17 +1846,34 @@ impl ComponentRuntime {
     }
 
     /// Resolves `(run_core_func_slot, optional_post_return_slot, returns_result)`
-    /// on the root component without holding a `RefCell` borrow across `module_call`.
-    pub fn resolve_run_slots(&self, export_hint: &str) -> Result<(u32, Option<u32>, bool), String> {
+    /// or an async [`AsyncLiftedTarget`] on the root component without holding a
+    /// `RefCell` borrow across `module_call`.
+    pub fn resolve_run_entry(&self, export_hint: &str) -> Result<ResolvedRunEntry, String> {
         let target_func = self.find_run_func(export_hint)?;
         let CompFunc::Lifted(lifted) = target_func else {
             return Err("resolved run export is not a lifted core function".to_owned());
         };
-        Ok((
-            lifted.core_func_slot,
-            lifted.post_return_slot,
-            lifted.returns_result,
-        ))
+        if lifted.is_async {
+            Ok(ResolvedRunEntry::Async {
+                target: AsyncLiftedTarget {
+                    scope_idx: lifted.scope_idx,
+                    core_func_slot: lifted.core_func_slot,
+                    callback_slot: lifted.callback_slot,
+                    mem_id: lifted.mem_id,
+                    realloc_slot: lifted.realloc_slot,
+                    post_return_slot: lifted.post_return_slot,
+                    encoding: lifted.encoding,
+                    sig: lifted.sig,
+                },
+                returns_result: lifted.returns_result,
+            })
+        } else {
+            Ok(ResolvedRunEntry::Sync {
+                slot: lifted.core_func_slot,
+                post_return_slot: lifted.post_return_slot,
+                returns_result: lifted.returns_result,
+            })
+        }
     }
 
     fn find_run_func(&self, hint: &str) -> Result<CompFunc, String> {
@@ -1409,11 +1989,149 @@ impl ComponentRuntime {
                 caller_mem_id,
                 caller_realloc_slot,
                 caller_encoding,
+                caller_async,
             } => {
                 let caller_lift = LiftCtx {
                     mem_id: caller_mem_id,
                     encoding: caller_encoding,
                 };
+                if caller_async {
+                    let (mut arg_vals, caller_retptr) =
+                        lift_async_lowered_call_args(caller_lift, &callee.sig, args)?;
+                    let mut borrowed_handles = Vec::new();
+                    let _moved = validate_and_borrow_resources(
+                        &mut self.resources,
+                        callee.scope_idx,
+                        &callee.sig.params,
+                        &mut arg_vals,
+                        &mut borrowed_handles,
+                    )?;
+                    let sink = caller_retptr.map(|rp| CallerResultSink {
+                        mem_id: caller_mem_id,
+                        realloc_slot: caller_realloc_slot,
+                        encoding: caller_encoding,
+                        retptr: rp,
+                        result_ty: callee.sig.result.clone(),
+                    });
+                    if callee.is_async {
+                        let target = AsyncLiftedTarget {
+                            scope_idx: callee.scope_idx,
+                            core_func_slot: callee.core_func_slot,
+                            callback_slot: callee.callback_slot,
+                            mem_id: callee.mem_id,
+                            realloc_slot: callee.realloc_slot,
+                            post_return_slot: callee.post_return_slot,
+                            encoding: callee.encoding,
+                            sig: callee.sig,
+                        };
+                        let (tid, sub_h, state) = match self
+                            .async_state
+                            .spawn_async_task(target, arg_vals, sink, true)
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.release_borrows(&borrowed_handles);
+                                self.reclaim_moved_own_handles(&_moved);
+                                return Err(e);
+                            }
+                        };
+                        if let Some(t) = self.async_state.tasks.get_mut(&tid) {
+                            t.borrowed_handles = borrowed_handles;
+                        }
+                        let h = sub_h.unwrap_or(0);
+                        return Ok(DispatchStep::Done(vec![CoreVal::I32(
+                            pack_subtask_start(state, h) as i32,
+                        )]));
+                    }
+                    // Async-lowered call to a synchronous lifted callee: execute
+                    // via CrossCall and return `SUBTASK_RETURNED` directly.
+                    return Ok(DispatchStep::CrossCall(Box::new(PreparedCrossCall {
+                        callee_slot: callee.core_func_slot,
+                        callee_post_return: callee.post_return_slot,
+                        callee_lower: LowerCtx {
+                            mem_id: callee.mem_id,
+                            realloc_slot: callee.realloc_slot,
+                            encoding: callee.encoding,
+                        },
+                        callee_lift: LiftCtx {
+                            mem_id: callee.mem_id,
+                            encoding: callee.encoding,
+                        },
+                        caller_lower: LowerCtx {
+                            mem_id: caller_mem_id,
+                            realloc_slot: caller_realloc_slot,
+                            encoding: caller_encoding,
+                        },
+                        caller_retptr,
+                        sig: callee.sig,
+                        arg_vals,
+                        borrowed_handles,
+                        moved_own_handles: _moved,
+                        return_subtask_returned: true,
+                    })));
+                }
+
+                // Synchronous caller calling an async lifted callee: spawn async
+                // subtask and block until it returns!
+                if callee.is_async {
+                    let (mut arg_vals, caller_retptr) =
+                        lift_lowered_call_args(caller_lift, &callee.sig, args)?;
+                    let mut borrowed_handles = Vec::new();
+                    let _moved = validate_and_borrow_resources(
+                        &mut self.resources,
+                        callee.scope_idx,
+                        &callee.sig.params,
+                        &mut arg_vals,
+                        &mut borrowed_handles,
+                    )?;
+                    let target = AsyncLiftedTarget {
+                        scope_idx: callee.scope_idx,
+                        core_func_slot: callee.core_func_slot,
+                        callback_slot: callee.callback_slot,
+                        mem_id: callee.mem_id,
+                        realloc_slot: callee.realloc_slot,
+                        post_return_slot: callee.post_return_slot,
+                        encoding: callee.encoding,
+                        sig: callee.sig.clone(),
+                    };
+                    let (tid, sub_h, _) = match self
+                        .async_state
+                        .spawn_async_task(target, arg_vals, None, true)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.release_borrows(&borrowed_handles);
+                            self.reclaim_moved_own_handles(&_moved);
+                            return Err(e);
+                        }
+                    };
+                    if let Some(t) = self.async_state.tasks.get_mut(&tid) {
+                        t.borrowed_handles = borrowed_handles;
+                    }
+                    let h = sub_h.unwrap_or(0);
+                    let caller_lower = LowerCtx {
+                        mem_id: caller_mem_id,
+                        realloc_slot: caller_realloc_slot,
+                        encoding: caller_encoding,
+                    };
+                    if self.async_state.is_in_stackful_sub_fiber() {
+                        return Ok(DispatchStep::FiberYieldSyncCall {
+                            handle: h,
+                            child_task_id: tid,
+                            caller_lower,
+                            result_ty: callee.sig.result,
+                            caller_retptr,
+                        });
+                    }
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        handle: h,
+                        caller_lower: Some(caller_lower),
+                        result_ty: callee.sig.result,
+                        caller_retptr,
+                    });
+                }
+
                 let (mut arg_vals, caller_retptr) =
                     lift_lowered_call_args(caller_lift, &callee.sig, args)?;
                 let mut borrowed_handles = Vec::new();
@@ -1446,17 +2164,475 @@ impl ComponentRuntime {
                     arg_vals,
                     borrowed_handles,
                     moved_own_handles,
+                    return_subtask_returned: false,
                 })))
             }
-            LoweredAction::HostCall {
-                interface,
-                name,
+            LoweredAction::TaskCancel => {
+                let borrows = self.async_state.task_cancel()?;
+                if !borrows.is_empty() {
+                    self.release_borrows(&borrows);
+                }
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::SubtaskCancel { is_async } => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let (res, borrows) = self.async_state.subtask_cancel(h, is_async)?;
+                if !borrows.is_empty() {
+                    self.release_borrows(&borrows);
+                }
+                if res == BLOCKED && !is_async {
+                    if self.async_state.is_in_stackful_sub_fiber() {
+                        return Ok(DispatchStep::FiberYieldWait {
+                            tag: YIELD_TAG_SYNC_SUBTASK_CANCEL,
+                            handle: h,
+                            mem_id: None,
+                            retptr: 0,
+                        });
+                    }
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: YIELD_TAG_SYNC_SUBTASK_CANCEL,
+                        handle: h,
+                        caller_lower: None,
+                        result_ty: None,
+                        caller_retptr: None,
+                    });
+                }
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::TaskReturn {
+                result_ty,
+                mem_id,
+                encoding,
+            } => {
+                let lift_ctx = LiftCtx { mem_id, encoding };
+                let mut val = lift_task_return_value(lift_ctx, result_ty.as_ref(), args)?;
+                if let (Some(ty), Some(v)) = (result_ty.as_ref(), val.as_mut()) {
+                    let _ = validate_return_resource(&mut self.resources, ty, v)?;
+                }
+                let borrows = self.async_state.task_return(val)?;
+                if !borrows.is_empty() {
+                    self.release_borrows(&borrows);
+                }
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::ContextGet { slot } => {
+                let v = self.async_state.context_get(slot)?;
+                Ok(DispatchStep::Done(vec![CoreVal::I32(v as i32)]))
+            }
+            LoweredAction::ContextSet { slot } => {
+                let v = args.first().map_or(0u32, |x| x.as_i32() as u32);
+                self.async_state.context_set(slot, v)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::ThreadYield => {
+                if self.async_state.is_in_stackful_sub_fiber() {
+                    return Ok(DispatchStep::FiberYieldWait {
+                        tag: YIELD_TAG_YIELD,
+                        handle: 0,
+                        mem_id: None,
+                        retptr: 0,
+                    });
+                }
+                Ok(DispatchStep::Done(vec![CoreVal::I32(0)]))
+            }
+            LoweredAction::SubtaskDrop => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                self.async_state.subtask_drop(h)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::StreamNew { elem_ty } => {
+                let (rh, wh) = self.async_state.stream_new(elem_ty)?;
+                let packed = u64::from(rh) | (u64::from(wh) << 32);
+                Ok(DispatchStep::Done(vec![CoreVal::I64(packed as i64)]))
+            }
+            LoweredAction::StreamRead {
+                mem_id,
+                realloc_slot,
+                encoding,
+                is_async,
+            } => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let len = args.get(2).map_or(0u32, |v| v.as_i32() as u32);
+                let res = self.async_state.stream_read(
+                    h,
+                    GuestIoBuf {
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        ptr,
+                        len,
+                    },
+                    &mut self.resources,
+                )?;
+                if res == BLOCKED && !is_async {
+                    if self.async_state.is_in_stackful_sub_fiber() {
+                        return Ok(DispatchStep::FiberYieldWait {
+                            tag: YIELD_TAG_SYNC_STREAM_READ,
+                            handle: h,
+                            mem_id: None,
+                            retptr: 0,
+                        });
+                    }
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: YIELD_TAG_SYNC_STREAM_READ,
+                        handle: h,
+                        caller_lower: None,
+                        result_ty: None,
+                        caller_retptr: None,
+                    });
+                }
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::StreamWrite {
+                mem_id,
+                realloc_slot,
+                encoding,
+                is_async,
+            } => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let len = args.get(2).map_or(0u32, |v| v.as_i32() as u32);
+                let res = self.async_state.stream_write(
+                    h,
+                    GuestIoBuf {
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        ptr,
+                        len,
+                    },
+                )?;
+                if res == BLOCKED && !is_async {
+                    if self.async_state.is_in_stackful_sub_fiber() {
+                        return Ok(DispatchStep::FiberYieldWait {
+                            tag: YIELD_TAG_SYNC_STREAM_WRITE,
+                            handle: h,
+                            mem_id: None,
+                            retptr: 0,
+                        });
+                    }
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: YIELD_TAG_SYNC_STREAM_WRITE,
+                        handle: h,
+                        caller_lower: None,
+                        result_ty: None,
+                        caller_retptr: None,
+                    });
+                }
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::StreamCancelRead => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let res = self.async_state.stream_cancel_read(h)?;
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::StreamCancelWrite => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let res = self.async_state.stream_cancel_write(h)?;
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::StreamDropReadable => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                self.async_state.stream_drop_readable(h)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::StreamDropWritable => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                self.async_state
+                    .stream_drop_writable(h, &mut self.resources)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::FutureNew { elem_ty } => {
+                let (rh, wh) = self.async_state.future_new(elem_ty)?;
+                let packed = u64::from(rh) | (u64::from(wh) << 32);
+                Ok(DispatchStep::Done(vec![CoreVal::I64(packed as i64)]))
+            }
+            LoweredAction::FutureRead {
+                elem_ty,
+                mem_id,
+                realloc_slot,
+                encoding,
+                is_async,
+            } => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let res = self.async_state.future_read_typed(
+                    h,
+                    GuestIoBuf {
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        ptr,
+                        len: 1,
+                    },
+                    elem_ty.as_ref(),
+                )?;
+                if res == BLOCKED && !is_async {
+                    if self.async_state.is_in_stackful_sub_fiber() {
+                        return Ok(DispatchStep::FiberYieldWait {
+                            tag: YIELD_TAG_SYNC_FUTURE_READ,
+                            handle: h,
+                            mem_id: None,
+                            retptr: 0,
+                        });
+                    }
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: YIELD_TAG_SYNC_FUTURE_READ,
+                        handle: h,
+                        caller_lower: None,
+                        result_ty: None,
+                        caller_retptr: None,
+                    });
+                }
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::FutureWrite {
+                mem_id,
+                realloc_slot,
+                encoding,
+                is_async,
+            } => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let res = self.async_state.future_write(
+                    h,
+                    GuestIoBuf {
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        ptr,
+                        len: 1,
+                    },
+                )?;
+                if res == BLOCKED && !is_async {
+                    if self.async_state.is_in_stackful_sub_fiber() {
+                        return Ok(DispatchStep::FiberYieldWait {
+                            tag: YIELD_TAG_SYNC_FUTURE_WRITE,
+                            handle: h,
+                            mem_id: None,
+                            retptr: 0,
+                        });
+                    }
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: YIELD_TAG_SYNC_FUTURE_WRITE,
+                        handle: h,
+                        caller_lower: None,
+                        result_ty: None,
+                        caller_retptr: None,
+                    });
+                }
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::FutureCancelRead => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let res = self.async_state.future_cancel_read(h)?;
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::FutureCancelWrite => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let res = self.async_state.future_cancel_write(h)?;
+                Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
+            }
+            LoweredAction::FutureDropReadable => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                self.async_state.future_drop_readable(h)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::FutureDropWritable => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                self.async_state.future_drop_writable(h)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::ErrorContextNew { mem_id, encoding } => {
+                let mem = mem_id.ok_or_else(|| "error-context.new requires memory".to_owned())?;
+                let ptr = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let len = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let mut budget = 64 * 1024usize;
+                let msg = read_cabi_string_budgeted(mem, encoding, ptr, len, &mut budget)?;
+                let h = self.async_state.error_context_new(msg)?;
+                Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
+            }
+            LoweredAction::ErrorContextDebugMessage {
                 mem_id,
                 realloc_slot,
                 encoding,
             } => {
+                let mem = mem_id
+                    .ok_or_else(|| "error-context.debug-message requires memory".to_owned())?;
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                if !retptr.is_multiple_of(4) {
+                    return Err("misaligned retptr in error-context.debug-message".to_owned());
+                }
+                let msg = self.async_state.error_context_message(h)?.to_owned();
+                Ok(DispatchStep::ErrorContextDebugMessage {
+                    mem_id: mem,
+                    realloc: realloc_slot,
+                    encoding,
+                    retptr,
+                    msg,
+                })
+            }
+            LoweredAction::ErrorContextDrop => {
+                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                self.async_state.error_context_drop(h)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::WaitableSetNew => {
+                let h = self.async_state.waitable_set_new()?;
+                Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
+            }
+            LoweredAction::WaitableSetWait { mem_id } => {
+                let ws_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                if !retptr.is_multiple_of(4) {
+                    return Err("misaligned retptr in waitable-set.wait".to_owned());
+                }
+                if let Some(ev) = self.async_state.pop_waitable_set_event(ws_h)? {
+                    let mut pair = [0u8; 8];
+                    pair[0..4].copy_from_slice(&ev.handle.to_le_bytes());
+                    pair[4..8].copy_from_slice(&ev.payload.to_le_bytes());
+                    if !guest_mem_write(mem_id, retptr, &pair) {
+                        return Err("guest memory write fault in waitable-set.wait".to_owned());
+                    }
+                    return Ok(DispatchStep::Done(vec![CoreVal::I32(ev.code as i32)]));
+                }
+                if self.async_state.is_in_stackful_sub_fiber() {
+                    return Ok(DispatchStep::FiberYieldWait {
+                        tag: YIELD_TAG_WAIT_SET,
+                        handle: ws_h,
+                        mem_id: Some(mem_id),
+                        retptr,
+                    });
+                }
+                Ok(DispatchStep::DriveWaitableSet {
+                    ws_h,
+                    mem_id,
+                    retptr,
+                })
+            }
+            LoweredAction::WaitableSetPoll { mem_id } => {
+                let ws_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                if !retptr.is_multiple_of(4) {
+                    return Err("misaligned retptr in waitable-set.poll".to_owned());
+                }
+                if let Some(ev) = self.async_state.pop_waitable_set_event(ws_h)? {
+                    let mut pair = [0u8; 8];
+                    pair[0..4].copy_from_slice(&ev.handle.to_le_bytes());
+                    pair[4..8].copy_from_slice(&ev.payload.to_le_bytes());
+                    if !guest_mem_write(mem_id, retptr, &pair) {
+                        return Err("guest memory write fault in waitable-set.poll".to_owned());
+                    }
+                    return Ok(DispatchStep::Done(vec![CoreVal::I32(ev.code as i32)]));
+                }
+                Ok(DispatchStep::DrivePollOnce {
+                    ws_h,
+                    mem_id,
+                    retptr,
+                })
+            }
+            LoweredAction::WaitableSetDrop => {
+                let ws_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                self.async_state.waitable_set_drop(ws_h)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::WaitableJoin => {
+                let waitable_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let ws_h = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                self.async_state.waitable_join(waitable_h, ws_h)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::BackpressureInc { scope_idx } => {
+                self.async_state.backpressure_inc(scope_idx)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::BackpressureDec { scope_idx } => {
+                self.async_state.backpressure_dec(scope_idx)?;
+                Ok(DispatchStep::Done(Vec::new()))
+            }
+            LoweredAction::HostCall {
+                interface,
+                name,
+                sig,
+                mem_id,
+                realloc_slot,
+                encoding,
+                is_async,
+            } => {
+                // For `canon lower ... async`, Canonical ABI spills params into
+                // a single indirect tuple pointer above `MAX_FLAT_ASYNC_PARAMS = 4`,
+                // and ALWAYS passes a trailing `retptr` whenever `sig.result` is Some.
+                let mut unpacked_buf: Option<Vec<CoreVal>> = None;
+                let mut async_retptr: Option<u32> = None;
+                if is_async && let Some(ref s) = sig {
+                    let flat_param_len = flatten_params(&s.params).len();
+                    let retptr = if let Some(ref rty) = s.result {
+                        let rp_idx = if flat_param_len <= MAX_FLAT_ASYNC_PARAMS {
+                            flat_param_len
+                        } else {
+                            1
+                        };
+                        let rp = args
+                            .get(rp_idx)
+                            .ok_or_else(|| {
+                                format!("missing async retptr for `{interface}::{name}`")
+                            })?
+                            .as_i32() as u32;
+                        let (_, ralign) = size_align(rty)?;
+                        if !rp.is_multiple_of(ralign) {
+                            return Err(format!(
+                                "misaligned async retptr for `{interface}::{name}`"
+                            ));
+                        }
+                        Some(rp)
+                    } else {
+                        None
+                    };
+                    async_retptr = retptr;
+                    if flat_param_len > MAX_FLAT_ASYNC_PARAMS {
+                        let params_ptr = args
+                            .first()
+                            .ok_or_else(|| {
+                                format!(
+                                    "missing indirect async params ptr for `{interface}::{name}`"
+                                )
+                            })?
+                            .as_i32() as u32;
+                        unpacked_buf = Some(unpack_async_indirect_params_to_flat(
+                            mem_id, &s.params, params_ptr, retptr,
+                        )?);
+                    }
+                }
+                let call_args: &[CoreVal] = unpacked_buf.as_deref().unwrap_or(args);
+
                 let clean_iface = strip_interface_version(&interface);
-                if clean_iface.starts_with("wasi:filesystem/") {
+                let step = if crate::wasi03::is_wasi_03_interface(&interface) {
+                    if clean_iface.starts_with("wasi:http/") {
+                        crate::http03::dispatch_wasi_http_03(
+                            self,
+                            clean_iface,
+                            &name,
+                            mem_id,
+                            realloc_slot,
+                            encoding,
+                            is_async,
+                            call_args,
+                        )?
+                    } else {
+                        crate::wasi03::dispatch_wasi_03(
+                            self,
+                            clean_iface,
+                            &name,
+                            mem_id,
+                            realloc_slot,
+                            encoding,
+                            is_async,
+                            call_args,
+                        )?
+                    }
+                } else if clean_iface.starts_with("wasi:filesystem/") {
                     crate::fs::dispatch_wasi_filesystem(
                         self,
                         clean_iface,
@@ -1464,8 +2640,8 @@ impl ComponentRuntime {
                         mem_id,
                         realloc_slot,
                         encoding,
-                        args,
-                    )
+                        call_args,
+                    )?
                 } else if clean_iface.starts_with("wasi:sockets/") {
                     crate::sockets::dispatch_wasi_sockets(
                         self,
@@ -1474,8 +2650,8 @@ impl ComponentRuntime {
                         mem_id,
                         realloc_slot,
                         encoding,
-                        args,
-                    )
+                        call_args,
+                    )?
                 } else if clean_iface.starts_with("wasi:http/") {
                     crate::http::dispatch_wasi_http(
                         self,
@@ -1484,8 +2660,8 @@ impl ComponentRuntime {
                         mem_id,
                         realloc_slot,
                         encoding,
-                        args,
-                    )
+                        call_args,
+                    )?
                 } else {
                     dispatch_wasi_core(
                         self,
@@ -1494,8 +2670,35 @@ impl ComponentRuntime {
                         mem_id,
                         realloc_slot,
                         encoding,
-                        args,
-                    )
+                        call_args,
+                    )?
+                };
+
+                if !is_async {
+                    return Ok(step);
+                }
+                match step {
+                    DispatchStep::AsyncSubtaskStatus(code) => {
+                        Ok(DispatchStep::Done(vec![CoreVal::I32(code as i32)]))
+                    }
+                    DispatchStep::AsyncSubtaskReturned(_)
+                    | DispatchStep::FiberYieldWait { .. }
+                    | DispatchStep::FiberYieldSyncCall { .. }
+                    | DispatchStep::DriveWaitableSet { .. }
+                    | DispatchStep::DrivePollOnce { .. }
+                    | DispatchStep::DriveSyncWait { .. } => Ok(step),
+                    DispatchStep::Done(vals) => {
+                        if !vals.is_empty()
+                            && let (Some(rty), Some(rp)) =
+                                (sig.as_ref().and_then(|s| s.result.as_ref()), async_retptr)
+                        {
+                            store_flat_result_to_mem(mem_id, encoding, rty, &vals, rp)?;
+                        }
+                        Ok(DispatchStep::Done(vec![CoreVal::I32(
+                            SUBTASK_RETURNED as i32,
+                        )]))
+                    }
+                    other => Ok(DispatchStep::AsyncSubtaskReturned(Box::new(other))),
                 }
             }
         }
@@ -1520,6 +2723,26 @@ impl ComponentRuntime {
             &mut self.stream_trailers,
             dropped,
         );
+        match dropped {
+            HostResource::HttpRequest {
+                body_stream,
+                trailers_future,
+                ..
+            }
+            | HostResource::HttpResponse {
+                body_stream,
+                trailers_future,
+                ..
+            } => {
+                if let Some(sh) = body_stream {
+                    let _ = self.async_state.stream_drop_readable(*sh);
+                }
+                if let Some(fh) = trailers_future {
+                    let _ = self.async_state.future_drop_readable(*fh);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn reclaim_moved_own_handles(&mut self, handles: &[u32]) {
@@ -1585,6 +2808,13 @@ pub fn finish_cross_call_lower(
     prep: &PreparedCrossCall,
     val: Option<&CanonVal>,
 ) -> Result<Vec<CoreVal>, String> {
+    if prep.return_subtask_returned {
+        if let (Some(rty), Some(v), Some(rp)) = (prep.sig.result.as_ref(), val, prep.caller_retptr)
+        {
+            crate::canon::lower_value_to_mem(prep.caller_lower, rty, v, rp, 0)?;
+        }
+        return Ok(vec![CoreVal::I32(SUBTASK_RETURNED as i32)]);
+    }
     lower_lowered_call_result(
         prep.caller_lower,
         prep.sig.result.as_ref(),
@@ -1922,6 +3152,70 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
                 return Err("guest memory write fault at retptr".to_owned());
             }
             Ok(Vec::new())
+        }
+        DispatchStep::ErrorContextDebugMessage {
+            mem_id,
+            realloc,
+            encoding,
+            retptr,
+            msg,
+        } => {
+            lower_error_context_debug_message(mem_id, realloc, encoding, retptr, &msg)?;
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteOkRawListRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            align,
+            elem_count,
+            raw,
+        } => {
+            let list_ptr = cabi_alloc(realloc, align, raw.len() as u32)?;
+            if !raw.is_empty() && !guest_mem_write(mem_id, list_ptr, &raw) {
+                return Err("guest memory write fault in list retptr".to_owned());
+            }
+            let mut out = [0u8; 12];
+            out[0] = 0;
+            out[4..8].copy_from_slice(&list_ptr.to_le_bytes());
+            out[8..12].copy_from_slice(&elem_count.to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &out) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteUdpRecv03Retptr {
+            mem_id,
+            realloc,
+            retptr,
+            addr,
+            data,
+        } => {
+            let ptr = cabi_alloc(realloc, 1, data.len() as u32)?;
+            if !data.is_empty() && !guest_mem_write(mem_id, ptr, &data) {
+                return Err("guest memory write fault in udp.receive".to_owned());
+            }
+            let mut out = [0u8; 44];
+            out[0] = 0;
+            out[4..8].copy_from_slice(&ptr.to_le_bytes());
+            out[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            out[12..44].copy_from_slice(&addr);
+            if !guest_mem_write(mem_id, retptr, &out) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::AsyncSubtaskReturned(inner) => {
+            let _ = finish_dispatch_step(*inner)?;
+            Ok(vec![CoreVal::I32(SUBTASK_RETURNED as i32)])
+        }
+        DispatchStep::AsyncSubtaskStatus(code) => Ok(vec![CoreVal::I32(code as i32)]),
+        DispatchStep::FiberYieldWait { .. }
+        | DispatchStep::FiberYieldSyncCall { .. }
+        | DispatchStep::DriveWaitableSet { .. }
+        | DispatchStep::DrivePollOnce { .. }
+        | DispatchStep::DriveSyncWait { .. } => {
+            unreachable!("async scheduler dispatch steps are handled by the trampoline")
         }
     }
 }

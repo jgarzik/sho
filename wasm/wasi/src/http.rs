@@ -1261,7 +1261,7 @@ type ParsedHttpResponse = (
     Option<Vec<(String, Vec<u8>)>>,
 );
 
-fn execute_http_request(
+pub(crate) fn execute_http_request(
     svc_handle: u32,
     req: &PendingHttpRequest,
     body: &[u8],
@@ -1383,17 +1383,27 @@ fn race_with_timeout(primary: GuestSqe, timeout_ns: u64) -> Result<GuestCqe, ()>
         },
     ];
     let mut cqes = [GuestCqe::default(); 8];
-    let n = ring_enter(&sqes, &mut cqes, 1);
-    if n <= 0 {
-        return Err(());
-    }
     let mut got1: Option<GuestCqe> = None;
     let mut got2 = false;
-    for c in &cqes[..n as usize] {
-        if c.user_data == 1 {
-            got1 = Some(*c);
-        } else if c.user_data == 2 {
-            got2 = true;
+    let mut submitted = false;
+    while got1.is_none() && !got2 {
+        let n = if !submitted {
+            submitted = true;
+            ring_enter(&sqes, &mut cqes, 1)
+        } else {
+            ring_enter(&[], &mut cqes, 1)
+        };
+        if n <= 0 {
+            return Err(());
+        }
+        for c in &cqes[..(n as usize).min(cqes.len())] {
+            if c.user_data == 1 {
+                got1 = Some(*c);
+            } else if c.user_data == 2 {
+                got2 = true;
+            } else {
+                crate::host::stash_async_cqe(*c);
+            }
         }
     }
     let mut cancels = Vec::with_capacity(2);
@@ -1423,7 +1433,7 @@ fn race_with_timeout(primary: GuestSqe, timeout_ns: u64) -> Result<GuestCqe, ()>
         let mut got_c2 = !need_c2;
         let k = ring_enter(&cancels, &mut drain, cancels.len() as u32);
         if k > 0 {
-            for c in &drain[..k as usize] {
+            for c in &drain[..(k as usize).min(drain.len())] {
                 match c.user_data {
                     1 => {
                         if got1.is_none() {
@@ -1433,7 +1443,7 @@ fn race_with_timeout(primary: GuestSqe, timeout_ns: u64) -> Result<GuestCqe, ()>
                     2 => got2 = true,
                     99 => got_c1 = true,
                     98 => got_c2 = true,
-                    _ => {}
+                    _ => crate::host::stash_async_cqe(*c),
                 }
             }
         }
@@ -1442,7 +1452,7 @@ fn race_with_timeout(primary: GuestSqe, timeout_ns: u64) -> Result<GuestCqe, ()>
             if k2 <= 0 {
                 break;
             }
-            for c in &drain[..k2 as usize] {
+            for c in &drain[..(k2 as usize).min(drain.len())] {
                 match c.user_data {
                     1 => {
                         if got1.is_none() {
@@ -1452,7 +1462,7 @@ fn race_with_timeout(primary: GuestSqe, timeout_ns: u64) -> Result<GuestCqe, ()>
                     2 => got2 = true,
                     99 => got_c1 = true,
                     98 => got_c2 = true,
-                    _ => {}
+                    _ => crate::host::stash_async_cqe(*c),
                 }
             }
         }
@@ -1653,7 +1663,7 @@ fn exchange_plain_http(
 ) -> Result<Vec<u8>, u8> {
     tcp_send_all(sock_cap, req_bytes)?;
     let mut resp = Vec::with_capacity(4096);
-    let mut buf = [0u8; 16_384];
+    let mut buf = vec![0u8; 16_384];
     loop {
         let timeout = if resp.is_empty() {
             first_byte_timeout
@@ -1773,7 +1783,7 @@ fn run_https_session(
 ) -> Result<(Vec<u8>, bool), u8> {
     const TLS_PLAIN_CHUNK_BYTES: usize = 512 * 1024;
     let mut resp = Vec::with_capacity(4096);
-    let mut recv_buf = [0u8; 16_384];
+    let mut recv_buf = vec![0u8; 16_384];
 
     // 1. Drive TLS handshake to completion before streaming plaintext so
     //    requests >4 MiB never overflow rustls's pre-handshake buffer limit.
@@ -2462,7 +2472,7 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
     }
     let client_cap = acqe.aux;
     let mut raw = Vec::with_capacity(4096);
-    let mut buf = [0u8; 16_384];
+    let mut buf = vec![0u8; 16_384];
     let mut hdr_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
     let mut chunk_scanner: Option<ChunkFrameScanner> = None;
@@ -2748,7 +2758,7 @@ fn write_opt_u64(
     Ok(DispatchStep::Done(Vec::new()))
 }
 
-fn decode_method_args(
+pub(crate) fn decode_method_args(
     mem_id: Option<u32>,
     encoding: StringEncoding,
     args: &[CoreVal],
@@ -2782,7 +2792,7 @@ fn decode_method_args(
     }
 }
 
-fn decode_scheme_args(
+pub(crate) fn decode_scheme_args(
     mem_id: Option<u32>,
     encoding: StringEncoding,
     args: &[CoreVal],
@@ -2809,7 +2819,7 @@ fn decode_scheme_args(
     }
 }
 
-fn write_method_step(
+pub(crate) fn write_method_step(
     mem_id: u32,
     realloc: Option<u32>,
     retptr: u32,
@@ -2834,7 +2844,7 @@ fn write_method_step(
     }
 }
 
-fn write_opt_scheme_step(
+pub(crate) fn write_opt_scheme_step(
     mem_id: u32,
     realloc: Option<u32>,
     retptr: u32,

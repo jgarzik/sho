@@ -800,7 +800,7 @@ fn dispatch_io_streams(
             let h = a32(0);
             let mut rem = a64(1);
             let retptr = a32(2);
-            let zeros = [0u8; 4096];
+            let zeros = vec![0u8; 4096];
             let mut ret = [0u8; 12];
             if rem == 0 {
                 match stream_write_all(rt, h, &[])? {
@@ -944,19 +944,29 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
         },
     ];
     let mut cqes = [GuestCqe::default(); 8];
-    let n = ring_enter(&sqes, &mut cqes, 1);
-    if n <= 0 {
-        return false;
-    }
     let mut fd_ready = false;
     let mut got1 = false;
     let mut got2 = false;
-    for c in &cqes[..n as usize] {
-        if c.user_data == 1 {
-            got1 = true;
-            fd_ready = c.status >= 0;
-        } else if c.user_data == 2 {
-            got2 = true;
+    let mut submitted = false;
+    while !got1 && !got2 {
+        let n = if !submitted {
+            submitted = true;
+            ring_enter(&sqes, &mut cqes, 1)
+        } else {
+            ring_enter(&[], &mut cqes, 1)
+        };
+        if n <= 0 {
+            return false;
+        }
+        for c in &cqes[..(n as usize).min(cqes.len())] {
+            if c.user_data == 1 {
+                got1 = true;
+                fd_ready = c.status >= 0;
+            } else if c.user_data == 2 {
+                got2 = true;
+            } else {
+                crate::host::stash_async_cqe(*c);
+            }
         }
     }
     let mut cancels = Vec::with_capacity(2);
@@ -986,7 +996,7 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
         let mut got_c2 = !need_c2;
         let k = ring_enter(&cancels, &mut drain, cancels.len() as u32);
         if k > 0 {
-            for c in &drain[..k as usize] {
+            for c in &drain[..(k as usize).min(drain.len())] {
                 match c.user_data {
                     1 => {
                         got1 = true;
@@ -997,7 +1007,7 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
                     2 => got2 = true,
                     99 => got_c1 = true,
                     98 => got_c2 = true,
-                    _ => {}
+                    _ => crate::host::stash_async_cqe(*c),
                 }
             }
         }
@@ -1006,7 +1016,7 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
             if k2 <= 0 {
                 break;
             }
-            for c in &drain[..k2 as usize] {
+            for c in &drain[..(k2 as usize).min(drain.len())] {
                 match c.user_data {
                     1 => {
                         got1 = true;
@@ -1017,7 +1027,7 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
                     2 => got2 = true,
                     99 => got_c1 = true,
                     98 => got_c2 = true,
-                    _ => {}
+                    _ => crate::host::stash_async_cqe(*c),
                 }
             }
         }
@@ -1102,16 +1112,41 @@ pub fn poll_handles(rt: &ComponentRuntime, handles: &[u32]) -> Result<Vec<u32>, 
             return Err("ring_enter failed during poll".to_owned());
         }
         submitted = end;
-        for c in &cqes[..n as usize] {
+        for c in &cqes[..(n as usize).min(cqes.len())] {
             if c.user_data >= 1 && (c.user_data as usize) <= submitted {
                 let s = (c.user_data - 1) as usize;
                 if !done[s] {
                     done[s] = true;
                     ready.push(slot_to_idx[s]);
                 }
+            } else {
+                crate::host::stash_async_cqe(*c);
             }
         }
         if !ready.is_empty() {
+            break;
+        }
+        // On the final batch, if `min_complete = 1` woke solely for an
+        // unrelated async CQE, keep waiting until one of our poll SQEs fires.
+        if is_last {
+            while ready.is_empty() {
+                let k = ring_enter(&[], &mut cqes, 1);
+                if k <= 0 {
+                    let _ = cancel_and_drain_poll(&mut done[..submitted]);
+                    return Err("ring_enter failed during poll wait".to_owned());
+                }
+                for c in &cqes[..(k as usize).min(cqes.len())] {
+                    if c.user_data >= 1 && (c.user_data as usize) <= submitted {
+                        let s = (c.user_data - 1) as usize;
+                        if !done[s] {
+                            done[s] = true;
+                            ready.push(slot_to_idx[s]);
+                        }
+                    } else {
+                        crate::host::stash_async_cqe(*c);
+                    }
+                }
+            }
             break;
         }
     }
@@ -1154,12 +1189,16 @@ fn cancel_and_drain_poll(done: &mut [bool]) -> Result<(), String> {
                     done[s] = true;
                     *rem_targets = rem_targets.saturating_sub(1);
                 }
-            } else if c.user_data >= 0x8000_0000 {
+            } else if c.user_data >= 0x8000_0000
+                && ((c.user_data - 0x8000_0000) as usize) < cancel_done.len()
+            {
                 let s = (c.user_data - 0x8000_0000) as usize;
-                if s < cancel_done.len() && !cancel_done[s] {
+                if !cancel_done[s] {
                     cancel_done[s] = true;
                     *rem_cancels = rem_cancels.saturating_sub(1);
                 }
+            } else {
+                crate::host::stash_async_cqe(*c);
             }
         }
     };

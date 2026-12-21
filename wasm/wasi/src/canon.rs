@@ -16,6 +16,7 @@ use crate::plan::{
 use crate::resources::{HostResource, ResourceTable};
 
 pub const MAX_FLAT_PARAMS: usize = 16;
+pub const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 pub const MAX_FLAT_RESULTS: usize = 1;
 
 const MAX_TYPE_DEPTH: usize = 64;
@@ -88,11 +89,16 @@ pub enum ResolvedType {
     Own(ResourceExpectation),
     /// Borrowed resource with expected runtime or host type identity.
     Borrow(ResourceExpectation),
+    /// Async future handle (`future<T?>`).
+    Future(Option<Box<ResolvedType>>),
+    /// Async stream handle (`stream<T?>`).
+    Stream(Option<Box<ResolvedType>>),
 }
 
 /// Resolved Canonical ABI function signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedFuncType {
+    pub is_async: bool,
     pub params: Vec<ResolvedType>,
     pub result: Option<ResolvedType>,
 }
@@ -113,6 +119,7 @@ pub enum CanonVal {
     F64(f64),
     Char(char),
     String(String),
+    ErrorContext(u32),
     Record(Vec<CanonVal>),
     Variant(u32, Option<Box<CanonVal>>),
     List(Vec<CanonVal>),
@@ -123,6 +130,8 @@ pub enum CanonVal {
     Result(Result<Option<Box<CanonVal>>, Option<Box<CanonVal>>>),
     Own(u32),
     Borrow(u32),
+    Future(u32),
+    Stream(u32),
 }
 
 /// Resolves a scope-local [`PlanValType`] into a self-contained [`ResolvedType`].
@@ -224,6 +233,14 @@ pub fn resolve_val_type(
                         };
                         Ok(ResolvedType::Borrow(exp))
                     }
+                    PlanDefinedType::Future(inner) => Ok(ResolvedType::Future(match inner {
+                        None => None,
+                        Some(t) => Some(Box::new(resolve_val_type(*t, types, depth + 1)?)),
+                    })),
+                    PlanDefinedType::Stream(inner) => Ok(ResolvedType::Stream(match inner {
+                        None => None,
+                        Some(t) => Some(Box::new(resolve_val_type(*t, types, depth + 1)?)),
+                    })),
                 },
                 _ => Err(format!("type index {idx} is not a value type")),
             }
@@ -243,7 +260,11 @@ pub fn resolve_func_type(
         None => None,
         Some(vt) => Some(resolve_val_type(vt, types, 0)?),
     };
-    Ok(ResolvedFuncType { params, result })
+    Ok(ResolvedFuncType {
+        is_async: ft.is_async,
+        params,
+        result,
+    })
 }
 
 #[inline]
@@ -281,12 +302,19 @@ pub fn size_align(ty: &ResolvedType) -> Result<(u32, u32), String> {
         ResolvedType::Prim(p) => Ok(match p {
             PlanPrim::Bool | PlanPrim::S8 | PlanPrim::U8 => (1, 1),
             PlanPrim::S16 | PlanPrim::U16 => (2, 2),
-            PlanPrim::S32 | PlanPrim::U32 | PlanPrim::F32 | PlanPrim::Char => (4, 4),
+            PlanPrim::S32
+            | PlanPrim::U32
+            | PlanPrim::F32
+            | PlanPrim::Char
+            | PlanPrim::ErrorContext => (4, 4),
             PlanPrim::S64 | PlanPrim::U64 | PlanPrim::F64 => (8, 8),
             PlanPrim::String => (8, 4),
         }),
         ResolvedType::List(_) => Ok((8, 4)),
-        ResolvedType::Own(_) | ResolvedType::Borrow(_) => Ok((4, 4)),
+        ResolvedType::Own(_)
+        | ResolvedType::Borrow(_)
+        | ResolvedType::Future(_)
+        | ResolvedType::Stream(_) => Ok((4, 4)),
         ResolvedType::Enum(n) => {
             let s = discriminant_size(*n);
             Ok((s, s))
@@ -361,14 +389,19 @@ pub fn flatten_type(ty: &ResolvedType) -> Vec<FlatType> {
             | PlanPrim::U16
             | PlanPrim::S32
             | PlanPrim::U32
-            | PlanPrim::Char => vec![FlatType::I32],
+            | PlanPrim::Char
+            | PlanPrim::ErrorContext => vec![FlatType::I32],
             PlanPrim::S64 | PlanPrim::U64 => vec![FlatType::I64],
             PlanPrim::F32 => vec![FlatType::F32],
             PlanPrim::F64 => vec![FlatType::F64],
             PlanPrim::String => vec![FlatType::I32, FlatType::I32],
         },
         ResolvedType::List(_) => vec![FlatType::I32, FlatType::I32],
-        ResolvedType::Own(_) | ResolvedType::Borrow(_) | ResolvedType::Enum(_) => {
+        ResolvedType::Own(_)
+        | ResolvedType::Borrow(_)
+        | ResolvedType::Future(_)
+        | ResolvedType::Stream(_)
+        | ResolvedType::Enum(_) => {
             vec![FlatType::I32]
         }
         ResolvedType::Flags(n) => vec![FlatType::I32; flags_word_count(*n)],
@@ -511,7 +544,7 @@ pub fn read_cabi_string(
     read_cabi_string_budgeted(mem_id, encoding, ptr, tagged_len, &mut unlimited)
 }
 
-fn read_cabi_string_budgeted(
+pub fn read_cabi_string_budgeted(
     mem_id: u32,
     encoding: StringEncoding,
     ptr: u32,
@@ -660,9 +693,12 @@ pub fn lift_value_from_mem(
                 let s = read_cabi_string_budgeted(m, ctx.encoding, sp, sl, budget)?;
                 Ok(CanonVal::String(s))
             }
+            PlanPrim::ErrorContext => Ok(CanonVal::ErrorContext(read_u32_mem(m, ptr)?)),
         },
         ResolvedType::Own(_) => Ok(CanonVal::Own(read_u32_mem(m, ptr)?)),
         ResolvedType::Borrow(_) => Ok(CanonVal::Borrow(read_u32_mem(m, ptr)?)),
+        ResolvedType::Future(_) => Ok(CanonVal::Future(read_u32_mem(m, ptr)?)),
+        ResolvedType::Stream(_) => Ok(CanonVal::Stream(read_u32_mem(m, ptr)?)),
         ResolvedType::Enum(n) => {
             let d = read_disc_mem(m, ptr, *n)?;
             if (d as usize) >= *n {
@@ -936,9 +972,12 @@ pub fn lift_value_flat(
                 let s = read_cabi_string_budgeted(m, ctx.encoding, sp, sl, budget)?;
                 Ok(CanonVal::String(s))
             }
+            PlanPrim::ErrorContext => Ok(CanonVal::ErrorContext(next(pos)?.as_i32() as u32)),
         },
         ResolvedType::Own(_) => Ok(CanonVal::Own(next(pos)?.as_i32() as u32)),
         ResolvedType::Borrow(_) => Ok(CanonVal::Borrow(next(pos)?.as_i32() as u32)),
+        ResolvedType::Future(_) => Ok(CanonVal::Future(next(pos)?.as_i32() as u32)),
+        ResolvedType::Stream(_) => Ok(CanonVal::Stream(next(pos)?.as_i32() as u32)),
         ResolvedType::Enum(n) => {
             let d = next(pos)?.as_i32() as u32;
             if (d as usize) >= *n {
@@ -1110,6 +1149,369 @@ pub fn lift_lowered_call_args(
     Ok((vals, retptr))
 }
 
+/// Lifts arguments from a `canon lower ... async` call (where parameters spill
+/// to a single indirect tuple pointer above `MAX_FLAT_ASYNC_PARAMS = 4`, and
+/// any non-empty result ALWAYS carries a trailing `retptr`).
+pub fn lift_async_lowered_call_args(
+    ctx: LiftCtx,
+    sig: &ResolvedFuncType,
+    core_args: &[CoreVal],
+) -> Result<(Vec<CanonVal>, Option<u32>), String> {
+    let flat_params = flatten_params(&sig.params);
+    let mut pos = 0usize;
+    let mut budget = MAX_LIST_BYTES;
+    let vals = if flat_params.len() <= MAX_FLAT_ASYNC_PARAMS {
+        let mut out = Vec::with_capacity(sig.params.len());
+        for pty in &sig.params {
+            out.push(lift_value_flat(
+                ctx,
+                pty,
+                core_args,
+                &mut pos,
+                0,
+                &mut budget,
+            )?);
+        }
+        out
+    } else {
+        let tuple_ptr = core_args
+            .first()
+            .ok_or_else(|| "missing indirect params pointer".to_owned())?
+            .as_i32() as u32;
+        let mut tuple_align = 1u32;
+        for pty in &sig.params {
+            let (_, a) = size_align(pty)?;
+            tuple_align = tuple_align.max(a);
+        }
+        if !tuple_ptr.is_multiple_of(tuple_align) {
+            return Err("misaligned indirect params pointer".to_owned());
+        }
+        pos = 1;
+        lift_fields_from_mem(ctx, &sig.params, tuple_ptr, 0, &mut budget)?
+    };
+    let retptr = if let Some(rty) = sig.result.as_ref() {
+        let rp = core_args
+            .get(pos)
+            .ok_or_else(|| "missing trailing async retptr argument".to_owned())?
+            .as_i32() as u32;
+        let (_, align) = size_align(rty)?;
+        if !rp.is_multiple_of(align) {
+            return Err("misaligned async retptr argument".to_owned());
+        }
+        Some(rp)
+    } else {
+        None
+    };
+    Ok((vals, retptr))
+}
+
+fn coerce_flat_core_val(v: CoreVal, dst: FlatType) -> CoreVal {
+    match (v, dst) {
+        (CoreVal::I32(x), FlatType::I32) => CoreVal::I32(x),
+        (CoreVal::I32(x), FlatType::I64) => CoreVal::I64(u64::from(x as u32) as i64),
+        (CoreVal::F32(x), FlatType::F32) => CoreVal::F32(x),
+        (CoreVal::F32(x), FlatType::I32) => CoreVal::I32(x.to_bits() as i32),
+        (CoreVal::F32(x), FlatType::I64) => CoreVal::I64(u64::from(x.to_bits()) as i64),
+        (CoreVal::I64(x), FlatType::I64) => CoreVal::I64(x),
+        (CoreVal::F64(x), FlatType::F64) => CoreVal::F64(x),
+        (CoreVal::F64(x), FlatType::I64) => CoreVal::I64(x.to_bits() as i64),
+        (other, _) => other,
+    }
+}
+
+fn zero_core_val(ft: FlatType) -> CoreVal {
+    match ft {
+        FlatType::I32 => CoreVal::I32(0),
+        FlatType::I64 => CoreVal::I64(0),
+        FlatType::F32 => CoreVal::F32(0.0),
+        FlatType::F64 => CoreVal::F64(0.0),
+    }
+}
+
+fn read_mem_u8(mem_id: u32, ptr: u32) -> Result<u8, String> {
+    let mut b = [0u8; 1];
+    if !guest_mem_read(mem_id, ptr, &mut b) {
+        return Err("guest memory read fault unpacking async params".to_owned());
+    }
+    Ok(b[0])
+}
+
+fn read_mem_u16(mem_id: u32, ptr: u32) -> Result<u16, String> {
+    let mut b = [0u8; 2];
+    if !guest_mem_read(mem_id, ptr, &mut b) {
+        return Err("guest memory read fault unpacking async params".to_owned());
+    }
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_mem_u32(mem_id: u32, ptr: u32) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    if !guest_mem_read(mem_id, ptr, &mut b) {
+        return Err("guest memory read fault unpacking async params".to_owned());
+    }
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_mem_u64(mem_id: u32, ptr: u32) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    if !guest_mem_read(mem_id, ptr, &mut b) {
+        return Err("guest memory read fault unpacking async params".to_owned());
+    }
+    Ok(u64::from_le_bytes(b))
+}
+
+fn unpack_val_mem_to_flat(
+    mem_id: u32,
+    ty: &ResolvedType,
+    ptr: u32,
+    depth: usize,
+    out: &mut Vec<CoreVal>,
+) -> Result<(), String> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err("canonical ABI unpack nesting depth exceeded".to_owned());
+    }
+    match ty {
+        ResolvedType::Prim(p) => match p {
+            PlanPrim::Bool => out.push(CoreVal::I32(i32::from(read_mem_u8(mem_id, ptr)? != 0))),
+            PlanPrim::U8 => out.push(CoreVal::I32(i32::from(read_mem_u8(mem_id, ptr)?))),
+            PlanPrim::S8 => out.push(CoreVal::I32(i32::from(read_mem_u8(mem_id, ptr)? as i8))),
+            PlanPrim::U16 => out.push(CoreVal::I32(i32::from(read_mem_u16(mem_id, ptr)?))),
+            PlanPrim::S16 => out.push(CoreVal::I32(i32::from(read_mem_u16(mem_id, ptr)? as i16))),
+            PlanPrim::U32 | PlanPrim::S32 | PlanPrim::Char | PlanPrim::ErrorContext => {
+                out.push(CoreVal::I32(read_mem_u32(mem_id, ptr)? as i32));
+            }
+            PlanPrim::U64 | PlanPrim::S64 => {
+                out.push(CoreVal::I64(read_mem_u64(mem_id, ptr)? as i64));
+            }
+            PlanPrim::F32 => out.push(CoreVal::F32(f32::from_bits(read_mem_u32(mem_id, ptr)?))),
+            PlanPrim::F64 => out.push(CoreVal::F64(f64::from_bits(read_mem_u64(mem_id, ptr)?))),
+            PlanPrim::String => {
+                let p = read_mem_u32(mem_id, ptr)?;
+                let l = read_mem_u32(
+                    mem_id,
+                    ptr.checked_add(4).ok_or("async param pointer overflow")?,
+                )?;
+                out.push(CoreVal::I32(p as i32));
+                out.push(CoreVal::I32(l as i32));
+            }
+        },
+        ResolvedType::List(_) => {
+            let p = read_mem_u32(mem_id, ptr)?;
+            let l = read_mem_u32(
+                mem_id,
+                ptr.checked_add(4).ok_or("async param pointer overflow")?,
+            )?;
+            out.push(CoreVal::I32(p as i32));
+            out.push(CoreVal::I32(l as i32));
+        }
+        ResolvedType::Own(_)
+        | ResolvedType::Borrow(_)
+        | ResolvedType::Future(_)
+        | ResolvedType::Stream(_) => {
+            out.push(CoreVal::I32(read_mem_u32(mem_id, ptr)? as i32));
+        }
+        ResolvedType::Enum(n) => {
+            let tag = if *n <= 256 {
+                u32::from(read_mem_u8(mem_id, ptr)?)
+            } else if *n <= 65_536 {
+                u32::from(read_mem_u16(mem_id, ptr)?)
+            } else {
+                read_mem_u32(mem_id, ptr)?
+            };
+            out.push(CoreVal::I32(tag as i32));
+        }
+        ResolvedType::Flags(n) => {
+            if *n == 0 {
+                // zero-sized flags
+            } else if *n <= 8 {
+                out.push(CoreVal::I32(i32::from(read_mem_u8(mem_id, ptr)?)));
+            } else if *n <= 16 {
+                out.push(CoreVal::I32(i32::from(read_mem_u16(mem_id, ptr)?)));
+            } else {
+                let words = n.div_ceil(32);
+                for w in 0..words {
+                    let wp = ptr
+                        .checked_add((w as u32) * 4)
+                        .ok_or("async param pointer overflow")?;
+                    out.push(CoreVal::I32(read_mem_u32(mem_id, wp)? as i32));
+                }
+            }
+        }
+        ResolvedType::Record(fields) | ResolvedType::Tuple(fields) => {
+            let mut off = 0u32;
+            for f in fields {
+                let (fsz, falign) = size_align(f)?;
+                off = align_to(off, falign)?;
+                let fp = ptr.checked_add(off).ok_or("async param pointer overflow")?;
+                unpack_val_mem_to_flat(mem_id, f, fp, depth + 1, out)?;
+                off = off.checked_add(fsz).ok_or("async param size overflow")?;
+            }
+        }
+        ResolvedType::Option(inner) => {
+            let cases = [None, Some((**inner).clone())];
+            unpack_variant_mem_to_flat(mem_id, &cases, ptr, depth + 1, out)?;
+        }
+        ResolvedType::Result { ok, err } => {
+            let cases = [ok.as_deref().cloned(), err.as_deref().cloned()];
+            unpack_variant_mem_to_flat(mem_id, &cases, ptr, depth + 1, out)?;
+        }
+        ResolvedType::Variant(cases) => {
+            unpack_variant_mem_to_flat(mem_id, cases, ptr, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn unpack_variant_mem_to_flat(
+    mem_id: u32,
+    cases: &[Option<ResolvedType>],
+    ptr: u32,
+    depth: usize,
+    out: &mut Vec<CoreVal>,
+) -> Result<(), String> {
+    let disc_sz = discriminant_size(cases.len());
+    let tag = match disc_sz {
+        1 => u32::from(read_mem_u8(mem_id, ptr)?),
+        2 => u32::from(read_mem_u16(mem_id, ptr)?),
+        _ => read_mem_u32(mem_id, ptr)?,
+    };
+    if tag as usize >= cases.len() {
+        return Err(format!(
+            "invalid variant discriminant {tag} in async params"
+        ));
+    }
+    out.push(CoreVal::I32(tag as i32));
+
+    let mut joined: Vec<FlatType> = Vec::new();
+    let mut max_payload_align = 1u32;
+    for case_ty in cases.iter().flatten() {
+        let (_, a) = size_align(case_ty)?;
+        max_payload_align = max_payload_align.max(a);
+        let cf = flatten_type(case_ty);
+        for (i, ft) in cf.into_iter().enumerate() {
+            if i < joined.len() {
+                joined[i] = joined[i].join(ft);
+            } else {
+                joined.push(ft);
+            }
+        }
+    }
+    if joined.is_empty() {
+        return Ok(());
+    }
+    let payload_off = align_to(disc_sz, max_payload_align)?;
+    let mut raw_case = Vec::new();
+    if let Some(case_ty) = &cases[tag as usize] {
+        let pp = ptr
+            .checked_add(payload_off)
+            .ok_or("async param pointer overflow")?;
+        unpack_val_mem_to_flat(mem_id, case_ty, pp, depth + 1, &mut raw_case)?;
+    }
+    for (i, dst_ft) in joined.into_iter().enumerate() {
+        let v = raw_case.get(i).copied().map_or_else(
+            || zero_core_val(dst_ft),
+            |cv| coerce_flat_core_val(cv, dst_ft),
+        );
+        out.push(v);
+    }
+    Ok(())
+}
+
+/// Unpacks indirect `canon lower ... async` parameters (`flat_params > 4`) from
+/// linear memory at `params_ptr` into the exact flat `CoreVal` slice expected
+/// by host handlers, appending `trailing_retptr` when present.
+pub fn unpack_async_indirect_params_to_flat(
+    mem_id: Option<u32>,
+    params: &[ResolvedType],
+    params_ptr: u32,
+    trailing_retptr: Option<u32>,
+) -> Result<Vec<CoreVal>, String> {
+    let mem = mem_id.ok_or_else(|| "indirect async params require memory option".to_owned())?;
+    let mut tuple_align = 1u32;
+    for pty in params {
+        let (_, a) = size_align(pty)?;
+        tuple_align = tuple_align.max(a);
+    }
+    if !params_ptr.is_multiple_of(tuple_align) {
+        return Err("misaligned indirect async params pointer".to_owned());
+    }
+    let mut out = Vec::new();
+    let mut off = 0u32;
+    for pty in params {
+        let (sz, align) = size_align(pty)?;
+        off = align_to(off, align)?;
+        let fp = params_ptr
+            .checked_add(off)
+            .ok_or("async params pointer overflow")?;
+        unpack_val_mem_to_flat(mem, pty, fp, 0, &mut out)?;
+        off = off.checked_add(sz).ok_or("async params size overflow")?;
+    }
+    if let Some(rp) = trailing_retptr {
+        out.push(CoreVal::I32(rp as i32));
+    }
+    Ok(out)
+}
+
+/// Writes a flat single-value host return (`flatten_type(rty).len() <= 1`) into
+/// `retptr` for an async-lowered host call (never invokes `realloc`).
+pub fn store_flat_result_to_mem(
+    mem_id: Option<u32>,
+    encoding: StringEncoding,
+    result_ty: &ResolvedType,
+    flat_vals: &[CoreVal],
+    retptr: u32,
+) -> Result<(), String> {
+    let (_, align) = size_align(result_ty)?;
+    if !retptr.is_multiple_of(align) {
+        return Err("misaligned async retptr".to_owned());
+    }
+    let mut pos = 0usize;
+    let mut budget = MAX_LIST_BYTES;
+    let lctx = LiftCtx { mem_id, encoding };
+    let val = lift_value_flat(lctx, result_ty, flat_vals, &mut pos, 0, &mut budget)?;
+    let lower_ctx = LowerCtx {
+        mem_id,
+        realloc_slot: None,
+        encoding,
+    };
+    lower_value_to_mem(lower_ctx, result_ty, &val, retptr, 0)
+}
+
+/// Lifts the payload passed to `canon task.return` (which uses flat parameter
+/// ABI up to `MAX_FLAT_PARAMS`, falling back to a single indirect pointer).
+pub fn lift_task_return_value(
+    ctx: LiftCtx,
+    result_ty: Option<&ResolvedType>,
+    core_args: &[CoreVal],
+) -> Result<Option<CanonVal>, String> {
+    let Some(rty) = result_ty else {
+        return Ok(None);
+    };
+    let flat = flatten_type(rty);
+    let mut budget = MAX_LIST_BYTES;
+    if flat.len() <= MAX_FLAT_PARAMS {
+        let mut pos = 0usize;
+        Ok(Some(lift_value_flat(
+            ctx,
+            rty,
+            core_args,
+            &mut pos,
+            0,
+            &mut budget,
+        )?))
+    } else {
+        let ptr = core_args
+            .first()
+            .ok_or_else(|| "missing indirect task.return pointer".to_owned())?
+            .as_i32() as u32;
+        let (_, align) = size_align(rty)?;
+        if !ptr.is_multiple_of(align) {
+            return Err("misaligned indirect task.return pointer".to_owned());
+        }
+        Ok(Some(lift_value_from_mem(ctx, rty, ptr, 0, &mut budget)?))
+    }
+}
+
 /// Lifts a callee's core return values from a `canon lift` export.
 pub fn lift_lifted_call_result(
     ctx: LiftCtx,
@@ -1226,8 +1628,11 @@ pub fn lower_value_to_mem(
             pair[4..8].copy_from_slice(&sl.to_le_bytes());
             write_mem_checked(m, ptr, &pair)
         }
-        (ResolvedType::Own(_), CanonVal::Own(h))
-        | (ResolvedType::Borrow(_), CanonVal::Borrow(h)) => {
+        (ResolvedType::Prim(PlanPrim::ErrorContext), CanonVal::ErrorContext(h))
+        | (ResolvedType::Own(_), CanonVal::Own(h))
+        | (ResolvedType::Borrow(_), CanonVal::Borrow(h))
+        | (ResolvedType::Future(_), CanonVal::Future(h))
+        | (ResolvedType::Stream(_), CanonVal::Stream(h)) => {
             write_mem_checked(m, ptr, &h.to_le_bytes())
         }
         (ResolvedType::Enum(n), CanonVal::Enum(d)) => write_disc_mem(m, ptr, *n, *d),
@@ -1420,8 +1825,11 @@ pub fn lower_value_flat(
             out.push(CoreVal::I32(sp as i32));
             out.push(CoreVal::I32(sl as i32));
         }
-        (ResolvedType::Own(_), CanonVal::Own(h))
-        | (ResolvedType::Borrow(_), CanonVal::Borrow(h)) => {
+        (ResolvedType::Prim(PlanPrim::ErrorContext), CanonVal::ErrorContext(h))
+        | (ResolvedType::Own(_), CanonVal::Own(h))
+        | (ResolvedType::Borrow(_), CanonVal::Borrow(h))
+        | (ResolvedType::Future(_), CanonVal::Future(h))
+        | (ResolvedType::Stream(_), CanonVal::Stream(h)) => {
             out.push(CoreVal::I32(*h as i32));
         }
         (ResolvedType::Enum(_), CanonVal::Enum(d)) => out.push(CoreVal::I32(*d as i32)),

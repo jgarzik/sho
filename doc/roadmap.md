@@ -4,9 +4,9 @@ Remaining work in dependency and priority order, nearest first. Each milestone
 builds on the previous one and keeps `cargo test --workspace` green. Current
 architecture lives in [DESIGN.md](../DESIGN.md).
 
-## 1. Product packaging (`shoken`, `shomado`, `shojs`), Windows I/O, and WASI
+## 1. Product packaging (`shoken`, `shomado`, `shojs`) and Windows I/O
 
-Formalize the multi-product catalog, native OS backends, and standards adapters:
+Formalize the multi-product catalog and native OS backends:
 
 - **Native Windows async I/O backend:** Add a native Windows `IOCP + RIO`
   proactor backend for `shoken` (`>= x86-64-v3`) without lowest-common-
@@ -15,11 +15,6 @@ Formalize the multi-product catalog, native OS backends, and standards adapters:
   versioned `shomado` `.wasm` module catalog with `interfaces/` schemas, and
   `shojs` distribution builds while keeping `shoken::aot` build-time embedding
   seamless.
-- **WASI 0.3 async streams and futures:** Extend `wasm/wasi` and
-  `shoken::component` with Component Model async ABI (`streams`, `futures`,
-  async lifting/lowering, and subtask concurrency) on top of the implemented
-  WASI 0.1, full WASI 0.2 (`cli`, `io`, `clocks`, `random`, `filesystem`,
-  `sockets`, `http`), `SHCP` v2 nested component, and `shoken::wit` stack.
 
 ## 2. Two-tier OS-process isolation and hardening
 

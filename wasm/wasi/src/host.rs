@@ -113,6 +113,13 @@ pub const WASM_CTL_MEM_READ: u16 = 3;
 pub const WASM_CTL_MEM_WRITE: u16 = 4;
 pub const WASM_CTL_MEM_SIZE: u16 = 5;
 pub const WASM_CTL_INSTANTIATE: u16 = 16;
+pub const WASM_CTL_FIBER_SPAWN: u16 = 21;
+pub const WASM_CTL_FIBER_RESUME: u16 = 22;
+pub const WASM_CTL_FIBER_YIELD: u16 = 23;
+pub const WASM_CTL_FIBER_DROP: u16 = 24;
+
+pub const FIBER_STATUS_FINISHED: u32 = 0;
+pub const FIBER_STATUS_YIELDED: u32 = 1;
 
 pub const MODULE_CALL_TAG_I32: u8 = 0;
 pub const MODULE_CALL_TAG_I64: u8 = 1;
@@ -180,17 +187,82 @@ pub fn ring_enter(_sqes: &[GuestSqe], _cqes: &mut [GuestCqe], _min_complete: u32
     RING_ECLOSED
 }
 
-pub fn ring_submit_one(sqe: GuestSqe) -> GuestCqe {
-    let mut cqe = GuestCqe::default();
-    let n = ring_enter(&[sqe], core::slice::from_mut(&mut cqe), 1);
-    if n < 0 {
-        GuestCqe {
-            user_data: sqe.user_data,
-            status: n,
-            aux: 0,
-        }
+use core::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+
+thread_local! {
+    static NEXT_SYNC_UD: Cell<u64> = const { Cell::new(0x1000_0000_0000_0001) };
+    static STASHED_ASYNC_CQES: RefCell<VecDeque<GuestCqe>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn alloc_sync_ud() -> u64 {
+    NEXT_SYNC_UD.with(|c| {
+        let id = c.get();
+        let next = if id >= 0x4FFF_FFFF_FFFF_FFFE {
+            0x1000_0000_0000_0001
+        } else {
+            id + 1
+        };
+        c.set(next);
+        id
+    })
+}
+
+/// Stashes an out-of-order asynchronous `sho.ring_enter` CQE received during a
+/// synchronous `ring_submit_one` / `race_with_timeout` / `fd_poll_ready_now`
+/// call so `AsyncState::poll_ring` never misses a completion.
+pub fn stash_async_cqe(cqe: GuestCqe) {
+    STASHED_ASYNC_CQES.with(|q| q.borrow_mut().push_back(cqe));
+}
+
+/// Drains all stashed asynchronous CQEs in FIFO order.
+pub fn drain_stashed_cqes() -> Vec<GuestCqe> {
+    STASHED_ASYNC_CQES.with(|q| q.borrow_mut().drain(..).collect())
+}
+
+pub fn ring_submit_one(mut sqe: GuestSqe) -> GuestCqe {
+    let target_ud = if sqe.user_data == 0 {
+        let ud = alloc_sync_ud();
+        sqe.user_data = ud;
+        ud
     } else {
-        cqe
+        sqe.user_data
+    };
+    let mut cqes = [GuestCqe::default(); 8];
+    let mut submitted = false;
+    loop {
+        let n = if !submitted {
+            submitted = true;
+            ring_enter(&[sqe], &mut cqes, 1)
+        } else {
+            ring_enter(&[], &mut cqes, 1)
+        };
+        if n < 0 {
+            return GuestCqe {
+                user_data: target_ud,
+                status: n,
+                aux: 0,
+            };
+        }
+        let count = (n as usize).min(cqes.len());
+        let mut matched: Option<GuestCqe> = None;
+        for c in &cqes[..count] {
+            if c.user_data == target_ud && matched.is_none() {
+                matched = Some(*c);
+            } else {
+                stash_async_cqe(*c);
+            }
+        }
+        if let Some(c) = matched {
+            return c;
+        }
+        if count == 0 {
+            return GuestCqe {
+                user_data: target_ud,
+                status: RING_EIO,
+                aux: 0,
+            };
+        }
     }
 }
 
@@ -532,4 +604,124 @@ pub fn module_call(slot: u32, args: &[CoreVal]) -> Result<Vec<CoreVal>, GuestCqe
         }
         return Ok(out);
     }
+}
+
+/// Outcome of resuming a cooperative sub-fiber via `WASM_CTL_FIBER_RESUME`.
+#[derive(Debug)]
+pub enum FiberStep {
+    Yielded([u32; 4]),
+    Finished(Vec<CoreVal>),
+}
+
+/// Spawns a bounded cooperative sub-fiber invoking table `slot` with `args`
+/// and optional 16-byte-aligned linear-memory `shadow_sp_top` for the
+/// trampoline's WASM shadow stack.
+pub fn fiber_spawn(slot: u32, args: &[CoreVal], shadow_sp_top: u32) -> Result<u32, GuestCqe> {
+    if args.is_empty() {
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_WASM_CTL,
+            flags: WASM_CTL_FIBER_SPAWN,
+            handle: slot,
+            arg: u64::from(shadow_sp_top),
+            ..GuestSqe::default()
+        });
+        return if cqe.status == RING_OK {
+            Ok(cqe.aux)
+        } else {
+            Err(cqe)
+        };
+    }
+    let mut buf = vec![0u8; 8 + args.len() * 16];
+    buf[0..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
+    for (i, &val) in args.iter().enumerate() {
+        val.encode_slot(&mut buf[8 + i * 16..8 + (i + 1) * 16]);
+    }
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_WASM_CTL,
+        flags: WASM_CTL_FIBER_SPAWN,
+        handle: slot,
+        ptr: buf.as_mut_ptr() as u32,
+        len: buf.len() as u32,
+        arg: u64::from(shadow_sp_top),
+        ..GuestSqe::default()
+    });
+    if cqe.status == RING_OK {
+        Ok(cqe.aux)
+    } else {
+        Err(cqe)
+    }
+}
+
+/// Resumes cooperative sub-fiber `fiber_id` with a 16-byte resume payload.
+pub fn fiber_resume(
+    fiber_id: u32,
+    resume_payload: [u32; 4],
+    ret_count: usize,
+) -> Result<FiberStep, GuestCqe> {
+    let cap = 16usize.max(8 + ret_count * 16);
+    let mut buf = vec![0u8; cap];
+    for (i, w) in resume_payload.iter().enumerate() {
+        buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_WASM_CTL,
+        flags: WASM_CTL_FIBER_RESUME,
+        handle: fiber_id,
+        ptr: buf.as_mut_ptr() as u32,
+        len: buf.len() as u32,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(cqe);
+    }
+    if cqe.aux == FIBER_STATUS_YIELDED {
+        let mut out = [0u32; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(buf[i * 4..(i + 1) * 4].try_into().unwrap());
+        }
+        Ok(FiberStep::Yielded(out))
+    } else {
+        let n_res = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let mut out = Vec::with_capacity(n_res);
+        for i in 0..n_res {
+            let off = 8 + i * 16;
+            if let Some(v) = CoreVal::decode_slot(&buf[off..off + 16]) {
+                out.push(v);
+            }
+        }
+        Ok(FiberStep::Finished(out))
+    }
+}
+
+/// Yields from the currently active cooperative sub-fiber to its parent.
+pub fn fiber_yield(yield_payload: [u32; 4]) -> Result<[u32; 4], GuestCqe> {
+    let mut buf = [0u8; 16];
+    for (i, w) in yield_payload.iter().enumerate() {
+        buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_WASM_CTL,
+        flags: WASM_CTL_FIBER_YIELD,
+        ptr: buf.as_mut_ptr() as u32,
+        len: 16,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(cqe);
+    }
+    let mut out = [0u32; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u32::from_le_bytes(buf[i * 4..(i + 1) * 4].try_into().unwrap());
+    }
+    Ok(out)
+}
+
+/// Drops cooperative sub-fiber `fiber_id` (unwinding it first if suspended).
+pub fn fiber_drop(fiber_id: u32) {
+    let _ = ring_submit_one(GuestSqe {
+        opcode: OP_WASM_CTL,
+        flags: WASM_CTL_FIBER_DROP,
+        handle: fiber_id,
+        ..GuestSqe::default()
+    });
 }

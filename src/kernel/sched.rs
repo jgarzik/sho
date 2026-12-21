@@ -504,6 +504,11 @@ pub(super) unsafe fn run_fiber_body(exec_ptr: *mut DomainExec) {
         },
         Err(t) => Err(t),
     };
+    // Unwind any suspended cooperative sub-fibers while `instance` and its
+    // `Store` are still alive so zero Rust frames or allocations leak on drop.
+    // SAFETY: Fiber exclusively owns `dynamic_code` on teardown.
+    let dynamic_code = unsafe { Arc::clone(&(*exec_ptr).dynamic_code) };
+    abort_all_sub_fibers(instance.store_mut(), &dynamic_code);
     // SAFETY: Fiber exclusively owns `outcome` until `fiber_switch` signals `Finished`.
     unsafe { (*exec_ptr).outcome = Some(res) };
 }
@@ -604,6 +609,8 @@ impl Kernel {
             spec.max_dynamic_code_bytes,
             spec.max_dynamic_instances,
             spec.max_dynamic_instance_bytes,
+            spec.max_sub_fibers,
+            spec.sub_fiber_stack_bytes,
             spec.precompiled_modules,
             spec.code_cache,
         )));

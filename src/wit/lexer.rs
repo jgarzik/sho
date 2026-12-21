@@ -50,6 +50,7 @@ pub(crate) enum TokenKind {
     F64,
     Char,
     StringKw,
+    ErrorContext,
     Underscore,
 
     // Identifiers & literals
@@ -448,6 +449,7 @@ fn keyword_or_ident(raw: &str) -> TokenKind {
         "f64" => TokenKind::F64,
         "char" => TokenKind::Char,
         "string" => TokenKind::StringKw,
+        "error-context" => TokenKind::ErrorContext,
         _ => TokenKind::Ident(raw.to_owned()),
     }
 }
