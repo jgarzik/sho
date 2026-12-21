@@ -43,8 +43,8 @@ pub const HTTP_ERR_HTTP_PROTOCOL_ERROR: u8 = 35;
 
 // `shojs` `HostServiceBroker` TLS opcodes over `OP_IPC_CALL` from shared `sho-abi`.
 use sho_abi::broker::{SVC_TLS_CLIENT_NEW, SVC_TLS_CLOSE, SVC_TLS_FEED};
+use sho_http::MAX_HTTP_HEADER_BYTES;
 
-const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 256;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_INTERIM_RESPONSES: usize = 16;
@@ -2014,11 +2014,14 @@ pub fn parse_http1_request(raw: &[u8]) -> Result<ParsedHttpRequest, u8> {
     let path = core::str::from_utf8(&head[tspan.0 as usize..tspan.1 as usize])
         .map_err(|_| HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
     let headers = materialize_headers(head, &parsed.headers);
-    let authority = headers
-        .iter()
-        .find(|(k, _)| k == "host")
-        .and_then(|(_, v)| core::str::from_utf8(v).ok())
-        .map(str::to_owned);
+    let authority = match headers.iter().find(|(k, _)| k == "host") {
+        Some((_, v)) => Some(
+            core::str::from_utf8(v)
+                .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?
+                .to_owned(),
+        ),
+        None => None,
+    };
     let body_raw = &raw[parsed.body_offset..];
     let (body, trailers) = if parsed.chunked {
         sho_http::decode_chunked_complete(body_raw, MAX_HTTP_HEADERS, MAX_HTTP_BODY_BYTES)
@@ -2564,5 +2567,24 @@ pub(crate) fn write_opt_scheme_step(
             write_retptr(Some(mem_id), retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HTTP_ERR_HTTP_PROTOCOL_ERROR, parse_http1_request};
+
+    #[test]
+    fn parse_http1_request_extracts_utf8_host_and_rejects_non_utf8_host() {
+        let ok = parse_http1_request(b"GET /hello HTTP/1.1\r\nHost: example.com:8080\r\n\r\n")
+            .expect("valid request");
+        assert_eq!(ok.authority.as_deref(), Some("example.com:8080"));
+        assert_eq!(ok.path_with_query, "/hello");
+
+        let bad_host = b"GET /hello HTTP/1.1\r\nHost: bad\xFFhost\r\n\r\n";
+        assert_eq!(
+            parse_http1_request(bad_host).err(),
+            Some(HTTP_ERR_HTTP_PROTOCOL_ERROR)
+        );
     }
 }

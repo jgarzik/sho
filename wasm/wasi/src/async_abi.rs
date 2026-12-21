@@ -2794,7 +2794,6 @@ impl AsyncState {
     pub fn subtask_cancel(
         &mut self,
         sub_h: u32,
-        is_async: bool,
     ) -> Result<(u32, Vec<crate::canon::BorrowGuard>), String> {
         let (child_tid, ring_ud, cur_state) = {
             let sub = self
@@ -2842,7 +2841,6 @@ impl AsyncState {
                     self.enqueue_task(tid);
                 }
             }
-            let _ = is_async;
             return Ok((BLOCKED, Vec::new()));
         }
         Ok((SUBTASK_RETURN_CANCELLED, Vec::new()))
@@ -3512,7 +3510,7 @@ mod tests {
         assert_eq!(st.tasks[&tid1].phase, TaskPhase::Starting);
 
         // Cancel before start transitions directly to Exited { returned_or_cancelled: true }.
-        let (cstate, _) = st.subtask_cancel(sub1.unwrap(), true).unwrap();
+        let (cstate, _) = st.subtask_cancel(sub1.unwrap()).unwrap();
         assert_eq!(cstate, SUBTASK_START_CANCELLED);
         assert_eq!(
             st.tasks[&tid1].phase,
@@ -3530,7 +3528,7 @@ mod tests {
         assert_eq!(st.tasks[&tid2].phase, TaskPhase::Running);
         st.transition_subtask(sub2.unwrap(), SUBTASK_STARTED);
 
-        let (c2, _) = st.subtask_cancel(sub2.unwrap(), true).unwrap();
+        let (c2, _) = st.subtask_cancel(sub2.unwrap()).unwrap();
         assert_eq!(c2, BLOCKED);
         assert!(st.tasks[&tid2].has_pending_cancel());
         st.tasks.get_mut(&tid2).unwrap().consume_cancel_request();

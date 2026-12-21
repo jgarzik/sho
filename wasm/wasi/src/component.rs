@@ -2049,7 +2049,7 @@ impl ComponentRuntime {
             }
             LoweredAction::SubtaskCancel { is_async } => {
                 let h = req_u32(args, 0)?;
-                let (res, borrows) = self.async_state.subtask_cancel(h, is_async)?;
+                let (res, borrows) = self.async_state.subtask_cancel(h)?;
                 if !borrows.is_empty() {
                     self.release_borrows(&borrows);
                 }
