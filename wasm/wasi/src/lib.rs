@@ -15,6 +15,7 @@ pub mod plan;
 pub mod preview1;
 pub mod resources;
 pub mod sockets;
+pub mod stream_io;
 pub mod types;
 pub mod wasi03;
 pub mod wasi_core;

@@ -9,10 +9,9 @@ use crate::canon::{
     lower_value_to_mem, size_align,
 };
 use crate::host::{
-    FS_WRITE_APPEND, GuestCqe, GuestSqe, IO_POLL_HUP, IO_POLL_IN, IO_POLL_RDHUP,
-    MAX_IO_CHUNK_BYTES, NET_RECV_NONBLOCK, OP_CANCEL, OP_FS_READ, OP_FS_WRITE, OP_IO_POLL,
-    OP_NET_ACCEPT, OP_NET_RECV, OP_NET_SEND, OP_TIMEOUT, RING_EIO, RING_OK, guest_mem_read,
-    guest_mem_write, ring_enter, ring_submit_one,
+    GuestCqe, GuestSqe, IO_POLL_HUP, IO_POLL_IN, IO_POLL_RDHUP, OP_CANCEL, OP_IO_POLL,
+    OP_NET_ACCEPT, OP_TIMEOUT, RING_OK, guest_mem_read, guest_mem_write, ring_enter,
+    ring_submit_one,
 };
 use crate::plan::{HostResourceKind, PlanPrim, StringEncoding};
 use crate::resources::{HostResource, PendingHttpRequest, ResourceTable, TcpState};
@@ -3249,7 +3248,7 @@ fn map_host_io_err(cqe: GuestCqe, style: HostErrStyle) -> u8 {
 }
 
 /// Attempts a single bounded non-blocking (for sockets/stdin) or positioned
-/// (for regular files) read of up to `want` bytes.
+/// (for regular files) read of up to `want` bytes via shared [`crate::stream_io`].
 fn try_read_live_fd(
     fd_cap: u32,
     offset: &mut Option<u64>,
@@ -3258,61 +3257,22 @@ fn try_read_live_fd(
     style: HostErrStyle,
     want: usize,
 ) -> Result<Option<Vec<u8>>, u8> {
-    if fd_cap == 0 {
-        return Ok(Some(Vec::new()));
+    let outcome = if is_socket {
+        crate::stream_io::read_socket_chunk(fd_cap, want, false)
+    } else {
+        crate::stream_io::read_fd_chunk(fd_cap, offset, want, false, is_stream_fd)
+    };
+    match outcome {
+        crate::stream_io::IoReadOutcome::Data(buf) => Ok(Some(buf)),
+        crate::stream_io::IoReadOutcome::Eof => Ok(Some(Vec::new())),
+        crate::stream_io::IoReadOutcome::WouldBlock => Ok(None),
+        crate::stream_io::IoReadOutcome::InvalidOffset => Err(match style {
+            HostErrStyle::IoError => 0,
+            HostErrStyle::FsError => crate::fs::FS_ERR_INVALID,
+            HostErrStyle::SockError => crate::sockets::SOCK_ERR_INVALID_ARGUMENT,
+        }),
+        crate::stream_io::IoReadOutcome::Err(cqe) => Err(map_host_io_err(cqe, style)),
     }
-    let mut buf = vec![0u8; want.clamp(1, MAX_IO_CHUNK_BYTES)];
-    if is_socket {
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_NET_RECV,
-            flags: NET_RECV_NONBLOCK,
-            handle: fd_cap,
-            ptr: buf.as_mut_ptr() as u32,
-            len: buf.len() as u32,
-            ..GuestSqe::default()
-        });
-        if cqe.status > 0 {
-            buf.truncate(cqe.status as usize);
-            return Ok(Some(buf));
-        }
-        if cqe.status == 0 {
-            return Ok(Some(Vec::new()));
-        }
-        if cqe.status == RING_EIO && (cqe.aux == 11 || cqe.aux == 4) {
-            return Ok(None);
-        }
-        return Err(map_host_io_err(cqe, style));
-    }
-
-    if is_stream_fd
-        && !crate::wasi_core::fd_poll_ready_now(fd_cap, IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP)
-    {
-        return Ok(None);
-    }
-
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_FS_READ,
-        handle: fd_cap,
-        ptr: buf.as_mut_ptr() as u32,
-        len: buf.len() as u32,
-        arg: offset.unwrap_or(u64::MAX),
-        ..GuestSqe::default()
-    });
-    if cqe.status > 0 {
-        let n = cqe.status as usize;
-        if let Some(off) = offset.as_mut() {
-            *off = off.saturating_add(n as u64);
-        }
-        buf.truncate(n);
-        return Ok(Some(buf));
-    }
-    if cqe.status == 0 {
-        return Ok(Some(Vec::new()));
-    }
-    if is_stream_fd && cqe.status == RING_EIO && (cqe.aux == 11 || cqe.aux == 4) {
-        return Ok(None);
-    }
-    Err(map_host_io_err(cqe, style))
 }
 
 fn write_fd_bytes_chunked(
@@ -3323,50 +3283,30 @@ fn write_fd_bytes_chunked(
     style: HostErrStyle,
     data: &[u8],
 ) -> Result<(), u8> {
-    if fd_cap == 0 {
-        return Ok(());
+    let outcome = if is_socket {
+        crate::stream_io::write_socket_all(fd_cap, data)
+    } else {
+        crate::stream_io::write_fd_all(fd_cap, offset, append, data)
+    };
+    match outcome {
+        crate::stream_io::IoWriteOutcome::Ok => Ok(()),
+        crate::stream_io::IoWriteOutcome::Closed => Err(match style {
+            HostErrStyle::IoError => 0,
+            HostErrStyle::FsError => crate::fs::FS_ERR_IO,
+            HostErrStyle::SockError => crate::sockets::SOCK_ERR_UNKNOWN,
+        }),
+        crate::stream_io::IoWriteOutcome::InvalidOffset => Err(match style {
+            HostErrStyle::IoError => 0,
+            HostErrStyle::FsError => crate::fs::FS_ERR_INVALID,
+            HostErrStyle::SockError => crate::sockets::SOCK_ERR_INVALID_ARGUMENT,
+        }),
+        crate::stream_io::IoWriteOutcome::OffsetOverflow => Err(match style {
+            HostErrStyle::IoError => 0,
+            HostErrStyle::FsError => crate::fs::FS_ERR_OVERFLOW,
+            HostErrStyle::SockError => crate::sockets::SOCK_ERR_INVALID_ARGUMENT,
+        }),
+        crate::stream_io::IoWriteOutcome::Err(cqe) => Err(map_host_io_err(cqe, style)),
     }
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let end = (pos + MAX_IO_CHUNK_BYTES).min(data.len());
-        let chunk = &data[pos..end];
-        let sqe = if is_socket {
-            GuestSqe {
-                opcode: OP_NET_SEND,
-                handle: fd_cap,
-                ptr: chunk.as_ptr() as u32,
-                len: chunk.len() as u32,
-                ..GuestSqe::default()
-            }
-        } else {
-            GuestSqe {
-                opcode: OP_FS_WRITE,
-                flags: if append { FS_WRITE_APPEND } else { 0 },
-                handle: fd_cap,
-                ptr: chunk.as_ptr() as u32,
-                len: chunk.len() as u32,
-                arg: offset.unwrap_or(u64::MAX),
-                user_data: 0,
-            }
-        };
-        let cqe = ring_submit_one(sqe);
-        if cqe.status < 0 {
-            return Err(map_host_io_err(cqe, style));
-        }
-        let n = cqe.status as usize;
-        if n == 0 {
-            return Err(match style {
-                HostErrStyle::IoError => 0,
-                HostErrStyle::FsError => crate::fs::FS_ERR_IO,
-                HostErrStyle::SockError => crate::sockets::SOCK_ERR_UNKNOWN,
-            });
-        }
-        pos += n;
-        if let Some(off) = offset.as_mut() {
-            *off = off.saturating_add(n as u64);
-        }
-    }
-    Ok(())
 }
 
 /// Transfers `min(reader.len, writer.len)` items between two guest memories,

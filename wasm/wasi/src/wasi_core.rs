@@ -4,15 +4,18 @@
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::{
     CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, CoreVal,
-    FS_WRITE_APPEND, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
-    IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, NET_RECV_NONBLOCK, OP_CANCEL, OP_FS_READ,
-    OP_FS_WRITE, OP_IO_POLL, OP_NET_RECV, OP_NET_SEND, OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV,
-    PROC_INFO_CWD, PROC_INFO_ENV, RING_EIO, clock_read_u64, guest_mem_read, guest_mem_write,
+    GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP,
+    MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, OP_CANCEL, OP_IO_POLL, OP_RANDOM_BYTES, OP_TIMEOUT,
+    PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, clock_read_u64, guest_mem_read, guest_mem_write,
     proc_info_bytes, ring_enter, ring_submit_one,
 };
 use crate::host_abi::{HostInterface, req_u32, req_u64};
 use crate::plan::StringEncoding;
 use crate::resources::{HostResource, InputStreamKind, OutputStreamKind, PollableKind};
+pub use crate::stream_io::fd_poll_ready_now;
+use crate::stream_io::{
+    IoReadOutcome, IoWriteOutcome, read_fd_chunk, read_socket_chunk, write_fd_all, write_socket_all,
+};
 
 const MAX_BUFFER_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BATCH_SQES: usize = 256;
@@ -438,91 +441,73 @@ fn stream_read_chunk(
             Ok(StreamReadResult::Data(out))
         }
         InputStreamKind::Socket { cap_handle } => {
-            let mut buf = vec![0u8; max_len];
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_RECV,
-                flags: if blocking { 0 } else { NET_RECV_NONBLOCK },
-                handle: cap_handle,
-                ptr: buf.as_mut_ptr() as u32,
-                len: max_len as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                if !blocking && cqe.status == RING_EIO && cqe.aux == 11 {
-                    return Ok(StreamReadResult::Data(Vec::new()));
+            match read_socket_chunk(cap_handle, max_len, blocking) {
+                IoReadOutcome::Data(buf) => Ok(StreamReadResult::Data(buf)),
+                IoReadOutcome::WouldBlock => Ok(StreamReadResult::Data(Vec::new())),
+                IoReadOutcome::Eof => {
+                    if let Some(HostResource::InputStream { closed, .. }) = rt.resources.get_mut(h)
+                    {
+                        *closed = true;
+                    }
+                    Ok(StreamReadResult::Closed)
                 }
-                let err_h = rt.resources.insert(HostResource::io_error(format!(
-                    "socket recv error {}",
-                    cqe.status
-                )))?;
-                Ok(StreamReadResult::Error(err_h))
-            } else if cqe.status == 0 {
-                if let Some(HostResource::InputStream { closed, .. }) = rt.resources.get_mut(h) {
-                    *closed = true;
+                IoReadOutcome::Err(cqe) => {
+                    let err_h = rt.resources.insert(HostResource::io_error(format!(
+                        "socket recv error {}",
+                        cqe.status
+                    )))?;
+                    Ok(StreamReadResult::Error(err_h))
                 }
-                Ok(StreamReadResult::Closed)
-            } else {
-                buf.truncate(cqe.status as usize);
-                Ok(StreamReadResult::Data(buf))
+                IoReadOutcome::InvalidOffset => unreachable!(),
             }
         }
         InputStreamKind::Fd {
             cap_handle,
-            file_offset,
+            mut file_offset,
         } => {
-            if let Some(off) = file_offset
-                && off > i64::MAX as u64
-            {
-                let err_h = rt.resources.insert(HostResource::fs_io_error(
-                    "invalid file offset",
-                    crate::fs::FS_ERR_INVALID,
-                ))?;
-                return Ok(StreamReadResult::Error(err_h));
-            }
-            if !blocking
-                && file_offset.is_none()
-                && !fd_poll_ready_now(
-                    cap_handle,
-                    IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
-                )
-            {
-                return Ok(StreamReadResult::Data(Vec::new()));
-            }
-            let mut buf = vec![0u8; max_len];
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_FS_READ,
-                handle: cap_handle,
-                ptr: buf.as_mut_ptr() as u32,
-                len: max_len as u32,
-                arg: file_offset.unwrap_or(u64::MAX),
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                let err_h = rt.resources.insert(HostResource::fs_io_error(
-                    format!("read error {}", cqe.status),
-                    crate::fs::cqe_to_fs_error(cqe),
-                ))?;
-                Ok(StreamReadResult::Error(err_h))
-            } else if cqe.status == 0 {
-                if let Some(HostResource::InputStream { closed, .. }) = rt.resources.get_mut(h) {
-                    *closed = true;
+            let check_stream_poll = file_offset.is_none();
+            match read_fd_chunk(
+                cap_handle,
+                &mut file_offset,
+                max_len,
+                blocking,
+                check_stream_poll,
+            ) {
+                IoReadOutcome::Data(buf) => {
+                    if let Some(HostResource::InputStream {
+                        kind:
+                            InputStreamKind::Fd {
+                                file_offset: slot, ..
+                            },
+                        ..
+                    }) = rt.resources.get_mut(h)
+                    {
+                        *slot = file_offset;
+                    }
+                    Ok(StreamReadResult::Data(buf))
                 }
-                Ok(StreamReadResult::Closed)
-            } else {
-                let n = cqe.status as usize;
-                if let Some(HostResource::InputStream {
-                    kind:
-                        InputStreamKind::Fd {
-                            file_offset: Some(off),
-                            ..
-                        },
-                    ..
-                }) = rt.resources.get_mut(h)
-                {
-                    *off = off.checked_add(n as u64).unwrap_or(i64::MAX as u64 + 1);
+                IoReadOutcome::WouldBlock => Ok(StreamReadResult::Data(Vec::new())),
+                IoReadOutcome::Eof => {
+                    if let Some(HostResource::InputStream { closed, .. }) = rt.resources.get_mut(h)
+                    {
+                        *closed = true;
+                    }
+                    Ok(StreamReadResult::Closed)
                 }
-                buf.truncate(n);
-                Ok(StreamReadResult::Data(buf))
+                IoReadOutcome::InvalidOffset => {
+                    let err_h = rt.resources.insert(HostResource::fs_io_error(
+                        "invalid file offset",
+                        crate::fs::FS_ERR_INVALID,
+                    ))?;
+                    Ok(StreamReadResult::Error(err_h))
+                }
+                IoReadOutcome::Err(cqe) => {
+                    let err_h = rt.resources.insert(HostResource::fs_io_error(
+                        format!("read error {}", cqe.status),
+                        crate::fs::cqe_to_fs_error(cqe),
+                    ))?;
+                    Ok(StreamReadResult::Error(err_h))
+                }
             }
         }
     }
@@ -557,96 +542,29 @@ fn stream_write_all(
             entry.extend_from_slice(bytes);
             Ok(StreamWriteResult::Ok)
         }
-        OutputStreamKind::Socket { cap_handle } => {
-            let mut written = 0usize;
-            while written < bytes.len() {
-                let chunk = (bytes.len() - written).min(MAX_IO_CHUNK_BYTES);
-                let cqe = ring_submit_one(GuestSqe {
-                    opcode: OP_NET_SEND,
-                    handle: cap_handle,
-                    ptr: bytes[written..].as_ptr() as u32,
-                    len: chunk as u32,
-                    ..GuestSqe::default()
-                });
-                if cqe.status < 0 {
-                    let err_h = rt.resources.insert(HostResource::io_error(format!(
-                        "socket send error {}",
-                        cqe.status
-                    )))?;
-                    return Ok(StreamWriteResult::Error(err_h));
+        OutputStreamKind::Socket { cap_handle } => match write_socket_all(cap_handle, bytes) {
+            IoWriteOutcome::Ok => Ok(StreamWriteResult::Ok),
+            IoWriteOutcome::Closed => {
+                if let Some(HostResource::OutputStream { closed, .. }) = rt.resources.get_mut(h) {
+                    *closed = true;
                 }
-                if cqe.status == 0 {
-                    if let Some(HostResource::OutputStream { closed, .. }) = rt.resources.get_mut(h)
-                    {
-                        *closed = true;
-                    }
-                    return Ok(StreamWriteResult::Closed);
-                }
-                written += cqe.status as usize;
+                Ok(StreamWriteResult::Closed)
             }
-            Ok(StreamWriteResult::Ok)
-        }
+            IoWriteOutcome::Err(cqe) => {
+                let err_h = rt.resources.insert(HostResource::io_error(format!(
+                    "socket send error {}",
+                    cqe.status
+                )))?;
+                Ok(StreamWriteResult::Error(err_h))
+            }
+            IoWriteOutcome::InvalidOffset | IoWriteOutcome::OffsetOverflow => unreachable!(),
+        },
         OutputStreamKind::Fd {
             cap_handle,
             mut file_offset,
             append,
         } => {
-            if !append
-                && let Some(off) = file_offset
-                && off > i64::MAX as u64
-            {
-                let err_h = rt.resources.insert(HostResource::fs_io_error(
-                    "invalid file offset",
-                    crate::fs::FS_ERR_INVALID,
-                ))?;
-                return Ok(StreamWriteResult::Error(err_h));
-            }
-            let mut written = 0usize;
-            while written < bytes.len() {
-                if !append
-                    && let Some(off) = file_offset
-                    && off > i64::MAX as u64
-                {
-                    let err_h = rt.resources.insert(HostResource::fs_io_error(
-                        "file offset overflow",
-                        crate::fs::FS_ERR_OVERFLOW,
-                    ))?;
-                    return Ok(StreamWriteResult::Error(err_h));
-                }
-                let chunk = (bytes.len() - written).min(MAX_IO_CHUNK_BYTES);
-                let cqe = ring_submit_one(GuestSqe {
-                    opcode: OP_FS_WRITE,
-                    flags: if append { FS_WRITE_APPEND } else { 0 },
-                    handle: cap_handle,
-                    ptr: bytes[written..].as_ptr() as u32,
-                    len: chunk as u32,
-                    arg: if append {
-                        u64::MAX
-                    } else {
-                        file_offset.unwrap_or(u64::MAX)
-                    },
-                    ..GuestSqe::default()
-                });
-                if cqe.status < 0 {
-                    let err_h = rt.resources.insert(HostResource::fs_io_error(
-                        format!("write error {}", cqe.status),
-                        crate::fs::cqe_to_fs_error(cqe),
-                    ))?;
-                    return Ok(StreamWriteResult::Error(err_h));
-                }
-                if cqe.status == 0 {
-                    if let Some(HostResource::OutputStream { closed, .. }) = rt.resources.get_mut(h)
-                    {
-                        *closed = true;
-                    }
-                    return Ok(StreamWriteResult::Closed);
-                }
-                let n = cqe.status as usize;
-                if let Some(off) = &mut file_offset {
-                    *off = off.checked_add(n as u64).unwrap_or(i64::MAX as u64 + 1);
-                }
-                written += n;
-            }
+            let outcome = write_fd_all(cap_handle, &mut file_offset, append, bytes);
             if let Some(HostResource::OutputStream {
                 kind:
                     OutputStreamKind::Fd {
@@ -658,7 +576,37 @@ fn stream_write_all(
             {
                 *slot_off = file_offset;
             }
-            Ok(StreamWriteResult::Ok)
+            match outcome {
+                IoWriteOutcome::Ok => Ok(StreamWriteResult::Ok),
+                IoWriteOutcome::Closed => {
+                    if let Some(HostResource::OutputStream { closed, .. }) = rt.resources.get_mut(h)
+                    {
+                        *closed = true;
+                    }
+                    Ok(StreamWriteResult::Closed)
+                }
+                IoWriteOutcome::InvalidOffset => {
+                    let err_h = rt.resources.insert(HostResource::fs_io_error(
+                        "invalid file offset",
+                        crate::fs::FS_ERR_INVALID,
+                    ))?;
+                    Ok(StreamWriteResult::Error(err_h))
+                }
+                IoWriteOutcome::OffsetOverflow => {
+                    let err_h = rt.resources.insert(HostResource::fs_io_error(
+                        "file offset overflow",
+                        crate::fs::FS_ERR_OVERFLOW,
+                    ))?;
+                    Ok(StreamWriteResult::Error(err_h))
+                }
+                IoWriteOutcome::Err(cqe) => {
+                    let err_h = rt.resources.insert(HostResource::fs_io_error(
+                        format!("write error {}", cqe.status),
+                        crate::fs::cqe_to_fs_error(cqe),
+                    ))?;
+                    Ok(StreamWriteResult::Error(err_h))
+                }
+            }
         }
     }
 }
@@ -966,114 +914,6 @@ fn dispatch_io_streams(
             "unsupported WASI Component interface `wasi:io/streams::{name}`"
         )),
     }
-}
-
-pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
-    let sqes = [
-        GuestSqe {
-            opcode: OP_IO_POLL,
-            flags: mask,
-            handle: cap_handle,
-            user_data: 1,
-            ..GuestSqe::default()
-        },
-        GuestSqe {
-            opcode: OP_TIMEOUT,
-            arg: 0,
-            user_data: 2,
-            ..GuestSqe::default()
-        },
-    ];
-    let mut cqes = [GuestCqe::default(); 8];
-    let mut fd_ready = false;
-    let mut got1 = false;
-    let mut got2 = false;
-    let mut submitted = false;
-    while !got1 && !got2 {
-        let n = if !submitted {
-            submitted = true;
-            ring_enter(&sqes, &mut cqes, 1)
-        } else {
-            ring_enter(&[], &mut cqes, 1)
-        };
-        if n <= 0 {
-            return false;
-        }
-        for c in &cqes[..(n as usize).min(cqes.len())] {
-            if c.user_data == 1 {
-                got1 = true;
-                fd_ready = c.status >= 0;
-            } else if c.user_data == 2 {
-                got2 = true;
-            } else {
-                crate::host::stash_async_cqe(*c);
-            }
-        }
-    }
-    let mut cancels = Vec::with_capacity(2);
-    let mut need_c1 = false;
-    let mut need_c2 = false;
-    if !got1 {
-        need_c1 = true;
-        cancels.push(GuestSqe {
-            opcode: OP_CANCEL,
-            arg: 1,
-            user_data: 99,
-            ..GuestSqe::default()
-        });
-    }
-    if !got2 {
-        need_c2 = true;
-        cancels.push(GuestSqe {
-            opcode: OP_CANCEL,
-            arg: 2,
-            user_data: 98,
-            ..GuestSqe::default()
-        });
-    }
-    if !cancels.is_empty() {
-        let mut drain = [GuestCqe::default(); 8];
-        let mut got_c1 = !need_c1;
-        let mut got_c2 = !need_c2;
-        let k = ring_enter(&cancels, &mut drain, cancels.len() as u32);
-        if k > 0 {
-            for c in &drain[..(k as usize).min(drain.len())] {
-                match c.user_data {
-                    1 => {
-                        got1 = true;
-                        if c.status >= 0 {
-                            fd_ready = true;
-                        }
-                    }
-                    2 => got2 = true,
-                    99 => got_c1 = true,
-                    98 => got_c2 = true,
-                    _ => crate::host::stash_async_cqe(*c),
-                }
-            }
-        }
-        while !(got1 && got2 && got_c1 && got_c2) {
-            let k2 = ring_enter(&[], &mut drain, 1);
-            if k2 <= 0 {
-                break;
-            }
-            for c in &drain[..(k2 as usize).min(drain.len())] {
-                match c.user_data {
-                    1 => {
-                        got1 = true;
-                        if c.status >= 0 {
-                            fd_ready = true;
-                        }
-                    }
-                    2 => got2 = true,
-                    99 => got_c1 = true,
-                    98 => got_c2 = true,
-                    _ => crate::host::stash_async_cqe(*c),
-                }
-            }
-        }
-    }
-    fd_ready
 }
 
 pub fn pollable_is_ready(rt: &ComponentRuntime, handle: u32) -> Result<bool, String> {
