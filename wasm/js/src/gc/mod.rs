@@ -77,6 +77,10 @@ pub struct Heap {
     accessors: TypedArena<(JsValue, JsValue)>,
     gc_threshold: usize,
     bytes_since_gc: usize,
+    /// When true (or compiled with `--features gc-stress`), `should_collect()`
+    /// triggers a full mark-sweep cycle on every uninhibited allocation check
+    /// to surface missing GC shadow-stack roots deterministically.
+    pub gc_stress: bool,
     pub collections: u64,
     pub total_allocated: u64,
     /// `ShadowRealm` IDs swept during GC, awaiting drop of their child `Runtime`.
@@ -121,6 +125,7 @@ impl Heap {
             accessors: TypedArena::with_capacity(32),
             gc_threshold: INITIAL_GC_THRESHOLD,
             bytes_since_gc: 0,
+            gc_stress: cfg!(feature = "gc-stress"),
             collections: 0,
             total_allocated: 0,
             dead_shadow_realms: Vec::new(),
@@ -163,7 +168,9 @@ impl Heap {
 
     #[inline]
     pub fn should_collect(&self) -> bool {
-        self.live_count() >= self.gc_threshold || self.bytes_since_gc >= GC_BYTES_THRESHOLD
+        self.gc_stress
+            || self.live_count() >= self.gc_threshold
+            || self.bytes_since_gc >= GC_BYTES_THRESHOLD
     }
 
     /// Charges heap growth (e.g. pushing elements into a live `Array`) toward the
@@ -313,6 +320,17 @@ impl Heap {
     }
 
     #[inline]
+    fn is_root_live(&self, root: GcRoot) -> bool {
+        match root {
+            GcRoot::Object(r) => self.objects.is_live(r),
+            GcRoot::String(r) => self.strings.is_live(r),
+            GcRoot::Env(r) => self.envs.is_live(r),
+            GcRoot::BigInt(r) => self.bigints.is_live(r),
+            GcRoot::Accessor(r) => self.accessors.is_live(r),
+        }
+    }
+
+    #[inline]
     fn is_root_marked(&self, root: GcRoot) -> bool {
         match root {
             GcRoot::Object(r) => self.objects.is_marked(r),
@@ -324,24 +342,32 @@ impl Heap {
     }
 
     #[inline]
-    fn mark_root(&mut self, root: GcRoot, worklist: &mut Vec<MarkWork>) {
+    fn mark_root(&mut self, root: GcRoot, worklist: &mut Vec<MarkWork>) -> bool {
+        if self.gc_stress {
+            assert!(
+                self.is_root_live(root),
+                "GC stress caught dangling root during mark phase: {root:?}"
+            );
+        }
         match root {
             GcRoot::Object(r) => {
                 if self.objects.mark(r) {
                     worklist.push(MarkWork::Object(r));
+                    true
+                } else {
+                    false
                 }
             }
             GcRoot::Env(r) => {
                 if self.envs.mark(r) {
                     worklist.push(MarkWork::Env(r));
+                    true
+                } else {
+                    false
                 }
             }
-            GcRoot::String(r) => {
-                self.strings.mark(r);
-            }
-            GcRoot::BigInt(r) => {
-                self.bigints.mark(r);
-            }
+            GcRoot::String(r) => self.strings.mark(r),
+            GcRoot::BigInt(r) => self.bigints.mark(r),
             GcRoot::Accessor(r) => {
                 if self.accessors.mark(r) {
                     let (getter, setter) = *self.accessors.get(r);
@@ -351,6 +377,9 @@ impl Heap {
                     if let Some(c) = setter.as_gc_root() {
                         self.mark_root(c, worklist);
                     }
+                    true
+                } else {
+                    false
                 }
             }
         }
@@ -454,8 +483,14 @@ impl Heap {
             if newly_marked.is_empty() {
                 break;
             }
+            let mut any_marked = false;
             for vr in newly_marked {
-                self.mark_root(vr, &mut worklist);
+                if self.mark_root(vr, &mut worklist) {
+                    any_marked = true;
+                }
+            }
+            if !any_marked {
+                break;
             }
         }
 

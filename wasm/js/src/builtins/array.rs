@@ -2102,13 +2102,13 @@ mod tests {
         // 1,024 elements in reverse key order with 16 groups of 64 equal keys
         // plus trailing/interleaved `undefined` entries.
         let n = 1024usize;
-        let snap_val = rt.alloc_array(Vec::with_capacity(n + 4));
-        let snap_ref = snap_val.as_object_ref().unwrap();
         let k_sym = rt.interner.intern("k");
         let id_sym = rt.interner.intern("id");
         rt.with_shadow_scope(|rt| -> JsResult<()> {
-            rt.root_push(snap_val)?;
             rt.root_push(cmp_fn)?;
+            let snap_val = rt.alloc_array(Vec::with_capacity(n + 4));
+            let snap_ref = snap_val.as_object_ref().unwrap();
+            rt.root_push(snap_val)?;
             for i in 0..n {
                 if i == 17 || i == 500 {
                     push_array_elem(rt, snap_ref, JsValue::UNDEFINED);

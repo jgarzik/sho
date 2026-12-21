@@ -386,8 +386,10 @@ mod tests {
                 .insert(7, (HashMap::new(), Vec::new()));
         });
         let proto = rt.intrinsics.object_proto;
+        let mut rt = rt.shadow_scope();
         let host_ref = rt.alloc_host_object(class_id, 7, Some(proto));
         let host_val = JsValue::from_object(host_ref);
+        rt.root(host_val).unwrap();
         assert_eq!(
             rt.host_object_data(host_ref),
             Some(HostObjectData {
@@ -464,6 +466,7 @@ mod tests {
         let fn_id = rt.register_host_fn(host_add_fn);
         let fn_ref = rt.alloc_host_fn("hostAdd", fn_id, 2, true);
         let fn_val = JsValue::from_object(fn_ref);
+        rt.root(fn_val).unwrap();
         assert!(rt.is_callable(fn_val));
         assert!(rt.is_constructor(fn_val));
         let sum = rt
@@ -488,22 +491,26 @@ mod tests {
 
         // 3. Cross-graph GC liveness + cycle collection + finalization
         // Create a cycle: host_obj(payload=100) -> (via host trace) js_listener -> (via property) host_obj(100)
-        let cyc_host = rt.alloc_host_object(class_id, 100, Some(proto));
-        let js_listener = rt.alloc_ordinary_object();
-        let js_listener_ref = js_listener.as_object_ref().unwrap();
-        let sym_target = rt.interner.intern("target");
-        rt.define_own_data_property(
-            js_listener_ref,
-            sym_target,
-            JsValue::from_object(cyc_host),
-            PropertyAttrs::DATA_DEFAULT,
-        );
-        HOST_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.objects.insert(100, (HashMap::new(), vec![js_listener]));
-            // Pin externally via on_gc_trace
-            st.external_roots.push(cyc_host);
-        });
+        let (cyc_host, js_listener_ref) = {
+            let mut rt = rt.inhibit_gc();
+            let cyc_host = rt.alloc_host_object(class_id, 100, Some(proto));
+            let js_listener = rt.alloc_ordinary_object();
+            let js_listener_ref = js_listener.as_object_ref().unwrap();
+            let sym_target = rt.interner.intern("target");
+            rt.define_own_data_property(
+                js_listener_ref,
+                sym_target,
+                JsValue::from_object(cyc_host),
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            HOST_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.objects.insert(100, (HashMap::new(), vec![js_listener]));
+                // Pin externally via on_gc_trace
+                st.external_roots.push(cyc_host);
+            });
+            (cyc_host, js_listener_ref)
+        };
 
         // While externally pinned, both cyc_host and js_listener survive GC
         rt.gc_collect();

@@ -167,10 +167,13 @@ mod compiler_tests {
     fn gc_sweep_reclaims_regexp_handles_in_shomado_regexp() {
         let mut rt = Runtime::new();
         let before = rt.heap.regexp.live_count();
-        for _ in 0..32 {
-            let _ = rt.alloc_regexp("(?<x>a+b)", "gi", None).unwrap();
+        {
+            let mut rt = rt.inhibit_gc();
+            for _ in 0..32 {
+                let _ = rt.alloc_regexp("(?<x>a+b)", "gi", None).unwrap();
+            }
+            assert_eq!(rt.heap.regexp.live_count(), before + 32);
         }
-        assert_eq!(rt.heap.regexp.live_count(), before + 32);
         rt.gc_collect();
         assert_eq!(rt.heap.regexp.live_count(), before);
     }
@@ -182,15 +185,18 @@ mod compiler_tests {
         assert_eq!(rt_a.heap.regexp.live_count(), 0);
         assert_eq!(rt_b.heap.regexp.live_count(), 0);
 
-        for _ in 0..8 {
-            let _ = rt_a.alloc_regexp("foo+", "g", None).unwrap();
-        }
-        assert_eq!(rt_a.heap.regexp.live_count(), 8);
-        assert_eq!(rt_b.heap.regexp.live_count(), 0);
+        {
+            let mut rt_a = rt_a.inhibit_gc();
+            for _ in 0..8 {
+                let _ = rt_a.alloc_regexp("foo+", "g", None).unwrap();
+            }
+            assert_eq!(rt_a.heap.regexp.live_count(), 8);
+            assert_eq!(rt_b.heap.regexp.live_count(), 0);
 
-        let _ = rt_b.alloc_regexp("bar+", "i", None).unwrap();
-        assert_eq!(rt_a.heap.regexp.live_count(), 8);
-        assert_eq!(rt_b.heap.regexp.live_count(), 1);
+            let _ = rt_b.alloc_regexp("bar+", "i", None).unwrap();
+            assert_eq!(rt_a.heap.regexp.live_count(), 8);
+            assert_eq!(rt_b.heap.regexp.live_count(), 1);
+        }
 
         rt_a.gc_collect();
         assert_eq!(rt_a.heap.regexp.live_count(), 0);

@@ -17,6 +17,7 @@ sho-http = { path = "../http" }
 
 [features]
 precompile = []
+gc-stress = []
 
 [[bin]]
 name = "precompile_node_bundles"

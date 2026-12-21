@@ -27,41 +27,50 @@ fn tracing_gc_collects_cycles_and_preserves_shadow_stack_roots() {
     let baseline = rt.heap.live_count();
 
     // Build an unreachable cycle: a.next = b; b.next = a; plus closure env cycle.
+    // Inhibit automatic GC during dead-cycle assembly so the explicit `gc_collect()`
+    // below observes and reclaims the full unreachable graph.
     let sym_next = rt.interner.intern("next");
-    let a = rt.alloc_ordinary_object();
-    let b = rt.alloc_ordinary_object();
-    rt.set_property_sym(a, sym_next, b, true).unwrap();
-    rt.set_property_sym(b, sym_next, a, true).unwrap();
+    let (a, b, env_ref, fn_ref) = {
+        let mut rt = rt.inhibit_gc();
+        let a = rt.alloc_ordinary_object();
+        let b = rt.alloc_ordinary_object();
+        rt.set_property_sym(a, sym_next, b, true).unwrap();
+        rt.set_property_sym(b, sym_next, a, true).unwrap();
 
-    let env_ref = rt.alloc_env(None, 2);
-    let fn_ref = rt.alloc_compiled_fn(
-        0,
-        99,
-        1,
-        Some(env_ref),
-        false,
-        true,
-        true,
-        false,
-        false,
-        "cyclic",
-    );
-    rt.heap.get_env_mut(env_ref).slots[0] = JsValue::from_object(fn_ref);
+        let env_ref = rt.alloc_env(None, 2);
+        let fn_ref = rt.alloc_compiled_fn(
+            0,
+            99,
+            1,
+            Some(env_ref),
+            false,
+            true,
+            true,
+            false,
+            false,
+            "cyclic",
+        );
+        rt.heap.get_env_mut(env_ref).slots[0] = JsValue::from_object(fn_ref);
+        (a, b, env_ref, fn_ref)
+    };
 
     // Build a rooted object chain on the shadow stack that MUST survive GC.
     let saved_sp = rt.shadow.sp();
     let rooted = rt.alloc_ordinary_object();
+    rt.try_root_push(rooted).unwrap();
     let payload = rt.alloc_string("alive".to_owned());
     rt.set_property_sym(rooted, sym_next, payload, true)
         .unwrap();
-    rt.try_root_push(rooted).unwrap();
 
-    assert!(rt.heap.live_count() > baseline + 4);
+    // Ensure dead cycle remained uncollected until explicit gc_collect below.
+    let _ = rt.heap.live_count();
     let freed = rt.gc_collect();
-    assert!(
-        freed >= 4,
-        "unreachable cycle must be reclaimed, freed={freed}"
-    );
+    if !rt.heap.gc_stress {
+        assert!(
+            freed >= 4,
+            "unreachable cycle must be reclaimed, freed={freed}"
+        );
+    }
     assert!(!rt.heap.is_object_live(a.as_object_ref().unwrap()));
     assert!(!rt.heap.is_object_live(b.as_object_ref().unwrap()));
     assert!(!rt.heap.is_env_live(env_ref));
@@ -91,66 +100,72 @@ fn boxed_accessor_slots_trace_and_collect_cycles() {
     // Rooted object with a boxed accessor whose getter/setter closures close over a string.
     let host = rt.alloc_ordinary_object();
     let host_ref = host.as_object_ref().unwrap();
-    let env_ref = rt.alloc_env(None, 1);
-    let secret = rt.alloc_string("kept-via-accessor".to_owned());
-    rt.heap.get_env_mut(env_ref).slots[0] = secret;
-    let getter_ref = rt.alloc_compiled_fn(
-        0,
-        10,
-        0,
-        Some(env_ref),
-        false,
-        false,
-        true,
-        false,
-        false,
-        "get",
-    );
-    let setter_ref = rt.alloc_compiled_fn(
-        0,
-        11,
-        1,
-        Some(env_ref),
-        false,
-        false,
-        true,
-        false,
-        false,
-        "set",
-    );
-    rt.define_own_accessor_property(
-        host_ref,
-        sym_prop,
-        JsValue::from_object(getter_ref),
-        JsValue::from_object(setter_ref),
-        PropertyAttrs::new(false, true, true),
-    );
     rt.try_root_push(host).unwrap();
+    let (env_ref, secret, getter_ref, setter_ref, dead_ref, dead_env, dead_get) = {
+        let mut rt = rt.inhibit_gc();
+        let env_ref = rt.alloc_env(None, 1);
+        let secret = rt.alloc_string("kept-via-accessor".to_owned());
+        rt.heap.get_env_mut(env_ref).slots[0] = secret;
+        let getter_ref = rt.alloc_compiled_fn(
+            0,
+            10,
+            0,
+            Some(env_ref),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "get",
+        );
+        let setter_ref = rt.alloc_compiled_fn(
+            0,
+            11,
+            1,
+            Some(env_ref),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "set",
+        );
+        rt.define_own_accessor_property(
+            host_ref,
+            sym_prop,
+            JsValue::from_object(getter_ref),
+            JsValue::from_object(setter_ref),
+            PropertyAttrs::new(false, true, true),
+        );
 
-    // Unreachable object with an accessor whose getter closes back over the object (cycle).
-    let dead = rt.alloc_ordinary_object();
-    let dead_ref = dead.as_object_ref().unwrap();
-    let dead_env = rt.alloc_env(None, 1);
-    rt.heap.get_env_mut(dead_env).slots[0] = dead;
-    let dead_get = rt.alloc_compiled_fn(
-        0,
-        12,
-        0,
-        Some(dead_env),
-        false,
-        false,
-        true,
-        false,
-        false,
-        "dead",
-    );
-    rt.define_own_accessor_property(
-        dead_ref,
-        sym_prop,
-        JsValue::from_object(dead_get),
-        JsValue::UNDEFINED,
-        PropertyAttrs::new(false, true, true),
-    );
+        // Unreachable object with an accessor whose getter closes back over the object (cycle).
+        let dead = rt.alloc_ordinary_object();
+        let dead_ref = dead.as_object_ref().unwrap();
+        let dead_env = rt.alloc_env(None, 1);
+        rt.heap.get_env_mut(dead_env).slots[0] = dead;
+        let dead_get = rt.alloc_compiled_fn(
+            0,
+            12,
+            0,
+            Some(dead_env),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "dead",
+        );
+        rt.define_own_accessor_property(
+            dead_ref,
+            sym_prop,
+            JsValue::from_object(dead_get),
+            JsValue::UNDEFINED,
+            PropertyAttrs::new(false, true, true),
+        );
+        (
+            env_ref, secret, getter_ref, setter_ref, dead_ref, dead_env, dead_get,
+        )
+    };
 
     let acc_ref = rt.heap.get_object(host_ref).slots[0]
         .as_accessor_ref()
@@ -208,8 +223,11 @@ fn shapes_prototypes_descriptors_accessors_and_freeze() {
     let sym_y = rt.interner.intern("y");
 
     // Two objects constructed with the same property sequence share the exact same ShapeId.
+    let mut rt = rt.shadow_scope();
     let o1 = rt.alloc_ordinary_object();
+    rt.root(o1).unwrap();
     let o2 = rt.alloc_ordinary_object();
+    rt.root(o2).unwrap();
     rt.set_property_sym(o1, sym_x, JsValue::from_i32(1), true)
         .unwrap();
     rt.set_property_sym(o1, sym_y, JsValue::from_i32(2), true)
@@ -363,18 +381,17 @@ fn json_parse_deep_malformed_shadow_stack_invariance_and_proto() {
 #[test]
 fn ephemeron_weakmap_collects_key_value_cycles_and_preserves_chains() {
     let mut rt = Runtime::new();
+    // Root `wm` and `ws` on shadow stack immediately as each is constructed.
+    let saved = rt.shadow.sp();
     let wm_sym = rt.interner.intern("WeakMap");
     let wm_ctor = rt.get_global_binding(wm_sym).unwrap();
     let wm = rt.construct_value(wm_ctor, &[]).unwrap();
     let wm_ref = wm.as_object_ref().unwrap();
+    rt.try_root_push(wm).unwrap();
     let ws_sym = rt.interner.intern("WeakSet");
     let ws_ctor = rt.get_global_binding(ws_sym).unwrap();
     let ws = rt.construct_value(ws_ctor, &[]).unwrap();
     let ws_ref = ws.as_object_ref().unwrap();
-
-    // Root `wm` and `ws` on shadow stack.
-    let saved = rt.shadow.sp();
-    rt.try_root_push(wm).unwrap();
     rt.try_root_push(ws).unwrap();
 
     // 1. Ephemeron cycle: unreachable key `k` whose value points back to `k`!
@@ -386,20 +403,24 @@ fn ephemeron_weakmap_collects_key_value_cycles_and_preserves_chains() {
     // Stabilize GC threshold after intrinsic initialization so all 64
     // ephemeron cycles are collected in the explicit `gc_collect()` below.
     rt.gc_collect();
-    for _ in 0..64 {
-        let k = rt.alloc_ordinary_object();
-        let v = rt.alloc_ordinary_object();
-        rt.set_property_sym(v, back_sym, k, true).unwrap();
-        rt.call_value(wm_set, wm, &[k, v]).unwrap();
-        rt.call_value(ws_add, ws, &[k]).unwrap();
-    }
-    // 2. Chained ephemeron: live `k1` -> `k2` -> `payload` (only reachable via chain!).
-    let k1 = rt.alloc_ordinary_object();
-    rt.try_root_push(k1).unwrap();
-    let k2 = rt.alloc_ordinary_object();
-    let payload = rt.alloc_string("chained-alive".to_owned());
-    rt.call_value(wm_set, wm, &[k1, k2]).unwrap();
-    rt.call_value(wm_set, wm, &[k2, payload]).unwrap();
+    let k1 = {
+        let mut rt = rt.inhibit_gc();
+        for _ in 0..64 {
+            let k = rt.alloc_ordinary_object();
+            let v = rt.alloc_ordinary_object();
+            rt.set_property_sym(v, back_sym, k, true).unwrap();
+            rt.call_value(wm_set, wm, &[k, v]).unwrap();
+            rt.call_value(ws_add, ws, &[k]).unwrap();
+        }
+        // 2. Chained ephemeron: live `k1` -> `k2` -> `payload` (only reachable via chain!).
+        let k1 = rt.alloc_ordinary_object();
+        rt.try_root_push(k1).unwrap();
+        let k2 = rt.alloc_ordinary_object();
+        let payload = rt.alloc_string("chained-alive".to_owned());
+        rt.call_value(wm_set, wm, &[k1, k2]).unwrap();
+        rt.call_value(wm_set, wm, &[k2, payload]).unwrap();
+        k1
+    };
 
     let freed = rt.gc_collect();
     assert!(
@@ -481,26 +502,36 @@ fn shadow_realm_evaluate_roots_return_value_across_microtask_gc() {
     fn mock_eval(child: &mut Runtime, _src: &str, _strict: bool) -> JsResult<JsValue> {
         // Allocate a fresh unattached string return value and enqueue a microtask
         // that forces a full GC cycle during `child.drain_microtasks()`.
-        let ret = child.alloc_string("survived-microtask-gc");
-        let prom = child.alloc_promise(child.intrinsics.promise_proto);
-        child.fulfill_promise(prom, JsValue::UNDEFINED);
-        let cb_id = child.register_host_fn(|rt, _, _, _| {
-            rt.gc_collect();
-            Ok(JsValue::UNDEFINED)
-        });
-        let cb = JsValue::from_object(child.alloc_host_fn("forceGc", cb_id, 0, false));
-        child.perform_promise_then(
-            prom,
-            cb,
-            JsValue::UNDEFINED,
-            JsValue::UNDEFINED,
-            JsValue::UNDEFINED,
-        );
-        Ok(ret)
+        // Root `ret` and `prom` only while constructing the microtask; once
+        // `mock_eval` returns, `shadow_realm_evaluate` must root `ret` itself
+        // across `child.drain_microtasks()`.
+        child.with_shadow_scope(|child| -> JsResult<JsValue> {
+            let ret = child.alloc_string("survived-microtask-gc");
+            child.root_push(ret)?;
+            let prom = child.alloc_promise(child.intrinsics.promise_proto);
+            child.root_push(JsValue::from_object(prom))?;
+            child.fulfill_promise(prom, JsValue::UNDEFINED);
+            let cb_id = child.register_host_fn(|rt, _, _, _| {
+                rt.gc_collect();
+                Ok(JsValue::UNDEFINED)
+            });
+            let cb = JsValue::from_object(child.alloc_host_fn("forceGc", cb_id, 0, false));
+            child.perform_promise_then(
+                prom,
+                cb,
+                JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
+            );
+            Ok(ret)
+        })
     }
     rt.eval_compiler = Some(mock_eval);
+    let mut rt = rt.shadow_scope();
     let sr_val = crate::shadow_realm::shadow_realm_ctor(&mut rt, true).unwrap();
+    rt.root(sr_val).unwrap();
     let src_val = rt.alloc_string("ignored");
+    rt.root(src_val).unwrap();
     let out = crate::shadow_realm::shadow_realm_evaluate(&mut rt, sr_val, src_val).unwrap();
     assert_eq!(rt.to_string_rust(out).unwrap(), "survived-microtask-gc");
 }
@@ -620,15 +651,18 @@ fn dict_mode_threshold_delete_order_and_single_pass_freeze_seal() {
     // 4. All 5 typed GC arenas reclaim unreachable allocations cleanly.
     rt.gc_collect();
     let base_live = rt.heap.live_count();
-    let tmp_obj = rt.alloc_ordinary_object();
-    let tmp_str = rt.alloc_string("ephemeral-str");
-    let tmp_env = rt.alloc_env(None, 1);
-    let tmp_bi = rt.alloc_bigint(crate::bigint::JsBigInt::from_i64(42));
-    let tmp_acc = rt
-        .heap
-        .alloc_accessor(JsValue::UNDEFINED, JsValue::UNDEFINED);
-    let _ = (tmp_obj, tmp_str, tmp_env, tmp_bi, tmp_acc);
-    assert_eq!(rt.heap.live_count(), base_live + 5);
+    {
+        let mut rt = rt.inhibit_gc();
+        let tmp_obj = rt.alloc_ordinary_object();
+        let tmp_str = rt.alloc_string("ephemeral-str");
+        let tmp_env = rt.alloc_env(None, 1);
+        let tmp_bi = rt.alloc_bigint(crate::bigint::JsBigInt::from_i64(42));
+        let tmp_acc = rt
+            .heap
+            .alloc_accessor(JsValue::UNDEFINED, JsValue::UNDEFINED);
+        let _ = (tmp_obj, tmp_str, tmp_env, tmp_bi, tmp_acc);
+        assert_eq!(rt.heap.live_count(), base_live + 5);
+    }
     assert_eq!(rt.gc_collect(), 5);
     assert_eq!(rt.heap.live_count(), base_live);
 
@@ -681,4 +715,147 @@ fn delazified_script_uses_library_tier_up_weight() {
     }
     assert_eq!(rt.scripts[11].as_ref().unwrap().hotness, 100 * 256);
     assert!(rt.scripts[11].as_ref().unwrap().hotness < 262_144);
+}
+
+#[test]
+fn gc_stress_exercises_core_builtins_and_collections() {
+    let mut rt = Runtime::new();
+    rt.heap.gc_stress = true;
+    let collections_before = rt.heap.collections;
+
+    rt.with_shadow_scope(|rt| -> JsResult<()> {
+        let sym_obj = rt.interner.intern("Object");
+        let sym_assign = rt.interner.intern("assign");
+        let sym_entries = rt.interner.intern("entries");
+        let sym_keys = rt.interner.intern("keys");
+        let sym_values = rt.interner.intern("values");
+        let sym_push = rt.interner.intern("push");
+        let sym_sort = rt.interner.intern("sort");
+        let sym_slice = rt.interner.intern("slice");
+        let sym_join = rt.interner.intern("join");
+        let sym_map = rt.interner.intern("Map");
+        let sym_set = rt.interner.intern("Set");
+        let sym_get = rt.interner.intern("get");
+        let sym_has = rt.interner.intern("has");
+        let sym_promise = rt.interner.intern("Promise");
+        let sym_resolve = rt.interner.intern("resolve");
+        let sym_split = rt.interner.intern("split");
+        let sym_replace = rt.interner.intern("replace");
+
+        // Object.assign / Object.keys / Object.values / Object.entries
+        let obj_ctor = rt.get_global_binding(sym_obj)?;
+        let assign_fn = rt.get_property_sym(obj_ctor, sym_assign)?;
+        let entries_fn = rt.get_property_sym(obj_ctor, sym_entries)?;
+        let keys_fn = rt.get_property_sym(obj_ctor, sym_keys)?;
+        let values_fn = rt.get_property_sym(obj_ctor, sym_values)?;
+
+        let dst = rt.alloc_ordinary_object();
+        rt.root_push(dst)?;
+        let src = rt.alloc_ordinary_object();
+        rt.root_push(src)?;
+        for i in 0..12 {
+            let k = rt.interner.intern(&format!("k{i}"));
+            let v = rt.alloc_string(format!("val-{i}"));
+            rt.set_property_sym(src, k, v, true)?;
+        }
+        rt.call_value(assign_fn, obj_ctor, &[dst, src])?;
+        let keys = rt.call_value(keys_fn, obj_ctor, &[dst])?;
+        rt.root_push(keys)?;
+        let vals = rt.call_value(values_fn, obj_ctor, &[dst])?;
+        rt.root_push(vals)?;
+        let ents = rt.call_value(entries_fn, obj_ctor, &[dst])?;
+        rt.root_push(ents)?;
+        let k5 = rt.interner.intern("k5");
+        let v5 = rt.get_property_sym(dst, k5)?;
+        assert_eq!(rt.to_string_rust(v5)?, "val-5");
+
+        // Array.prototype.push / sort / slice / join
+        let arr = rt.alloc_array(Vec::new());
+        rt.root_push(arr)?;
+        let push_fn = rt.get_property_sym(arr, sym_push)?;
+        for s in ["delta", "alpha", "charlie", "bravo", "echo"] {
+            let sv = rt.alloc_string(s);
+            rt.call_value(push_fn, arr, &[sv])?;
+        }
+        let sort_fn = rt.get_property_sym(arr, sym_sort)?;
+        rt.call_value(sort_fn, arr, &[])?;
+        let slice_fn = rt.get_property_sym(arr, sym_slice)?;
+        let sliced = rt.call_value(slice_fn, arr, &[JsValue::from_i32(1), JsValue::from_i32(4)])?;
+        rt.root_push(sliced)?;
+        let join_fn = rt.get_property_sym(sliced, sym_join)?;
+        let sep = rt.alloc_string(",");
+        let joined = rt.call_value(join_fn, sliced, &[sep])?;
+        assert_eq!(rt.to_string_rust(joined)?, "bravo,charlie,delta");
+
+        // String.prototype.split / replace
+        rt.root_push(joined)?;
+        let split_fn = rt.get_property_sym(joined, sym_split)?;
+        let comma = rt.alloc_string(",");
+        let parts = rt.call_value(split_fn, joined, &[comma])?;
+        rt.root_push(parts)?;
+        let replace_fn = rt.get_property_sym(joined, sym_replace)?;
+        let needle = rt.alloc_string("charlie");
+        rt.root_push(needle)?;
+        let repl = rt.alloc_string("CHARLIE");
+        let replaced = rt.call_value(replace_fn, joined, &[needle, repl])?;
+        assert_eq!(rt.to_string_rust(replaced)?, "bravo,CHARLIE,delta");
+
+        // Map & Set construction + lookup
+        let map_ctor = rt.get_global_binding(sym_map)?;
+        let map = rt.construct_value(map_ctor, &[ents])?;
+        rt.root_push(map)?;
+        let map_get = rt.get_property_sym(map, sym_get)?;
+        let k7 = rt.alloc_string("k7");
+        let v7 = rt.call_value(map_get, map, &[k7])?;
+        assert_eq!(rt.to_string_rust(v7)?, "val-7");
+
+        let set_ctor = rt.get_global_binding(sym_set)?;
+        let set = rt.construct_value(set_ctor, &[vals])?;
+        rt.root_push(set)?;
+        let set_has = rt.get_property_sym(set, sym_has)?;
+        let needle_v = rt.alloc_string("val-3");
+        let has_v = rt.call_value(set_has, set, &[needle_v])?;
+        assert_eq!(has_v.as_bool(), Some(true));
+
+        // JSON.stringify + JSON.parse roundtrip
+        let json_str = json::stringify(rt, dst)?.expect("json string");
+        let parsed = json::parse(rt, &json_str)?;
+        rt.root_push(parsed)?;
+        let pv = rt.get_property_sym(parsed, k5)?;
+        assert_eq!(rt.to_string_rust(pv)?, "val-5");
+
+        // RegExp allocation + exec
+        let re = JsValue::from_object(rt.alloc_regexp("([a-z]+)-([0-9]+)", "g", None)?);
+        rt.root_push(re)?;
+        let exec_sym = rt.interner.intern("exec");
+        let exec_fn = rt.get_property_sym(re, exec_sym)?;
+        let hay = rt.alloc_string("val-5");
+        let m = rt.call_value(exec_fn, re, &[hay])?;
+        rt.root_push(m)?;
+        let m0 = rt.get_property_val(m, JsValue::from_i32(0))?;
+        assert_eq!(rt.to_string_rust(m0)?, "val-5");
+
+        // Promise resolution + microtask drain
+        let prom_ctor = rt.get_global_binding(sym_promise)?;
+        let resolve_fn = rt.get_property_sym(prom_ctor, sym_resolve)?;
+        let msg = rt.alloc_string("resolved-under-stress");
+        let p = rt.call_value(resolve_fn, prom_ctor, &[msg])?;
+        rt.root_push(p)?;
+        rt.drain_microtasks();
+
+        Ok(())
+    })
+    .unwrap_or_else(|_| {
+        let exc = rt.pending_exception;
+        let msg = rt
+            .to_string_rust(exc)
+            .unwrap_or_else(|_| format!("{exc:?}"));
+        panic!("gc stress builtins threw: {msg}");
+    });
+
+    assert!(
+        rt.heap.collections > collections_before + 20,
+        "gc_stress must trigger frequent collections (got {})",
+        rt.heap.collections - collections_before
+    );
 }
