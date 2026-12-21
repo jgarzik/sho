@@ -14,11 +14,8 @@ use crate::binary;
 /// Component Model binary preamble: `\0asm`, version `0x000d` (13), layer `0x0001` (1).
 pub const COMPONENT_PREAMBLE: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
 
-/// Magic prefix for the compact validated execution plan passed to `shomado-wasi`.
-pub const PLAN_MAGIC: [u8; 4] = *b"SHCP";
-/// Plan binary format version (`SHCP` v3: adds Component Model Async types,
-/// `async`/`callback` canonical options, and async canonical builtins).
-pub const PLAN_VERSION: u32 = 3;
+/// Magic prefix and version for the compact validated execution plan passed to `shomado-wasi`.
+pub use sho_abi::shcp::{PLAN_MAGIC, PLAN_VERSION};
 
 /// Returns `true` when `bytes` begins with the WebAssembly Component Model preamble.
 #[inline]
@@ -1959,7 +1956,8 @@ impl Component {
     }
 
     fn encode_plan_body(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), ComponentError> {
-        if depth > 32 {
+        use sho_abi::shcp::*;
+        if depth > MAX_PLAN_NESTING_DEPTH {
             return Err(ComponentError::LimitExceeded("component nesting depth"));
         }
 
@@ -1994,14 +1992,14 @@ impl Component {
         for item in &self.items {
             match *item {
                 ComponentItem::CoreModule(idx) => {
-                    out.push(1);
+                    out.push(ITEM_CORE_MODULE);
                     push_u32(out, idx);
                 }
                 ComponentItem::CoreInstance(idx) => {
-                    out.push(2);
+                    out.push(ITEM_CORE_INSTANCE);
                     match &self.core_instances[idx as usize] {
                         CoreInstance::Instantiate { module_idx, args } => {
-                            out.push(0);
+                            out.push(CORE_INST_INSTANTIATE);
                             push_u32(out, *module_idx);
                             push_u32(out, args.len() as u32);
                             for (name, inst_idx) in args {
@@ -2010,7 +2008,7 @@ impl Component {
                             }
                         }
                         CoreInstance::FromExports(exps) => {
-                            out.push(1);
+                            out.push(CORE_INST_FROM_EXPORTS);
                             push_u32(out, exps.len() as u32);
                             for (name, csort, item_idx) in exps {
                                 push_str(out, name);
@@ -2021,20 +2019,20 @@ impl Component {
                     }
                 }
                 ComponentItem::CoreType(_) => {
-                    out.push(3);
+                    out.push(ITEM_CORE_TYPE);
                 }
                 ComponentItem::NestedComponent(idx) => {
-                    out.push(4);
+                    out.push(ITEM_NESTED_COMPONENT);
                     push_u32(out, idx);
                 }
                 ComponentItem::Instance(idx) => {
-                    out.push(5);
+                    out.push(ITEM_INSTANCE);
                     match &self.instances[idx as usize] {
                         ComponentInstance::Instantiate {
                             component_idx,
                             args,
                         } => {
-                            out.push(0);
+                            out.push(INST_INSTANTIATE);
                             push_u32(out, *component_idx);
                             push_u32(out, args.len() as u32);
                             for (name, sort, item_idx) in args {
@@ -2044,7 +2042,7 @@ impl Component {
                             }
                         }
                         ComponentInstance::FromExports(exps) => {
-                            out.push(1);
+                            out.push(INST_FROM_EXPORTS);
                             push_u32(out, exps.len() as u32);
                             for (name, sort, item_idx) in exps {
                                 push_str(out, name);
@@ -2055,68 +2053,68 @@ impl Component {
                     }
                 }
                 ComponentItem::Alias(idx) => {
-                    out.push(6);
+                    out.push(ITEM_ALIAS);
                     let a = &self.aliases[idx as usize];
                     push_sort(out, a.sort);
                     match &a.target {
                         AliasTarget::Export { instance_idx, name } => {
-                            out.push(0);
+                            out.push(ALIAS_EXPORT);
                             push_u32(out, *instance_idx);
                             push_str(out, name);
                         }
                         AliasTarget::CoreExport { instance_idx, name } => {
-                            out.push(1);
+                            out.push(ALIAS_CORE_EXPORT);
                             push_u32(out, *instance_idx);
                             push_str(out, name);
                         }
                         AliasTarget::Outer { count, index } => {
-                            out.push(2);
+                            out.push(ALIAS_OUTER);
                             push_u32(out, *count);
                             push_u32(out, *index);
                         }
                     }
                 }
                 ComponentItem::Type(idx) => {
-                    out.push(7);
+                    out.push(ITEM_TYPE);
                     encode_component_type(out, &self.types[idx as usize]);
                 }
                 ComponentItem::Canon(idx) => {
-                    out.push(8);
+                    out.push(ITEM_CANON);
                     match &self.canons[idx as usize] {
                         Canon::Lift {
                             core_func_idx,
                             opts,
                             type_idx,
                         } => {
-                            out.push(0);
+                            out.push(CANON_LIFT);
                             push_u32(out, *core_func_idx);
                             push_u32(out, *type_idx);
                             encode_canon_opts(out, opts);
                         }
                         Canon::Lower { func_idx, opts } => {
-                            out.push(1);
+                            out.push(CANON_LOWER);
                             push_u32(out, *func_idx);
                             encode_canon_opts(out, opts);
                         }
                         Canon::ResourceNew { type_idx } => {
-                            out.push(2);
+                            out.push(CANON_RESOURCE_NEW);
                             push_u32(out, *type_idx);
                         }
                         Canon::ResourceDrop { type_idx } => {
-                            out.push(3);
+                            out.push(CANON_RESOURCE_DROP);
                             push_u32(out, *type_idx);
                         }
                         Canon::ResourceRep { type_idx } => {
-                            out.push(4);
+                            out.push(CANON_RESOURCE_REP);
                             push_u32(out, *type_idx);
                         }
-                        Canon::TaskCancel => out.push(5),
+                        Canon::TaskCancel => out.push(CANON_TASK_CANCEL),
                         Canon::SubtaskCancel { async_ } => {
-                            out.push(6);
+                            out.push(CANON_SUBTASK_CANCEL);
                             out.push(u8::from(*async_));
                         }
                         Canon::TaskReturn { result, opts } => {
-                            out.push(7);
+                            out.push(CANON_TASK_RETURN);
                             match result {
                                 None => out.push(0),
                                 Some(vt) => {
@@ -2127,116 +2125,116 @@ impl Component {
                             encode_canon_opts(out, opts);
                         }
                         Canon::ContextGet { ty, slot } => {
-                            out.push(8);
+                            out.push(CANON_CONTEXT_GET);
                             out.push(*ty);
                             push_u32(out, *slot);
                         }
                         Canon::ContextSet { ty, slot } => {
-                            out.push(9);
+                            out.push(CANON_CONTEXT_SET);
                             out.push(*ty);
                             push_u32(out, *slot);
                         }
-                        Canon::ThreadYield => out.push(10),
-                        Canon::SubtaskDrop => out.push(11),
+                        Canon::ThreadYield => out.push(CANON_THREAD_YIELD),
+                        Canon::SubtaskDrop => out.push(CANON_SUBTASK_DROP),
                         Canon::StreamNew { type_idx } => {
-                            out.push(12);
+                            out.push(CANON_STREAM_NEW);
                             push_u32(out, *type_idx);
                         }
                         Canon::StreamRead { type_idx, opts } => {
-                            out.push(13);
+                            out.push(CANON_STREAM_READ);
                             push_u32(out, *type_idx);
                             encode_canon_opts(out, opts);
                         }
                         Canon::StreamWrite { type_idx, opts } => {
-                            out.push(14);
+                            out.push(CANON_STREAM_WRITE);
                             push_u32(out, *type_idx);
                             encode_canon_opts(out, opts);
                         }
                         Canon::StreamCancelRead { type_idx, async_ } => {
-                            out.push(15);
+                            out.push(CANON_STREAM_CANCEL_READ);
                             push_u32(out, *type_idx);
                             out.push(u8::from(*async_));
                         }
                         Canon::StreamCancelWrite { type_idx, async_ } => {
-                            out.push(16);
+                            out.push(CANON_STREAM_CANCEL_WRITE);
                             push_u32(out, *type_idx);
                             out.push(u8::from(*async_));
                         }
                         Canon::StreamDropReadable { type_idx } => {
-                            out.push(17);
+                            out.push(CANON_STREAM_DROP_READABLE);
                             push_u32(out, *type_idx);
                         }
                         Canon::StreamDropWritable { type_idx } => {
-                            out.push(18);
+                            out.push(CANON_STREAM_DROP_WRITABLE);
                             push_u32(out, *type_idx);
                         }
                         Canon::FutureNew { type_idx } => {
-                            out.push(19);
+                            out.push(CANON_FUTURE_NEW);
                             push_u32(out, *type_idx);
                         }
                         Canon::FutureRead { type_idx, opts } => {
-                            out.push(20);
+                            out.push(CANON_FUTURE_READ);
                             push_u32(out, *type_idx);
                             encode_canon_opts(out, opts);
                         }
                         Canon::FutureWrite { type_idx, opts } => {
-                            out.push(21);
+                            out.push(CANON_FUTURE_WRITE);
                             push_u32(out, *type_idx);
                             encode_canon_opts(out, opts);
                         }
                         Canon::FutureCancelRead { type_idx, async_ } => {
-                            out.push(22);
+                            out.push(CANON_FUTURE_CANCEL_READ);
                             push_u32(out, *type_idx);
                             out.push(u8::from(*async_));
                         }
                         Canon::FutureCancelWrite { type_idx, async_ } => {
-                            out.push(23);
+                            out.push(CANON_FUTURE_CANCEL_WRITE);
                             push_u32(out, *type_idx);
                             out.push(u8::from(*async_));
                         }
                         Canon::FutureDropReadable { type_idx } => {
-                            out.push(24);
+                            out.push(CANON_FUTURE_DROP_READABLE);
                             push_u32(out, *type_idx);
                         }
                         Canon::FutureDropWritable { type_idx } => {
-                            out.push(25);
+                            out.push(CANON_FUTURE_DROP_WRITABLE);
                             push_u32(out, *type_idx);
                         }
                         Canon::ErrorContextNew { opts } => {
-                            out.push(26);
+                            out.push(CANON_ERROR_CONTEXT_NEW);
                             encode_canon_opts(out, opts);
                         }
                         Canon::ErrorContextDebugMessage { opts } => {
-                            out.push(27);
+                            out.push(CANON_ERROR_CONTEXT_DEBUG_MESSAGE);
                             encode_canon_opts(out, opts);
                         }
-                        Canon::ErrorContextDrop => out.push(28),
-                        Canon::WaitableSetNew => out.push(29),
+                        Canon::ErrorContextDrop => out.push(CANON_ERROR_CONTEXT_DROP),
+                        Canon::WaitableSetNew => out.push(CANON_WAITABLE_SET_NEW),
                         Canon::WaitableSetWait { memory } => {
-                            out.push(30);
+                            out.push(CANON_WAITABLE_SET_WAIT);
                             push_u32(out, *memory);
                         }
                         Canon::WaitableSetPoll { memory } => {
-                            out.push(31);
+                            out.push(CANON_WAITABLE_SET_POLL);
                             push_u32(out, *memory);
                         }
-                        Canon::WaitableSetDrop => out.push(32),
-                        Canon::WaitableJoin => out.push(33),
-                        Canon::BackpressureInc => out.push(34),
-                        Canon::BackpressureDec => out.push(35),
+                        Canon::WaitableSetDrop => out.push(CANON_WAITABLE_SET_DROP),
+                        Canon::WaitableJoin => out.push(CANON_WAITABLE_JOIN),
+                        Canon::BackpressureInc => out.push(CANON_BACKPRESSURE_INC),
+                        Canon::BackpressureDec => out.push(CANON_BACKPRESSURE_DEC),
                     }
                 }
                 ComponentItem::Start => {
-                    out.push(9);
+                    out.push(ITEM_START);
                 }
                 ComponentItem::Import(idx) => {
-                    out.push(10);
+                    out.push(ITEM_IMPORT);
                     let imp = &self.imports[idx as usize];
                     push_str(out, &imp.name);
                     encode_extern_desc(out, &imp.desc);
                 }
                 ComponentItem::Export(idx) => {
-                    out.push(11);
+                    out.push(ITEM_EXPORT);
                     let exp = &self.exports[idx as usize];
                     push_str(out, &exp.name);
                     push_sort(out, exp.sort);
@@ -2262,94 +2260,98 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
 }
 
 fn push_sort(out: &mut Vec<u8>, s: Sort) {
+    use sho_abi::shcp::*;
     match s {
         Sort::Core(cs) => {
-            out.push(0);
+            out.push(SORT_CORE);
             out.push(cs as u8);
         }
-        Sort::Func => out.push(1),
-        Sort::Value => out.push(2),
-        Sort::Type => out.push(3),
-        Sort::Component => out.push(4),
-        Sort::Instance => out.push(5),
+        Sort::Func => out.push(SORT_FUNC),
+        Sort::Value => out.push(SORT_VALUE),
+        Sort::Type => out.push(SORT_TYPE),
+        Sort::Component => out.push(SORT_COMPONENT),
+        Sort::Instance => out.push(SORT_INSTANCE),
     }
 }
 
 fn push_valtype(out: &mut Vec<u8>, vt: ComponentValType) {
+    use sho_abi::shcp::*;
     match vt {
         ComponentValType::Primitive(p) => {
-            out.push(0);
+            out.push(VALTYPE_PRIM);
             out.push(p as u8);
         }
         ComponentValType::Defined(i) => {
-            out.push(1);
+            out.push(VALTYPE_DEFINED);
             push_u32(out, i);
         }
     }
 }
 
 fn encode_extern_desc(out: &mut Vec<u8>, d: &ExternDesc) {
+    use sho_abi::shcp::*;
     match *d {
         ExternDesc::CoreModule(i) => {
-            out.push(0);
+            out.push(EXT_CORE_MODULE);
             push_u32(out, i);
         }
         ExternDesc::Func(i) => {
-            out.push(1);
+            out.push(EXT_FUNC);
             push_u32(out, i);
         }
         ExternDesc::Value(ValueBound::Eq(i)) => {
-            out.push(2);
-            out.push(0);
+            out.push(EXT_VALUE);
+            out.push(VALUE_BOUND_EQ);
             push_u32(out, i);
         }
         ExternDesc::Value(ValueBound::Type(vt)) => {
-            out.push(2);
-            out.push(1);
+            out.push(EXT_VALUE);
+            out.push(VALUE_BOUND_TYPE);
             push_valtype(out, vt);
         }
         ExternDesc::Type(TypeBound::Eq(i)) => {
-            out.push(3);
-            out.push(0);
+            out.push(EXT_TYPE);
+            out.push(TYPE_BOUND_EQ);
             push_u32(out, i);
         }
         ExternDesc::Type(TypeBound::SubResource) => {
-            out.push(3);
-            out.push(1);
+            out.push(EXT_TYPE);
+            out.push(TYPE_BOUND_SUB_RESOURCE);
         }
         ExternDesc::Component(i) => {
-            out.push(4);
+            out.push(EXT_COMPONENT);
             push_u32(out, i);
         }
         ExternDesc::Instance(i) => {
-            out.push(5);
+            out.push(EXT_INSTANCE);
             push_u32(out, i);
         }
     }
 }
 
 fn encode_canon_opts(out: &mut Vec<u8>, opts: &[CanonOpt]) {
+    use sho_abi::shcp::*;
     push_u32(out, opts.len() as u32);
     for opt in opts {
         match *opt {
-            CanonOpt::Encoding(StringEncoding::Utf8) => out.push(0),
-            CanonOpt::Encoding(StringEncoding::Utf16) => out.push(1),
-            CanonOpt::Encoding(StringEncoding::Latin1Utf16) => out.push(2),
+            CanonOpt::Encoding(StringEncoding::Utf8) => out.push(OPT_UTF8),
+            CanonOpt::Encoding(StringEncoding::Utf16) => out.push(OPT_UTF16),
+            CanonOpt::Encoding(StringEncoding::Latin1Utf16) => out.push(OPT_LATIN1_UTF16),
             CanonOpt::Memory(m) => {
-                out.push(3);
+                out.push(OPT_MEMORY);
                 push_u32(out, m);
             }
             CanonOpt::Realloc(f) => {
-                out.push(4);
+                out.push(OPT_REALLOC);
                 push_u32(out, f);
             }
             CanonOpt::PostReturn(f) => {
-                out.push(5);
+                out.push(OPT_POST_RETURN);
                 push_u32(out, f);
             }
-            CanonOpt::Async => out.push(6),
+            CanonOpt::Async => out.push(OPT_ASYNC),
             CanonOpt::Callback(f) => {
-                out.push(7);
+                out.push(OPT_CALLBACK);
                 push_u32(out, f);
             }
         }
@@ -2357,16 +2359,17 @@ fn encode_canon_opts(out: &mut Vec<u8>, opts: &[CanonOpt]) {
 }
 
 fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
+    use sho_abi::shcp::*;
     match ty {
         ComponentType::Defined(dt) => {
-            out.push(0);
+            out.push(TYPE_DEFINED);
             match dt {
                 DefinedType::Primitive(p) => {
-                    out.push(0);
+                    out.push(DEF_PRIMITIVE);
                     out.push(*p as u8);
                 }
                 DefinedType::Record(fields) => {
-                    out.push(1);
+                    out.push(DEF_RECORD);
                     push_u32(out, fields.len() as u32);
                     for (name, vt) in fields {
                         push_str(out, name);
@@ -2374,7 +2377,7 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
                     }
                 }
                 DefinedType::Variant(cases) => {
-                    out.push(2);
+                    out.push(DEF_VARIANT);
                     push_u32(out, cases.len() as u32);
                     for (name, opt) in cases {
                         push_str(out, name);
@@ -2388,36 +2391,36 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
                     }
                 }
                 DefinedType::List(vt) => {
-                    out.push(3);
+                    out.push(DEF_LIST);
                     push_valtype(out, *vt);
                 }
                 DefinedType::Tuple(vts) => {
-                    out.push(4);
+                    out.push(DEF_TUPLE);
                     push_u32(out, vts.len() as u32);
                     for vt in vts {
                         push_valtype(out, *vt);
                     }
                 }
                 DefinedType::Flags(names) => {
-                    out.push(5);
+                    out.push(DEF_FLAGS);
                     push_u32(out, names.len() as u32);
                     for name in names {
                         push_str(out, name);
                     }
                 }
                 DefinedType::Enum(names) => {
-                    out.push(6);
+                    out.push(DEF_ENUM);
                     push_u32(out, names.len() as u32);
                     for name in names {
                         push_str(out, name);
                     }
                 }
                 DefinedType::Option(vt) => {
-                    out.push(7);
+                    out.push(DEF_OPTION);
                     push_valtype(out, *vt);
                 }
                 DefinedType::Result { ok, err } => {
-                    out.push(8);
+                    out.push(DEF_RESULT);
                     match ok {
                         None => out.push(0),
                         Some(vt) => {
@@ -2434,15 +2437,15 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
                     }
                 }
                 DefinedType::Own(r) => {
-                    out.push(9);
+                    out.push(DEF_OWN);
                     push_u32(out, *r);
                 }
                 DefinedType::Borrow(r) => {
-                    out.push(10);
+                    out.push(DEF_BORROW);
                     push_u32(out, *r);
                 }
                 DefinedType::Future(opt) => {
-                    out.push(11);
+                    out.push(DEF_FUTURE);
                     match opt {
                         None => out.push(0),
                         Some(vt) => {
@@ -2452,7 +2455,7 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
                     }
                 }
                 DefinedType::Stream(opt) => {
-                    out.push(12);
+                    out.push(DEF_STREAM);
                     match opt {
                         None => out.push(0),
                         Some(vt) => {
@@ -2464,7 +2467,7 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
             }
         }
         ComponentType::Func(ft) => {
-            out.push(1);
+            out.push(TYPE_FUNC);
             out.push(u8::from(ft.is_async));
             push_u32(out, ft.params.len() as u32);
             for (name, vt) in &ft.params {
@@ -2480,7 +2483,7 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
             }
         }
         ComponentType::Resource { rep, dtor } => {
-            out.push(2);
+            out.push(TYPE_RESOURCE);
             out.push(*rep);
             match dtor {
                 None => out.push(0),
@@ -2491,38 +2494,38 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
             }
         }
         ComponentType::Instance(decls) => {
-            out.push(3);
+            out.push(TYPE_INSTANCE);
             push_u32(out, decls.len() as u32);
             for decl in decls {
                 match decl {
-                    InstanceDecl::CoreType(_) => out.push(0),
+                    InstanceDecl::CoreType(_) => out.push(DECL_CORE_TYPE),
                     InstanceDecl::Type(ct) => {
-                        out.push(1);
+                        out.push(DECL_TYPE);
                         encode_component_type(out, ct);
                     }
                     InstanceDecl::Alias(a) => {
-                        out.push(2);
+                        out.push(DECL_ALIAS);
                         push_sort(out, a.sort);
                         match &a.target {
                             AliasTarget::Export { instance_idx, name } => {
-                                out.push(0);
+                                out.push(ALIAS_EXPORT);
                                 push_u32(out, *instance_idx);
                                 push_str(out, name);
                             }
                             AliasTarget::CoreExport { instance_idx, name } => {
-                                out.push(1);
+                                out.push(ALIAS_CORE_EXPORT);
                                 push_u32(out, *instance_idx);
                                 push_str(out, name);
                             }
                             AliasTarget::Outer { count, index } => {
-                                out.push(2);
+                                out.push(ALIAS_OUTER);
                                 push_u32(out, *count);
                                 push_u32(out, *index);
                             }
                         }
                     }
                     InstanceDecl::Export { name, desc } => {
-                        out.push(3);
+                        out.push(DECL_EXPORT);
                         push_str(out, name);
                         encode_extern_desc(out, desc);
                     }
@@ -2530,7 +2533,7 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
             }
         }
         ComponentType::Component(_) => {
-            out.push(4);
+            out.push(TYPE_COMPONENT);
         }
     }
 }

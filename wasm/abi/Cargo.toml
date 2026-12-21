@@ -1,0 +1,10 @@
+[package]
+name = "sho-abi"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency no_std wire contracts shared across shoken, shojs, and shomado"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["rlib"]

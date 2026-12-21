@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "sho-abi"
+version = "0.1.0"
+
+[[package]]
 name = "shomado-js"
 version = "0.1.0"
 dependencies = [
+ "sho-abi",
  "shomado-regexp",
  "shomado-unicode",
 ]

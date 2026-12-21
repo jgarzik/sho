@@ -21,84 +21,10 @@ pub use wasm_peer::{
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_peer {
-    /// Generational DOM node handle (`(generation << 32) | slot_index`).
-    pub type NodeId = i64;
-
-    /// Error codes matching `shomado_dom::DomError`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(i64)]
-    pub enum DomError {
-        Stale = -1,
-        Hierarchy = -2,
-        Limit = -3,
-        Missing = -4,
-        Invalid = -5,
-    }
-
-    impl DomError {
-        #[inline]
-        pub const fn from_i64(code: i64) -> Self {
-            match code {
-                -1 => Self::Stale,
-                -2 => Self::Hierarchy,
-                -3 => Self::Limit,
-                -4 => Self::Missing,
-                _ => Self::Invalid,
-            }
-        }
-    }
+    pub use sho_abi::dom::{DomError, GetKey, Namespace, NodeId, NodeKind, ReadKey, state_bits};
 
     /// Result type for peer DOM operations.
     pub type PeerResult<T> = std::result::Result<T, DomError>;
-
-    /// DOM node kind discriminants matching `shomado_dom::peer::NodeKind`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(i32)]
-    pub enum NodeKind {
-        Element = 1,
-        Text = 3,
-        Document = 9,
-        ShadowRoot = 12,
-    }
-
-    /// Element namespace discriminants matching `shomado_dom::peer::Namespace`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(i32)]
-    pub enum Namespace {
-        Html = 1,
-    }
-
-    /// Scalar property keys matching `shomado_dom::peer::GetKey`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(i32)]
-    pub enum GetKey {
-        Kind = 0,
-        Namespace = 1,
-        Parent = 2,
-        FirstChild = 3,
-        PrevSibling = 5,
-        NextSibling = 6,
-        State = 10,
-        Host = 11,
-        AssignedSlot = 13,
-    }
-
-    /// Text/serialization read keys matching `shomado_dom::peer::ReadKey`.
-    pub struct ReadKey;
-
-    impl ReadKey {
-        pub const NAME: i32 = 0;
-        pub const DATA: i32 = 1;
-        pub const ATTR_VALUE: i32 = 2;
-    }
-
-    /// Element pseudo-class state bitflags matching `shomado_dom::peer::state_bits`.
-    pub mod state_bits {
-        pub const HOVER: u32 = 1 << 0;
-        pub const FOCUS: u32 = 1 << 1;
-        pub const CHECKED: u32 = 1 << 2;
-        pub const DEFINED: u32 = 1 << 3;
-    }
 
     /// Immutable DOM query trait used by CSS selector matching and style computation.
     pub trait DomRead {

@@ -21,90 +21,10 @@ pub use wasm_peer::{
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_peer {
-    /// Generational DOM node handle (`(generation << 32) | slot_index`).
-    pub type NodeId = i64;
-
-    /// Error codes matching `shomado_dom::DomError`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(i64)]
-    pub enum DomError {
-        Stale = -1,
-        Hierarchy = -2,
-        Limit = -3,
-        Missing = -4,
-        Invalid = -5,
-    }
-
-    impl DomError {
-        #[inline]
-        pub const fn from_i64(code: i64) -> Self {
-            match code {
-                -1 => Self::Stale,
-                -2 => Self::Hierarchy,
-                -3 => Self::Limit,
-                -4 => Self::Missing,
-                _ => Self::Invalid,
-            }
-        }
-    }
+    pub use sho_abi::dom::{AttachMode, DomError, GetKey, Namespace, NodeId, NodeKind, ReadKey};
 
     /// Result type for peer DOM operations.
     pub type PeerResult<T> = std::result::Result<T, DomError>;
-
-    /// DOM node kind discriminants matching `shomado_dom::peer::NodeKind`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(i32)]
-    pub enum NodeKind {
-        Element = 1,
-        Text = 3,
-        ProcessingInstruction = 7,
-        Comment = 8,
-        Document = 9,
-        DocumentType = 10,
-        DocumentFragment = 11,
-    }
-
-    /// Element namespace discriminants matching `shomado_dom::peer::Namespace`.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    #[repr(i32)]
-    pub enum Namespace {
-        #[default]
-        None = 0,
-        Html = 1,
-        Svg = 2,
-        MathMl = 3,
-    }
-
-    /// Attachment modes matching `shomado_dom::peer::AttachMode`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(i32)]
-    pub enum AttachMode {
-        TemplateContent = 0,
-        OpenShadow = 1,
-        ClosedShadow = 2,
-    }
-
-    /// Scalar property keys matching `shomado_dom::peer::GetKey`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(i32)]
-    pub enum GetKey {
-        Kind = 0,
-        Parent = 2,
-        FirstChild = 3,
-        LastChild = 4,
-        PrevSibling = 5,
-        NextSibling = 6,
-        ShadowRoot = 8,
-        AttrCount = 14,
-    }
-
-    /// Text/serialization read keys matching `shomado_dom::peer::ReadKey`.
-    pub struct ReadKey;
-
-    impl ReadKey {
-        pub const NAME: i32 = 0;
-        pub const ATTR_VALUE: i32 = 2;
-    }
 
     /// Immutable DOM queries needed by the HTML tree builder.
     pub trait DomRead {

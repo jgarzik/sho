@@ -48,7 +48,7 @@ jobs:
           cargo tree --workspace --edges normal,build --locked --prefix none > "$RUNNER_TEMP/deps"
           if grep -E '^(cc|cmake|bindgen|wasmtime|wasmer|wasmi) |^[a-zA-Z0-9_-]+-sys ' "$RUNNER_TEMP/deps"; then exit 1; fi
           cargo tree -p shoken --depth 1 --edges normal,build --locked --prefix none > "$RUNNER_TEMP/shoken-deps"
-          if grep -Ev '^(shoken |libc |cranelift-codegen |cranelift-frontend )' "$RUNNER_TEMP/shoken-deps"; then exit 1; fi
+          if grep -Ev '^(shoken |sho-abi |libc |cranelift-codegen |cranelift-frontend )' "$RUNNER_TEMP/shoken-deps"; then exit 1; fi
       - name: Format checks
         run: |
           cargo fmt --all --check
@@ -57,6 +57,7 @@ jobs:
           done
       - name: Clippy and unit tests for wasm/* modules
         run: |
+          cargo clippy -p sho-abi --locked --target wasm32-unknown-unknown --release -- -D warnings
           for m in dom html css unicode regexp wasi js; do
             cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --all-targets -- -D warnings
             cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --target wasm32-unknown-unknown --release -- -D warnings

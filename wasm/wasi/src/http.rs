@@ -40,10 +40,8 @@ pub const HTTP_ERR_HTTP_REQUEST_URI_INVALID: u8 = 19;
 pub const HTTP_ERR_HTTP_RESPONSE_INCOMPLETE: u8 = 25;
 pub const HTTP_ERR_HTTP_PROTOCOL_ERROR: u8 = 35;
 
-// `shojs` `HostServiceBroker` TLS opcodes over `OP_IPC_CALL`.
-const SVC_TLS_CLIENT_NEW: u16 = 20;
-const SVC_TLS_FEED: u16 = 22;
-const SVC_TLS_CLOSE: u16 = 23;
+// `shojs` `HostServiceBroker` TLS opcodes over `OP_IPC_CALL` from shared `sho-abi`.
+use sho_abi::broker::{SVC_TLS_CLIENT_NEW, SVC_TLS_CLOSE, SVC_TLS_FEED};
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 256;
