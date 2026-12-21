@@ -652,11 +652,10 @@ impl WorkerIoCtx {
                 }
                 // Deliver a terminal RING_ELIMIT CQE so the guest always observes
                 // that the multishot listener terminated instead of hanging silently.
-                rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe {
-                    user_data: entry.user_data,
-                    status: RING_ELIMIT,
-                    aux: 0,
-                }));
+                rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe::err(
+                    entry.user_data,
+                    RING_ELIMIT,
+                )));
                 (true, true)
             } else {
                 (false, false)
@@ -697,22 +696,14 @@ impl WorkerIoCtx {
                 client_rights,
             ) {
                 Ok(h) => (
-                    CompletedIo::Cqe(GuestCqe {
-                        user_data: entry.user_data,
-                        status: RING_MORE,
-                        aux: h.raw(),
-                    }),
+                    CompletedIo::Cqe(GuestCqe::new(entry.user_data, RING_MORE, h.raw())),
                     Some(h),
                     false,
                 ),
                 Err(e) => (
                     // Terminate the multishot accept on fd-limit error so every
                     // negative CQE status on `OP_NET_ACCEPT` is strictly terminal.
-                    CompletedIo::Cqe(GuestCqe {
-                        user_data: entry.user_data,
-                        status: cap_err_to_status(e),
-                        aux: 0,
-                    }),
+                    CompletedIo::Cqe(GuestCqe::new(entry.user_data, cap_err_to_status(e), 0)),
                     None,
                     true,
                 ),
@@ -811,11 +802,7 @@ impl WorkerIoCtx {
                     CompletedIo::Cqe(os_errno_to_cqe(user_data, -res))
                 } else {
                     CompletedIo::DirectCqe {
-                        cqe: GuestCqe {
-                            user_data,
-                            status: res,
-                            aux: res as u32,
-                        },
+                        cqe: GuestCqe::new(user_data, res, res as u32),
                         fuel_bytes: res as usize,
                     }
                 }
@@ -826,11 +813,7 @@ impl WorkerIoCtx {
                 if res < 0 {
                     CompletedIo::Cqe(os_errno_to_cqe(user_data, -res))
                 } else {
-                    CompletedIo::Cqe(GuestCqe {
-                        user_data,
-                        status: res,
-                        aux: res as u32,
-                    })
+                    CompletedIo::Cqe(GuestCqe::new(user_data, res, res as u32))
                 }
             }
             IoOpResources::Socket {

@@ -12,14 +12,13 @@ use super::{
     GuestCqe, GuestSqe, MAX_MODULE_CALL_ARGS, MODULE_CALL_TAG_EXTERNREF, MODULE_CALL_TAG_F32,
     MODULE_CALL_TAG_F64, MODULE_CALL_TAG_FUNCREF, MODULE_CALL_TAG_I32, MODULE_CALL_TAG_I64,
     MODULE_COMPILE_OPTIMIZE, MODULE_INSTANTIATE_NO_ENV, RING_EBUFFER_TOO_SMALL, RING_EFAULT,
-    RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_ETRAP, RING_OK,
-    WASM_CTL_EXTERNREF_LIVE_IDS, WASM_CTL_FIBER_DROP, WASM_CTL_FIBER_RESUME, WASM_CTL_FIBER_SPAWN,
-    WASM_CTL_FIBER_YIELD, WASM_CTL_FUNC_SIG, WASM_CTL_GLOBAL_GET, WASM_CTL_GLOBAL_NEW,
-    WASM_CTL_GLOBAL_SET, WASM_CTL_INSTANTIATE, WASM_CTL_LOAD_PRECOMPILED, WASM_CTL_MEM_GROW,
-    WASM_CTL_MEM_NEW, WASM_CTL_MEM_READ, WASM_CTL_MEM_SIZE, WASM_CTL_MEM_WRITE,
-    WASM_CTL_OPTIMIZE_MODULE, WASM_CTL_OPTIMIZE_MODULE_ASYNC, WASM_CTL_RES_FREE,
-    WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW, WASM_CTL_TABLE_NEW, WASM_CTL_TABLE_SET,
-    WASM_CTL_TABLE_SIZE,
+    RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_ETRAP, WASM_CTL_EXTERNREF_LIVE_IDS,
+    WASM_CTL_FIBER_DROP, WASM_CTL_FIBER_RESUME, WASM_CTL_FIBER_SPAWN, WASM_CTL_FIBER_YIELD,
+    WASM_CTL_FUNC_SIG, WASM_CTL_GLOBAL_GET, WASM_CTL_GLOBAL_NEW, WASM_CTL_GLOBAL_SET,
+    WASM_CTL_INSTANTIATE, WASM_CTL_LOAD_PRECOMPILED, WASM_CTL_MEM_GROW, WASM_CTL_MEM_NEW,
+    WASM_CTL_MEM_READ, WASM_CTL_MEM_SIZE, WASM_CTL_MEM_WRITE, WASM_CTL_OPTIMIZE_MODULE,
+    WASM_CTL_OPTIMIZE_MODULE_ASYNC, WASM_CTL_RES_FREE, WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW,
+    WASM_CTL_TABLE_NEW, WASM_CTL_TABLE_SET, WASM_CTL_TABLE_SIZE,
 };
 use crate::binary::DecodeConfig;
 use crate::compile::debug_tierup;
@@ -41,54 +40,30 @@ pub(super) fn handle_guest_module_compile(
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
     if !lock_unpoisoned(caps).allows_code_load() {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EPERM,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
     }
     let byte_len = sqe.len as usize;
     if byte_len == 0 {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EINVAL,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
     let (max_module_bytes, remaining_code_bytes, code_cache) = {
         let dc = lock_unpoisoned(dynamic_code);
         if dc.modules.len() >= dc.max_modules {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
         if byte_len > dc.max_module_bytes {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
         let used = dc.total_code_bytes.load(Ordering::Acquire);
         let rem = dc.max_code_bytes.saturating_sub(used);
         if rem == 0 {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
         (dc.max_module_bytes, rem, dc.code_cache.clone())
     };
 
     if !validate_guest_range(caller, sqe.ptr, byte_len) {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
 
     // Charge fuel proportional to WASM input size before compiling.
@@ -132,18 +107,10 @@ pub(super) fn handle_guest_module_compile(
     let compiled = match compile_res {
         Ok(m) => m,
         Err(CompileError::LimitExceeded(_)) => {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
         Err(_) => {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EINVAL,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
         }
     };
     let compile_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -158,26 +125,14 @@ pub(super) fn handle_guest_module_compile(
 
     let mut dc = lock_unpoisoned(dynamic_code);
     if dc.modules.len() >= dc.max_modules {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_ELIMIT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
     }
     let id = dc.next_id;
     let Some(next) = id.checked_add(1) else {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_ELIMIT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
     };
     if !try_reserve_code_bytes(&dc.total_code_bytes, dc.max_code_bytes, mapped_bytes) {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_ELIMIT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
     }
     dc.next_id = next;
     dc.compile_count = dc.compile_count.saturating_add(1);
@@ -199,11 +154,7 @@ pub(super) fn handle_guest_module_compile(
             wasm_hash,
         },
     );
-    Ok(GuestCqe {
-        user_data: sqe.user_data,
-        status: RING_OK,
-        aux: id,
-    })
+    Ok(GuestCqe::ok(sqe.user_data, id))
 }
 
 /// Clears `pairs` from the caller's dynamic funcref table(s), scrubs any matching
@@ -1070,13 +1021,7 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
     dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    let err = |status: i32, aux: u32| {
-        Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status,
-            aux,
-        })
-    };
+    let err = |status: i32, aux: u32| Ok(GuestCqe::new(sqe.user_data, status, aux));
     let mod_id = sqe.handle;
     let req_len = sqe.arg as usize;
     let buf_len = sqe.len as usize;
@@ -1545,26 +1490,14 @@ pub(super) fn handle_guest_module_call(
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
     if !lock_unpoisoned(caps).allows_code_load() {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EPERM,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
     }
     let buf_len = sqe.len as usize;
     if buf_len < 8 {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EINVAL,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
     if !validate_guest_range(caller, sqe.ptr, buf_len) {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
     let Some([argc_u32, reserved]) = read_guest_u32s::<2>(caller, sqe.ptr) else {
         return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
@@ -1592,29 +1525,21 @@ pub(super) fn handle_guest_module_call(
     };
 
     let Some((func_addr, result_count)) = caller.resolve_caller_table_func(sqe.handle) else {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_ENOENT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
     };
 
     let needed_out_bytes = match result_count.checked_mul(16).and_then(|n| n.checked_add(8)) {
         Some(n) if n <= u32::MAX as usize => n,
         _ => {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
     };
     if buf_len < needed_out_bytes {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EBUFFER_TOO_SMALL,
-            aux: needed_out_bytes as u32,
-        });
+        return Ok(GuestCqe::new(
+            sqe.user_data,
+            RING_EBUFFER_TOO_SMALL,
+            needed_out_bytes as u32,
+        ));
     }
     let mut args = Vec::with_capacity(argc);
     for i in 0..argc {
@@ -1663,18 +1588,10 @@ pub(super) fn handle_guest_module_call(
     }
 
     if caller.write_bytes(sqe.ptr, &out).is_err() {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
 
-    Ok(GuestCqe {
-        user_data: sqe.user_data,
-        status: RING_OK,
-        aux: results.len() as u32,
-    })
+    Ok(GuestCqe::ok(sqe.user_data, results.len() as u32))
 }
 
 fn install_bg_tierup_results(

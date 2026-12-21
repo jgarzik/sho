@@ -165,190 +165,535 @@ impl FlagRule {
     }
 }
 
-/// Declarative per-opcode flag validation specification for `sho.ring_enter`.
-#[derive(Clone, Copy, Debug)]
+/// Unified context passed to every `sho.ring_enter` operation handler.
+pub(super) struct OpCtx<'a, 'c> {
+    pub(super) caller: &'a mut HostCaller<'c>,
+    pub(super) caps: &'a Arc<Mutex<CapTable>>,
+    pub(super) logs: &'a Arc<Mutex<LogBuffer>>,
+    pub(super) ring_state: &'a Arc<Mutex<DomainRingState>>,
+    pub(super) dynamic_code: &'a Arc<Mutex<DomainDynamicCodeState>>,
+    pub(super) sqe: &'a GuestSqe,
+    pub(super) sync_direct: bool,
+}
+
+/// Uniform outcome returned by every `sho.ring_enter` operation handler.
+#[derive(Debug)]
+pub(super) enum OpOutcome {
+    /// Completed synchronously; append `GuestCqe` to `ready_cqes`.
+    Ready(GuestCqe),
+    /// Staged an async SQE on the worker's `io_uring` ring (`need_io_poll = true`).
+    PendingUring,
+    /// Queued on a non-`io_uring` wait (IPC, timer, or blocking worker pool).
+    PendingOther,
+}
+
+impl OpOutcome {
+    #[inline]
+    fn from_opt_uring(cqe: Option<GuestCqe>) -> Self {
+        match cqe {
+            Some(c) => Self::Ready(c),
+            None => Self::PendingUring,
+        }
+    }
+
+    #[inline]
+    fn from_opt_blocking(cqe: Option<GuestCqe>) -> Self {
+        match cqe {
+            Some(c) => Self::Ready(c),
+            None => Self::PendingOther,
+        }
+    }
+}
+
+type OpHandler = fn(&mut OpCtx<'_, '_>) -> Result<OpOutcome, Trap>;
+
+/// Declarative per-opcode specification pairing flag validation with its
+/// handler entry point for `sho.ring_enter`.
+#[derive(Clone, Copy)]
 struct GuestOpSpec {
     opcode: u16,
     flags: FlagRule,
+    handler: OpHandler,
 }
 
 const GUEST_OP_SPECS: &[GuestOpSpec] = &[
     GuestOpSpec {
         opcode: OP_LOG,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_log(
+                ctx.caller, ctx.caps, ctx.logs, ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_IPC_SEND,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            handle_guest_ipc_send(ctx.caller, ctx.caps, ctx.ring_state, ctx.sqe)?;
+            Ok(OpOutcome::PendingOther)
+        },
     },
     GuestOpSpec {
         opcode: OP_IPC_RECV,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            handle_guest_ipc_recv(ctx.caller, ctx.caps, ctx.ring_state, ctx.sqe)?;
+            Ok(OpOutcome::PendingOther)
+        },
     },
     GuestOpSpec {
         opcode: OP_IPC_CALL,
         flags: FlagRule::Bitmask(IPC_CALL_DRAIN_REPLY),
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_ipc_call(
+                ctx.caller, ctx.caps, ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_TIMEOUT,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            handle_guest_timeout(ctx.ring_state, ctx.sqe);
+            Ok(OpOutcome::PendingOther)
+        },
     },
     GuestOpSpec {
         opcode: OP_CANCEL,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            handle_guest_cancel(ctx.ring_state, ctx.sqe);
+            Ok(OpOutcome::PendingOther)
+        },
     },
     GuestOpSpec {
         opcode: OP_MODULE_COMPILE,
         flags: FlagRule::Bitmask(MODULE_COMPILE_OPTIMIZE),
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_module_compile(
+                ctx.caller,
+                ctx.caps,
+                ctx.dynamic_code,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_MODULE_INSTANTIATE,
         flags: FlagRule::Bitmask(MODULE_INSTANTIATE_NO_ENV),
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_module_instantiate(
+                ctx.caller,
+                ctx.caps,
+                ctx.dynamic_code,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_MODULE_CALL,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_module_call(
+                ctx.caller,
+                ctx.caps,
+                ctx.dynamic_code,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_MODULE_UNLOAD,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_module_unload(
+                ctx.caller,
+                ctx.caps,
+                ctx.dynamic_code,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_WASM_CTL,
         flags: FlagRule::RangeInclusive(WASM_CTL_MEM_NEW, WASM_CTL_FIBER_DROP),
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_wasm_ctl(
+                ctx.caller,
+                ctx.caps,
+                ctx.dynamic_code,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_CLOCK_NOW,
         flags: FlagRule::RangeInclusive(0, CLOCK_MONOTONIC_RES),
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_clock_now(
+                ctx.caller, ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_RANDOM_BYTES,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_random_bytes(
+                ctx.caller, ctx.caps, ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_OPENAT,
         flags: FlagRule::Bitmask(FS_OPEN_ALL_FLAGS),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_fs_openat(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_READ,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_fs_read(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_WRITE,
         flags: FlagRule::Bitmask(FS_WRITE_APPEND),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_fs_write(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_STAT,
         flags: FlagRule::Bitmask(FS_STAT_NOFOLLOW),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_fs_stat(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_READDIR,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_fs_readdir(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_MKDIR,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_fs_mkdir(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_UNLINK,
         flags: FlagRule::Bitmask(FS_UNLINK_DIR),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_fs_unlink(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_RENAME,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_fs_rename(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_TRUNCATE,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_fs_truncate(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_FSYNC,
         flags: FlagRule::Bitmask(FS_FSYNC_DATA),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_fs_fsync(
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_UTIMENS,
         flags: FlagRule::Bitmask(FS_STAT_NOFOLLOW),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_fs_utimens(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_LINK,
         flags: FlagRule::Bitmask(FS_LINK_FOLLOW),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_fs_link(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_SYMLINK,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_fs_symlink(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_FS_READLINK,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_fs_readlink(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_IO_CLOSE,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_io_close(
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_IO_POLL,
         flags: FlagRule::NonZeroBitmask(IO_POLL_ALL_FLAGS),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_io_poll(
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_NET_SOCKET,
         flags: FlagRule::Any,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_net_socket(
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_NET_BIND,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_net_bind(
+                ctx.caller, ctx.caps, ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_NET_LISTEN,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| Ok(OpOutcome::Ready(handle_guest_net_listen(ctx.caps, ctx.sqe))),
     },
     GuestOpSpec {
         opcode: OP_NET_ACCEPT,
         flags: FlagRule::Bitmask(NET_ACCEPT_MULTISHOT),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_net_accept(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_NET_CONNECT,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_net_connect(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_NET_SEND,
         flags: FlagRule::OneOf(&[NET_MSG_ADDR, NET_SEND_NONBLOCK]),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_net_send(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_NET_RECV,
         flags: FlagRule::Bitmask(NET_MSG_ADDR | NET_RECV_NONBLOCK),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_net_recv(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_NET_SHUTDOWN,
         flags: FlagRule::RangeInclusive(0, NET_SHUT_RDWR),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_net_shutdown(
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_NET_SOCKOPT,
         flags: FlagRule::RangeInclusive(NET_SOCKOPT_SET, NET_SOCKOPT_PEER_ADDR),
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_net_sockopt(
+                ctx.caller, ctx.caps, ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_DNS_RESOLVE,
         flags: FlagRule::RangeInclusive(0, NET_AF_INET6),
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_dns_resolve(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_PROC_INFO,
         flags: FlagRule::RangeInclusive(PROC_INFO_ARGV, PROC_INFO_STDIO),
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_proc_info(
+                ctx.caller, ctx.caps, ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_PROC_SPAWN,
         flags: FlagRule::Bitmask(PROC_SPAWN_ALL_FLAGS),
+        handler: |ctx| {
+            Ok(OpOutcome::Ready(handle_guest_proc_spawn(
+                ctx.caller, ctx.caps, ctx.sqe,
+            )?))
+        },
     },
     GuestOpSpec {
         opcode: OP_PROC_WAIT,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_uring(handle_guest_proc_wait(
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+            )))
+        },
     },
     GuestOpSpec {
         opcode: OP_PROC_KILL,
         flags: FlagRule::ZeroOnly,
+        handler: |ctx| Ok(OpOutcome::Ready(handle_guest_proc_kill(ctx.caps, ctx.sqe))),
     },
 ];
 
+fn lookup_op_spec(opcode: u16) -> Option<&'static GuestOpSpec> {
+    GUEST_OP_SPECS.iter().find(|spec| spec.opcode == opcode)
+}
+
+#[cfg(test)]
 fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
-    match GUEST_OP_SPECS.iter().find(|spec| spec.opcode == sqe.opcode) {
+    match lookup_op_spec(sqe.opcode) {
         Some(spec) => spec.flags.accepts(sqe.flags),
         None => sqe.flags == 0,
     }
@@ -852,8 +1197,8 @@ fn handle_guest_ipc_call(
     ))
 }
 
-/// Dispatches one validated guest SQE, returning `Ok(true)` if an async
-/// `io_uring` SQE was staged on the worker ring.
+/// Dispatches one guest SQE via [`GUEST_OP_SPECS`], returning `Ok(true)` iff
+/// an async `io_uring` SQE was staged on the worker ring.
 fn dispatch_guest_sqe(
     caller: &mut HostCaller<'_>,
     caps: &Arc<Mutex<CapTable>>,
@@ -863,159 +1208,36 @@ fn dispatch_guest_sqe(
     sqe: &GuestSqe,
     sync_direct: bool,
 ) -> Result<bool, Trap> {
-    if !sqe_flags_valid(sqe) {
+    let Some(spec) = lookup_op_spec(sqe.opcode) else {
+        lock_unpoisoned(ring_state)
+            .ready_cqes
+            .push_back(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        return Ok(false);
+    };
+    if !spec.flags.accepts(sqe.flags) {
         lock_unpoisoned(ring_state)
             .ready_cqes
             .push_back(GuestCqe::err(sqe.user_data, RING_EINVAL));
         return Ok(false);
     }
 
-    let push_ready = |cqe: GuestCqe| {
-        lock_unpoisoned(ring_state).ready_cqes.push_back(cqe);
+    let mut ctx = OpCtx {
+        caller,
+        caps,
+        logs,
+        ring_state,
+        dynamic_code,
+        sqe,
+        sync_direct,
     };
-
-    match sqe.opcode {
-        OP_LOG => push_ready(handle_guest_log(caller, caps, logs, sqe)?),
-        OP_IPC_SEND => handle_guest_ipc_send(caller, caps, ring_state, sqe)?,
-        OP_IPC_RECV => handle_guest_ipc_recv(caller, caps, ring_state, sqe)?,
-        OP_IPC_CALL => push_ready(handle_guest_ipc_call(caller, caps, sqe)?),
-        OP_TIMEOUT => handle_guest_timeout(ring_state, sqe),
-        OP_CANCEL => handle_guest_cancel(ring_state, sqe),
-        OP_MODULE_COMPILE => push_ready(handle_guest_module_compile(
-            caller,
-            caps,
-            dynamic_code,
-            sqe,
-        )?),
-        OP_MODULE_INSTANTIATE => {
-            push_ready(handle_guest_module_instantiate(
-                caller,
-                caps,
-                dynamic_code,
-                sqe,
-            )?);
+    match (spec.handler)(&mut ctx)? {
+        OpOutcome::Ready(cqe) => {
+            lock_unpoisoned(ring_state).ready_cqes.push_back(cqe);
+            Ok(false)
         }
-        OP_MODULE_UNLOAD => {
-            push_ready(handle_guest_module_unload(caller, caps, dynamic_code, sqe)?)
-        }
-        OP_MODULE_CALL => push_ready(handle_guest_module_call(caller, caps, dynamic_code, sqe)?),
-        OP_WASM_CTL => push_ready(handle_guest_wasm_ctl(caller, caps, dynamic_code, sqe)?),
-        OP_CLOCK_NOW => push_ready(handle_guest_clock_now(caller, sqe)),
-        OP_RANDOM_BYTES => push_ready(handle_guest_random_bytes(caller, caps, sqe)?),
-        OP_IO_CLOSE => match handle_guest_io_close(caps, ring_state, sqe, sync_direct) {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_OPENAT => match handle_guest_fs_openat(caller, caps, ring_state, sqe, sync_direct)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_READ => match handle_guest_fs_read(caller, caps, ring_state, sqe, sync_direct)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_WRITE => match handle_guest_fs_write(caller, caps, ring_state, sqe, sync_direct)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_STAT => match handle_guest_fs_stat(caller, caps, ring_state, sqe, sync_direct)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_READDIR => {
-            if let Some(cqe) = handle_guest_fs_readdir(caller, caps, ring_state, sqe, sync_direct)?
-            {
-                push_ready(cqe);
-            }
-        }
-        OP_FS_MKDIR => match handle_guest_fs_mkdir(caller, caps, ring_state, sqe)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_RENAME => match handle_guest_fs_rename(caller, caps, ring_state, sqe)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_UNLINK => match handle_guest_fs_unlink(caller, caps, ring_state, sqe, sync_direct)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_FSYNC => match handle_guest_fs_fsync(caps, ring_state, sqe) {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_IO_POLL => match handle_guest_io_poll(caps, ring_state, sqe) {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_TRUNCATE => {
-            match handle_guest_fs_truncate(caller, caps, ring_state, sqe, sync_direct)? {
-                Some(cqe) => push_ready(cqe),
-                None => return Ok(true),
-            }
-        }
-        OP_FS_UTIMENS => match handle_guest_fs_utimens(caller, caps, ring_state, sqe, sync_direct)?
-        {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_LINK => match handle_guest_fs_link(caller, caps, ring_state, sqe, sync_direct)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_SYMLINK => match handle_guest_fs_symlink(caller, caps, ring_state, sqe, sync_direct)?
-        {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_FS_READLINK => {
-            match handle_guest_fs_readlink(caller, caps, ring_state, sqe, sync_direct)? {
-                Some(cqe) => push_ready(cqe),
-                None => return Ok(true),
-            }
-        }
-        OP_NET_SOCKET => match handle_guest_net_socket(caps, ring_state, sqe) {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_NET_BIND => push_ready(handle_guest_net_bind(caller, caps, sqe)),
-        OP_NET_LISTEN => push_ready(handle_guest_net_listen(caps, sqe)),
-        OP_NET_ACCEPT => match handle_guest_net_accept(caller, caps, ring_state, sqe) {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_NET_CONNECT => match handle_guest_net_connect(caller, caps, ring_state, sqe) {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_NET_SEND => match handle_guest_net_send(caller, caps, ring_state, sqe)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_NET_RECV => match handle_guest_net_recv(caller, caps, ring_state, sqe)? {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_NET_SHUTDOWN => match handle_guest_net_shutdown(caps, ring_state, sqe) {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_NET_SOCKOPT => push_ready(handle_guest_net_sockopt(caller, caps, sqe)),
-        OP_DNS_RESOLVE => {
-            if let Some(cqe) = handle_guest_dns_resolve(caller, caps, ring_state, sqe) {
-                push_ready(cqe);
-            }
-        }
-        OP_PROC_INFO => push_ready(handle_guest_proc_info(caller, caps, sqe)?),
-        OP_PROC_SPAWN => push_ready(handle_guest_proc_spawn(caller, caps, sqe)?),
-        OP_PROC_WAIT => match handle_guest_proc_wait(caps, ring_state, sqe) {
-            Some(cqe) => push_ready(cqe),
-            None => return Ok(true),
-        },
-        OP_PROC_KILL => push_ready(handle_guest_proc_kill(caps, sqe)),
-        _ => push_ready(GuestCqe::err(sqe.user_data, RING_EINVAL)),
+        OpOutcome::PendingUring => Ok(true),
+        OpOutcome::PendingOther => Ok(false),
     }
-    Ok(false)
 }
 
 /// Drains completed async/blocking I/O items into guest linear memory and

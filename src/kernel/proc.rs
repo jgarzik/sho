@@ -4,7 +4,7 @@ use super::ring::validate_guest_range;
 use super::{
     GuestCqe, GuestSqe, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
     PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT,
-    RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM, RING_OK,
+    RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM,
 };
 use crate::io::{
     kill_and_reap_pidfd, pidfd_send_signal, reap_pidfd_nonblocking, spawn_child_with_pidfd,
@@ -26,11 +26,7 @@ pub(super) fn handle_guest_proc_info(
     match sqe.flags {
         PROC_INFO_ARGV => {
             let Some(argv) = table.argv() else {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EPERM,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
             };
             let mut buf = Vec::new();
             for a in argv {
@@ -41,32 +37,20 @@ pub(super) fn handle_guest_proc_info(
             drop(table);
             caller.consume_fuel(buf.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
             if buf.len() > sqe.len as usize {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EBUFFER_TOO_SMALL,
-                    aux: buf.len() as u32,
-                });
+                return Ok(GuestCqe::new(
+                    sqe.user_data,
+                    RING_EBUFFER_TOO_SMALL,
+                    buf.len() as u32,
+                ));
             }
             if !buf.is_empty() && caller.write_bytes(sqe.ptr, &buf).is_err() {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EFAULT,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
             }
-            Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: buf.len() as i32,
-                aux: count,
-            })
+            Ok(GuestCqe::new(sqe.user_data, buf.len() as i32, count))
         }
         PROC_INFO_ENV => {
             let Some(env) = table.env() else {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EPERM,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
             };
             let mut buf = Vec::new();
             for (k, v) in env {
@@ -79,55 +63,39 @@ pub(super) fn handle_guest_proc_info(
             drop(table);
             caller.consume_fuel(buf.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
             if buf.len() > sqe.len as usize {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EBUFFER_TOO_SMALL,
-                    aux: buf.len() as u32,
-                });
+                return Ok(GuestCqe::new(
+                    sqe.user_data,
+                    RING_EBUFFER_TOO_SMALL,
+                    buf.len() as u32,
+                ));
             }
             if !buf.is_empty() && caller.write_bytes(sqe.ptr, &buf).is_err() {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EFAULT,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
             }
-            Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: buf.len() as i32,
-                aux: count,
-            })
+            Ok(GuestCqe::new(sqe.user_data, buf.len() as i32, count))
         }
         PROC_INFO_CWD => {
             let Some(cwd) = table.cwd() else {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EPERM,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
             };
             let bytes = cwd.as_bytes().to_vec();
             drop(table);
             caller.consume_fuel(bytes.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
             if bytes.len() > sqe.len as usize {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EBUFFER_TOO_SMALL,
-                    aux: bytes.len() as u32,
-                });
+                return Ok(GuestCqe::new(
+                    sqe.user_data,
+                    RING_EBUFFER_TOO_SMALL,
+                    bytes.len() as u32,
+                ));
             }
             if !bytes.is_empty() && caller.write_bytes(sqe.ptr, &bytes).is_err() {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EFAULT,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
             }
-            Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: bytes.len() as i32,
-                aux: bytes.len() as u32,
-            })
+            Ok(GuestCqe::new(
+                sqe.user_data,
+                bytes.len() as i32,
+                bytes.len() as u32,
+            ))
         }
         PROC_INFO_STDIO => {
             let mut out = [0u8; 12];
@@ -151,30 +119,14 @@ pub(super) fn handle_guest_proc_info(
             );
             drop(table);
             if sqe.len < 12 {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EBUFFER_TOO_SMALL,
-                    aux: 12,
-                });
+                return Ok(GuestCqe::new(sqe.user_data, RING_EBUFFER_TOO_SMALL, 12));
             }
             if caller.write_bytes(sqe.ptr, &out).is_err() {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EFAULT,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
             }
-            Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_OK,
-                aux: 12,
-            })
+            Ok(GuestCqe::ok(sqe.user_data, 12))
         }
-        _ => Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EINVAL,
-            aux: 0,
-        }),
+        _ => Ok(GuestCqe::err(sqe.user_data, RING_EINVAL)),
     }
 }
 
@@ -202,18 +154,10 @@ pub(super) fn handle_guest_proc_spawn(
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
     if sqe.len != 40 {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EINVAL,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
     let Some(desc) = read_guest_bytes_checked(caller, sqe.ptr, 40) else {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     };
     let prog_ptr = u32::from_le_bytes(desc[0..4].try_into().unwrap());
     let prog_len = u32::from_le_bytes(desc[4..8].try_into().unwrap()) as usize;
@@ -227,48 +171,24 @@ pub(super) fn handle_guest_proc_spawn(
     let out_len = u32::from_le_bytes(desc[36..40].try_into().unwrap()) as usize;
 
     if prog_len == 0 || prog_len > 4096 || argv_len > 65_536 || env_len > 65_536 || cwd_len != 0 {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EINVAL,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
     if out_len < 20 {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EBUFFER_TOO_SMALL,
-            aux: 20,
-        });
+        return Ok(GuestCqe::new(sqe.user_data, RING_EBUFFER_TOO_SMALL, 20));
     }
     if !validate_guest_range(caller, out_ptr, 20) {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
     let total_copy = prog_len.saturating_add(argv_len).saturating_add(env_len);
     caller.consume_fuel(total_copy.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
     let Some(prog_bytes) = read_guest_bytes_checked(caller, prog_ptr, prog_len) else {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     };
     let Ok(prog_str) = std::str::from_utf8(&prog_bytes) else {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EINVAL,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     };
     let Ok(prog_cstr) = CString::new(prog_bytes.as_slice()) else {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EINVAL,
-            aux: 0,
-        });
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     };
 
     let pipe_stdin = (sqe.flags & PROC_SPAWN_PIPE_STDIN) != 0;
@@ -284,20 +204,12 @@ pub(super) fn handle_guest_proc_spawn(
             .proc_policy()
             .allows_program(std::path::Path::new(prog_str))
         {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EPERM,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
         }
         if table.active_child_count() >= table.proc_policy().max_children
             || table.open_fd_count().saturating_add(needed_fds) > table.max_open_fds()
         {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_ELIMIT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
         }
         let cwd_fd = if sqe.handle != 0 {
             match table.get_dir_fd(CapHandle::from_raw(sqe.handle), Rights::FS_OPEN) {
@@ -317,20 +229,12 @@ pub(super) fn handle_guest_proc_spawn(
 
     let args = if argv_len > 0 {
         let Some(argv_bytes) = read_guest_bytes_checked(caller, argv_ptr, argv_len) else {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EFAULT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
         };
         match parse_nul_cstrings(&argv_bytes, 256) {
             Ok(v) => v,
             Err(()) => {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EINVAL,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
             }
         }
     } else {
@@ -339,20 +243,12 @@ pub(super) fn handle_guest_proc_spawn(
 
     let env = if env_len > 0 {
         let Some(env_bytes) = read_guest_bytes_checked(caller, env_ptr, env_len) else {
-            return Ok(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EFAULT,
-                aux: 0,
-            });
+            return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
         };
         let parsed = match parse_nul_cstrings(&env_bytes, 256) {
             Ok(v) => v,
             Err(()) => {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EINVAL,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
             }
         };
         // Enforce `ProcPolicy::allows_env_key` on every guest-supplied `KEY=VAL` entry
@@ -361,36 +257,20 @@ pub(super) fn handle_guest_proc_spawn(
         let table = lock_unpoisoned(caps);
         for entry in &parsed {
             let Ok(s) = entry.to_str() else {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EINVAL,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
             };
             let Some((key, val)) = s.split_once('=') else {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EINVAL,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
             };
             if key.is_empty() {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EINVAL,
-                    aux: 0,
-                });
+                return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
             }
             if !table.proc_policy().allows_env_key(key) {
                 let inherited_exact = table
                     .env()
                     .is_some_and(|env_list| env_list.iter().any(|(k, v)| k == key && v == val));
                 if !inherited_exact {
-                    return Ok(GuestCqe {
-                        user_data: sqe.user_data,
-                        status: RING_EPERM,
-                        aux: 0,
-                    });
+                    return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
                 }
             }
         }
@@ -503,11 +383,7 @@ pub(super) fn handle_guest_proc_spawn(
         return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
     rollback.commit();
-    Ok(GuestCqe {
-        user_data: sqe.user_data,
-        status: RING_OK,
-        aux: proc_h.raw(),
-    })
+    Ok(GuestCqe::ok(sqe.user_data, proc_h.raw()))
 }
 
 pub(super) fn handle_guest_proc_wait(
@@ -519,22 +395,14 @@ pub(super) fn handle_guest_proc_wait(
     let (pidfd, _pid, reaped) = match lock_unpoisoned(caps).get_process(handle, Rights::PROC_WAIT) {
         Ok(v) => v,
         Err(e) => {
-            return Some(GuestCqe {
-                user_data: sqe.user_data,
-                status: cap_err_to_status(e),
-                aux: 0,
-            });
+            return Some(GuestCqe::new(sqe.user_data, cap_err_to_status(e), 0));
         }
     };
     // Fast path: already exited.
     match reap_pidfd_nonblocking(pidfd.as_raw_fd()) {
         Ok(Some(wait_status)) => {
             reaped.store(true, Ordering::SeqCst);
-            return Some(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_OK,
-                aux: wait_status as u32,
-            });
+            return Some(GuestCqe::ok(sqe.user_data, wait_status as u32));
         }
         Err(errno) => return Some(os_errno_to_cqe(sqe.user_data, errno)),
         Ok(None) => {}
@@ -555,30 +423,18 @@ pub(super) fn handle_guest_proc_wait(
 pub(super) fn handle_guest_proc_kill(caps: &Arc<Mutex<CapTable>>, sqe: &GuestSqe) -> GuestCqe {
     let sig = sqe.arg;
     if sig == 0 || sig > 64 {
-        return GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EINVAL,
-            aux: 0,
-        };
+        return GuestCqe::err(sqe.user_data, RING_EINVAL);
     }
     let (pidfd, _pid, _reaped) = match lock_unpoisoned(caps)
         .get_process(CapHandle::from_raw(sqe.handle), Rights::PROC_KILL)
     {
         Ok(v) => v,
         Err(e) => {
-            return GuestCqe {
-                user_data: sqe.user_data,
-                status: cap_err_to_status(e),
-                aux: 0,
-            };
+            return GuestCqe::new(sqe.user_data, cap_err_to_status(e), 0);
         }
     };
     match pidfd_send_signal(pidfd.as_raw_fd(), sig as i32) {
-        Ok(()) => GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_OK,
-            aux: 0,
-        },
+        Ok(()) => GuestCqe::ok(sqe.user_data, 0),
         Err(errno) => os_errno_to_cqe(sqe.user_data, errno),
     }
 }

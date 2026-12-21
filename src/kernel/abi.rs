@@ -88,11 +88,7 @@ pub(super) fn os_errno_to_cqe(user_data: u64, errno: i32) -> GuestCqe {
         libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EOVERFLOW => RING_ELIMIT,
         _ => RING_EIO,
     };
-    GuestCqe {
-        user_data,
-        status,
-        aux: positive,
-    }
+    GuestCqe::new(user_data, status, positive)
 }
 
 pub(super) fn cap_err_to_status(err: CapError) -> i32 {
