@@ -5521,4 +5521,96 @@ fn shojs_serve_wasi_http_incoming_handler_component() {
         resp.ends_with("\r\n\r\nhello-from-shojs-serve"),
         "resp: {resp:?}"
     );
+
+    // 3. --wit standalone parsing & --wit + --serve component conformance check.
+    let good_wit = tmp.path().join("proxy.wit");
+    fs::write(
+        &good_wit,
+        r#"
+package wasi:http@0.2.0;
+
+package wasi:io@0.2.0 {
+    interface streams {
+        resource output-stream {
+            blocking-write-and-flush: func(contents: list<u8>) -> result;
+        }
+    }
+}
+
+interface types {
+    resource fields { constructor(); }
+    resource incoming-request {}
+    resource outgoing-response {
+        constructor(headers: fields);
+        body: func() -> result<outgoing-body>;
+    }
+    resource outgoing-body {
+        write: func() -> result<u32>;
+        finish: static func(this: outgoing-body, trailers: option<fields>) -> result;
+    }
+    resource response-outparam {
+        set: static func(param: response-outparam, response: result<outgoing-response, u8>);
+    }
+}
+
+interface incoming-handler {
+    use types.{incoming-request, response-outparam};
+    handle: func(request: incoming-request, response-out: response-outparam);
+}
+
+world proxy {
+    import wasi:io/streams@0.2.0;
+    import types;
+    export incoming-handler;
+}
+"#,
+    )
+    .unwrap();
+
+    // 3a. Standalone `--wit` succeeds on valid WIT.
+    let wit_ok = run_shojs(
+        &["--wit", good_wit.to_str().unwrap(), "--wit-world", "proxy"],
+        None,
+    );
+    assert!(
+        wit_ok.status.success(),
+        "standalone --wit failed: {}",
+        String::from_utf8_lossy(&wit_ok.stderr)
+    );
+
+    // 3b. Standalone `--wit` fails on invalid WIT syntax.
+    let bad_wit = tmp.path().join("bad.wit");
+    fs::write(&bad_wit, "package bad:pkg; world broken { export ??? }").unwrap();
+    let wit_bad = run_shojs(&["--wit", bad_wit.to_str().unwrap()], None);
+    assert!(!wit_bad.status.success(), "expected invalid WIT to fail");
+
+    // 3c. `--wit` rejects a component that does not conform to a mismatched world.
+    let wrong_wit = tmp.path().join("wrong.wit");
+    fs::write(
+        &wrong_wit,
+        r#"
+package demo:other@0.1.0;
+world minimal {
+    export missing-fn: func();
+}
+"#,
+    )
+    .unwrap();
+    let mismatch = run_shojs(
+        &[
+            "--wit",
+            wrong_wit.to_str().unwrap(),
+            comp_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        !mismatch.status.success(),
+        "expected mismatched component to fail --wit check"
+    );
+    let err_txt = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        err_txt.contains("does not conform to WIT world") && err_txt.contains("missing-fn"),
+        "unexpected mismatch stderr: {err_txt}"
+    );
 }

@@ -30,7 +30,63 @@ fn main() -> ExitCode {
     }
 }
 
+fn validate_component_with_wit(
+    wit_path: &Path,
+    wit_world: Option<&str>,
+    entry_name: &str,
+    bytes: &[u8],
+) -> Result<(), CliError> {
+    if !shoken::component::is_component_binary(bytes) {
+        return Err(CliError::Config(format!(
+            "`{entry_name}` is not a WebAssembly Component Model binary (required by `--wit`)"
+        )));
+    }
+    let resolve = shoken::wit::Resolve::parse_path(wit_path).map_err(|e| {
+        CliError::Config(format!("failed to parse WIT `{}`: {e}", wit_path.display()))
+    })?;
+    let comp = shoken::component::decode_component(bytes)
+        .map_err(|e| CliError::Runtime(format!("invalid WebAssembly component: {e}")))?;
+    shoken::wit::validate_component_against_world(&comp, &resolve, wit_world).map_err(|errs| {
+        let joined = errs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n  ");
+        CliError::Config(format!(
+            "component `{entry_name}` does not conform to WIT world:\n  {joined}"
+        ))
+    })?;
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<u8, CliError> {
+    if cli.wit_world.is_some() && cli.wit.is_none() {
+        return Err(CliError::Config(
+            "--wit-world requires --wit <PATH>".to_owned(),
+        ));
+    }
+
+    // Standalone `--wit <PATH>` validation (no JS eval, no serve, no entry binary).
+    if let Some(wit_path) = cli.wit.as_deref()
+        && cli.serve.is_none()
+        && cli.eval.is_none()
+        && cli.print.is_none()
+        && cli.entry().is_none()
+    {
+        let resolve = shoken::wit::Resolve::parse_path(wit_path).map_err(|e| {
+            CliError::Config(format!("failed to parse WIT `{}`: {e}", wit_path.display()))
+        })?;
+        if let Some(world) = cli.wit_world.as_deref() {
+            resolve.select_world(Some(world)).map_err(|e| {
+                CliError::Config(format!(
+                    "WIT world check failed for `{}`: {e}",
+                    wit_path.display()
+                ))
+            })?;
+        }
+        return Ok(0);
+    }
+
     let builtins = BuiltinRegistry::from_cli(&cli);
     let policy = SandboxPolicy::from_cli(&cli);
     let code_cache =
@@ -57,6 +113,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 "`{entry}` is not a WebAssembly Component Model binary"
             )));
         }
+        if let Some(wit_path) = cli.wit.as_deref() {
+            validate_component_with_wit(wit_path, cli.wit_world.as_deref(), entry, &bytes)?;
+        }
         let comp = shoken::component::decode_component(&bytes)
             .map_err(|e| CliError::Runtime(format!("invalid WebAssembly component: {e}")))?;
         let plan = comp
@@ -80,6 +139,11 @@ fn run(cli: Cli) -> Result<u8, CliError> {
 
     // 1. `-e` / `--eval` or `-p` / `--print` inline JavaScript evaluation.
     if let Some(code) = cli.eval.as_deref().or(cli.print.as_deref()) {
+        if cli.wit.is_some() {
+            return Err(CliError::Config(
+                "--wit cannot be combined with --eval/--print".to_owned(),
+            ));
+        }
         if cli.input_type == Some(InputType::Wasm) {
             return Err(CliError::Config(
                 "--eval/--print cannot be combined with `--input-type wasm`".to_owned(),
@@ -146,6 +210,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         let path = Path::new(entry);
         let bytes =
             fs::read(path).map_err(|e| CliError::Io(format!("failed to read `{entry}`: {e}")))?;
+        if let Some(wit_path) = cli.wit.as_deref() {
+            validate_component_with_wit(wit_path, cli.wit_world.as_deref(), entry, &bytes)?;
+        }
         let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
         let opts = RunOptions {
             fuel,

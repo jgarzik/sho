@@ -255,6 +255,14 @@ pub(crate) struct Cli {
     #[arg(long = "serve", value_name = "ADDR")]
     pub(crate) serve: Option<String>,
 
+    /// Parse a WIT file/directory and (when given a component `.wasm`) validate conformance
+    #[arg(long = "wit", value_name = "PATH")]
+    pub(crate) wit: Option<PathBuf>,
+
+    /// Select a specific WIT world name when validating with `--wit`
+    #[arg(long = "wit-world", value_name = "WORLD")]
+    pub(crate) wit_world: Option<String>,
+
     /// Disable autoloading all compiled-in modules (currently: js, regexp, unicode, wasi)
     #[arg(long = "no-builtins")]
     pub(crate) no_builtins: bool,

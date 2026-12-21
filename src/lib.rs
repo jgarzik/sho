@@ -20,6 +20,7 @@ pub mod cache;
 pub mod component;
 pub mod types;
 pub mod validate;
+pub mod wit;
 
 pub(crate) mod compile;
 pub(crate) mod cranelift;
