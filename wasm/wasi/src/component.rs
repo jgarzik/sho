@@ -372,6 +372,7 @@ pub struct ComponentRuntime {
     pub stdio_caps: [u32; 3],
     pub svc_handle: u32,
     pub stream_buffers: BTreeMap<u32, Vec<u8>>,
+    pub stream_trailers: BTreeMap<u32, Vec<(String, Vec<u8>)>>,
     next_stream_buf_id: u32,
     pub pending_http_responses:
         BTreeMap<u32, Result<crate::resources::CompletedServerResponse, u8>>,
@@ -397,6 +398,7 @@ impl ComponentRuntime {
             stdio_caps: proc_stdio_handles(),
             svc_handle,
             stream_buffers: BTreeMap::new(),
+            stream_trailers: BTreeMap::new(),
             next_stream_buf_id: 1,
             pending_http_responses: BTreeMap::new(),
             next_http_slot_id: 1,
@@ -1513,7 +1515,11 @@ impl ComponentRuntime {
     pub fn reclaim_dropped_host_resource(&mut self, dropped: &HostResource) {
         crate::fs::close_dropped_descriptor(dropped);
         crate::sockets::close_dropped_socket(dropped);
-        crate::http::reclaim_dropped_http_resource(&mut self.stream_buffers, dropped);
+        crate::http::reclaim_dropped_http_resource(
+            &mut self.stream_buffers,
+            &mut self.stream_trailers,
+            dropped,
+        );
     }
 
     pub fn reclaim_moved_own_handles(&mut self, handles: &[u32]) {

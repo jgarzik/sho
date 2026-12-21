@@ -2989,11 +2989,11 @@ fn component_model_wasi_http_incoming_handler_server() {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    // Boot in BOOT_MODE_COMPONENT_SERVE (2), bind 127.0.0.1:0, max_requests = 2.
+    // Boot in BOOT_MODE_COMPONENT_SERVE (2), bind 127.0.0.1:0, max_requests = 3.
     let mut boot = encode_wasi_boot(2, "127.0.0.1:0", &[], &plan);
     boot.extend_from_slice(&0u32.to_le_bytes()); // svc_handle = 0
     boot.push(0u8); // reuse_port = false
-    boot.extend_from_slice(&2u32.to_le_bytes()); // max_requests = 2
+    boot.extend_from_slice(&3u32.to_le_bytes()); // max_requests = 3
     in_tx.send_blocking(boot).unwrap();
 
     let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
@@ -3041,7 +3041,27 @@ fn component_model_wasi_http_incoming_handler_server() {
         assert!(resp.ends_with("\r\n\r\nok:2:5"), "req2: {resp:?}");
     }
 
-    // Server should exit cleanly with status 0 after max_requests = 2.
+    // Request 3: Expect: 100-continue receives interim 100 Continue before sending upload body.
+    {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect req 3");
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        c.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut interim = [0u8; 25];
+        c.read_exact(&mut interim).expect("read 100 Continue");
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        c.write_all(b"wxyz").unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "req3: {resp:?}");
+        assert!(resp.contains("x-count: 3\r\n"), "req3: {resp:?}");
+        assert!(resp.ends_with("\r\n\r\nok:3:4"), "req3: {resp:?}");
+    }
+
+    // Server should exit cleanly with status 0 after max_requests = 3.
     let done = out_rx.recv_blocking().expect("done reply");
     let outcome = dom.join();
     drop(in_tx);

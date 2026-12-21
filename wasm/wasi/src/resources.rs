@@ -150,6 +150,9 @@ pub struct PendingHttpRequest {
     pub path_with_query: Option<String>,
     pub headers: Vec<(String, Vec<u8>)>,
     pub body_buf_id: u32,
+    pub connect_timeout: Option<u64>,
+    pub first_byte_timeout: Option<u64>,
+    pub between_bytes_timeout: Option<u64>,
 }
 
 /// Completed outgoing HTTP response captured by `response-outparam.set`.

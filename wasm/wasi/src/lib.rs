@@ -641,7 +641,13 @@ mod abi {
                             .stream_buffers
                             .remove(&done.body_buf_id)
                             .unwrap_or_default();
-                        crate::http::serialize_http1_response(done.status, &done.headers, &body)
+                        let trailers = rt.stream_trailers.remove(&done.body_buf_id);
+                        crate::http::serialize_http1_response_with_trailers(
+                            done.status,
+                            &done.headers,
+                            &body,
+                            trailers.as_deref(),
+                        )
                     }
                     _ => crate::http::serialize_http1_response(
                         500,
@@ -1121,6 +1127,49 @@ mod tests {
         assert!(!wire_204_s.contains("x-bad"));
         assert!(wire_204_s.contains("x-ok: 1\r\n"));
         assert!(wire_204_s.ends_with("\r\n\r\n"));
+
+        // RFC 9110 §15.2: client skips interim 1xx (103 Early Hints, 100 Continue) before 200 OK.
+        let interim_raw = b"HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        let (st_final, _, body_final, _) =
+            parse_http1_response(interim_raw).expect("skip 1xx interim responses");
+        assert_eq!(st_final, 200);
+        assert_eq!(body_final, b"hello");
+
+        // Status reason phrases and 304 Content-Length preservation (RFC 9110 §8.6).
+        let wire_429 = serialize_http1_response(429, &[], b"slow down");
+        assert!(wire_429.starts_with(b"HTTP/1.1 429 Too Many Requests\r\n"));
+        let wire_418 = serialize_http1_response(418, &[], b"");
+        assert!(wire_418.starts_with(b"HTTP/1.1 418 \r\n"));
+        let wire_304 = serialize_http1_response(
+            304,
+            &[("content-length".to_owned(), b"10240".to_vec())],
+            b"ignored",
+        );
+        let wire_304_s = core::str::from_utf8(&wire_304).unwrap();
+        assert!(wire_304_s.contains("Content-Length: 10240\r\n"));
+        assert!(wire_304_s.ends_with("\r\n\r\n"));
+        let wire_304_nocl = serialize_http1_response(304, &[], b"ignored");
+        assert!(
+            !core::str::from_utf8(&wire_304_nocl)
+                .unwrap()
+                .contains("Content-Length:")
+        );
+
+        // Outgoing trailers serialize with Transfer-Encoding: chunked and round-trip cleanly.
+        let wire_tr = crate::http::serialize_http1_response_with_trailers(
+            200,
+            &[("content-type".to_owned(), b"application/grpc".to_vec())],
+            b"payload",
+            Some(&[("grpc-status".to_owned(), b"0".to_vec())]),
+        );
+        let (st_tr, _, b_tr, tr_out) =
+            parse_http1_response(&wire_tr).expect("roundtrip chunked trailers");
+        assert_eq!(st_tr, 200);
+        assert_eq!(b_tr, b"payload");
+        assert_eq!(
+            tr_out.expect("trailers"),
+            vec![("grpc-status".to_owned(), b"0".to_vec())]
+        );
 
         // Request parse + response serialize round-trip
         let req = parse_http1_request(

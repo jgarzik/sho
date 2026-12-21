@@ -6,10 +6,12 @@
 use crate::canon::read_cabi_string;
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::{
-    CoreVal, GuestSqe, MAX_IO_CHUNK_BYTES, NET_AF_INET, NET_AF_INET6, NET_OPT_REUSEADDR,
-    NET_OPT_REUSEPORT, NET_SOCK_STREAM, NET_SOCKOPT_LOCAL_ADDR, OP_IO_CLOSE, OP_NET_ACCEPT,
-    OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SOCKET,
-    OP_NET_SOCKOPT, RING_EPERM, guest_mem_read, ipc_call, ring_submit_one,
+    CLOCK_MONOTONIC_NS, CoreVal, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN,
+    IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, NET_AF_INET, NET_AF_INET6, NET_OPT_REUSEADDR,
+    NET_OPT_REUSEPORT, NET_RECV_NONBLOCK, NET_SOCK_STREAM, NET_SOCKOPT_LOCAL_ADDR, OP_CANCEL,
+    OP_IO_CLOSE, OP_IO_POLL, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN,
+    OP_NET_RECV, OP_NET_SEND, OP_NET_SOCKET, OP_NET_SOCKOPT, OP_TIMEOUT, RING_EIO, RING_EPERM,
+    clock_read_u64, guest_mem_read, ipc_call, ring_enter, ring_submit_one,
 };
 use crate::plan::StringEncoding;
 use crate::resources::{
@@ -29,6 +31,8 @@ pub const HTTP_ERR_DNS_ERROR: u8 = 1;
 pub const HTTP_ERR_DESTINATION_IP_PROHIBITED: u8 = 4;
 pub const HTTP_ERR_CONNECTION_REFUSED: u8 = 6;
 pub const HTTP_ERR_CONNECTION_TERMINATED: u8 = 7;
+pub const HTTP_ERR_CONNECTION_TIMEOUT: u8 = 8;
+pub const HTTP_ERR_CONNECTION_READ_TIMEOUT: u8 = 9;
 pub const HTTP_ERR_TLS_PROTOCOL_ERROR: u8 = 12;
 pub const HTTP_ERR_HTTP_REQUEST_DENIED: u8 = 15;
 pub const HTTP_ERR_HTTP_REQUEST_METHOD_INVALID: u8 = 18;
@@ -44,6 +48,9 @@ const SVC_TLS_CLOSE: u16 = 23;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 256;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 16;
+const SERVER_HEADER_TIMEOUT_NS: u64 = 10_000_000_000;
+const SERVER_IDLE_TIMEOUT_NS: u64 = 30_000_000_000;
 
 // ---------------------------------------------------------------------------
 // Header validation
@@ -639,7 +646,11 @@ fn dispatch_http_types(
             if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
                 matches!(r, HostResource::HttpOutgoingRequest { .. })
             })? {
-                reclaim_dropped_http_resource(&mut rt.stream_buffers, &dropped);
+                reclaim_dropped_http_resource(
+                    &mut rt.stream_buffers,
+                    &mut rt.stream_trailers,
+                    &dropped,
+                );
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
@@ -672,16 +683,31 @@ fn dispatch_http_types(
             let has_trailers = arg_u32(args, 1) != 0;
             let trailers_h = arg_u32(args, 2);
             let retptr = arg_u32(args, 3);
-            let _ = rt
+            let body_res = rt
                 .resources
                 .drop_matching(h, |r| matches!(r, HostResource::HttpOutgoingBody { .. }))?;
+            let HostResource::HttpOutgoingBody { buf_id, .. } = body_res else {
+                unreachable!();
+            };
+            let mut ret = [0u8; 40];
             if has_trailers {
-                let _ = rt
+                let tr_res = rt
                     .resources
                     .drop_matching(trailers_h, |r| matches!(r, HostResource::HttpFields { .. }))?;
+                let HostResource::HttpFields { entries, .. } = tr_res else {
+                    unreachable!();
+                };
+                if !entries.is_empty() {
+                    if rt.stream_buffers.contains_key(&buf_id) {
+                        rt.stream_trailers.insert(buf_id, entries);
+                    } else {
+                        ret[0] = 1;
+                        ret[8] = HTTP_ERR_HTTP_PROTOCOL_ERROR;
+                    }
+                }
             }
             // result<_, error-code> (40 bytes, disc 0 = Ok)
-            write_retptr(mem_id, retptr, &[0u8; 40])?;
+            write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]outgoing-body" => drop_res(rt, arg_u32(args, 0), |r| {
@@ -847,18 +873,22 @@ fn dispatch_http_types(
                     .stream_buffers
                     .remove(&req.body_buf_id)
                     .unwrap_or_default();
-                let outcome = match execute_http_request(rt.svc_handle, &req, &body) {
-                    Ok((status, headers, resp_body, trailers)) => {
-                        let resp_h = rt.resources.insert(HostResource::HttpIncomingResponse {
-                            status,
-                            headers,
-                            body: Some(resp_body),
-                            trailers,
-                        })?;
-                        Ok(resp_h)
-                    }
-                    Err(code) => Err(code),
-                };
+                let req_trailers = rt.stream_trailers.remove(&req.body_buf_id);
+                let outcome =
+                    match execute_http_request(rt.svc_handle, &req, &body, req_trailers.as_deref())
+                    {
+                        Ok((status, headers, resp_body, trailers)) => {
+                            let resp_h =
+                                rt.resources.insert(HostResource::HttpIncomingResponse {
+                                    status,
+                                    headers,
+                                    body: Some(resp_body),
+                                    trailers,
+                                })?;
+                            Ok(resp_h)
+                        }
+                        Err(code) => Err(code),
+                    };
                 if let Some(HostResource::HttpFutureIncomingResponse { result, .. }) =
                     rt.resources.get_mut(h)
                 {
@@ -899,7 +929,11 @@ fn dispatch_http_types(
             if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
                 matches!(r, HostResource::HttpFutureIncomingResponse { .. })
             })? {
-                reclaim_dropped_http_resource(&mut rt.stream_buffers, &dropped);
+                reclaim_dropped_http_resource(
+                    &mut rt.stream_buffers,
+                    &mut rt.stream_trailers,
+                    &dropped,
+                );
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
@@ -1075,7 +1109,11 @@ fn dispatch_http_types(
             if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
                 matches!(r, HostResource::HttpOutgoingResponse { .. })
             })? {
-                reclaim_dropped_http_resource(&mut rt.stream_buffers, &dropped);
+                reclaim_dropped_http_resource(
+                    &mut rt.stream_buffers,
+                    &mut rt.stream_trailers,
+                    &dropped,
+                );
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
@@ -1151,17 +1189,29 @@ fn handle_outgoing_request(
     else {
         unreachable!();
     };
-    if has_opts
-        && let Err(e) = rt.resources.drop_matching(opts_h, |r| {
+    let (connect_timeout, first_byte_timeout, between_bytes_timeout) = if has_opts {
+        match rt.resources.drop_matching(opts_h, |r| {
             matches!(r, HostResource::HttpRequestOptions { .. })
-        })
-    {
-        rt.stream_buffers.remove(&body_buf_id);
-        return Err(e);
-    }
+        }) {
+            Ok(HostResource::HttpRequestOptions {
+                connect_timeout,
+                first_byte_timeout,
+                between_bytes_timeout,
+            }) => (connect_timeout, first_byte_timeout, between_bytes_timeout),
+            Ok(_) => unreachable!(),
+            Err(e) => {
+                rt.stream_buffers.remove(&body_buf_id);
+                rt.stream_trailers.remove(&body_buf_id);
+                return Err(e);
+            }
+        }
+    } else {
+        (None, None, None)
+    };
 
     if authority.as_deref().unwrap_or("").is_empty() {
         rt.stream_buffers.remove(&body_buf_id);
+        rt.stream_trailers.remove(&body_buf_id);
         let mut ret = [0u8; 40];
         ret[0] = 1;
         ret[8] = HTTP_ERR_HTTP_REQUEST_URI_INVALID;
@@ -1179,6 +1229,9 @@ fn handle_outgoing_request(
                 path_with_query,
                 headers,
                 body_buf_id,
+                connect_timeout,
+                first_byte_timeout,
+                between_bytes_timeout,
             }),
             result: None,
             taken: false,
@@ -1186,6 +1239,7 @@ fn handle_outgoing_request(
         Ok(id) => id,
         Err(e) => {
             rt.stream_buffers.remove(&body_buf_id);
+            rt.stream_trailers.remove(&body_buf_id);
             return Err(e);
         }
     };
@@ -1211,6 +1265,7 @@ fn execute_http_request(
     svc_handle: u32,
     req: &PendingHttpRequest,
     body: &[u8],
+    trailers: Option<&[(String, Vec<u8>)]>,
 ) -> Result<ParsedHttpResponse, u8> {
     let is_https = match &req.scheme {
         None | Some(HttpScheme::Http) => false,
@@ -1240,7 +1295,7 @@ fn execute_http_request(
         })?
     };
 
-    // Connect to the first reachable resolved address.
+    // Connect to the first reachable resolved address, honoring connect_timeout.
     let mut connected_cap = None;
     let mut last_err = HTTP_ERR_CONNECTION_REFUSED;
     for wire in &wire_addrs {
@@ -1263,24 +1318,13 @@ fn execute_http_request(
             continue;
         }
         let cap = scqe.aux;
-        let ccqe = ring_submit_one(GuestSqe {
-            opcode: OP_NET_CONNECT,
-            handle: cap,
-            ptr: wire.as_ptr() as u32,
-            len: wire.len() as u32,
-            ..GuestSqe::default()
-        });
-        if ccqe.status < 0 {
+        if let Err(err_code) = connect_with_timeout(cap, wire, req.connect_timeout) {
             let _ = ring_submit_one(GuestSqe {
                 opcode: OP_IO_CLOSE,
                 handle: cap,
                 ..GuestSqe::default()
             });
-            last_err = if ccqe.status == RING_EPERM {
-                HTTP_ERR_DESTINATION_IP_PROHIBITED
-            } else {
-                HTTP_ERR_CONNECTION_REFUSED
-            };
+            last_err = err_code;
             continue;
         }
         connected_cap = Some(cap);
@@ -1288,11 +1332,27 @@ fn execute_http_request(
     }
     let sock_cap = connected_cap.ok_or(last_err)?;
 
-    let wire_req = serialize_http1_request(req, authority, path, body);
+    let is_head = req.method == HttpMethod::Head;
+    let wire_req = serialize_http1_request(req, authority, path, body, trailers);
     let raw_resp = if is_https {
-        exchange_https(svc_handle, sock_cap, &host, &wire_req)
+        exchange_https(
+            svc_handle,
+            sock_cap,
+            &host,
+            &wire_req,
+            is_head,
+            req.first_byte_timeout,
+            req.between_bytes_timeout,
+        )
     } else {
-        exchange_plain_http(sock_cap, &wire_req).map(|b| (b, true))
+        exchange_plain_http(
+            sock_cap,
+            &wire_req,
+            is_head,
+            req.first_byte_timeout,
+            req.between_bytes_timeout,
+        )
+        .map(|b| (b, true))
     };
     let _ = ring_submit_one(GuestSqe {
         opcode: OP_IO_CLOSE,
@@ -1300,11 +1360,188 @@ fn execute_http_request(
         ..GuestSqe::default()
     });
     let (raw_bytes, eof_authenticated) = raw_resp?;
-    parse_http1_response_checked(
-        &raw_bytes,
-        eof_authenticated,
-        req.method == HttpMethod::Head,
-    )
+    parse_http1_response_checked(&raw_bytes, eof_authenticated, is_head)
+}
+
+enum RecvErr {
+    TimedOut,
+    Io,
+}
+
+/// Runs a 2-SQE race (`primary` at `user_data = 1` vs `OP_TIMEOUT` at `user_data = 2`),
+/// cleanly cancelling and draining both target and cancel CQEs.
+fn race_with_timeout(primary: GuestSqe, timeout_ns: u64) -> Result<GuestCqe, ()> {
+    let mut sqe1 = primary;
+    sqe1.user_data = 1;
+    let sqes = [
+        sqe1,
+        GuestSqe {
+            opcode: OP_TIMEOUT,
+            arg: timeout_ns,
+            user_data: 2,
+            ..GuestSqe::default()
+        },
+    ];
+    let mut cqes = [GuestCqe::default(); 8];
+    let n = ring_enter(&sqes, &mut cqes, 1);
+    if n <= 0 {
+        return Err(());
+    }
+    let mut got1: Option<GuestCqe> = None;
+    let mut got2 = false;
+    for c in &cqes[..n as usize] {
+        if c.user_data == 1 {
+            got1 = Some(*c);
+        } else if c.user_data == 2 {
+            got2 = true;
+        }
+    }
+    let mut cancels = Vec::with_capacity(2);
+    let mut need_c1 = false;
+    let mut need_c2 = false;
+    if got1.is_none() {
+        need_c1 = true;
+        cancels.push(GuestSqe {
+            opcode: OP_CANCEL,
+            arg: 1,
+            user_data: 99,
+            ..GuestSqe::default()
+        });
+    }
+    if !got2 {
+        need_c2 = true;
+        cancels.push(GuestSqe {
+            opcode: OP_CANCEL,
+            arg: 2,
+            user_data: 98,
+            ..GuestSqe::default()
+        });
+    }
+    if !cancels.is_empty() {
+        let mut drain = [GuestCqe::default(); 8];
+        let mut got_c1 = !need_c1;
+        let mut got_c2 = !need_c2;
+        let k = ring_enter(&cancels, &mut drain, cancels.len() as u32);
+        if k > 0 {
+            for c in &drain[..k as usize] {
+                match c.user_data {
+                    1 => {
+                        if got1.is_none() {
+                            got1 = Some(*c);
+                        }
+                    }
+                    2 => got2 = true,
+                    99 => got_c1 = true,
+                    98 => got_c2 = true,
+                    _ => {}
+                }
+            }
+        }
+        while !(got1.is_some() && got2 && got_c1 && got_c2) {
+            let k2 = ring_enter(&[], &mut drain, 1);
+            if k2 <= 0 {
+                break;
+            }
+            for c in &drain[..k2 as usize] {
+                match c.user_data {
+                    1 => {
+                        if got1.is_none() {
+                            got1 = Some(*c);
+                        }
+                    }
+                    2 => got2 = true,
+                    99 => got_c1 = true,
+                    98 => got_c2 = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    match got1 {
+        Some(c) if !need_c1 || c.status >= 0 => Ok(c),
+        _ => Err(()),
+    }
+}
+
+fn connect_with_timeout(cap: u32, wire: &[u8], timeout_ns: Option<u64>) -> Result<(), u8> {
+    let sqe = GuestSqe {
+        opcode: OP_NET_CONNECT,
+        handle: cap,
+        ptr: wire.as_ptr() as u32,
+        len: wire.len() as u32,
+        ..GuestSqe::default()
+    };
+    let cqe = match timeout_ns {
+        None => ring_submit_one(sqe),
+        Some(ns) => race_with_timeout(sqe, ns).map_err(|()| HTTP_ERR_CONNECTION_TIMEOUT)?,
+    };
+    if cqe.status < 0 {
+        Err(if cqe.status == RING_EPERM {
+            HTTP_ERR_DESTINATION_IP_PROHIBITED
+        } else {
+            HTTP_ERR_CONNECTION_REFUSED
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Receives from `sock_cap` into `buf`, enforcing an optional relative timeout
+/// (nanoseconds). Uses non-blocking fast path when ready to avoid poll overhead.
+fn recv_with_timeout(
+    sock_cap: u32,
+    buf: &mut [u8],
+    timeout_ns: Option<u64>,
+) -> Result<usize, RecvErr> {
+    let Some(ns) = timeout_ns else {
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_NET_RECV,
+            handle: sock_cap,
+            ptr: buf.as_mut_ptr() as u32,
+            len: buf.len() as u32,
+            ..GuestSqe::default()
+        });
+        return if cqe.status < 0 {
+            Err(RecvErr::Io)
+        } else {
+            Ok((cqe.status as usize).min(buf.len()))
+        };
+    };
+    let deadline = clock_read_u64(CLOCK_MONOTONIC_NS)
+        .unwrap_or(0)
+        .saturating_add(ns);
+    loop {
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_NET_RECV,
+            flags: NET_RECV_NONBLOCK,
+            handle: sock_cap,
+            ptr: buf.as_mut_ptr() as u32,
+            len: buf.len() as u32,
+            ..GuestSqe::default()
+        });
+        if cqe.status >= 0 {
+            return Ok((cqe.status as usize).min(buf.len()));
+        }
+        if !(cqe.status == RING_EIO && cqe.aux == 11) {
+            return Err(RecvErr::Io);
+        }
+        let now = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
+        if now >= deadline {
+            return Err(RecvErr::TimedOut);
+        }
+        let rem = deadline - now;
+        let poll_sqe = GuestSqe {
+            opcode: OP_IO_POLL,
+            flags: IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
+            handle: sock_cap,
+            ..GuestSqe::default()
+        };
+        match race_with_timeout(poll_sqe, rem) {
+            Ok(pcqe) if pcqe.status >= 0 => {}
+            Ok(_) => return Err(RecvErr::Io),
+            Err(()) => return Err(RecvErr::TimedOut),
+        }
+    }
 }
 
 fn is_hop_by_hop_or_managed_header(name: &str, strip_host: bool) -> bool {
@@ -1317,12 +1554,36 @@ fn is_hop_by_hop_or_managed_header(name: &str, strip_host: bool) -> bool {
         || (strip_host && name.eq_ignore_ascii_case("host"))
 }
 
+fn write_chunked_body_and_trailers(out: &mut Vec<u8>, body: &[u8], trailers: &[(String, Vec<u8>)]) {
+    if !body.is_empty() {
+        out.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n");
+    for (k, v) in trailers {
+        if is_hop_by_hop_or_managed_header(k, true)
+            || !is_valid_header_name(k)
+            || !is_valid_header_value(v)
+        {
+            continue;
+        }
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
 fn serialize_http1_request(
     req: &PendingHttpRequest,
     authority: &str,
     path: &str,
     body: &[u8],
+    trailers: Option<&[(String, Vec<u8>)]>,
 ) -> Vec<u8> {
+    let use_chunked = trailers.is_some_and(|t| !t.is_empty());
     let mut out = Vec::with_capacity(256 + body.len());
     out.extend_from_slice(req.method.as_str().as_bytes());
     out.push(b' ');
@@ -1346,16 +1607,21 @@ fn serialize_http1_request(
         out.extend_from_slice(v);
         out.extend_from_slice(b"\r\n");
     }
-    if !body.is_empty()
-        || matches!(
-            req.method,
-            HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch
-        )
-    {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    if use_chunked {
+        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+        write_chunked_body_and_trailers(&mut out, body, trailers.unwrap());
+    } else {
+        if !body.is_empty()
+            || matches!(
+                req.method,
+                HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch
+            )
+        {
+            out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
     }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
     out
 }
 
@@ -1378,29 +1644,35 @@ fn tcp_send_all(cap: u32, data: &[u8]) -> Result<(), u8> {
     Ok(())
 }
 
-fn exchange_plain_http(sock_cap: u32, req_bytes: &[u8]) -> Result<Vec<u8>, u8> {
+fn exchange_plain_http(
+    sock_cap: u32,
+    req_bytes: &[u8],
+    is_head: bool,
+    first_byte_timeout: Option<u64>,
+    between_bytes_timeout: Option<u64>,
+) -> Result<Vec<u8>, u8> {
     tcp_send_all(sock_cap, req_bytes)?;
     let mut resp = Vec::with_capacity(4096);
     let mut buf = [0u8; 16_384];
     loop {
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_NET_RECV,
-            handle: sock_cap,
-            ptr: buf.as_mut_ptr() as u32,
-            len: buf.len() as u32,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            return Err(HTTP_ERR_CONNECTION_TERMINATED);
-        }
-        if cqe.status == 0 {
-            break;
-        }
-        let n = (cqe.status as usize).min(buf.len());
+        let timeout = if resp.is_empty() {
+            first_byte_timeout
+        } else {
+            between_bytes_timeout
+        };
+        let n = match recv_with_timeout(sock_cap, &mut buf, timeout) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(RecvErr::TimedOut) => return Err(HTTP_ERR_CONNECTION_READ_TIMEOUT),
+            Err(RecvErr::Io) => return Err(HTTP_ERR_CONNECTION_TERMINATED),
+        };
         if resp.len().saturating_add(n) > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
             return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
         }
         resp.extend_from_slice(&buf[..n]);
+        if is_response_framing_complete(&resp, is_head) {
+            break;
+        }
     }
     Ok(resp)
 }
@@ -1410,6 +1682,9 @@ fn exchange_https(
     sock_cap: u32,
     sni: &str,
     req_bytes: &[u8],
+    is_head: bool,
+    first_byte_timeout: Option<u64>,
+    between_bytes_timeout: Option<u64>,
 ) -> Result<(Vec<u8>, bool), u8> {
     if svc_handle == 0 {
         return Err(HTTP_ERR_TLS_PROTOCOL_ERROR);
@@ -1431,7 +1706,15 @@ fn exchange_https(
     }
     let tls_id = u32::from_le_bytes(rep[1..5].try_into().unwrap());
 
-    let res = run_https_session(svc_handle, tls_id, sock_cap, req_bytes);
+    let res = run_https_session(
+        svc_handle,
+        tls_id,
+        sock_cap,
+        req_bytes,
+        is_head,
+        first_byte_timeout,
+        between_bytes_timeout,
+    );
 
     let mut close_req = [0u8; 6];
     close_req[0..2].copy_from_slice(&SVC_TLS_CLOSE.to_le_bytes());
@@ -1484,6 +1767,9 @@ fn run_https_session(
     tls_id: u32,
     sock_cap: u32,
     req_bytes: &[u8],
+    is_head: bool,
+    first_byte_timeout: Option<u64>,
+    between_bytes_timeout: Option<u64>,
 ) -> Result<(Vec<u8>, bool), u8> {
     const TLS_PLAIN_CHUNK_BYTES: usize = 512 * 1024;
     let mut resp = Vec::with_capacity(4096);
@@ -1497,17 +1783,12 @@ fn run_https_session(
         tcp_send_all(sock_cap, &c0)?;
     }
     while !hs_done && !peer_eof {
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_NET_RECV,
-            handle: sock_cap,
-            ptr: recv_buf.as_mut_ptr() as u32,
-            len: recv_buf.len() as u32,
-            ..GuestSqe::default()
-        });
-        if cqe.status <= 0 {
-            return Err(HTTP_ERR_TLS_PROTOCOL_ERROR);
-        }
-        let n = (cqe.status as usize).min(recv_buf.len());
+        let n = match recv_with_timeout(sock_cap, &mut recv_buf, first_byte_timeout) {
+            Ok(0) => return Err(HTTP_ERR_TLS_PROTOCOL_ERROR),
+            Ok(n) => n,
+            Err(RecvErr::TimedOut) => return Err(HTTP_ERR_CONNECTION_READ_TIMEOUT),
+            Err(RecvErr::Io) => return Err(HTTP_ERR_TLS_PROTOCOL_ERROR),
+        };
         let (done, eof, plain, cipher) = tls_feed(svc_handle, tls_id, &[], &recv_buf[..n])?;
         if !cipher.is_empty() {
             tcp_send_all(sock_cap, &cipher)?;
@@ -1536,22 +1817,19 @@ fn run_https_session(
         }
     }
 
-    // 3. Receive encrypted HTTP response until TLS close_notify (`peer_eof`) or TCP EOF.
-    while !peer_eof {
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_NET_RECV,
-            handle: sock_cap,
-            ptr: recv_buf.as_mut_ptr() as u32,
-            len: recv_buf.len() as u32,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            return Err(HTTP_ERR_CONNECTION_TERMINATED);
-        }
-        if cqe.status == 0 {
-            break;
-        }
-        let n = (cqe.status as usize).min(recv_buf.len());
+    // 3. Receive encrypted HTTP response until framing completes, TLS close_notify, or TCP EOF.
+    while !peer_eof && !is_response_framing_complete(&resp, is_head) {
+        let timeout = if resp.is_empty() {
+            first_byte_timeout
+        } else {
+            between_bytes_timeout
+        };
+        let n = match recv_with_timeout(sock_cap, &mut recv_buf, timeout) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(RecvErr::TimedOut) => return Err(HTTP_ERR_CONNECTION_READ_TIMEOUT),
+            Err(RecvErr::Io) => return Err(HTTP_ERR_CONNECTION_TERMINATED),
+        };
         let (_, eof, plain, cipher) = tls_feed(svc_handle, tls_id, &[], &recv_buf[..n])?;
         if !cipher.is_empty() {
             tcp_send_all(sock_cap, &cipher)?;
@@ -1581,11 +1859,9 @@ pub fn parse_http1_response(raw: &[u8]) -> Result<ParsedHttpResponse, u8> {
     parse_http1_response_checked(raw, true, false)
 }
 
-pub fn parse_http1_response_checked(
-    raw: &[u8],
-    eof_authenticated: bool,
-    is_head: bool,
-) -> Result<ParsedHttpResponse, u8> {
+/// Parses one response header block starting at `raw`, returning
+/// `(status, headers, content_len, is_chunked, body_offset)`.
+fn parse_response_head(raw: &[u8]) -> Result<(u16, HeaderList, Option<usize>, bool, usize), u8> {
     let hdr_end = find_crlf2(raw).ok_or(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE)?;
     if hdr_end > MAX_HTTP_HEADER_BYTES {
         return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
@@ -1610,14 +1886,72 @@ pub fn parse_http1_response_checked(
         .ok()
         .filter(|&c| (100..=599).contains(&c))
         .ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-
     let (headers, content_len, is_chunked) = parse_header_lines(lines)?;
-    // RFC 9112 §6.3: responses to HEAD and 1xx/204/304 status codes never carry
+    Ok((status, headers, content_len, is_chunked, hdr_end + 4))
+}
+
+/// Returns `true` when `raw` already contains a complete framed HTTP/1.1
+/// response (skipping any 1xx interim blocks) or an unrecoverable framing error
+/// so the client stops waiting instead of blocking until peer EOF.
+fn is_response_framing_complete(raw: &[u8], is_head: bool) -> bool {
+    let mut pos = 0usize;
+    for _ in 0..=MAX_INTERIM_RESPONSES {
+        match parse_response_head(&raw[pos..]) {
+            Ok((status, _, content_len, is_chunked, body_off)) => {
+                if (100..200).contains(&status) && status != 101 {
+                    pos += body_off;
+                    continue;
+                }
+                if is_head || status == 101 || status == 204 || status == 304 {
+                    return true;
+                }
+                let body_raw = &raw[pos + body_off..];
+                if is_chunked {
+                    let mut scanner = ChunkFrameScanner::new();
+                    return matches!(scanner.advance(body_raw), Ok(true) | Err(()));
+                }
+                if let Some(cl) = content_len {
+                    return body_raw.len() >= cl;
+                }
+                // Close-delimited response: must wait for peer EOF.
+                return false;
+            }
+            Err(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE) => return false,
+            Err(_) => return true,
+        }
+    }
+    true
+}
+
+pub fn parse_http1_response_checked(
+    raw: &[u8],
+    eof_authenticated: bool,
+    is_head: bool,
+) -> Result<ParsedHttpResponse, u8> {
+    // RFC 9110 §15.2: skip interim 1xx responses (other than 101 Switching
+    // Protocols) and parse the final response block that follows.
+    let mut pos = 0usize;
+    let (status, headers, content_len, is_chunked, body_off) = {
+        let mut interim = 0usize;
+        loop {
+            let parsed = parse_response_head(&raw[pos..])?;
+            if (100..200).contains(&parsed.0) && parsed.0 != 101 {
+                interim += 1;
+                if interim > MAX_INTERIM_RESPONSES {
+                    return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+                }
+                pos += parsed.4;
+                continue;
+            }
+            break parsed;
+        }
+    };
+    // RFC 9112 §6.3: responses to HEAD and 101/204/304 status codes never carry
     // a message body regardless of Content-Length or Transfer-Encoding.
-    if is_head || (100..200).contains(&status) || status == 204 || status == 304 {
+    if is_head || status == 101 || status == 204 || status == 304 {
         return Ok((status, headers, Vec::new(), None));
     }
-    let body_raw = &raw[hdr_end + 4..];
+    let body_raw = &raw[pos + body_off..];
     let (body, trailers) = if is_chunked {
         decode_chunked_body(body_raw)?
     } else if let Some(cl) = content_len {
@@ -1930,30 +2264,65 @@ pub fn serialize_http1_response(
     headers: &[(String, Vec<u8>)],
     body: &[u8],
 ) -> Vec<u8> {
+    serialize_http1_response_with_trailers(status, headers, body, None)
+}
+
+pub fn serialize_http1_response_with_trailers(
+    status: u16,
+    headers: &[(String, Vec<u8>)],
+    body: &[u8],
+    trailers: Option<&[(String, Vec<u8>)]>,
+) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
+        206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
+        303 => "See Other",
         304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
-        _ => "OK",
+        504 => "Gateway Timeout",
+        _ => "",
     };
     let forbid_content_length = (100..200).contains(&status) || status == 204;
-    let forbid_body = forbid_content_length || status == 304;
+    let is_304 = status == 304;
+    let forbid_body = forbid_content_length || is_304;
+    let use_chunked = !forbid_body && trailers.is_some_and(|t| !t.is_empty());
     let mut out = Vec::with_capacity(256 + if forbid_body { 0 } else { body.len() });
     out.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    let mut guest_304_cl: Option<&[u8]> = None;
     for (k, v) in headers {
-        // Always emit exact Content-Length derived from `body.len()`, strip
-        // hop-by-hop headers, and reject any invalid header syntax.
+        if is_304
+            && k.eq_ignore_ascii_case("content-length")
+            && !v.is_empty()
+            && v.iter().all(|b| b.is_ascii_digit())
+        {
+            guest_304_cl = Some(v.as_slice());
+            continue;
+        }
+        // Always emit exact Content-Length derived from `body.len()` (or
+        // chunked encoding for trailers), strip hop-by-hop headers, and reject
+        // invalid header syntax.
         if is_hop_by_hop_or_managed_header(k, false)
             || !is_valid_header_name(k)
             || !is_valid_header_value(v)
@@ -1965,13 +2334,27 @@ pub fn serialize_http1_response(
         out.extend_from_slice(v);
         out.extend_from_slice(b"\r\n");
     }
-    if !forbid_content_length {
-        let len = if forbid_body { 0 } else { body.len() };
-        out.extend_from_slice(format!("Content-Length: {len}\r\n").as_bytes());
-    }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    if !forbid_body {
-        out.extend_from_slice(body);
+    if is_304 {
+        // RFC 9110 §8.6: on 304 Not Modified, preserve a valid guest
+        // Content-Length (representing the 200 payload length) rather than
+        // fabricating Content-Length: 0, and never emit body bytes.
+        if let Some(cl) = guest_304_cl {
+            out.extend_from_slice(b"Content-Length: ");
+            out.extend_from_slice(cl);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+    } else if use_chunked {
+        out.extend_from_slice(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        write_chunked_body_and_trailers(&mut out, body, trailers.unwrap());
+    } else {
+        if !forbid_content_length {
+            out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+        if !forbid_body {
+            out.extend_from_slice(body);
+        }
     }
     out
 }
@@ -2066,7 +2449,8 @@ pub enum AcceptError {
     ClientRequest,
 }
 
-/// Accepts one TCP client and reads a complete HTTP/1.1 request from it.
+/// Accepts one TCP client and reads a complete HTTP/1.1 request from it,
+/// enforcing header and body-idle deadlines to defend against slowloris DoS.
 pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest), AcceptError> {
     let acqe = ring_submit_one(GuestSqe {
         opcode: OP_NET_ACCEPT,
@@ -2082,19 +2466,46 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
     let mut hdr_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
     let mut chunk_scanner: Option<ChunkFrameScanner> = None;
+    let header_deadline = clock_read_u64(CLOCK_MONOTONIC_NS)
+        .unwrap_or(0)
+        .saturating_add(SERVER_HEADER_TIMEOUT_NS);
 
     loop {
-        let rcqe = ring_submit_one(GuestSqe {
-            opcode: OP_NET_RECV,
-            handle: client_cap,
-            ptr: buf.as_mut_ptr() as u32,
-            len: buf.len() as u32,
-            ..GuestSqe::default()
-        });
-        if rcqe.status <= 0 {
-            break;
-        }
-        let n = (rcqe.status as usize).min(buf.len());
+        let timeout_ns = if hdr_end.is_none() {
+            let now = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
+            if now >= header_deadline {
+                let _ = tcp_send_all(
+                    client_cap,
+                    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = ring_submit_one(GuestSqe {
+                    opcode: OP_IO_CLOSE,
+                    handle: client_cap,
+                    ..GuestSqe::default()
+                });
+                return Err(AcceptError::ClientRequest);
+            }
+            header_deadline - now
+        } else {
+            SERVER_IDLE_TIMEOUT_NS
+        };
+        let n = match recv_with_timeout(client_cap, &mut buf, Some(timeout_ns)) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(RecvErr::TimedOut) => {
+                let _ = tcp_send_all(
+                    client_cap,
+                    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = ring_submit_one(GuestSqe {
+                    opcode: OP_IO_CLOSE,
+                    handle: client_cap,
+                    ..GuestSqe::default()
+                });
+                return Err(AcceptError::ClientRequest);
+            }
+            Err(RecvErr::Io) => break,
+        };
         if raw.len().saturating_add(n) > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
             let _ = ring_submit_one(GuestSqe {
                 opcode: OP_IO_CLOSE,
@@ -2114,11 +2525,22 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
                     .ok()
                     .and_then(|head| parse_header_lines(head.split("\r\n").skip(1)).ok())
                 {
-                    Some((_, cl, chunked)) => {
+                    Some((hdrs, cl, chunked)) => {
+                        let expect_continue = hdrs
+                            .iter()
+                            .any(|(k, v)| k == "expect" && v.eq_ignore_ascii_case(b"100-continue"));
                         if chunked {
                             chunk_scanner = Some(ChunkFrameScanner::new());
+                            if expect_continue && raw.len() == he + 4 {
+                                let _ = tcp_send_all(client_cap, b"HTTP/1.1 100 Continue\r\n\r\n");
+                            }
                         } else {
-                            expected_total = Some(he + 4 + cl.unwrap_or(0));
+                            let body_len = cl.unwrap_or(0);
+                            let total = he + 4 + body_len;
+                            expected_total = Some(total);
+                            if expect_continue && body_len > 0 && raw.len() < total {
+                                let _ = tcp_send_all(client_cap, b"HTTP/1.1 100 Continue\r\n\r\n");
+                            }
                         }
                     }
                     // Malformed header block: break immediately to send 400 Bad Request.
@@ -2246,20 +2668,23 @@ fn arg_u64(args: &[CoreVal], idx: usize) -> u64 {
     args.get(idx).map_or(0u64, |v| v.as_i64() as u64)
 }
 
-/// Reclaims any `stream_buffers` entry owned by a dropped HTTP resource.
+/// Reclaims any `stream_buffers` and `stream_trailers` entries owned by a dropped HTTP resource.
 pub fn reclaim_dropped_http_resource(
     stream_buffers: &mut std::collections::BTreeMap<u32, Vec<u8>>,
+    stream_trailers: &mut std::collections::BTreeMap<u32, Vec<(String, Vec<u8>)>>,
     dropped: &HostResource,
 ) {
     match dropped {
         HostResource::HttpOutgoingRequest { body_buf_id, .. }
         | HostResource::HttpOutgoingResponse { body_buf_id, .. } => {
             stream_buffers.remove(body_buf_id);
+            stream_trailers.remove(body_buf_id);
         }
         HostResource::HttpFutureIncomingResponse {
             pending: Some(req), ..
         } => {
             stream_buffers.remove(&req.body_buf_id);
+            stream_trailers.remove(&req.body_buf_id);
         }
         _ => {}
     }
