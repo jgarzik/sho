@@ -1,0 +1,570 @@
+//! Domain lifecycle, unified RAII `NodeDomain` launcher, and top-level
+//! execution dispatch for `shojs`.
+
+mod esm_repl;
+mod wasi;
+mod workers;
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
+
+use shoken::{
+    CapTable, ChannelEndpoint, DomainHandle, DomainOutcome, DomainSpec, InstanceConfig, Kernel, Val,
+};
+
+use crate::cli::{BuiltinRegistry, CliError, InputType, JsModules, WasiDirMap, detect_input_type};
+use crate::sandbox::SandboxPolicy;
+use crate::service::{HostServiceBroker, SharedServiceBroker, WorkerSpawnCtx};
+
+#[cfg(test)]
+pub(crate) use self::esm_repl::{
+    collect_relative_esm_graph, extract_relative_esm_specifiers, run_repl_io,
+};
+pub(crate) use self::esm_repl::{run_js_module, run_repl};
+pub(crate) use self::wasi::serve_wasi_http;
+pub(crate) use self::workers::{WorkerSpawnRequest, spawn_worker_domain};
+
+use self::wasi::{run_wasi_bytes, run_wasm_bytes};
+
+/// Shared execution options for CLI script, module, WASM, and REPL entrypoints.
+pub(crate) struct RunOptions<'a> {
+    pub(crate) fuel: u64,
+    pub(crate) workers: usize,
+    pub(crate) policy: &'a SandboxPolicy,
+    pub(crate) argv: Vec<String>,
+    pub(crate) conditions: &'a [String],
+    pub(crate) preloads: &'a [String],
+    pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
+    pub(crate) no_osr: bool,
+    pub(crate) wasi_dirs: &'a [WasiDirMap],
+}
+
+/// Writes a single line to stdout, ignoring `EPIPE` so closing a downstream
+/// pipe (`shojs ... | head -n1`) terminates cleanly without panicking.
+pub(crate) fn write_stdout_line(line: &str) {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if let Err(e) = writeln!(handle, "{line}")
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        let _ = writeln!(io::stderr(), "stdout write error: {e}");
+    }
+}
+
+pub(super) fn default_log_sink() -> Arc<dyn Fn(&str) + Send + Sync> {
+    Arc::new(|line: &str| write_stdout_line(line))
+}
+
+/// Unified parsed guest reply over the `eval_ipc` output channel.
+pub(super) enum GuestReply {
+    Exit { code: i32, body: String },
+    Error(String),
+    Value(String),
+}
+
+pub(super) fn parse_guest_reply(reply: &[u8]) -> GuestReply {
+    let s = String::from_utf8_lossy(reply);
+    if let Some(rest) = s.strip_prefix("\0EXIT") {
+        let (code_str, body) = rest.split_once('\n').unwrap_or((rest, ""));
+        let code = code_str.trim().parse::<i32>().unwrap_or(0);
+        GuestReply::Exit {
+            code,
+            body: body.to_owned(),
+        }
+    } else if s.starts_with("Error: ") {
+        GuestReply::Error(s.into_owned())
+    } else {
+        GuestReply::Value(s.into_owned())
+    }
+}
+
+pub(super) fn decode_guest_reply(reply: &[u8], print_result: bool) -> Result<u8, CliError> {
+    match parse_guest_reply(reply) {
+        GuestReply::Exit { code, body } => {
+            if print_result && !body.is_empty() {
+                write_stdout_line(&body);
+            }
+            Ok((code & 0xff) as u8)
+        }
+        GuestReply::Error(err) => Err(CliError::Guest(err)),
+        GuestReply::Value(val) => {
+            if print_result {
+                write_stdout_line(&val);
+            }
+            Ok(0)
+        }
+    }
+}
+
+pub(super) fn validate_module_spec(spec: &str) -> Result<(), CliError> {
+    if spec.contains(['\n', '\r', '\0']) {
+        return Err(CliError::Config(format!(
+            "module specifier contains disallowed control character: `{spec:?}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Configuration for launching a Node-compatible `shomado_js` guest domain.
+pub(super) struct NodeDomainConfig<'a> {
+    pub(super) kernel: Arc<Kernel>,
+    pub(super) modules: JsModules,
+    pub(super) policy: &'a SandboxPolicy,
+    pub(super) fuel: u64,
+    pub(super) argv: Vec<String>,
+    pub(super) cwd_override: Option<String>,
+    pub(super) attach_stdio: bool,
+    pub(super) in_slots: usize,
+    pub(super) in_max_msg: usize,
+    pub(super) out_slots: usize,
+    pub(super) log_sink: Arc<dyn Fn(&str) + Send + Sync>,
+    pub(super) unlimited_logs: bool,
+    pub(super) conditions: Vec<String>,
+    pub(super) active_workers: Arc<AtomicUsize>,
+    pub(super) worker_parent_channels: Option<(ChannelEndpoint, ChannelEndpoint)>,
+    pub(super) code_cache: Option<Arc<dyn shoken::CodeCache>>,
+    pub(super) no_osr: bool,
+}
+
+pub(super) enum BootOutcome {
+    Ready,
+    EarlyExit(Result<u8, CliError>),
+    ChannelClosed,
+}
+
+/// RAII wrapper around a running Node-compatible `shomado_js` guest domain and
+/// its paired inline [`SharedServiceBroker`].
+///
+/// Dropping a `NodeDomain` without calling [`Self::finish`] (or
+/// [`Self::into_parts`]) closes its input channel, cancels and joins the guest
+/// domain (bounded), and shuts down the host service broker on the host thread
+/// so early-return error paths never leak child workers or live domains.
+pub(super) struct NodeDomain {
+    in_tx: Option<ChannelEndpoint>,
+    out_rx: Option<ChannelEndpoint>,
+    domain: Option<DomainHandle>,
+    broker: Option<SharedServiceBroker>,
+    h_svc: u32,
+    h_evt_rx: u32,
+    h_parent_rx: u32,
+    h_parent_tx: u32,
+    dirs: Vec<(u32, String, bool)>,
+}
+
+pub(super) struct BootParams<'a> {
+    pub(super) worker_id: u32,
+    pub(super) worker_data: Option<&'a str>,
+    pub(super) conditions: &'a [String],
+    pub(super) preloads: &'a [String],
+    pub(super) entry_path: Option<&'a str>,
+    pub(super) mode: &'a str,
+    pub(super) print_result: bool,
+}
+
+impl NodeDomain {
+    pub(super) fn spawn(cfg: NodeDomainConfig<'_>) -> Result<Self, CliError> {
+        let (in_tx, in_rx) = cfg.kernel.create_channel(cfg.in_slots, cfg.in_max_msg);
+        let (out_tx, out_rx) = cfg.kernel.create_channel(cfg.out_slots, 4 * 1024 * 1024);
+        let (evt_tx, evt_rx) = cfg.kernel.create_channel(64, 16 * 1024 * 1024);
+
+        let mut caps = CapTable::new();
+        caps.set_max_open_fds(4_096);
+        let dirs = cfg
+            .policy
+            .apply_to_caps(&mut caps, cfg.argv, cfg.attach_stdio)
+            .map_err(CliError::Config)?;
+        if let Some(cwd) = cfg.cwd_override {
+            caps.set_cwd(cwd);
+        }
+        let h_in = caps
+            .insert(in_rx)
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
+        let h_out = caps
+            .insert(out_tx)
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
+        let h_evt_rx = caps
+            .insert(evt_rx)
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
+
+        let (h_parent_rx, h_parent_tx) = if let Some((prx, ptx)) = cfg.worker_parent_channels {
+            let hr = caps
+                .insert(prx)
+                .map_err(|e| CliError::Runtime(e.to_string()))?
+                .raw();
+            let ht = caps
+                .insert(ptx)
+                .map_err(|e| CliError::Runtime(e.to_string()))?
+                .raw();
+            (hr, ht)
+        } else {
+            (0, 0)
+        };
+
+        let spawn_ctx = WorkerSpawnCtx {
+            kernel: Arc::clone(&cfg.kernel),
+            modules: cfg.modules.clone(),
+            policy: cfg.policy.clone(),
+            fuel: cfg.fuel,
+            conditions: cfg.conditions,
+            active_workers: cfg.active_workers,
+            code_cache: cfg.code_cache.clone(),
+            no_osr: cfg.no_osr,
+        };
+        let broker = SharedServiceBroker::new(HostServiceBroker::new(
+            Instant::now(),
+            cfg.policy.clone(),
+            Some(spawn_ctx),
+            Some(evt_tx),
+        ));
+        let h_svc = caps
+            .insert_service(broker.clone(), 16 * 1024 * 1024, 16 * 1024 * 1024)
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
+
+        let mut spec = DomainSpec::new(cfg.modules.js, "eval_ipc")
+            .with_linked_module("unicode", cfg.modules.unicode)
+            .with_linked_module("regexp", cfg.modules.regexp);
+        for (bundle_id, loader, meta) in cfg.modules.node_bundles {
+            spec = spec.with_lazy_precompiled_module(bundle_id, loader, meta);
+        }
+        if let Some(cache) = cfg.code_cache {
+            spec = spec.with_code_cache(cache);
+        }
+        spec.caps = caps;
+        spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+        spec.log_sink = Some(cfg.log_sink);
+        // Node.js-style CLI sessions routinely compile large user JS files (e.g.
+        // WPT `testharness.js` or bundled libraries) whose inline-IC WASM output
+        // exceeds the conservative micro-domain kernel defaults.
+        spec.max_dynamic_modules = 4096;
+        spec.max_dynamic_module_bytes = 16 * 1024 * 1024;
+        spec.max_dynamic_code_bytes = 64 * 1024 * 1024;
+        if cfg.unlimited_logs {
+            spec.max_log_total_bytes = usize::MAX;
+            spec.max_log_entries = usize::MAX;
+        }
+        spec.config = InstanceConfig {
+            fuel_budget: cfg.fuel,
+            background_osr: !cfg.no_osr,
+            ..spec.config
+        };
+
+        let domain = match cfg.kernel.spawn(spec) {
+            Ok(h) => h,
+            Err(e) => {
+                broker.shutdown();
+                return Err(CliError::Runtime(e.to_string()));
+            }
+        };
+
+        Ok(Self {
+            in_tx: Some(in_tx),
+            out_rx: Some(out_rx),
+            domain: Some(domain),
+            broker: Some(broker),
+            h_svc: h_svc.raw(),
+            h_evt_rx: h_evt_rx.raw(),
+            h_parent_rx,
+            h_parent_tx,
+            dirs,
+        })
+    }
+
+    pub(super) fn boot_envelope(&self, params: &BootParams<'_>) -> Vec<u8> {
+        format_node_boot_envelope(
+            self.h_svc,
+            self.h_evt_rx,
+            self.h_parent_rx,
+            self.h_parent_tx,
+            &self.dirs,
+            params,
+        )
+    }
+
+    pub(super) fn send(&self, msg: Vec<u8>) -> Result<(), CliError> {
+        self.in_tx
+            .as_ref()
+            .ok_or_else(|| CliError::Runtime("domain input channel already closed".to_owned()))?
+            .send_blocking(msg)
+            .map_err(|e| CliError::Runtime(format!("failed to send to guest domain: {e:?}")))
+    }
+
+    pub(super) fn recv(&self) -> Result<Vec<u8>, CliError> {
+        self.out_rx
+            .as_ref()
+            .ok_or_else(|| CliError::Runtime("domain output channel already closed".to_owned()))?
+            .recv_blocking()
+            .map_err(|e| CliError::Runtime(format!("failed to receive from guest domain: {e:?}")))
+    }
+
+    pub(super) fn boot(
+        &self,
+        conditions: &[String],
+        preloads: &[String],
+        entry_path: Option<&str>,
+        mode: &str,
+        print_result: bool,
+    ) -> Result<BootOutcome, CliError> {
+        let env = self.boot_envelope(&BootParams {
+            worker_id: 0,
+            worker_data: None,
+            conditions,
+            preloads,
+            entry_path,
+            mode,
+            print_result,
+        });
+        self.send(env)?;
+        match self.recv() {
+            Ok(boot_reply) => match parse_guest_reply(&boot_reply) {
+                GuestReply::Exit { code, .. } => {
+                    Ok(BootOutcome::EarlyExit(Ok((code & 0xff) as u8)))
+                }
+                GuestReply::Error(err) => Ok(BootOutcome::EarlyExit(Err(CliError::Guest(err)))),
+                GuestReply::Value(_) => Ok(BootOutcome::Ready),
+            },
+            Err(_) => Ok(BootOutcome::ChannelClosed),
+        }
+    }
+
+    /// Gracefully shuts down the domain by closing its input channel, joining
+    /// the domain to completion, and shutting down the host service broker.
+    pub(super) fn finish(mut self) -> (DomainOutcome, ChannelEndpoint) {
+        self.in_tx.take();
+        let outcome = self.domain.take().expect("domain present").join();
+        if let Some(broker) = self.broker.take() {
+            broker.shutdown();
+        }
+        let out_rx = self.out_rx.take().expect("out_rx present");
+        (outcome, out_rx)
+    }
+
+    /// Finishes the domain and maps any trap into `CliError::Runtime`, or
+    /// returns `on_ok` when the domain exited without trapping.
+    pub(super) fn finish_with_trap_check(
+        self,
+        on_ok: Result<u8, CliError>,
+    ) -> Result<u8, CliError> {
+        let (outcome, _) = self.finish();
+        match outcome.result {
+            Ok(_) => on_ok,
+            Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
+        }
+    }
+
+    /// Splits a freshly spawned `NodeDomain` into its owned pieces for
+    /// asynchronous worker management.
+    pub(super) fn into_parts(
+        mut self,
+    ) -> (
+        ChannelEndpoint,
+        ChannelEndpoint,
+        DomainHandle,
+        SharedServiceBroker,
+    ) {
+        let in_tx = self.in_tx.take().expect("in_tx present");
+        let out_rx = self.out_rx.take().expect("out_rx present");
+        let domain = self.domain.take().expect("domain present");
+        let broker = self.broker.take().expect("broker present");
+        (in_tx, out_rx, domain, broker)
+    }
+}
+
+impl Drop for NodeDomain {
+    fn drop(&mut self) {
+        self.in_tx.take();
+        let exited = match self.domain.take() {
+            Some(domain) => {
+                domain.cancel();
+                domain.join_timeout(Duration::from_secs(2)).is_ok()
+            }
+            None => true,
+        };
+        if let Some(broker) = self.broker.take()
+            && exited
+        {
+            broker.shutdown();
+        }
+    }
+}
+
+fn sanitize_boot_line_value(raw: &str) -> String {
+    raw.replace('\r', "\\u000d").replace('\n', "\\u000a")
+}
+
+fn format_node_boot_envelope(
+    svc_call: u32,
+    evt_rx: u32,
+    parent_rx: u32,
+    parent_tx: u32,
+    dirs: &[(u32, String, bool)],
+    params: &BootParams<'_>,
+) -> Vec<u8> {
+    let mut s = String::from("\0NODE_HOST\n");
+    s.push_str(&format!("svc_call={svc_call}\n"));
+    s.push_str(&format!("evt_rx={evt_rx}\n"));
+    s.push_str(&format!("parent_rx={parent_rx}\n"));
+    s.push_str(&format!("parent_tx={parent_tx}\n"));
+    s.push_str(&format!("worker_id={}\n", params.worker_id));
+    if let Some(wd) = params.worker_data {
+        let safe = sanitize_boot_line_value(wd);
+        s.push_str(&format!("worker_data={safe}\n"));
+    }
+    for (h, path, writable) in dirs {
+        let safe = sanitize_boot_line_value(path);
+        s.push_str(&format!("dir={h}:{safe}\n"));
+        if !writable {
+            s.push_str(&format!("ro_dir={h}\n"));
+        }
+    }
+    for c in params.conditions {
+        let safe = sanitize_boot_line_value(c);
+        s.push_str(&format!("cond={safe}\n"));
+    }
+    for r in params.preloads {
+        let safe = sanitize_boot_line_value(r);
+        s.push_str(&format!("require={safe}\n"));
+    }
+    if let Some(ep) = params.entry_path {
+        let safe = sanitize_boot_line_value(ep);
+        s.push_str(&format!("entry={safe}\n"));
+    }
+    s.push_str(&format!("mode={}\n", params.mode));
+    s.push_str(&format!("print={}\n", u8::from(params.print_result)));
+    s.into_bytes()
+}
+
+pub(crate) fn run_bytes(
+    builtins: &BuiltinRegistry,
+    explicit_type: Option<InputType>,
+    path: Option<&Path>,
+    bytes: &[u8],
+    wasm_func: &str,
+    opts: RunOptions<'_>,
+) -> Result<u8, CliError> {
+    match detect_input_type(explicit_type, path, bytes) {
+        InputType::Wasm => {
+            if shoken::component::is_component_binary(bytes) {
+                let comp = shoken::component::decode_component(bytes)
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                let plan = comp
+                    .encode_plan()
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                let wasi_mod = builtins.resolve("wasi")?;
+                let export = if wasm_func == "_start" { "" } else { wasm_func };
+                return run_wasi_bytes(wasi_mod, 1, export, &plan, opts);
+            }
+            if shoken::component::is_core_wasi_preview1(bytes) {
+                let wasi_mod = builtins.resolve("wasi")?;
+                return run_wasi_bytes(wasi_mod, 0, wasm_func, bytes, opts);
+            }
+            if !opts.wasi_dirs.is_empty() {
+                return Err(CliError::Config(
+                    "--dir is only supported when running WASI or Component Model .wasm binaries"
+                        .to_owned(),
+                ));
+            }
+            run_wasm_bytes(bytes, wasm_func, opts.fuel, opts.workers, opts.code_cache)?;
+            Ok(0)
+        }
+        InputType::Js | InputType::Commonjs => {
+            if !opts.wasi_dirs.is_empty() {
+                return Err(CliError::Config(
+                    "--dir is only supported when running WASI or Component Model .wasm binaries"
+                        .to_owned(),
+                ));
+            }
+            let script = std::str::from_utf8(bytes)
+                .map_err(|e| CliError::Io(format!("script is not valid UTF-8: {e}")))?;
+            let modules = builtins.resolve_js_modules()?;
+            run_js_script(modules, path, script, false, opts)
+        }
+        InputType::Module => {
+            if !opts.wasi_dirs.is_empty() {
+                return Err(CliError::Config(
+                    "--dir is only supported when running WASI or Component Model .wasm binaries"
+                        .to_owned(),
+                ));
+            }
+            let script = std::str::from_utf8(bytes)
+                .map_err(|e| CliError::Io(format!("module is not valid UTF-8: {e}")))?;
+            let modules = builtins.resolve_js_modules()?;
+            run_js_module(modules, path, script, opts)
+        }
+    }
+}
+
+pub(crate) struct BrokerShutdownGuard(pub(super) Option<SharedServiceBroker>);
+impl Drop for BrokerShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(b) = self.0.take() {
+            b.shutdown();
+        }
+    }
+}
+
+pub(crate) fn run_js_script(
+    modules: JsModules,
+    entry_path: Option<&Path>,
+    script: &str,
+    print_result: bool,
+    opts: RunOptions<'_>,
+) -> Result<u8, CliError> {
+    let kernel = Arc::new(Kernel::new(opts.workers));
+    let domain = NodeDomain::spawn(NodeDomainConfig {
+        kernel,
+        modules,
+        policy: opts.policy,
+        fuel: opts.fuel,
+        argv: opts.argv,
+        cwd_override: None,
+        attach_stdio: true,
+        in_slots: 8,
+        in_max_msg: script.len().max(128 * 1024),
+        out_slots: 8,
+        log_sink: default_log_sink(),
+        unlimited_logs: false,
+        conditions: opts.conditions.to_vec(),
+        active_workers: Arc::new(AtomicUsize::new(0)),
+        worker_parent_channels: None,
+        code_cache: opts.code_cache,
+        no_osr: opts.no_osr,
+    })?;
+
+    let entry_str = entry_path.map(|p| p.to_string_lossy().into_owned());
+    let mode = if entry_path.is_some() {
+        "commonjs"
+    } else {
+        "script"
+    };
+    match domain.boot(
+        opts.conditions,
+        opts.preloads,
+        entry_str.as_deref(),
+        mode,
+        print_result,
+    )? {
+        BootOutcome::Ready => {}
+        BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
+        BootOutcome::ChannelClosed => {
+            return domain.finish_with_trap_check(Err(CliError::Runtime(
+                "guest domain exited unexpectedly during bootstrap".to_owned(),
+            )));
+        }
+    }
+
+    domain.send(script.as_bytes().to_vec())?;
+    let (outcome, out_rx) = domain.finish();
+    match outcome.result {
+        Ok(_) => {
+            if let Ok(reply) = out_rx.recv_host() {
+                decode_guest_reply(&reply, print_result)
+            } else {
+                Ok(0)
+            }
+        }
+        Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
+    }
+}

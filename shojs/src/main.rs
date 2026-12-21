@@ -59,41 +59,58 @@ fn validate_component_with_wit(
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<u8, CliError> {
+/// Parsed top-level execution mode resolved from CLI flags and stdin TTY state.
+#[derive(Debug, PartialEq, Eq)]
+enum RunMode<'a> {
+    /// Standalone `--wit <PATH>` validation without executing a guest binary.
+    WitOnly {
+        wit_path: &'a Path,
+        wit_world: Option<&'a str>,
+    },
+    /// `--serve <ADDR>` WASI HTTP incoming-handler server.
+    Serve { bind_addr: &'a str, entry: &'a str },
+    /// `-e` / `--eval` or `-p` / `--print` inline JavaScript evaluation.
+    Eval {
+        code: &'a str,
+        print_result: bool,
+        is_module: bool,
+    },
+    /// Explicit `-` positional entrypoint or piped non-TTY stdin.
+    Stdin {
+        argv0: &'a str,
+        forwarded: &'a [String],
+        validate_wit: bool,
+    },
+    /// Explicit file path entrypoint.
+    File {
+        entry: &'a str,
+        forwarded: &'a [String],
+    },
+    /// Interactive JavaScript REPL on a TTY.
+    Repl,
+}
+
+/// Resolves the single active [`RunMode`] and enforces all cross-flag conflicts
+/// upfront before initializing builtins, caches, or domains.
+fn resolve_run_mode<'a>(cli: &'a Cli, stdin_is_tty: bool) -> Result<RunMode<'a>, CliError> {
     if cli.wit_world.is_some() && cli.wit.is_none() {
         return Err(CliError::Config(
             "--wit-world requires --wit <PATH>".to_owned(),
         ));
     }
 
-    // Standalone `--wit <PATH>` validation (no JS eval, no serve, no entry binary).
     if let Some(wit_path) = cli.wit.as_deref()
         && cli.serve.is_none()
         && cli.eval.is_none()
         && cli.print.is_none()
         && cli.entry().is_none()
     {
-        let resolve = shoken::wit::Resolve::parse_path(wit_path).map_err(|e| {
-            CliError::Config(format!("failed to parse WIT `{}`: {e}", wit_path.display()))
-        })?;
-        if let Some(world) = cli.wit_world.as_deref() {
-            resolve.select_world(Some(world)).map_err(|e| {
-                CliError::Config(format!(
-                    "WIT world check failed for `{}`: {e}",
-                    wit_path.display()
-                ))
-            })?;
-        }
-        return Ok(0);
+        return Ok(RunMode::WitOnly {
+            wit_path,
+            wit_world: cli.wit_world.as_deref(),
+        });
     }
 
-    let builtins = BuiltinRegistry::from_cli(&cli);
-    let policy = SandboxPolicy::from_cli(&cli);
-    let code_cache =
-        DiskCodeCache::from_cli(cli.no_code_cache, &policy, cli.code_cache_dir.as_deref());
-    let fuel = cli.fuel.unwrap_or(u64::MAX);
-
-    // 0. `--serve <ADDR>` mode for `wasi:http/incoming-handler` components.
     if let Some(bind_addr) = cli.serve.as_deref() {
         if cli.eval.is_some() || cli.print.is_some() {
             return Err(CliError::Config(
@@ -105,39 +122,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 "--serve requires a Component Model .wasm entry path".to_owned(),
             ));
         };
-        let path = Path::new(entry);
-        let bytes =
-            fs::read(path).map_err(|e| CliError::Io(format!("failed to read `{entry}`: {e}")))?;
-        if !shoken::component::is_component_binary(&bytes) {
-            return Err(CliError::Config(format!(
-                "`{entry}` is not a WebAssembly Component Model binary"
-            )));
-        }
-        if let Some(wit_path) = cli.wit.as_deref() {
-            validate_component_with_wit(wit_path, cli.wit_world.as_deref(), entry, &bytes)?;
-        }
-        let comp = shoken::component::decode_component(&bytes)
-            .map_err(|e| CliError::Runtime(format!("invalid WebAssembly component: {e}")))?;
-        let plan = comp
-            .encode_plan()
-            .map_err(|e| CliError::Runtime(format!("unsupported WebAssembly component: {e}")))?;
-        let wasi_mod = builtins.resolve("wasi")?;
-        let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
-        let opts = RunOptions {
-            fuel,
-            workers: cli.workers,
-            policy: &policy,
-            argv: build_node_argv(&abs_entry.to_string_lossy(), cli.script_args()),
-            conditions: &cli.conditions,
-            preloads: &cli.require,
-            code_cache,
-            no_osr: cli.no_osr,
-            wasi_dirs: &cli.dir,
-        };
-        return serve_wasi_http(wasi_mod, bind_addr, &plan, opts);
+        return Ok(RunMode::Serve { bind_addr, entry });
     }
 
-    // 1. `-e` / `--eval` or `-p` / `--print` inline JavaScript evaluation.
     if let Some(code) = cli.eval.as_deref().or(cli.print.as_deref()) {
         if cli.wit.is_some() {
             return Err(CliError::Config(
@@ -156,113 +143,37 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             ));
         }
         let print_result = cli.print.is_some();
-        if print_result && cli.input_type == Some(InputType::Module) {
+        let is_module = cli.input_type == Some(InputType::Module);
+        if print_result && is_module {
             return Err(CliError::Config(
                 "--print cannot be combined with `--input-type module`".to_owned(),
             ));
         }
-        let opts = RunOptions {
-            fuel,
-            workers: cli.workers,
-            policy: &policy,
-            argv: build_node_argv("", cli.script_args()),
-            conditions: &cli.conditions,
-            preloads: &cli.require,
-            code_cache,
-            no_osr: cli.no_osr,
-            wasi_dirs: &cli.dir,
-        };
-        let modules = builtins.resolve_js_modules()?;
-        if cli.input_type == Some(InputType::Module) {
-            return run_js_module(modules, None, code, opts);
-        }
-        return run_js_script(modules, None, code, print_result, opts);
+        return Ok(RunMode::Eval {
+            code,
+            print_result,
+            is_module,
+        });
     }
 
-    // 2. Explicit file path or `-` (stdin).
     if let Some(entry) = cli.entry() {
         let forwarded = cli.script_args();
         if entry == "-" {
-            let mut bytes = Vec::new();
-            io::stdin()
-                .read_to_end(&mut bytes)
-                .map_err(|e| CliError::Io(format!("failed to read stdin: {e}")))?;
-            if let Some(wit_path) = cli.wit.as_deref() {
-                validate_component_with_wit(wit_path, cli.wit_world.as_deref(), "-", &bytes)?;
-            }
-            let opts = RunOptions {
-                fuel,
-                workers: cli.workers,
-                policy: &policy,
-                argv: build_node_argv("-", forwarded),
-                conditions: &cli.conditions,
-                preloads: &cli.require,
-                code_cache,
-                no_osr: cli.no_osr,
-                wasi_dirs: &cli.dir,
-            };
-            return run_bytes(
-                &builtins,
-                cli.input_type,
-                None,
-                &bytes,
-                &cli.wasm_func,
-                opts,
-            );
+            return Ok(RunMode::Stdin {
+                argv0: "-",
+                forwarded,
+                validate_wit: true,
+            });
         }
-        let path = Path::new(entry);
-        let bytes =
-            fs::read(path).map_err(|e| CliError::Io(format!("failed to read `{entry}`: {e}")))?;
-        if let Some(wit_path) = cli.wit.as_deref() {
-            validate_component_with_wit(wit_path, cli.wit_world.as_deref(), entry, &bytes)?;
-        }
-        let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
-        let opts = RunOptions {
-            fuel,
-            workers: cli.workers,
-            policy: &policy,
-            argv: build_node_argv(&abs_entry.to_string_lossy(), forwarded),
-            conditions: &cli.conditions,
-            preloads: &cli.require,
-            code_cache,
-            no_osr: cli.no_osr,
-            wasi_dirs: &cli.dir,
-        };
-        return run_bytes(
-            &builtins,
-            cli.input_type,
-            Some(&abs_entry),
-            &bytes,
-            &cli.wasm_func,
-            opts,
-        );
+        return Ok(RunMode::File { entry, forwarded });
     }
 
-    // 3. No positional entrypoint: piped stdin executes; interactive TTY launches REPL.
-    if !io::stdin().is_terminal() {
-        let mut bytes = Vec::new();
-        io::stdin()
-            .read_to_end(&mut bytes)
-            .map_err(|e| CliError::Io(format!("failed to read stdin: {e}")))?;
-        let opts = RunOptions {
-            fuel,
-            workers: cli.workers,
-            policy: &policy,
-            argv: build_node_argv("", &[]),
-            conditions: &cli.conditions,
-            preloads: &cli.require,
-            code_cache,
-            no_osr: cli.no_osr,
-            wasi_dirs: &cli.dir,
-        };
-        return run_bytes(
-            &builtins,
-            cli.input_type,
-            None,
-            &bytes,
-            &cli.wasm_func,
-            opts,
-        );
+    if !stdin_is_tty {
+        return Ok(RunMode::Stdin {
+            argv0: "",
+            forwarded: &[],
+            validate_wit: false,
+        });
     }
 
     if cli.input_type == Some(InputType::Wasm) {
@@ -276,19 +187,134 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 .to_owned(),
         ));
     }
-    let modules = builtins.resolve_js_modules()?;
-    let opts = RunOptions {
+    Ok(RunMode::Repl)
+}
+
+fn run(cli: Cli) -> Result<u8, CliError> {
+    let mode = resolve_run_mode(&cli, io::stdin().is_terminal())?;
+
+    if let RunMode::WitOnly {
+        wit_path,
+        wit_world,
+    } = mode
+    {
+        let resolve = shoken::wit::Resolve::parse_path(wit_path).map_err(|e| {
+            CliError::Config(format!("failed to parse WIT `{}`: {e}", wit_path.display()))
+        })?;
+        if let Some(world) = wit_world {
+            resolve.select_world(Some(world)).map_err(|e| {
+                CliError::Config(format!(
+                    "WIT world check failed for `{}`: {e}",
+                    wit_path.display()
+                ))
+            })?;
+        }
+        return Ok(0);
+    }
+
+    let builtins = BuiltinRegistry::from_cli(&cli);
+    let policy = SandboxPolicy::from_cli(&cli);
+    let code_cache =
+        DiskCodeCache::from_cli(cli.no_code_cache, &policy, cli.code_cache_dir.as_deref());
+    let fuel = cli.fuel.unwrap_or(u64::MAX);
+    let make_opts = |argv: Vec<String>| RunOptions {
         fuel,
         workers: cli.workers,
         policy: &policy,
-        argv: build_node_argv("", &[]),
+        argv,
         conditions: &cli.conditions,
         preloads: &cli.require,
         code_cache,
         no_osr: cli.no_osr,
         wasi_dirs: &cli.dir,
     };
-    run_repl(modules, opts)
+
+    match mode {
+        RunMode::WitOnly { .. } => unreachable!(),
+        RunMode::Serve { bind_addr, entry } => {
+            let path = Path::new(entry);
+            let bytes = fs::read(path)
+                .map_err(|e| CliError::Io(format!("failed to read `{entry}`: {e}")))?;
+            if !shoken::component::is_component_binary(&bytes) {
+                return Err(CliError::Config(format!(
+                    "`{entry}` is not a WebAssembly Component Model binary"
+                )));
+            }
+            if let Some(wit_path) = cli.wit.as_deref() {
+                validate_component_with_wit(wit_path, cli.wit_world.as_deref(), entry, &bytes)?;
+            }
+            let comp = shoken::component::decode_component(&bytes)
+                .map_err(|e| CliError::Runtime(format!("invalid WebAssembly component: {e}")))?;
+            let plan = comp.encode_plan().map_err(|e| {
+                CliError::Runtime(format!("unsupported WebAssembly component: {e}"))
+            })?;
+            let wasi_mod = builtins.resolve("wasi")?;
+            let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
+            let opts = make_opts(build_node_argv(
+                &abs_entry.to_string_lossy(),
+                cli.script_args(),
+            ));
+            serve_wasi_http(wasi_mod, bind_addr, &plan, opts)
+        }
+        RunMode::Eval {
+            code,
+            print_result,
+            is_module,
+        } => {
+            let opts = make_opts(build_node_argv("", cli.script_args()));
+            let modules = builtins.resolve_js_modules()?;
+            if is_module {
+                run_js_module(modules, None, code, opts)
+            } else {
+                run_js_script(modules, None, code, print_result, opts)
+            }
+        }
+        RunMode::Stdin {
+            argv0,
+            forwarded,
+            validate_wit,
+        } => {
+            let mut bytes = Vec::new();
+            io::stdin()
+                .read_to_end(&mut bytes)
+                .map_err(|e| CliError::Io(format!("failed to read stdin: {e}")))?;
+            if validate_wit && let Some(wit_path) = cli.wit.as_deref() {
+                validate_component_with_wit(wit_path, cli.wit_world.as_deref(), "-", &bytes)?;
+            }
+            let opts = make_opts(build_node_argv(argv0, forwarded));
+            run_bytes(
+                &builtins,
+                cli.input_type,
+                None,
+                &bytes,
+                &cli.wasm_func,
+                opts,
+            )
+        }
+        RunMode::File { entry, forwarded } => {
+            let path = Path::new(entry);
+            let bytes = fs::read(path)
+                .map_err(|e| CliError::Io(format!("failed to read `{entry}`: {e}")))?;
+            if let Some(wit_path) = cli.wit.as_deref() {
+                validate_component_with_wit(wit_path, cli.wit_world.as_deref(), entry, &bytes)?;
+            }
+            let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
+            let opts = make_opts(build_node_argv(&abs_entry.to_string_lossy(), forwarded));
+            run_bytes(
+                &builtins,
+                cli.input_type,
+                Some(&abs_entry),
+                &bytes,
+                &cli.wasm_func,
+                opts,
+            )
+        }
+        RunMode::Repl => {
+            let modules = builtins.resolve_js_modules()?;
+            let opts = make_opts(build_node_argv("", &[]));
+            run_repl(modules, opts)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -769,6 +795,90 @@ mod tests {
             extract_top_level_json_string("{\"name\":\"\\\u{00E9}\",\"type\":\"module\"}", "type"),
             None
         );
+    }
+
+    #[test]
+    fn resolve_run_mode_parses_all_variants_and_rejects_conflicts() {
+        use crate::{RunMode, resolve_run_mode};
+
+        let c_wit =
+            Cli::try_parse_from(["shojs", "--wit", "world.wit", "--wit-world", "w"]).unwrap();
+        assert_eq!(
+            resolve_run_mode(&c_wit, true).unwrap(),
+            RunMode::WitOnly {
+                wit_path: Path::new("world.wit"),
+                wit_world: Some("w"),
+            }
+        );
+
+        let c_serve =
+            Cli::try_parse_from(["shojs", "--serve", "127.0.0.1:8080", "app.wasm"]).unwrap();
+        assert_eq!(
+            resolve_run_mode(&c_serve, true).unwrap(),
+            RunMode::Serve {
+                bind_addr: "127.0.0.1:8080",
+                entry: "app.wasm",
+            }
+        );
+
+        let c_eval = Cli::try_parse_from(["shojs", "-p", "1+2"]).unwrap();
+        assert_eq!(
+            resolve_run_mode(&c_eval, true).unwrap(),
+            RunMode::Eval {
+                code: "1+2",
+                print_result: true,
+                is_module: false,
+            }
+        );
+
+        let c_stdin = Cli::try_parse_from(["shojs", "-", "--flag"]).unwrap();
+        assert_eq!(
+            resolve_run_mode(&c_stdin, true).unwrap(),
+            RunMode::Stdin {
+                argv0: "-",
+                forwarded: &["--flag".to_owned()],
+                validate_wit: true,
+            }
+        );
+
+        let c_pipe = Cli::try_parse_from(["shojs"]).unwrap();
+        assert_eq!(
+            resolve_run_mode(&c_pipe, false).unwrap(),
+            RunMode::Stdin {
+                argv0: "",
+                forwarded: &[],
+                validate_wit: false,
+            }
+        );
+        assert_eq!(resolve_run_mode(&c_pipe, true).unwrap(), RunMode::Repl);
+
+        let c_file = Cli::try_parse_from(["shojs", "index.js", "arg1"]).unwrap();
+        assert_eq!(
+            resolve_run_mode(&c_file, true).unwrap(),
+            RunMode::File {
+                entry: "index.js",
+                forwarded: &["arg1".to_owned()],
+            }
+        );
+
+        // Cross-flag conflicts must fail upfront before initializing runtime state.
+        for bad in [
+            &["shojs", "--wit-world", "w"][..],
+            &["shojs", "--serve", "127.0.0.1:8080"][..],
+            &["shojs", "--serve", "127.0.0.1:8080", "-e", "1", "a.wasm"][..],
+            &["shojs", "-e", "1", "--wit", "w.wit"][..],
+            &["shojs", "-e", "1", "--input-type", "wasm"][..],
+            &["shojs", "-e", "1", "--dir", "."][..],
+            &["shojs", "-p", "1", "--input-type", "module"][..],
+            &["shojs", "--input-type", "wasm"][..],
+            &["shojs", "--dir", "."][..],
+        ] {
+            let cli = Cli::try_parse_from(bad).unwrap();
+            assert!(
+                resolve_run_mode(&cli, true).is_err(),
+                "expected conflict for {bad:?}"
+            );
+        }
     }
 
     #[test]
