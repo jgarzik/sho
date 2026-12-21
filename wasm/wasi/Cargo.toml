@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 sho-abi = { path = "../abi" }
+sho-http = { path = "../http" }
 
 [profile.release]
 opt-level = "s"

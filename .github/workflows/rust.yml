@@ -57,7 +57,7 @@ jobs:
           done
       - name: Clippy and unit tests for wasm/* modules
         run: |
-          cargo clippy -p sho-abi --locked --target wasm32-unknown-unknown --release -- -D warnings
+          cargo clippy -p sho-abi -p sho-http --locked --target wasm32-unknown-unknown --release -- -D warnings
           for m in dom html css unicode regexp wasi js; do
             cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --all-targets -- -D warnings
             cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --target wasm32-unknown-unknown --release -- -D warnings

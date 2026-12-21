@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "shojs", "wasm/abi"]
+members = [".", "shojs", "wasm/abi", "wasm/http"]
 exclude = ["wasm/css", "wasm/dom", "wasm/html", "wasm/js", "wasm/regexp", "wasm/unicode", "wasm/wasi"]
 resolver = "3"
 

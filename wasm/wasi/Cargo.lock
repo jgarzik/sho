@@ -7,8 +7,13 @@ name = "sho-abi"
 version = "0.1.0"
 
 [[package]]
+name = "sho-http"
+version = "0.1.0"
+
+[[package]]
 name = "shomado-wasi"
 version = "0.1.0"
 dependencies = [
  "sho-abi",
+ "sho-http",
 ]

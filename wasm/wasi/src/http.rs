@@ -51,36 +51,15 @@ const SERVER_HEADER_TIMEOUT_NS: u64 = 10_000_000_000;
 const SERVER_IDLE_TIMEOUT_NS: u64 = 30_000_000_000;
 
 // ---------------------------------------------------------------------------
-// Header validation
+// Header validation (delegated to shared `sho-http`)
 // ---------------------------------------------------------------------------
 
 pub fn is_valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 256
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
+    sho_http::is_valid_header_name(name.as_bytes())
 }
 
 pub fn is_valid_header_value(val: &[u8]) -> bool {
-    val.len() <= 16_384 && !val.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0)
+    sho_http::is_valid_header_value(val)
 }
 
 fn validate_header_name_mutable(name: &str) -> Result<(), u8> {
@@ -1552,38 +1531,6 @@ fn recv_with_timeout(
     }
 }
 
-fn is_hop_by_hop_or_managed_header(name: &str, strip_host: bool) -> bool {
-    name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("keep-alive")
-        || name.eq_ignore_ascii_case("proxy-connection")
-        || name.eq_ignore_ascii_case("upgrade")
-        || (strip_host && name.eq_ignore_ascii_case("host"))
-}
-
-fn write_chunked_body_and_trailers(out: &mut Vec<u8>, body: &[u8], trailers: &[(String, Vec<u8>)]) {
-    if !body.is_empty() {
-        out.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
-        out.extend_from_slice(body);
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"0\r\n");
-    for (k, v) in trailers {
-        if is_hop_by_hop_or_managed_header(k, true)
-            || !is_valid_header_name(k)
-            || !is_valid_header_value(v)
-        {
-            continue;
-        }
-        out.extend_from_slice(k.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v);
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"\r\n");
-}
-
 fn serialize_http1_request(
     req: &PendingHttpRequest,
     authority: &str,
@@ -1604,7 +1551,7 @@ fn serialize_http1_request(
         // Always emit exact Content-Length derived from `body.len()`, strip
         // hop-by-hop headers, and reject any invalid header syntax (e.g.
         // headers forwarded from an incoming message).
-        if is_hop_by_hop_or_managed_header(k, true)
+        if sho_http::is_hop_by_hop_or_managed(k, true)
             || !is_valid_header_name(k)
             || !is_valid_header_value(v)
         {
@@ -1617,7 +1564,7 @@ fn serialize_http1_request(
     }
     if use_chunked {
         out.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
-        write_chunked_body_and_trailers(&mut out, body, trailers.unwrap());
+        sho_http::write_chunked_body_and_trailers(&mut out, body, trailers.unwrap());
     } else {
         if !body.is_empty()
             || matches!(
@@ -1852,15 +1799,41 @@ fn run_https_session(
 }
 
 // ---------------------------------------------------------------------------
-// HTTP/1.1 parser & serializer (shared by client and incoming-handler server)
+// HTTP/1.1 parser & serializer (delegated to shared `sho-http`)
 // ---------------------------------------------------------------------------
 
-fn trim_ows(s: &str) -> &str {
-    s.trim_matches([' ', '\t'])
+type HeaderList = Vec<(String, Vec<u8>)>;
+
+const fn wasi_head_opts(is_response: bool) -> sho_http::HeadParseOpts {
+    sho_http::HeadParseOpts {
+        is_response,
+        max_header_bytes: MAX_HTTP_HEADER_BYTES,
+        max_headers: MAX_HTTP_HEADERS,
+        max_content_length: MAX_HTTP_BODY_BYTES as u64,
+        strict_wasi: true,
+    }
 }
 
-fn has_bare_ctl_line_break(s: &str) -> bool {
-    s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+fn materialize_headers(
+    raw: &[u8],
+    spans: &[(sho_http::ByteSpan, sho_http::ByteSpan)],
+) -> HeaderList {
+    let mut out = Vec::with_capacity(spans.len());
+    for &(ks, vs) in spans {
+        let name = core::str::from_utf8(&raw[ks.0 as usize..ks.1 as usize])
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let val = raw[vs.0 as usize..vs.1 as usize].to_vec();
+        out.push((name, val));
+    }
+    out
+}
+
+fn map_chunk_err(err: sho_http::ChunkError) -> u8 {
+    match err {
+        sho_http::ChunkError::Incomplete => HTTP_ERR_HTTP_RESPONSE_INCOMPLETE,
+        _ => HTTP_ERR_HTTP_PROTOCOL_ERROR,
+    }
 }
 
 pub fn parse_http1_response(raw: &[u8]) -> Result<ParsedHttpResponse, u8> {
@@ -1870,32 +1843,18 @@ pub fn parse_http1_response(raw: &[u8]) -> Result<ParsedHttpResponse, u8> {
 /// Parses one response header block starting at `raw`, returning
 /// `(status, headers, content_len, is_chunked, body_offset)`.
 fn parse_response_head(raw: &[u8]) -> Result<(u16, HeaderList, Option<usize>, bool, usize), u8> {
-    let hdr_end = find_crlf2(raw).ok_or(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE)?;
-    if hdr_end > MAX_HTTP_HEADER_BYTES {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    let head = core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    if has_bare_ctl_line_break(status_line) {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    let mut parts = status_line.splitn(3, ' ');
-    let version = parts.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    let status_str = parts.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    let status: u16 = status_str
-        .parse()
-        .ok()
-        .filter(|&c| (100..=599).contains(&c))
-        .ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    let (headers, content_len, is_chunked) = parse_header_lines(lines)?;
-    Ok((status, headers, content_len, is_chunked, hdr_end + 4))
+    let parsed = sho_http::parse_head(raw, wasi_head_opts(true))
+        .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?
+        .ok_or(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE)?;
+    let headers = materialize_headers(&raw[..parsed.head_len], &parsed.headers);
+    let cl = parsed.content_length.map(|n| n as usize);
+    Ok((
+        parsed.status_code,
+        headers,
+        cl,
+        parsed.chunked,
+        parsed.body_offset,
+    ))
 }
 
 /// Returns `true` when `raw` already contains a complete framed HTTP/1.1
@@ -1915,8 +1874,9 @@ fn is_response_framing_complete(raw: &[u8], is_head: bool) -> bool {
                 }
                 let body_raw = &raw[pos + body_off..];
                 if is_chunked {
-                    let mut scanner = ChunkFrameScanner::new();
-                    return matches!(scanner.advance(body_raw), Ok(true) | Err(()));
+                    let mut scanner =
+                        sho_http::ChunkFrameScanner::new(MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADERS);
+                    return matches!(scanner.advance(body_raw), Ok(true) | Err(_));
                 }
                 if let Some(cl) = content_len {
                     return body_raw.len() >= cl;
@@ -1961,7 +1921,8 @@ pub fn parse_http1_response_checked(
     }
     let body_raw = &raw[pos + body_off..];
     let (body, trailers) = if is_chunked {
-        decode_chunked_body(body_raw)?
+        sho_http::decode_chunked_complete(body_raw, MAX_HTTP_HEADERS, MAX_HTTP_BODY_BYTES)
+            .map_err(map_chunk_err)?
     } else if let Some(cl) = content_len {
         if body_raw.len() < cl {
             return Err(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE);
@@ -1988,43 +1949,27 @@ pub struct ParsedHttpRequest {
 }
 
 pub fn parse_http1_request(raw: &[u8]) -> Result<ParsedHttpRequest, u8> {
-    let hdr_end = find_crlf2(raw).ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    if hdr_end > MAX_HTTP_HEADER_BYTES {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    let head = core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    let mut lines = head.split("\r\n");
-    let req_line = lines.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    if has_bare_ctl_line_break(req_line) {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    let mut parts = req_line.split(' ');
-    let method_str = parts.next().ok_or(HTTP_ERR_HTTP_REQUEST_METHOD_INVALID)?;
-    let path = parts.next().ok_or(HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
-    let version = parts.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    if parts.next().is_some()
-        || path.is_empty()
-        || !path.bytes().all(|b| b > 0x20 && b != 0x7f)
-        || (version != "HTTP/1.1" && version != "HTTP/1.0")
-        || !is_valid_header_name(method_str)
-    {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    let (headers, content_len, is_chunked) = parse_header_lines(lines)?;
-    let host_count = headers.iter().filter(|(k, _)| k == "host").count();
-    if version == "HTTP/1.1" && host_count != 1 {
-        // RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one Host header.
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
+    let parsed = sho_http::parse_head(raw, wasi_head_opts(false))
+        .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?
+        .ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
+    let head = &raw[..parsed.head_len];
+    let mspan = parsed.method.ok_or(HTTP_ERR_HTTP_REQUEST_METHOD_INVALID)?;
+    let tspan = parsed.target.ok_or(HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
+    let method_str = core::str::from_utf8(&head[mspan.0 as usize..mspan.1 as usize])
+        .map_err(|_| HTTP_ERR_HTTP_REQUEST_METHOD_INVALID)?;
+    let path = core::str::from_utf8(&head[tspan.0 as usize..tspan.1 as usize])
+        .map_err(|_| HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
+    let headers = materialize_headers(head, &parsed.headers);
     let authority = headers
         .iter()
         .find(|(k, _)| k == "host")
         .and_then(|(_, v)| core::str::from_utf8(v).ok())
         .map(str::to_owned);
-    let body_raw = &raw[hdr_end + 4..];
-    let (body, trailers) = if is_chunked {
-        decode_chunked_body(body_raw)?
-    } else if let Some(cl) = content_len {
+    let body_raw = &raw[parsed.body_offset..];
+    let (body, trailers) = if parsed.chunked {
+        sho_http::decode_chunked_complete(body_raw, MAX_HTTP_HEADERS, MAX_HTTP_BODY_BYTES)
+            .map_err(map_chunk_err)?
+    } else if let Some(cl) = parsed.content_length.map(|n| n as usize) {
         if body_raw.len() < cl {
             return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
         }
@@ -2042,237 +1987,12 @@ pub fn parse_http1_request(raw: &[u8]) -> Result<ParsedHttpRequest, u8> {
     })
 }
 
-type HeaderList = Vec<(String, Vec<u8>)>;
-type ParsedHeaders = (HeaderList, Option<usize>, bool);
-
-fn parse_header_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Result<ParsedHeaders, u8> {
-    let mut headers = Vec::new();
-    let mut content_len: Option<usize> = None;
-    let mut is_chunked = false;
-    for line in lines {
-        if has_bare_ctl_line_break(line) {
-            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-        }
-        if line.is_empty() {
-            continue;
-        }
-        if headers.len() >= MAX_HTTP_HEADERS {
-            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-        }
-        let (name, val) = line.split_once(':').ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-        // RFC 9112 §5.1: no whitespace is allowed between the field name and colon.
-        if !is_valid_header_name(name) {
-            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-        }
-        let name_lower = name.to_ascii_lowercase();
-        let val_trimmed = trim_ows(val);
-        if !is_valid_header_value(val_trimmed.as_bytes()) {
-            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-        }
-        if name_lower == "content-length" {
-            if is_chunked {
-                // RFC 9112 §6.3: reject messages containing both TE and CL.
-                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-            }
-            if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-            }
-            let parsed: usize = val_trimmed
-                .parse()
-                .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-            if parsed > MAX_HTTP_BODY_BYTES {
-                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-            }
-            if let Some(prev) = content_len
-                && prev != parsed
-            {
-                // RFC 9112 §6.3: reject conflicting Content-Length headers.
-                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-            }
-            content_len = Some(parsed);
-        } else if name_lower == "transfer-encoding" {
-            if content_len.is_some() || is_chunked {
-                // Reject both TE+CL and duplicate Transfer-Encoding headers.
-                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-            }
-            if !val_trimmed.eq_ignore_ascii_case("chunked") {
-                // Only plain `chunked` transfer-coding is supported; reject others.
-                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-            }
-            is_chunked = true;
-        }
-        headers.push((name_lower, val_trimmed.as_bytes().to_vec()));
-    }
-    Ok((headers, content_len, is_chunked))
-}
-
-fn parse_chunk_size_line(size_line: &str) -> Result<usize, u8> {
-    if has_bare_ctl_line_break(size_line) {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    let hex = trim_ows(size_line.split(';').next().unwrap_or(""));
-    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-    }
-    usize::from_str_radix(hex, 16).map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)
-}
-
-fn decode_chunked_body(raw: &[u8]) -> Result<(Vec<u8>, Option<HeaderList>), u8> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let crlf = find_crlf(&raw[pos..]).ok_or(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE)?;
-        let size_line = core::str::from_utf8(&raw[pos..pos + crlf])
-            .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-        let chunk_len = parse_chunk_size_line(size_line)?;
-        pos += crlf + 2;
-        if chunk_len == 0 {
-            // Optional trailing headers strictly terminated by `\r\n`.
-            let mut trailers = Vec::new();
-            let mut saw_end = false;
-            while pos < raw.len() {
-                if raw[pos..].starts_with(b"\r\n") {
-                    saw_end = true;
-                    break;
-                }
-                let Some(line_end) = find_crlf(&raw[pos..]) else {
-                    return Err(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE);
-                };
-                let line = core::str::from_utf8(&raw[pos..pos + line_end])
-                    .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-                if has_bare_ctl_line_break(line) {
-                    return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-                }
-                let (k, v) = line.split_once(':').ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-                let vt = trim_ows(v);
-                if !is_valid_header_name(k)
-                    || !is_valid_header_value(vt.as_bytes())
-                    || trailers.len() >= MAX_HTTP_HEADERS
-                {
-                    return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-                }
-                trailers.push((k.to_ascii_lowercase(), vt.as_bytes().to_vec()));
-                pos += line_end + 2;
-            }
-            if !saw_end {
-                return Err(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE);
-            }
-            return Ok((
-                out,
-                if trailers.is_empty() {
-                    None
-                } else {
-                    Some(trailers)
-                },
-            ));
-        }
-        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
-            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-        }
-        let end = pos
-            .checked_add(chunk_len)
-            .filter(|&e| e + 2 <= raw.len())
-            .ok_or(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE)?;
-        out.extend_from_slice(&raw[pos..end]);
-        if &raw[end..end + 2] != b"\r\n" {
-            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
-        }
-        pos = end + 2;
-    }
-}
-
-/// Incremental O(N) chunked framing scanner used during server socket reads so
-/// large chunked requests never trigger O(N²) full-body re-decodes.
-enum ChunkScanState {
-    SizeLine,
-    Data(usize),
-    Trailers,
-}
-
-struct ChunkFrameScanner {
-    pos: usize,
-    total_body: usize,
-    trailer_count: usize,
-    state: ChunkScanState,
-}
-
-impl ChunkFrameScanner {
-    fn new() -> Self {
-        Self {
-            pos: 0,
-            total_body: 0,
-            trailer_count: 0,
-            state: ChunkScanState::SizeLine,
-        }
-    }
-
-    /// Advances over `buf`, returning `Ok(true)` when the final `0\r\n...\r\n`
-    /// terminator has been reached, `Ok(false)` when more bytes are needed, or
-    /// `Err(())` on invalid framing/limits.
-    fn advance(&mut self, buf: &[u8]) -> Result<bool, ()> {
-        loop {
-            match self.state {
-                ChunkScanState::SizeLine => {
-                    let Some(crlf) = find_crlf(&buf[self.pos..]) else {
-                        return Ok(false);
-                    };
-                    let size_line =
-                        core::str::from_utf8(&buf[self.pos..self.pos + crlf]).map_err(|_| ())?;
-                    let chunk_len = parse_chunk_size_line(size_line).map_err(|_| ())?;
-                    self.pos += crlf + 2;
-                    if chunk_len == 0 {
-                        self.state = ChunkScanState::Trailers;
-                    } else {
-                        self.total_body = self
-                            .total_body
-                            .checked_add(chunk_len)
-                            .filter(|&t| t <= MAX_HTTP_BODY_BYTES)
-                            .ok_or(())?;
-                        self.state = ChunkScanState::Data(chunk_len);
-                    }
-                }
-                ChunkScanState::Data(chunk_len) => {
-                    let Some(end) = self
-                        .pos
-                        .checked_add(chunk_len)
-                        .and_then(|e| e.checked_add(2))
-                    else {
-                        return Err(());
-                    };
-                    if end > buf.len() {
-                        return Ok(false);
-                    }
-                    if &buf[end - 2..end] != b"\r\n" {
-                        return Err(());
-                    }
-                    self.pos = end;
-                    self.state = ChunkScanState::SizeLine;
-                }
-                ChunkScanState::Trailers => {
-                    if self.pos + 2 <= buf.len() && &buf[self.pos..self.pos + 2] == b"\r\n" {
-                        self.pos += 2;
-                        return Ok(true);
-                    }
-                    let Some(line_end) = find_crlf(&buf[self.pos..]) else {
-                        return Ok(false);
-                    };
-                    self.trailer_count += 1;
-                    if self.trailer_count > MAX_HTTP_HEADERS {
-                        return Err(());
-                    }
-                    self.pos += line_end + 2;
-                }
-            }
-        }
-    }
-}
-
 pub fn serialize_http1_response(
     status: u16,
     headers: &[(String, Vec<u8>)],
     body: &[u8],
 ) -> Vec<u8> {
-    serialize_http1_response_with_trailers(status, headers, body, None)
+    sho_http::serialize_response_with_trailers(status, headers, body, None)
 }
 
 pub fn serialize_http1_response_with_trailers(
@@ -2281,90 +2001,7 @@ pub fn serialize_http1_response_with_trailers(
     body: &[u8],
     trailers: Option<&[(String, Vec<u8>)]>,
 ) -> Vec<u8> {
-    let reason = match status {
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        204 => "No Content",
-        206 => "Partial Content",
-        301 => "Moved Permanently",
-        302 => "Found",
-        303 => "See Other",
-        304 => "Not Modified",
-        307 => "Temporary Redirect",
-        308 => "Permanent Redirect",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        410 => "Gone",
-        413 => "Content Too Large",
-        415 => "Unsupported Media Type",
-        422 => "Unprocessable Content",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "",
-    };
-    let forbid_content_length = (100..200).contains(&status) || status == 204;
-    let is_304 = status == 304;
-    let forbid_body = forbid_content_length || is_304;
-    let use_chunked = !forbid_body && trailers.is_some_and(|t| !t.is_empty());
-    let mut out = Vec::with_capacity(256 + if forbid_body { 0 } else { body.len() });
-    out.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
-    let mut guest_304_cl: Option<&[u8]> = None;
-    for (k, v) in headers {
-        if is_304
-            && k.eq_ignore_ascii_case("content-length")
-            && !v.is_empty()
-            && v.iter().all(|b| b.is_ascii_digit())
-        {
-            guest_304_cl = Some(v.as_slice());
-            continue;
-        }
-        // Always emit exact Content-Length derived from `body.len()` (or
-        // chunked encoding for trailers), strip hop-by-hop headers, and reject
-        // invalid header syntax.
-        if is_hop_by_hop_or_managed_header(k, false)
-            || !is_valid_header_name(k)
-            || !is_valid_header_value(v)
-        {
-            continue;
-        }
-        out.extend_from_slice(k.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v);
-        out.extend_from_slice(b"\r\n");
-    }
-    if is_304 {
-        // RFC 9110 §8.6: on 304 Not Modified, preserve a valid guest
-        // Content-Length (representing the 200 payload length) rather than
-        // fabricating Content-Length: 0, and never emit body bytes.
-        if let Some(cl) = guest_304_cl {
-            out.extend_from_slice(b"Content-Length: ");
-            out.extend_from_slice(cl);
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(b"Connection: close\r\n\r\n");
-    } else if use_chunked {
-        out.extend_from_slice(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-        write_chunked_body_and_trailers(&mut out, body, trailers.unwrap());
-    } else {
-        if !forbid_content_length {
-            out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-        }
-        out.extend_from_slice(b"Connection: close\r\n\r\n");
-        if !forbid_body {
-            out.extend_from_slice(body);
-        }
-    }
-    out
+    sho_http::serialize_response_with_trailers(status, headers, body, trailers)
 }
 
 // ---------------------------------------------------------------------------
@@ -2473,7 +2110,7 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
     let mut buf = vec![0u8; 16_384];
     let mut hdr_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
-    let mut chunk_scanner: Option<ChunkFrameScanner> = None;
+    let mut chunk_scanner: Option<sho_http::ChunkFrameScanner> = None;
     let header_deadline = clock_read_u64(CLOCK_MONOTONIC_NS)
         .unwrap_or(0)
         .saturating_add(SERVER_HEADER_TIMEOUT_NS);
@@ -2524,26 +2161,29 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
         }
         raw.extend_from_slice(&buf[..n]);
         if hdr_end.is_none() {
-            if let Some(he) = find_crlf2(&raw) {
+            if let Some(he) = sho_http::find_crlf_crlf(&raw) {
                 if he > MAX_HTTP_HEADER_BYTES {
                     break;
                 }
                 hdr_end = Some(he);
-                match core::str::from_utf8(&raw[..he])
-                    .ok()
-                    .and_then(|head| parse_header_lines(head.split("\r\n").skip(1)).ok())
-                {
-                    Some((hdrs, cl, chunked)) => {
-                        let expect_continue = hdrs
-                            .iter()
-                            .any(|(k, v)| k == "expect" && v.eq_ignore_ascii_case(b"100-continue"));
-                        if chunked {
-                            chunk_scanner = Some(ChunkFrameScanner::new());
+                match sho_http::parse_head(&raw, wasi_head_opts(false)) {
+                    Ok(Some(parsed)) => {
+                        let head = &raw[..parsed.head_len];
+                        let expect_continue = parsed.headers.iter().any(|&(ks, vs)| {
+                            head[ks.0 as usize..ks.1 as usize].eq_ignore_ascii_case(b"expect")
+                                && head[vs.0 as usize..vs.1 as usize]
+                                    .eq_ignore_ascii_case(b"100-continue")
+                        });
+                        if parsed.chunked {
+                            chunk_scanner = Some(sho_http::ChunkFrameScanner::new(
+                                MAX_HTTP_BODY_BYTES,
+                                MAX_HTTP_HEADERS,
+                            ));
                             if expect_continue && raw.len() == he + 4 {
                                 let _ = tcp_send_all(client_cap, b"HTTP/1.1 100 Continue\r\n\r\n");
                             }
                         } else {
-                            let body_len = cl.unwrap_or(0);
+                            let body_len = parsed.content_length.unwrap_or(0) as usize;
                             let total = he + 4 + body_len;
                             expected_total = Some(total);
                             if expect_continue && body_len > 0 && raw.len() < total {
@@ -2552,7 +2192,7 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
                         }
                     }
                     // Malformed header block: break immediately to send 400 Bad Request.
-                    None => break,
+                    _ => break,
                 }
             } else if raw.len() > MAX_HTTP_HEADER_BYTES {
                 break;
@@ -2565,7 +2205,7 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
         }
         if let (Some(he), Some(scanner)) = (hdr_end, chunk_scanner.as_mut()) {
             match scanner.advance(&raw[he + 4..]) {
-                Ok(true) | Err(()) => break,
+                Ok(true) | Err(_) => break,
                 Ok(false) => {}
             }
         }
@@ -2658,14 +2298,6 @@ pub fn parse_ip_literal_wire(host: &str, port: u16) -> Option<Vec<u8>> {
         return Some(out);
     }
     None
-}
-
-fn find_crlf2(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
 }
 
 fn arg_u32(args: &[CoreVal], idx: usize) -> u32 {
