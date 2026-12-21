@@ -137,6 +137,7 @@ pub(crate) struct WxSlab {
 // serialized by the `WxPageState` state machine (`Writable` / `Reclaiming`
 // exclusive leases; `Executable` immutable reads).
 unsafe impl Send for WxSlab {}
+// SAFETY: `WxSlab` pages are only modified under `WxArenaPool`'s mutex and published as W^X.
 unsafe impl Sync for WxSlab {}
 
 impl WxSlab {
@@ -431,6 +432,7 @@ impl WxArenaPoolInner {
                 if res.is_err() {
                     // Fail closed: best-effort remove all permissions so pages can
                     // neither execute nor be written.
+                    // SAFETY: `start..start+len` lies inside `slab` and holds retired pages being quarantined.
                     let _ = unsafe { slab.protect_pages(start, len, Prot::None) };
                     outcomes.push((slab_id, start, len, false));
                 } else {
@@ -639,6 +641,7 @@ impl WxArenaPoolInner {
             }
             Err(err) => {
                 // Fail closed: best-effort PROT_NONE and quarantine permanently.
+                // SAFETY: `page_start..page_start+page_count` lies inside `slab` and failed publication.
                 let _ = unsafe { slab.protect_pages(page_start, page_count, Prot::None) };
                 let mut st = self.lock_state();
                 st.mprotect_failures += 1;
@@ -994,6 +997,7 @@ mod tests {
             arenas.push(pool.publish(&code).expect("publish"));
         }
         for (i, a) in arenas.iter().enumerate() {
+            // SAFETY: Test published valid `extern "C" fn() -> u32` x86-64 machine code at offset 0.
             let f: extern "C" fn() -> u32 = unsafe { a.fn_ptr(CodeOffset(0)) };
             assert_eq!(f(), 100 + i as u32);
         }
@@ -1054,6 +1058,7 @@ mod tests {
         let arenas = pool.publish_batch(&slices).expect("batch publish");
         assert_eq!(arenas.len(), 32);
         for (i, a) in arenas.iter().enumerate() {
+            // SAFETY: Test published valid `extern "C" fn() -> u32` x86-64 machine code at offset 0.
             let f: extern "C" fn() -> u32 = unsafe { a.fn_ptr(CodeOffset(0)) };
             assert_eq!(f(), i as u32);
         }
@@ -1069,6 +1074,7 @@ mod tests {
         let survivor = arenas.into_iter().last().unwrap();
         assert_eq!(pool.stats().pages_executable, 1);
         assert_eq!(pool.stats().pages_retired, 0);
+        // SAFETY: `survivor` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
         let f: extern "C" fn() -> u32 = unsafe { survivor.fn_ptr(CodeOffset(0)) };
         assert_eq!(f(), 31);
 
@@ -1108,6 +1114,7 @@ mod tests {
         let huge = vec![0xc3u8; 9 * ps];
         let big = pool.publish(&huge).expect("dedicated publish");
         assert_eq!(pool.stats().dedicated_allocs, 1);
+        // SAFETY: `big` owns live executable `extern "C" fn()` NOP-sled + `ret` machine code at offset 0.
         let f: extern "C" fn() = unsafe { big.fn_ptr(CodeOffset(0)) };
         f();
     }
@@ -1132,6 +1139,7 @@ mod tests {
 
         // Subsequent publish succeeds on fresh Free pages (never touches quarantined page).
         let ok_arena = pool.publish(&code).expect("publish after quarantine");
+        // SAFETY: `ok_arena` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
         let f: extern "C" fn() -> u32 = unsafe { ok_arena.fn_ptr(CodeOffset(0)) };
         assert_eq!(f(), 77);
 
@@ -1161,6 +1169,7 @@ mod tests {
                         let expected = tid * 1000 + iter;
                         let code = emit_const_fn(expected);
                         let arena = p.publish(&code).expect("concurrent publish");
+                        // SAFETY: `arena` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
                         let f: extern "C" fn() -> u32 = unsafe { arena.fn_ptr(CodeOffset(0)) };
                         assert_eq!(f(), expected);
                     }
@@ -1247,6 +1256,7 @@ mod tests {
                     for iter in 0..500u32 {
                         let c = emit_const_fn(tid * 1000 + iter);
                         let a = p.publish(&c).expect("conc");
+                        // SAFETY: `a` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
                         let f: extern "C" fn() -> u32 = unsafe { a.fn_ptr(CodeOffset(0)) };
                         assert_eq!(f(), tid * 1000 + iter);
                     }
@@ -1266,6 +1276,7 @@ mod tests {
         for i in 0..10_000u32 {
             let a = churn_pool.publish(&code).expect("churn");
             if i % 1000 == 0 {
+                // SAFETY: `a` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
                 let f: extern "C" fn() -> u32 = unsafe { a.fn_ptr(CodeOffset(0)) };
                 assert_eq!(f(), 42);
             }

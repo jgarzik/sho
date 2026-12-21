@@ -359,6 +359,7 @@ pub struct StaticModuleData {
 // SAFETY: `code_start` points to an immutable `'static` ELF `.text` section and
 // `func_ptrs_ptr` points to a linker-relocated immutable `.data.rel.ro` table.
 unsafe impl Send for StaticModuleData {}
+// SAFETY: `StaticModuleData` contains only immutable `'static` slices and function pointers.
 unsafe impl Sync for StaticModuleData {}
 
 impl StaticModuleData {
@@ -1033,6 +1034,11 @@ fn emit_static_module_descriptor(
     .unwrap();
     writeln!(
         src,
+        "        // SAFETY: `STATIC_MODULE` was emitted by `shoken::aot::emit_builtin` with matching ABI."
+    )
+    .unwrap();
+    writeln!(
+        src,
         "        unsafe {{ ::shoken::Module::from_static(&STATIC_MODULE) }}"
     )
     .unwrap();
@@ -1413,6 +1419,7 @@ mod tests {
             max_results: 4,
         }));
 
+        // SAFETY: `static_data` is a freshly constructed valid `StaticCompiledData` fixture.
         let compiled =
             unsafe { CompiledModule::from_static(static_data) }.expect("valid static module");
         assert!(compiled.is_static());
@@ -1457,6 +1464,7 @@ mod tests {
             max_results: 4,
         }));
         assert!(matches!(
+            // SAFETY: `bad_data` is a valid `'static` descriptor intentionally testing ABI mismatch.
             unsafe { CompiledModule::from_static(bad_data) },
             Err(CompileError::AbiVersionMismatch { .. })
         ));

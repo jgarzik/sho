@@ -126,6 +126,7 @@ struct FiberCode {
 
 // SAFETY: Immutable `CodeArena` function pointers are safe to invoke from any thread.
 unsafe impl Send for FiberCode {}
+// SAFETY: `FiberCode` holds immutable executable x86-64 fiber-switch code.
 unsafe impl Sync for FiberCode {}
 
 fn fiber_code() -> &'static FiberCode {
@@ -199,10 +200,13 @@ mod tests {
     }
 
     extern "C" fn ping_entry(arg: *mut u8) -> ! {
+        // SAFETY: Test passes `&raw mut state` and never aliases `state` while the fiber runs.
         let state = unsafe { &mut *arg.cast::<PingPong>() };
         state.steps.push(1);
+        // SAFETY: `state.sched_rsp` holds the live scheduler frame saved by `fiber_switch`.
         unsafe { fiber_switch(&raw mut state.fiber_rsp, state.sched_rsp) };
         state.steps.push(3);
+        // SAFETY: `state.sched_rsp` holds the live scheduler frame saved by the second switch.
         unsafe { fiber_switch(&raw mut state.fiber_rsp, state.sched_rsp) };
         unreachable!("fiber never resumed after completion");
     }
@@ -217,8 +221,10 @@ mod tests {
         };
         state.fiber_rsp = stack.init_frame(ping_entry, (&raw mut state).cast::<u8>());
 
+        // SAFETY: `state.fiber_rsp` was initialized by `FiberStack::init_frame` on `stack`.
         unsafe { fiber_switch(&raw mut state.sched_rsp, state.fiber_rsp) };
         state.steps.push(2);
+        // SAFETY: `state.fiber_rsp` holds the suspended frame yielded by `ping_entry`.
         unsafe { fiber_switch(&raw mut state.sched_rsp, state.fiber_rsp) };
         state.steps.push(4);
 

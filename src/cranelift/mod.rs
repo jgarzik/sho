@@ -535,6 +535,7 @@ pub(crate) struct OsrEntry {
 
 // SAFETY: `arena` is immutable RX (`Mmap`) and `bridge_off` points inside `arena`.
 unsafe impl Send for OsrEntry {}
+// SAFETY: `OsrEntry` holds an immutable W^X code arena and entry metadata.
 unsafe impl Sync for OsrEntry {}
 
 impl OsrEntry {

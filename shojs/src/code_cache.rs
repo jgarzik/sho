@@ -309,6 +309,7 @@ fn open_verified_dir_fd(dir: &Path, euid: u32) -> Option<OwnedFd> {
     }
     // SAFETY: `raw` is a newly opened valid file descriptor.
     let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `owned` is a valid open fd and `st` is writable.
     if unsafe { libc::fstat(owned.as_raw_fd(), &raw mut st) } != 0 {
@@ -385,6 +386,8 @@ fn list_shocache_entries(dir_fd: RawFd) -> Option<Vec<(CString, u64, i64, i64)>>
         if !cname.to_bytes().ends_with(b".shocache") {
             continue;
         }
+        // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstatat`.
+        // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `dir_fd` and `cname` are valid; `AT_SYMLINK_NOFOLLOW` avoids symlinks.
         let rc = unsafe {

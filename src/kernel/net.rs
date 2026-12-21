@@ -732,6 +732,7 @@ pub(super) fn handle_guest_net_send(
     let sa_len = decoded.len;
     // SAFETY: `iovec` and `msghdr` are POD and wired to stable heap allocations in `push_fn`.
     let iov = Box::new(unsafe { std::mem::zeroed::<libc::iovec>() });
+    // SAFETY: `libc::msghdr` is a plain C struct valid when zero-initialized.
     let msg = Box::new(unsafe { std::mem::zeroed::<libc::msghdr>() });
     let resources = IoOpResources::SendMsg {
         _fd: fd,
@@ -924,6 +925,7 @@ pub(super) fn handle_guest_net_recv(
             iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
             iov_len: buf.len(),
         };
+        // SAFETY: `libc::msghdr` is a plain C struct valid when zero-initialized before populating fields.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = (&raw mut addr).cast::<libc::c_void>();
         msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -967,7 +969,9 @@ pub(super) fn handle_guest_net_recv(
     };
     // SAFETY: `sockaddr_storage`, `iovec`, `msghdr` are POD.
     let addr = Box::new(unsafe { std::mem::zeroed::<libc::sockaddr_storage>() });
+    // SAFETY: `libc::iovec` is a plain C struct valid when zero-initialized.
     let iov = Box::new(unsafe { std::mem::zeroed::<libc::iovec>() });
+    // SAFETY: `libc::msghdr` is a plain C struct valid when zero-initialized.
     let msg = Box::new(unsafe { std::mem::zeroed::<libc::msghdr>() });
     let buf = vec![0u8; data_cap].into_boxed_slice();
     let resources = IoOpResources::RecvMsg {

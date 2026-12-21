@@ -4379,8 +4379,8 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
     use std::os::fd::FromRawFd;
 
     let mut fds = [-1i32; 2];
-    // SAFETY: valid 2-element fd array for Unix stream socketpair.
     assert_eq!(
+        // SAFETY: `fds` is a valid 2-element `i32` array writable by `socketpair`.
         unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
@@ -4393,6 +4393,7 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
     );
     // Shrink socket send buffer so backpressure triggers reliably in a few writes.
     let sndbuf: libc::c_int = 8192;
+    // SAFETY: `fds[0]` is a valid socket fd and `sndbuf` is a live `c_int`.
     unsafe {
         libc::setsockopt(
             fds[0],
@@ -4402,7 +4403,9 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+    // SAFETY: `socketpair` succeeded above and returned two fresh valid fds.
     let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh peer socket fd returned by `socketpair`.
     let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
     let kernel = Kernel::new(2);
@@ -4488,6 +4491,7 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
     let mut got = Vec::with_capacity(65536);
     let mut tmp = [0u8; 4096];
     while got.len() < 65536 {
+        // SAFETY: `peer_fd` is a valid open socket and `tmp` is a writable stack buffer.
         let n = unsafe {
             libc::recv(
                 peer_fd.as_raw_fd(),
@@ -4513,6 +4517,7 @@ fn net_send_fast_path_charges_fuel_before_transmitting_bytes() {
 
     let mut fds = [-1i32; 2];
     assert_eq!(
+        // SAFETY: `fds` is a valid 2-element `i32` array writable by `socketpair`.
         unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
@@ -4523,7 +4528,9 @@ fn net_send_fast_path_charges_fuel_before_transmitting_bytes() {
         },
         0
     );
+    // SAFETY: `socketpair` succeeded above and returned two fresh valid fds.
     let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh peer socket fd returned by `socketpair`.
     let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
     let kernel = Kernel::new(1);
@@ -4559,6 +4566,7 @@ fn net_send_fast_path_charges_fuel_before_transmitting_bytes() {
 
     // Verify zero bytes were transmitted onto the peer socket before the trap.
     let mut buf = [0u8; 64];
+    // SAFETY: `peer_fd` is a valid open socket and `buf` is a writable 64-byte stack buffer.
     let n = unsafe {
         libc::recv(
             peer_fd.as_raw_fd(),
@@ -4579,6 +4587,7 @@ fn clock_now_ns_monotonic_res_and_io_poll_rights_and_readiness() {
 
     let mut fds = [-1i32; 2];
     assert_eq!(
+        // SAFETY: `fds` is a valid 2-element `i32` array writable by `socketpair`.
         unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
@@ -4589,7 +4598,9 @@ fn clock_now_ns_monotonic_res_and_io_poll_rights_and_readiness() {
         },
         0
     );
+    // SAFETY: `socketpair` succeeded above and returned two fresh valid fds.
     let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh peer socket fd returned by `socketpair`.
     let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
     let kernel = Kernel::new(2);
@@ -4666,6 +4677,7 @@ fn clock_now_ns_monotonic_res_and_io_poll_rights_and_readiness() {
     let dom = kernel.spawn(spec).unwrap();
     std::thread::sleep(Duration::from_millis(10));
     let byte = *b"x";
+    // SAFETY: `peer_fd` is a valid open socket and `byte` is a readable 1-byte stack buffer.
     let n = unsafe {
         libc::send(
             peer_fd.as_raw_fd(),

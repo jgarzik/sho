@@ -398,6 +398,7 @@ fn fs_async_read_on_pipe_supports_op_cancel_and_domain_teardown() {
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
     // SAFETY: Kernel returned two open fds.
     let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh write end returned by `pipe2`.
     let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
     // Guest arms a blocking OP_FS_READ(ud=100) on empty pipe alongside a 10ms OP_TIMEOUT(ud=200),
@@ -1134,10 +1135,12 @@ fn proc_info_stdio_and_default_deny_random_bytes() {
     let mut out_fds = [0i32; 2];
     // SAFETY: Valid 2-element fd arrays for `pipe2`.
     assert_eq!(
+        // SAFETY: `in_fds` is a valid 2-element `i32` array writable by `pipe2`.
         unsafe { libc::pipe2(in_fds.as_mut_ptr(), libc::O_CLOEXEC) },
         0
     );
     assert_eq!(
+        // SAFETY: `out_fds` is a valid 2-element `i32` array writable by `pipe2`.
         unsafe { libc::pipe2(out_fds.as_mut_ptr(), libc::O_CLOEXEC) },
         0
     );
@@ -1148,6 +1151,7 @@ fn proc_info_stdio_and_default_deny_random_bytes() {
             OwnedFd::from_raw_fd(in_fds[1]),
         )
     };
+    // SAFETY: `out_fds` holds two fresh pipe descriptors returned by `pipe2`.
     let (out_r, out_w) = unsafe {
         (
             OwnedFd::from_raw_fd(out_fds[0]),
@@ -1158,6 +1162,7 @@ fn proc_info_stdio_and_default_deny_random_bytes() {
     // Pre-write "to-guest" into stdin pipe.
     let msg = b"to-guest";
     assert_eq!(
+        // SAFETY: `in_w` is an open pipe fd and `msg` is a valid readable slice.
         unsafe { libc::write(in_w.as_raw_fd(), msg.as_ptr().cast(), msg.len()) },
         8
     );
@@ -1177,6 +1182,7 @@ fn proc_info_stdio_and_default_deny_random_bytes() {
     assert_eq!(out2.result, Ok(vec![Val::I32(1)]));
 
     let mut got = [0u8; 32];
+    // SAFETY: `out_r` is an open pipe fd and `got` is a valid writable 32-byte buffer.
     let n = unsafe { libc::read(out_r.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
     assert_eq!(n, 10);
     assert_eq!(&got[..10], b"from-guest");
@@ -1957,13 +1963,14 @@ fn solo_wait_cancel_fifo_nonblocking_and_sync_direct_aux_regressions() {
         "#
     );
     let mut pfds = [0i32; 2];
-    // SAFETY: Valid 2-element fd array for `pipe2`.
     assert_eq!(
+        // SAFETY: `pfds` is a valid 2-element `i32` array writable by `pipe2`.
         unsafe { libc::pipe2(pfds.as_mut_ptr(), libc::O_CLOEXEC) },
         0
     );
     // SAFETY: Kernel returned two open fds.
     let rfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[0]) };
+    // SAFETY: `pfds[1]` is the fresh write end returned by `pipe2`.
     let _wfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[1]) };
 
     let kernel = Kernel::new(1);

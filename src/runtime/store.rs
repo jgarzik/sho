@@ -907,12 +907,17 @@ impl Store {
                 });
             if let Some(offsets) = found_offsets {
                 for off in offsets {
+                    // SAFETY: `cur_rbp` is a live JIT frame pointer and `off` is a compiler-emitted
+                    // stack-map offset for a rooted `RawVal` slot inside that frame.
                     let raw_bits =
                         unsafe { *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64) };
                     self.gc.mark_raw(RawVal(raw_bits));
                 }
             }
+            // SAFETY: SysV x86-64 JIT frame chain stores saved caller `rbp` at `[cur_rbp]`
+            // and return PC at `[cur_rbp + 8]`.
             let prev_rbp = unsafe { *(cur_rbp as *const u64) };
+            // SAFETY: Return address slot sits immediately above saved `rbp` in the live JIT frame.
             let prev_ret_pc = unsafe { *(cur_rbp.wrapping_add(8) as *const u64) };
             cur_rbp = prev_rbp;
             cur_ret_pc = prev_ret_pc;
@@ -2625,6 +2630,7 @@ pub(super) struct DirectCallArgs {
 extern "C" fn direct_call_fiber_entry(arg: *mut u8) -> ! {
     // SAFETY: `arg` points to `DirectCallArgs` pinned on the caller's stack while suspended.
     let state = unsafe { &mut *arg.cast::<DirectCallArgs>() };
+    // SAFETY: `enter_jit_fn()` is the validated JIT trampoline and all `state` pointers are live on the caller stack.
     state.code = unsafe {
         (enter_jit_fn())(
             state.trap_frame,

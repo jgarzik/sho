@@ -25,9 +25,11 @@ fn wat_bytes(src: &str) -> Vec<u8> {
 
 fn pipe_pair() -> (std::os::fd::OwnedFd, std::fs::File) {
     let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element `i32` array writable by `pipe2`.
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
     // SAFETY: fresh pipe descriptors from `pipe2`.
     let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh write end returned by `pipe2`.
     let writer = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
     (writer, reader)
 }

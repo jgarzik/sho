@@ -86,6 +86,7 @@ impl Drop for SafepointGuard {
 /// Resolves a `call_ref` / `return_call_ref` target into `store_rt.indirect_target`,
 /// trapping `TrapCode::NullFuncReference` if `raw_ref` is null.
 pub(crate) unsafe extern "C" fn rt_resolve_call_ref(ctx: *mut VmCtx, raw_ref: u64) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -128,6 +129,7 @@ pub(crate) unsafe extern "C" fn rt_resolve_call_ref(ctx: *mut VmCtx, raw_ref: u6
 
 /// Allocates a WasmGC struct of module-local `type_idx` from `store.call_args[..num_fields]`.
 pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let _sp = SafepointGuard(ctx);
@@ -181,6 +183,7 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32)
 
 /// Allocates a default-initialized WasmGC struct of module-local `type_idx`.
 pub(crate) unsafe extern "C" fn rt_gc_struct_new_default(ctx: *mut VmCtx, type_idx: u32) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let _sp = SafepointGuard(ctx);
@@ -237,6 +240,7 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_get(
     _type_idx: u32,
     field_idx: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -263,6 +267,7 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_get_s(
     type_idx: u32,
     field_idx: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -302,6 +307,7 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_get_u(
     type_idx: u32,
     field_idx: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -342,6 +348,7 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_set(
     field_idx: u32,
     val_lo: u64,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -376,6 +383,7 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_set(
 
 /// Allocates a WasmGC array of `len` elements filled with `store.call_args[0]`.
 pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, len: u32) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let _sp = SafepointGuard(ctx);
@@ -431,6 +439,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_default(
     type_idx: u32,
     len: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let _sp = SafepointGuard(ctx);
@@ -479,6 +488,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_fixed(
     type_idx: u32,
     len: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let _sp = SafepointGuard(ctx);
@@ -536,6 +546,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
     data_off: u32,
     len: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let _sp = SafepointGuard(ctx);
@@ -617,6 +628,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_elem(
     elem_off: u32,
     len: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let _sp = SafepointGuard(ctx);
@@ -686,6 +698,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_get(
     _type_idx: u32,
     idx: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -714,6 +727,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_get_s(
     _type_idx: u32,
     idx: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -741,6 +755,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_get_u(
     _type_idx: u32,
     idx: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -769,6 +784,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_set(
     idx: u32,
     val_lo: u64,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -803,6 +819,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_set(
 
 /// Returns the length of a WasmGC array (`array.len`), trapping if null.
 pub(crate) unsafe extern "C" fn rt_gc_array_len(ctx: *mut VmCtx, raw_ref: u64) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -828,6 +845,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_fill(
     dst_off: u32,
     len: u32,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if raw_ref == NULL_REF {
@@ -875,6 +893,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_copy(
     src_off: u32,
     len: u32,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if dst_ref == NULL_REF || src_ref == NULL_REF {
@@ -953,6 +972,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_init_data(
     src_off: u32,
     len: u32,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if dst_ref == NULL_REF {
@@ -1020,6 +1040,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_init_elem(
     src_off: u32,
     len: u32,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             if dst_ref == NULL_REF {
@@ -1078,7 +1099,9 @@ pub(crate) unsafe extern "C" fn rt_gc_ref_test(
     nullable: u32,
     encoded_ht: u32,
 ) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let store = unsafe { VmCtx::store(ctx) };
     let is_nullable = nullable != 0;
     let raw = RawVal(raw_ref);

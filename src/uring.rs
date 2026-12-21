@@ -313,12 +313,14 @@ impl IoUring {
             MmapRegion::map_shared_fd(borrowed_fd, IORING_OFF_SQES, sqes_len, Prot::ReadWrite)
                 .map_err(|e| io::Error::other(e.to_string()))?;
 
+        // SAFETY: `params.sq_off.ring_mask` is a kernel-validated `u32` offset inside `sq_ring`.
         let sq_mask = unsafe {
             *(sq_ring
                 .as_ptr()
                 .add(params.sq_off.ring_mask as usize)
                 .cast::<u32>())
         };
+        // SAFETY: `params.sq_off.ring_entries` is a kernel-validated `u32` offset inside `sq_ring`.
         let sq_entries = unsafe {
             *(sq_ring
                 .as_ptr()
@@ -326,7 +328,9 @@ impl IoUring {
                 .cast::<u32>())
         };
         let cq_base = cq_ring.as_ref().unwrap_or(&sq_ring).as_ptr();
+        // SAFETY: `params.cq_off.ring_mask` is a kernel-validated `u32` offset inside `cq_base`.
         let cq_mask = unsafe { *(cq_base.add(params.cq_off.ring_mask as usize).cast::<u32>()) };
+        // SAFETY: `params.sq_off.tail` is a kernel-validated `AtomicU32` offset inside `sq_ring`.
         let sq_local_tail = unsafe {
             (*(sq_ring
                 .as_ptr()
@@ -1196,6 +1200,7 @@ mod tests {
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
         // SAFETY: Kernel returned two open fds.
         let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` is the fresh write end returned by `pipe2`.
         let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
         ring.push_poll_add(rfd.as_raw_fd(), libc::POLLIN as u32, 0x9999)
@@ -1204,6 +1209,7 @@ mod tests {
         let byte = [42u8];
         // SAFETY: Valid write of 1 byte to open pipe write end.
         assert_eq!(
+            // SAFETY: `wfd` is a valid open pipe fd and `byte` is a 1-byte readable buffer.
             unsafe { libc::write(wfd.as_raw_fd(), byte.as_ptr().cast(), 1) },
             1
         );

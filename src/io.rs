@@ -42,6 +42,7 @@ pub(crate) fn is_host_root_fd(dir_fd: RawFd) -> bool {
     static ROOT_ID: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     let &(root_dev, root_ino) = ROOT_ID.get_or_init(|| {
         // SAFETY: `libc::stat` is POD.
+        // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: Valid NUL-terminated path and writable `stat` buffer.
         if unsafe { libc::stat(c"/".as_ptr(), &raw mut st) } == 0 {
@@ -51,6 +52,7 @@ pub(crate) fn is_host_root_fd(dir_fd: RawFd) -> bool {
         }
     });
     // SAFETY: `libc::stat` is POD.
+    // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir_fd` is a live directory descriptor.
     unsafe {
@@ -247,6 +249,7 @@ pub(crate) enum FdKind {
 /// Classifies `fd` via `fstat(2)` (`S_IFREG`, `S_IFIFO`, or other).
 #[inline]
 pub(crate) fn fd_kind(fd: RawFd) -> FdKind {
+    // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `st` is valid writable storage for `fstat`.
     if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
@@ -519,7 +522,9 @@ pub(crate) fn resolve_unix_path_beneath(
 
     // Reject a symlink leaf so `bind`/`connect` can never follow a symlink outside `prefix`.
     // SAFETY: `stat` is POD; `parent_fd` and `leaf` are valid.
+    // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `parent_fd`, `cname`, and `st` are valid for `fstatat`.
     let rc = unsafe {
         libc::fstatat(
             parent_fd.as_raw_fd(),
@@ -551,6 +556,7 @@ pub(crate) fn resolve_unix_path_beneath(
     }
     // SAFETY: `sockaddr_storage` and `sockaddr_un` are POD.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    // SAFETY: `libc::sockaddr_un` is a plain C struct valid when zero-initialized.
     let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (i, &b) in fd_prefix
@@ -844,6 +850,7 @@ pub(crate) fn resolve_dns_blocking(
             let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             let copy_len =
                 (ai.ai_addrlen as usize).min(std::mem::size_of::<libc::sockaddr_storage>());
+            // SAFETY: `ai.ai_addr` holds `ai.ai_addrlen` bytes from `getaddrinfo`; `len <= size_of::<sockaddr_storage>()`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     ai.ai_addr.cast::<u8>(),
@@ -979,6 +986,7 @@ pub(crate) fn spawn_child_with_pidfd(
                     .raw_os_error()
                     .unwrap_or(libc::EIO));
             }
+            // SAFETY: `n` is a freshly dup'd `O_CLOEXEC` file descriptor returned by `fcntl`.
             Some(unsafe { OwnedFd::from_raw_fd(n) })
         }
         _ => None,
@@ -1018,6 +1026,7 @@ pub(crate) fn spawn_child_with_pidfd(
         // Child process: reset signal mask and dispositions (notably `SIGPIPE`, which
         // the Rust runtime sets to `SIG_IGN` and would otherwise survive `execve`),
         // wire fds 0, 1, 2 (dup2 clears O_CLOEXEC on target fd), then `execve`.
+        // SAFETY: Runs in the post-`fork` child process using only async-signal-safe POSIX syscalls.
         unsafe {
             let mut empty_set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&raw mut empty_set);

@@ -589,6 +589,7 @@ pub(crate) struct StoreRuntime {
 impl StoreRuntime {
     #[inline]
     pub(super) fn is_cancelled(&self) -> bool {
+        // SAFETY: When non-null, `self.cancelled` points to the owning `Domain`'s live `AtomicBool`.
         !self.cancelled.is_null() && unsafe { (*self.cancelled).load(Ordering::Acquire) }
     }
 }
@@ -613,6 +614,7 @@ impl VmCtx {
     /// `ctx` must point to a live [`VmCtx`] whose owning [`Store`] has no conflicting `&mut`.
     #[inline]
     pub(super) unsafe fn store<'a>(ctx: *mut Self) -> &'a Store {
+        // SAFETY: Caller guarantees `ctx` and its owning `Store` pointer are live and valid.
         unsafe { &*(*(*ctx).store_rt).store }
     }
 
@@ -620,6 +622,7 @@ impl VmCtx {
     /// `ctx` must point to a live [`VmCtx`] with exclusive access to its owning [`Store`].
     #[inline]
     pub(super) unsafe fn store_mut<'a>(ctx: *mut Self) -> &'a mut Store {
+        // SAFETY: Caller guarantees `ctx` is valid and holds exclusive access to `Store`.
         unsafe { &mut *(*(*ctx).store_rt).store }
     }
 }

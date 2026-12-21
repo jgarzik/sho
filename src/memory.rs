@@ -119,6 +119,8 @@ pub(crate) struct MmapRegion {
 // are immutable, `protect_grow_rw` only monotonically enables `PROT_READ|PROT_WRITE`,
 // and `munmap` runs strictly in `Drop` when the last owner is released.
 unsafe impl Send for MmapRegion {}
+// SAFETY: `MmapRegion` owns an OS virtual address mapping whose thread-safe operations
+// enforce exclusive/atomic access at higher layers.
 unsafe impl Sync for MmapRegion {}
 
 impl MmapRegion {
@@ -343,6 +345,7 @@ pub struct CodeArena {
 // (strictly immutable `Executable` slab slice), and `Static` (`'static` ELF
 // `.text`) are safe to move and execute concurrently across threads.
 unsafe impl Send for CodeArena {}
+// SAFETY: `CodeArena` points to immutable W^X executable code pages.
 unsafe impl Sync for CodeArena {}
 
 impl CodeArena {

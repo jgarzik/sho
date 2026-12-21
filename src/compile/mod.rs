@@ -290,6 +290,7 @@ pub struct CompiledModule {
 // SAFETY: `arena` is immutable RX (`Mmap` or `'static` ELF `.text`) and
 // `func_ptrs` points exclusively into `arena`.
 unsafe impl Send for CompiledModule {}
+// SAFETY: `CompiledModule` is immutable after construction and its backing code is read-only.
 unsafe impl Sync for CompiledModule {}
 
 impl CompiledModule {

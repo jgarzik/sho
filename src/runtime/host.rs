@@ -208,6 +208,7 @@ impl<'a> HostCaller<'a> {
         // SAFETY: `store_rt` is valid for the duration of this call; passing raw
         // `*mut StoreRuntime` avoids aliasing `&mut StoreRuntime` across `fuel_yield_hook`.
         let rt_ptr: *mut StoreRuntime = &raw mut *self.store.store_rt;
+        // SAFETY: `rt_ptr` points to this live `StoreRuntime` and `self.caller_ctx` is the active caller `VmCtx`.
         match unsafe { consume_fuel_units_rt(rt_ptr, self.caller_ctx, units) } {
             Ok(()) => Ok(()),
             Err(code) => {

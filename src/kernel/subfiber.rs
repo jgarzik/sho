@@ -95,7 +95,9 @@ unsafe fn run_sub_fiber_body(sf_ptr: *mut SubFiberExec) {
         let ret_count = (*sf_ptr).ret_count;
         (store_ptr, func_addr, args, ret_count)
     };
+    // SAFETY: `store_ptr` is the live domain `Store` exclusively owned by this worker fiber.
     let res = unsafe { (*store_ptr).exec_sub_fiber_func(func_addr, &args, ret_count) };
+    // SAFETY: `sf_ptr` points to the heap-boxed `SubFiber` exclusively accessed by this active sub-fiber.
     unsafe {
         (*sf_ptr).outcome = Some(res);
         (*sf_ptr).state = SubFiberState::Finished;
@@ -295,6 +297,7 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
             Ok(w) => w,
             Err(st) => return err(st, 0),
         };
+        // SAFETY: `sf_raw` is locked in `sub_fibers` and currently Suspended (no concurrent access).
         unsafe {
             (*sf_raw).state = SubFiberState::Running;
             (*sf_raw).resume_payload = resume_payload;
@@ -305,8 +308,10 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
 
     let parent_snap = caller.snapshot_fiber_ctx();
     caller.suspend_active_jit_chain(parent_key);
+    // SAFETY: `sf_ptr` is the live `SubFiber` being resumed exclusively on this worker thread.
     let shadow_sp_saved = unsafe { (*sf_ptr).shadow_sp_global }.map(|g| {
         let prev = caller.read_i32_global_raw(g);
+        // SAFETY: `sf_ptr` is exclusively accessed by this resume transition before switching stacks.
         let child_sp = unsafe { (*sf_ptr).shadow_sp_val };
         caller.write_i32_global_raw(g, child_sp);
         (g, prev)
@@ -321,6 +326,7 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
             caller.resume_active_jit_chain(fiber_id);
         }
         SubFiberState::Suspended => {
+            // SAFETY: `sf_ptr` is exclusively owned by this resume transition on the worker thread.
             let child_snap = unsafe { (*sf_ptr).saved_ctx.take() }
                 .expect("suspended sub-fiber must hold saved context");
             caller.restore_fiber_ctx(child_snap);
@@ -356,6 +362,7 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
     let post_state = unsafe { (*sf_ptr).state };
     match post_state {
         SubFiberState::Suspended => {
+            // SAFETY: Child sub-fiber has yielded back to this parent and is not running.
             let y = unsafe { (*sf_ptr).yield_payload };
             if let Err(st) = write_u32_quad(caller, sqe.ptr, y) {
                 return err(st, 0);
@@ -364,6 +371,7 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
         }
         SubFiberState::Finished => {
             caller.drop_suspended_jit_chain(fiber_id);
+            // SAFETY: Child sub-fiber has finished and is no longer executing.
             let outcome = unsafe { (*sf_ptr).outcome.take() }
                 .unwrap_or_else(|| Err(Trap::HostError("missing sub-fiber outcome".to_owned())));
             match outcome {
@@ -432,6 +440,7 @@ pub(super) fn handle_wasm_ctl_fiber_yield(
         // SAFETY: `sf_raw` is pinned and uniquely running on this worker.
         let aborting = unsafe { (*sf_raw).aborting };
         if !aborting {
+            // SAFETY: `sf_raw` is the active sub-fiber currently executing on this worker thread.
             unsafe {
                 (*sf_raw).yield_payload = yield_payload;
                 (*sf_raw).state = SubFiberState::Suspended;
@@ -447,8 +456,10 @@ pub(super) fn handle_wasm_ctl_fiber_yield(
 
     let child_snap = caller.snapshot_fiber_ctx();
     caller.suspend_active_jit_chain(fiber_id);
+    // SAFETY: `sf_ptr` is exclusively accessed by this active sub-fiber before yielding.
     if let Some(g) = unsafe { (*sf_ptr).shadow_sp_global } {
         let sp_now = caller.read_i32_global_raw(g);
+        // SAFETY: `sf_ptr` is exclusively accessed by this active sub-fiber before yielding.
         unsafe { (*sf_ptr).shadow_sp_val = sp_now };
     }
     // SAFETY: `sf_ptr` is exclusively accessed by this active sub-fiber.
@@ -458,12 +469,14 @@ pub(super) fn handle_wasm_ctl_fiber_yield(
     }
 
     // Resumed! Check whether we were woken solely to unwind on drop/teardown.
+    // SAFETY: Parent resumed this sub-fiber and transferred exclusive access back to us.
     let aborting = unsafe { (*sf_ptr).aborting };
     if aborting {
         caller.set_pending_trap(TrapCode::Cancelled);
         return Err(Trap::Cancelled);
     }
 
+    // SAFETY: Parent wrote `resume_payload` before resuming this sub-fiber.
     let resume_payload = unsafe { (*sf_ptr).resume_payload };
     if let Err(st) = write_u32_quad(caller, sqe.ptr, resume_payload) {
         return err(st, 0);
@@ -485,12 +498,15 @@ fn unwind_suspended_sub_fiber_on_store(
     };
     let parent_snap = store.snapshot_fiber_ctx();
     store.suspend_active_jit_chain(parent_key);
+    // SAFETY: `sf_ptr` is a suspended sub-fiber being aborted exclusively on this worker thread.
     let shadow_sp_saved = unsafe { (*sf_ptr).shadow_sp_global }.map(|g| {
         let prev = store.read_i32_global_raw(g);
+        // SAFETY: `sf_ptr` is exclusively accessed during abort unwind setup.
         let child_sp = unsafe { (*sf_ptr).shadow_sp_val };
         store.write_i32_global_raw(g, child_sp);
         (g, prev)
     });
+    // SAFETY: `sf_ptr` is suspended and exclusively accessed during abort unwind.
     let child_snap =
         unsafe { (*sf_ptr).saved_ctx.take() }.expect("suspended sub-fiber must hold saved context");
     store.restore_fiber_ctx(child_snap);
@@ -567,6 +583,7 @@ pub(super) fn abort_all_sub_fibers(
             let suspended_id = dc
                 .sub_fibers
                 .iter()
+                // SAFETY: `sub_fibers` mutex is held on the domain's single worker thread; reading `state` cannot race.
                 .find(|(_, sf)| unsafe { (*sf.as_ptr()).state } == SubFiberState::Suspended)
                 .map(|(&id, _)| id);
             match suspended_id {
