@@ -2,67 +2,7 @@
 
 mod common;
 
-use std::sync::Arc;
-
-use shoken::{CapTable, DomainSpec, InstanceConfig, Kernel, Module, Val};
-
-fn js_wasm_module() -> Arc<Module> {
-    common::js_module()
-}
-
-fn regexp_wasm_module() -> Arc<Module> {
-    common::regexp_module()
-}
-
-fn unicode_wasm_module() -> Arc<Module> {
-    common::unicode_module()
-}
-
-fn eval_batch(scripts: &[&str]) -> Vec<String> {
-    let kernel = Kernel::new(1);
-    let compiled = js_wasm_module();
-    let (in_tx, in_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
-
-    let mut caps = CapTable::new();
-    caps.set_allow_log(true);
-    caps.set_allow_code_load(true);
-    let h_in = caps.insert(in_rx).unwrap();
-    let h_out = caps.insert(out_tx).unwrap();
-
-    let mut spec = DomainSpec::new(compiled, "eval_ipc")
-        .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module());
-    spec.caps = caps;
-    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
-    spec.config = InstanceConfig {
-        max_memory_pages: 1024,
-        ..InstanceConfig::default()
-    };
-
-    let handle = kernel.spawn(spec).unwrap();
-    for s in scripts {
-        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
-    }
-    drop(in_tx);
-
-    let outcome = handle.join();
-    assert_eq!(
-        outcome.result,
-        Ok(vec![Val::I32(0)]),
-        "domain trapped: {:?}",
-        outcome.result
-    );
-    let mut replies = Vec::new();
-    while let Ok(msg) = out_rx.recv_host() {
-        replies.push(String::from_utf8(msg).unwrap());
-    }
-    replies
-}
-
-fn eval_one(script: &str) -> String {
-    eval_batch(&[script]).into_iter().next().unwrap()
-}
+use common::{eval_js_batch as eval_batch, eval_js_one as eval_one};
 
 #[test]
 fn prop_cse_invalidation_freeze_delete_proto_and_rhs_rebind() {

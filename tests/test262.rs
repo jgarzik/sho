@@ -10,9 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use shoken::{
-    CapTable, ChannelEndpoint, DomainHandle, DomainSpec, InstanceConfig, Kernel, Module, Val,
-};
+use shoken::{CapTable, ChannelEndpoint, DomainHandle, InstanceConfig, Kernel, Module, Val};
 
 /// Test262 flags that require host/runtime modes outside this single-realm runner.
 const UNSUPPORTED_FLAGS: &[&str] = &["CanBlockIsFalse", "CanBlockIsTrue", "non-deterministic"];
@@ -162,14 +160,6 @@ const WORKER_BATCH_LIMIT: usize = 50;
 
 fn js_wasm_module() -> Arc<Module> {
     common::js_module()
-}
-
-fn regexp_wasm_module() -> Arc<Module> {
-    common::regexp_module()
-}
-
-fn unicode_wasm_module() -> Arc<Module> {
-    common::unicode_module()
 }
 
 fn ensure_test262_dir() -> PathBuf {
@@ -434,9 +424,7 @@ impl WorkerDomain {
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
 
-        let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
-            .with_linked_module("unicode", unicode_wasm_module())
-            .with_linked_module("regexp", regexp_wasm_module());
+        let mut spec = common::js_domain_spec(Arc::clone(js_mod));
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         spec.max_dynamic_modules = 1024;

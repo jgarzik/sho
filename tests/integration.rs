@@ -6,28 +6,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{js_domain_spec, js_module as js_wasm_module};
 use shoken::{
-    CapTable, CompletionRing, CqeResult, DomainOutcome, DomainSpec, InstanceConfig, Kernel, Module,
-    Sqe, Trap, Val,
+    CapTable, CompletionRing, CqeResult, DomainOutcome, InstanceConfig, Kernel, Sqe, Trap, Val,
 };
-
-fn js_wasm_module() -> Arc<Module> {
-    common::js_module()
-}
-
-fn regexp_wasm_module() -> Arc<Module> {
-    common::regexp_module()
-}
-
-fn unicode_wasm_module() -> Arc<Module> {
-    common::unicode_module()
-}
-
-fn js_domain_spec(compiled: Arc<Module>) -> DomainSpec {
-    DomainSpec::new(compiled, "eval_ipc")
-        .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module())
-}
 
 fn eval_js_scripts(
     kernel: &Kernel,

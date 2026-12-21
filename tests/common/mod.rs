@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use shoken::{Engine, Module};
+use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
 
 pub fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -88,4 +88,58 @@ pub fn html_module() -> Arc<Module> {
 pub fn css_module() -> Arc<Module> {
     static MOD: OnceLock<Arc<Module>> = OnceLock::new();
     Arc::clone(MOD.get_or_init(|| build_guest_module("css", false)))
+}
+
+/// Builds a `DomainSpec` for `shomado_js.wasm` (`eval_ipc`) pre-linked with
+/// its peer `unicode` and `regexp` library modules.
+pub fn js_domain_spec(compiled: Arc<Module>) -> DomainSpec {
+    DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_module())
+        .with_linked_module("regexp", regexp_module())
+}
+
+/// Evaluates a sequential batch of JS scripts in a fresh `shomado_js` domain
+/// with logging and dynamic code loading enabled, returning all UTF-8 replies.
+pub fn eval_js_batch(scripts: &[&str]) -> Vec<String> {
+    let kernel = Kernel::new(1);
+    let (in_tx, in_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_log(true);
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut spec = js_domain_spec(js_module());
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    spec.config = InstanceConfig {
+        max_memory_pages: 1024,
+        ..InstanceConfig::default()
+    };
+
+    let handle = kernel.spawn(spec).unwrap();
+    for s in scripts {
+        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
+    }
+    drop(in_tx);
+
+    let outcome = handle.join();
+    assert_eq!(
+        outcome.result,
+        Ok(vec![Val::I32(0)]),
+        "domain trapped: {:?}",
+        outcome.result
+    );
+    let mut replies = Vec::new();
+    while let Ok(msg) = out_rx.recv_host() {
+        replies.push(String::from_utf8(msg).unwrap());
+    }
+    replies
+}
+
+/// Evaluates a single JS script in a fresh `shomado_js` domain and returns its reply.
+pub fn eval_js_one(script: &str) -> String {
+    eval_js_batch(&[script]).into_iter().next().unwrap()
 }
