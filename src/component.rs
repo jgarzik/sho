@@ -2492,18 +2492,41 @@ fn encode_component_type(out: &mut Vec<u8>, ty: &ComponentType) {
         }
         ComponentType::Instance(decls) => {
             out.push(3);
-            // Export only top-level named exports of the instance type for runtime matching.
-            let exps: Vec<_> = decls
-                .iter()
-                .filter_map(|d| match d {
-                    InstanceDecl::Export { name, desc } => Some((name, desc)),
-                    _ => None,
-                })
-                .collect();
-            push_u32(out, exps.len() as u32);
-            for (name, desc) in exps {
-                push_str(out, name);
-                encode_extern_desc(out, desc);
+            push_u32(out, decls.len() as u32);
+            for decl in decls {
+                match decl {
+                    InstanceDecl::CoreType(_) => out.push(0),
+                    InstanceDecl::Type(ct) => {
+                        out.push(1);
+                        encode_component_type(out, ct);
+                    }
+                    InstanceDecl::Alias(a) => {
+                        out.push(2);
+                        push_sort(out, a.sort);
+                        match &a.target {
+                            AliasTarget::Export { instance_idx, name } => {
+                                out.push(0);
+                                push_u32(out, *instance_idx);
+                                push_str(out, name);
+                            }
+                            AliasTarget::CoreExport { instance_idx, name } => {
+                                out.push(1);
+                                push_u32(out, *instance_idx);
+                                push_str(out, name);
+                            }
+                            AliasTarget::Outer { count, index } => {
+                                out.push(2);
+                                push_u32(out, *count);
+                                push_u32(out, *index);
+                            }
+                        }
+                    }
+                    InstanceDecl::Export { name, desc } => {
+                        out.push(3);
+                        push_str(out, name);
+                        encode_extern_desc(out, desc);
+                    }
+                }
             }
         }
         ComponentType::Component(_) => {

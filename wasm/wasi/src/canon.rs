@@ -16,6 +16,7 @@ use crate::plan::{
 use crate::resources::{HostResource, ResourceTable};
 
 pub const MAX_FLAT_PARAMS: usize = 16;
+pub const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 pub const MAX_FLAT_RESULTS: usize = 1;
 
 const MAX_TYPE_DEPTH: usize = 64;
@@ -1148,9 +1149,9 @@ pub fn lift_lowered_call_args(
     Ok((vals, retptr))
 }
 
-/// Lifts arguments from a `canon lower ... async` call (where any non-empty
-/// result ALWAYS carries a trailing `retptr` because the core return value is
-/// the packed subtask status/handle).
+/// Lifts arguments from a `canon lower ... async` call (where parameters spill
+/// to a single indirect tuple pointer above `MAX_FLAT_ASYNC_PARAMS = 4`, and
+/// any non-empty result ALWAYS carries a trailing `retptr`).
 pub fn lift_async_lowered_call_args(
     ctx: LiftCtx,
     sig: &ResolvedFuncType,
@@ -1159,7 +1160,7 @@ pub fn lift_async_lowered_call_args(
     let flat_params = flatten_params(&sig.params);
     let mut pos = 0usize;
     let mut budget = MAX_LIST_BYTES;
-    let vals = if flat_params.len() <= MAX_FLAT_PARAMS {
+    let vals = if flat_params.len() <= MAX_FLAT_ASYNC_PARAMS {
         let mut out = Vec::with_capacity(sig.params.len());
         for pty in &sig.params {
             out.push(lift_value_flat(
@@ -1202,6 +1203,278 @@ pub fn lift_async_lowered_call_args(
         None
     };
     Ok((vals, retptr))
+}
+
+fn coerce_flat_core_val(v: CoreVal, dst: FlatType) -> CoreVal {
+    match (v, dst) {
+        (CoreVal::I32(x), FlatType::I32) => CoreVal::I32(x),
+        (CoreVal::I32(x), FlatType::I64) => CoreVal::I64(u64::from(x as u32) as i64),
+        (CoreVal::F32(x), FlatType::F32) => CoreVal::F32(x),
+        (CoreVal::F32(x), FlatType::I32) => CoreVal::I32(x.to_bits() as i32),
+        (CoreVal::F32(x), FlatType::I64) => CoreVal::I64(u64::from(x.to_bits()) as i64),
+        (CoreVal::I64(x), FlatType::I64) => CoreVal::I64(x),
+        (CoreVal::F64(x), FlatType::F64) => CoreVal::F64(x),
+        (CoreVal::F64(x), FlatType::I64) => CoreVal::I64(x.to_bits() as i64),
+        (other, _) => other,
+    }
+}
+
+fn zero_core_val(ft: FlatType) -> CoreVal {
+    match ft {
+        FlatType::I32 => CoreVal::I32(0),
+        FlatType::I64 => CoreVal::I64(0),
+        FlatType::F32 => CoreVal::F32(0.0),
+        FlatType::F64 => CoreVal::F64(0.0),
+    }
+}
+
+fn read_mem_u8(mem_id: u32, ptr: u32) -> Result<u8, String> {
+    let mut b = [0u8; 1];
+    if !guest_mem_read(mem_id, ptr, &mut b) {
+        return Err("guest memory read fault unpacking async params".to_owned());
+    }
+    Ok(b[0])
+}
+
+fn read_mem_u16(mem_id: u32, ptr: u32) -> Result<u16, String> {
+    let mut b = [0u8; 2];
+    if !guest_mem_read(mem_id, ptr, &mut b) {
+        return Err("guest memory read fault unpacking async params".to_owned());
+    }
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_mem_u32(mem_id: u32, ptr: u32) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    if !guest_mem_read(mem_id, ptr, &mut b) {
+        return Err("guest memory read fault unpacking async params".to_owned());
+    }
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_mem_u64(mem_id: u32, ptr: u32) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    if !guest_mem_read(mem_id, ptr, &mut b) {
+        return Err("guest memory read fault unpacking async params".to_owned());
+    }
+    Ok(u64::from_le_bytes(b))
+}
+
+fn unpack_val_mem_to_flat(
+    mem_id: u32,
+    ty: &ResolvedType,
+    ptr: u32,
+    depth: usize,
+    out: &mut Vec<CoreVal>,
+) -> Result<(), String> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err("canonical ABI unpack nesting depth exceeded".to_owned());
+    }
+    match ty {
+        ResolvedType::Prim(p) => match p {
+            PlanPrim::Bool => out.push(CoreVal::I32(i32::from(read_mem_u8(mem_id, ptr)? != 0))),
+            PlanPrim::U8 => out.push(CoreVal::I32(i32::from(read_mem_u8(mem_id, ptr)?))),
+            PlanPrim::S8 => out.push(CoreVal::I32(i32::from(read_mem_u8(mem_id, ptr)? as i8))),
+            PlanPrim::U16 => out.push(CoreVal::I32(i32::from(read_mem_u16(mem_id, ptr)?))),
+            PlanPrim::S16 => out.push(CoreVal::I32(i32::from(read_mem_u16(mem_id, ptr)? as i16))),
+            PlanPrim::U32 | PlanPrim::S32 | PlanPrim::Char | PlanPrim::ErrorContext => {
+                out.push(CoreVal::I32(read_mem_u32(mem_id, ptr)? as i32));
+            }
+            PlanPrim::U64 | PlanPrim::S64 => {
+                out.push(CoreVal::I64(read_mem_u64(mem_id, ptr)? as i64));
+            }
+            PlanPrim::F32 => out.push(CoreVal::F32(f32::from_bits(read_mem_u32(mem_id, ptr)?))),
+            PlanPrim::F64 => out.push(CoreVal::F64(f64::from_bits(read_mem_u64(mem_id, ptr)?))),
+            PlanPrim::String => {
+                let p = read_mem_u32(mem_id, ptr)?;
+                let l = read_mem_u32(
+                    mem_id,
+                    ptr.checked_add(4).ok_or("async param pointer overflow")?,
+                )?;
+                out.push(CoreVal::I32(p as i32));
+                out.push(CoreVal::I32(l as i32));
+            }
+        },
+        ResolvedType::List(_) => {
+            let p = read_mem_u32(mem_id, ptr)?;
+            let l = read_mem_u32(
+                mem_id,
+                ptr.checked_add(4).ok_or("async param pointer overflow")?,
+            )?;
+            out.push(CoreVal::I32(p as i32));
+            out.push(CoreVal::I32(l as i32));
+        }
+        ResolvedType::Own(_)
+        | ResolvedType::Borrow(_)
+        | ResolvedType::Future(_)
+        | ResolvedType::Stream(_) => {
+            out.push(CoreVal::I32(read_mem_u32(mem_id, ptr)? as i32));
+        }
+        ResolvedType::Enum(n) => {
+            let tag = if *n <= 256 {
+                u32::from(read_mem_u8(mem_id, ptr)?)
+            } else if *n <= 65_536 {
+                u32::from(read_mem_u16(mem_id, ptr)?)
+            } else {
+                read_mem_u32(mem_id, ptr)?
+            };
+            out.push(CoreVal::I32(tag as i32));
+        }
+        ResolvedType::Flags(n) => {
+            if *n == 0 {
+                // zero-sized flags
+            } else if *n <= 8 {
+                out.push(CoreVal::I32(i32::from(read_mem_u8(mem_id, ptr)?)));
+            } else if *n <= 16 {
+                out.push(CoreVal::I32(i32::from(read_mem_u16(mem_id, ptr)?)));
+            } else {
+                let words = n.div_ceil(32);
+                for w in 0..words {
+                    let wp = ptr
+                        .checked_add((w as u32) * 4)
+                        .ok_or("async param pointer overflow")?;
+                    out.push(CoreVal::I32(read_mem_u32(mem_id, wp)? as i32));
+                }
+            }
+        }
+        ResolvedType::Record(fields) | ResolvedType::Tuple(fields) => {
+            let mut off = 0u32;
+            for f in fields {
+                let (fsz, falign) = size_align(f)?;
+                off = align_to(off, falign)?;
+                let fp = ptr.checked_add(off).ok_or("async param pointer overflow")?;
+                unpack_val_mem_to_flat(mem_id, f, fp, depth + 1, out)?;
+                off = off.checked_add(fsz).ok_or("async param size overflow")?;
+            }
+        }
+        ResolvedType::Option(inner) => {
+            let cases = [None, Some((**inner).clone())];
+            unpack_variant_mem_to_flat(mem_id, &cases, ptr, depth + 1, out)?;
+        }
+        ResolvedType::Result { ok, err } => {
+            let cases = [ok.as_deref().cloned(), err.as_deref().cloned()];
+            unpack_variant_mem_to_flat(mem_id, &cases, ptr, depth + 1, out)?;
+        }
+        ResolvedType::Variant(cases) => {
+            unpack_variant_mem_to_flat(mem_id, cases, ptr, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn unpack_variant_mem_to_flat(
+    mem_id: u32,
+    cases: &[Option<ResolvedType>],
+    ptr: u32,
+    depth: usize,
+    out: &mut Vec<CoreVal>,
+) -> Result<(), String> {
+    let disc_sz = discriminant_size(cases.len());
+    let tag = match disc_sz {
+        1 => u32::from(read_mem_u8(mem_id, ptr)?),
+        2 => u32::from(read_mem_u16(mem_id, ptr)?),
+        _ => read_mem_u32(mem_id, ptr)?,
+    };
+    if tag as usize >= cases.len() {
+        return Err(format!(
+            "invalid variant discriminant {tag} in async params"
+        ));
+    }
+    out.push(CoreVal::I32(tag as i32));
+
+    let mut joined: Vec<FlatType> = Vec::new();
+    let mut max_payload_align = 1u32;
+    for case_ty in cases.iter().flatten() {
+        let (_, a) = size_align(case_ty)?;
+        max_payload_align = max_payload_align.max(a);
+        let cf = flatten_type(case_ty);
+        for (i, ft) in cf.into_iter().enumerate() {
+            if i < joined.len() {
+                joined[i] = joined[i].join(ft);
+            } else {
+                joined.push(ft);
+            }
+        }
+    }
+    if joined.is_empty() {
+        return Ok(());
+    }
+    let payload_off = align_to(disc_sz, max_payload_align)?;
+    let mut raw_case = Vec::new();
+    if let Some(case_ty) = &cases[tag as usize] {
+        let pp = ptr
+            .checked_add(payload_off)
+            .ok_or("async param pointer overflow")?;
+        unpack_val_mem_to_flat(mem_id, case_ty, pp, depth + 1, &mut raw_case)?;
+    }
+    for (i, dst_ft) in joined.into_iter().enumerate() {
+        let v = raw_case.get(i).copied().map_or_else(
+            || zero_core_val(dst_ft),
+            |cv| coerce_flat_core_val(cv, dst_ft),
+        );
+        out.push(v);
+    }
+    Ok(())
+}
+
+/// Unpacks indirect `canon lower ... async` parameters (`flat_params > 4`) from
+/// linear memory at `params_ptr` into the exact flat `CoreVal` slice expected
+/// by host handlers, appending `trailing_retptr` when present.
+pub fn unpack_async_indirect_params_to_flat(
+    mem_id: Option<u32>,
+    params: &[ResolvedType],
+    params_ptr: u32,
+    trailing_retptr: Option<u32>,
+) -> Result<Vec<CoreVal>, String> {
+    let mem = mem_id.ok_or_else(|| "indirect async params require memory option".to_owned())?;
+    let mut tuple_align = 1u32;
+    for pty in params {
+        let (_, a) = size_align(pty)?;
+        tuple_align = tuple_align.max(a);
+    }
+    if !params_ptr.is_multiple_of(tuple_align) {
+        return Err("misaligned indirect async params pointer".to_owned());
+    }
+    let mut out = Vec::new();
+    let mut off = 0u32;
+    for pty in params {
+        let (sz, align) = size_align(pty)?;
+        off = align_to(off, align)?;
+        let fp = params_ptr
+            .checked_add(off)
+            .ok_or("async params pointer overflow")?;
+        unpack_val_mem_to_flat(mem, pty, fp, 0, &mut out)?;
+        off = off.checked_add(sz).ok_or("async params size overflow")?;
+    }
+    if let Some(rp) = trailing_retptr {
+        out.push(CoreVal::I32(rp as i32));
+    }
+    Ok(out)
+}
+
+/// Writes a flat single-value host return (`flatten_type(rty).len() <= 1`) into
+/// `retptr` for an async-lowered host call (never invokes `realloc`).
+pub fn store_flat_result_to_mem(
+    mem_id: Option<u32>,
+    encoding: StringEncoding,
+    result_ty: &ResolvedType,
+    flat_vals: &[CoreVal],
+    retptr: u32,
+) -> Result<(), String> {
+    let (_, align) = size_align(result_ty)?;
+    if !retptr.is_multiple_of(align) {
+        return Err("misaligned async retptr".to_owned());
+    }
+    let mut pos = 0usize;
+    let mut budget = MAX_LIST_BYTES;
+    let lctx = LiftCtx { mem_id, encoding };
+    let val = lift_value_flat(lctx, result_ty, flat_vals, &mut pos, 0, &mut budget)?;
+    let lower_ctx = LowerCtx {
+        mem_id,
+        realloc_slot: None,
+        encoding,
+    };
+    lower_value_to_mem(lower_ctx, result_ty, &val, retptr, 0)
 }
 
 /// Lifts the payload passed to `canon task.return` (which uses flat parameter

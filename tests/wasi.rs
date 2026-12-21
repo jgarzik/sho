@@ -3860,12 +3860,12 @@ fn wasi03_core_interfaces() {
         (import "w" "rnd" (func $rnd (result i64)))
         (import "w" "out_write" (func $out_write (param i32 i32) (result i32)))
         (import "w" "get_dirs" (func $get_dirs (param i32)))
-        (import "w" "fs_open" (func $fs_open (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+        (import "w" "fs_open" (func $fs_open (param i32 i32) (result i32)))
         (import "w" "fs_read" (func $fs_read (param i32 i64 i32)))
         (import "w" "fs_write" (func $fs_write (param i32 i32 i64 i32) (result i32)))
         (import "w" "desc_drop" (func $desc_drop (param i32)))
         (import "w" "tcp_create" (func $tcp_create (param i32 i32)))
-        (import "w" "tcp_connect" (func $tcp_connect (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+        (import "w" "tcp_connect" (func $tcp_connect (param i32 i32) (result i32)))
         (import "w" "tcp_send" (func $tcp_send (param i32 i32 i32) (result i32)))
         (import "w" "tcp_recv" (func $tcp_recv (param i32 i32)))
         (import "w" "tcp_drop" (func $tcp_drop (param i32)))
@@ -3945,8 +3945,14 @@ fn wasi03_core_interfaces() {
           (call $get_dirs (i32.const 0x230))
           (local.set $dirs_ptr (i32.load (i32.const 0x230)))
           (local.set $dir_h (i32.load (local.get $dirs_ptr)))
-          ;; open-at(dir_h, path_flags=0, "seed.txt", open_flags=0, dflags=READ(1), retptr=0x240)
-          (if (i32.ne (call $fs_open (local.get $dir_h) (i32.const 0) (i32.const 0x100) (i32.const 8) (i32.const 0) (i32.const 1) (i32.const 0x240)) (i32.const 2))
+          ;; open-at indirect async params tuple at 0x400: (dir_h@0, pflags@4, path_ptr@8, path_len@12, oflags@16, dflags@17)
+          (i32.store (i32.const 0x400) (local.get $dir_h))
+          (i32.store8 (i32.const 0x404) (i32.const 0))
+          (i32.store (i32.const 0x408) (i32.const 0x100))
+          (i32.store (i32.const 0x40c) (i32.const 8))
+          (i32.store8 (i32.const 0x410) (i32.const 0))
+          (i32.store8 (i32.const 0x411) (i32.const 1))
+          (if (i32.ne (call $fs_open (i32.const 0x400) (i32.const 0x240)) (i32.const 2))
             (then (call $tr (i32.const 1)) (return)))
           (if (i32.ne (i32.load8_u (i32.const 0x240)) (i32.const 0))
             (then (call $tr (i32.const 1)) (return)))
@@ -3965,7 +3971,13 @@ fn wasi03_core_interfaces() {
             (then (call $tr (i32.const 1)) (return)))
 
           ;; 5. Filesystem: create out.txt, write-via-stream("wasi03-payload").
-          (if (i32.ne (call $fs_open (local.get $dir_h) (i32.const 0) (i32.const 0x120) (i32.const 7) (i32.const 9) (i32.const 3) (i32.const 0x260)) (i32.const 2))
+          (i32.store (i32.const 0x400) (local.get $dir_h))
+          (i32.store8 (i32.const 0x404) (i32.const 0))
+          (i32.store (i32.const 0x408) (i32.const 0x120))
+          (i32.store (i32.const 0x40c) (i32.const 7))
+          (i32.store8 (i32.const 0x410) (i32.const 9))
+          (i32.store8 (i32.const 0x411) (i32.const 3))
+          (if (i32.ne (call $fs_open (i32.const 0x400) (i32.const 0x260)) (i32.const 2))
             (then (call $tr (i32.const 1)) (return)))
           (local.set $file_h (i32.load (i32.const 0x264)))
           (local.set $pair (call $sn))
@@ -3988,12 +4000,16 @@ fn wasi03_core_interfaces() {
           (if (i32.ne (i32.load8_u (i32.const 0x280)) (i32.const 0))
             (then (call $tr (i32.const 1)) (return)))
           (local.set $tcp_h (i32.load (i32.const 0x284)))
-          ;; connect(tcp_h, disc=0(ipv4), port=echo_port, 127, 0, 0, 1, pad x6, retptr=0x288)
-          (local.set $res (call $tcp_connect
-            (local.get $tcp_h) (i32.const 0) (i32.const {echo_port})
-            (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
-            (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
-            (i32.const 0x288)))
+          ;; connect indirect async params tuple at 0x440:
+          ;; (tcp_h@0, variant ipv4 disc=0@4, port@8, 127.0.0.1@10..13), retptr=0x288
+          (i32.store (i32.const 0x440) (local.get $tcp_h))
+          (i32.store8 (i32.const 0x444) (i32.const 0))
+          (i32.store16 (i32.const 0x448) (i32.const {echo_port}))
+          (i32.store8 (i32.const 0x44a) (i32.const 127))
+          (i32.store8 (i32.const 0x44b) (i32.const 0))
+          (i32.store8 (i32.const 0x44c) (i32.const 0))
+          (i32.store8 (i32.const 0x44d) (i32.const 1))
+          (local.set $res (call $tcp_connect (i32.const 0x440) (i32.const 0x288)))
           (if (i32.ne (i32.and (local.get $res) (i32.const 0xF)) (i32.const 2))
             (then
               (local.set $ws (call $wsn))
@@ -4786,4 +4802,134 @@ fn wasi03_http_client_and_server() {
     );
     assert_eq!(i32::from_le_bytes(reply2[1..5].try_into().unwrap()), 0);
     let _ = mock_thread.join();
+}
+
+#[test]
+fn cm_async_abi_conformance() {
+    // Tests external review findings #1 (MAX_FLAT_ASYNC_PARAMS = 4 indirect params),
+    // #8 (async-lowered host call writing single flat value into retptr), and
+    // #13 (sync-lifted `async func` export returning directly without `task.return`).
+    let wat = r#"(component
+      (type $mc_ty (instance
+        (export "now" (func (result u64)))
+      ))
+      (import "wasi:clocks/monotonic-clock@0.3.0" (instance $mc (type $mc_ty)))
+      (alias export $mc "now" (func $mc_now))
+
+      ;; Nested callee with 6 u32 params (> MAX_FLAT_ASYNC_PARAMS = 4) returning their sum.
+      (component $callee_comp
+        (core module $cm
+          (func (export "sum6") (param i32 i32 i32 i32 i32 i32) (result i32)
+            (i32.add (local.get 0)
+              (i32.add (local.get 1)
+                (i32.add (local.get 2)
+                  (i32.add (local.get 3)
+                    (i32.add (local.get 4) (local.get 5))))))
+          )
+        )
+        (core instance $ci (instantiate $cm))
+        (alias core export $ci "sum6" (core func $f))
+        (type $ft (func (param "a" u32) (param "b" u32) (param "c" u32) (param "d" u32) (param "e" u32) (param "f" u32) (result u32)))
+        (func $lifted (type $ft) (canon lift (core func $f)))
+        (export "sum6" (func $lifted))
+      )
+      (instance $callee (instantiate $callee_comp))
+      (alias export $callee "sum6" (func $sum6))
+
+      (core module $mem_m
+        (memory (export "mem") 1)
+      )
+      (core instance $mi (instantiate $mem_m))
+      (alias core export $mi "mem" (core memory $mem))
+
+      ;; Async-lower both:
+      ;; - $mc_now has 0 params and single flat u64 result -> (param retptr) (result status)
+      ;; - $sum6 has 6 flat params (> 4) -> (param params_ptr retptr) (result status)
+      (core func $c_mc_now (canon lower (func $mc_now) async (memory $mem)))
+      (core func $c_sum6 (canon lower (func $sum6) async (memory $mem)))
+
+      (core module $main_m
+        (import "env" "mem" (memory 1))
+        (import "w" "mc_now" (func $mc_now (param i32) (result i32)))
+        (import "w" "sum6" (func $sum6 (param i32 i32) (result i32)))
+
+        ;; Sync-lifted `async func() -> result`: returns i32 directly (0 = Ok) without `task.return`!
+        (func (export "run") (result i32)
+          ;; 1. Test #8: async-lowered `monotonic-clock.now` writes u64 into retptr 0x100.
+          (i64.store (i32.const 0x100) (i64.const 0))
+          (if (i32.ne (call $mc_now (i32.const 0x100)) (i32.const 2))
+            (then (return (i32.const 1))))
+          (if (i64.eq (i64.load (i32.const 0x100)) (i64.const 0))
+            (then (return (i32.const 1))))
+
+          ;; 2. Test #1: async-lowered 6-param cross-component call via indirect tuple at 0x200.
+          (i32.store (i32.const 0x200) (i32.const 10))
+          (i32.store (i32.const 0x204) (i32.const 20))
+          (i32.store (i32.const 0x208) (i32.const 30))
+          (i32.store (i32.const 0x20c) (i32.const 40))
+          (i32.store (i32.const 0x210) (i32.const 50))
+          (i32.store (i32.const 0x214) (i32.const 60))
+          (i32.store (i32.const 0x220) (i32.const 0))
+          (if (i32.ne (call $sum6 (i32.const 0x200) (i32.const 0x220)) (i32.const 2))
+            (then (return (i32.const 1))))
+          (if (i32.ne (i32.load (i32.const 0x220)) (i32.const 210))
+            (then (return (i32.const 1))))
+
+          (i32.const 0)
+        )
+      )
+      (core instance $env (export "mem" (memory $mem)))
+      (core instance $w
+        (export "mc_now" (func $c_mc_now))
+        (export "sum6" (func $c_sum6))
+      )
+      (core instance $app (instantiate $main_m (with "env" (instance $env)) (with "w" (instance $w))))
+      (alias core export $app "run" (core func $run_core))
+      ;; Test #13: `async func` type lifted WITHOUT `async` option!
+      (type $res_unit (result))
+      (type $run_ty (func async (result $res_unit)))
+      (func $run_lifted (type $run_ty) (canon lift (core func $run_core)))
+      (instance $cli_run (export "run" (func $run_lifted)))
+      (export "wasi:cli/run@0.3.0" (instance $cli_run))
+    )"#;
+
+    let buf = wast::parser::ParseBuffer::new(wat).expect("lex abi conformance wat");
+    let mut parsed = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse abi conformance wat");
+    let comp_bytes = parsed.encode().expect("encode abi conformance wat");
+    let plan = decode_component(&comp_bytes)
+        .expect("decode abi conformance component")
+        .encode_plan()
+        .expect("encode SHCP v3 plan");
+
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut boot = encode_wasi_boot(1, "", &[], &plan);
+    boot.extend_from_slice(&0u32.to_le_bytes());
+    in_tx.send_blocking(boot).unwrap();
+
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    let reply = out_rx.recv_blocking().expect("abi conformance reply");
+    let outcome = dom.join();
+    drop(in_tx);
+
+    assert!(outcome.result.is_ok(), "domain trapped: {outcome:?}");
+    assert_eq!(
+        reply[0],
+        0,
+        "abi conformance component failed: {}",
+        String::from_utf8_lossy(&reply[5..])
+    );
+    assert_eq!(i32::from_le_bytes(reply[1..5].try_into().unwrap()), 0);
 }

@@ -49,16 +49,10 @@ fn arg_u64(args: &[CoreVal], idx: usize) -> u64 {
     args.get(idx).map_or(0u64, |v| v.as_i64() as u64)
 }
 
-fn finish_async_or_sync(is_async: bool, step: DispatchStep) -> DispatchStep {
-    if !is_async {
-        return step;
-    }
-    match step {
-        DispatchStep::Done(vals) if vals.is_empty() => {
-            DispatchStep::Done(vec![CoreVal::I32(SUBTASK_RETURNED as i32)])
-        }
-        other => DispatchStep::AsyncSubtaskReturned(Box::new(other)),
-    }
+fn finish_async_or_sync(_is_async: bool, step: DispatchStep) -> DispatchStep {
+    // Async-lowered result wrapping (writing flat values to retptr and returning
+    // `SUBTASK_RETURNED`) is handled uniformly in `LoweredAction::HostCall`.
+    step
 }
 
 fn write_stream_future_pair(
@@ -235,14 +229,13 @@ fn dispatch_monotonic_clock_03(
             let dur_ns = arg_u64(args, 0);
             if is_async {
                 if dur_ns == 0 {
-                    return Ok(DispatchStep::Done(vec![CoreVal::I32(
-                        SUBTASK_RETURNED as i32,
-                    )]));
+                    return Ok(DispatchStep::AsyncSubtaskStatus(SUBTASK_RETURNED));
                 }
                 let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
-                Ok(DispatchStep::Done(vec![CoreVal::I32(
-                    pack_subtask_start(SUBTASK_STARTED, sub_h) as i32,
-                )]))
+                Ok(DispatchStep::AsyncSubtaskStatus(pack_subtask_start(
+                    SUBTASK_STARTED,
+                    sub_h,
+                )))
             } else if dur_ns > 0 {
                 if rt.async_state.is_in_stackful_sub_fiber() {
                     let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
@@ -279,14 +272,13 @@ fn dispatch_monotonic_clock_03(
             let dur_ns = when.saturating_sub(now);
             if is_async {
                 if dur_ns == 0 {
-                    return Ok(DispatchStep::Done(vec![CoreVal::I32(
-                        SUBTASK_RETURNED as i32,
-                    )]));
+                    return Ok(DispatchStep::AsyncSubtaskStatus(SUBTASK_RETURNED));
                 }
                 let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
-                Ok(DispatchStep::Done(vec![CoreVal::I32(
-                    pack_subtask_start(SUBTASK_STARTED, sub_h) as i32,
-                )]))
+                Ok(DispatchStep::AsyncSubtaskStatus(pack_subtask_start(
+                    SUBTASK_STARTED,
+                    sub_h,
+                )))
             } else if dur_ns > 0 {
                 if rt.async_state.is_in_stackful_sub_fiber() {
                     let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
@@ -409,13 +401,8 @@ fn dispatch_cli_out_03(
     if mem_id.is_some() && retptr != 0 {
         write_retptr(mem_id, retptr, &out)?;
     }
-    if is_async {
-        Ok(DispatchStep::Done(vec![CoreVal::I32(
-            SUBTASK_RETURNED as i32,
-        )]))
-    } else {
-        Ok(DispatchStep::Done(Vec::new()))
-    }
+    let _ = is_async;
+    Ok(DispatchStep::Done(Vec::new()))
 }
 
 // ---------------------------------------------------------------------------
@@ -679,11 +666,10 @@ fn dispatch_sockets_types_03(
                             sock_cap: cap_handle,
                         },
                     )?;
-                    return Ok(DispatchStep::Done(vec![CoreVal::I32(pack_subtask_start(
+                    return Ok(DispatchStep::AsyncSubtaskStatus(pack_subtask_start(
                         SUBTASK_STARTED,
                         sub_h,
-                    )
-                        as i32)]));
+                    )));
                 }
                 // Synchronous EINPROGRESS: wait for OP_IO_POLL(IO_POLL_OUT) + SO_ERROR.
                 let poll_cqe = ring_submit_one(GuestSqe {

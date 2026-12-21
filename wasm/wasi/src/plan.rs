@@ -115,6 +115,21 @@ pub enum HostResourceKind {
 }
 
 #[derive(Clone, Debug)]
+pub enum PlanInstanceDecl {
+    CoreType,
+    Type(PlanType),
+    Alias {
+        sort: PlanSort,
+        target: PlanAliasTarget,
+    },
+    Export {
+        name: String,
+        desc_kind: u8,
+        desc_idx: Option<u32>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub enum PlanType {
     Defined(PlanDefinedType),
     Func(PlanFuncType),
@@ -133,7 +148,7 @@ pub enum PlanType {
         dtor_slot: Option<u32>,
         defining_scope: Option<usize>,
     },
-    Instance,
+    Instance(Vec<PlanInstanceDecl>),
     Component,
 }
 
@@ -469,7 +484,10 @@ impl<'a> PlanReader<'a> {
         Ok(opts)
     }
 
-    fn read_plan_type(&mut self) -> Result<PlanType, String> {
+    fn read_plan_type(&mut self, depth: usize) -> Result<PlanType, String> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err("SHCP type nesting depth exceeded".to_owned());
+        }
         match self.read_u8()? {
             0 => {
                 let def_tag = self.read_u8()?;
@@ -610,13 +628,47 @@ impl<'a> PlanReader<'a> {
             3 => {
                 let n = self.read_u32()? as usize;
                 if n > MAX_TYPES_FIELDS {
-                    return Err("SHCP instance export limit exceeded".to_owned());
+                    return Err("SHCP instance decl limit exceeded".to_owned());
                 }
+                let mut decls = Vec::with_capacity(self.bounded_cap(n, 256));
                 for _ in 0..n {
-                    let _ = self.read_str()?;
-                    let _ = self.read_extern_desc()?;
+                    match self.read_u8()? {
+                        0 => decls.push(PlanInstanceDecl::CoreType),
+                        1 => decls.push(PlanInstanceDecl::Type(self.read_plan_type(depth + 1)?)),
+                        2 => {
+                            let sort = self.read_sort()?;
+                            let target = match self.read_u8()? {
+                                0 => PlanAliasTarget::Export {
+                                    instance_idx: self.read_u32()?,
+                                    name: self.read_str()?,
+                                },
+                                1 => PlanAliasTarget::CoreExport {
+                                    instance_idx: self.read_u32()?,
+                                    name: self.read_str()?,
+                                },
+                                2 => PlanAliasTarget::Outer {
+                                    count: self.read_u32()?,
+                                    index: self.read_u32()?,
+                                },
+                                other => {
+                                    return Err(format!("invalid SHCP instance alias tag {other}"));
+                                }
+                            };
+                            decls.push(PlanInstanceDecl::Alias { sort, target });
+                        }
+                        3 => {
+                            let name = self.read_str()?;
+                            let (desc_kind, desc_idx) = self.read_extern_desc()?;
+                            decls.push(PlanInstanceDecl::Export {
+                                name,
+                                desc_kind,
+                                desc_idx,
+                            });
+                        }
+                        other => return Err(format!("invalid SHCP instance decl tag {other}")),
+                    }
                 }
-                Ok(PlanType::Instance)
+                Ok(PlanType::Instance(decls))
             }
             4 => Ok(PlanType::Component),
             other => Err(format!("invalid SHCP component type {other}")),
@@ -740,7 +792,7 @@ impl<'a> PlanReader<'a> {
                     };
                     PlanItem::Alias { sort, target }
                 }
-                7 => PlanItem::Type(self.read_plan_type()?),
+                7 => PlanItem::Type(self.read_plan_type(0)?),
                 8 => {
                     let c = match self.read_u8()? {
                         0 => {

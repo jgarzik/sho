@@ -2,7 +2,6 @@
 //! layered over `async_abi` (`stream<u8>`, `future<T>`) and `http.rs`'s
 //! HTTP/1.1 + inline brokered TLS engine.
 
-use crate::async_abi::SUBTASK_RETURNED;
 use crate::canon::{CanonVal, ResolvedType, read_cabi_string};
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::CoreVal;
@@ -19,16 +18,8 @@ fn arg_u32(args: &[CoreVal], idx: usize) -> u32 {
     args.get(idx).map_or(0u32, |v| v.as_i32() as u32)
 }
 
-fn finish_async_or_sync(is_async: bool, step: DispatchStep) -> DispatchStep {
-    if !is_async {
-        return step;
-    }
-    match step {
-        DispatchStep::Done(vals) if vals.is_empty() => {
-            DispatchStep::Done(vec![CoreVal::I32(SUBTASK_RETURNED as i32)])
-        }
-        other => DispatchStep::AsyncSubtaskReturned(Box::new(other)),
-    }
+fn finish_async_or_sync(_is_async: bool, step: DispatchStep) -> DispatchStep {
+    step
 }
 
 fn http_error_code_ty() -> ResolvedType {
