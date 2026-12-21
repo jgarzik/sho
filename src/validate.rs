@@ -406,6 +406,7 @@ impl ValidatedModule {
 }
 
 /// Validates a decoded [`Module`] using [`DecodeConfig::default`] resource bounds.
+#[cfg(test)]
 pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError> {
     validate_module_with_config(module, DecodeConfig::default())
 }
@@ -4136,5 +4137,79 @@ mod tests {
         );
         arr_mod.codes[0].body[2] = Instr::Gc(GcInstr::ArrayGetU(0));
         validate_module(arr_mod).expect("array.get_u on packed i16 succeeds");
+    }
+
+    #[test]
+    fn unreachable_array_new_fixed_u32_max_validates_quickly() {
+        use crate::binary::{ArrayType, CompositeType, FieldType, StorageType};
+        let mut m = Module::default();
+        m.types.push(SubType {
+            is_final: true,
+            supers: vec![],
+            composite: CompositeType::Array(ArrayType {
+                element: FieldType {
+                    storage: StorageType::Val(ValType::I32),
+                    mutable: false,
+                },
+            }),
+        });
+        m.types.push(SubType::func(FuncType {
+            params: vec![],
+            results: vec![],
+        }));
+        m.functions.push(1);
+        let mut body = vec![Instr::Unreachable];
+        for _ in 0..16 {
+            body.push(Instr::Gc(GcInstr::ArrayNewFixed {
+                type_idx: 0,
+                len: u32::MAX,
+            }));
+            body.push(Instr::Drop);
+        }
+        body.push(Instr::End);
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body,
+        });
+
+        let start = std::time::Instant::now();
+        validate_module(m).expect("valid unreachable array.new_fixed");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "unreachable array.new_fixed took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn validator_rejects_inconsistent_rec_groups_and_types() {
+        use crate::binary::{CompositeType, FieldType, RecGroup, StorageType, StructType};
+        let f_i32 = FieldType {
+            storage: StorageType::Val(ValType::I32),
+            mutable: false,
+        };
+        let s1 = SubType {
+            is_final: true,
+            supers: vec![],
+            composite: CompositeType::Struct(StructType {
+                fields: vec![f_i32],
+            }),
+        };
+        let s8 = SubType {
+            is_final: true,
+            supers: vec![],
+            composite: CompositeType::Struct(StructType {
+                fields: vec![f_i32; 8],
+            }),
+        };
+        let m = Module {
+            rec_groups: vec![RecGroup { types: vec![s1] }],
+            types: vec![s8],
+            ..Module::default()
+        };
+        assert!(matches!(
+            validate_module(m),
+            Err(ValidateError::InvalidTypeDefinition(_))
+        ));
     }
 }

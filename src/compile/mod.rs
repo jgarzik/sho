@@ -277,10 +277,9 @@ impl CompiledBacking {
 /// or offsets after compilation:
 ///
 /// ```compile_fail
-/// use shoken::binary::Module as AstModule;
-/// use shoken::validate::validate_module;
-/// use shoken::Module;
-/// let compiled = Module::compile(validate_module(AstModule::default()).unwrap()).unwrap();
+/// use shoken::Engine;
+/// let wasm: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+/// let compiled = Engine::new().compile(wasm).unwrap();
 /// let _ = compiled.func_offsets;
 /// ```
 pub struct CompiledModule {
@@ -1526,6 +1525,8 @@ struct FuncCompiler<'a> {
 mod calls;
 mod func;
 mod gc;
+#[cfg(test)]
+mod ops_tests;
 mod perfmap;
 mod scalar;
 mod simd;

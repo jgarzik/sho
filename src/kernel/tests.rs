@@ -9,6 +9,7 @@ use crate::ipc::{CapTable, ChannelError, Rights};
 use crate::runtime::{Imports, Instance, InstanceConfig, LinkError, Val};
 use crate::trap::{Trap, TrapCode};
 use crate::validate::validate_module;
+use sho_abi::ring::RING_EIO;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -5349,4 +5350,172 @@ fn cooperative_sub_fibers_handle_stack_overflow_fuel_exhaustion_and_nesting() {
     fspec.config.fuel_budget = 2_000;
     let fout = kernel.spawn(fspec).unwrap().join();
     assert_eq!(fout.result, Err(Trap::OutOfFuel));
+}
+
+#[test]
+fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
+    use crate::binary::{
+        Export, ExportKind, FuncBody, FuncType, Import, ImportDesc, Instr, Limits, MemArg, MemType,
+        Module as AstModule, SubType,
+    };
+    use crate::validate::validate_module;
+
+    let mut m = AstModule::default();
+    m.types.push(SubType::func(FuncType {
+        params: vec![
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        results: vec![ValType::I32],
+    }));
+    m.types.push(SubType::func(FuncType {
+        params: vec![ValType::I32, ValType::I64],
+        results: vec![ValType::I32, ValType::I32],
+    }));
+    m.imports.push(Import {
+        module: "sho".to_owned(),
+        name: "ring_enter".to_owned(),
+        desc: ImportDesc::Func(0),
+    });
+    m.memories.push(MemType {
+        limits: Limits {
+            is_64: false,
+            min: 1,
+            max: Some(1),
+        },
+    });
+    m.functions.push(1);
+    m.exports.push(Export {
+        name: "race".to_owned(),
+        kind: ExportKind::Func,
+        index: 1,
+    });
+    let ma = |offset: u64| MemArg {
+        align: 0,
+        offset,
+        mem_idx: 0,
+    };
+    let body = vec![
+        Instr::I32Const(64),
+        Instr::I32Const(i32::from(OP_IPC_RECV)),
+        Instr::I32Store(ma(0)),
+        Instr::I32Const(64),
+        Instr::LocalGet(0),
+        Instr::I32Store(ma(4)),
+        Instr::I32Const(64),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(8)),
+        Instr::I32Const(64),
+        Instr::I32Const(16),
+        Instr::I32Store(ma(12)),
+        Instr::I32Const(64),
+        Instr::I64Const(0),
+        Instr::I64Store(ma(16)),
+        Instr::I32Const(64),
+        Instr::I64Const(1),
+        Instr::I64Store(ma(24)),
+        Instr::I32Const(96),
+        Instr::I32Const(i32::from(OP_TIMEOUT)),
+        Instr::I32Store(ma(0)),
+        Instr::I32Const(96),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(4)),
+        Instr::I32Const(96),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(8)),
+        Instr::I32Const(96),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(12)),
+        Instr::I32Const(96),
+        Instr::LocalGet(1),
+        Instr::I64Store(ma(16)),
+        Instr::I32Const(96),
+        Instr::I64Const(2),
+        Instr::I64Store(ma(24)),
+        Instr::I32Const(64),
+        Instr::I32Const(2),
+        Instr::I32Const(256),
+        Instr::I32Const(2),
+        Instr::I32Const(1),
+        Instr::Call(0),
+        Instr::Drop,
+        Instr::I32Const(256),
+        Instr::I32Load(ma(0)),
+        Instr::LocalSet(2),
+        Instr::I32Const(64),
+        Instr::I32Const(i32::from(OP_CANCEL)),
+        Instr::I32Store(ma(0)),
+        Instr::I32Const(64),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(4)),
+        Instr::I32Const(64),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(8)),
+        Instr::I32Const(64),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(12)),
+        Instr::I32Const(64),
+        Instr::I32Const(3),
+        Instr::LocalGet(2),
+        Instr::I32Sub,
+        Instr::I64ExtendI32U,
+        Instr::I64Store(ma(16)),
+        Instr::I32Const(64),
+        Instr::I64Const(3),
+        Instr::I64Store(ma(24)),
+        Instr::I32Const(64),
+        Instr::I32Const(1),
+        Instr::I32Const(320),
+        Instr::I32Const(4),
+        Instr::I32Const(1),
+        Instr::Call(0),
+        Instr::Drop,
+        Instr::LocalGet(2),
+        Instr::I32Const(320),
+        Instr::I32Load(ma(8)),
+        Instr::End,
+    ];
+    m.codes.push(FuncBody {
+        locals: vec![ValType::I32],
+        body,
+    });
+    let compiled = crate::Engine::new()
+        .compile_validated(validate_module(m).unwrap())
+        .unwrap();
+
+    let kernel = Kernel::new(4);
+    let mut handles = Vec::new();
+    let mut senders = Vec::new();
+    for i in 0..32u32 {
+        let (tx, rx) = kernel.create_channel(2, 64);
+        let mut caps = CapTable::new();
+        let h_rx = caps.insert(rx).unwrap();
+        let mut spec = DomainSpec::new(Arc::clone(&compiled), "race");
+        spec.caps = caps;
+        let timeout_ns: i64 = if i % 2 == 0 { 1_000_000 } else { 50_000_000 };
+        spec.args = vec![Val::I32(h_rx.raw() as i32), Val::I64(timeout_ns)];
+        handles.push((i, kernel.spawn(spec).unwrap()));
+        if i % 2 == 1 {
+            tx.send_host(b"msg".to_vec()).unwrap();
+        }
+        senders.push(tx);
+    }
+
+    for (i, h) in handles {
+        let out = h.join();
+        let Ok(vals) = out.result else {
+            panic!("domain {i} trapped: {:?}", out.result);
+        };
+        let winner = vals[0].as_i32().unwrap();
+        let cancel_st = vals[1].as_i32().unwrap();
+        assert!(winner == 1 || winner == 2, "invalid winner {winner}");
+        assert!(
+            cancel_st == RING_ECANCELED || cancel_st == RING_OK || cancel_st == RING_ENOENT,
+            "unexpected cancel status {cancel_st}"
+        );
+    }
+    drop(senders);
 }

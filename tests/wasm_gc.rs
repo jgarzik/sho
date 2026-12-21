@@ -628,56 +628,8 @@ fn boxing_externref_in_new_exception_and_call_args_preserves_siblings() {
     assert_eq!(out, vec![Val::I32(77)]);
 }
 
-/// Regression test for review finding #5: `unreachable; array.new_fixed 0 0xffffffff`
-/// must validate in O(1) time without looping 2^32 times.
-#[test]
-fn unreachable_array_new_fixed_u32_max_validates_quickly() {
-    use shoken::binary::{
-        ArrayType, CompositeType, FieldType, FuncBody, FuncType, Module, StorageType, SubType,
-    };
-    use shoken::validate::validate_module;
-
-    let mut m = Module::default();
-    m.types.push(SubType {
-        is_final: true,
-        supers: vec![],
-        composite: CompositeType::Array(ArrayType {
-            element: FieldType {
-                storage: StorageType::Val(ValType::I32),
-                mutable: false,
-            },
-        }),
-    });
-    m.types.push(SubType::func(FuncType {
-        params: vec![],
-        results: vec![],
-    }));
-    m.functions.push(1);
-    let mut body = vec![shoken::binary::Instr::Unreachable];
-    for _ in 0..16 {
-        body.push(shoken::binary::Instr::Gc(shoken::GcInstr::ArrayNewFixed {
-            type_idx: 0,
-            len: u32::MAX,
-        }));
-        body.push(shoken::binary::Instr::Drop);
-    }
-    body.push(shoken::binary::Instr::End);
-    m.codes.push(FuncBody {
-        locals: vec![],
-        body,
-    });
-
-    let start = std::time::Instant::now();
-    validate_module(m).expect("valid unreachable array.new_fixed");
-    assert!(
-        start.elapsed() < Duration::from_millis(200),
-        "unreachable array.new_fixed took too long: {:?}",
-        start.elapsed()
-    );
-}
-
-/// Regression test for review finding #6: `Store::new_func` and `Store::new_tag`
-/// reject `HeapType::Concrete` cleanly instead of panicking or aliasing `RecGroupIdx(0)`.
+/// `Store::new_func` and `Store::new_tag` reject `HeapType::Concrete` cleanly
+/// instead of panicking or aliasing `RecGroupIdx(0)`.
 #[test]
 fn standalone_host_func_and_tag_reject_concrete_heap_types() {
     use shoken::{HeapType, RefType};
@@ -769,42 +721,4 @@ fn host_func_and_tag_link_against_non_final_sub_types_and_call_indirect() {
     let res = store.call(inst, "run", &[Val::I32(7)]).unwrap();
     // (7*2) + (7+10) + (7*2) + 5 = 14 + 17 + 14 + 5 = 50
     assert_eq!(res, vec![Val::I32(50)]);
-}
-
-/// Regression test for review finding #9: validator rejects hand-built modules
-/// whose `rec_groups` and flat `types` lists disagree.
-#[test]
-fn validator_rejects_inconsistent_rec_groups_and_types() {
-    use shoken::binary::{
-        CompositeType, FieldType, Module, RecGroup, StorageType, StructType, SubType,
-    };
-    use shoken::validate::{ValidateError, validate_module};
-
-    let f_i32 = FieldType {
-        storage: StorageType::Val(ValType::I32),
-        mutable: false,
-    };
-    let s1 = SubType {
-        is_final: true,
-        supers: vec![],
-        composite: CompositeType::Struct(StructType {
-            fields: vec![f_i32],
-        }),
-    };
-    let s8 = SubType {
-        is_final: true,
-        supers: vec![],
-        composite: CompositeType::Struct(StructType {
-            fields: vec![f_i32; 8],
-        }),
-    };
-    let m = Module {
-        rec_groups: vec![RecGroup { types: vec![s1] }],
-        types: vec![s8],
-        ..Module::default()
-    };
-    assert!(matches!(
-        validate_module(m),
-        Err(ValidateError::InvalidTypeDefinition(_))
-    ));
 }
