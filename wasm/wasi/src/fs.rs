@@ -1101,7 +1101,7 @@ fn arg_u64(args: &[CoreVal], idx: usize) -> u64 {
     args.get(idx).map_or(0u64, |v| v.as_i64() as u64)
 }
 
-fn get_descriptor(rt: &ComponentRuntime, h: u32) -> Result<(u32, u8, bool), String> {
+pub(crate) fn get_descriptor(rt: &ComponentRuntime, h: u32) -> Result<(u32, u8, bool), String> {
     match rt.resources.get(h) {
         Some(HostResource::Descriptor {
             cap_handle,
@@ -1278,7 +1278,7 @@ fn encode_new_timestamps(args: &[CoreVal], a_idx: usize, m_idx: usize) -> Result
 /// Reads one kernel `OP_FS_READDIR` batch starting at `*cookie`, appending
 /// decoded entries (or `Err(FS_ERR_ILLEGAL_BYTE_SEQ)` for non-UTF-8 filenames)
 /// into `out` and setting `*eof = true` when the directory stream ends.
-fn read_next_dir_batch(
+pub(crate) fn read_next_dir_batch(
     cap_handle: u32,
     cookie: &mut u64,
     out: &mut VecDeque<Result<(u8, String), u8>>,

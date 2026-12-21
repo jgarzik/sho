@@ -14,6 +14,7 @@ pub mod preview1;
 pub mod resources;
 pub mod sockets;
 pub mod types;
+pub mod wasi03;
 pub mod wasi_core;
 
 /// Boot payload mode constants sent over `in_handle` to `wasi_run`.

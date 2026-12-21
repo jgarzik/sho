@@ -48,8 +48,12 @@ fn map_host_resource(iface: &str, name: &str) -> Option<HostResourceKind> {
             Some(HostResourceKind::DirectoryEntryStream)
         }
         ("wasi:sockets/network", "network") => Some(HostResourceKind::Network),
-        ("wasi:sockets/tcp", "tcp-socket") => Some(HostResourceKind::TcpSocket),
-        ("wasi:sockets/udp", "udp-socket") => Some(HostResourceKind::UdpSocket),
+        ("wasi:sockets/tcp", "tcp-socket") | ("wasi:sockets/types", "tcp-socket") => {
+            Some(HostResourceKind::TcpSocket)
+        }
+        ("wasi:sockets/udp", "udp-socket") | ("wasi:sockets/types", "udp-socket") => {
+            Some(HostResourceKind::UdpSocket)
+        }
         ("wasi:sockets/udp", "incoming-datagram-stream") => {
             Some(HostResourceKind::IncomingDatagramStream)
         }
@@ -144,6 +148,7 @@ enum LoweredAction {
         mem_id: Option<u32>,
         realloc_slot: Option<u32>,
         encoding: StringEncoding,
+        is_async: bool,
     },
     CrossCall {
         callee: Box<LiftedFunc>,
@@ -498,6 +503,23 @@ pub enum DispatchStep {
         result_ty: Option<ResolvedType>,
         caller_retptr: Option<u32>,
     },
+    WriteOkRawListRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        align: u32,
+        elem_count: u32,
+        raw: Vec<u8>,
+    },
+    WriteUdpRecv03Retptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        addr: [u8; 32],
+        data: Vec<u8>,
+    },
+    /// Executes inner deferred write outside `ACTIVE` and returns `SUBTASK_RETURNED`.
+    AsyncSubtaskReturned(Box<DispatchStep>),
 }
 
 pub struct ComponentRuntime {
@@ -1154,6 +1176,7 @@ impl ComponentRuntime {
                         mem_id,
                         realloc_slot,
                         encoding: opts.encoding,
+                        is_async: opts.is_async,
                     },
                     CompFunc::Lifted(callee) => LoweredAction::CrossCall {
                         callee,
@@ -2284,9 +2307,23 @@ impl ComponentRuntime {
                 mem_id,
                 realloc_slot,
                 encoding,
+                is_async,
             } => {
                 let clean_iface = strip_interface_version(&interface);
-                if clean_iface.starts_with("wasi:filesystem/") {
+                if crate::wasi03::is_wasi_03_interface(&interface)
+                    && !clean_iface.starts_with("wasi:http/")
+                {
+                    crate::wasi03::dispatch_wasi_03(
+                        self,
+                        clean_iface,
+                        &name,
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        is_async,
+                        args,
+                    )
+                } else if clean_iface.starts_with("wasi:filesystem/") {
                     crate::fs::dispatch_wasi_filesystem(
                         self,
                         clean_iface,
@@ -2769,6 +2806,52 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
         } => {
             lower_error_context_debug_message(mem_id, realloc, encoding, retptr, &msg)?;
             Ok(Vec::new())
+        }
+        DispatchStep::WriteOkRawListRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            align,
+            elem_count,
+            raw,
+        } => {
+            let list_ptr = cabi_alloc(realloc, align, raw.len() as u32)?;
+            if !raw.is_empty() && !guest_mem_write(mem_id, list_ptr, &raw) {
+                return Err("guest memory write fault in list retptr".to_owned());
+            }
+            let mut out = [0u8; 12];
+            out[0] = 0;
+            out[4..8].copy_from_slice(&list_ptr.to_le_bytes());
+            out[8..12].copy_from_slice(&elem_count.to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &out) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteUdpRecv03Retptr {
+            mem_id,
+            realloc,
+            retptr,
+            addr,
+            data,
+        } => {
+            let ptr = cabi_alloc(realloc, 1, data.len() as u32)?;
+            if !data.is_empty() && !guest_mem_write(mem_id, ptr, &data) {
+                return Err("guest memory write fault in udp.receive".to_owned());
+            }
+            let mut out = [0u8; 44];
+            out[0] = 0;
+            out[4..8].copy_from_slice(&ptr.to_le_bytes());
+            out[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            out[12..44].copy_from_slice(&addr);
+            if !guest_mem_write(mem_id, retptr, &out) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::AsyncSubtaskReturned(inner) => {
+            let _ = finish_dispatch_step(*inner)?;
+            Ok(vec![CoreVal::I32(SUBTASK_RETURNED as i32)])
         }
         DispatchStep::FiberYieldWait { .. }
         | DispatchStep::DriveWaitableSet { .. }

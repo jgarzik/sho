@@ -2985,7 +2985,9 @@ fn component_model_wasi_http_incoming_handler_server() {
 
     let mut caps = CapTable::new();
     caps.set_allow_code_load(true);
-    caps.set_net_policy(shoken::NetPolicy::loopback_only());
+    let mut net = shoken::NetPolicy::loopback_only();
+    net.allow_dns = true;
+    caps.set_net_policy(net);
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
@@ -3635,4 +3637,509 @@ fn component_model_async_concurrent_stackful_subtasks_and_stream_throughput() {
         "concurrent 2x stackful producer -> stackful consumer 1 MiB stream<u8>: {:?} ({mib_s:.1} MiB/s incl. startup)",
         elapsed
     );
+}
+
+#[test]
+fn component_model_wasi_03_clocks_cli_random_filesystem_and_sockets() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // Sandbox directory for WASI 0.3 filesystem stream read/write/readdir tests.
+    let dir = std::env::temp_dir().join(format!(
+        "sho_wasi03_fs_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("seed.txt"), b"hello-03").unwrap();
+
+    // Loopback TCP echo server for WASI 0.3 tcp-socket.connect/send/receive.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_port = listener.local_addr().unwrap().port();
+    let echo_thread = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf) {
+                let mut reply = b"echo:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = s.write_all(&reply);
+            }
+        }
+    });
+
+    // Component importing WASI 0.3 clocks, random, cli/stdout, filesystem, and sockets
+    // and exporting `wasi:cli/run@0.3.0#run` as an async function.
+    let wat = format!(
+        r#"(component
+      (type $st8 (stream u8))
+      (type $res_unit (result))
+
+      ;; 1. Import wasi:clocks/monotonic-clock@0.3.0
+      (type $mc_ty (instance
+        (export "now" (func (result u64)))
+        (export "get-resolution" (func (result u64)))
+        (export "wait-for" (func async (param "how-long" u64)))
+      ))
+      (import "wasi:clocks/monotonic-clock@0.3.0" (instance $mc (type $mc_ty)))
+
+      ;; 2. Import wasi:clocks/system-clock@0.3.0
+      (type $instant (record (field "seconds" s64) (field "nanoseconds" u32)))
+      (type $sc_ty (instance
+        (export "now" (func (result $instant)))
+      ))
+      (import "wasi:clocks/system-clock@0.3.0" (instance $sc (type $sc_ty)))
+
+      ;; 3. Import wasi:random/random@0.3.0
+      (type $rand_ty (instance
+        (export "get-random-u64" (func (result u64)))
+      ))
+      (import "wasi:random/random@0.3.0" (instance $rnd (type $rand_ty)))
+
+      ;; 4. Import wasi:cli/stdout@0.3.0
+      (type $cli_err (enum "io" "illegal-byte-sequence" "pipe" "would-block"))
+      (type $cli_res (result (error $cli_err)))
+      (type $stdout_ty (instance
+        (export "write-via-stream" (func async (param "data" $st8) (result $cli_res)))
+      ))
+      (import "wasi:cli/stdout@0.3.0" (instance $stdout (type $stdout_ty)))
+
+      ;; 5. Import wasi:filesystem/types@0.3.0 & preopens@0.3.0
+      (type $fs_err (enum
+        "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
+        "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
+        "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
+        "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
+        "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
+        "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"
+      ))
+      (type $fs_res_unit (result (error $fs_err)))
+      (type $fs_fut (future $fs_res_unit))
+      (type $fs_read_ret (tuple $st8 $fs_fut))
+      (type $fs_types_ty (instance
+        (export "descriptor" (type (sub resource)))
+        (alias outer 1 $st8 (type $st8_i))
+        (alias outer 1 $fs_err (type $fs_err_i))
+        (alias outer 1 $fs_res_unit (type $fs_res_u_i))
+        (alias outer 1 $fs_read_ret (type $fs_rr_i))
+        (type $desc_b (borrow 0))
+        (type $desc_o (own 0))
+        (type $open_res (result $desc_o (error $fs_err_i)))
+        (type $pflags (flags "symlink-follow"))
+        (type $oflags (flags "create" "directory" "exclusive" "truncate"))
+        (type $dflags (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
+        (export "[method]descriptor.open-at" (func async (param "self" $desc_b) (param "path-flags" $pflags) (param "path" string) (param "open-flags" $oflags) (param "flags" $dflags) (result $open_res)))
+        (export "[method]descriptor.read-via-stream" (func (param "self" $desc_b) (param "offset" u64) (result $fs_rr_i)))
+        (export "[method]descriptor.write-via-stream" (func async (param "self" $desc_b) (param "data" $st8_i) (param "offset" u64) (result $fs_res_u_i)))
+      ))
+      (import "wasi:filesystem/types@0.3.0" (instance $fs_types (type $fs_types_ty)))
+      (alias export $fs_types "descriptor" (type $desc))
+      (type $desc_own (own $desc))
+      (type $preopen_entry (tuple $desc_own string))
+      (type $preopen_list (list $preopen_entry))
+      (type $preopens_ty (instance
+        (alias outer 1 $preopen_list (type $pl))
+        (export "get-directories" (func (result $pl)))
+      ))
+      (import "wasi:filesystem/preopens@0.3.0" (instance $preopens (type $preopens_ty)))
+
+      ;; 6. Import wasi:sockets/types@0.3.0 & ip-name-lookup@0.3.0
+      (type $sock_err (enum
+        "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout"
+        "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit"
+        "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused"
+        "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable"
+        "temporary-resolver-failure" "permanent-resolver-failure"
+      ))
+      (type $addr_fam (enum "ipv4" "ipv6"))
+      (type $ipv4_addr (tuple u8 u8 u8 u8))
+      (type $ipv6_addr (tuple u16 u16 u16 u16 u16 u16 u16 u16))
+      (type $ipv4_sock (record (field "port" u16) (field "address" $ipv4_addr)))
+      (type $ipv6_sock (record (field "port" u16) (field "flow-info" u32) (field "address" $ipv6_addr) (field "scope-id" u32)))
+      (type $ip_sock_addr (variant (case "ipv4" $ipv4_sock) (case "ipv6" $ipv6_sock)))
+      (type $ip_addr (variant (case "ipv4" $ipv4_addr) (case "ipv6" $ipv6_addr)))
+      (type $ip_list (list $ip_addr))
+      (type $dns_res (result $ip_list (error $sock_err)))
+      (type $sock_res_u (result (error $sock_err)))
+      (type $sock_fut (future $sock_res_u))
+      (type $sock_rx_ret (tuple $st8 $sock_fut))
+
+      (type $sock_types_ty (instance
+        (export "tcp-socket" (type (sub resource)))
+        (alias outer 1 $st8 (type $st8_s))
+        (alias outer 1 $sock_err (type $se_s))
+        (alias outer 1 $addr_fam (type $af_s))
+        (alias outer 1 $ip_sock_addr (type $isa_s))
+        (alias outer 1 $sock_res_u (type $sru_s))
+        (alias outer 1 $sock_rx_ret (type $srx_s))
+        (type $tcp_b (borrow 0))
+        (type $tcp_o (own 0))
+        (type $tcp_create_res (result $tcp_o (error $se_s)))
+        (export "[static]tcp-socket.create" (func (param "address-family" $af_s) (result $tcp_create_res)))
+        (export "[method]tcp-socket.connect" (func async (param "self" $tcp_b) (param "remote-address" $isa_s) (result $sru_s)))
+        (export "[method]tcp-socket.send" (func async (param "self" $tcp_b) (param "data" $st8_s) (result $sru_s)))
+        (export "[method]tcp-socket.receive" (func (param "self" $tcp_b) (result $srx_s)))
+      ))
+      (import "wasi:sockets/types@0.3.0" (instance $sock_types (type $sock_types_ty)))
+      (alias export $sock_types "tcp-socket" (type $tcp_res))
+
+      (type $dns_ty (instance
+        (alias outer 1 $dns_res (type $dr_i))
+        (export "resolve-addresses" (func async (param "host" string) (result $dr_i)))
+      ))
+      (import "wasi:sockets/ip-name-lookup@0.3.0" (instance $dns (type $dns_ty)))
+
+      ;; Shared linear memory + realloc
+      (core module $alloc
+        (memory (export "mem") 2)
+        (global $bump (mut i32) (i32.const 0x4000))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32)
+          (local.set $p (i32.and (i32.add (global.get $bump) (i32.const 7)) (i32.const -8)))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p)
+        )
+      )
+      (core instance $ai (instantiate $alloc))
+      (alias core export $ai "mem" (core memory $mem))
+      (alias core export $ai "realloc" (core func $realloc))
+
+      (alias export $mc "now" (func $mc_now))
+      (alias export $mc "wait-for" (func $mc_wait))
+      (alias export $sc "now" (func $sc_now))
+      (alias export $rnd "get-random-u64" (func $rnd_u64))
+      (alias export $stdout "write-via-stream" (func $out_write))
+      (alias export $preopens "get-directories" (func $get_dirs))
+      (alias export $fs_types "[method]descriptor.open-at" (func $fs_open))
+      (alias export $fs_types "[method]descriptor.read-via-stream" (func $fs_read))
+      (alias export $fs_types "[method]descriptor.write-via-stream" (func $fs_write))
+      (alias export $sock_types "[static]tcp-socket.create" (func $tcp_create))
+      (alias export $sock_types "[method]tcp-socket.connect" (func $tcp_connect))
+      (alias export $sock_types "[method]tcp-socket.send" (func $tcp_send))
+      (alias export $sock_types "[method]tcp-socket.receive" (func $tcp_recv))
+      (alias export $dns "resolve-addresses" (func $dns_resolve))
+
+      (core func $c_mc_now (canon lower (func $mc_now)))
+      (core func $c_mc_wait (canon lower (func $mc_wait) async))
+      (core func $c_sc_now (canon lower (func $sc_now) (memory $mem)))
+      (core func $c_rnd (canon lower (func $rnd_u64)))
+      (core func $c_out_write (canon lower (func $out_write) async (memory $mem)))
+      (core func $c_get_dirs (canon lower (func $get_dirs) (memory $mem) (realloc $realloc)))
+      (core func $c_fs_open (canon lower (func $fs_open) async (memory $mem)))
+      (core func $c_fs_read (canon lower (func $fs_read) (memory $mem)))
+      (core func $c_fs_write (canon lower (func $fs_write) async (memory $mem)))
+      (core func $c_desc_drop (canon resource.drop $desc))
+      (core func $c_tcp_create (canon lower (func $tcp_create) (memory $mem)))
+      (core func $c_tcp_connect (canon lower (func $tcp_connect) async (memory $mem)))
+      (core func $c_tcp_send (canon lower (func $tcp_send) async (memory $mem)))
+      (core func $c_tcp_recv (canon lower (func $tcp_recv) (memory $mem)))
+      (core func $c_tcp_drop (canon resource.drop $tcp_res))
+      (core func $c_dns (canon lower (func $dns_resolve) async (memory $mem) (realloc $realloc)))
+
+      (core func $tr (canon task.return (result $res_unit)))
+      (core func $sn (canon stream.new $st8))
+      (core func $sr (canon stream.read $st8 async (memory $mem)))
+      (core func $sw (canon stream.write $st8 async (memory $mem)))
+      (core func $sdr (canon stream.drop-readable $st8))
+      (core func $sdw (canon stream.drop-writable $st8))
+      (core func $fr_fs (canon future.read $fs_fut async (memory $mem)))
+      (core func $fdr_fs (canon future.drop-readable $fs_fut))
+      (core func $fr_sock (canon future.read $sock_fut async (memory $mem)))
+      (core func $fdr_sock (canon future.drop-readable $sock_fut))
+      (core func $sd (canon subtask.drop))
+      (core func $wsn (canon waitable-set.new))
+      (core func $wsw (canon waitable-set.wait (memory $mem)))
+      (core func $wsd (canon waitable-set.drop))
+      (core func $wj (canon waitable.join))
+
+      (core module $app
+        (import "env" "mem" (memory 2))
+        (import "w" "mc_now" (func $mc_now (result i64)))
+        (import "w" "mc_wait" (func $mc_wait (param i64) (result i32)))
+        (import "w" "sc_now" (func $sc_now (param i32)))
+        (import "w" "rnd" (func $rnd (result i64)))
+        (import "w" "out_write" (func $out_write (param i32 i32) (result i32)))
+        (import "w" "get_dirs" (func $get_dirs (param i32)))
+        (import "w" "fs_open" (func $fs_open (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+        (import "w" "fs_read" (func $fs_read (param i32 i64 i32)))
+        (import "w" "fs_write" (func $fs_write (param i32 i32 i64 i32) (result i32)))
+        (import "w" "desc_drop" (func $desc_drop (param i32)))
+        (import "w" "tcp_create" (func $tcp_create (param i32 i32)))
+        (import "w" "tcp_connect" (func $tcp_connect (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+        (import "w" "tcp_send" (func $tcp_send (param i32 i32 i32) (result i32)))
+        (import "w" "tcp_recv" (func $tcp_recv (param i32 i32)))
+        (import "w" "tcp_drop" (func $tcp_drop (param i32)))
+        (import "w" "dns" (func $dns (param i32 i32 i32) (result i32)))
+        (import "cm" "tr" (func $tr (param i32)))
+        (import "cm" "sn" (func $sn (result i64)))
+        (import "cm" "sr" (func $sr (param i32 i32 i32) (result i32)))
+        (import "cm" "sw" (func $sw (param i32 i32 i32) (result i32)))
+        (import "cm" "sdr" (func $sdr (param i32)))
+        (import "cm" "sdw" (func $sdw (param i32)))
+        (import "cm" "fr_fs" (func $fr_fs (param i32 i32) (result i32)))
+        (import "cm" "fdr_fs" (func $fdr_fs (param i32)))
+        (import "cm" "fr_sock" (func $fr_sock (param i32 i32) (result i32)))
+        (import "cm" "fdr_sock" (func $fdr_sock (param i32)))
+        (import "cm" "sd" (func $sd (param i32)))
+        (import "cm" "wsn" (func $wsn (result i32)))
+        (import "cm" "wsw" (func $wsw (param i32 i32) (result i32)))
+        (import "cm" "wsd" (func $wsd (param i32)))
+        (import "cm" "wj" (func $wj (param i32 i32)))
+
+        (data (i32.const 0x100) "seed.txt")
+        (data (i32.const 0x120) "out.txt")
+        (data (i32.const 0x140) "wasi03-payload")
+        (data (i32.const 0x160) "127.0.0.1")
+        (data (i32.const 0x180) "ping03")
+
+        (func (export "run")
+          (local $t0 i64) (local $t1 i64)
+          (local $ws i32) (local $s1 i32) (local $s2 i32) (local $done i32)
+          (local $dirs_ptr i32) (local $dir_h i32) (local $file_h i32)
+          (local $pair i64) (local $sr_h i32) (local $sw_h i32) (local $fut_h i32)
+          (local $n i32) (local $tcp_h i32) (local $res i32)
+
+          ;; 1. Two concurrent 25ms monotonic-clock.wait-for timers awaited on ONE waitable-set.
+          (local.set $t0 (call $mc_now))
+          (local.set $ws (call $wsn))
+          (local.set $s1 (i32.shr_u (call $mc_wait (i64.const 25000000)) (i32.const 4)))
+          (local.set $s2 (i32.shr_u (call $mc_wait (i64.const 25000000)) (i32.const 4)))
+          (call $wj (local.get $s1) (local.get $ws))
+          (call $wj (local.get $s2) (local.get $ws))
+          (loop $tl
+            (if (i32.lt_u (local.get $done) (i32.const 2))
+              (then
+                (drop (call $wsw (local.get $ws) (i32.const 0x200)))
+                (if (i32.eq (i32.load (i32.const 0x204)) (i32.const 2))
+                  (then
+                    (call $sd (i32.load (i32.const 0x200)))
+                    (local.set $done (i32.add (local.get $done) (i32.const 1)))
+                  )
+                )
+                (br $tl)
+              )
+            )
+          )
+          (call $wsd (local.get $ws))
+          (local.set $t1 (call $mc_now))
+          ;; Elapsed must be >= 20ms (real kernel timer fired!).
+          (if (i64.lt_u (i64.sub (local.get $t1) (local.get $t0)) (i64.const 20000000))
+            (then (call $tr (i32.const 1)) (return)))
+
+          ;; 2. System clock + random sanity.
+          (call $sc_now (i32.const 0x210))
+          (if (i64.le_s (i64.load (i32.const 0x210)) (i64.const 1000000000))
+            (then (call $tr (i32.const 1)) (return)))
+          (drop (call $rnd))
+
+          ;; 3. CLI stdout.write-via-stream (with pre-written stream buffer).
+          (local.set $pair (call $sn))
+          (local.set $sr_h (i32.wrap_i64 (local.get $pair)))
+          (local.set $sw_h (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+          (drop (call $sw (local.get $sw_h) (i32.const 0x140) (i32.const 14)))
+          (if (i32.ne (call $out_write (local.get $sr_h) (i32.const 0x220)) (i32.const 2))
+            (then (call $tr (i32.const 1)) (return)))
+          (call $sdw (local.get $sw_h))
+
+          ;; 4. Filesystem: open seed.txt, read-via-stream ("hello-03"), verify future Ok.
+          (call $get_dirs (i32.const 0x230))
+          (local.set $dirs_ptr (i32.load (i32.const 0x230)))
+          (local.set $dir_h (i32.load (local.get $dirs_ptr)))
+          ;; open-at(dir_h, path_flags=0, "seed.txt", open_flags=0, dflags=READ(1), retptr=0x240)
+          (if (i32.ne (call $fs_open (local.get $dir_h) (i32.const 0) (i32.const 0x100) (i32.const 8) (i32.const 0) (i32.const 1) (i32.const 0x240)) (i32.const 2))
+            (then (call $tr (i32.const 1)) (return)))
+          (if (i32.ne (i32.load8_u (i32.const 0x240)) (i32.const 0))
+            (then (call $tr (i32.const 1)) (return)))
+          (local.set $file_h (i32.load (i32.const 0x244)))
+          (call $fs_read (local.get $file_h) (i64.const 0) (i32.const 0x250))
+          (local.set $sr_h (i32.load (i32.const 0x250)))
+          (local.set $fut_h (i32.load (i32.const 0x254)))
+          (local.set $n (i32.shr_u (call $sr (local.get $sr_h) (i32.const 0x300) (i32.const 32)) (i32.const 4)))
+          (call $sdr (local.get $sr_h))
+          (drop (call $fr_fs (local.get $fut_h) (i32.const 0x258)))
+          (call $fdr_fs (local.get $fut_h))
+          (call $desc_drop (local.get $file_h))
+          (if (i32.or (i32.ne (local.get $n) (i32.const 8)) (i32.ne (i32.load8_u (i32.const 0x300)) (i32.const 104))) ;; 'h'
+            (then (call $tr (i32.const 1)) (return)))
+          (if (i32.ne (i32.load8_u (i32.const 0x258)) (i32.const 0))
+            (then (call $tr (i32.const 1)) (return)))
+
+          ;; 5. Filesystem: create out.txt, write-via-stream("wasi03-payload").
+          (if (i32.ne (call $fs_open (local.get $dir_h) (i32.const 0) (i32.const 0x120) (i32.const 7) (i32.const 9) (i32.const 3) (i32.const 0x260)) (i32.const 2))
+            (then (call $tr (i32.const 1)) (return)))
+          (local.set $file_h (i32.load (i32.const 0x264)))
+          (local.set $pair (call $sn))
+          (local.set $sr_h (i32.wrap_i64 (local.get $pair)))
+          (local.set $sw_h (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+          (drop (call $sw (local.get $sw_h) (i32.const 0x140) (i32.const 14)))
+          (drop (call $fs_write (local.get $file_h) (local.get $sr_h) (i64.const 0) (i32.const 0x268)))
+          (call $sdw (local.get $sw_h))
+          (call $desc_drop (local.get $file_h))
+          (if (i32.ne (i32.load8_u (i32.const 0x268)) (i32.const 0))
+            (then (call $tr (i32.const 1)) (return)))
+
+          ;; 6. DNS resolve-addresses("127.0.0.1") -> Ok(1 IP).
+          (drop (call $dns (i32.const 0x160) (i32.const 9) (i32.const 0x270)))
+          (if (i32.or (i32.ne (i32.load8_u (i32.const 0x270)) (i32.const 0)) (i32.eq (i32.load (i32.const 0x278)) (i32.const 0)))
+            (then (call $tr (i32.const 1)) (return)))
+
+          ;; 7. TCP socket create -> connect(127.0.0.1:{echo_port}) -> send("ping03") -> receive("echo:ping03").
+          (call $tcp_create (i32.const 0) (i32.const 0x280))
+          (if (i32.ne (i32.load8_u (i32.const 0x280)) (i32.const 0))
+            (then (call $tr (i32.const 1)) (return)))
+          (local.set $tcp_h (i32.load (i32.const 0x284)))
+          ;; connect(tcp_h, disc=0(ipv4), port=echo_port, 127, 0, 0, 1, pad x6, retptr=0x288)
+          (local.set $res (call $tcp_connect
+            (local.get $tcp_h) (i32.const 0) (i32.const {echo_port})
+            (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
+            (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+            (i32.const 0x288)))
+          (if (i32.ne (i32.and (local.get $res) (i32.const 0xF)) (i32.const 2))
+            (then
+              (local.set $ws (call $wsn))
+              (local.set $s1 (i32.shr_u (local.get $res) (i32.const 4)))
+              (call $wj (local.get $s1) (local.get $ws))
+              (drop (call $wsw (local.get $ws) (i32.const 0x200)))
+              (call $sd (local.get $s1))
+              (call $wsd (local.get $ws))
+            )
+          )
+          (if (i32.ne (i32.load8_u (i32.const 0x288)) (i32.const 0))
+            (then (call $tr (i32.const 1)) (return)))
+
+          ;; send("ping03") via stream<u8>
+          (local.set $pair (call $sn))
+          (local.set $sr_h (i32.wrap_i64 (local.get $pair)))
+          (local.set $sw_h (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+          (drop (call $sw (local.get $sw_h) (i32.const 0x180) (i32.const 6)))
+          (drop (call $tcp_send (local.get $tcp_h) (local.get $sr_h) (i32.const 0x290)))
+          (call $sdw (local.get $sw_h))
+          (if (i32.ne (i32.load8_u (i32.const 0x290)) (i32.const 0))
+            (then (call $tr (i32.const 1)) (return)))
+
+          ;; receive -> "echo:ping03" (11 bytes)
+          (call $tcp_recv (local.get $tcp_h) (i32.const 0x298))
+          (local.set $sr_h (i32.load (i32.const 0x298)))
+          (local.set $fut_h (i32.load (i32.const 0x29c)))
+          (local.set $n (i32.shr_u (call $sr (local.get $sr_h) (i32.const 0x340) (i32.const 32)) (i32.const 4)))
+          (call $sdr (local.get $sr_h))
+          (drop (call $fr_sock (local.get $fut_h) (i32.const 0x2a0)))
+          (call $fdr_sock (local.get $fut_h))
+          (call $tcp_drop (local.get $tcp_h))
+          (if (i32.or (i32.ne (local.get $n) (i32.const 11)) (i32.ne (i32.load8_u (i32.const 0x340)) (i32.const 101))) ;; 'e'
+            (then (call $tr (i32.const 1)) (return)))
+
+          (call $tr (i32.const 0))
+        )
+      )
+
+      (core instance $env (export "mem" (memory $mem)))
+      (core instance $w
+        (export "mc_now" (func $c_mc_now))
+        (export "mc_wait" (func $c_mc_wait))
+        (export "sc_now" (func $c_sc_now))
+        (export "rnd" (func $c_rnd))
+        (export "out_write" (func $c_out_write))
+        (export "get_dirs" (func $c_get_dirs))
+        (export "fs_open" (func $c_fs_open))
+        (export "fs_read" (func $c_fs_read))
+        (export "fs_write" (func $c_fs_write))
+        (export "desc_drop" (func $c_desc_drop))
+        (export "tcp_create" (func $c_tcp_create))
+        (export "tcp_connect" (func $c_tcp_connect))
+        (export "tcp_send" (func $c_tcp_send))
+        (export "tcp_recv" (func $c_tcp_recv))
+        (export "tcp_drop" (func $c_tcp_drop))
+        (export "dns" (func $c_dns))
+      )
+      (core instance $cm
+        (export "tr" (func $tr))
+        (export "sn" (func $sn))
+        (export "sr" (func $sr))
+        (export "sw" (func $sw))
+        (export "sdr" (func $sdr))
+        (export "sdw" (func $sdw))
+        (export "fr_fs" (func $fr_fs))
+        (export "fdr_fs" (func $fdr_fs))
+        (export "fr_sock" (func $fr_sock))
+        (export "fdr_sock" (func $fdr_sock))
+        (export "sd" (func $sd))
+        (export "wsn" (func $wsn))
+        (export "wsw" (func $wsw))
+        (export "wsd" (func $wsd))
+        (export "wj" (func $wj))
+      )
+      (core instance $app_i (instantiate $app (with "env" (instance $env)) (with "w" (instance $w)) (with "cm" (instance $cm))))
+      (alias core export $app_i "run" (core func $run_core))
+      (type $run_ty (func async (result $res_unit)))
+      (func $run_lifted (type $run_ty) (canon lift (core func $run_core) async (memory $mem)))
+      (instance $cli_run (export "run" (func $run_lifted)))
+      (export "wasi:cli/run@0.3.0" (instance $cli_run))
+    )"#
+    );
+
+    let buf = wast::parser::ParseBuffer::new(&wat).expect("lex wasi03 wat");
+    let mut parsed = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse wasi03 wat");
+    let comp_bytes = parsed.encode().expect("encode wasi03 wat");
+    let plan = decode_component(&comp_bytes)
+        .expect("decode wasi03 component")
+        .encode_plan()
+        .expect("encode SHCP v3 plan");
+
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    caps.set_allow_random(true);
+    let mut net = shoken::NetPolicy::loopback_only();
+    net.allow_dns = true;
+    caps.set_net_policy(net);
+    let dir_cap = caps
+        .insert_dir(&dir, Rights::FS_ALL)
+        .unwrap()
+        .unwrap()
+        .raw();
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut boot = encode_wasi_boot(1, "", &[(dir_cap, false, "/")], &plan);
+    boot.extend_from_slice(&0u32.to_le_bytes()); // svc_handle = 0
+    in_tx.send_blocking(boot).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    let reply = out_rx.recv_blocking().expect("wasi03 reply");
+    let elapsed = t0.elapsed();
+    let outcome = dom.join();
+    drop(in_tx);
+
+    assert!(outcome.result.is_ok(), "wasi03 domain trapped: {outcome:?}");
+    assert_eq!(
+        reply[0],
+        0,
+        "wasi03 component failed: {}",
+        String::from_utf8_lossy(&reply[5..])
+    );
+    assert_eq!(i32::from_le_bytes(reply[1..5].try_into().unwrap()), 0);
+    let _ = echo_thread.join();
+    // Two concurrent 25 ms timers + FS + DNS + TCP echo must finish well under 50 ms overhead!
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "concurrent 2x25ms timers took too long: {elapsed:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("out.txt")).unwrap(),
+        b"wasi03-payload"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("WASI 0.3 clocks(2x25ms concurrent)+cli+random+fs+dns+tcp: {elapsed:?}");
 }

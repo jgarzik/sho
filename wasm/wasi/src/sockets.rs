@@ -137,7 +137,7 @@ pub fn dispatch_wasi_sockets(
     }
 }
 
-fn create_socket(
+pub(crate) fn create_socket(
     rt: &mut ComponentRuntime,
     is_tcp: bool,
     family: u8,
@@ -327,7 +327,7 @@ pub fn resolve_host_to_wire_addrs(host: &str, port: u16) -> Result<Vec<Vec<u8>>,
     }
 }
 
-fn resolve_host_to_wasi_ips(host: &str) -> (Vec<[u8; 18]>, Option<u8>) {
+pub(crate) fn resolve_host_to_wasi_ips(host: &str) -> (Vec<[u8; 18]>, Option<u8>) {
     match resolve_host_to_wire_addrs(host, 0) {
         Ok(wires) => {
             let mut ips = Vec::with_capacity(wires.len());
@@ -1405,7 +1405,7 @@ fn arg_u64(args: &[CoreVal], idx: usize) -> u64 {
     args.get(idx).map_or(0u64, |v| v.as_i64() as u64)
 }
 
-fn get_tcp(rt: &ComponentRuntime, h: u32) -> Result<(u32, u8, TcpState), String> {
+pub(crate) fn get_tcp(rt: &ComponentRuntime, h: u32) -> Result<(u32, u8, TcpState), String> {
     match rt.resources.get(h) {
         Some(HostResource::TcpSocket {
             cap_handle,
@@ -1429,7 +1429,7 @@ fn get_tcp_full(rt: &ComponentRuntime, h: u32) -> Result<(u32, u8, TcpState, u64
     }
 }
 
-fn get_udp(rt: &ComponentRuntime, h: u32) -> Result<(u32, u8, UdpState), String> {
+pub(crate) fn get_udp(rt: &ComponentRuntime, h: u32) -> Result<(u32, u8, UdpState), String> {
     match rt.resources.get(h) {
         Some(HostResource::UdpSocket {
             cap_handle,
@@ -1485,7 +1485,7 @@ fn get_sockopt_i32(cap_handle: u32, opt_id: u64) -> Result<i32, u8> {
     }
 }
 
-fn get_sockaddr_wasi(cap_handle: u32, sub_op: u16) -> Result<[u8; 32], u8> {
+pub(crate) fn get_sockaddr_wasi(cap_handle: u32, sub_op: u16) -> Result<[u8; 32], u8> {
     let mut wire = [0u8; 32];
     let cqe = ring_submit_one(GuestSqe {
         opcode: OP_NET_SOCKOPT,
@@ -1503,7 +1503,11 @@ fn get_sockaddr_wasi(cap_handle: u32, sub_op: u16) -> Result<[u8; 32], u8> {
 }
 
 /// Decodes flat `ip-socket-address` args starting at `base` into `shoken` `SockAddrWire`.
-fn decode_flat_sockaddr(args: &[CoreVal], base: usize, expected_family: u8) -> Result<Vec<u8>, u8> {
+pub(crate) fn decode_flat_sockaddr(
+    args: &[CoreVal],
+    base: usize,
+    expected_family: u8,
+) -> Result<Vec<u8>, u8> {
     let disc = arg_u32(args, base) as u8;
     if disc != expected_family {
         return Err(SOCK_ERR_INVALID_ARGUMENT);
