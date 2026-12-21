@@ -6,10 +6,10 @@ Usage:
     # Offline integrity & structural verification (runs in CI, zero network):
     python3 tools/gen_unicode_tables.py --check
 
-    # Regenerate `wasm/unicode/src/tables.rs` from local UCD 17.0.0 files:
-    python3 tools/gen_unicode_tables.py --ucd-dir ~/.cache/sho/ucd-17.0.0
+    # Verify generator reproduces committed `tables.rs` byte-for-byte from local UCD files:
+    python3 tools/gen_unicode_tables.py --ucd-dir ~/.cache/sho/ucd-17.0.0 --verify-ucd
 
-    # Download UCD 17.0.0 files into cache and regenerate:
+    # Download UCD 17.0.0 files (SHA-256 verified against ucd-manifest.json) and regenerate:
     python3 tools/gen_unicode_tables.py --fetch
 """
 
@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
 import urllib.request
@@ -153,35 +152,55 @@ def parse_ucd_ranges(path: Path) -> dict[str, list[tuple[int, int]]]:
 
 
 def fetch_ucd(manifest: dict, ucd_dir: Path) -> None:
-    base = manifest["ucd_base_url"]
-    for rel in manifest["ucd_files"]:
+    base = manifest["base_url"]
+    for rel, expected_sha in manifest["sources"].items():
         dst = ucd_dir / rel
-        if dst.exists():
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        url = base + rel
-        print(f"Fetching {url} -> {dst}", file=sys.stderr)
-        urllib.request.urlretrieve(url, dst)
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            url = base + rel
+            print(f"Fetching {url} -> {dst}", file=sys.stderr)
+            urllib.request.urlretrieve(url, dst)
+        actual_sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            raise SystemExit(
+                f"SHA-256 mismatch for UCD input {dst}:\n"
+                f"  expected: {expected_sha}\n"
+                f"  actual:   {actual_sha}"
+            )
+
+
+def verify_ucd_inputs(manifest: dict, ucd_dir: Path) -> None:
+    for rel, expected_sha in manifest["sources"].items():
+        dst = ucd_dir / rel
+        if not dst.exists():
+            raise SystemExit(f"Missing UCD source file {dst} (run with --fetch)")
+        actual_sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            raise SystemExit(
+                f"SHA-256 mismatch for UCD input {dst}:\n"
+                f"  expected: {expected_sha}\n"
+                f"  actual:   {actual_sha}"
+            )
 
 
 def generate_tables(manifest: dict, ucd_dir: Path) -> str:
     """Builds the full Rust source of `wasm/unicode/src/tables.rs` from UCD files."""
-    # Parse property aliases & value aliases.
+    # Parse ECMA-262 property aliases (short + canonical long name only, per Table 66).
     bin_aliases: dict[str, list[str]] = {p: [p] for p in ECMA_BINARY_PROPS}
-    with open(ucd_dir / "PropertyAliases.txt", "r", encoding="utf-8") as f:
+    with open(ucd_dir / "ucd/PropertyAliases.txt", "r", encoding="utf-8") as f:
         for raw in f:
             line = raw.split("#", 1)[0].strip()
             if not line:
                 continue
             parts = [p.strip() for p in line.split(";")]
             if len(parts) >= 2 and parts[1] in bin_aliases:
-                for alias in parts:
+                for alias in parts[:2]:
                     if alias and alias not in bin_aliases[parts[1]]:
                         bin_aliases[parts[1]].append(alias)
 
     gc_aliases: dict[str, list[str]] = {}
-    sc_aliases: dict[str, list[str]] = {}
-    with open(ucd_dir / "PropertyValueAliases.txt", "r", encoding="utf-8") as f:
+    sc_aliases: dict[str, tuple[str, list[str]]] = {}
+    with open(ucd_dir / "ucd/PropertyValueAliases.txt", "r", encoding="utf-8") as f:
         for raw in f:
             line = raw.split("#", 1)[0].strip()
             if not line:
@@ -191,20 +210,22 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
                 continue
             prop, short_name, long_name = parts[0], parts[1], parts[2]
             if prop == "gc":
-                aliases = [a for a in parts[1:] if a]
-                gc_aliases[short_name] = list(dict.fromkeys(aliases))
+                aliases = list(dict.fromkeys(a for a in parts[1:] if a))
+                gc_aliases[short_name] = aliases
             elif prop == "sc":
-                aliases = [a for a in parts[1:] if a]
-                sc_aliases[long_name] = list(dict.fromkeys(aliases))
+                aliases = list(dict.fromkeys(a for a in parts[1:] if a))
+                sc_aliases[long_name] = (short_name, aliases)
 
     # Load code-point property ranges.
-    dcp = parse_ucd_ranges(ucd_dir / "DerivedCoreProperties.txt")
-    pl = parse_ucd_ranges(ucd_dir / "PropList.txt")
-    ed = parse_ucd_ranges(ucd_dir / "emoji/emoji-data.txt")
-    gc_raw = parse_ucd_ranges(ucd_dir / "extracted/DerivedGeneralCategory.txt")
-    sc_raw = parse_ucd_ranges(ucd_dir / "Scripts.txt")
+    dcp = parse_ucd_ranges(ucd_dir / "ucd/DerivedCoreProperties.txt")
+    dnp = parse_ucd_ranges(ucd_dir / "ucd/DerivedNormalizationProps.txt")
+    dbp = parse_ucd_ranges(ucd_dir / "ucd/extracted/DerivedBinaryProperties.txt")
+    pl = parse_ucd_ranges(ucd_dir / "ucd/PropList.txt")
+    ed = parse_ucd_ranges(ucd_dir / "ucd/emoji/emoji-data.txt")
+    gc_raw = parse_ucd_ranges(ucd_dir / "ucd/extracted/DerivedGeneralCategory.txt")
+    sc_raw = parse_ucd_ranges(ucd_dir / "ucd/Scripts.txt")
 
-    # Derived General_Category unions (L, LC, M, N, P, S, Z, C).
+    # Derived General_Category unions (C, L, LC, M, N, P, S, Z).
     gc_unions = {
         "C": ["Cc", "Cf", "Cn", "Co", "Cs"],
         "L": ["Ll", "Lm", "Lo", "Lt", "Lu"],
@@ -218,7 +239,6 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
     gc_map: dict[str, list[tuple[int, int]]] = {
         k: coalesce_ranges(v) for k, v in gc_raw.items()
     }
-    # Cn is everything unassigned.
     assigned = coalesce_ranges([r for k, rs in gc_map.items() if k != "Cn" for r in rs])
     gc_map["Cn"] = invert_ranges(assigned)
     for group, members in gc_unions.items():
@@ -235,6 +255,10 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
             bin_map[name] = assigned
         elif name in dcp:
             bin_map[name] = coalesce_ranges(dcp[name])
+        elif name in dnp:
+            bin_map[name] = coalesce_ranges(dnp[name])
+        elif name in dbp:
+            bin_map[name] = coalesce_ranges(dbp[name])
         elif name in pl:
             bin_map[name] = coalesce_ranges(pl[name])
         elif name in ed:
@@ -242,18 +266,16 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
         else:
             raise RuntimeError(f"Missing UCD data for binary property {name}")
 
-    # Script & Script_Extensions.
-    sc_short_to_long = {
-        aliases[0]: long_name for long_name, aliases in sc_aliases.items()
-    }
-    sc_map: dict[str, list[tuple[int, int]]] = {
-        k: coalesce_ranges(v) for k, v in sc_raw.items()
-    }
-    known_sc = coalesce_ranges([r for rs in sc_map.values() for r in rs])
-    sc_map["Unknown"] = invert_ranges(known_sc)
+    # Script & UAX #24 Script_Extensions (explicit scx replaces Common/Inherited).
+    sc_short_to_long = {short: long_name for long_name, (short, _) in sc_aliases.items()}
+    sc_by_cp: dict[int, str] = {}
+    for long_name, rs in sc_raw.items():
+        for lo, hi in rs:
+            for cp in range(lo, hi + 1):
+                sc_by_cp[cp] = long_name
 
-    scx_map: dict[str, list[tuple[int, int]]] = {k: list(v) for k, v in sc_map.items()}
-    with open(ucd_dir / "ScriptExtensions.txt", "r", encoding="utf-8") as f:
+    scx_explicit: dict[int, list[str]] = {}
+    with open(ucd_dir / "ucd/ScriptExtensions.txt", "r", encoding="utf-8") as f:
         for raw in f:
             line = raw.split("#", 1)[0].strip()
             if not line:
@@ -262,18 +284,44 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
             if len(parts) < 2:
                 continue
             lo, hi = parse_cp_range(parts[0])
-            for short_sc in parts[1].split():
-                long_sc = sc_short_to_long[short_sc]
-                scx_map.setdefault(long_sc, []).append((lo, hi))
-    for k in list(scx_map):
-        scx_map[k] = coalesce_ranges(scx_map[k])
+            longs = [sc_short_to_long[s] for s in parts[1].split()]
+            for cp in range(lo, hi + 1):
+                scx_explicit[cp] = longs
 
-    # Assemble RANGES + PROP_DESCS + lookup tables.
+    sc_map: dict[str, list[tuple[int, int]]] = {
+        k: coalesce_ranges(v) for k, v in sc_raw.items()
+    }
+    known_sc = coalesce_ranges([r for rs in sc_map.values() for r in rs])
+    sc_map["Unknown"] = invert_ranges(known_sc)
+
+    scx_raw: dict[str, list[tuple[int, int]]] = {k: [] for k in sc_aliases}
+    for cp in range(0x110000):
+        if cp in scx_explicit:
+            for ln in scx_explicit[cp]:
+                scx_raw[ln].append((cp, cp))
+        else:
+            scx_raw[sc_by_cp.get(cp, "Unknown")].append((cp, cp))
+    scx_map = {k: coalesce_ranges(v) for k, v in scx_raw.items()}
+
+    # Assemble RANGES + PROP_DESCS + lookup tables (deduping identical range slices).
     all_ranges: list[tuple[int, int]] = []
     prop_descs: list[tuple[int, int]] = []
+    range_slice_cache: dict[tuple[tuple[int, int], ...], tuple[int, int]] = {}
 
-    def add_prop(rs: list[tuple[int, int]]) -> int:
+    def add_prop(rs: list[tuple[int, int]], dedup: bool = False) -> int:
         pid = len(prop_descs)
+        if dedup:
+            key = tuple(rs)
+            cached = range_slice_cache.get(key)
+            if cached is not None:
+                prop_descs.append(cached)
+                return pid
+            off = len(all_ranges)
+            all_ranges.extend(rs)
+            span = (off, len(rs))
+            range_slice_cache[key] = span
+            prop_descs.append(span)
+            return pid
         off = len(all_ranges)
         all_ranges.extend(rs)
         prop_descs.append((off, len(rs)))
@@ -293,12 +341,15 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
             gc_entries.append((alias, pid))
     gc_entries.sort()
 
+    # Order scripts by 4-letter ISO 15924 short code, sharing RANGES when scx == sc.
     sc_entries: list[tuple[str, int]] = []
     scx_entries: list[tuple[str, int]] = []
-    for long_name in sorted(sc_map):
-        sc_pid = add_prop(sc_map[long_name])
-        scx_pid = add_prop(scx_map.get(long_name, sc_map[long_name]))
-        for alias in sc_aliases.get(long_name, [long_name]):
+    for long_name in sorted(sc_map, key=lambda ln: sc_aliases[ln][0]):
+        sc_rs = sc_map[long_name]
+        scx_rs = scx_map.get(long_name, sc_rs)
+        sc_pid = add_prop(sc_rs, dedup=True)
+        scx_pid = add_prop(scx_rs, dedup=True)
+        for alias in sc_aliases[long_name][1]:
             sc_entries.append((alias, sc_pid))
             scx_entries.append((alias, scx_pid))
     sc_entries.sort()
@@ -336,19 +387,26 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
     str_cp_pool: list[int] = []
     for prop in ECMA_STRING_PROPS:
         cps = coalesce_ranges(str_cps[prop])
-        ro = len(all_ranges)
-        all_ranges.extend(cps)
+        key = tuple(cps)
+        if key in range_slice_cache:
+            ro, rl = range_slice_cache[key]
+        else:
+            ro = len(all_ranges)
+            rl = len(cps)
+            all_ranges.extend(cps)
+            if rl > 0:
+                range_slice_cache[key] = (ro, rl)
         so = len(str_seq_descs)
         seqs = sorted(set(tuple(s) for s in str_seqs[prop]))
         for seq in seqs:
             co = len(str_cp_pool)
             str_cp_pool.extend(seq)
             str_seq_descs.append((co, len(seq)))
-        str_prop_descs.append((prop, ro, len(cps), so, len(seqs)))
+        str_prop_descs.append((prop, ro, rl, so, len(seqs)))
 
     # Simple Case Folding (`C` + `S`).
     case_fold: list[tuple[int, int]] = []
-    with open(ucd_dir / "CaseFolding.txt", "r", encoding="utf-8") as f:
+    with open(ucd_dir / "ucd/CaseFolding.txt", "r", encoding="utf-8") as f:
         for raw in f:
             line = raw.split("#", 1)[0].strip()
             if not line:
@@ -358,7 +416,7 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
                 case_fold.append((int(parts[0], 16), int(parts[2], 16)))
     case_fold.sort()
 
-    # Format deterministic Rust source.
+    # Format deterministic rustfmt-compatible Rust source.
     out: list[str] = [
         f"// Generated Unicode {manifest['unicode_version']} property & simple case-folding tables.",
         "// Pure static Rust arrays with zero external dependencies.",
@@ -386,9 +444,16 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
     for off, ln in str_seq_descs:
         out.append(f"    ({off}, {ln}),")
     out.extend(["];", "", "pub const STR_CP_POOL: &[u32] = &["])
-    for i in range(0, len(str_cp_pool), 12):
-        chunk = ", ".join(f"0x{cp:X}" for cp in str_cp_pool[i : i + 12])
-        out.append(f"    {chunk},")
+    cur_line = "   "
+    for cp in str_cp_pool:
+        tok = f" 0x{cp:X},"
+        if len(cur_line) + len(tok) >= 100:
+            out.append(cur_line)
+            cur_line = "   " + tok
+        else:
+            cur_line += tok
+    if cur_line.strip():
+        out.append(cur_line)
     out.extend(["];", "", "pub const SIMPLE_CASE_FOLD: &[(u32, u32)] = &["])
     for src, dst in case_fold:
         out.append(f"    (0x{src:X}, 0x{dst:X}),")
@@ -453,7 +518,6 @@ def check_tables(manifest: dict) -> None:
             for k, v in re.findall(r'\("([^"]+)",\s*(\d+)\)', extract_body(tname))
         ]
 
-    # 1. Verify counts match manifest.
     actual_counts = {
         "RANGES": len(ranges),
         "PROP_DESCS": len(prop_descs),
@@ -471,30 +535,28 @@ def check_tables(manifest: dict) -> None:
             f"Table count mismatch:\n  expected: {manifest['counts']}\n  actual:   {actual_counts}"
         )
 
-    # 2. Verify every range is valid Unicode scalar bounds.
     for lo, hi in ranges:
         if not (0 <= lo <= hi <= 0x10FFFF):
             raise SystemExit(f"Invalid range ({lo:#x}, {hi:#x})")
 
-    # 3. Verify PROP_DESCS slices are in-bounds and strictly sorted/disjoint.
     for pid, (off, ln) in enumerate(prop_descs):
         if off + ln > len(ranges):
             raise SystemExit(f"PROP_DESCS[{pid}] out of bounds: {off}+{ln} > {len(ranges)}")
         sub = ranges[off : off + ln]
         for i in range(1, len(sub)):
             if sub[i - 1][1] >= sub[i][0]:
-                raise SystemExit(f"PROP_DESCS[{pid}] unsorted/overlapping at {i}: {sub[i-1]} vs {sub[i]}")
+                raise SystemExit(
+                    f"PROP_DESCS[{pid}] unsorted/overlapping at {i}: {sub[i-1]} vs {sub[i]}"
+                )
 
-    # 4. Verify all binary-searched property name tables are sorted and point to valid PROP_DESCS.
     for tname, entries in named_tables.items():
         keys = [k for k, _ in entries]
-        if keys != sorted(keys):
-            raise SystemExit(f"{tname} is not sorted for binary_search")
+        if keys != sorted(set(keys)):
+            raise SystemExit(f"{tname} is not strictly sorted/unique for binary_search")
         for k, pid in entries:
             if not (0 <= pid < len(prop_descs)):
                 raise SystemExit(f"{tname}[{k}] has invalid pid {pid}")
 
-    # 5. Verify STR_PROP_DESCS / STR_SEQ_DESCS / STR_CP_POOL bounds.
     for name, ro, rl, so, sl in str_prop_descs:
         if ro + rl > len(ranges):
             raise SystemExit(f"STR_PROP_DESCS[{name}] range slice out of bounds")
@@ -504,7 +566,6 @@ def check_tables(manifest: dict) -> None:
         if co + cl > len(str_cp_pool):
             raise SystemExit(f"STR_SEQ_DESCS[{idx}] cp pool slice out of bounds")
 
-    # 6. Verify SIMPLE_CASE_FOLD is strictly sorted by source code point.
     for i in range(1, len(case_fold)):
         if case_fold[i - 1][0] >= case_fold[i][0]:
             raise SystemExit(f"SIMPLE_CASE_FOLD not strictly sorted at index {i}")
@@ -524,15 +585,20 @@ def main() -> None:
         help="Verify committed tables.rs against ucd-manifest.json and structural invariants",
     )
     ap.add_argument(
+        "--verify-ucd",
+        action="store_true",
+        help="Regenerate from --ucd-dir in memory and assert byte-for-byte equality with committed tables.rs",
+    )
+    ap.add_argument(
         "--ucd-dir",
         type=Path,
         default=DEFAULT_CACHE_DIR,
-        help="Directory containing Unicode 17.0.0 UCD text files",
+        help="Directory containing Unicode 17.0.0 UCD/emoji text files",
     )
     ap.add_argument(
         "--fetch",
         action="store_true",
-        help="Download missing UCD 17.0.0 files from unicode.org into --ucd-dir before generating",
+        help="Download missing UCD 17.0.0 files from unicode.org into --ucd-dir and verify SHA-256",
     )
     args = ap.parse_args()
     manifest = load_manifest()
@@ -543,9 +609,23 @@ def main() -> None:
 
     if args.fetch:
         fetch_ucd(manifest, args.ucd_dir)
+    else:
+        verify_ucd_inputs(manifest, args.ucd_dir)
 
     src = generate_tables(manifest, args.ucd_dir)
     out_path = REPO_ROOT / manifest["output"]
+
+    if args.verify_ucd:
+        cur = out_path.read_text(encoding="utf-8")
+        if src != cur:
+            raise SystemExit(
+                f"Generator output differs from committed {out_path} "
+                f"(gen={len(src)} B, cur={len(cur)} B)"
+            )
+        check_tables(manifest)
+        print(f"OK: generator reproduces {out_path} byte-for-byte from SHA-256-verified UCD {manifest['unicode_version']}.")
+        return
+
     out_path.write_text(src, encoding="utf-8")
     new_sha = hashlib.sha256(src.encode("utf-8")).hexdigest()
     print(f"Wrote {out_path} ({len(src.splitlines())} lines, sha256={new_sha})")

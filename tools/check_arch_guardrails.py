@@ -54,14 +54,116 @@ def iter_source_files() -> list[tuple[str, Path]]:
     return out
 
 
-def non_test_lines(lines: list[str]) -> list[tuple[int, str]]:
-    """Returns `(1-based lineno, line)` up to the first top-level `#[cfg(test)]`."""
-    out: list[tuple[int, str]] = []
-    for idx, line in enumerate(lines, 1):
-        stripped = line.strip()
-        if stripped.startswith("#[cfg(test)]") and not line.startswith("    "):
+def _strip_comments_and_strings(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    """Removes line/block comments and string/char literals for brace counting."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_block_comment:
+            end = line.find("*/", i)
+            if end == -1:
+                return "".join(out), True
+            in_block_comment = False
+            i = end + 2
+            continue
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
             break
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "r" and (nxt == '"' or nxt == "#"):
+            hashes = 0
+            j = i + 1
+            while j < n and line[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and line[j] == '"':
+                close = '"' + ("#" * hashes)
+                end = line.find(close, j + 1)
+                if end == -1:
+                    break
+                i = end + len(close)
+                continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch == "'":
+            # Distinguish char literal ('a', '\n', '\x7f', '\u{...}') from lifetime ('a).
+            if i + 2 < n and line[i + 1] == "\\":
+                end = line.find("'", i + 2)
+                if end != -1:
+                    i = end + 1
+                    continue
+            elif i + 2 < n and line[i + 2] == "'":
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), in_block_comment
+
+
+def non_test_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Returns `(1-based lineno, line)` excluding items annotated with `#[cfg(test)]`.
+
+    Skips only the balanced item following each `#[cfg(test)]` (whether a
+    single-statement `use`/`mod foo;` ending in `;` or a `{ ... }` block such as
+    `mod tests { ... }` or `fn helper() { ... }`), then resumes scanning the rest
+    of the file so attributes early in a file never mask code below them.
+    """
+    out: list[tuple[int, str]] = []
+    skipping_cfg_test = False
+    awaiting_item = False
+    brace_depth = 0
+    in_block_comment = False
+
+    for idx, line in enumerate(lines, 1):
+        code, in_block_comment = _strip_comments_and_strings(line, in_block_comment)
+        stripped = code.strip()
+
+        if skipping_cfg_test:
+            if awaiting_item:
+                # Skip stacked attributes (`#[allow(...)]`, `#[inline]`, etc.) and blank lines.
+                if not stripped or stripped.startswith("#["):
+                    continue
+                opens = code.count("{")
+                closes = code.count("}")
+                if opens > 0:
+                    brace_depth = opens - closes
+                    awaiting_item = False
+                    if brace_depth <= 0:
+                        skipping_cfg_test = False
+                        brace_depth = 0
+                elif ";" in code:
+                    # Single-item declaration such as `#[cfg(test)] mod ops_tests;` or `use ...;`.
+                    skipping_cfg_test = False
+                    awaiting_item = False
+            else:
+                brace_depth += code.count("{") - code.count("}")
+                if brace_depth <= 0:
+                    skipping_cfg_test = False
+                    brace_depth = 0
+            continue
+
+        if re.match(r"^\s*#\[cfg\(test\)\]\s*$", code):
+            skipping_cfg_test = True
+            awaiting_item = True
+            brace_depth = 0
+            continue
+
         out.append((idx, line))
+
     return out
 
 
