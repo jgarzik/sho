@@ -121,11 +121,10 @@ fn arg_port(rt: &mut Runtime, args: &[JsValue], idx: usize) -> JsResult<u16> {
             &format!("Port should be >= 0 and < 65536. Received {n}."),
         );
         if let Some(r) = err.as_object_ref() {
-            let saved = rt.shadow.sp();
-            let _ = rt.shadow.push(err);
+            let mut rt = rt.shadow_scope();
+            rt.root_push(err)?;
             let code = rt.alloc_string("ERR_SOCKET_BAD_PORT".to_owned());
-            set_prop(rt, r, "code", code);
-            rt.shadow.pop_to(saved);
+            set_prop(&mut rt, r, "code", code);
         }
         rt.pending_exception = err;
         return Err(JsThrow);
@@ -230,7 +229,7 @@ pub(super) fn b_net_addr(
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(obj).is_none() {
+    if rt.try_root_push(obj).is_none() {
         return Ok(JsValue::NULL);
     }
     let s_addr = rt.alloc_string(addr);

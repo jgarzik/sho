@@ -103,10 +103,7 @@ fn alloc_u8_with_proto(rt: &mut Runtime, data: Vec<u8>, proto: GcRef) -> JsResul
     }));
     let ab_ref = rt.heap.alloc_object(ab_obj);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(JsValue::from_object(ab_ref)).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(JsValue::from_object(ab_ref))?;
     let mut ta_obj = JsObject::new_ordinary(Some(proto));
     ta_obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
         buffer: ab_ref,
@@ -371,10 +368,7 @@ pub(super) fn make_sys_error(
     let err_val = rt.alloc_error(rt.intrinsics.error_proto, "Error", &msg);
     let err_ref = err_val.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(err_val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(err_val)?;
     let sym_code = rt.interner.intern("code");
     let code_val = rt.alloc_string(code.to_owned());
     rt.define_own_data_property(err_ref, sym_code, code_val, PropertyAttrs::DATA_DEFAULT);
@@ -430,10 +424,7 @@ pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<Js
     let r = rt.alloc_object_with_proto(Some(proto));
     let obj = JsValue::from_object(r);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(obj).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(obj)?;
     let atime_ms = (st.atime_sec as f64) * 1000.0 + f64::from(st.atime_nsec) / 1e6;
     let mtime_ms = (st.mtime_sec as f64) * 1000.0 + f64::from(st.mtime_nsec) / 1e6;
     let btime_ms = if st.btime_sec > 0 {
@@ -685,11 +676,11 @@ pub(super) fn invoke_js_cb(rt: &mut Runtime, cb: JsValue, args: &[JsValue]) -> J
         return Ok(());
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(cb).is_none() {
+    if rt.try_root_push(cb).is_none() {
         return Ok(());
     }
     for &a in args {
-        if rt.shadow.push(a).is_none() {
+        if rt.try_root_push(a).is_none() {
             rt.shadow.pop_to(saved);
             return Ok(());
         }
@@ -853,7 +844,7 @@ pub(super) fn on_async_dns_cb(
         pos += step;
         let rec = rt.alloc_ordinary_object();
         let rec_ref = rec.as_object_ref().unwrap();
-        if rt.shadow.push(rec).is_none() {
+        if rt.try_root_push(rec).is_none() {
             break;
         }
         let s = rt.alloc_string(addr);
@@ -1007,10 +998,7 @@ fn b_boot_config(
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(obj).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(obj)?;
     let mode_s = rt.alloc_string(boot.mode);
     set_prop(rt, r, "mode", mode_s);
     let entry_v = match boot.entry_path {
@@ -1047,7 +1035,7 @@ fn b_boot_config(
     let mut cond_vals = Vec::with_capacity(boot.conditions.len());
     for c in &boot.conditions {
         let s = rt.alloc_string(c.clone());
-        let _ = rt.shadow.push(s);
+        rt.root_push(s)?;
         cond_vals.push(s);
     }
     let conds = rt.alloc_array(cond_vals);
@@ -1056,7 +1044,7 @@ fn b_boot_config(
     let mut preload_vals = Vec::with_capacity(boot.preloads.len());
     for p in &boot.preloads {
         let s = rt.alloc_string(p.clone());
-        let _ = rt.shadow.push(s);
+        rt.root_push(s)?;
         preload_vals.push(s);
     }
     let preloads = rt.alloc_array(preload_vals);
@@ -1079,9 +1067,8 @@ fn b_argv(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsRes
     let mut vals = Vec::with_capacity(argv.len());
     for a in argv {
         let s = rt.alloc_string(a);
-        if rt.shadow.push(s).is_none() {
+        if rt.root_push(s).is_err() {
             rt.shadow.pop_to(saved);
-            rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         vals.push(s);
@@ -1554,10 +1541,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(obj).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(obj)?;
 
     // Boot / Process / Timers / Stdio
     register_binding_fn(rt, r, "bootConfig", b_boot_config, 0);

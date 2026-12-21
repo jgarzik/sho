@@ -56,20 +56,14 @@ pub(super) fn call_string_native(
             }
             let saved = rt.shadow.sp();
             let res = (|| -> JsResult<JsValue> {
-                if rt.shadow.push(template).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(template)?;
                 let sym_raw = rt.interner.intern("raw");
                 let raw = rt.get_property_sym(template, sym_raw)?;
                 if raw.is_nullish() {
                     rt.throw_type_error("Cannot convert undefined or null to object");
                     return Err(JsThrow);
                 }
-                if rt.shadow.push(raw).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(raw)?;
                 let len_v = rt.get_property_sym(raw, SYM_LENGTH)?;
                 let len_f = to_integer_or_infinity(rt.to_number(len_v)?);
                 if len_f <= 0.0 {
@@ -117,10 +111,7 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoCharAt => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let idx_res = rt.to_number(arg(0));
             let s_ref = s_val.as_string_ref().unwrap();
             let out = match idx_res {
@@ -144,10 +135,7 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoCharCodeAt => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let idx_res = rt.to_number(arg(0));
             let s_ref = s_val.as_string_ref().unwrap();
             let out = match idx_res {
@@ -187,10 +175,7 @@ pub(super) fn call_string_native(
             }
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let idx_res = rt.to_number(arg(0));
             let s_ref = s_val.as_string_ref().unwrap();
             let out = match idx_res {
@@ -214,10 +199,7 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoSlice => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let res = (|| {
                 let s_ref = s_val.as_string_ref().unwrap();
                 let len = rt.heap.get_string(s_ref).utf16_len() as isize;
@@ -242,10 +224,7 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoSubstring => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let res = (|| {
                 let s_ref = s_val.as_string_ref().unwrap();
                 let ulen = rt.heap.get_string(s_ref).utf16_len();
@@ -279,16 +258,10 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoIndexOf => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let res = (|| {
                 let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(pat_val)?;
                 let from_raw = if args.len() > 1 {
                     rt.to_number(arg(1))?
                 } else {
@@ -313,16 +286,10 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoLastIndexOf => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let res = (|| {
                 let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(pat_val)?;
                 let from_num = if args.len() > 1 {
                     Some(rt.to_number(arg(1))?)
                 } else {
@@ -344,16 +311,10 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoIncludes => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let res = (|| {
                 let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(pat_val)?;
                 let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
                     to_integer_or_infinity(rt.to_number(arg(1))?)
                 } else {
@@ -377,16 +338,10 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoStartsWith => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let res = (|| {
                 let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(pat_val)?;
                 let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
                     to_integer_or_infinity(rt.to_number(arg(1))?)
                 } else {
@@ -410,16 +365,10 @@ pub(super) fn call_string_native(
         NativeFn::StringProtoEndsWith => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(s_val)?;
             let res = (|| {
                 let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(pat_val)?;
                 let slen = rt
                     .heap
                     .get_string(s_val.as_string_ref().unwrap())

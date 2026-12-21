@@ -325,10 +325,7 @@ pub(super) fn b_http_validate_header(
             } {
                 i += 1;
                 let saved_sp = rt.shadow.sp();
-                if rt.shadow.push(item).is_none() {
-                    rt.throw_range_error("Shadow stack overflow");
-                    return Err(JsThrow);
-                }
+                rt.root_push(item)?;
                 let res = validate_header_value_val(rt, &name, item);
                 rt.shadow.pop_to(saved_sp);
                 res?;
@@ -354,10 +351,7 @@ pub(super) fn b_http_validate_header(
         } {
             i += 1;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(item).is_none() {
-                rt.throw_range_error("Shadow stack overflow");
-                return Err(JsThrow);
-            }
+            rt.root_push(item)?;
             let res = validate_header_value_val(rt, &name, item);
             rt.shadow.pop_to(saved_sp);
             res?;
@@ -965,9 +959,8 @@ pub(super) fn b_http_format_head(
                 }
             }
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(k_val).is_none() || rt.shadow.push(v_val).is_none() {
+            if rt.root_push_all(&[k_val, v_val]).is_err() {
                 rt.shadow.pop_to(saved_sp);
-                rt.throw_range_error("Shadow stack overflow");
                 return Err(JsThrow);
             }
             let res: JsResult<()> = (|| {
@@ -981,10 +974,7 @@ pub(super) fn b_http_format_head(
                     } {
                         j += 1;
                         let item_sp = rt.shadow.sp();
-                        if rt.shadow.push(item).is_none() {
-                            rt.throw_range_error("Shadow stack overflow");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(item)?;
                         let r = (|| {
                             let name_start = out.len();
                             push_http_latin1_val(rt, &mut out, k_val)?;

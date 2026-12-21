@@ -33,10 +33,11 @@ pub fn install_error_cause(rt: &mut Runtime, err_ref: GcRef, options: JsValue) -
     }
     let sym_cause = rt.interner.intern("cause");
     let saved = rt.shadow.sp();
-    if rt.shadow.push(JsValue::from_object(err_ref)).is_none() || rt.shadow.push(options).is_none()
+    if rt
+        .root_push_all(&[JsValue::from_object(err_ref), options])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<()> {
@@ -60,9 +61,8 @@ pub fn make_error_instance(
     options_arg: JsValue,
 ) -> JsResult<JsValue> {
     let saved = rt.shadow.sp();
-    if rt.shadow.push(msg_arg).is_none() || rt.shadow.push(options_arg).is_none() {
+    if rt.root_push_all(&[msg_arg, options_arg]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -71,10 +71,7 @@ pub fn make_error_instance(
         obj.kind = ObjectKind::Error { name: name_sym };
         let err_ref = rt.heap.alloc_object(obj);
         let err_val = JsValue::from_object(err_ref);
-        if rt.shadow.push(err_val).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(err_val)?;
         if !msg_arg.is_undefined() {
             let msg = rt.to_string_rust(msg_arg)?;
             let msg_val = rt.alloc_string(msg);
@@ -99,12 +96,11 @@ pub fn aggregate_error_ctor(rt: &mut Runtime, args: &[JsValue]) -> JsResult<JsVa
     let options_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
 
     let saved = rt.shadow.sp();
-    if rt.shadow.push(errors_arg).is_none()
-        || rt.shadow.push(msg_arg).is_none()
-        || rt.shadow.push(options_arg).is_none()
+    if rt
+        .root_push_all(&[errors_arg, msg_arg, options_arg])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -113,10 +109,7 @@ pub fn aggregate_error_ctor(rt: &mut Runtime, args: &[JsValue]) -> JsResult<JsVa
         obj.kind = ObjectKind::Error { name: name_sym };
         let err_ref = rt.heap.alloc_object(obj);
         let err_val = JsValue::from_object(err_ref);
-        if rt.shadow.push(err_val).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(err_val)?;
         if !msg_arg.is_undefined() {
             let msg = rt.to_string_rust(msg_arg)?;
             let msg_val = rt.alloc_string(msg);
@@ -129,16 +122,10 @@ pub fn aggregate_error_ctor(rt: &mut Runtime, args: &[JsValue]) -> JsResult<JsVa
         }
         install_error_cause(rt, err_ref, options_arg)?;
         let (iter, next_fn) = rt.get_iterator(errors_arg)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let errors_arr = rt.alloc_array(Vec::new());
         let arr_ref = errors_arr.as_object_ref().unwrap();
-        if rt.shadow.push(errors_arr).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(errors_arr)?;
         let mut count = 0usize;
         while let Some(item) = rt.iterator_step(iter, next_fn)? {
             if count >= MAX_ITER_ELEMS {
@@ -187,23 +174,16 @@ pub fn object_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) ->
         return Err(JsThrow);
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(items).is_none() || rt.shadow.push(callbackfn).is_none() {
+    if rt.root_push_all(&[items, callbackfn]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
         let (iter, next_fn) = rt.get_iterator(items)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let out_ref = rt.alloc_object_with_proto(None);
         let out_val = JsValue::from_object(out_ref);
-        if rt.shadow.push(out_val).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(out_val)?;
         let mut k = 0usize;
         while let Some(val) = rt.iterator_step(iter, next_fn)? {
             if k >= MAX_ITER_ELEMS {
@@ -212,9 +192,8 @@ pub fn object_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) ->
                 return Err(JsThrow);
             }
             let step_sp = rt.shadow.sp();
-            if rt.shadow.push(val).is_none() {
+            if rt.root_push(val).is_err() {
                 let _ = rt.iterator_close(iter, true);
-                rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
             let key_res = rt
@@ -264,25 +243,18 @@ pub fn map_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> Js
         return Err(JsThrow);
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(items).is_none() || rt.shadow.push(callbackfn).is_none() {
+    if rt.root_push_all(&[items, callbackfn]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
         let (iter, next_fn) = rt.get_iterator(items)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let mut map_obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
         map_obj.kind = ObjectKind::Map(Box::default());
         let map_ref = rt.heap.alloc_object(map_obj);
         let map_val = JsValue::from_object(map_ref);
-        if rt.shadow.push(map_val).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(map_val)?;
         let mut k = 0usize;
         while let Some(val) = rt.iterator_step(iter, next_fn)? {
             if k >= MAX_ITER_ELEMS {
@@ -291,9 +263,8 @@ pub fn map_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> Js
                 return Err(JsThrow);
             }
             let step_sp = rt.shadow.sp();
-            if rt.shadow.push(val).is_none() {
+            if rt.root_push(val).is_err() {
                 let _ = rt.iterator_close(iter, true);
-                rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
             let key = match rt.call_value(
@@ -315,10 +286,9 @@ pub fn map_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> Js
                     return Err(JsThrow);
                 }
             };
-            if rt.shadow.push(key).is_none() {
-                rt.shadow.pop_to(step_sp);
+            if rt.root_push(key).is_err() {
                 let _ = rt.iterator_close(iter, true);
-                rt.throw_range_error("Maximum call stack size exceeded");
+                rt.shadow.pop_to(step_sp);
                 return Err(JsThrow);
             }
             let bucket_ref =
@@ -382,12 +352,8 @@ pub fn promise_combinator(
     }
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
     let saved_sp = rt.shadow.sp();
-    if rt.shadow.push(promise).is_none()
-        || rt.shadow.push(resolve).is_none()
-        || rt.shadow.push(reject).is_none()
-    {
+    if rt.root_push_all(&[promise, resolve, reject]).is_err() {
         rt.shadow.pop_to(saved_sp);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
@@ -408,9 +374,8 @@ pub fn promise_combinator(
             return reject_cap(rt, promise, reject, err, saved_sp);
         }
     };
-    if rt.shadow.push(promise_resolve).is_none() {
+    if rt.root_push(promise_resolve).is_err() {
         rt.shadow.pop_to(saved_sp);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
@@ -422,23 +387,19 @@ pub fn promise_combinator(
             return reject_cap(rt, promise, reject, err, saved_sp);
         }
     };
-    if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+    if rt.root_push_all(&[iter, next_fn]).is_err() {
         rt.shadow.pop_to(saved_sp);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
     let values_val = rt.alloc_array(Vec::new());
     let values_ref = values_val.as_object_ref().unwrap();
     let remaining_cell = rt.alloc_promise_all_counter(1);
-    if rt.shadow.push(values_val).is_none()
-        || rt
-            .shadow
-            .push(JsValue::from_object(remaining_cell))
-            .is_none()
+    if rt
+        .root_push_all(&[values_val, JsValue::from_object(remaining_cell)])
+        .is_err()
     {
         rt.shadow.pop_to(saved_sp);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
@@ -504,9 +465,8 @@ pub fn promise_combinator(
             }
         };
         let iter_sp = rt.shadow.sp();
-        if rt.shadow.push(next_promise).is_none() {
+        if rt.root_push(next_promise).is_err() {
             rt.shadow.pop_to(saved_sp);
-            rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let already_called = rt.alloc_bool_cell(false);
@@ -554,9 +514,8 @@ pub fn promise_combinator(
                 (resolve, JsValue::from_object(on_rej))
             }
         };
-        if rt.shadow.push(on_ful_val).is_none() || rt.shadow.push(on_rej_val).is_none() {
+        if rt.root_push_all(&[on_ful_val, on_rej_val]).is_err() {
             rt.shadow.pop_to(saved_sp);
-            rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let then_res = rt
@@ -577,12 +536,8 @@ pub fn promise_combinator(
 pub fn promise_with_resolvers(rt: &mut Runtime, ctor: JsValue) -> JsResult<JsValue> {
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(promise).is_none()
-        || rt.shadow.push(resolve).is_none()
-        || rt.shadow.push(reject).is_none()
-    {
+    if rt.root_push_all(&[promise, resolve, reject]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let obj = rt.alloc_ordinary_object();
@@ -605,12 +560,8 @@ pub fn promise_try(rt: &mut Runtime, ctor: JsValue, args: &[JsValue]) -> JsResul
     }
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(promise).is_none()
-        || rt.shadow.push(resolve).is_none()
-        || rt.shadow.push(reject).is_none()
-    {
+    if rt.root_push_all(&[promise, resolve, reject]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -678,10 +629,7 @@ fn get_set_record(rt: &mut Runtime, obj: JsValue) -> JsResult<SetRecord> {
         return Err(JsThrow);
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(has).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(has)?;
     let sym_keys = rt.interner.intern("keys");
     let keys = match rt.get_property_sym(obj, sym_keys) {
         Ok(k) => k,
@@ -710,10 +658,7 @@ fn get_keys_iterator(rt: &mut Runtime, rec: &SetRecord) -> JsResult<(JsValue, Js
         return Err(JsThrow);
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(iter).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(iter)?;
     let next_fn = rt.get_property_sym(iter, SYM_NEXT);
     rt.shadow.pop_to(saved);
     Ok((iter, next_fn?))
@@ -779,27 +724,19 @@ pub fn set_proto_union(rt: &mut Runtime, this_arg: JsValue, other: JsValue) -> J
     let this_ref = require_set_receiver(rt, this_arg, "union")?;
     let rec = get_set_record(rt, other)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(this_arg).is_none()
-        || rt.shadow.push(rec.set_obj).is_none()
-        || rt.shadow.push(rec.has).is_none()
-        || rt.shadow.push(rec.keys).is_none()
+    if rt
+        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
         let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let result_ref = clone_set(rt, this_ref);
         let result_val = JsValue::from_object(result_ref);
-        if rt.shadow.push(result_val).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(result_val)?;
         let mut count = 0usize;
         while let Some(v) = rt.iterator_step(iter, next_fn)? {
             if count >= MAX_ITER_ELEMS {
@@ -824,22 +761,17 @@ pub fn set_proto_intersection(
     let this_ref = require_set_receiver(rt, this_arg, "intersection")?;
     let rec = get_set_record(rt, other)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(this_arg).is_none()
-        || rt.shadow.push(rec.set_obj).is_none()
-        || rt.shadow.push(rec.has).is_none()
-        || rt.shadow.push(rec.keys).is_none()
+    if rt
+        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
         let result_ref = alloc_empty_set(rt);
         let result_val = JsValue::from_object(result_ref);
-        if rt.shadow.push(result_val).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(result_val)?;
         if (set_live_len(rt, this_ref) as f64) <= rec.size {
             let guard = SetIterGuard::enter(rt, this_ref);
             let mut idx = 0usize;
@@ -869,10 +801,7 @@ pub fn set_proto_intersection(
             loop_res?;
         } else {
             let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
-            if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push_all(&[iter, next_fn])?;
             let mut count = 0usize;
             while let Some(e) = rt.iterator_step(iter, next_fn)? {
                 if count >= MAX_ITER_ELEMS {
@@ -900,22 +829,17 @@ pub fn set_proto_difference(
     let this_ref = require_set_receiver(rt, this_arg, "difference")?;
     let rec = get_set_record(rt, other)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(this_arg).is_none()
-        || rt.shadow.push(rec.set_obj).is_none()
-        || rt.shadow.push(rec.has).is_none()
-        || rt.shadow.push(rec.keys).is_none()
+    if rt
+        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
         let result_ref = clone_set(rt, this_ref);
         let result_val = JsValue::from_object(result_ref);
-        if rt.shadow.push(result_val).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(result_val)?;
         if (set_live_len(rt, this_ref) as f64) <= rec.size {
             let guard = SetIterGuard::enter(rt, result_ref);
             let mut idx = 0usize;
@@ -945,10 +869,7 @@ pub fn set_proto_difference(
             loop_res?;
         } else {
             let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
-            if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push_all(&[iter, next_fn])?;
             let mut count = 0usize;
             while let Some(e) = rt.iterator_step(iter, next_fn)? {
                 if count >= MAX_ITER_ELEMS {
@@ -974,27 +895,19 @@ pub fn set_proto_symmetric_difference(
     let this_ref = require_set_receiver(rt, this_arg, "symmetricDifference")?;
     let rec = get_set_record(rt, other)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(this_arg).is_none()
-        || rt.shadow.push(rec.set_obj).is_none()
-        || rt.shadow.push(rec.has).is_none()
-        || rt.shadow.push(rec.keys).is_none()
+    if rt
+        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
         let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let result_ref = clone_set(rt, this_ref);
         let result_val = JsValue::from_object(result_ref);
-        if rt.shadow.push(result_val).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(result_val)?;
         let mut count = 0usize;
         while let Some(e) = rt.iterator_step(iter, next_fn)? {
             if count >= MAX_ITER_ELEMS {
@@ -1029,12 +942,8 @@ pub fn set_proto_is_subset_of(
         return Ok(JsValue::FALSE);
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(this_arg).is_none()
-        || rt.shadow.push(rec.set_obj).is_none()
-        || rt.shadow.push(rec.has).is_none()
-    {
+    if rt.root_push_all(&[this_arg, rec.set_obj, rec.has]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let guard = SetIterGuard::enter(rt, this_ref);
@@ -1078,20 +987,16 @@ pub fn set_proto_is_superset_of(
         return Ok(JsValue::FALSE);
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(this_arg).is_none()
-        || rt.shadow.push(rec.set_obj).is_none()
-        || rt.shadow.push(rec.keys).is_none()
+    if rt
+        .root_push_all(&[this_arg, rec.set_obj, rec.keys])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
         let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let mut count = 0usize;
         while let Some(e) = rt.iterator_step(iter, next_fn)? {
             if count >= MAX_ITER_ELEMS {
@@ -1119,13 +1024,11 @@ pub fn set_proto_is_disjoint_from(
     let this_ref = require_set_receiver(rt, this_arg, "isDisjointFrom")?;
     let rec = get_set_record(rt, other)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(this_arg).is_none()
-        || rt.shadow.push(rec.set_obj).is_none()
-        || rt.shadow.push(rec.has).is_none()
-        || rt.shadow.push(rec.keys).is_none()
+    if rt
+        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -1159,10 +1062,7 @@ pub fn set_proto_is_disjoint_from(
             out
         } else {
             let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
-            if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push_all(&[iter, next_fn])?;
             let mut count = 0usize;
             while let Some(e) = rt.iterator_step(iter, next_fn)? {
                 if count >= MAX_ITER_ELEMS {
@@ -1299,10 +1199,7 @@ fn get_iterator_flattenable(
         return Err(JsThrow);
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(iter).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(iter)?;
     let res = get_iterator_direct(rt, iter);
     rt.shadow.pop_to(saved);
     res
@@ -1328,16 +1225,10 @@ fn is_instance_of_iterator(rt: &mut Runtime, obj: JsValue) -> JsResult<bool> {
 /// ES2025 `Iterator.from(O)`.
 pub fn iterator_from(rt: &mut Runtime, arg: JsValue) -> JsResult<JsValue> {
     let saved = rt.shadow.sp();
-    if rt.shadow.push(arg).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(arg)?;
     let res = (|| -> JsResult<JsValue> {
         let (iter, next_fn) = get_iterator_flattenable(rt, arg, true)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         if is_instance_of_iterator(rt, iter)? {
             return Ok(iter);
         }
@@ -1433,9 +1324,8 @@ pub fn iterator_proto_map(
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "map")?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none() || rt.shadow.push(mapper).is_none() {
+    if rt.root_push_all(&[o, mapper]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -1464,9 +1354,8 @@ pub fn iterator_proto_filter(
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "filter")?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none() || rt.shadow.push(predicate).is_none() {
+    if rt.root_push_all(&[o, predicate]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -1498,9 +1387,8 @@ pub fn iterator_proto_take(
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "take")?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none() || rt.shadow.push(limit_arg).is_none() {
+    if rt.root_push_all(&[o, limit_arg]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -1549,9 +1437,8 @@ pub fn iterator_proto_drop(
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "drop")?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none() || rt.shadow.push(limit_arg).is_none() {
+    if rt.root_push_all(&[o, limit_arg]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -1597,9 +1484,8 @@ pub fn iterator_proto_flat_map(
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "flatMap")?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none() || rt.shadow.push(mapper).is_none() {
+    if rt.root_push_all(&[o, mapper]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -1652,16 +1538,11 @@ pub fn iterator_helper_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsV
         h.state = IteratorHelperState::Executing;
     }
 
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(this_arg).is_none()
-        || rt.shadow.push(u_iter).is_none()
-        || rt.shadow.push(u_next).is_none()
-    {
+    let mut rt = rt.shadow_scope();
+    if rt.root_push_all(&[this_arg, u_iter, u_next]).is_err() {
         if let ObjectKind::IteratorHelper(h) = &mut rt.heap.get_object_mut(r).kind {
             h.state = IteratorHelperState::Completed;
         }
-        rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
@@ -1842,7 +1723,7 @@ pub fn iterator_helper_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsV
                 };
                 let step_sp = rt.shadow.sp();
                 rt.root_push(mapped)?;
-                let flat_res = get_iterator_flattenable(rt, mapped, false);
+                let flat_res = get_iterator_flattenable(&mut rt, mapped, false);
                 rt.shadow.pop_to(step_sp);
                 match flat_res {
                     Ok((ii, in_)) => {
@@ -1868,7 +1749,6 @@ pub fn iterator_helper_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsV
         }
     })();
 
-    rt.shadow.pop_to(saved);
     match step_result {
         Ok(Some(v)) => {
             if let ObjectKind::IteratorHelper(h) = &mut rt.heap.get_object_mut(r).kind {
@@ -1954,22 +1834,13 @@ pub fn iterator_helper_return(rt: &mut Runtime, this_arg: JsValue) -> JsResult<J
 pub fn iterator_proto_to_array(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "toArray")?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(o)?;
     let res = (|| -> JsResult<JsValue> {
         let (iter, next_fn) = get_iterator_direct(rt, o)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let arr = rt.alloc_array(Vec::new());
         let arr_ref = arr.as_object_ref().unwrap();
-        if rt.shadow.push(arr).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(arr)?;
         let mut count = 0usize;
         while let Some(v) = rt.iterator_step(iter, next_fn)? {
             if count >= MAX_ITER_ELEMS {
@@ -1996,9 +1867,8 @@ pub fn iterator_proto_for_each(
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "forEach")?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none() || rt.shadow.push(procedure).is_none() {
+    if rt.root_push_all(&[o, procedure]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -2009,10 +1879,7 @@ pub fn iterator_proto_for_each(
             "Iterator.prototype.forEach callback is not callable",
         )?;
         let (iter, next_fn) = get_iterator_direct(rt, o)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let mut counter = 0u64;
         while let Some(v) = rt.iterator_step(iter, next_fn)? {
             if rt
@@ -2044,12 +1911,8 @@ pub fn iterator_proto_reduce(
     let has_init = args.len() >= 2;
     let init_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none()
-        || rt.shadow.push(reducer).is_none()
-        || rt.shadow.push(init_val).is_none()
-    {
+    if rt.root_push_all(&[o, reducer, init_val]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -2060,10 +1923,7 @@ pub fn iterator_proto_reduce(
             "Iterator.prototype.reduce callback is not callable",
         )?;
         let (iter, next_fn) = get_iterator_direct(rt, o)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let (mut acc, mut counter) = if has_init {
             (init_val, 0u64)
         } else {
@@ -2074,17 +1934,15 @@ pub fn iterator_proto_reduce(
             (first, 1u64)
         };
         let acc_slot = rt.shadow.sp();
-        if rt.shadow.push(acc).is_none() {
+        if rt.root_push(acc).is_err() {
             let _ = rt.iterator_close(iter, true);
-            rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         while let Some(v) = rt.iterator_step(iter, next_fn)? {
             let step_sp = rt.shadow.sp();
-            if rt.shadow.push(v).is_none() {
-                rt.shadow.pop_to(step_sp);
+            if rt.root_push(v).is_err() {
                 let _ = rt.iterator_close(iter, true);
-                rt.throw_range_error("Maximum call stack size exceeded");
+                rt.shadow.pop_to(step_sp);
                 return Err(JsThrow);
             }
             let next_acc = rt.call_value(
@@ -2130,9 +1988,8 @@ pub fn iterator_proto_predicate(
     };
     let o = require_object_this(rt, this_arg, label)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(o).is_none() || rt.shadow.push(predicate).is_none() {
+    if rt.root_push_all(&[o, predicate]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let res = (|| -> JsResult<JsValue> {
@@ -2143,10 +2000,7 @@ pub fn iterator_proto_predicate(
             &format!("Iterator.prototype.{label} predicate is not callable"),
         )?;
         let (iter, next_fn) = get_iterator_direct(rt, o)?;
-        if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[iter, next_fn])?;
         let mut counter = 0u64;
         while let Some(v) = rt.iterator_step(iter, next_fn)? {
             let step_sp = rt.shadow.sp();

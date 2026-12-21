@@ -346,10 +346,7 @@ pub fn get_or_build_namespace(rt: &mut Runtime, spec: &str) -> JsResult<GcRef> {
 
     let ns_ref = rt.alloc_object_with_proto(None);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(JsValue::from_object(ns_ref)).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(JsValue::from_object(ns_ref))?;
     let build_res = (|| -> JsResult<()> {
         for (name, target) in entries {
             let sym = rt.interner.intern(&name);
@@ -672,15 +669,11 @@ fn link_new_modules_inner(
         // Root `env` and `meta_ref` across GC-triggering allocations until inserted into
         // `rt.module_records`.
         let saved = rt.shadow.sp();
-        if rt.shadow.push(JsValue::from_object(env)).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(JsValue::from_object(env))?;
         // Allocate `import.meta` (`{ url, filename, dirname }` in Node mode).
         let meta_ref = rt.alloc_object_with_proto(None);
-        if rt.shadow.push(JsValue::from_object(meta_ref)).is_none() {
+        if rt.root_push(JsValue::from_object(meta_ref)).is_err() {
             rt.shadow.pop_to(saved);
-            rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let url_sym = rt.interner.intern("url");
@@ -965,10 +958,7 @@ pub fn dynamic_import(
     let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let promise_val = JsValue::from_object(promise_ref);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(promise_val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(promise_val)?;
     match evaluate_module_entry(rt, &resolved) {
         Ok(ns_ref) => {
             rt.fulfill_promise(promise_ref, JsValue::from_object(ns_ref));

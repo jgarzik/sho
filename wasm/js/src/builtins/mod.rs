@@ -2091,10 +2091,7 @@ pub fn call_native(
 #[inline]
 pub(super) fn root_value(rt: &mut Runtime, val: JsValue) -> JsResult<usize> {
     let saved_sp = rt.shadow.sp();
-    if rt.shadow.push(val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(val)?;
     Ok(saved_sp)
 }
 
@@ -2121,7 +2118,7 @@ pub(super) fn extract_array_elems(rt: &Runtime, val: JsValue) -> Vec<JsValue> {
 pub fn install_test262_host(rt: &mut Runtime) {
     let host_obj = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
     let saved = rt.shadow.sp();
-    if rt.shadow.push(JsValue::from_object(host_obj)).is_none() {
+    if rt.try_root_push(JsValue::from_object(host_obj)).is_none() {
         return;
     }
 

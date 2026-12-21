@@ -185,9 +185,9 @@ impl Runtime {
         }
         let saved_sp = self.shadow.sp();
         let saved_exc = self.pending_exception;
-        if self.shadow.push(JsValue::from_object(promise)).is_none()
-            || self.shadow.push(resolution).is_none()
-            || self.shadow.push(saved_exc).is_none()
+        if self.try_root_push(JsValue::from_object(promise)).is_none()
+            || self.try_root_push(resolution).is_none()
+            || self.try_root_push(saved_exc).is_none()
         {
             self.shadow.pop_to(saved_sp);
             let err = self.alloc_error(
@@ -239,10 +239,7 @@ impl Runtime {
             return Err(JsThrow);
         }
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(ctor).is_none() {
-            self.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        self.root_push(ctor)?;
         let species = self.get_property_sym(ctor, SYM_WK_SPECIES);
         self.shadow.pop_to(saved_sp);
         let species = species?;
@@ -272,15 +269,11 @@ impl Runtime {
             return Ok((JsValue::from_object(p), resolve, reject));
         }
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(ctor).is_none() {
-            self.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        self.root_push(ctor)?;
         let cap_arr = self.alloc_array(vec![JsValue::UNDEFINED, JsValue::UNDEFINED]);
         let cap_ref = cap_arr.as_object_ref().unwrap();
-        if self.shadow.push(cap_arr).is_none() {
+        if self.root_push(cap_arr).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let exec_fn = self.heap.alloc_object(JsObject::new_function(
@@ -288,9 +281,8 @@ impl Runtime {
             JsFunction::PromiseCapabilityExecutor { cap_arr: cap_ref },
         ));
         let exec_val = JsValue::from_object(exec_fn);
-        if self.shadow.push(exec_val).is_none() {
+        if self.root_push(exec_val).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let promise = match self.construct_value(ctor, &[exec_val]) {
@@ -322,9 +314,8 @@ impl Runtime {
             return Err(JsThrow);
         }
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(ctor).is_none() || self.shadow.push(x).is_none() {
+        if self.root_push_all(&[ctor, x]).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         if let Some(x_ref) = x.as_object_ref()
@@ -349,9 +340,8 @@ impl Runtime {
                 return Err(JsThrow);
             }
         };
-        if self.shadow.push(promise).is_none() || self.shadow.push(resolve).is_none() {
+        if self.root_push_all(&[promise, resolve]).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let res = self.call_value(resolve, JsValue::UNDEFINED, &[x]);
@@ -455,7 +445,7 @@ impl Runtime {
                 executed += 1;
                 let saved_sp = self.shadow.sp();
                 let saved_exc = self.pending_exception;
-                if self.shadow.push(saved_exc).is_none() {
+                if self.try_root_push(saved_exc).is_none() {
                     self.shadow.pop_to(saved_sp);
                     break;
                 }
@@ -466,16 +456,17 @@ impl Runtime {
                         thenable,
                         then_fn,
                     } => {
-                        if self.shadow.push(JsValue::from_object(promise)).is_none()
-                            || self.shadow.push(thenable).is_none()
-                            || self.shadow.push(then_fn).is_none()
+                        if self.try_root_push(JsValue::from_object(promise)).is_none()
+                            || self.try_root_push(thenable).is_none()
+                            || self.try_root_push(then_fn).is_none()
                         {
                             self.shadow.pop_to(saved_sp);
                             self.pending_exception = saved_exc;
                             break;
                         }
                         let (res_fn, rej_fn) = self.create_resolving_functions(promise);
-                        if self.shadow.push(res_fn).is_none() || self.shadow.push(rej_fn).is_none()
+                        if self.try_root_push(res_fn).is_none()
+                            || self.try_root_push(rej_fn).is_none()
                         {
                             self.shadow.pop_to(saved_sp);
                             self.pending_exception = saved_exc;
@@ -496,15 +487,15 @@ impl Runtime {
                         }
                     }
                     Microtask::Reaction { reaction, argument } => {
-                        let root_ok = self.shadow.push(argument).is_some()
-                            && self.shadow.push(reaction.handler).is_some()
+                        let root_ok = self.try_root_push(argument).is_some()
+                            && self.try_root_push(reaction.handler).is_some()
                             && match reaction.target {
                                 PromiseTarget::Direct(child) => {
-                                    self.shadow.push(JsValue::from_object(child)).is_some()
+                                    self.try_root_push(JsValue::from_object(child)).is_some()
                                 }
                                 PromiseTarget::Capability { resolve, reject } => {
-                                    self.shadow.push(resolve).is_some()
-                                        && self.shadow.push(reject).is_some()
+                                    self.try_root_push(resolve).is_some()
+                                        && self.try_root_push(reject).is_some()
                                 }
                             };
                         if !root_ok {
@@ -554,7 +545,7 @@ impl Runtime {
                         }
                     }
                     Microtask::Callback(cb) => {
-                        if self.shadow.push(cb).is_none() {
+                        if self.try_root_push(cb).is_none() {
                             self.shadow.pop_to(saved_sp);
                             self.pending_exception = saved_exc;
                             break;
@@ -576,7 +567,7 @@ impl Runtime {
                         self.pending_exception = JsValue::UNDEFINED;
                     }
                     Microtask::FinalizationCleanup(fr_ref) => {
-                        if self.shadow.push(JsValue::from_object(fr_ref)).is_none() {
+                        if self.try_root_push(JsValue::from_object(fr_ref)).is_none() {
                             self.shadow.pop_to(saved_sp);
                             self.pending_exception = saved_exc;
                             break;
@@ -599,8 +590,8 @@ impl Runtime {
                                 break;
                             };
                             let cell_sp = self.shadow.sp();
-                            if self.shadow.push(cb).is_none()
-                                || self.shadow.push(held_val).is_none()
+                            if self.try_root_push(cb).is_none()
+                                || self.try_root_push(held_val).is_none()
                             {
                                 self.shadow.pop_to(cell_sp);
                                 break;
@@ -611,7 +602,7 @@ impl Runtime {
                                 let exc = self.pending_exception;
                                 self.pending_exception = JsValue::UNDEFINED;
                                 let exc_sp = self.shadow.sp();
-                                let msg = if self.shadow.push(exc).is_some() {
+                                let msg = if self.try_root_push(exc).is_some() {
                                     self.to_string_rust(exc).unwrap_or_else(|_| {
                                         "Uncaught FinalizationRegistry error".to_owned()
                                     })
@@ -651,7 +642,7 @@ impl Runtime {
             {
                 let saved_exc = self.pending_exception;
                 let saved_sp = self.shadow.sp();
-                let pushed = self.shadow.push(saved_exc).is_some();
+                let pushed = self.try_root_push(saved_exc).is_some();
                 self.pending_exception = JsValue::UNDEFINED;
                 if crate::node::drain_next_ticks(self).is_err() {
                     if !self.is_exiting() {
@@ -691,7 +682,7 @@ impl Runtime {
             executed += 1;
             let saved_sp = self.shadow.sp();
             let saved_exc = self.pending_exception;
-            if self.shadow.push(saved_exc).is_none() {
+            if self.try_root_push(saved_exc).is_none() {
                 self.shadow.pop_to(saved_sp);
                 break;
             }
@@ -700,7 +691,7 @@ impl Runtime {
                 let exc = self.pending_exception;
                 self.pending_exception = JsValue::UNDEFINED;
                 let exc_sp = self.shadow.sp();
-                let msg = if self.shadow.push(exc).is_some() {
+                let msg = if self.try_root_push(exc).is_some() {
                     self.to_string_rust(exc)
                         .unwrap_or_else(|_| "Uncaught host checkpoint error".to_owned())
                 } else {
@@ -771,11 +762,11 @@ impl Runtime {
             }
             let saved_sp = self.shadow.sp();
             let saved_exc = self.pending_exception;
-            let mut root_ok =
-                self.shadow.push(saved_exc).is_some() && self.shadow.push(entry.callback).is_some();
+            let mut root_ok = self.try_root_push(saved_exc).is_some()
+                && self.try_root_push(entry.callback).is_some();
             if root_ok {
                 for &a in &entry.args {
-                    if self.shadow.push(a).is_none() {
+                    if self.try_root_push(a).is_none() {
                         root_ok = false;
                         break;
                     }

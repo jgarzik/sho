@@ -72,9 +72,8 @@ pub(super) fn call_array_native(
                         return Err(JsThrow);
                     }
                 };
-                if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+                if rt.root_push_all(&[iter, next_fn]).is_err() {
                     rt.shadow.pop_to(saved_sp);
-                    rt.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
                 let mut k = 0usize;
@@ -237,10 +236,7 @@ pub(super) fn call_array_native(
                 let new_len = len - 1;
                 let idx_v = JsValue::from_number(new_len as f64);
                 let elem = rt.get_property_val(obj, idx_v)?;
-                if rt.shadow.push(elem).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(elem)?;
                 rt.delete_property_val(obj, idx_v, true)?;
                 rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(new_len as f64), true)?;
                 Ok(elem)
@@ -285,10 +281,7 @@ pub(super) fn call_array_native(
                     return Ok(JsValue::UNDEFINED);
                 }
                 let first = array_like_get_index(rt, obj, 0)?;
-                if rt.shadow.push(first).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(first)?;
                 for k in 1..len {
                     if array_like_has_index(rt, obj, k)? {
                         let v = array_like_get_index(rt, obj, k)?;
@@ -384,10 +377,7 @@ pub(super) fn call_array_native(
                 }
                 let out_val = rt.alloc_array(Vec::with_capacity(b.saturating_sub(a)));
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 for k in a..b {
                     if array_like_has_index(rt, obj, k)? {
                         let v = array_like_get_index(rt, obj, k)?;
@@ -455,10 +445,7 @@ pub(super) fn call_array_native(
                 }
                 let out_val = rt.alloc_array(Vec::with_capacity(del_count));
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 for k in 0..del_count {
                     let from = start + k;
                     if array_like_has_index(rt, obj, from)? {
@@ -509,10 +496,7 @@ pub(super) fn call_array_native(
             let res = (|| -> JsResult<JsValue> {
                 let out_val = rt.alloc_array(Vec::new());
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 let mut items = Vec::with_capacity(1 + args.len());
                 items.push(obj);
                 items.extend_from_slice(args);
@@ -753,14 +737,8 @@ pub(super) fn call_array_native(
             let res = (|| -> JsResult<JsValue> {
                 let len = length_of_array_like(rt, obj)?;
                 let middle = len / 2;
-                let Some(lower_slot) = rt.shadow.push(JsValue::UNDEFINED) else {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                };
-                let Some(upper_slot) = rt.shadow.push(JsValue::UNDEFINED) else {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                };
+                let lower_slot = rt.root_push(JsValue::UNDEFINED)?;
+                let upper_slot = rt.root_push(JsValue::UNDEFINED)?;
                 for lower in 0..middle {
                     let upper = len - lower - 1;
                     let lower_exists = array_like_has_index(rt, obj, lower)?;
@@ -820,10 +798,7 @@ pub(super) fn call_array_native(
                 let len = length_of_array_like(rt, obj)?;
                 let snap_val = rt.alloc_array(Vec::new());
                 let snap_ref = snap_val.as_object_ref().unwrap();
-                if rt.shadow.push(snap_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(snap_val)?;
                 for i in 0..len {
                     if array_like_has_index(rt, obj, i)? {
                         let v = array_like_get_index(rt, obj, i)?;
@@ -871,10 +846,7 @@ pub(super) fn call_array_native(
                 let initial_charged = cap.saturating_mul(4);
                 rt.heap.charge_bytes(initial_charged);
                 let out_val = JsValue::from_object(out_ref);
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 let handled = if let Some(arr_ref) = obj.as_object_ref() {
                     rt.try_dense_array_compiled_loop(arr_ref, len, cb, cb_this, |rt, i, _, v| {
                         array_map_write(rt, out_ref, i, v);
@@ -925,10 +897,7 @@ pub(super) fn call_array_native(
                 let len = length_of_array_like(rt, obj)?;
                 let out_val = rt.alloc_array(Vec::new());
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 let cb_this = arg(1);
                 let handled = if let Some(arr_ref) = obj.as_object_ref() {
                     rt.try_dense_array_compiled_loop(
@@ -997,10 +966,7 @@ pub(super) fn call_array_native(
                         }
                     }
                 };
-                let Some(acc_slot) = rt.shadow.push(acc) else {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                };
+                let acc_slot = rt.root_push(acc)?;
                 while k < len {
                     if array_like_has_index(rt, obj, k)? {
                         let item = array_like_get_index(rt, obj, k)?;
@@ -1050,10 +1016,7 @@ pub(super) fn call_array_native(
                         }
                     }
                 };
-                let Some(acc_slot) = rt.shadow.push(acc) else {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                };
+                let acc_slot = rt.root_push(acc)?;
                 while k >= 0 {
                     let ku = k as usize;
                     if array_like_has_index(rt, obj, ku)? {
@@ -1264,10 +1227,7 @@ pub(super) fn call_array_native(
                 };
                 let out_val = rt.alloc_array(Vec::new());
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 flatten_into_array(rt, out_ref, obj, len, depth, None)?;
                 Ok(out_val)
             })();
@@ -1286,10 +1246,7 @@ pub(super) fn call_array_native(
                 let len = length_of_array_like(rt, obj)?;
                 let out_val = rt.alloc_array(Vec::new());
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 flatten_into_array(rt, out_ref, obj, len, 1, Some((cb, arg(1))))?;
                 Ok(out_val)
             })();
@@ -1421,10 +1378,7 @@ pub(super) fn call_array_native(
                 let len = length_of_array_like(rt, obj)?;
                 let out_val = rt.alloc_array(Vec::with_capacity(len));
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 for k in (0..len).rev() {
                     let v = array_like_get_index(rt, obj, k)?;
                     push_array_elem(rt, out_ref, v);
@@ -1446,10 +1400,7 @@ pub(super) fn call_array_native(
                 let len = length_of_array_like(rt, obj)?;
                 let out_val = rt.alloc_array(Vec::with_capacity(len));
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 for k in 0..len {
                     let v = array_like_get_index(rt, obj, k)?;
                     push_array_elem(rt, out_ref, v);
@@ -1490,10 +1441,7 @@ pub(super) fn call_array_native(
                 }
                 let out_val = rt.alloc_array(Vec::with_capacity(new_len));
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 for k in 0..start {
                     let v = array_like_get_index(rt, obj, k)?;
                     push_array_elem(rt, out_ref, v);
@@ -1525,10 +1473,7 @@ pub(super) fn call_array_native(
                 let val = arg(1);
                 let out_val = rt.alloc_array(Vec::with_capacity(len));
                 let out_ref = out_val.as_object_ref().unwrap();
-                if rt.shadow.push(out_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(out_val)?;
                 for k in 0..len {
                     let v = if k == target_idx {
                         val
@@ -1795,10 +1740,7 @@ fn array_like_set_length(rt: &mut Runtime, obj: JsValue, len: usize) -> JsResult
 fn sort_values_stable(rt: &mut Runtime, snap_ref: GcRef, cmp_fn: JsValue) -> JsResult<()> {
     let len = array_len(rt, snap_ref);
     let saved_sp = rt.shadow.sp();
-    let Some(key_slot) = rt.shadow.push(JsValue::UNDEFINED) else {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    };
+    let key_slot = rt.root_push(JsValue::UNDEFINED)?;
     let res = (|| -> JsResult<()> {
         for i in 1..len {
             let key = array_get(rt, snap_ref, i);
@@ -1929,10 +1871,7 @@ pub(crate) fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(usize, JsV
     let saved_sp = rt.shadow.sp();
     let arr_val = rt.alloc_array(Vec::new());
     let arr_ref = arr_val.as_object_ref().unwrap();
-    if rt.shadow.push(arr_val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(arr_val)?;
     Ok((saved_sp, arr_val, arr_ref))
 }
 
@@ -2075,10 +2014,7 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
         return rt.alloc_iter_result(elem, false);
     }
     let saved_sp = rt.shadow.sp();
-    if rt.shadow.push(elem).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(elem)?;
     let pair = rt.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
     let res = rt.alloc_iter_result(pair, false);
     rt.shadow.pop_to(saved_sp);

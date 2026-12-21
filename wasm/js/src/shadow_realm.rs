@@ -365,7 +365,7 @@ pub fn shadow_realm_evaluate(
         let out = match res {
             Ok(v) => {
                 // Root `v` across `child.drain_microtasks()` so GC during microtasks cannot sweep it.
-                if child.shadow.push(v).is_none() {
+                if child.try_root_push(v).is_none() {
                     child.throw_range_error("Maximum call stack size exceeded");
                     let exc = child.pending_exception;
                     child.pending_exception = JsValue::UNDEFINED;
@@ -475,7 +475,7 @@ pub fn shadow_realm_import_value(
         })();
         let res = match res {
             Ok(v) => {
-                if child.shadow.push(v).is_none() {
+                if child.try_root_push(v).is_none() {
                     Err("Maximum call stack size exceeded".to_owned())
                 } else {
                     child.drain_microtasks();
@@ -555,7 +555,7 @@ pub fn call_wrapped_child_fn(
                 return Err(JsThrow);
             }
         };
-        if child.shadow.push(wa).is_none() {
+        if child.try_root_push(wa).is_none() {
             child.shadow.pop_to(saved_sp);
             restore_child_realm(parent_rt, realm_id, borrowed_child);
             parent_rt.throw_range_error("Maximum call stack size exceeded");
@@ -584,7 +584,7 @@ pub fn call_wrapped_child_fn(
         child.shadow.pop_to(saved_sp);
         let res = match res {
             Ok(v) => {
-                if child.shadow.push(v).is_none() {
+                if child.try_root_push(v).is_none() {
                     Err("Maximum call stack size exceeded".to_owned())
                 } else {
                     child.drain_microtasks();

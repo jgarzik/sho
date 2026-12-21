@@ -4217,9 +4217,8 @@ fn collect_string_iterable(rt: &mut Runtime, iterable: JsValue) -> JsResult<Vec<
     }
     let (iter, next_fn) = rt.get_iterator(iterable)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+    if rt.root_push_all(&[iter, next_fn]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let mut out = Vec::new();

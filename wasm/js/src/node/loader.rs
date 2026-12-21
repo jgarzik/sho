@@ -913,11 +913,10 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
             return Err(JsThrow);
         }
         let arg = rt.alloc_string(bare.to_owned());
-        let saved = rt.shadow.sp();
-        let _ = rt.shadow.push(arg);
-        let res = rt.call_value(loader_fn, JsValue::UNDEFINED, &[arg]);
-        rt.shadow.pop_to(saved);
-        let exports_val = res?;
+        let exports_val = rt.with_shadow_scope(|rt| {
+            rt.root_push(arg)?;
+            rt.call_value(loader_fn, JsValue::UNDEFINED, &[arg])
+        })?;
         synthesize_evaluated_module_record(rt, spec, exports_val, true)?;
         return Ok(true);
     }
@@ -949,9 +948,8 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
             }
         };
         let wasm_bytes_val = crate::node::bindings::alloc_uint8_array(rt, bytes)?;
-        let saved = rt.shadow.sp();
-        let _ = rt.shadow.push(wasm_bytes_val);
-        let wasm_exports_res = (|| -> JsResult<JsValue> {
+        let wasm_exports = rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+            rt.root_push(wasm_bytes_val)?;
             let sym_wa = rt.interner.intern("WebAssembly");
             let global_val = JsValue::from_object(rt.global_obj);
             let wa_obj = rt.get_property_sym(global_val, sym_wa)?;
@@ -960,14 +958,12 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
             let mod_ctor = rt.get_property_sym(wa_obj, sym_mod)?;
             let inst_ctor = rt.get_property_sym(wa_obj, sym_inst)?;
             let wasm_mod = rt.construct_value(mod_ctor, &[wasm_bytes_val])?;
-            let _ = rt.shadow.push(wasm_mod);
+            rt.root_push(wasm_mod)?;
             let wasm_inst = rt.construct_value(inst_ctor, &[wasm_mod])?;
-            let _ = rt.shadow.push(wasm_inst);
+            rt.root_push(wasm_inst)?;
             let sym_exports = rt.interner.intern("exports");
             rt.get_property_sym(wasm_inst, sym_exports)
-        })();
-        rt.shadow.pop_to(saved);
-        let wasm_exports = wasm_exports_res?;
+        })?;
         synthesize_evaluated_module_record(rt, spec, wasm_exports, true)?;
         return Ok(true);
     }
@@ -984,11 +980,10 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
             .unwrap_or(JsValue::UNDEFINED);
         if rt.is_callable(req_fn) {
             let arg = rt.alloc_string(spec.to_owned());
-            let saved = rt.shadow.sp();
-            let _ = rt.shadow.push(arg);
-            let res = rt.call_value(req_fn, JsValue::UNDEFINED, &[arg]);
-            rt.shadow.pop_to(saved);
-            let exports_val = res?;
+            let exports_val = rt.with_shadow_scope(|rt| {
+                rt.root_push(arg)?;
+                rt.call_value(req_fn, JsValue::UNDEFINED, &[arg])
+            })?;
             synthesize_evaluated_module_record(rt, spec, exports_val, true)?;
             return Ok(true);
         }

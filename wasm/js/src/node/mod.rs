@@ -2063,10 +2063,10 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
         };
         count += 1;
         let saved_sp = rt.shadow.sp();
-        let mut ok = rt.shadow.push(cb).is_some();
+        let mut ok = rt.try_root_push(cb).is_some();
         if ok {
             for &a in &args {
-                if rt.shadow.push(a).is_none() {
+                if rt.try_root_push(a).is_none() {
                     ok = false;
                     break;
                 }
@@ -2093,10 +2093,10 @@ fn invoke_node_bool_hook(rt: &mut Runtime, name: &str, args: &[JsValue]) -> JsRe
         return Ok(false);
     };
     let saved_sp = rt.shadow.sp();
-    let mut ok = rt.shadow.push(fn_val).is_some();
+    let mut ok = rt.try_root_push(fn_val).is_some();
     if ok {
         for &a in args {
-            if rt.shadow.push(a).is_none() {
+            if rt.try_root_push(a).is_none() {
                 ok = false;
                 break;
             }
@@ -2135,7 +2135,7 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
         }
         if let Some(err) = rt.node.as_mut().and_then(|n| n.uncaught_error.take()) {
             let saved_sp = rt.shadow.sp();
-            let _ = rt.shadow.push(err);
+            let _ = rt.try_root_push(err);
             let handled = invoke_node_bool_hook(rt, "emitUncaughtException", &[err]);
             rt.shadow.pop_to(saved_sp);
             if rt.is_exiting() {
@@ -2166,8 +2166,8 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
             if let Some(reason) = reason_opt {
                 let prom_val = JsValue::from_object(prom_ref);
                 let saved_sp = rt.shadow.sp();
-                let _ = rt.shadow.push(reason);
-                let _ = rt.shadow.push(prom_val);
+                let _ = rt.try_root_push(reason);
+                let _ = rt.try_root_push(prom_val);
                 let handled =
                     invoke_node_bool_hook(rt, "emitUnhandledRejection", &[reason, prom_val]);
                 rt.shadow.pop_to(saved_sp);
@@ -2304,10 +2304,10 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     break;
                 };
                 let saved_sp = rt.shadow.sp();
-                let mut ok = rt.shadow.push(imm.callback).is_some();
+                let mut ok = rt.try_root_push(imm.callback).is_some();
                 if ok {
                     for &a in &imm.args {
-                        if rt.shadow.push(a).is_none() {
+                        if rt.try_root_push(a).is_none() {
                             ok = false;
                             break;
                         }
@@ -2573,10 +2573,10 @@ fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
     let saved_sp = rt.shadow.sp();
     let saved_exc = rt.pending_exception;
     let mut root_ok =
-        rt.shadow.push(saved_exc).is_some() && rt.shadow.push(entry.callback).is_some();
+        rt.try_root_push(saved_exc).is_some() && rt.try_root_push(entry.callback).is_some();
     if root_ok {
         for &a in &entry.args {
-            if rt.shadow.push(a).is_none() {
+            if rt.try_root_push(a).is_none() {
                 root_ok = false;
                 break;
             }

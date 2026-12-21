@@ -1093,9 +1093,9 @@ pub extern "C" fn js_rt_promise_then_fast(
         // which may invoke user `Symbol.species` / subclass constructors and GC.
         let saved_sp = rt.shadow.sp();
         let p_val = JsValue::from_object(p_ref);
-        if rt.shadow.push(p_val).is_none()
-            || rt.shadow.push(on_ful).is_none()
-            || rt.shadow.push(on_rej).is_none()
+        if rt.try_root_push(p_val).is_none()
+            || rt.try_root_push(on_ful).is_none()
+            || rt.try_root_push(on_rej).is_none()
         {
             rt.shadow.pop_to(saved_sp);
             rt.throw_range_error("Maximum call stack size exceeded");
@@ -1273,9 +1273,8 @@ fn append_iterable_into_rooted_array(
 ) -> JsResult<()> {
     let saved_sp = rt.shadow.sp();
     let (iter, next_fn) = rt.get_iterator(iter_val)?;
-    if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+    if rt.root_push_all(&[iter, next_fn]).is_err() {
         rt.shadow.pop_to(saved_sp);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let mut count = 0usize;
@@ -2016,7 +2015,7 @@ pub extern "C" fn js_rt_get_super_prop(
             return 1;
         };
         let saved_sp = rt.shadow.sp();
-        if rt.shadow.push(sup_proto).is_none() {
+        if rt.try_root_push(sup_proto).is_none() {
             rt.throw_range_error("Maximum call stack size exceeded");
             return 1;
         }
@@ -2571,10 +2570,7 @@ pub extern "C" fn js_rt_gen_delegate_step(
                     rt.throw_type_error("Iterator result is not an object");
                     return Err(JsThrow);
                 }
-                if rt.shadow.push(res).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(res)?;
                 let done_v = rt.get_property_sym(res, SYM_DONE)?;
                 if rt.to_boolean(done_v) {
                     let val = rt.get_property_sym(res, SYM_VALUE)?;
@@ -2594,10 +2590,7 @@ pub extern "C" fn js_rt_gen_delegate_step(
                         rt.throw_type_error("Iterator result is not an object");
                         return Err(JsThrow);
                     }
-                    if rt.shadow.push(res).is_none() {
-                        rt.throw_range_error("Maximum call stack size exceeded");
-                        return Err(JsThrow);
-                    }
+                    rt.root_push(res)?;
                     let done_v = rt.get_property_sym(res, SYM_DONE)?;
                     if rt.to_boolean(done_v) {
                         let val = rt.get_property_sym(res, SYM_VALUE)?;
@@ -2622,10 +2615,7 @@ pub extern "C" fn js_rt_gen_delegate_step(
                 rt.throw_type_error("Iterator result is not an object");
                 return Err(JsThrow);
             }
-            if rt.shadow.push(res).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(res)?;
             let done_v = rt.get_property_sym(res, SYM_DONE)?;
             if rt.to_boolean(done_v) {
                 let val = rt.get_property_sym(res, SYM_VALUE)?;
@@ -3529,7 +3519,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                         let exc = rt.pending_exception;
                         rt.pending_exception = JsValue::UNDEFINED;
                         let saved_sp = rt.shadow.sp();
-                        let pushed = rt.shadow.push(exc).is_some();
+                        let pushed = rt.try_root_push(exc).is_some();
                         let _ = rt.run_event_loop();
                         rt.pending_exception = JsValue::UNDEFINED;
                         let s = format!("Error: {}", rt.format_display(exc));
@@ -3561,7 +3551,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
         let reply = match eval_res {
             Ok(val) => {
                 let saved_sp = rt.shadow.sp();
-                let pushed = rt.shadow.push(val).is_some();
+                let pushed = rt.try_root_push(val).is_some();
                 let s = match rt.run_event_loop() {
                     Ok(()) => {
                         let formatted = rt.format_display(val);
@@ -3605,7 +3595,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                     let exc = rt.pending_exception;
                     rt.pending_exception = JsValue::UNDEFINED;
                     let saved_sp = rt.shadow.sp();
-                    let pushed = rt.shadow.push(exc).is_some();
+                    let pushed = rt.try_root_push(exc).is_some();
                     let _ = rt.run_event_loop();
                     rt.pending_exception = JsValue::UNDEFINED;
                     let s = format!("Error: {}", rt.format_display(exc));

@@ -103,10 +103,7 @@ pub(super) fn call_object_native(
                 let res = (|| -> JsResult<()> {
                     for k in keys {
                         let desc = rt.get_property_sym(props_val, k)?;
-                        if rt.shadow.push(desc).is_none() {
-                            rt.throw_range_error("Maximum call stack size exceeded");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(desc)?;
                         pairs.push((k, desc));
                     }
                     for (k, desc) in pairs {
@@ -264,9 +261,8 @@ pub(super) fn call_object_native(
                     }
                 };
                 let p_sp = rt.shadow.sp();
-                if rt.shadow.push(prop_val).is_none() {
+                if rt.root_push(prop_val).is_err() {
                     rt.shadow.pop_to(saved_sp);
-                    rt.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
                 let key_val = rt.alloc_string(k);
@@ -523,10 +519,7 @@ pub(super) fn call_object_native(
                 return Ok(rt.alloc_string("[object Null]".to_owned()));
             }
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(this_arg).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(this_arg)?;
             let custom_tag = match rt.get_property_sym(this_arg, SYM_WK_TO_STRING_TAG) {
                 Ok(v) => v,
                 Err(JsThrow) => {
@@ -681,10 +674,7 @@ pub(super) fn call_object_native(
                 let sym = rt.to_property_key(arg(0))?;
                 let desc = rt.alloc_ordinary_object();
                 let desc_ref = desc.as_object_ref().unwrap();
-                if rt.shadow.push(desc).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(desc)?;
                 let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
                 let sym_enum = rt.interner.intern("enumerable");
                 let sym_conf = rt.interner.intern("configurable");
@@ -718,10 +708,7 @@ pub(super) fn call_object_native(
                 let sym = rt.to_property_key(arg(0))?;
                 let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
                 let cur_slot = rt.shadow.sp();
-                if rt.shadow.push(obj).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(obj)?;
                 let mut cur = obj.as_object_ref();
                 let mut hops = 0usize;
                 while let Some(r) = cur {

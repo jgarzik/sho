@@ -1097,7 +1097,7 @@ fn sync_single_memory_from_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()
             Some(d) => d,
             None => {
                 let saved = rt.shadow.sp();
-                if rt.shadow.push(JsValue::from_object(mem_ref)).is_some() {
+                if rt.try_root_push(JsValue::from_object(mem_ref)).is_some() {
                     rt.gc_collect();
                     rt.shadow.pop_to(saved);
                 }
@@ -1286,14 +1286,14 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
     }
 
     let saved = rt.shadow.sp();
-    if rt.shadow.push(cb_fn).is_none() {
+    if rt.try_root_push(cb_fn).is_none() {
         rt.wasm_externref_pins.truncate(arg_pins_base);
         return -1;
     }
     let mut js_args = Vec::with_capacity(argc);
     for hv in raw_args {
         let jv = unmarshal_wasm_val(rt, hv);
-        if rt.shadow.push(jv).is_none() {
+        if rt.try_root_push(jv).is_none() {
             rt.wasm_externref_pins.truncate(arg_pins_base);
             rt.shadow.pop_to(saved);
             return -1;
@@ -1315,7 +1315,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
             return -1;
         }
     };
-    if rt.shadow.push(ret_val).is_none() {
+    if rt.try_root_push(ret_val).is_none() {
         sync_all_wasm_memories_to_host(rt);
         rt.shadow.pop_to(saved);
         return -1;
@@ -1336,7 +1336,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
                     return -1;
                 }
             };
-            if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+            if rt.try_root_push(iter).is_none() || rt.try_root_push(next_fn).is_none() {
                 sync_all_wasm_memories_to_host(rt);
                 rt.throw_range_error("Maximum call stack size exceeded");
                 rt.wasm_import_threw = true;
@@ -1350,7 +1350,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
                 match rt.iterator_step(iter, next_fn) {
                     Ok(Some(item)) => {
                         let item_sp = rt.shadow.sp();
-                        if rt.shadow.push(item).is_none() {
+                        if rt.try_root_push(item).is_none() {
                             rt.throw_range_error("Maximum call stack size exceeded");
                             let _ = rt.iterator_close(iter, true);
                             res = Err(JsThrow);
@@ -1430,11 +1430,11 @@ fn instantiate_wasm_module_obj(
     }
 
     let saved = rt.shadow.sp();
-    if rt.shadow.push(JsValue::from_object(mod_ref)).is_none()
-        || rt.shadow.push(import_obj).is_none()
+    if rt
+        .root_push_all(&[JsValue::from_object(mod_ref), import_obj])
+        .is_err()
     {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
@@ -1467,10 +1467,7 @@ fn instantiate_wasm_module_obj(
                     {
                         let table_slot = w.table_slot;
                         imported_deps.push(r);
-                        if rt.shadow.push(val).is_none() {
-                            rt.throw_range_error("Maximum call stack size exceeded");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(val)?;
                         HostWasmImportKind::FuncSlot(table_slot)
                     } else if rt.is_callable(val) {
                         let Some(sig) = imp.sig.clone() else {
@@ -1484,10 +1481,7 @@ fn instantiate_wasm_module_obj(
                                 ),
                             ));
                         };
-                        if rt.shadow.push(val).is_none() {
-                            rt.throw_range_error("Maximum call stack size exceeded");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(val)?;
                         let cb_id = rt.next_wasm_cb_id;
                         rt.next_wasm_cb_id = rt.next_wasm_cb_id.wrapping_add(1).max(1);
                         rt.wasm_import_callbacks.insert(cb_id, (val, sig));
@@ -1544,10 +1538,7 @@ fn instantiate_wasm_module_obj(
                     };
                     if is_funcref {
                         shared_ref_containers.push(r);
-                        if rt.shadow.push(val).is_none() {
-                            rt.throw_range_error("Maximum call stack size exceeded");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(val)?;
                     }
                     HostWasmImportKind::Table(hid)
                 }
@@ -1569,10 +1560,7 @@ fn instantiate_wasm_module_obj(
                         let is_funcref = g.val_type == WasmValType::FuncRef;
                         if is_funcref {
                             shared_ref_containers.push(r);
-                            if rt.shadow.push(val).is_none() {
-                                rt.throw_range_error("Maximum call stack size exceeded");
-                                return Err(JsThrow);
-                            }
+                            rt.root_push(val)?;
                         }
                         HostWasmImportKind::Global(hid)
                     } else if !imp.mutable
@@ -1726,16 +1714,14 @@ fn instantiate_wasm_module_obj(
         callbacks: callback_vals,
         deps: imported_deps,
     }));
-    if rt.shadow.push(JsValue::from_object(inst_ref)).is_none() {
+    if rt.root_push(JsValue::from_object(inst_ref)).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
     let exports_obj = rt.alloc_object_with_proto(None);
-    if rt.shadow.push(JsValue::from_object(exports_obj)).is_none() {
+    if rt.root_push(JsValue::from_object(exports_obj)).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
@@ -1891,10 +1877,7 @@ pub fn wasm_compile(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
     let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let prom_val = JsValue::from_object(prom_ref);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(prom_val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(prom_val)?;
     let res =
         extract_buffer_source(rt, bytes_val).and_then(|bytes| compile_wasm_module_obj(rt, &bytes));
     match res {
@@ -1935,9 +1918,8 @@ pub fn wasm_instantiate(
     let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let prom_val = JsValue::from_object(prom_ref);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(prom_val).is_none() || rt.shadow.push(import_obj).is_none() {
+    if rt.root_push_all(&[prom_val, import_obj]).is_err() {
         rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
 
@@ -1951,15 +1933,9 @@ pub fn wasm_instantiate(
     } else {
         extract_buffer_source(rt, first_arg).and_then(|bytes| {
             let mod_ref = compile_wasm_module_obj(rt, &bytes)?;
-            if rt.shadow.push(JsValue::from_object(mod_ref)).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(JsValue::from_object(mod_ref))?;
             let inst_ref = instantiate_wasm_module_obj(rt, mod_ref, import_obj)?;
-            if rt.shadow.push(JsValue::from_object(inst_ref)).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(JsValue::from_object(inst_ref))?;
             let pair = rt.alloc_ordinary_object();
             let pair_ref = pair.as_object_ref().unwrap();
             let sym_m = rt.interner.intern("module");
@@ -2003,10 +1979,7 @@ pub fn wasm_module_exports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
     let arr = rt.alloc_array(Vec::with_capacity(exports.len()));
     let arr_ref = arr.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(arr).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(arr)?;
     let sym_kind = rt.interner.intern("kind");
     for e in exports {
         let o = rt.alloc_ordinary_object();
@@ -2035,10 +2008,7 @@ pub fn wasm_module_imports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
     let arr = rt.alloc_array(Vec::with_capacity(imports.len()));
     let arr_ref = arr.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(arr).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(arr)?;
     let sym_mod = rt.interner.intern("module");
     let sym_kind = rt.interner.intern("kind");
     for imp in imports {
@@ -2074,10 +2044,7 @@ pub fn wasm_module_custom_sections(
     let arr = rt.alloc_array(Vec::new());
     let arr_ref = arr.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(arr).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(arr)?;
     for (name, data) in sections {
         if name == target {
             rt.maybe_gc();
@@ -2233,7 +2200,7 @@ pub fn wasm_memory_grow(
             };
         if !can_reserve {
             let saved = rt.shadow.sp();
-            if rt.shadow.push(JsValue::from_object(r)).is_some() {
+            if rt.try_root_push(JsValue::from_object(r)).is_some() {
                 rt.gc_collect();
                 rt.shadow.pop_to(saved);
             }
@@ -2396,10 +2363,7 @@ pub fn wasm_table_ctor(
     }
     let fill = coerce_wasm_ref_val(rt, element, init_elem)?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(fill).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(fill)?;
     let saved_pins = rt.wasm_externref_pins.len();
     let host_init = match marshal_js_val_for_wasm(rt, element, fill) {
         Ok(v) => v,
@@ -2707,10 +2671,7 @@ pub fn wasm_global_ctor(
     let mutable = rt.to_boolean(mut_v);
     let coerced = coerce_wasm_global_val(rt, val_type, init_val.filter(|v| !v.is_undefined()))?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(coerced).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(coerced)?;
     let saved_pins = rt.wasm_externref_pins.len();
     let host_init = match marshal_js_val_for_wasm(rt, val_type, coerced) {
         Ok(v) => v,
@@ -2786,10 +2747,7 @@ pub fn wasm_global_set_value(
     }
     let coerced = coerce_wasm_global_val(rt, vt, Some(val))?;
     let saved = rt.shadow.sp();
-    if rt.shadow.push(coerced).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(coerced)?;
     if let Some(hid) = host_id {
         let saved_pins = rt.wasm_externref_pins.len();
         let hv = match marshal_js_val_for_wasm(rt, vt, coerced) {
@@ -2836,7 +2794,7 @@ fn synthesize_funcref_wrapper(rt: &mut Runtime, slot: u32) -> JsValue {
     let arity = sig.params.len() as f64;
     let saved = rt.shadow.sp();
     if let Some(m) = mod_ref
-        && rt.shadow.push(JsValue::from_object(m)).is_none()
+        && rt.try_root_push(JsValue::from_object(m)).is_none()
     {
         return JsValue::NULL;
     }
@@ -2971,7 +2929,7 @@ pub fn call_wasm_export_fn(
             let arr = rt.alloc_array(Vec::with_capacity(n));
             let arr_ref = arr.as_object_ref().unwrap();
             let saved = rt.shadow.sp();
-            if rt.shadow.push(arr).is_none() {
+            if rt.try_root_push(arr).is_none() {
                 rt.wasm_externref_pins.truncate(saved_pins);
                 rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
