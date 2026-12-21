@@ -102,6 +102,7 @@ pub fn dispatch_wasi_core(
             let h = rt.resources.insert(HostResource::InputStream {
                 cap_handle: rt.stdio_caps[0],
                 closed: rt.stdio_caps[0] == 0,
+                file_offset: None,
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
@@ -109,6 +110,8 @@ pub fn dispatch_wasi_core(
             let h = rt.resources.insert(HostResource::OutputStream {
                 cap_handle: rt.stdio_caps[1],
                 closed: rt.stdio_caps[1] == 0,
+                file_offset: None,
+                append: false,
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
@@ -116,6 +119,8 @@ pub fn dispatch_wasi_core(
             let h = rt.resources.insert(HostResource::OutputStream {
                 cap_handle: rt.stdio_caps[2],
                 closed: rt.stdio_caps[2] == 0,
+                file_offset: None,
+                append: false,
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
@@ -361,19 +366,24 @@ fn dispatch_io_streams(
             let max_len = a64(1).min(MAX_IO_CHUNK_BYTES as u64) as usize;
             let retptr = a32(2);
             let is_blocking = name == "[method]input-stream.blocking-read";
-            let (cap_handle, closed) = match rt.resources.get(h) {
-                Some(HostResource::InputStream { cap_handle, closed }) => (*cap_handle, *closed),
+            let (cap_handle, closed, file_offset) = match rt.resources.get(h) {
+                Some(HostResource::InputStream {
+                    cap_handle,
+                    closed,
+                    file_offset,
+                }) => (*cap_handle, *closed, *file_offset),
                 _ => return Err(format!("invalid input-stream handle {h}")),
             };
             if closed {
                 let mut ret = [0u8; 12];
                 ret[0] = 1;
-                ret[4] = 1; // stream-error::closed
+                ret[4] = 1;
                 write_retptr(mem_id, retptr, &ret)?;
                 return Ok(DispatchStep::Done(Vec::new()));
             }
             if max_len == 0
                 || (!is_blocking
+                    && file_offset.is_none()
                     && !fd_poll_ready_now(
                         cap_handle,
                         IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
@@ -393,16 +403,17 @@ fn dispatch_io_streams(
                 handle: cap_handle,
                 ptr: buf.as_mut_ptr() as u32,
                 len: max_len as u32,
-                arg: u64::MAX,
+                arg: file_offset.unwrap_or(u64::MAX),
                 user_data: 0,
             });
             let mut ret = [0u8; 12];
             if cqe.status < 0 {
-                let err_h = rt
-                    .resources
-                    .insert(HostResource::io_error(format!("read error {}", cqe.status)))?;
+                let err_h = rt.resources.insert(HostResource::fs_io_error(
+                    format!("read error {}", cqe.status),
+                    crate::fs::cqe_to_fs_error(cqe),
+                ))?;
                 ret[0] = 1;
-                ret[4] = 0; // last-operation-failed
+                ret[4] = 0;
                 ret[8..12].copy_from_slice(&err_h.to_le_bytes());
                 write_retptr(mem_id, retptr, &ret)?;
                 Ok(DispatchStep::Done(Vec::new()))
@@ -415,7 +426,15 @@ fn dispatch_io_streams(
                 write_retptr(mem_id, retptr, &ret)?;
                 Ok(DispatchStep::Done(Vec::new()))
             } else {
-                buf.truncate(cqe.status as usize);
+                let n = cqe.status as usize;
+                if let Some(HostResource::InputStream {
+                    file_offset: Some(off),
+                    ..
+                }) = rt.resources.get_mut(h)
+                {
+                    *off = off.saturating_add(n as u64);
+                }
+                buf.truncate(n);
                 Ok(DispatchStep::WriteOkBytesRetptr {
                     mem_id: m,
                     realloc,
@@ -429,8 +448,12 @@ fn dispatch_io_streams(
             let max_len = a64(1).min(MAX_IO_CHUNK_BYTES as u64) as usize;
             let retptr = a32(2);
             let is_blocking = name == "[method]input-stream.blocking-skip";
-            let (cap_handle, closed) = match rt.resources.get(h) {
-                Some(HostResource::InputStream { cap_handle, closed }) => (*cap_handle, *closed),
+            let (cap_handle, closed, file_offset) = match rt.resources.get(h) {
+                Some(HostResource::InputStream {
+                    cap_handle,
+                    closed,
+                    file_offset,
+                }) => (*cap_handle, *closed, *file_offset),
                 _ => return Err(format!("invalid input-stream handle {h}")),
             };
             let mut ret = [0u8; 16];
@@ -442,6 +465,7 @@ fn dispatch_io_streams(
             }
             if max_len == 0
                 || (!is_blocking
+                    && file_offset.is_none()
                     && !fd_poll_ready_now(
                         cap_handle,
                         IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
@@ -457,13 +481,14 @@ fn dispatch_io_streams(
                 handle: cap_handle,
                 ptr: buf.as_mut_ptr() as u32,
                 len: max_len as u32,
-                arg: u64::MAX,
+                arg: file_offset.unwrap_or(u64::MAX),
                 user_data: 0,
             });
             if cqe.status < 0 {
-                let err_h = rt
-                    .resources
-                    .insert(HostResource::io_error(format!("skip error {}", cqe.status)))?;
+                let err_h = rt.resources.insert(HostResource::fs_io_error(
+                    format!("skip error {}", cqe.status),
+                    crate::fs::cqe_to_fs_error(cqe),
+                ))?;
                 ret[0] = 1;
                 ret[8] = 0;
                 ret[12..16].copy_from_slice(&err_h.to_le_bytes());
@@ -474,6 +499,13 @@ fn dispatch_io_streams(
                 ret[0] = 1;
                 ret[8] = 1;
             } else {
+                if let Some(HostResource::InputStream {
+                    file_offset: Some(off),
+                    ..
+                }) = rt.resources.get_mut(h)
+                {
+                    *off = off.saturating_add(cqe.status as u64);
+                }
                 ret[0] = 0;
                 ret[8..16].copy_from_slice(&(cqe.status as u64).to_le_bytes());
             }
@@ -484,8 +516,13 @@ fn dispatch_io_streams(
             let h = a32(0);
             let kind = match rt.resources.get(h) {
                 Some(HostResource::InputStream {
+                    file_offset: Some(_),
+                    ..
+                }) => PollableKind::AlwaysReady,
+                Some(HostResource::InputStream {
                     cap_handle,
                     closed: false,
+                    file_offset: None,
                 }) => PollableKind::FdReady {
                     cap_handle: *cap_handle,
                     mask: IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
@@ -520,8 +557,13 @@ fn dispatch_io_streams(
             let ptr = a32(1);
             let len = a32(2) as usize;
             let retptr = a32(3);
-            let (cap_handle, closed) = match rt.resources.get(h) {
-                Some(HostResource::OutputStream { cap_handle, closed }) => (*cap_handle, *closed),
+            let (cap_handle, closed, mut file_offset, append) = match rt.resources.get(h) {
+                Some(HostResource::OutputStream {
+                    cap_handle,
+                    closed,
+                    file_offset,
+                    append,
+                }) => (*cap_handle, *closed, *file_offset, *append),
                 _ => return Err(format!("invalid output-stream handle {h}")),
             };
             let mut ret = [0u8; 12];
@@ -549,14 +591,18 @@ fn dispatch_io_streams(
                         handle: cap_handle,
                         ptr: buf[written..].as_ptr() as u32,
                         len: (chunk_len - written) as u32,
-                        arg: u64::MAX,
+                        arg: if append {
+                            u64::MAX
+                        } else {
+                            file_offset.unwrap_or(u64::MAX)
+                        },
                         user_data: 0,
                     });
                     if cqe.status < 0 {
-                        let err_h = rt.resources.insert(HostResource::io_error(format!(
-                            "write error {}",
-                            cqe.status
-                        )))?;
+                        let err_h = rt.resources.insert(HostResource::fs_io_error(
+                            format!("write error {}", cqe.status),
+                            crate::fs::cqe_to_fs_error(cqe),
+                        ))?;
                         ret[0] = 1;
                         ret[4] = 0;
                         ret[8..12].copy_from_slice(&err_h.to_le_bytes());
@@ -574,9 +620,20 @@ fn dispatch_io_streams(
                         write_retptr(mem_id, retptr, &ret)?;
                         return Ok(DispatchStep::Done(Vec::new()));
                     }
-                    written += cqe.status as usize;
+                    let n = cqe.status as usize;
+                    if let Some(off) = &mut file_offset {
+                        *off = off.saturating_add(n as u64);
+                    }
+                    written += n;
                 }
                 offset += chunk_len;
+            }
+            if let Some(HostResource::OutputStream {
+                file_offset: slot_off,
+                ..
+            }) = rt.resources.get_mut(h)
+            {
+                *slot_off = file_offset;
             }
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
@@ -586,8 +643,13 @@ fn dispatch_io_streams(
             let h = a32(0);
             let mut rem = a64(1);
             let retptr = a32(2);
-            let (cap_handle, closed) = match rt.resources.get(h) {
-                Some(HostResource::OutputStream { cap_handle, closed }) => (*cap_handle, *closed),
+            let (cap_handle, closed, mut file_offset, append) = match rt.resources.get(h) {
+                Some(HostResource::OutputStream {
+                    cap_handle,
+                    closed,
+                    file_offset,
+                    append,
+                }) => (*cap_handle, *closed, *file_offset, *append),
                 _ => return Err(format!("invalid output-stream handle {h}")),
             };
             let mut ret = [0u8; 12];
@@ -606,14 +668,18 @@ fn dispatch_io_streams(
                     handle: cap_handle,
                     ptr: zeros.as_ptr() as u32,
                     len: chunk as u32,
-                    arg: u64::MAX,
+                    arg: if append {
+                        u64::MAX
+                    } else {
+                        file_offset.unwrap_or(u64::MAX)
+                    },
                     user_data: 0,
                 });
                 if cqe.status < 0 {
-                    let err_h = rt.resources.insert(HostResource::io_error(format!(
-                        "write error {}",
-                        cqe.status
-                    )))?;
+                    let err_h = rt.resources.insert(HostResource::fs_io_error(
+                        format!("write error {}", cqe.status),
+                        crate::fs::cqe_to_fs_error(cqe),
+                    ))?;
                     ret[0] = 1;
                     ret[4] = 0;
                     ret[8..12].copy_from_slice(&err_h.to_le_bytes());
@@ -630,7 +696,18 @@ fn dispatch_io_streams(
                     write_retptr(mem_id, retptr, &ret)?;
                     return Ok(DispatchStep::Done(Vec::new()));
                 }
-                rem = rem.saturating_sub(cqe.status as u64);
+                let n = cqe.status as u64;
+                if let Some(off) = &mut file_offset {
+                    *off = off.saturating_add(n);
+                }
+                rem = rem.saturating_sub(n);
+            }
+            if let Some(HostResource::OutputStream {
+                file_offset: slot_off,
+                ..
+            }) = rt.resources.get_mut(h)
+            {
+                *slot_off = file_offset;
             }
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
@@ -641,12 +718,21 @@ fn dispatch_io_streams(
             let max_len = a64(2).min(MAX_IO_CHUNK_BYTES as u64) as usize;
             let retptr = a32(3);
             let is_blocking = name == "[method]output-stream.blocking-splice";
-            let (out_cap, out_closed) = match rt.resources.get(out_h) {
-                Some(HostResource::OutputStream { cap_handle, closed }) => (*cap_handle, *closed),
+            let (out_cap, out_closed, mut out_off, out_append) = match rt.resources.get(out_h) {
+                Some(HostResource::OutputStream {
+                    cap_handle,
+                    closed,
+                    file_offset,
+                    append,
+                }) => (*cap_handle, *closed, *file_offset, *append),
                 _ => return Err(format!("invalid output-stream handle {out_h}")),
             };
-            let (in_cap, in_closed) = match rt.resources.get(in_h) {
-                Some(HostResource::InputStream { cap_handle, closed }) => (*cap_handle, *closed),
+            let (in_cap, in_closed, in_off) = match rt.resources.get(in_h) {
+                Some(HostResource::InputStream {
+                    cap_handle,
+                    closed,
+                    file_offset,
+                }) => (*cap_handle, *closed, *file_offset),
                 _ => return Err(format!("invalid input-stream handle {in_h}")),
             };
             let mut ret = [0u8; 16];
@@ -658,6 +744,7 @@ fn dispatch_io_streams(
             }
             if max_len == 0
                 || (!is_blocking
+                    && in_off.is_none()
                     && !fd_poll_ready_now(
                         in_cap,
                         IO_POLL_IN | IO_POLL_HUP | IO_POLL_RDHUP | IO_POLL_ERR,
@@ -673,14 +760,14 @@ fn dispatch_io_streams(
                 handle: in_cap,
                 ptr: buf.as_mut_ptr() as u32,
                 len: max_len as u32,
-                arg: u64::MAX,
+                arg: in_off.unwrap_or(u64::MAX),
                 user_data: 0,
             });
             if rcqe.status < 0 {
-                let err_h = rt.resources.insert(HostResource::io_error(format!(
-                    "read error {}",
-                    rcqe.status
-                )))?;
+                let err_h = rt.resources.insert(HostResource::fs_io_error(
+                    format!("read error {}", rcqe.status),
+                    crate::fs::cqe_to_fs_error(rcqe),
+                ))?;
                 ret[0] = 1;
                 ret[8] = 0;
                 ret[12..16].copy_from_slice(&err_h.to_le_bytes());
@@ -697,6 +784,13 @@ fn dispatch_io_streams(
                 return Ok(DispatchStep::Done(Vec::new()));
             }
             let nread = rcqe.status as usize;
+            if let Some(HostResource::InputStream {
+                file_offset: Some(off),
+                ..
+            }) = rt.resources.get_mut(in_h)
+            {
+                *off = off.saturating_add(nread as u64);
+            }
             let mut written = 0usize;
             while written < nread {
                 let wcqe = ring_submit_one(GuestSqe {
@@ -705,14 +799,18 @@ fn dispatch_io_streams(
                     handle: out_cap,
                     ptr: buf[written..].as_ptr() as u32,
                     len: (nread - written) as u32,
-                    arg: u64::MAX,
+                    arg: if out_append {
+                        u64::MAX
+                    } else {
+                        out_off.unwrap_or(u64::MAX)
+                    },
                     user_data: 0,
                 });
                 if wcqe.status < 0 {
-                    let err_h = rt.resources.insert(HostResource::io_error(format!(
-                        "write error {}",
-                        wcqe.status
-                    )))?;
+                    let err_h = rt.resources.insert(HostResource::fs_io_error(
+                        format!("write error {}", wcqe.status),
+                        crate::fs::cqe_to_fs_error(wcqe),
+                    ))?;
                     ret[0] = 1;
                     ret[8] = 0;
                     ret[12..16].copy_from_slice(&err_h.to_le_bytes());
@@ -730,7 +828,18 @@ fn dispatch_io_streams(
                     write_retptr(mem_id, retptr, &ret)?;
                     return Ok(DispatchStep::Done(Vec::new()));
                 }
-                written += wcqe.status as usize;
+                let n = wcqe.status as usize;
+                if let Some(off) = &mut out_off {
+                    *off = off.saturating_add(n as u64);
+                }
+                written += n;
+            }
+            if let Some(HostResource::OutputStream {
+                file_offset: slot_off,
+                ..
+            }) = rt.resources.get_mut(out_h)
+            {
+                *slot_off = out_off;
             }
             ret[0] = 0;
             ret[8..16].copy_from_slice(&(written as u64).to_le_bytes());
@@ -756,8 +865,16 @@ fn dispatch_io_streams(
             let h = a32(0);
             let kind = match rt.resources.get(h) {
                 Some(HostResource::OutputStream {
+                    file_offset: Some(_),
+                    ..
+                })
+                | Some(HostResource::OutputStream { append: true, .. }) => {
+                    PollableKind::AlwaysReady
+                }
+                Some(HostResource::OutputStream {
                     cap_handle,
                     closed: false,
+                    ..
                 }) => PollableKind::FdReady {
                     cap_handle: *cap_handle,
                     mask: IO_POLL_OUT | IO_POLL_HUP | IO_POLL_ERR,

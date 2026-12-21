@@ -17,12 +17,33 @@ pub enum HostResource {
     },
     /// `wasi:io/error@0.2.x` error resource.
     IoError { msg: String, fs_errno: Option<u8> },
-    /// `wasi:io/streams@0.2.x` input-stream backed by a `shoken` cap handle or memory buffer.
-    InputStream { cap_handle: u32, closed: bool },
+    /// `wasi:io/streams@0.2.x` input-stream backed by a `shoken` cap handle.
+    InputStream {
+        cap_handle: u32,
+        closed: bool,
+        file_offset: Option<u64>,
+    },
     /// `wasi:io/streams@0.2.x` output-stream backed by a `shoken` cap handle.
-    OutputStream { cap_handle: u32, closed: bool },
+    OutputStream {
+        cap_handle: u32,
+        closed: bool,
+        file_offset: Option<u64>,
+        append: bool,
+    },
     /// `wasi:io/poll@0.2.x` pollable backed by monotonic deadline or fd readiness.
     Pollable(PollableKind),
+    /// `wasi:filesystem/types@0.2.x` file/directory descriptor.
+    Descriptor {
+        cap_handle: u32,
+        flags: u8,
+        is_dir: bool,
+        owns_cap: bool,
+    },
+    /// `wasi:filesystem/types@0.2.x` buffered directory-entry iterator.
+    DirectoryEntryStream {
+        entries: Vec<(u8, String)>,
+        pos: usize,
+    },
 }
 
 impl HostResource {
@@ -30,6 +51,13 @@ impl HostResource {
         Self::IoError {
             msg: msg.into(),
             fs_errno: None,
+        }
+    }
+
+    pub fn fs_io_error(msg: impl Into<String>, fs_errno: u8) -> Self {
+        Self::IoError {
+            msg: msg.into(),
+            fs_errno: Some(fs_errno),
         }
     }
 
@@ -45,6 +73,14 @@ impl HostResource {
                 | (
                     HostResourceKind::OutputStream,
                     HostResource::OutputStream { .. }
+                )
+                | (
+                    HostResourceKind::Descriptor,
+                    HostResource::Descriptor { .. }
+                )
+                | (
+                    HostResourceKind::DirectoryEntryStream,
+                    HostResource::DirectoryEntryStream { .. }
                 )
         )
     }

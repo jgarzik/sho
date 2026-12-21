@@ -1622,3 +1622,352 @@ fn component_model_nested_composition_and_cross_component_canonical_abi() {
     });
     assert_eq!(res, Ok(0), "nested cross-component call failed: {res:?}");
 }
+
+#[test]
+fn component_model_wasi_filesystem_preopens_io_and_sandbox() {
+    let base = std::env::temp_dir().join(format!(
+        "shoken_wasi_p2_fs_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let rw_dir = base.join("rw");
+    let ro_dir = base.join("ro");
+    fs::create_dir_all(&rw_dir).unwrap();
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("ro.txt"), b"readonly").unwrap();
+
+    let mem_shim = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x4000))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local $align i32)
+            (local.set $align (local.get 2))
+            (if (i32.le_u (local.get $align) (i32.const 1)) (then (local.set $align (i32.const 1))))
+            (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p)
+          )
+        )"#,
+    );
+
+    let main_core = wat_bytes(
+        r#"(module
+          (import "mem" "memory" (memory 1))
+          (import "preopens" "get-directories" (func $get_dirs (param i32)))
+          (import "fs" "create-directory-at" (func $mkdir (param i32 i32 i32 i32)))
+          (import "fs" "open-at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32)))
+          (import "fs" "write" (func $fs_write (param i32 i32 i32 i64 i32)))
+          (import "fs" "read" (func $fs_read (param i32 i64 i64 i32)))
+          (import "fs" "stat" (func $fs_stat (param i32 i32)))
+          (import "fs" "read-via-stream" (func $read_stream (param i32 i64 i32)))
+          (import "fs" "read-directory" (func $read_dir (param i32 i32)))
+          (import "fs" "read-directory-entry" (func $read_dir_entry (param i32 i32)))
+          (import "fs" "symlink-at" (func $symlink_at (param i32 i32 i32 i32 i32 i32)))
+          (import "fs" "readlink-at" (func $readlink_at (param i32 i32 i32 i32)))
+          (import "fs" "rename-at" (func $rename_at (param i32 i32 i32 i32 i32 i32 i32)))
+          (import "fs" "unlink-file-at" (func $unlink_at (param i32 i32 i32 i32)))
+          (import "fs" "remove-directory-at" (func $rmdir_at (param i32 i32 i32 i32)))
+          (import "fs" "is-same-object" (func $is_same (param i32 i32) (result i32)))
+          (import "fs" "drop-desc" (func $drop_desc (param i32)))
+          (import "streams" "blocking-read" (func $stream_read (param i32 i64 i32)))
+          (import "exit" "exit-with-code" (func $exit_code (param i32)))
+
+          (data (i32.const 0x0100) "sub")
+          (data (i32.const 0x0110) "sub/a.txt")
+          (data (i32.const 0x0120) "hello-wasi2")
+          (data (i32.const 0x0140) "sub/b.txt")
+          (data (i32.const 0x0150) "a.txt")
+          (data (i32.const 0x0160) "sub/link.txt")
+          (data (i32.const 0x0180) "../escape.txt")
+          (data (i32.const 0x01a0) "/etc/passwd")
+
+          (func $fail (param $c i32) (result i32)
+            (call $exit_code (local.get $c))
+            (local.get $c)
+          )
+
+          (func (export "run") (result i32)
+            (local $list_ptr i32)
+            (local $list_len i32)
+            (local $rw_dir i32)
+            (local $ro_dir i32)
+            (local $fd i32)
+            (local $st i32)
+            (local $ds i32)
+            (local $entries i32)
+
+            ;; 1. get-directories -> expect 2 preopens (rw, ro)
+            (call $get_dirs (i32.const 0x0200))
+            (local.set $list_ptr (i32.load (i32.const 0x0200)))
+            (local.set $list_len (i32.load (i32.const 0x0204)))
+            (if (i32.ne (local.get $list_len) (i32.const 2)) (then (return (call $fail (i32.const 1)))))
+            (local.set $rw_dir (i32.load (local.get $list_ptr)))
+            (local.set $ro_dir (i32.load (i32.add (local.get $list_ptr) (i32.const 12))))
+
+            ;; 2. mkdir("sub") in rw_dir -> Ok, in ro_dir -> Err(read-only = 33)
+            (call $mkdir (local.get $rw_dir) (i32.const 0x0100) (i32.const 3) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 2)))))
+            (call $mkdir (local.get $ro_dir) (i32.const 0x0100) (i32.const 3) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 1)) (then (return (call $fail (i32.const 3)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0221)) (i32.const 33)) (then (return (call $fail (i32.const 4)))))
+
+            ;; 3. Escape attempt "../escape.txt" rejected
+            (call $open_at (local.get $rw_dir) (i32.const 0) (i32.const 0x0180) (i32.const 13) (i32.const 1) (i32.const 3) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 1)) (then (return (call $fail (i32.const 5)))))
+
+            ;; 4. Absolute symlink target "/etc/passwd" rejected with not-permitted (31)
+            (call $symlink_at (local.get $rw_dir) (i32.const 0x01a0) (i32.const 11) (i32.const 0x0160) (i32.const 12) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 1)) (then (return (call $fail (i32.const 6)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0221)) (i32.const 31)) (then (return (call $fail (i32.const 7)))))
+
+            ;; 5. Open "sub/a.txt" with CREATE|TRUNCATE (9) and READ|WRITE (3)
+            (call $open_at (local.get $rw_dir) (i32.const 0) (i32.const 0x0110) (i32.const 9) (i32.const 9) (i32.const 3) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 0)) (then (return (call $fail (i32.const 8)))))
+            (local.set $fd (i32.load (i32.const 0x0234)))
+
+            ;; 6. Write "hello-wasi2" (11 bytes) at offset 0 and verify stat size == 11
+            (call $fs_write (local.get $fd) (i32.const 0x0120) (i32.const 11) (i64.const 0) (i32.const 0x0240))
+            (if (i32.ne (i32.load8_u (i32.const 0x0240)) (i32.const 0)) (then (return (call $fail (i32.const 9)))))
+            (if (i64.ne (i64.load (i32.const 0x0248)) (i64.const 11)) (then (return (call $fail (i32.const 10)))))
+
+            (call $fs_stat (local.get $fd) (i32.const 0x0300))
+            (if (i32.ne (i32.load8_u (i32.const 0x0300)) (i32.const 0)) (then (return (call $fail (i32.const 11)))))
+            ;; descriptor-stat starts at 0x0308: type @ +0 (6=regular), size @ +16 == 11
+            (if (i32.ne (i32.load8_u (i32.const 0x0308)) (i32.const 6)) (then (return (call $fail (i32.const 12)))))
+            (if (i64.ne (i64.load (i32.const 0x0318)) (i64.const 11)) (then (return (call $fail (i32.const 13)))))
+
+            ;; 7. Read at offset 6 -> "wasi2" (5 bytes)
+            (call $fs_read (local.get $fd) (i64.const 16) (i64.const 6) (i32.const 0x0250))
+            (if (i32.ne (i32.load8_u (i32.const 0x0250)) (i32.const 0)) (then (return (call $fail (i32.const 14)))))
+            (if (i32.ne (i32.load (i32.const 0x0258)) (i32.const 5)) (then (return (call $fail (i32.const 15)))))
+
+            ;; 8. read-via-stream at offset 0 -> read 5 bytes ("hello") via wasi:io/streams
+            (call $read_stream (local.get $fd) (i64.const 0) (i32.const 0x0260))
+            (if (i32.ne (i32.load8_u (i32.const 0x0260)) (i32.const 0)) (then (return (call $fail (i32.const 16)))))
+            (local.set $st (i32.load (i32.const 0x0264)))
+            (call $stream_read (local.get $st) (i64.const 5) (i32.const 0x0270))
+            (if (i32.ne (i32.load8_u (i32.const 0x0270)) (i32.const 0)) (then (return (call $fail (i32.const 17)))))
+            (if (i32.ne (i32.load (i32.const 0x0278)) (i32.const 5)) (then (return (call $fail (i32.const 18)))))
+
+            ;; 9. is-same-object(fd, fd) == 1, is-same-object(fd, rw_dir) == 0
+            (if (i32.ne (call $is_same (local.get $fd) (local.get $fd)) (i32.const 1)) (then (return (call $fail (i32.const 19)))))
+            (if (i32.ne (call $is_same (local.get $fd) (local.get $rw_dir)) (i32.const 0)) (then (return (call $fail (i32.const 20)))))
+            (call $drop_desc (local.get $fd))
+
+            ;; 10. symlink-at("a.txt", "sub/link.txt") + readlink-at("sub/link.txt") -> "a.txt" (len 5)
+            (call $symlink_at (local.get $rw_dir) (i32.const 0x0150) (i32.const 5) (i32.const 0x0160) (i32.const 12) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 21)))))
+            (call $readlink_at (local.get $rw_dir) (i32.const 0x0160) (i32.const 12) (i32.const 0x0280))
+            (if (i32.ne (i32.load8_u (i32.const 0x0280)) (i32.const 0)) (then (return (call $fail (i32.const 22)))))
+            (if (i32.ne (i32.load (i32.const 0x0288)) (i32.const 5)) (then (return (call $fail (i32.const 23)))))
+
+            ;; 11. read-directory on rw_dir -> find "sub"
+            (call $read_dir (local.get $rw_dir) (i32.const 0x0290))
+            (if (i32.ne (i32.load8_u (i32.const 0x0290)) (i32.const 0)) (then (return (call $fail (i32.const 24)))))
+            (local.set $ds (i32.load (i32.const 0x0294)))
+            (local.set $entries (i32.const 0))
+            (block $done
+              (loop $lp
+                (call $read_dir_entry (local.get $ds) (i32.const 0x02a0))
+                (if (i32.ne (i32.load8_u (i32.const 0x02a0)) (i32.const 0)) (then (return (call $fail (i32.const 25)))))
+                (br_if $done (i32.eqz (i32.load8_u (i32.const 0x02a4))))
+                (local.set $entries (i32.add (local.get $entries) (i32.const 1)))
+                (br $lp)
+              )
+            )
+            (if (i32.ne (local.get $entries) (i32.const 1)) (then (return (call $fail (i32.const 26)))))
+
+            ;; 12. rename "sub/a.txt" -> "sub/b.txt", unlink files, rmdir "sub"
+            (call $rename_at (local.get $rw_dir) (i32.const 0x0110) (i32.const 9) (local.get $rw_dir) (i32.const 0x0140) (i32.const 9) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 27)))))
+            (call $unlink_at (local.get $rw_dir) (i32.const 0x0140) (i32.const 9) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 28)))))
+            (call $unlink_at (local.get $rw_dir) (i32.const 0x0160) (i32.const 12) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 29)))))
+            (call $rmdir_at (local.get $rw_dir) (i32.const 0x0100) (i32.const 3) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 30)))))
+
+            (i32.const 0)
+          )
+        )"#,
+    );
+
+    let mut comp = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp, 1, &mem_shim); // core mod 0
+    push_sec(&mut comp, 1, &main_core); // core mod 1
+    push_sec(&mut comp, 2, &[1, 0x00, 0, 0]); // core inst 0 (mem_shim)
+
+    // Core aliases from core inst 0: mem 0, cf 0 = cabi_realloc
+    let mut ca = vec![2];
+    ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut ca, "memory");
+    ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut ca, "cabi_realloc");
+    push_sec(&mut comp, 6, &ca);
+
+    // Types: 0=instance{}, 1=result<_, _>, 2=func() -> type 1
+    push_sec(
+        &mut comp,
+        7,
+        &[3, 0x42, 0, 0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01],
+    );
+
+    // Imports:
+    //   inst 0: wasi:filesystem/preopens@0.2.0
+    //   inst 1: wasi:filesystem/types@0.2.0
+    //   inst 2: wasi:io/streams@0.2.0
+    //   inst 3: wasi:cli/exit@0.2.0
+    let mut imps = vec![4];
+    for iface in [
+        "wasi:filesystem/preopens@0.2.0",
+        "wasi:filesystem/types@0.2.0",
+        "wasi:io/streams@0.2.0",
+        "wasi:cli/exit@0.2.0",
+    ] {
+        imps.push(0x01);
+        push_str_leb(&mut imps, iface);
+        imps.extend_from_slice(&[0x05, 0]);
+    }
+    push_sec(&mut comp, 10, &imps);
+
+    // Aliases:
+    //   func 0 = preopens::get-directories
+    //   type 3 = fs::descriptor
+    //   funcs 1..=14 = fs methods
+    //   func 15 = streams::[method]input-stream.blocking-read
+    //   func 16 = exit::exit-with-code
+    let fs_funcs = [
+        "[method]descriptor.create-directory-at",
+        "[method]descriptor.open-at",
+        "[method]descriptor.write",
+        "[method]descriptor.read",
+        "[method]descriptor.stat",
+        "[method]descriptor.read-via-stream",
+        "[method]descriptor.read-directory",
+        "[method]directory-entry-stream.read-directory-entry",
+        "[method]descriptor.symlink-at",
+        "[method]descriptor.readlink-at",
+        "[method]descriptor.rename-at",
+        "[method]descriptor.unlink-file-at",
+        "[method]descriptor.remove-directory-at",
+        "[method]descriptor.is-same-object",
+    ];
+    let mut al = vec![(1 + 1 + fs_funcs.len() + 2) as u8];
+    al.extend_from_slice(&[0x01, 0x00, 0]);
+    push_str_leb(&mut al, "get-directories");
+    al.extend_from_slice(&[0x03, 0x00, 1]);
+    push_str_leb(&mut al, "descriptor");
+    for f in fs_funcs {
+        al.extend_from_slice(&[0x01, 0x00, 1]);
+        push_str_leb(&mut al, f);
+    }
+    al.extend_from_slice(&[0x01, 0x00, 2]);
+    push_str_leb(&mut al, "[method]input-stream.blocking-read");
+    al.extend_from_slice(&[0x01, 0x00, 3]);
+    push_str_leb(&mut al, "exit-with-code");
+    push_sec(&mut comp, 6, &al);
+
+    // Canons: lower funcs 0..=16 with [mem 0, realloc cf 0] -> cf 1..=17, plus resource.drop type 3 -> cf 18
+    let mut canons = vec![18];
+    for fidx in 0..=16u8 {
+        canons.extend_from_slice(&[0x01, 0x00, fidx, 2, 0x03, 0, 0x04, 0]);
+    }
+    canons.extend_from_slice(&[0x03, 3]); // resource.drop type 3 -> cf 18
+    push_sec(&mut comp, 8, &canons);
+
+    // Core instances:
+    //   ci 1 = preopens { "get-directories" => cf 1 }
+    //   ci 2 = fs { ... cf 2..=15, "drop-desc" => cf 18 }
+    //   ci 3 = streams { "blocking-read" => cf 16 }
+    //   ci 4 = exit { "exit-with-code" => cf 17 }
+    //   ci 5 = instantiate mod 1
+    let mut cis = vec![5];
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "get-directories");
+    cis.extend_from_slice(&[0x00, 1]);
+
+    let fs_import_names = [
+        "create-directory-at",
+        "open-at",
+        "write",
+        "read",
+        "stat",
+        "read-via-stream",
+        "read-directory",
+        "read-directory-entry",
+        "symlink-at",
+        "readlink-at",
+        "rename-at",
+        "unlink-file-at",
+        "remove-directory-at",
+        "is-same-object",
+    ];
+    cis.extend_from_slice(&[0x01, (fs_import_names.len() + 1) as u8]);
+    for (i, n) in fs_import_names.iter().enumerate() {
+        push_str_leb(&mut cis, n);
+        cis.extend_from_slice(&[0x00, (2 + i) as u8]);
+    }
+    push_str_leb(&mut cis, "drop-desc");
+    cis.extend_from_slice(&[0x00, 18]);
+
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "blocking-read");
+    cis.extend_from_slice(&[0x00, 16]);
+
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "exit-with-code");
+    cis.extend_from_slice(&[0x00, 17]);
+
+    cis.extend_from_slice(&[0x00, 1, 5]);
+    for &(n, idx) in &[
+        ("mem", 0u8),
+        ("preopens", 1),
+        ("fs", 2),
+        ("streams", 3),
+        ("exit", 4),
+    ] {
+        push_str_leb(&mut cis, n);
+        cis.extend_from_slice(&[0x12, idx]);
+    }
+    push_sec(&mut comp, 2, &cis);
+
+    // Alias cf 19 = ci 5 :: "run"
+    let mut ar = vec![1, 0x00, 0x00, 0x01, 5];
+    push_str_leb(&mut ar, "run");
+    push_sec(&mut comp, 6, &ar);
+
+    // Lift cf 19 as type 2 -> comp func 17
+    push_sec(&mut comp, 8, &[1, 0x00, 0x00, 19, 0, 2]);
+
+    // Export "run" = comp func 17
+    let mut ex = vec![1, 0x00];
+    push_str_leb(&mut ex, "run");
+    ex.extend_from_slice(&[0x01, 17, 0x00]);
+    push_sec(&mut comp, 11, &ex);
+
+    let plan = decode_component(&comp)
+        .expect("decode wasi:filesystem component")
+        .encode_plan()
+        .expect("encode plan");
+
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "",
+        payload: &plan,
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[(&rw_dir, false, "/work"), (&ro_dir, true, "/ro")],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    let sub_exists = rw_dir.join("sub").exists();
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(res, Ok(0), "wasi:filesystem component failed: {res:?}");
+    assert!(!sub_exists);
+}

@@ -5,6 +5,7 @@
 pub mod canon;
 pub mod component;
 pub mod core_scan;
+pub mod fs;
 pub mod host;
 pub mod plan;
 pub mod preview1;
@@ -663,6 +664,21 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn wasi_fs_errno_and_descriptor_type_mappings() {
+        use crate::fs::{
+            FS_ERR_EXIST, FS_ERR_NO_ENTRY, FS_ERR_NOT_DIRECTORY, FS_ERR_NOT_PERMITTED,
+            linux_errno_to_fs_error, mode_to_descriptor_type,
+        };
+        assert_eq!(linux_errno_to_fs_error(1), FS_ERR_NOT_PERMITTED);
+        assert_eq!(linux_errno_to_fs_error(2), FS_ERR_NO_ENTRY);
+        assert_eq!(linux_errno_to_fs_error(17), FS_ERR_EXIST);
+        assert_eq!(linux_errno_to_fs_error(20), FS_ERR_NOT_DIRECTORY);
+        assert_eq!(mode_to_descriptor_type(0o040755), 3); // directory
+        assert_eq!(mode_to_descriptor_type(0o100644), 6); // regular-file
+        assert_eq!(mode_to_descriptor_type(0o120777), 5); // symbolic-link
     }
 
     #[test]

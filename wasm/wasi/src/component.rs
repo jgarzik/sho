@@ -301,6 +301,34 @@ pub enum DispatchStep {
         retptr: u32,
         items: Vec<u32>,
     },
+    WritePreopensRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        items: Vec<(u32, String)>,
+    },
+    WriteOkStringRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        text: String,
+    },
+    WriteFsReadRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        bytes: Vec<u8>,
+        eof: bool,
+    },
+    WriteDirEntryRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        entry: Option<(u8, String)>,
+    },
 }
 
 pub struct ComponentRuntime {
@@ -1251,9 +1279,10 @@ impl ComponentRuntime {
             }
             LoweredAction::HostResourceDrop(kind) => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let _ = self
+                let dropped = self
                     .resources
                     .drop_matching(h, |r| r.matches_host_kind(kind))?;
+                crate::fs::close_dropped_descriptor(&dropped);
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::ResourceRep { type_id } => {
@@ -1313,15 +1342,30 @@ impl ComponentRuntime {
                 mem_id,
                 realloc_slot,
                 encoding,
-            } => dispatch_wasi_core(
-                self,
-                strip_interface_version(&interface),
-                &name,
-                mem_id,
-                realloc_slot,
-                encoding,
-                args,
-            ),
+            } => {
+                let clean_iface = strip_interface_version(&interface);
+                if clean_iface.starts_with("wasi:filesystem/") {
+                    crate::fs::dispatch_wasi_filesystem(
+                        self,
+                        clean_iface,
+                        &name,
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        args,
+                    )
+                } else {
+                    dispatch_wasi_core(
+                        self,
+                        clean_iface,
+                        &name,
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        args,
+                    )
+                }
+            }
         }
     }
 
@@ -1508,6 +1552,88 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
             let mut ret = [0u8; 8];
             ret[0..4].copy_from_slice(&out_ptr.to_le_bytes());
             ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WritePreopensRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            items,
+        } => {
+            let mut tuples = Vec::with_capacity(items.len() * 12);
+            for (h, path) in &items {
+                let (p, l) = write_cabi_string(mem_id, realloc, encoding, path)?;
+                tuples.extend_from_slice(&h.to_le_bytes());
+                tuples.extend_from_slice(&p.to_le_bytes());
+                tuples.extend_from_slice(&l.to_le_bytes());
+            }
+            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
+            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
+                return Err("guest memory write fault in get-directories".to_owned());
+            }
+            let mut ret = [0u8; 8];
+            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
+            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteOkStringRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            text,
+        } => {
+            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
+            let mut ret = [0u8; 12];
+            ret[0] = 0; // Ok
+            ret[4..8].copy_from_slice(&p.to_le_bytes());
+            ret[8..12].copy_from_slice(&l.to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteFsReadRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            bytes,
+            eof,
+        } => {
+            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
+            let mut ret = [0u8; 16];
+            ret[0] = 0; // Ok
+            ret[4..8].copy_from_slice(&p.to_le_bytes());
+            ret[8..12].copy_from_slice(&l.to_le_bytes());
+            ret[12] = u8::from(eof);
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteDirEntryRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            entry,
+        } => {
+            let mut ret = [0u8; 20];
+            ret[0] = 0; // Ok
+            if let Some((dtype, name)) = entry {
+                let (p, l) = write_cabi_string(mem_id, realloc, encoding, &name)?;
+                ret[4] = 1; // Some
+                ret[8] = dtype;
+                ret[12..16].copy_from_slice(&p.to_le_bytes());
+                ret[16..20].copy_from_slice(&l.to_le_bytes());
+            }
             if !guest_mem_write(mem_id, retptr, &ret) {
                 return Err("guest memory write fault at retptr".to_owned());
             }
