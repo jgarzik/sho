@@ -52,8 +52,8 @@ fn compute_tier_up_threshold(num_funcs: usize, wasm_bytes: usize) -> u32 {
 fn host_module_compile_with_gc_retry(rt: &mut Runtime, wasm: &[u8]) -> Result<u32, i32> {
     match host_module_compile(wasm) {
         Ok(id) => Ok(id),
-        // `RING_ELIMIT` (-4): sweep unreachable dynamic scripts once and retry.
-        Err(-4) => {
+        // Sweep unreachable dynamic scripts once and retry on `RING_ELIMIT`.
+        Err(sho_abi::ring::RING_ELIMIT) => {
             rt.gc_collect();
             host_module_compile(wasm)
         }
@@ -249,8 +249,8 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
     let compiled = match compiled {
         Ok(c) => c,
         Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
+            let err = crate::error::CompileError::from_legacy_message(msg);
+            rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
     };
@@ -367,8 +367,8 @@ pub fn delazify_function(
     let compiled = match compiled {
         Ok(c) => c,
         Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
+            let err = crate::error::CompileError::from_legacy_message(msg);
+            rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
     };
@@ -755,8 +755,8 @@ pub fn eval_direct_source(
     let compiled = match compiled {
         Ok(c) => c,
         Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
+            let err = crate::error::CompileError::from_legacy_message(msg);
+            rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
     };
@@ -815,8 +815,8 @@ pub fn compile_and_instantiate_module(
     let compiled = match compiled {
         Ok(c) => c,
         Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
+            let err = crate::error::CompileError::from_legacy_message(msg);
+            rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
     };

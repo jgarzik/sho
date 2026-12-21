@@ -901,10 +901,9 @@ fn parse_wasm_metadata(bytes: &[u8]) -> ParsedWasmMetadata {
 }
 
 fn compile_wasm_module_obj(rt: &mut Runtime, bytes: &[u8]) -> JsResult<GcRef> {
-    const RING_ELIMIT: i32 = -4;
     let mod_id = match host_module_compile(bytes) {
         Ok(id) => id,
-        Err(RING_ELIMIT) => {
+        Err(sho_abi::ring::RING_ELIMIT) => {
             // Reclaim unreachable `WebAssembly.Module` handles via GC (`OP_MODULE_UNLOAD`)
             // and retry once before surfacing `CompileError`.
             rt.gc_collect();
@@ -1840,14 +1839,13 @@ fn instantiate_wasm_module_obj(
 // ---------------------------------------------------------------------------
 
 pub fn wasm_validate(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
-    const RING_ELIMIT: i32 = -4;
     let bytes = extract_buffer_source(rt, bytes_val)?;
     match host_module_compile(&bytes) {
         Ok(id) => {
             let _ = host_module_unload(id);
             Ok(JsValue::TRUE)
         }
-        Err(RING_ELIMIT) => {
+        Err(sho_abi::ring::RING_ELIMIT) => {
             rt.gc_collect();
             match host_module_compile(&bytes) {
                 Ok(id) => {

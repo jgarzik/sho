@@ -7,15 +7,13 @@ use core::fmt;
 pub enum CompileErrorKind {
     Syntax,
     Range,
-    Internal,
 }
 
-/// Structured compile/parse error carrying category, message, and optional byte offset.
+/// Structured compile/parse error carrying category and diagnostic message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileError {
     pub kind: CompileErrorKind,
     pub message: String,
-    pub offset: Option<usize>,
 }
 
 impl CompileError {
@@ -23,15 +21,6 @@ impl CompileError {
         Self {
             kind: CompileErrorKind::Syntax,
             message: msg.into(),
-            offset: None,
-        }
-    }
-
-    pub fn syntax_at(msg: impl Into<String>, offset: usize) -> Self {
-        Self {
-            kind: CompileErrorKind::Syntax,
-            message: msg.into(),
-            offset: Some(offset),
         }
     }
 
@@ -39,15 +28,6 @@ impl CompileError {
         Self {
             kind: CompileErrorKind::Range,
             message: msg.into(),
-            offset: None,
-        }
-    }
-
-    pub fn internal(msg: impl Into<String>) -> Self {
-        Self {
-            kind: CompileErrorKind::Internal,
-            message: msg.into(),
-            offset: None,
         }
     }
 
@@ -69,7 +49,6 @@ impl fmt::Display for CompileError {
         match self.kind {
             CompileErrorKind::Syntax => write!(f, "SyntaxError: {}", self.message),
             CompileErrorKind::Range => write!(f, "RangeError: {}", self.message),
-            CompileErrorKind::Internal => write!(f, "{}", self.message),
         }
     }
 }
@@ -80,28 +59,19 @@ impl From<String> for CompileError {
     }
 }
 
-impl From<&str> for CompileError {
-    fn from(s: &str) -> Self {
-        Self::from_legacy_message(s.to_owned())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn compile_error_classification_and_display() {
-        let s = CompileError::from("SyntaxError: unexpected token");
+        let s = CompileError::from("SyntaxError: unexpected token".to_owned());
         assert_eq!(s.kind, CompileErrorKind::Syntax);
         assert_eq!(s.message, "unexpected token");
         assert_eq!(s.to_string(), "SyntaxError: unexpected token");
 
-        let r = CompileError::from("RangeError: nesting limit exceeded");
+        let r = CompileError::from("RangeError: nesting limit exceeded".to_owned());
         assert_eq!(r.kind, CompileErrorKind::Range);
         assert_eq!(r.to_string(), "RangeError: nesting limit exceeded");
-
-        let at = CompileError::syntax_at("bad escape", 42);
-        assert_eq!(at.offset, Some(42));
     }
 }

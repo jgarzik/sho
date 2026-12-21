@@ -2130,34 +2130,7 @@ impl Runtime {
         match err.kind {
             crate::error::CompileErrorKind::Syntax => self.throw_syntax_error(&err.message),
             crate::error::CompileErrorKind::Range => self.throw_range_error(&err.message),
-            crate::error::CompileErrorKind::Internal => {
-                self.throw_error(self.intrinsics.error_proto, "Error", &err.message);
-            }
         }
-    }
-
-    #[inline]
-    pub fn err_type<T>(&mut self, msg: &str) -> JsResult<T> {
-        self.throw_type_error(msg);
-        Err(JsThrow)
-    }
-
-    #[inline]
-    pub fn err_range<T>(&mut self, msg: &str) -> JsResult<T> {
-        self.throw_range_error(msg);
-        Err(JsThrow)
-    }
-
-    #[inline]
-    pub fn err_syntax<T>(&mut self, msg: &str) -> JsResult<T> {
-        self.throw_syntax_error(msg);
-        Err(JsThrow)
-    }
-
-    #[inline]
-    pub fn err_reference<T>(&mut self, msg: &str) -> JsResult<T> {
-        self.throw_reference_error(msg);
-        Err(JsThrow)
     }
 
     pub fn take_exception(&mut self) -> JsValue {

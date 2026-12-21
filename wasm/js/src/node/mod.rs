@@ -2176,10 +2176,10 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
             return Ok(());
         }
         if let Some(err) = rt.node.as_mut().and_then(|n| n.uncaught_error.take()) {
-            let saved_sp = rt.shadow.sp();
-            let _ = rt.try_root_push(err);
-            let handled = invoke_node_bool_hook(rt, "emitUncaughtException", &[err]);
-            rt.shadow.pop_to(saved_sp);
+            let handled = rt.with_shadow_scope(|rt| {
+                rt.root_push(err)?;
+                invoke_node_bool_hook(rt, "emitUncaughtException", &[err])
+            });
             if rt.is_exiting() {
                 return Ok(());
             }
@@ -2207,12 +2207,11 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
             };
             if let Some(reason) = reason_opt {
                 let prom_val = JsValue::from_object(prom_ref);
-                let saved_sp = rt.shadow.sp();
-                let _ = rt.try_root_push(reason);
-                let _ = rt.try_root_push(prom_val);
-                let handled =
-                    invoke_node_bool_hook(rt, "emitUnhandledRejection", &[reason, prom_val]);
-                rt.shadow.pop_to(saved_sp);
+                let handled = rt.with_shadow_scope(|rt| {
+                    rt.root_push(reason)?;
+                    rt.root_push(prom_val)?;
+                    invoke_node_bool_hook(rt, "emitUnhandledRejection", &[reason, prom_val])
+                });
                 if rt.is_exiting() {
                     return Ok(());
                 }
