@@ -1112,16 +1112,41 @@ pub fn poll_handles(rt: &ComponentRuntime, handles: &[u32]) -> Result<Vec<u32>, 
             return Err("ring_enter failed during poll".to_owned());
         }
         submitted = end;
-        for c in &cqes[..n as usize] {
+        for c in &cqes[..(n as usize).min(cqes.len())] {
             if c.user_data >= 1 && (c.user_data as usize) <= submitted {
                 let s = (c.user_data - 1) as usize;
                 if !done[s] {
                     done[s] = true;
                     ready.push(slot_to_idx[s]);
                 }
+            } else {
+                crate::host::stash_async_cqe(*c);
             }
         }
         if !ready.is_empty() {
+            break;
+        }
+        // On the final batch, if `min_complete = 1` woke solely for an
+        // unrelated async CQE, keep waiting until one of our poll SQEs fires.
+        if is_last {
+            while ready.is_empty() {
+                let k = ring_enter(&[], &mut cqes, 1);
+                if k <= 0 {
+                    let _ = cancel_and_drain_poll(&mut done[..submitted]);
+                    return Err("ring_enter failed during poll wait".to_owned());
+                }
+                for c in &cqes[..(k as usize).min(cqes.len())] {
+                    if c.user_data >= 1 && (c.user_data as usize) <= submitted {
+                        let s = (c.user_data - 1) as usize;
+                        if !done[s] {
+                            done[s] = true;
+                            ready.push(slot_to_idx[s]);
+                        }
+                    } else {
+                        crate::host::stash_async_cqe(*c);
+                    }
+                }
+            }
             break;
         }
     }
@@ -1164,12 +1189,16 @@ fn cancel_and_drain_poll(done: &mut [bool]) -> Result<(), String> {
                     done[s] = true;
                     *rem_targets = rem_targets.saturating_sub(1);
                 }
-            } else if c.user_data >= 0x8000_0000 {
+            } else if c.user_data >= 0x8000_0000
+                && ((c.user_data - 0x8000_0000) as usize) < cancel_done.len()
+            {
                 let s = (c.user_data - 0x8000_0000) as usize;
-                if s < cancel_done.len() && !cancel_done[s] {
+                if !cancel_done[s] {
                     cancel_done[s] = true;
                     *rem_cancels = rem_cancels.saturating_sub(1);
                 }
+            } else {
+                crate::host::stash_async_cqe(*c);
             }
         }
     };

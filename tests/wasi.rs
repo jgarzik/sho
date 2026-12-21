@@ -4298,7 +4298,6 @@ fn wasi03_http_client_and_server() {
           (local.set $body_len (i32.shr_u (call $sr (local.get $body_sr) (i32.add (local.get $frame) (i32.const 64)) (i32.const 64)) (i32.const 4)))
           (call $sdr (local.get $body_sr))
           (call $fdr_t (local.get $tr_fut))
-          (call $fdr_u (local.get $fu_r))
           (call $fdw_u (local.get $fu_w))
 
           ;; 4. Build response headers (`x-wasi: 0.3`) and output stream `(out_sr, out_sw)`.
@@ -4351,7 +4350,6 @@ fn wasi03_http_client_and_server() {
           (drop (call $sw (local.get $out_sw) (local.get $out_ptr) (local.get $out_len)))
           (call $sdw (local.get $out_sw))
           (call $fdr_u (local.get $done_fut))
-          (call $fdr_t (local.get $ft_r))
           (call $fdw_t (local.get $ft_w))
         )
       )
@@ -4692,10 +4690,8 @@ fn wasi03_http_client_and_server() {
           (call $sdr (local.get $resp_sr))
           (call $sdw (local.get $sw_h))
           (call $fdr_u (local.get $done_fut))
-          (call $fdr_u (local.get $fu_r))
           (call $fdw_u (local.get $fu_w))
           (call $fdr_t (local.get $resp_tr))
-          (call $fdr_t (local.get $ft_r))
           (call $fdw_t (local.get $ft_w))
 
           ;; 2. Verify NetPolicy::loopback_only() rejects 203.0.113.1:80 with Err(4 = destination-ip-prohibited).

@@ -55,12 +55,15 @@ pub const YIELD_TAG_SYNC_STREAM_WRITE: u32 = 4;
 pub const YIELD_TAG_SYNC_FUTURE_READ: u32 = 5;
 pub const YIELD_TAG_SYNC_FUTURE_WRITE: u32 = 6;
 pub const YIELD_TAG_SYNC_SUBTASK_WAIT: u32 = 7;
+pub const YIELD_TAG_SYNC_SUBTASK_CANCEL: u32 = 8;
 
 const MAX_ASYNC_HANDLES: usize = 16_384;
+const MAX_PACKED_28BIT: u32 = 0x0FFF_FFFF;
 const MAX_ERROR_CONTEXTS: usize = 4_096;
 const MAX_TASKS: usize = 512;
 const MAX_CONTEXT_SLOTS: usize = 64;
 const STREAM_COPY_CHUNK: usize = 64 * 1024;
+const MAX_HOST_DRAIN_BYTES: usize = 32 * 1024 * 1024;
 
 #[inline]
 pub const fn pack_stream_result(code: u32, count: u32) -> u32 {
@@ -115,29 +118,6 @@ pub enum HostStreamSource {
     },
 }
 
-/// Host-consumed writable stream backing (captures guest writes or forwards to
-/// an OS fd/socket capability).
-#[derive(Debug)]
-pub enum HostStreamSink {
-    /// Captures written bytes into a bounded host buffer, optionally notifying
-    /// a companion completion future when the writable end is dropped.
-    Capture {
-        buf: Vec<u8>,
-        max_bytes: usize,
-        done_future: Option<u32>,
-    },
-    /// Writes directly to an open OS fd/socket handle (e.g. stdout/stderr/file/tcp),
-    /// resolving `done_future` when closed or on I/O error.
-    Fd {
-        fd_cap: u32,
-        offset: Option<u64>,
-        append: bool,
-        is_socket: bool,
-        done_future: Option<u32>,
-        failed_errno: Option<i32>,
-    },
-}
-
 /// Paired readable/writable ends of a Component Model `stream<T?>`.
 pub struct StreamPair {
     pub readable_h: u32,
@@ -148,7 +128,6 @@ pub struct StreamPair {
     pub pending_read: Option<GuestIoBuf>,
     pub pending_write: Option<GuestIoBuf>,
     pub host_source: Option<HostStreamSource>,
-    pub host_sink: Option<HostStreamSink>,
     pub read_ws: Option<u32>,
     pub write_ws: Option<u32>,
     pub read_event: Option<u32>,
@@ -233,6 +212,9 @@ pub struct AsyncTask {
     pub exited: bool,
     pub parent_subtask: Option<u32>,
     pub caller_sink: Option<CallerResultSink>,
+    /// Borrowed resource guards held for the lifetime of this async task and
+    /// released when the task exits (or is cancelled before exit).
+    pub borrowed_handles: Vec<crate::canon::BorrowGuard>,
     /// Tracks whether `SUBTASK_STARTED` was already notified to parent.
     pub notified_started: bool,
 }
@@ -270,8 +252,6 @@ pub enum PendingRingOp {
 #[derive(Debug)]
 pub enum HostPollAction {
     TcpConnect { sock_cap: u32 },
-    TcpAccept { sock_cap: u32 },
-    UdpReady { sock_cap: u32 },
 }
 
 /// Deferred Canonical ABI transfer executed outside `ACTIVE`'s `RefCell` borrow
@@ -299,12 +279,11 @@ pub struct AsyncState {
     pub tasks: BTreeMap<u32, AsyncTask>,
     pub task_queue: VecDeque<u32>,
     pub pending_ring_ops: BTreeMap<u64, PendingRingOp>,
-    /// Deferred `task.return` / host-subtask lowers awaiting unborrowed execution.
+    /// Deferred `task.return` / stream / future / host-subtask lowers awaiting
+    /// execution outside `ACTIVE`'s `RefCell` borrow.
     pub deferred_lowers: VecDeque<DeferredLowerResult>,
     /// Signals that the WASI 0.3 HTTP listener became readable during a ring wait.
     pub http_listener_ready: bool,
-    /// Pending captured byte buffers indexed by `writable_h` after drop (for WASI 0.3 HTTP).
-    pub captured_streams: BTreeMap<u32, Vec<u8>>,
 }
 
 impl Default for AsyncState {
@@ -333,8 +312,14 @@ impl AsyncState {
             pending_ring_ops: BTreeMap::new(),
             deferred_lowers: VecDeque::new(),
             http_listener_ready: false,
-            captured_streams: BTreeMap::new(),
         }
+    }
+
+    fn is_handle_live(&self, h: u32) -> bool {
+        self.waitable_sets.contains_key(&h)
+            || self.stream_end_to_pair.contains_key(&h)
+            || self.future_end_to_pair.contains_key(&h)
+            || self.subtasks.contains_key(&h)
     }
 
     fn alloc_handle(&mut self) -> Result<u32, String> {
@@ -342,12 +327,20 @@ impl AsyncState {
             + self.stream_end_to_pair.len()
             + self.future_end_to_pair.len()
             + self.subtasks.len();
-        if live >= MAX_ASYNC_HANDLES || self.next_handle == u32::MAX {
+        if live >= MAX_ASYNC_HANDLES {
             return Err("async handle table limit exceeded".to_owned());
         }
-        let h = self.next_handle;
-        self.next_handle += 1;
-        Ok(h)
+        // Keep handles within 28 bits (`<= MAX_PACKED_28BIT`) so `(handle << 4)`
+        // packing in `pack_subtask_start` and callback return codes never truncates.
+        let mut h = self.next_handle.clamp(1, MAX_PACKED_28BIT);
+        for _ in 0..=MAX_ASYNC_HANDLES {
+            if !self.is_handle_live(h) {
+                self.next_handle = if h >= MAX_PACKED_28BIT { 1 } else { h + 1 };
+                return Ok(h);
+            }
+            h = if h >= MAX_PACKED_28BIT { 1 } else { h + 1 };
+        }
+        Err("async handle space exhausted".to_owned())
     }
 
     pub fn alloc_ring_ud(&mut self) -> u64 {
@@ -740,7 +733,6 @@ impl AsyncState {
                 pending_read: None,
                 pending_write: None,
                 host_source: None,
-                host_sink: None,
                 read_ws: None,
                 write_ws: None,
                 read_event: None,
@@ -784,95 +776,17 @@ impl AsyncState {
         Ok(rh)
     }
 
-    /// Creates a writable host-backed `stream<u8>` that writes to an open OS fd/socket
-    /// and resolves `done_future` when closed or on error.
-    pub fn stream_to_host_fd(
-        &mut self,
-        fd_cap: u32,
-        offset: Option<u64>,
-        append: bool,
-        is_socket: bool,
-        done_future: Option<u32>,
-    ) -> Result<u32, String> {
-        let (rh, wh) = self.stream_new(Some(ResolvedType::Prim(PlanPrim::U8)))?;
-        if let Some(pair) = self.streams.get_mut(&rh) {
-            pair.host_sink = Some(HostStreamSink::Fd {
-                fd_cap,
-                offset,
-                append,
-                is_socket,
-                done_future,
-                failed_errno: None,
-            });
-        }
-        self.stream_end_to_pair.remove(&rh);
-        Ok(wh)
-    }
-
-    /// Creates a writable host-backed `stream<u8>` capturing bytes up to `max_bytes`.
-    pub fn stream_to_host_capture(
-        &mut self,
-        max_bytes: usize,
-        done_future: Option<u32>,
-    ) -> Result<u32, String> {
-        let (rh, wh) = self.stream_new(Some(ResolvedType::Prim(PlanPrim::U8)))?;
-        if let Some(pair) = self.streams.get_mut(&rh) {
-            pair.host_sink = Some(HostStreamSink::Capture {
-                buf: Vec::new(),
-                max_bytes,
-                done_future,
-            });
-        }
-        self.stream_end_to_pair.remove(&rh);
-        Ok(wh)
-    }
-
-    /// Drains all currently readable bytes from a guest-owned readable `stream<u8>`
-    /// (used by WASI 0.3 host sinks like `stdout.write-via-stream` or `http.client.send`).
+    /// Drains currently readable bytes from a guest-owned readable `stream<u8>`
+    /// (capped at `MAX_HOST_DRAIN_BYTES` and read in bounded chunks).
     pub fn drain_host_bytes_from_readable(&mut self, readable_h: u32) -> Result<Vec<u8>, String> {
-        let &(pair_id, is_readable) = self
-            .stream_end_to_pair
-            .get(&readable_h)
-            .ok_or_else(|| format!("invalid stream readable handle {readable_h}"))?;
-        if !is_readable {
-            return Err(format!("handle {readable_h} is not a readable stream end"));
-        }
         let mut out = Vec::new();
-        let mut wake_writer: Option<(Option<u32>, WaitEvent)> = None;
-        if let Some(pair) = self.streams.get_mut(&pair_id) {
-            if let Some(HostStreamSource::Bytes { buf, .. }) = &mut pair.host_source {
-                out.extend(buf.drain(..));
-            }
-            if let Some(w) = pair.pending_write.take() {
-                if w.len > 0 {
-                    let mem = w
-                        .mem_id
-                        .ok_or_else(|| "stream writer missing memory".to_owned())?;
-                    let mut tmp = vec![0u8; w.len as usize];
-                    if !guest_mem_read(mem, w.ptr, &mut tmp) {
-                        return Err("guest memory read fault on stream write".to_owned());
-                    }
-                    out.extend_from_slice(&tmp);
-                }
-                wake_writer = Some((
-                    pair.write_ws,
-                    WaitEvent {
-                        code: EVENT_STREAM_WRITE,
-                        handle: pair.writable_h,
-                        payload: pack_stream_result(RETURN_COMPLETED, w.len),
-                    },
-                ));
-            }
-        }
-        if let Some((ws, ev)) = wake_writer {
-            self.emit_waitable_event(ws, ev);
-        }
+        let _ = self.drain_host_bytes_step(readable_h, &mut out, MAX_HOST_DRAIN_BYTES)?;
         Ok(out)
     }
 
     /// Incrementally drains readable bytes from a guest-owned `stream<u8>` into
     /// `dst` (capped at `max_bytes`), waking any blocked writer, and returns
-    /// `Ok(true)` once the writable end has closed (EOF) or `max_bytes` is hit.
+    /// `Ok((progressed, eof))` once the writable end closes or `max_bytes` is hit.
     pub fn drain_host_bytes_step(
         &mut self,
         readable_h: u32,
@@ -904,16 +818,25 @@ impl AsyncState {
             }
             if let Some(w) = pair.pending_write.take() {
                 let room = max_bytes.saturating_sub(dst.len());
-                let n = (w.len as usize).min(room);
+                let n = (w.len as usize).min(room).min(MAX_PACKED_28BIT as usize);
                 if n > 0 {
                     let mem = w
                         .mem_id
                         .ok_or_else(|| "stream writer missing memory".to_owned())?;
-                    let mut tmp = vec![0u8; n];
-                    if !guest_mem_read(mem, w.ptr, &mut tmp) {
-                        return Err("guest memory read fault on stream write".to_owned());
+                    let mut copied = 0usize;
+                    let mut tmp = vec![0u8; n.min(STREAM_COPY_CHUNK)];
+                    while copied < n {
+                        let chunk = (n - copied).min(tmp.len());
+                        let sp = w
+                            .ptr
+                            .checked_add(copied as u32)
+                            .ok_or("stream writer pointer overflow")?;
+                        if !guest_mem_read(mem, sp, &mut tmp[..chunk]) {
+                            return Err("guest memory read fault on stream write".to_owned());
+                        }
+                        dst.extend_from_slice(&tmp[..chunk]);
+                        copied += chunk;
                     }
-                    dst.extend_from_slice(&tmp);
                 }
                 progressed = true;
                 let status = if n < w.len as usize {
@@ -960,70 +883,107 @@ impl AsyncState {
 
         // 1. Host-backed source (bytes or typed values).
         if let Some(src) = &mut pair.host_source {
-            return match src {
+            match src {
                 HostStreamSource::Bytes { buf: q, eof } => {
                     if !q.is_empty() {
-                        let n = (buf.len as usize).min(q.len());
+                        let n = (buf.len as usize)
+                            .min(q.len())
+                            .min(MAX_PACKED_28BIT as usize);
                         if n > 0 {
                             let mem = buf
                                 .mem_id
                                 .ok_or_else(|| "stream.read requires memory option".to_owned())?;
-                            let mut chunk = vec![0u8; n];
-                            for b in &mut chunk {
-                                *b = q.pop_front().unwrap();
-                            }
-                            if !guest_mem_write(mem, buf.ptr, &chunk) {
-                                return Err("guest memory write fault in stream.read".to_owned());
+                            let mut copied = 0usize;
+                            let mut chunk = vec![0u8; n.min(STREAM_COPY_CHUNK)];
+                            while copied < n {
+                                let step = (n - copied).min(chunk.len());
+                                for b in &mut chunk[..step] {
+                                    *b = q.pop_front().unwrap();
+                                }
+                                let dp = buf
+                                    .ptr
+                                    .checked_add(copied as u32)
+                                    .ok_or("stream.read dst pointer overflow")?;
+                                if !guest_mem_write(mem, dp, &chunk[..step]) {
+                                    return Err(
+                                        "guest memory write fault in stream.read".to_owned()
+                                    );
+                                }
+                                copied += step;
                             }
                         }
-                        Ok(pack_stream_result(RETURN_COMPLETED, n as u32))
+                        return Ok(pack_stream_result(RETURN_COMPLETED, n as u32));
                     } else if *eof || pair.writable_dropped {
-                        Ok(pack_stream_result(RETURN_DROPPED, 0))
+                        return Ok(pack_stream_result(RETURN_DROPPED, 0));
                     } else {
                         pair.pending_read = Some(buf);
-                        Ok(BLOCKED)
+                        return Ok(BLOCKED);
                     }
                 }
                 HostStreamSource::Values { items, eof } => {
                     if !items.is_empty() {
-                        let n = (buf.len as usize).min(items.len());
+                        let n = (buf.len as usize)
+                            .min(items.len())
+                            .min(MAX_PACKED_28BIT as usize);
+                        let mut queued: Vec<DeferredLowerResult> = Vec::new();
                         if n > 0 {
                             let elem_ty = pair
                                 .elem_ty
                                 .clone()
                                 .ok_or_else(|| "missing stream element type".to_owned())?;
-                            let (elem_sz, _) = size_align(&elem_ty)?;
-                            let lctx = LowerCtx {
-                                mem_id: buf.mem_id,
-                                realloc_slot: buf.realloc_slot,
-                                encoding: buf.encoding,
-                            };
+                            let (elem_sz, elem_align) = size_align(&elem_ty)?;
+                            if !buf.ptr.is_multiple_of(elem_align) {
+                                return Err("misaligned stream.read destination pointer".to_owned());
+                            }
+                            // Pre-validate all destination offsets before popping items.
+                            for i in 0..n {
+                                let off = (i as u32)
+                                    .checked_mul(elem_sz)
+                                    .ok_or("stream.read offset overflow")?;
+                                buf.ptr
+                                    .checked_add(off)
+                                    .ok_or("stream.read dst pointer overflow")?;
+                            }
+                            queued.reserve(n);
                             for i in 0..n {
                                 let val = items.pop_front().unwrap();
-                                let dst = buf
-                                    .ptr
-                                    .checked_add((i as u32).saturating_mul(elem_sz))
-                                    .ok_or("stream.read dst pointer overflow")?;
-                                lower_value_to_mem(lctx, &elem_ty, &val, dst, 0)?;
+                                let dst = buf.ptr + (i as u32) * elem_sz;
+                                queued.push(DeferredLowerResult {
+                                    sink: CallerResultSink {
+                                        mem_id: buf.mem_id,
+                                        realloc_slot: buf.realloc_slot,
+                                        encoding: buf.encoding,
+                                        retptr: dst,
+                                        result_ty: Some(elem_ty.clone()),
+                                    },
+                                    val,
+                                });
                             }
                         }
-                        Ok(pack_stream_result(RETURN_COMPLETED, n as u32))
+                        for item in queued {
+                            self.deferred_lowers.push_back(item);
+                        }
+                        return Ok(pack_stream_result(RETURN_COMPLETED, n as u32));
                     } else if *eof || pair.writable_dropped {
-                        Ok(pack_stream_result(RETURN_DROPPED, 0))
+                        return Ok(pack_stream_result(RETURN_DROPPED, 0));
                     } else {
                         pair.pending_read = Some(buf);
-                        Ok(BLOCKED)
+                        return Ok(BLOCKED);
                     }
                 }
-            };
+            }
         }
 
         // 2. Rendezvous with an already-waiting guest writer.
         if let Some(writer) = pair.pending_write.take() {
             let elem_ty = pair.elem_ty.clone();
-            let count = transfer_stream_items(elem_ty.as_ref(), &writer, &buf)?;
+            let mut deferred = Vec::new();
+            let count = transfer_stream_items(elem_ty.as_ref(), &writer, &buf, &mut deferred)?;
             let write_ws = pair.write_ws;
             let writable_h = pair.writable_h;
+            for item in deferred {
+                self.deferred_lowers.push_back(item);
+            }
             self.emit_waitable_event(
                 write_ws,
                 WaitEvent {
@@ -1053,132 +1013,38 @@ impl AsyncState {
         if is_readable {
             return Err(format!("handle {handle} is not a writable stream end"));
         }
-        let mut complete_future: Option<(u32, CanonVal)> = None;
-        let res = {
-            let pair = self
-                .streams
-                .get_mut(&pair_id)
-                .ok_or_else(|| format!("missing stream {pair_id}"))?;
-            if pair.pending_write.is_some() {
-                return Err(format!("concurrent stream.write on handle {handle}"));
-            }
-
-            // 1. Host-backed sink (capture or OS fd/socket).
-            if let Some(sink) = &mut pair.host_sink {
-                let n = buf.len as usize;
-                let mut data = vec![0u8; n];
-                if n > 0 {
-                    let mem = buf
-                        .mem_id
-                        .ok_or_else(|| "stream.write requires memory option".to_owned())?;
-                    if !guest_mem_read(mem, buf.ptr, &mut data) {
-                        return Err("guest memory read fault in stream.write".to_owned());
-                    }
-                }
-                match sink {
-                    HostStreamSink::Capture {
-                        buf: cap_buf,
-                        max_bytes,
-                        ..
-                    } => {
-                        let room = max_bytes.saturating_sub(cap_buf.len());
-                        if n > room {
-                            return Ok(pack_stream_result(RETURN_DROPPED, 0));
-                        }
-                        cap_buf.extend_from_slice(&data);
-                        return Ok(pack_stream_result(RETURN_COMPLETED, n as u32));
-                    }
-                    HostStreamSink::Fd {
-                        fd_cap,
-                        offset,
-                        append,
-                        is_socket,
-                        done_future,
-                        failed_errno,
-                    } => {
-                        if failed_errno.is_some() {
-                            return Ok(pack_stream_result(RETURN_DROPPED, 0));
-                        }
-                        let mut written = 0usize;
-                        while written < data.len() {
-                            let chunk =
-                                &data[written..(written + STREAM_COPY_CHUNK).min(data.len())];
-                            let sqe = if *is_socket {
-                                GuestSqe {
-                                    opcode: crate::host::OP_NET_SEND,
-                                    handle: *fd_cap,
-                                    ptr: chunk.as_ptr() as u32,
-                                    len: chunk.len() as u32,
-                                    ..GuestSqe::default()
-                                }
-                            } else {
-                                GuestSqe {
-                                    opcode: crate::host::OP_FS_WRITE,
-                                    flags: if *append {
-                                        crate::host::FS_WRITE_APPEND
-                                    } else {
-                                        0
-                                    },
-                                    handle: *fd_cap,
-                                    ptr: chunk.as_ptr() as u32,
-                                    len: chunk.len() as u32,
-                                    arg: offset.unwrap_or(u64::MAX),
-                                    user_data: 0,
-                                }
-                            };
-                            let cqe = crate::host::ring_submit_one(sqe);
-                            if cqe.status < 0 {
-                                *failed_errno = Some(cqe.aux as i32);
-                                if let Some(fh) = done_future.take() {
-                                    complete_future = Some((
-                                        fh,
-                                        CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(1))))),
-                                    ));
-                                }
-                                break;
-                            }
-                            let step = cqe.status as usize;
-                            written += step;
-                            if let Some(off) = offset.as_mut() {
-                                *off = off.saturating_add(step as u64);
-                            }
-                            if step == 0 {
-                                break;
-                            }
-                        }
-                        if failed_errno.is_some() {
-                            Ok(pack_stream_result(RETURN_DROPPED, written as u32))
-                        } else {
-                            Ok(pack_stream_result(RETURN_COMPLETED, written as u32))
-                        }
-                    }
-                }
-            } else if let Some(reader) = pair.pending_read.take() {
-                // 2. Rendezvous with an already-waiting guest reader.
-                let elem_ty = pair.elem_ty.clone();
-                let count = transfer_stream_items(elem_ty.as_ref(), &buf, &reader)?;
-                let read_ws = pair.read_ws;
-                let readable_h = pair.readable_h;
-                self.emit_waitable_event(
-                    read_ws,
-                    WaitEvent {
-                        code: EVENT_STREAM_READ,
-                        handle: readable_h,
-                        payload: pack_stream_result(RETURN_COMPLETED, count),
-                    },
-                );
-                return Ok(pack_stream_result(RETURN_COMPLETED, count));
-            } else if pair.readable_dropped {
-                return Ok(pack_stream_result(RETURN_DROPPED, 0));
-            } else {
-                pair.pending_write = Some(buf);
-                return Ok(BLOCKED);
-            }
-        };
-        if let Some((fh, val)) = complete_future {
-            let _ = self.resolve_host_future(fh, Some(val));
+        let pair = self
+            .streams
+            .get_mut(&pair_id)
+            .ok_or_else(|| format!("missing stream {pair_id}"))?;
+        if pair.pending_write.is_some() {
+            return Err(format!("concurrent stream.write on handle {handle}"));
         }
-        res
+
+        if let Some(reader) = pair.pending_read.take() {
+            let elem_ty = pair.elem_ty.clone();
+            let mut deferred = Vec::new();
+            let count = transfer_stream_items(elem_ty.as_ref(), &buf, &reader, &mut deferred)?;
+            let read_ws = pair.read_ws;
+            let readable_h = pair.readable_h;
+            for item in deferred {
+                self.deferred_lowers.push_back(item);
+            }
+            self.emit_waitable_event(
+                read_ws,
+                WaitEvent {
+                    code: EVENT_STREAM_READ,
+                    handle: readable_h,
+                    payload: pack_stream_result(RETURN_COMPLETED, count),
+                },
+            );
+            Ok(pack_stream_result(RETURN_COMPLETED, count))
+        } else if pair.readable_dropped {
+            Ok(pack_stream_result(RETURN_DROPPED, 0))
+        } else {
+            pair.pending_write = Some(buf);
+            Ok(BLOCKED)
+        }
     }
 
     pub fn stream_cancel_read(&mut self, handle: u32) -> Result<u32, String> {
@@ -1272,7 +1138,7 @@ impl AsyncState {
             self.stream_end_to_pair.insert(handle, (pair_id, true));
             return Err(format!("handle {handle} is not a writable stream end"));
         }
-        let (write_ws, wake_reader, done_future, captured, should_remove) = {
+        let (write_ws, wake_reader, should_remove) = {
             let pair = self
                 .streams
                 .get_mut(&pair_id)
@@ -1291,48 +1157,13 @@ impl AsyncState {
             } else {
                 None
             };
-            let mut done_f: Option<(u32, CanonVal)> = None;
-            let mut cap: Option<Vec<u8>> = None;
-            match pair.host_sink.take() {
-                Some(HostStreamSink::Capture {
-                    buf, done_future, ..
-                }) => {
-                    cap = Some(buf);
-                    if let Some(fh) = done_future {
-                        done_f = Some((fh, CanonVal::Result(Ok(None))));
-                    }
-                }
-                Some(HostStreamSink::Fd {
-                    done_future: Some(fh),
-                    failed_errno,
-                    ..
-                }) => {
-                    let v = if failed_errno.is_some() {
-                        CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(1)))))
-                    } else {
-                        CanonVal::Result(Ok(None))
-                    };
-                    done_f = Some((fh, v));
-                }
-                Some(HostStreamSink::Fd {
-                    done_future: None, ..
-                })
-                | None => {}
-            }
-            let remove = pair.readable_dropped
-                || pair.host_sink.is_none()
-                    && !self.stream_end_to_pair.contains_key(&pair.readable_h);
-            (pair.write_ws.take(), wake, done_f, cap, remove)
+            let remove =
+                pair.readable_dropped || !self.stream_end_to_pair.contains_key(&pair.readable_h);
+            (pair.write_ws.take(), wake, remove)
         };
-        if let Some(buf) = captured {
-            self.captured_streams.insert(handle, buf);
-        }
         self.detach_from_waitable_set(write_ws, handle);
         if let Some((ws, ev)) = wake_reader {
             self.emit_waitable_event(ws, ev);
-        }
-        if let Some((fh, val)) = done_future {
-            let _ = self.resolve_host_future(fh, Some(val));
         }
         if should_remove {
             self.streams.remove(&pair_id);
@@ -1394,6 +1225,7 @@ impl AsyncState {
         let Some(&(pair_id, true)) = self.future_end_to_pair.get(&readable_h) else {
             return Ok(());
         };
+        let mut deferred_item: Option<DeferredLowerResult> = None;
         let wake = {
             let Some(pair) = self.futures.get_mut(&pair_id) else {
                 return Ok(());
@@ -1402,13 +1234,21 @@ impl AsyncState {
                 return Ok(());
             }
             if let Some(reader) = pair.pending_read.take() {
-                if let (Some(ty), Some(v)) = (pair.elem_ty.as_ref(), val.as_ref()) {
-                    let lctx = LowerCtx {
-                        mem_id: reader.mem_id,
-                        realloc_slot: reader.realloc_slot,
-                        encoding: reader.encoding,
-                    };
-                    lower_value_to_mem(lctx, ty, v, reader.ptr, 0)?;
+                if let (Some(ty), Some(v)) = (pair.elem_ty.as_ref(), val) {
+                    let (_, align) = size_align(ty)?;
+                    if !reader.ptr.is_multiple_of(align) {
+                        return Err("misaligned future.read destination pointer".to_owned());
+                    }
+                    deferred_item = Some(DeferredLowerResult {
+                        sink: CallerResultSink {
+                            mem_id: reader.mem_id,
+                            realloc_slot: reader.realloc_slot,
+                            encoding: reader.encoding,
+                            retptr: reader.ptr,
+                            result_ty: Some(ty.clone()),
+                        },
+                        val: v,
+                    });
                 }
                 pair.completed = true;
                 Some((
@@ -1424,6 +1264,9 @@ impl AsyncState {
                 None
             }
         };
+        if let Some(item) = deferred_item {
+            self.deferred_lowers.push_back(item);
+        }
         if let Some((ws, ev)) = wake {
             self.emit_waitable_event(ws, ev);
         }
@@ -1459,27 +1302,41 @@ impl AsyncState {
         }
 
         // 1. Pre-resolved host value.
-        if let Some(val_opt) = pair.host_value.take() {
-            let ty_opt = reader_elem_ty.or(pair.elem_ty.as_ref());
-            if let (Some(ty), Some(v)) = (ty_opt, val_opt.as_ref()) {
-                let lctx = LowerCtx {
-                    mem_id: buf.mem_id,
-                    realloc_slot: buf.realloc_slot,
-                    encoding: buf.encoding,
-                };
-                lower_value_to_mem(lctx, ty, v, buf.ptr, 0)?;
+        if pair.host_value.is_some() {
+            let ty_opt = reader_elem_ty.or(pair.elem_ty.as_ref()).cloned();
+            if let Some(ref ty) = ty_opt {
+                let (_, align) = size_align(ty)?;
+                if !buf.ptr.is_multiple_of(align) {
+                    return Err("misaligned future.read destination pointer".to_owned());
+                }
             }
+            let val_opt = pair.host_value.take().unwrap();
             pair.completed = true;
+            if let (Some(ty), Some(v)) = (ty_opt, val_opt) {
+                self.deferred_lowers.push_back(DeferredLowerResult {
+                    sink: CallerResultSink {
+                        mem_id: buf.mem_id,
+                        realloc_slot: buf.realloc_slot,
+                        encoding: buf.encoding,
+                        retptr: buf.ptr,
+                        result_ty: Some(ty),
+                    },
+                    val: v,
+                });
+            }
             return Ok(RETURN_COMPLETED);
         }
 
         // 2. Rendezvous with an already-waiting guest writer.
         if let Some(writer) = pair.pending_write.take() {
             let elem_ty = pair.elem_ty.clone();
-            transfer_future_item(elem_ty.as_ref(), &writer, &buf)?;
+            let deferred = transfer_future_item(elem_ty.as_ref(), &writer, &buf)?;
             pair.completed = true;
             let write_ws = pair.write_ws;
             let writable_h = pair.writable_h;
+            if let Some(item) = deferred {
+                self.deferred_lowers.push_back(item);
+            }
             self.emit_waitable_event(
                 write_ws,
                 WaitEvent {
@@ -1520,10 +1377,13 @@ impl AsyncState {
 
         if let Some(reader) = pair.pending_read.take() {
             let elem_ty = pair.elem_ty.clone();
-            transfer_future_item(elem_ty.as_ref(), &buf, &reader)?;
+            let deferred = transfer_future_item(elem_ty.as_ref(), &buf, &reader)?;
             pair.completed = true;
             let read_ws = pair.read_ws;
             let readable_h = pair.readable_h;
+            if let Some(item) = deferred {
+                self.deferred_lowers.push_back(item);
+            }
             self.emit_waitable_event(
                 read_ws,
                 WaitEvent {
@@ -1754,6 +1614,7 @@ impl AsyncState {
                 exited: false,
                 parent_subtask: subtask_h,
                 caller_sink,
+                borrowed_handles: Vec::new(),
                 notified_started: initial_subtask_state == SUBTASK_STARTED,
             },
         );
@@ -1761,33 +1622,6 @@ impl AsyncState {
             self.enqueue_task(task_id);
         }
         Ok((task_id, subtask_h, initial_subtask_state))
-    }
-
-    /// Creates a host-backed async subtask whose completion will arrive via an
-    /// in-flight `sho.ring_enter` SQE (timer or `OP_IO_POLL`).
-    pub fn spawn_host_ring_subtask(
-        &mut self,
-        caller_sink: Option<CallerResultSink>,
-        ring_ud: u64,
-        op: PendingRingOp,
-    ) -> Result<u32, String> {
-        let h = self.alloc_handle()?;
-        self.subtasks.insert(
-            h,
-            SubtaskEntry {
-                handle: h,
-                child_task_id: None,
-                state: SUBTASK_STARTED,
-                waitable_set: None,
-                pending_event: None,
-                dropped: false,
-                caller_sink,
-                host_result: None,
-                ring_user_data: Some(ring_ud),
-            },
-        );
-        self.pending_ring_ops.insert(ring_ud, op);
-        Ok(h)
     }
 
     /// Submits an async `OP_TIMEOUT` SQE for `duration_ns` backed by a waitable
@@ -2043,6 +1877,14 @@ impl AsyncState {
             ));
         }
         self.detach_from_waitable_set(sub.waitable_set, sub_h);
+        if let Some(tid) = sub.child_task_id
+            && let Some(t) = self.tasks.get_mut(&tid)
+        {
+            t.parent_subtask = None;
+            if t.exited {
+                self.tasks.remove(&tid);
+            }
+        }
         Ok(())
     }
 
@@ -2115,13 +1957,6 @@ impl AsyncState {
                             CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(u32::from(code))))))
                         }
                     }
-                    HostPollAction::TcpAccept { .. } | HostPollAction::UdpReady { .. } => {
-                        if cqe.status >= 0 {
-                            CanonVal::Result(Ok(None))
-                        } else {
-                            CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(0)))))
-                        }
-                    }
                 };
                 let sink = self.subtasks.get_mut(&subtask_handle).and_then(|s| {
                     s.ring_user_data = None;
@@ -2157,13 +1992,16 @@ impl AsyncState {
     }
 }
 
-/// Transfers `min(reader.len, writer.len)` items between two guest memories.
+/// Transfers `min(reader.len, writer.len)` items between two guest memories,
+/// deferring typed Canonical ABI lowers into `deferred` so `realloc` runs
+/// outside `ACTIVE`'s `RefCell` borrow.
 fn transfer_stream_items(
     elem_ty: Option<&ResolvedType>,
     writer: &GuestIoBuf,
     reader: &GuestIoBuf,
+    deferred: &mut Vec<DeferredLowerResult>,
 ) -> Result<u32, String> {
-    let count = reader.len.min(writer.len);
+    let count = reader.len.min(writer.len).min(MAX_PACKED_28BIT);
     if count == 0 {
         return Ok(0);
     }
@@ -2204,55 +2042,80 @@ fn transfer_stream_items(
         return Ok(count);
     }
 
-    // General Canonical ABI element lift + lower.
-    let (elem_sz, _) = size_align(ty)?;
+    // General Canonical ABI element lift + deferred lower.
+    let (elem_sz, elem_align) = size_align(ty)?;
+    if elem_sz == 0 {
+        // Zero-sized Canonical ABI type carries no payload bytes; O(1) transfer.
+        return Ok(count);
+    }
+    if !writer.ptr.is_multiple_of(elem_align) || !reader.ptr.is_multiple_of(elem_align) {
+        return Err("misaligned stream buffer pointer".to_owned());
+    }
     let lift_ctx = LiftCtx {
         mem_id: writer.mem_id,
         encoding: writer.encoding,
     };
-    let lower_ctx = LowerCtx {
-        mem_id: reader.mem_id,
-        realloc_slot: reader.realloc_slot,
-        encoding: reader.encoding,
-    };
     let mut budget = 16 * 1024 * 1024usize;
     for i in 0..count {
+        let off = i
+            .checked_mul(elem_sz)
+            .ok_or("stream element offset overflow")?;
         let sp = writer
             .ptr
-            .checked_add(i.saturating_mul(elem_sz))
+            .checked_add(off)
             .ok_or("stream.write pointer overflow")?;
         let dp = reader
             .ptr
-            .checked_add(i.saturating_mul(elem_sz))
+            .checked_add(off)
             .ok_or("stream.read pointer overflow")?;
         let val = lift_value_from_mem(lift_ctx, ty, sp, 0, &mut budget)?;
-        lower_value_to_mem(lower_ctx, ty, &val, dp, 0)?;
+        deferred.push(DeferredLowerResult {
+            sink: CallerResultSink {
+                mem_id: reader.mem_id,
+                realloc_slot: reader.realloc_slot,
+                encoding: reader.encoding,
+                retptr: dp,
+                result_ty: Some(ty.clone()),
+            },
+            val,
+        });
     }
     Ok(count)
 }
 
-/// Transfers one item between a guest future writer and guest future reader.
+/// Transfers one item between a guest future writer and guest future reader,
+/// returning a deferred lower executed outside `ACTIVE`'s `RefCell` borrow.
 fn transfer_future_item(
     elem_ty: Option<&ResolvedType>,
     writer: &GuestIoBuf,
     reader: &GuestIoBuf,
-) -> Result<(), String> {
+) -> Result<Option<DeferredLowerResult>, String> {
     let Some(ty) = elem_ty else {
-        return Ok(());
+        return Ok(None);
     };
+    let (elem_sz, elem_align) = size_align(ty)?;
+    if elem_sz == 0 {
+        return Ok(None);
+    }
+    if !writer.ptr.is_multiple_of(elem_align) || !reader.ptr.is_multiple_of(elem_align) {
+        return Err("misaligned future buffer pointer".to_owned());
+    }
     let lift_ctx = LiftCtx {
         mem_id: writer.mem_id,
         encoding: writer.encoding,
     };
-    let lower_ctx = LowerCtx {
-        mem_id: reader.mem_id,
-        realloc_slot: reader.realloc_slot,
-        encoding: reader.encoding,
-    };
     let mut budget = 16 * 1024 * 1024usize;
     let val = lift_value_from_mem(lift_ctx, ty, writer.ptr, 0, &mut budget)?;
-    lower_value_to_mem(lower_ctx, ty, &val, reader.ptr, 0)?;
-    Ok(())
+    Ok(Some(DeferredLowerResult {
+        sink: CallerResultSink {
+            mem_id: reader.mem_id,
+            realloc_slot: reader.realloc_slot,
+            encoding: reader.encoding,
+            retptr: reader.ptr,
+            result_ty: Some(ty.clone()),
+        },
+        val,
+    }))
 }
 
 /// Encodes `msg` into guest memory via `realloc` and writes `(ptr, len)` at `retptr`.

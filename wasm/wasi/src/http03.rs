@@ -302,8 +302,11 @@ fn dispatch_http_types_03(
         }
         "[static]request.consume-body" => {
             let req_h = arg_u32(args, 0);
-            let _res_fut = arg_u32(args, 1);
+            let res_fut = arg_u32(args, 1);
             let retptr = arg_u32(args, 2);
+            if res_fut != 0 {
+                let _ = rt.async_state.future_drop_readable(res_fut);
+            }
             let Some(HostResource::HttpRequest {
                 body_bytes,
                 body_stream,
@@ -348,9 +351,21 @@ fn dispatch_http_types_03(
         }
         "[resource-drop]request" => {
             let h = arg_u32(args, 0);
-            let _ = rt
+            if let Some(HostResource::HttpRequest {
+                body_stream,
+                trailers_future,
+                ..
+            }) = rt
                 .resources
-                .drop_resource_matching(h, |r| matches!(r, HostResource::HttpRequest { .. }))?;
+                .drop_resource_matching(h, |r| matches!(r, HostResource::HttpRequest { .. }))?
+            {
+                if let Some(sh) = body_stream {
+                    let _ = rt.async_state.stream_drop_readable(sh);
+                }
+                if let Some(fh) = trailers_future {
+                    let _ = rt.async_state.future_drop_readable(fh);
+                }
+            }
             Ok(DispatchStep::Done(Vec::new()))
         }
         // `[static]response.new(headers, contents: option<stream<u8>>, trailers: future<...>) -> (response, future<result<_, error-code>>)`
@@ -422,8 +437,11 @@ fn dispatch_http_types_03(
         }
         "[static]response.consume-body" => {
             let resp_h = arg_u32(args, 0);
-            let _res_fut = arg_u32(args, 1);
+            let res_fut = arg_u32(args, 1);
             let retptr = arg_u32(args, 2);
+            if res_fut != 0 {
+                let _ = rt.async_state.future_drop_readable(res_fut);
+            }
             let Some(HostResource::HttpResponse {
                 body_bytes,
                 body_stream,
@@ -468,9 +486,21 @@ fn dispatch_http_types_03(
         }
         "[resource-drop]response" => {
             let h = arg_u32(args, 0);
-            let _ = rt
+            if let Some(HostResource::HttpResponse {
+                body_stream,
+                trailers_future,
+                ..
+            }) = rt
                 .resources
-                .drop_resource_matching(h, |r| matches!(r, HostResource::HttpResponse { .. }))?;
+                .drop_resource_matching(h, |r| matches!(r, HostResource::HttpResponse { .. }))?
+            {
+                if let Some(sh) = body_stream {
+                    let _ = rt.async_state.stream_drop_readable(sh);
+                }
+                if let Some(fh) = trailers_future {
+                    let _ = rt.async_state.future_drop_readable(fh);
+                }
+            }
             Ok(DispatchStep::Done(Vec::new()))
         }
         _ => Err(format!("unsupported wasi:http/types@0.3::{name}")),
@@ -501,13 +531,17 @@ fn dispatch_http_client_03(
         body_bytes,
         body_stream,
         trailers,
-        ..
+        trailers_future,
     }) = rt
         .resources
         .drop_resource_matching(req_h, |r| matches!(r, HostResource::HttpRequest { .. }))?
     else {
         return Err(format!("invalid http request handle {req_h}"));
     };
+
+    if let Some(fh) = trailers_future {
+        let _ = rt.async_state.future_drop_readable(fh);
+    }
 
     let body = if let Some(sh) = body_stream {
         let b = rt.async_state.drain_host_bytes_from_readable(sh)?;

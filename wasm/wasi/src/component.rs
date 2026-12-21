@@ -1,21 +1,21 @@
-//! Component Model `SHCP` v2 execution engine supporting nested component
-//! instantiation, `AliasTarget::Outer`, component `start`, and full
-//! cross-component Canonical ABI marshaling.
+//! Component Model `SHCP` v3 execution engine supporting nested component
+//! instantiation, `AliasTarget::Outer`, component `start`, Component Model
+//! Async, and full cross-component Canonical ABI marshaling.
 
 use std::collections::BTreeMap;
 
 use crate::async_abi::{
     AsyncLiftedTarget, AsyncState, BLOCKED, CallerResultSink, GuestIoBuf, SUBTASK_RETURNED,
     YIELD_TAG_SYNC_FUTURE_READ, YIELD_TAG_SYNC_FUTURE_WRITE, YIELD_TAG_SYNC_STREAM_READ,
-    YIELD_TAG_SYNC_STREAM_WRITE, YIELD_TAG_SYNC_SUBTASK_WAIT, YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD,
-    lower_error_context_debug_message, pack_subtask_start,
+    YIELD_TAG_SYNC_STREAM_WRITE, YIELD_TAG_SYNC_SUBTASK_CANCEL, YIELD_TAG_SYNC_SUBTASK_WAIT,
+    YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, lower_error_context_debug_message, pack_subtask_start,
 };
 use crate::canon::{
     BorrowGuard, CanonVal, LiftCtx, LowerCtx, ResolvedFuncType, ResolvedType, cabi_alloc,
     lift_async_lowered_call_args, lift_lifted_call_result, lift_lowered_call_args,
     lift_task_return_value, lower_lifted_call_params, lower_lowered_call_result,
     read_cabi_string_budgeted, resolve_func_type, resolve_val_type, validate_and_borrow_resources,
-    write_cabi_bytes, write_cabi_string,
+    validate_return_resource, write_cabi_bytes, write_cabi_string,
 };
 use crate::core_scan::scan_core_module;
 use crate::host::{CoreVal, guest_mem_write, module_call, module_compile, proc_stdio_handles};
@@ -495,6 +495,15 @@ pub enum DispatchStep {
         handle: u32,
         mem_id: Option<u32>,
         retptr: u32,
+    },
+    /// Yield from a stackful sub-fiber waiting for a synchronous cross-component
+    /// call into an async lifted callee, lowering its result upon resume.
+    FiberYieldSyncCall {
+        handle: u32,
+        child_task_id: u32,
+        caller_lower: LowerCtx,
+        result_ty: Option<ResolvedType>,
+        caller_retptr: Option<u32>,
     },
     /// Drive the cooperative async scheduler on the main fiber until `ws_h` fires.
     DriveWaitableSet {
@@ -1863,11 +1872,21 @@ impl ComponentRuntime {
                             encoding: callee.encoding,
                             sig: callee.sig,
                         };
-                        let (_tid, sub_h, state) = self
+                        let (tid, sub_h, state) = match self
                             .async_state
-                            .spawn_async_task(target, arg_vals, sink, true)?;
+                            .spawn_async_task(target, arg_vals, sink, true)
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.release_borrows(&borrowed_handles);
+                                self.reclaim_moved_own_handles(&_moved);
+                                return Err(e);
+                            }
+                        };
+                        if let Some(t) = self.async_state.tasks.get_mut(&tid) {
+                            t.borrowed_handles = borrowed_handles;
+                        }
                         let h = sub_h.unwrap_or(0);
-                        self.release_borrows(&borrowed_handles);
                         return Ok(DispatchStep::Done(vec![CoreVal::I32(
                             pack_subtask_start(state, h) as i32,
                         )]));
@@ -1923,27 +1942,39 @@ impl ComponentRuntime {
                         encoding: callee.encoding,
                         sig: callee.sig.clone(),
                     };
-                    let (_tid, sub_h, _) = self
+                    let (tid, sub_h, _) = match self
                         .async_state
-                        .spawn_async_task(target, arg_vals, None, true)?;
+                        .spawn_async_task(target, arg_vals, None, true)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.release_borrows(&borrowed_handles);
+                            self.reclaim_moved_own_handles(&_moved);
+                            return Err(e);
+                        }
+                    };
+                    if let Some(t) = self.async_state.tasks.get_mut(&tid) {
+                        t.borrowed_handles = borrowed_handles;
+                    }
                     let h = sub_h.unwrap_or(0);
-                    self.release_borrows(&borrowed_handles);
+                    let caller_lower = LowerCtx {
+                        mem_id: caller_mem_id,
+                        realloc_slot: caller_realloc_slot,
+                        encoding: caller_encoding,
+                    };
                     if self.async_state.is_in_stackful_sub_fiber() {
-                        return Ok(DispatchStep::FiberYieldWait {
-                            tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        return Ok(DispatchStep::FiberYieldSyncCall {
                             handle: h,
-                            mem_id: caller_mem_id,
-                            retptr: caller_retptr.unwrap_or(0),
+                            child_task_id: tid,
+                            caller_lower,
+                            result_ty: callee.sig.result,
+                            caller_retptr,
                         });
                     }
                     return Ok(DispatchStep::DriveSyncWait {
                         tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
                         handle: h,
-                        caller_lower: Some(LowerCtx {
-                            mem_id: caller_mem_id,
-                            realloc_slot: caller_realloc_slot,
-                            encoding: caller_encoding,
-                        }),
+                        caller_lower: Some(caller_lower),
                         result_ty: callee.sig.result,
                         caller_retptr,
                     });
@@ -1994,14 +2025,14 @@ impl ComponentRuntime {
                 if res == BLOCKED && !is_async {
                     if self.async_state.is_in_stackful_sub_fiber() {
                         return Ok(DispatchStep::FiberYieldWait {
-                            tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+                            tag: YIELD_TAG_SYNC_SUBTASK_CANCEL,
                             handle: h,
                             mem_id: None,
                             retptr: 0,
                         });
                     }
                     return Ok(DispatchStep::DriveSyncWait {
-                        tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        tag: YIELD_TAG_SYNC_SUBTASK_CANCEL,
                         handle: h,
                         caller_lower: None,
                         result_ty: None,
@@ -2016,7 +2047,10 @@ impl ComponentRuntime {
                 encoding,
             } => {
                 let lift_ctx = LiftCtx { mem_id, encoding };
-                let val = lift_task_return_value(lift_ctx, result_ty.as_ref(), args)?;
+                let mut val = lift_task_return_value(lift_ctx, result_ty.as_ref(), args)?;
+                if let (Some(ty), Some(v)) = (result_ty.as_ref(), val.as_mut()) {
+                    let _ = validate_return_resource(&mut self.resources, ty, v)?;
+                }
                 self.async_state.task_return(val)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
@@ -2265,6 +2299,9 @@ impl ComponentRuntime {
                     .ok_or_else(|| "error-context.debug-message requires memory".to_owned())?;
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
                 let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                if !retptr.is_multiple_of(4) {
+                    return Err("misaligned retptr in error-context.debug-message".to_owned());
+                }
                 let msg = self.async_state.error_context_message(h)?.to_owned();
                 Ok(DispatchStep::ErrorContextDebugMessage {
                     mem_id: mem,
@@ -2286,6 +2323,9 @@ impl ComponentRuntime {
             LoweredAction::WaitableSetWait { mem_id } => {
                 let ws_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
                 let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                if !retptr.is_multiple_of(4) {
+                    return Err("misaligned retptr in waitable-set.wait".to_owned());
+                }
                 if let Some(ev) = self.async_state.pop_waitable_set_event(ws_h)? {
                     let mut pair = [0u8; 8];
                     pair[0..4].copy_from_slice(&ev.handle.to_le_bytes());
@@ -2312,6 +2352,9 @@ impl ComponentRuntime {
             LoweredAction::WaitableSetPoll { mem_id } => {
                 let ws_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
                 let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                if !retptr.is_multiple_of(4) {
+                    return Err("misaligned retptr in waitable-set.poll".to_owned());
+                }
                 if let Some(ev) = self.async_state.pop_waitable_set_event(ws_h)? {
                     let mut pair = [0u8; 8];
                     pair[0..4].copy_from_slice(&ev.handle.to_le_bytes());
@@ -2443,6 +2486,26 @@ impl ComponentRuntime {
             &mut self.stream_trailers,
             dropped,
         );
+        match dropped {
+            HostResource::HttpRequest {
+                body_stream,
+                trailers_future,
+                ..
+            }
+            | HostResource::HttpResponse {
+                body_stream,
+                trailers_future,
+                ..
+            } => {
+                if let Some(sh) = body_stream {
+                    let _ = self.async_state.stream_drop_readable(*sh);
+                }
+                if let Some(fh) = trailers_future {
+                    let _ = self.async_state.future_drop_readable(*fh);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn reclaim_moved_own_handles(&mut self, handles: &[u32]) {
@@ -2910,6 +2973,7 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
             Ok(vec![CoreVal::I32(SUBTASK_RETURNED as i32)])
         }
         DispatchStep::FiberYieldWait { .. }
+        | DispatchStep::FiberYieldSyncCall { .. }
         | DispatchStep::DriveWaitableSet { .. }
         | DispatchStep::DrivePollOnce { .. }
         | DispatchStep::DriveSyncWait { .. } => {

@@ -31,8 +31,9 @@ mod abi {
     use crate::async_abi::{
         CALLBACK_EXIT, CALLBACK_POLL, CALLBACK_WAIT, CALLBACK_YIELD, EVENT_NONE,
         EVENT_TASK_CANCELLED, SUBTASK_RETURN_CANCELLED, SUBTASK_RETURNED, SUBTASK_START_CANCELLED,
-        SUBTASK_STARTED, TaskExecMode, TaskWaitState, YIELD_TAG_SYNC_SUBTASK_WAIT,
-        YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, execute_deferred_lower, unpack_callback_code,
+        SUBTASK_STARTED, TaskExecMode, TaskWaitState, YIELD_TAG_SYNC_SUBTASK_CANCEL,
+        YIELD_TAG_SYNC_SUBTASK_WAIT, YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, execute_deferred_lower,
+        unpack_callback_code,
     };
     use crate::canon::{CanonVal, LowerCtx, lower_lifted_call_params, lower_lowered_call_result};
     use crate::component::{
@@ -246,6 +247,44 @@ mod abi {
                         }
                     })
                 }
+                Ok(DispatchStep::FiberYieldSyncCall {
+                    handle,
+                    child_task_id,
+                    caller_lower,
+                    result_ty,
+                    caller_retptr,
+                }) => {
+                    // Use `YIELD_TAG_SYNC_SUBTASK_CANCEL` so `pick_next_task_step`
+                    // leaves the subtask intact until we read `return_val` and drop it.
+                    let res = fiber_yield([YIELD_TAG_SYNC_SUBTASK_CANCEL, handle, 0, 0])
+                        .map_err(|cqe| format!("sub-fiber yield failed ({})", cqe.status));
+                    res.and_then(|_| {
+                        let val = ACTIVE.with(|cell| {
+                            let mut g = cell.borrow_mut();
+                            let ActiveRuntime::Component(rt) = &mut *g else {
+                                return None;
+                            };
+                            let st = &mut rt.async_state;
+                            let v = st
+                                .tasks
+                                .get_mut(&child_task_id)
+                                .and_then(|t| t.return_val.take())
+                                .or_else(|| {
+                                    st.subtasks
+                                        .get_mut(&handle)
+                                        .and_then(|sub| sub.host_result.take())
+                                });
+                            let _ = st.subtask_drop(handle);
+                            v
+                        });
+                        lower_lowered_call_result(
+                            caller_lower,
+                            result_ty.as_ref(),
+                            val.as_ref(),
+                            caller_retptr,
+                        )
+                    })
+                }
                 Ok(DispatchStep::DriveWaitableSet {
                     ws_h,
                     mem_id,
@@ -264,6 +303,16 @@ mod abi {
                     caller_retptr,
                 }) => drive_until_sync_wait(tag, handle, caller_lower, result_ty, caller_retptr),
                 Ok(other) => finish_dispatch_step(other),
+                Err(e) => Err(e),
+            };
+            // Flush any deferred Canonical ABI lowers (from synchronous
+            // stream/future/subtask completions) outside `ACTIVE`'s borrow
+            // before returning to the guest!
+            let finished = match finished {
+                Ok(rets) => match flush_deferred_lowers() {
+                    Ok(()) => Ok(rets),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             };
             match finished {
@@ -722,7 +771,9 @@ mod abi {
                                     .pop_waitable_set_event(wsh)?
                                     .map(|e| [e.code, e.handle, e.payload, 0]),
                                 TaskWaitState::SyncWait { tag, handle } => {
-                                    if tag == YIELD_TAG_SYNC_SUBTASK_WAIT {
+                                    if tag == YIELD_TAG_SYNC_SUBTASK_WAIT
+                                        || tag == YIELD_TAG_SYNC_SUBTASK_CANCEL
+                                    {
                                         let done_st = st.subtasks.get(&handle).and_then(|s| {
                                             matches!(
                                                 s.state,
@@ -734,7 +785,9 @@ mod abi {
                                         });
                                         done_st.map(|s| {
                                             let _ = st.take_stashed_event(handle);
-                                            let _ = st.subtask_drop(handle);
+                                            if tag == YIELD_TAG_SYNC_SUBTASK_WAIT {
+                                                let _ = st.subtask_drop(handle);
+                                            }
                                             [s, 0, 0, 0]
                                         })
                                     } else {
@@ -783,7 +836,12 @@ mod abi {
             match code {
                 CALLBACK_EXIT => {
                     task.exited = true;
-                    if !task.returned {
+                    let borrows = core::mem::take(&mut task.borrowed_handles);
+                    let returned = task.returned;
+                    if !borrows.is_empty() {
+                        rt.release_borrows(&borrows);
+                    }
+                    if !returned {
                         return Err(
                             "async callback task returned EXIT without calling task.return or task.cancel"
                                 .to_owned(),
@@ -853,7 +911,9 @@ mod abi {
                                 handle,
                             };
                         }
-                        let already_done = if sync_tag == YIELD_TAG_SYNC_SUBTASK_WAIT {
+                        let already_done = if sync_tag == YIELD_TAG_SYNC_SUBTASK_WAIT
+                            || sync_tag == YIELD_TAG_SYNC_SUBTASK_CANCEL
+                        {
                             st.subtasks.get(&handle).is_some_and(|s| {
                                 matches!(
                                     s.state,
@@ -879,15 +939,23 @@ mod abi {
                     let ActiveRuntime::Component(rt) = &mut *g else {
                         return Err("component runtime unavailable".to_owned());
                     };
+                    let mut borrows = Vec::new();
+                    let mut returned = true;
                     if let Some(task) = rt.async_state.tasks.get_mut(&task_id) {
                         task.mode = TaskExecMode::Stackful { fiber_id: None };
+                        task.shadow_stack = Vec::new();
                         task.exited = true;
-                        if !task.returned {
-                            return Err(
-                                "stackful async task exited without calling task.return or task.cancel"
-                                    .to_owned(),
-                            );
-                        }
+                        borrows = core::mem::take(&mut task.borrowed_handles);
+                        returned = task.returned;
+                    }
+                    if !borrows.is_empty() {
+                        rt.release_borrows(&borrows);
+                    }
+                    if !returned {
+                        return Err(
+                            "stackful async task exited without calling task.return or task.cancel"
+                                .to_owned(),
+                        );
                     }
                     Ok(())
                 })
@@ -1028,6 +1096,14 @@ mod abi {
                 let fstep = match res {
                     Ok(s) => s,
                     Err(e) => {
+                        ACTIVE.with(|c| {
+                            if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut()
+                                && let Some(t) = rt.async_state.tasks.get_mut(&task_id)
+                            {
+                                t.mode = TaskExecMode::Stackful { fiber_id: None };
+                                t.shadow_stack = Vec::new();
+                            }
+                        });
                         fiber_drop(fid);
                         return Err(e);
                     }
@@ -1055,6 +1131,14 @@ mod abi {
                 let fstep = match res {
                     Ok(s) => s,
                     Err(e) => {
+                        ACTIVE.with(|c| {
+                            if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut()
+                                && let Some(t) = rt.async_state.tasks.get_mut(&task_id)
+                            {
+                                t.mode = TaskExecMode::Stackful { fiber_id: None };
+                                t.shadow_stack = Vec::new();
+                            }
+                        });
                         fiber_drop(fiber_id);
                         return Err(e);
                     }
@@ -1142,7 +1226,7 @@ mod abi {
         caller_retptr: Option<u32>,
     ) -> Result<Vec<CoreVal>, String> {
         loop {
-            if tag == YIELD_TAG_SYNC_SUBTASK_WAIT {
+            if tag == YIELD_TAG_SYNC_SUBTASK_WAIT || tag == YIELD_TAG_SYNC_SUBTASK_CANCEL {
                 let done = ACTIVE.with(|c| {
                     let mut g = c.borrow_mut();
                     let ActiveRuntime::Component(rt) = &mut *g else {
@@ -1165,7 +1249,9 @@ mod abi {
                                         .get_mut(&handle)
                                         .and_then(|sub| sub.host_result.take())
                                 });
-                            let _ = st.subtask_drop(handle);
+                            if tag == YIELD_TAG_SYNC_SUBTASK_WAIT {
+                                let _ = st.subtask_drop(handle);
+                            }
                             Ok(Some((s, val)))
                         }
                         Some(_) => Ok(None),
@@ -1227,6 +1313,7 @@ mod abi {
         for fid in fids {
             fiber_drop(fid);
         }
+        let _ = crate::host::drain_stashed_cqes();
     }
 
     fn run_component_plan(
@@ -1546,6 +1633,15 @@ mod abi {
                                 arg: 10_000_000,
                                 ..crate::host::GuestSqe::default()
                             });
+                            progressed = true;
+                        } else if !listener_armed {
+                            ACTIVE.with(|c| {
+                                let mut g = c.borrow_mut();
+                                if let ActiveRuntime::Component(rt) = &mut *g {
+                                    let _ = rt.async_state.arm_http_listener_poll(listener_cap);
+                                    listener_armed = !rt.async_state.http_listener_ready;
+                                }
+                            });
                         }
                         break;
                     }
@@ -1607,7 +1703,6 @@ mod abi {
                             return Harvest::Pending;
                         }
                         let ret_val = task.return_val.take();
-                        let _ = rt.resources.drop_handle(item.req_h);
                         let resp_h = match ret_val {
                             Some(CanonVal::Result(Ok(Some(inner)))) => match *inner {
                                 CanonVal::Own(h) => Some(h),
@@ -1632,8 +1727,11 @@ mod abi {
                                 body_bytes,
                                 body_stream,
                                 trailers,
-                                ..
+                                trailers_future,
                             })) => {
+                                if let Some(fh) = trailers_future {
+                                    let _ = rt.async_state.future_drop_readable(fh);
+                                }
                                 if let Some(sh) = body_stream {
                                     Harvest::StartStream {
                                         status: status_code,
@@ -1755,6 +1853,7 @@ mod abi {
                         .get(&item.task_id)
                         .is_none_or(|t| t.exited);
                     if done {
+                        let _ = rt.resources.drop_handle(item.req_h);
                         rt.async_state.tasks.remove(&item.task_id);
                     }
                     done

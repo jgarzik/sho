@@ -656,33 +656,69 @@ fn dispatch_sockets_types_03(
                 len: wire.len() as u32,
                 ..GuestSqe::default()
             });
-            if cqe.status == RING_EIO && cqe.aux == 115 && is_async {
-                // EINPROGRESS: multiplex real kernel OP_IO_POLL(IO_POLL_OUT).
-                let sink = CallerResultSink {
-                    mem_id,
-                    realloc_slot: realloc,
-                    encoding,
-                    retptr,
-                    result_ty: Some(result_unit_enum_type(21)),
-                };
-                if let Some(HostResource::TcpSocket { state: st, .. }) =
-                    rt.resources.get_mut(sock_h)
-                {
-                    *st = TcpState::Connected;
+            if cqe.status == RING_EIO && cqe.aux == 115 {
+                if is_async {
+                    // EINPROGRESS: multiplex real kernel OP_IO_POLL(IO_POLL_OUT).
+                    let sink = CallerResultSink {
+                        mem_id,
+                        realloc_slot: realloc,
+                        encoding,
+                        retptr,
+                        result_ty: Some(result_unit_enum_type(21)),
+                    };
+                    if let Some(HostResource::TcpSocket { state: st, .. }) =
+                        rt.resources.get_mut(sock_h)
+                    {
+                        *st = TcpState::Connected;
+                    }
+                    let sub_h = rt.async_state.spawn_io_poll_subtask(
+                        cap_handle,
+                        IO_POLL_OUT,
+                        Some(sink),
+                        HostPollAction::TcpConnect {
+                            sock_cap: cap_handle,
+                        },
+                    )?;
+                    return Ok(DispatchStep::Done(vec![CoreVal::I32(pack_subtask_start(
+                        SUBTASK_STARTED,
+                        sub_h,
+                    )
+                        as i32)]));
                 }
-                let sub_h = rt.async_state.spawn_io_poll_subtask(
-                    cap_handle,
-                    IO_POLL_OUT,
-                    Some(sink),
-                    HostPollAction::TcpConnect {
-                        sock_cap: cap_handle,
-                    },
-                )?;
-                return Ok(DispatchStep::Done(vec![CoreVal::I32(pack_subtask_start(
-                    SUBTASK_STARTED,
-                    sub_h,
-                )
-                    as i32)]));
+                // Synchronous EINPROGRESS: wait for OP_IO_POLL(IO_POLL_OUT) + SO_ERROR.
+                let poll_cqe = ring_submit_one(GuestSqe {
+                    opcode: crate::host::OP_IO_POLL,
+                    flags: IO_POLL_OUT,
+                    handle: cap_handle,
+                    ..GuestSqe::default()
+                });
+                let mut err_buf = [0u8; 4];
+                let so_cqe = ring_submit_one(GuestSqe {
+                    opcode: crate::host::OP_NET_SOCKOPT,
+                    flags: crate::host::NET_SOCKOPT_GET,
+                    handle: cap_handle,
+                    ptr: err_buf.as_mut_ptr() as u32,
+                    len: 4,
+                    arg: crate::host::NET_OPT_SO_ERROR,
+                    user_data: 0,
+                });
+                let so_err = if so_cqe.status == crate::host::RING_OK {
+                    i32::from_le_bytes(err_buf)
+                } else {
+                    so_cqe.aux as i32
+                };
+                if poll_cqe.status >= 0 && so_err == 0 {
+                    if let Some(HostResource::TcpSocket { state: st, .. }) =
+                        rt.resources.get_mut(sock_h)
+                    {
+                        *st = TcpState::Connected;
+                    }
+                    write_retptr(mem_id, retptr, &[0, 0])?;
+                } else {
+                    let code = crate::sockets::linux_errno_to_sock_error(so_err.max(1) as u32);
+                    write_retptr(mem_id, retptr, &[1, code])?;
+                }
+                return Ok(DispatchStep::Done(Vec::new()));
             }
             if cqe.status < 0 {
                 write_retptr(mem_id, retptr, &[1, cqe_to_sock_error(cqe)])?;
@@ -707,7 +743,7 @@ fn dispatch_sockets_types_03(
                 write_retptr(
                     mem_id,
                     retptr,
-                    &[1, SOCK_ERR_INVALID_STATE, 0, 0, 0, 0, 0, 0],
+                    &[1, 0, 0, 0, SOCK_ERR_INVALID_STATE, 0, 0, 0],
                 )?;
                 return Ok(DispatchStep::Done(Vec::new()));
             }
@@ -721,21 +757,27 @@ fn dispatch_sockets_types_03(
                 write_retptr(
                     mem_id,
                     retptr,
-                    &[1, cqe_to_sock_error(cqe), 0, 0, 0, 0, 0, 0],
+                    &[1, 0, 0, 0, cqe_to_sock_error(cqe), 0, 0, 0],
                 )?;
                 return Ok(DispatchStep::Done(Vec::new()));
             }
             if let Some(HostResource::TcpSocket { state: st, .. }) = rt.resources.get_mut(sock_h) {
                 *st = TcpState::Listening;
             }
-            // Accept one pending peer or return a ready tcp-socket stream.
-            let accept_cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_ACCEPT,
-                handle: cap_handle,
-                ..GuestSqe::default()
-            });
+            // Accept ready pending peers non-blockingly so `listen` never hangs
+            // when no client has connected yet.
             let mut accepted = Vec::new();
-            if accept_cqe.status >= 0 {
+            while crate::wasi_core::fd_poll_ready_now(cap_handle, crate::host::IO_POLL_IN)
+                && accepted.len() < 64
+            {
+                let accept_cqe = ring_submit_one(GuestSqe {
+                    opcode: OP_NET_ACCEPT,
+                    handle: cap_handle,
+                    ..GuestSqe::default()
+                });
+                if accept_cqe.status < 0 {
+                    break;
+                }
                 let peer_h = rt.resources.insert(HostResource::TcpSocket {
                     cap_handle: accept_cqe.aux,
                     family,
@@ -965,7 +1007,7 @@ fn dispatch_sockets_types_03(
             if cqe.status < 0 {
                 let mut out = [0u8; 44];
                 out[0] = 1;
-                out[1] = cqe_to_sock_error(cqe);
+                out[4] = cqe_to_sock_error(cqe);
                 write_retptr(mem_id, retptr, &out)?;
                 return Ok(finish_async_or_sync(
                     is_async,
@@ -976,7 +1018,7 @@ fn dispatch_sockets_types_03(
             if total < 2 {
                 let mut out = [0u8; 44];
                 out[0] = 1;
-                out[1] = SOCK_ERR_NOT_SUPPORTED;
+                out[4] = SOCK_ERR_NOT_SUPPORTED;
                 write_retptr(mem_id, retptr, &out)?;
                 return Ok(finish_async_or_sync(
                     is_async,
