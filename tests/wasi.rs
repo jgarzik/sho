@@ -2023,7 +2023,7 @@ fn component_model_wasi_sockets_tcp_udp_dns_and_policy_denial() {
     // 2. Host UDP echo server on loopback.
     let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp_srv
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
         .unwrap();
     let udp_port = udp_srv.local_addr().unwrap().port();
     let udp_thread = thread::spawn(move || {

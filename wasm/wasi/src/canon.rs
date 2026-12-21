@@ -813,10 +813,10 @@ fn lift_list_from_mem(
     depth: usize,
     budget: &mut usize,
 ) -> Result<CanonVal, String> {
-    if len > MAX_LIST_ELEMS {
+    let (es, ea) = size_align(elem)?;
+    if es == 0 && len > MAX_LIST_ELEMS {
         return Err("canonical list element count limit exceeded".to_owned());
     }
-    let (es, ea) = size_align(elem)?;
     let total_bytes = (len as u64).saturating_mul(u64::from(es.max(1)));
     if total_bytes > MAX_LIST_BYTES as u64 {
         return Err("canonical list byte size limit exceeded".to_owned());

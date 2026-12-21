@@ -1,6 +1,6 @@
 //! Canonical ABI bounded resource handle table (`own<T>` / `borrow<T>`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::plan::HostResourceKind;
 
@@ -187,10 +187,12 @@ pub enum HostResource {
         is_dir: bool,
         owns_cap: bool,
     },
-    /// `wasi:filesystem/types@0.2.x` buffered directory-entry iterator.
+    /// `wasi:filesystem/types@0.2.x` lazy cookie-streaming directory-entry iterator.
     DirectoryEntryStream {
-        entries: Vec<(u8, String)>,
-        pos: usize,
+        cap_handle: u32,
+        cookie: u64,
+        entries: VecDeque<Result<(u8, String), u8>>,
+        eof: bool,
     },
     /// `wasi:sockets/network@0.2.x` capability token.
     Network,

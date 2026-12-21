@@ -14,6 +14,8 @@ use crate::plan::StringEncoding;
 use crate::resources::{HostResource, InputStreamKind, OutputStreamKind, PollableKind};
 
 const MAX_BUFFER_STREAM_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BATCH_SQES: usize = 256;
+const MAX_POLL_HANDLES: usize = 4_096;
 
 pub fn write_retptr(mem_id: Option<u32>, retptr: u32, bytes: &[u8]) -> Result<(), String> {
     let m = mem_id.ok_or_else(|| "missing canonical memory for retptr write".to_owned())?;
@@ -330,7 +332,7 @@ pub fn dispatch_wasi_core(
             let list_ptr = a32(0);
             let list_len = a32(1) as usize;
             let retptr = a32(2);
-            if list_len == 0 || list_len > 256 {
+            if list_len == 0 || list_len > MAX_POLL_HANDLES {
                 return Err("invalid pollable list length".to_owned());
             }
             let mut raw = vec![0u8; list_len * 4];
@@ -1080,21 +1082,44 @@ pub fn poll_handles(rt: &ComponentRuntime, handles: &[u32]) -> Result<Vec<u32>, 
         return Ok(ready);
     }
 
-    let mut cqes = vec![GuestCqe::default(); sqes.len()];
-    let n = ring_enter(&sqes, &mut cqes, 1);
-    if n < 0 {
-        return Err("ring_enter failed during poll".to_owned());
-    }
+    // Submit poll/timeout SQEs in kernel-sized batches (<= MAX_BATCH_SQES).
+    // Earlier batches use min_complete = 0 so we never block while staging;
+    // the final batch blocks with min_complete = 1 unless an earlier batch
+    // already yielded a ready completion.
     let mut done = vec![false; sqes.len()];
-    for c in &cqes[..n as usize] {
-        if c.user_data >= 1 && (c.user_data as usize) <= slot_to_idx.len() {
-            let s = (c.user_data - 1) as usize;
-            if !done[s] {
-                done[s] = true;
-                ready.push(slot_to_idx[s]);
+    let mut cqes = vec![GuestCqe::default(); MAX_BATCH_SQES];
+    let mut submitted = 0usize;
+    while submitted < sqes.len() {
+        let end = (submitted + MAX_BATCH_SQES).min(sqes.len());
+        let is_last = end == sqes.len();
+        let min_complete = u32::from(is_last && ready.is_empty());
+        let n = ring_enter(&sqes[submitted..end], &mut cqes, min_complete);
+        if n < 0 {
+            // Cancel any previously submitted batches before surfacing error.
+            if submitted > 0 {
+                let _ = cancel_and_drain_poll(&mut done[..submitted]);
+            }
+            return Err("ring_enter failed during poll".to_owned());
+        }
+        submitted = end;
+        for c in &cqes[..n as usize] {
+            if c.user_data >= 1 && (c.user_data as usize) <= submitted {
+                let s = (c.user_data - 1) as usize;
+                if !done[s] {
+                    done[s] = true;
+                    ready.push(slot_to_idx[s]);
+                }
             }
         }
+        if !ready.is_empty() {
+            break;
+        }
     }
+    cancel_and_drain_poll(&mut done[..submitted])?;
+    Ok(ready)
+}
+
+fn cancel_and_drain_poll(done: &mut [bool]) -> Result<(), String> {
     let mut cancels = Vec::new();
     for (s, &d) in done.iter().enumerate() {
         if !d {
@@ -1106,62 +1131,65 @@ pub fn poll_handles(rt: &ComponentRuntime, handles: &[u32]) -> Result<Vec<u32>, 
             });
         }
     }
-    if !cancels.is_empty() {
-        let mut drain = vec![GuestCqe::default(); cancels.len() * 2 + 4];
-        let k = ring_enter(&cancels, &mut drain, cancels.len() as u32);
+    if cancels.is_empty() {
+        return Ok(());
+    }
+    let mut cancel_done = vec![true; done.len()];
+    for c in &cancels {
+        let s = (c.user_data - 0x8000_0000) as usize;
+        cancel_done[s] = false;
+    }
+    let mut rem_targets = done.iter().filter(|&&d| !d).count();
+    let mut rem_cancels = cancels.len();
+    let mut drain = vec![GuestCqe::default(); MAX_BATCH_SQES * 2];
+    let record_batch = |batch: &[GuestCqe],
+                        done: &mut [bool],
+                        cancel_done: &mut [bool],
+                        rem_targets: &mut usize,
+                        rem_cancels: &mut usize| {
+        for c in batch {
+            if c.user_data >= 1 && (c.user_data as usize) <= done.len() {
+                let s = (c.user_data - 1) as usize;
+                if !done[s] {
+                    done[s] = true;
+                    *rem_targets = rem_targets.saturating_sub(1);
+                }
+            } else if c.user_data >= 0x8000_0000 {
+                let s = (c.user_data - 0x8000_0000) as usize;
+                if s < cancel_done.len() && !cancel_done[s] {
+                    cancel_done[s] = true;
+                    *rem_cancels = rem_cancels.saturating_sub(1);
+                }
+            }
+        }
+    };
+    for chunk in cancels.chunks(MAX_BATCH_SQES) {
+        let k = ring_enter(chunk, &mut drain, chunk.len() as u32);
         if k < 0 {
             return Err("ring_enter cancel failed during poll".to_owned());
         }
-        let mut cancel_done = vec![true; done.len()];
-        for c in &cancels {
-            let s = (c.user_data - 0x8000_0000) as usize;
-            cancel_done[s] = false;
-        }
-        let mut rem_targets = done.iter().filter(|&&d| !d).count();
-        let mut rem_cancels = cancels.len();
-        let record_batch = |batch: &[GuestCqe],
-                            done: &mut [bool],
-                            cancel_done: &mut [bool],
-                            rem_targets: &mut usize,
-                            rem_cancels: &mut usize| {
-            for c in batch {
-                if c.user_data >= 1 && (c.user_data as usize) <= done.len() {
-                    let s = (c.user_data - 1) as usize;
-                    if !done[s] {
-                        done[s] = true;
-                        *rem_targets = rem_targets.saturating_sub(1);
-                    }
-                } else if c.user_data >= 0x8000_0000 {
-                    let s = (c.user_data - 0x8000_0000) as usize;
-                    if s < cancel_done.len() && !cancel_done[s] {
-                        cancel_done[s] = true;
-                        *rem_cancels = rem_cancels.saturating_sub(1);
-                    }
-                }
-            }
-        };
         record_batch(
             &drain[..k as usize],
-            &mut done,
+            done,
             &mut cancel_done,
             &mut rem_targets,
             &mut rem_cancels,
         );
-        while rem_targets > 0 || rem_cancels > 0 {
-            let k2 = ring_enter(&[], &mut drain, 1);
-            if k2 <= 0 {
-                break;
-            }
-            record_batch(
-                &drain[..k2 as usize],
-                &mut done,
-                &mut cancel_done,
-                &mut rem_targets,
-                &mut rem_cancels,
-            );
-        }
     }
-    Ok(ready)
+    while rem_targets > 0 || rem_cancels > 0 {
+        let k2 = ring_enter(&[], &mut drain, 1);
+        if k2 <= 0 {
+            break;
+        }
+        record_batch(
+            &drain[..k2 as usize],
+            done,
+            &mut cancel_done,
+            &mut rem_targets,
+            &mut rem_cancels,
+        );
+    }
+    Ok(())
 }
 
 fn split_nul_strings(raw: &[u8]) -> Vec<String> {

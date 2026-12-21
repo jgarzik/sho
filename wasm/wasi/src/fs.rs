@@ -1,6 +1,8 @@
 //! WASI 0.2 `wasi:filesystem/types` and `wasi:filesystem/preopens` host
 //! interfaces layered directly over `shoken`'s capability-gated `OP_FS_*` ops.
 
+use std::collections::VecDeque;
+
 use crate::canon::read_cabi_string;
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::{
@@ -80,7 +82,6 @@ const OFLAG_EXCLUSIVE: u8 = 1 << 2;
 const OFLAG_TRUNCATE: u8 = 1 << 3;
 
 const MAX_PATH_BYTES: usize = 4_096;
-const MAX_READDIR_ENTRIES: usize = 65_536;
 
 pub fn linux_errno_to_fs_error(errno: u32) -> u8 {
     match errno {
@@ -535,39 +536,64 @@ fn dispatch_fs_types(
             if !is_dir {
                 return write_res_err_u32(mem_id, retptr, FS_ERR_NOT_DIRECTORY);
             }
-            match read_all_dir_entries(cap_handle) {
-                Ok(entries) => {
-                    let sh = rt
-                        .resources
-                        .insert(HostResource::DirectoryEntryStream { entries, pos: 0 })?;
-                    write_res_ok_u32(mem_id, retptr, sh)
-                }
-                Err(e) => write_res_err_u32(mem_id, retptr, e),
+            let mut cookie = 0u64;
+            let mut entries = VecDeque::new();
+            let mut eof = false;
+            if let Err(e) = read_next_dir_batch(cap_handle, &mut cookie, &mut entries, &mut eof) {
+                return write_res_err_u32(mem_id, retptr, e);
             }
+            let sh = rt.resources.insert(HostResource::DirectoryEntryStream {
+                cap_handle,
+                cookie,
+                entries,
+                eof,
+            })?;
+            write_res_ok_u32(mem_id, retptr, sh)
         }
         "[method]directory-entry-stream.read-directory-entry" => {
             let m = mem_id.ok_or_else(|| "missing memory for read-directory-entry".to_owned())?;
             let h = arg_u32(args, 0);
             let retptr = arg_u32(args, 1);
-            let next = match rt.resources.get_mut(h) {
-                Some(HostResource::DirectoryEntryStream { entries, pos }) => {
-                    if *pos < entries.len() {
-                        let item = entries[*pos].clone();
-                        *pos += 1;
-                        Some(item)
-                    } else {
-                        None
+            let next: Result<Option<(u8, String)>, u8> = match rt.resources.get_mut(h) {
+                Some(HostResource::DirectoryEntryStream {
+                    cap_handle,
+                    cookie,
+                    entries,
+                    eof,
+                }) => {
+                    while entries.is_empty() && !*eof {
+                        if let Err(e) = read_next_dir_batch(*cap_handle, cookie, entries, eof) {
+                            let mut ret = [0u8; 20];
+                            ret[0] = 1;
+                            ret[4] = e;
+                            write_retptr(mem_id, retptr, &ret)?;
+                            return Ok(DispatchStep::Done(Vec::new()));
+                        }
+                    }
+                    match entries.pop_front() {
+                        Some(Ok(item)) => Ok(Some(item)),
+                        Some(Err(e)) => Err(e),
+                        None => Ok(None),
                     }
                 }
                 _ => return Err(format!("invalid directory-entry-stream handle {h}")),
             };
-            Ok(DispatchStep::WriteDirEntryRetptr {
-                mem_id: m,
-                realloc,
-                retptr,
-                encoding,
-                entry: next,
-            })
+            match next {
+                Ok(entry) => Ok(DispatchStep::WriteDirEntryRetptr {
+                    mem_id: m,
+                    realloc,
+                    retptr,
+                    encoding,
+                    entry,
+                }),
+                Err(e) => {
+                    let mut ret = [0u8; 20];
+                    ret[0] = 1;
+                    ret[4] = e;
+                    write_retptr(mem_id, retptr, &ret)?;
+                    Ok(DispatchStep::Done(Vec::new()))
+                }
+            }
         }
         "[method]descriptor.create-directory-at" => {
             let h = arg_u32(args, 0);
@@ -1249,9 +1275,18 @@ fn encode_new_timestamps(args: &[CoreVal], a_idx: usize, m_idx: usize) -> Result
     Ok(out)
 }
 
-fn read_all_dir_entries(cap_handle: u32) -> Result<Vec<(u8, String)>, u8> {
-    let mut entries = Vec::new();
-    let mut cookie = 0u64;
+/// Reads one kernel `OP_FS_READDIR` batch starting at `*cookie`, appending
+/// decoded entries (or `Err(FS_ERR_ILLEGAL_BYTE_SEQ)` for non-UTF-8 filenames)
+/// into `out` and setting `*eof = true` when the directory stream ends.
+fn read_next_dir_batch(
+    cap_handle: u32,
+    cookie: &mut u64,
+    out: &mut VecDeque<Result<(u8, String), u8>>,
+    eof: &mut bool,
+) -> Result<(), u8> {
+    if *eof {
+        return Ok(());
+    }
     let mut raw = vec![0u8; 8192];
     loop {
         let cqe = ring_submit_one(GuestSqe {
@@ -1259,7 +1294,7 @@ fn read_all_dir_entries(cap_handle: u32) -> Result<Vec<(u8, String)>, u8> {
             handle: cap_handle,
             ptr: raw.as_mut_ptr() as u32,
             len: raw.len() as u32,
-            arg: cookie,
+            arg: *cookie,
             ..GuestSqe::default()
         });
         if cqe.status == RING_EBUFFER_TOO_SMALL {
@@ -1275,7 +1310,8 @@ fn read_all_dir_entries(cap_handle: u32) -> Result<Vec<(u8, String)>, u8> {
         }
         let n_raw = cqe.status as usize;
         if n_raw == 0 {
-            break;
+            *eof = true;
+            return Ok(());
         }
         let mut pos = 0usize;
         let mut progressed = false;
@@ -1289,22 +1325,22 @@ fn read_all_dir_entries(cap_handle: u32) -> Result<Vec<(u8, String)>, u8> {
                 break;
             }
             let name_bytes = &raw[name_start..name_end];
-            if name_bytes != b"."
-                && name_bytes != b".."
-                && let Ok(name_str) = core::str::from_utf8(name_bytes)
-            {
-                entries.push((dtype_byte_to_descriptor_type(d_type), name_str.to_owned()));
-                if entries.len() >= MAX_READDIR_ENTRIES {
-                    return Ok(entries);
+            if name_bytes != b"." && name_bytes != b".." {
+                match core::str::from_utf8(name_bytes) {
+                    Ok(name_str) => out.push_back(Ok((
+                        dtype_byte_to_descriptor_type(d_type),
+                        name_str.to_owned(),
+                    ))),
+                    Err(_) => out.push_back(Err(FS_ERR_ILLEGAL_BYTE_SEQ)),
                 }
             }
-            cookie = next_cookie;
+            *cookie = next_cookie;
             pos = name_end;
             progressed = true;
         }
         if !progressed {
-            break;
+            *eof = true;
         }
+        return Ok(());
     }
-    Ok(entries)
 }
