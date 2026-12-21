@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::canon::{
     CanonVal, LiftCtx, LowerCtx, ResolvedFuncType, ResolvedType, lift_value_from_mem,
-    lower_value_to_mem, size_align, write_cabi_string,
+    lower_value_to_mem, size_align,
 };
 use crate::host::{
     FS_WRITE_APPEND, GuestCqe, GuestSqe, IO_POLL_HUP, IO_POLL_IN, IO_POLL_RDHUP,
@@ -3398,24 +3398,6 @@ fn transfer_future_item(
         },
         val,
     }))
-}
-
-/// Encodes `msg` into guest memory via `realloc` and writes `(ptr, len)` at `retptr`.
-pub fn lower_error_context_debug_message(
-    mem_id: u32,
-    realloc_slot: Option<u32>,
-    encoding: StringEncoding,
-    retptr: u32,
-    msg: &str,
-) -> Result<(), String> {
-    let (ptr, len) = write_cabi_string(mem_id, realloc_slot, encoding, msg)?;
-    let mut pair = [0u8; 8];
-    pair[0..4].copy_from_slice(&ptr.to_le_bytes());
-    pair[4..8].copy_from_slice(&len.to_le_bytes());
-    if !guest_mem_write(mem_id, retptr, &pair) {
-        return Err("guest memory write fault in error-context.debug-message".to_owned());
-    }
-    Ok(())
 }
 
 /// Flushes a deferred [`DeferredLowerResult`] outside any `RefCell` borrow.

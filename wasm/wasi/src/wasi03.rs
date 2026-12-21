@@ -943,13 +943,20 @@ fn dispatch_sockets_types_03(
             let addr =
                 wire_to_wasi_sockaddr(&raw[2..payload_start.min(total)]).unwrap_or([0u8; 32]);
             let data = raw[payload_start.min(total)..total].to_vec();
-            let step = DispatchStep::WriteUdpRecv03Retptr {
-                mem_id: m,
-                realloc,
-                retptr,
-                addr,
-                data,
-            };
+            let ty = crate::canon::ty_result(
+                Some(crate::canon::ResolvedType::Tuple(vec![
+                    crate::canon::ty_bytes(),
+                    crate::canon::ty_ip_socket_address(),
+                ])),
+                Some(crate::canon::ResolvedType::Enum(21)),
+            );
+            let val = crate::canon::CanonVal::Result(Ok(Some(Box::new(
+                crate::canon::CanonVal::Tuple(vec![
+                    crate::canon::CanonVal::Bytes(data),
+                    crate::canon::ip_socket_address_bytes_to_canon(&addr),
+                ]),
+            ))));
+            let step = DispatchStep::lower_canon(m, realloc, encoding, retptr, ty, val);
             Ok(finish_async_or_sync(is_async, step))
         }
         "[method]udp-socket.get-local-address" => {
@@ -1064,17 +1071,16 @@ fn dispatch_dns_03(
             DispatchStep::Done(Vec::new()),
         ));
     }
-    let mut raw = Vec::with_capacity(ips.len() * 18);
-    for ip in &ips {
-        raw.extend_from_slice(ip);
-    }
-    let step = DispatchStep::WriteOkRawListRetptr {
-        mem_id: m,
-        realloc,
-        retptr,
-        align: 2,
-        elem_count: ips.len() as u32,
-        raw,
-    };
+    let ip_vals: Vec<crate::canon::CanonVal> = ips
+        .iter()
+        .map(crate::canon::ip_address_bytes_to_canon)
+        .collect();
+    let ty = crate::canon::ty_result(
+        Some(crate::canon::ty_list(crate::canon::ty_ip_address())),
+        Some(crate::canon::ResolvedType::Enum(21)),
+    );
+    let val =
+        crate::canon::CanonVal::Result(Ok(Some(Box::new(crate::canon::CanonVal::List(ip_vals)))));
+    let step = DispatchStep::lower_canon(m, realloc, encoding, retptr, ty, val);
     Ok(finish_async_or_sync(is_async, step))
 }

@@ -8,16 +8,15 @@ use crate::async_abi::{
     AsyncLiftedTarget, AsyncState, BLOCKED, CallerResultSink, GuestIoBuf, SUBTASK_RETURNED,
     YIELD_TAG_SYNC_FUTURE_READ, YIELD_TAG_SYNC_FUTURE_WRITE, YIELD_TAG_SYNC_STREAM_READ,
     YIELD_TAG_SYNC_STREAM_WRITE, YIELD_TAG_SYNC_SUBTASK_CANCEL, YIELD_TAG_SYNC_SUBTASK_WAIT,
-    YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, lower_error_context_debug_message, pack_subtask_start,
+    YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, pack_subtask_start,
 };
 use crate::canon::{
     BorrowGuard, CanonVal, LiftCtx, LowerCtx, MAX_FLAT_ASYNC_PARAMS, ResolvedFuncType,
-    ResolvedType, cabi_alloc, flatten_params, lift_async_lowered_call_args,
-    lift_lifted_call_result, lift_lowered_call_args, lift_task_return_value,
-    lower_lifted_call_params, lower_lowered_call_result, read_cabi_string_budgeted,
-    resolve_func_type, resolve_val_type, size_align, store_flat_result_to_mem,
+    ResolvedType, flatten_params, lift_async_lowered_call_args, lift_lifted_call_result,
+    lift_lowered_call_args, lift_task_return_value, lower_lifted_call_params,
+    lower_lowered_call_result, lower_value_to_mem, read_cabi_string_budgeted, resolve_func_type,
+    resolve_val_type, size_align, store_flat_result_to_mem, ty_string,
     unpack_async_indirect_params_to_flat, validate_and_borrow_resources, validate_return_resource,
-    write_cabi_bytes, write_cabi_string,
 };
 use crate::core_scan::scan_core_module;
 use crate::host::{CoreVal, guest_mem_write, module_call, module_compile, proc_stdio_handles};
@@ -392,113 +391,13 @@ pub enum DispatchStep {
         rep: u32,
     },
     CrossCall(Box<PreparedCrossCall>),
-    WriteBytesRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
+    /// Generic Canonical ABI retptr lowering executed outside `ACTIVE`'s `RefCell`
+    /// borrow so `cabi_realloc` can re-enter cleanly.
+    LowerCanon {
+        lower: LowerCtx,
+        ty: ResolvedType,
+        val: CanonVal,
         retptr: u32,
-        bytes: Vec<u8>,
-    },
-    WriteOkBytesRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        bytes: Vec<u8>,
-    },
-    WriteStringRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        text: String,
-    },
-    WriteOptionStringRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        text: Option<String>,
-    },
-    WriteStringListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        items: Vec<String>,
-    },
-    WriteStringPairListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        pairs: Vec<(String, String)>,
-    },
-    WriteU32ListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        items: Vec<u32>,
-    },
-    WritePreopensRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        items: Vec<(u32, String)>,
-    },
-    WriteOkStringRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        text: String,
-    },
-    WriteFsReadRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        bytes: Vec<u8>,
-        eof: bool,
-    },
-    WriteDirEntryRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        entry: Option<(u8, String)>,
-    },
-    WriteDatagramsRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        datagrams: Vec<(Vec<u8>, [u8; 32])>,
-    },
-    WriteBytesListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        items: Vec<Vec<u8>>,
-    },
-    WriteHeaderEntriesRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        entries: Vec<(String, Vec<u8>)>,
-    },
-    WriteVariantStringRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        prefix: Vec<u8>,
-        text: String,
-    },
-    ErrorContextDebugMessage {
-        mem_id: u32,
-        realloc: Option<u32>,
-        encoding: StringEncoding,
-        retptr: u32,
-        msg: String,
     },
     /// Yield from a stackful sub-fiber back to the cooperative async scheduler.
     FiberYieldWait {
@@ -537,26 +436,34 @@ pub enum DispatchStep {
         result_ty: Option<ResolvedType>,
         caller_retptr: Option<u32>,
     },
-    WriteOkRawListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        align: u32,
-        elem_count: u32,
-        raw: Vec<u8>,
-    },
-    WriteUdpRecv03Retptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        addr: [u8; 32],
-        data: Vec<u8>,
-    },
     /// Executes inner deferred write outside `ACTIVE` and returns `SUBTASK_RETURNED`.
     AsyncSubtaskReturned(Box<DispatchStep>),
     /// Directly returns a packed async subtask status/handle (`SUBTASK_RETURNED`
     /// or `pack_subtask_start(SUBTASK_STARTED, h)`) from a host call.
     AsyncSubtaskStatus(u32),
+}
+
+impl DispatchStep {
+    /// Constructs a generic Canonical ABI memory-lowering step.
+    pub fn lower_canon(
+        mem_id: u32,
+        realloc_slot: Option<u32>,
+        encoding: StringEncoding,
+        retptr: u32,
+        ty: ResolvedType,
+        val: CanonVal,
+    ) -> Self {
+        Self::LowerCanon {
+            lower: LowerCtx {
+                mem_id: Some(mem_id),
+                realloc_slot,
+                encoding,
+            },
+            ty,
+            val,
+            retptr,
+        }
+    }
 }
 
 pub struct ComponentRuntime {
@@ -2466,13 +2373,14 @@ impl ComponentRuntime {
                     return Err("misaligned retptr in error-context.debug-message".to_owned());
                 }
                 let msg = self.async_state.error_context_message(h)?.to_owned();
-                Ok(DispatchStep::ErrorContextDebugMessage {
-                    mem_id: mem,
-                    realloc: realloc_slot,
+                Ok(DispatchStep::lower_canon(
+                    mem,
+                    realloc_slot,
                     encoding,
                     retptr,
-                    msg,
-                })
+                    ty_string(),
+                    CanonVal::String(msg),
+                ))
             }
             LoweredAction::ErrorContextDrop => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
@@ -2836,373 +2744,13 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
         DispatchStep::CrossCall(_) => {
             unreachable!("DispatchStep::CrossCall is handled directly by the callback dispatcher")
         }
-        DispatchStep::WriteBytesRetptr {
-            mem_id,
-            realloc,
+        DispatchStep::LowerCanon {
+            lower,
+            ty,
+            val,
             retptr,
-            bytes,
         } => {
-            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&p.to_le_bytes());
-            ret[4..8].copy_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteOkBytesRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            bytes,
-        } => {
-            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
-            let mut ret = [0u8; 12];
-            ret[0] = 0; // Ok
-            ret[4..8].copy_from_slice(&p.to_le_bytes());
-            ret[8..12].copy_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            text,
-        } => {
-            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&p.to_le_bytes());
-            ret[4..8].copy_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteOptionStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            text,
-        } => {
-            let mut ret = [0u8; 12];
-            if let Some(s) = text {
-                let (p, l) = write_cabi_string(mem_id, realloc, encoding, &s)?;
-                ret[0] = 1; // Some
-                ret[4..8].copy_from_slice(&p.to_le_bytes());
-                ret[8..12].copy_from_slice(&l.to_le_bytes());
-            }
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteStringListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            items,
-        } => {
-            let mut pairs = Vec::with_capacity(items.len() * 8);
-            for s in &items {
-                let (p, l) = write_cabi_string(mem_id, realloc, encoding, s)?;
-                pairs.extend_from_slice(&p.to_le_bytes());
-                pairs.extend_from_slice(&l.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, pairs.len() as u32)?;
-            if !pairs.is_empty() && !guest_mem_write(mem_id, list_ptr, &pairs) {
-                return Err("guest memory write fault".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteStringPairListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            pairs,
-        } => {
-            let mut tuples = Vec::with_capacity(pairs.len() * 16);
-            for (k, v) in &pairs {
-                let (kp, kl) = write_cabi_string(mem_id, realloc, encoding, k)?;
-                let (vp, vl) = write_cabi_string(mem_id, realloc, encoding, v)?;
-                tuples.extend_from_slice(&kp.to_le_bytes());
-                tuples.extend_from_slice(&kl.to_le_bytes());
-                tuples.extend_from_slice(&vp.to_le_bytes());
-                tuples.extend_from_slice(&vl.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
-            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
-                return Err("guest memory write fault".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(pairs.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteU32ListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            items,
-        } => {
-            let mut out_bytes = Vec::with_capacity(items.len() * 4);
-            for idx in &items {
-                out_bytes.extend_from_slice(&idx.to_le_bytes());
-            }
-            let out_ptr = cabi_alloc(realloc, 4, out_bytes.len() as u32)?;
-            if !out_bytes.is_empty() && !guest_mem_write(mem_id, out_ptr, &out_bytes) {
-                return Err("guest memory write fault in poll".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&out_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WritePreopensRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            items,
-        } => {
-            let mut tuples = Vec::with_capacity(items.len() * 12);
-            for (h, path) in &items {
-                let (p, l) = write_cabi_string(mem_id, realloc, encoding, path)?;
-                tuples.extend_from_slice(&h.to_le_bytes());
-                tuples.extend_from_slice(&p.to_le_bytes());
-                tuples.extend_from_slice(&l.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
-            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
-                return Err("guest memory write fault in get-directories".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteOkStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            text,
-        } => {
-            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
-            let mut ret = [0u8; 12];
-            ret[0] = 0; // Ok
-            ret[4..8].copy_from_slice(&p.to_le_bytes());
-            ret[8..12].copy_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteFsReadRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            bytes,
-            eof,
-        } => {
-            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
-            let mut ret = [0u8; 16];
-            ret[0] = 0; // Ok
-            ret[4..8].copy_from_slice(&p.to_le_bytes());
-            ret[8..12].copy_from_slice(&l.to_le_bytes());
-            ret[12] = u8::from(eof);
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteDirEntryRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            entry,
-        } => {
-            let mut ret = [0u8; 20];
-            ret[0] = 0; // Ok
-            if let Some((dtype, name)) = entry {
-                let (p, l) = write_cabi_string(mem_id, realloc, encoding, &name)?;
-                ret[4] = 1; // Some
-                ret[8] = dtype;
-                ret[12..16].copy_from_slice(&p.to_le_bytes());
-                ret[16..20].copy_from_slice(&l.to_le_bytes());
-            }
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteDatagramsRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            datagrams,
-        } => {
-            let mut items = Vec::with_capacity(datagrams.len() * 40);
-            for (data, addr) in &datagrams {
-                let (p, l) = write_cabi_bytes(mem_id, realloc, data)?;
-                items.extend_from_slice(&p.to_le_bytes());
-                items.extend_from_slice(&l.to_le_bytes());
-                items.extend_from_slice(addr);
-            }
-            let list_ptr = cabi_alloc(realloc, 4, items.len() as u32)?;
-            if !items.is_empty() && !guest_mem_write(mem_id, list_ptr, &items) {
-                return Err("guest memory write fault in udp receive".to_owned());
-            }
-            let mut ret = [0u8; 12];
-            ret[0] = 0; // Ok
-            ret[4..8].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[8..12].copy_from_slice(&(datagrams.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteBytesListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            items,
-        } => {
-            let mut pairs = Vec::with_capacity(items.len() * 8);
-            for b in &items {
-                let (p, l) = write_cabi_bytes(mem_id, realloc, b)?;
-                pairs.extend_from_slice(&p.to_le_bytes());
-                pairs.extend_from_slice(&l.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, pairs.len() as u32)?;
-            if !pairs.is_empty() && !guest_mem_write(mem_id, list_ptr, &pairs) {
-                return Err("guest memory write fault in bytes list".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteHeaderEntriesRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            entries,
-        } => {
-            let mut tuples = Vec::with_capacity(entries.len() * 16);
-            for (k, v) in &entries {
-                let (kp, kl) = write_cabi_string(mem_id, realloc, encoding, k)?;
-                let (vp, vl) = write_cabi_bytes(mem_id, realloc, v)?;
-                tuples.extend_from_slice(&kp.to_le_bytes());
-                tuples.extend_from_slice(&kl.to_le_bytes());
-                tuples.extend_from_slice(&vp.to_le_bytes());
-                tuples.extend_from_slice(&vl.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
-            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
-                return Err("guest memory write fault in header entries".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteVariantStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            mut prefix,
-            text,
-        } => {
-            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
-            prefix.extend_from_slice(&p.to_le_bytes());
-            prefix.extend_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &prefix) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::ErrorContextDebugMessage {
-            mem_id,
-            realloc,
-            encoding,
-            retptr,
-            msg,
-        } => {
-            lower_error_context_debug_message(mem_id, realloc, encoding, retptr, &msg)?;
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteOkRawListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            align,
-            elem_count,
-            raw,
-        } => {
-            let list_ptr = cabi_alloc(realloc, align, raw.len() as u32)?;
-            if !raw.is_empty() && !guest_mem_write(mem_id, list_ptr, &raw) {
-                return Err("guest memory write fault in list retptr".to_owned());
-            }
-            let mut out = [0u8; 12];
-            out[0] = 0;
-            out[4..8].copy_from_slice(&list_ptr.to_le_bytes());
-            out[8..12].copy_from_slice(&elem_count.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &out) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteUdpRecv03Retptr {
-            mem_id,
-            realloc,
-            retptr,
-            addr,
-            data,
-        } => {
-            let ptr = cabi_alloc(realloc, 1, data.len() as u32)?;
-            if !data.is_empty() && !guest_mem_write(mem_id, ptr, &data) {
-                return Err("guest memory write fault in udp.receive".to_owned());
-            }
-            let mut out = [0u8; 44];
-            out[0] = 0;
-            out[4..8].copy_from_slice(&ptr.to_le_bytes());
-            out[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            out[12..44].copy_from_slice(&addr);
-            if !guest_mem_write(mem_id, retptr, &out) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
+            lower_value_to_mem(lower, &ty, &val, retptr, 0)?;
             Ok(Vec::new())
         }
         DispatchStep::AsyncSubtaskReturned(inner) => {

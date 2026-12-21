@@ -123,6 +123,8 @@ pub enum CanonVal {
     Record(Vec<CanonVal>),
     Variant(u32, Option<Box<CanonVal>>),
     List(Vec<CanonVal>),
+    /// Fast bulk-byte representation for `list<u8>` avoiding per-byte enum boxing.
+    Bytes(Vec<u8>),
     Tuple(Vec<CanonVal>),
     Flags(Vec<u32>),
     Enum(u32),
@@ -1667,6 +1669,15 @@ pub fn lower_value_to_mem(
             pair[4..8].copy_from_slice(&ll.to_le_bytes());
             write_mem_checked(m, ptr, &pair)
         }
+        (ResolvedType::List(elem), CanonVal::Bytes(raw))
+            if matches!(elem.as_ref(), ResolvedType::Prim(PlanPrim::U8)) =>
+        {
+            let (lp, ll) = write_cabi_bytes(m, ctx.realloc_slot, raw)?;
+            let mut pair = [0u8; 8];
+            pair[0..4].copy_from_slice(&lp.to_le_bytes());
+            pair[4..8].copy_from_slice(&ll.to_le_bytes());
+            write_mem_checked(m, ptr, &pair)
+        }
         (ResolvedType::Option(inner), CanonVal::Option(opt)) => match opt {
             None => write_disc_mem(m, ptr, 2, 0),
             Some(v) => {
@@ -1853,6 +1864,14 @@ pub fn lower_value_flat(
             out.push(CoreVal::I32(lp as i32));
             out.push(CoreVal::I32(ll as i32));
         }
+        (ResolvedType::List(elem), CanonVal::Bytes(raw))
+            if matches!(elem.as_ref(), ResolvedType::Prim(PlanPrim::U8)) =>
+        {
+            let m = ctx.require_mem()?;
+            let (lp, ll) = write_cabi_bytes(m, ctx.realloc_slot, raw)?;
+            out.push(CoreVal::I32(lp as i32));
+            out.push(CoreVal::I32(ll as i32));
+        }
         (ResolvedType::Option(inner), CanonVal::Option(opt)) => {
             let joined = flatten_variant(&[None, Some(inner.as_ref())]);
             match opt {
@@ -1991,6 +2010,103 @@ pub fn lower_lowered_call_result(
 /// Validates and moves any `own<T>` resources returned by a cross-component
 /// callee (and rejects any illegal `borrow<T>` return handles). Returns the
 /// newly-allocated handle IDs so the caller can reclaim them on lowering error.
+pub fn ty_bytes() -> ResolvedType {
+    ResolvedType::List(Box::new(ResolvedType::Prim(PlanPrim::U8)))
+}
+
+pub fn ty_string() -> ResolvedType {
+    ResolvedType::Prim(PlanPrim::String)
+}
+
+pub fn ty_option(inner: ResolvedType) -> ResolvedType {
+    ResolvedType::Option(Box::new(inner))
+}
+
+pub fn ty_list(elem: ResolvedType) -> ResolvedType {
+    ResolvedType::List(Box::new(elem))
+}
+
+pub fn ty_result(ok: Option<ResolvedType>, err: Option<ResolvedType>) -> ResolvedType {
+    ResolvedType::Result {
+        ok: ok.map(Box::new),
+        err: err.map(Box::new),
+    }
+}
+
+pub fn ty_ip_address() -> ResolvedType {
+    let ipv4 = ResolvedType::Tuple(vec![ResolvedType::Prim(PlanPrim::U8); 4]);
+    let ipv6 = ResolvedType::Tuple(vec![ResolvedType::Prim(PlanPrim::U16); 8]);
+    ResolvedType::Variant(vec![Some(ipv4), Some(ipv6)])
+}
+
+pub fn ty_ip_socket_address() -> ResolvedType {
+    let ipv4 = ResolvedType::Record(vec![
+        ResolvedType::Prim(PlanPrim::U16),
+        ResolvedType::Tuple(vec![ResolvedType::Prim(PlanPrim::U8); 4]),
+    ]);
+    let ipv6 = ResolvedType::Record(vec![
+        ResolvedType::Prim(PlanPrim::U16),
+        ResolvedType::Prim(PlanPrim::U32),
+        ResolvedType::Tuple(vec![ResolvedType::Prim(PlanPrim::U16); 8]),
+        ResolvedType::Prim(PlanPrim::U32),
+    ]);
+    ResolvedType::Variant(vec![Some(ipv4), Some(ipv6)])
+}
+
+/// Converts a 18-byte WASI `ip-address` wire block into a typed [`CanonVal`].
+pub fn ip_address_bytes_to_canon(raw: &[u8; 18]) -> CanonVal {
+    if raw[0] == 0 {
+        CanonVal::Variant(
+            0,
+            Some(Box::new(CanonVal::Tuple(vec![
+                CanonVal::U8(raw[2]),
+                CanonVal::U8(raw[3]),
+                CanonVal::U8(raw[4]),
+                CanonVal::U8(raw[5]),
+            ]))),
+        )
+    } else {
+        let segs = (0..8)
+            .map(|i| CanonVal::U16(u16::from_le_bytes([raw[2 + i * 2], raw[3 + i * 2]])))
+            .collect();
+        CanonVal::Variant(1, Some(Box::new(CanonVal::Tuple(segs))))
+    }
+}
+
+/// Converts a 32-byte WASI `ip-socket-address` wire block into a typed [`CanonVal`].
+pub fn ip_socket_address_bytes_to_canon(raw: &[u8; 32]) -> CanonVal {
+    let port = u16::from_le_bytes([raw[4], raw[5]]);
+    if raw[0] == 0 {
+        CanonVal::Variant(
+            0,
+            Some(Box::new(CanonVal::Record(vec![
+                CanonVal::U16(port),
+                CanonVal::Tuple(vec![
+                    CanonVal::U8(raw[6]),
+                    CanonVal::U8(raw[7]),
+                    CanonVal::U8(raw[8]),
+                    CanonVal::U8(raw[9]),
+                ]),
+            ]))),
+        )
+    } else {
+        let flow = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let segs = (0..8)
+            .map(|i| CanonVal::U16(u16::from_le_bytes([raw[12 + i * 2], raw[13 + i * 2]])))
+            .collect();
+        let scope = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
+        CanonVal::Variant(
+            1,
+            Some(Box::new(CanonVal::Record(vec![
+                CanonVal::U16(port),
+                CanonVal::U32(flow),
+                CanonVal::Tuple(segs),
+                CanonVal::U32(scope),
+            ]))),
+        )
+    }
+}
+
 pub fn validate_return_resource(
     resources: &mut ResourceTable,
     ty: &ResolvedType,

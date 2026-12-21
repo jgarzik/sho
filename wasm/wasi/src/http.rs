@@ -185,12 +185,18 @@ fn dispatch_http_types(
                 .filter(|(k, _)| k.eq_ignore_ascii_case(&key))
                 .map(|(_, v)| v.clone())
                 .collect();
-            Ok(DispatchStep::WriteBytesListRetptr {
-                mem_id: m,
+            let vals: Vec<crate::canon::CanonVal> = vals
+                .into_iter()
+                .map(crate::canon::CanonVal::Bytes)
+                .collect();
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
+                StringEncoding::Utf8,
                 retptr,
-                items: vals,
-            })
+                crate::canon::ty_list(crate::canon::ty_bytes()),
+                crate::canon::CanonVal::List(vals),
+            ))
         }
         "[method]fields.has" => {
             let m = mem_id.ok_or_else(|| "missing memory for fields.has".to_owned())?;
@@ -314,13 +320,27 @@ fn dispatch_http_types(
             let Some(HostResource::HttpFields { entries, .. }) = rt.resources.get(h) else {
                 return Err(format!("invalid fields handle {h}"));
             };
-            Ok(DispatchStep::WriteHeaderEntriesRetptr {
-                mem_id: m,
+            let vals: Vec<crate::canon::CanonVal> = entries
+                .iter()
+                .map(|(k, v)| {
+                    crate::canon::CanonVal::Tuple(vec![
+                        crate::canon::CanonVal::String(k.clone()),
+                        crate::canon::CanonVal::Bytes(v.clone()),
+                    ])
+                })
+                .collect();
+            let ty = crate::canon::ty_list(crate::canon::ResolvedType::Tuple(vec![
+                crate::canon::ty_string(),
+                crate::canon::ty_bytes(),
+            ]));
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                entries: entries.clone(),
-            })
+                retptr,
+                ty,
+                crate::canon::CanonVal::List(vals),
+            ))
         }
         "[method]fields.clone" => {
             let h = arg_u32(args, 0);
@@ -517,13 +537,18 @@ fn dispatch_http_types(
             else {
                 return Err(format!("invalid outgoing-request handle {h}"));
             };
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                text: path_with_query.clone(),
-            })
+                retptr,
+                crate::canon::ty_option(crate::canon::ty_string()),
+                crate::canon::CanonVal::Option(
+                    path_with_query
+                        .clone()
+                        .map(|s| Box::new(crate::canon::CanonVal::String(s))),
+                ),
+            ))
         }
         "[method]outgoing-request.set-path-with-query" => {
             let h = arg_u32(args, 0);
@@ -580,13 +605,18 @@ fn dispatch_http_types(
             else {
                 return Err(format!("invalid outgoing-request handle {h}"));
             };
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                text: authority.clone(),
-            })
+                retptr,
+                crate::canon::ty_option(crate::canon::ty_string()),
+                crate::canon::CanonVal::Option(
+                    authority
+                        .clone()
+                        .map(|s| Box::new(crate::canon::CanonVal::String(s))),
+                ),
+            ))
         }
         "[method]outgoing-request.set-authority" => {
             let h = arg_u32(args, 0);
@@ -935,13 +965,18 @@ fn dispatch_http_types(
             else {
                 return Err(format!("invalid incoming-request handle {h}"));
             };
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                text: path_with_query.clone(),
-            })
+                retptr,
+                crate::canon::ty_option(crate::canon::ty_string()),
+                crate::canon::CanonVal::Option(
+                    path_with_query
+                        .clone()
+                        .map(|s| Box::new(crate::canon::CanonVal::String(s))),
+                ),
+            ))
         }
         "[method]incoming-request.scheme" => {
             let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
@@ -960,13 +995,18 @@ fn dispatch_http_types(
             else {
                 return Err(format!("invalid incoming-request handle {h}"));
             };
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                text: authority.clone(),
-            })
+                retptr,
+                crate::canon::ty_option(crate::canon::ty_string()),
+                crate::canon::CanonVal::Option(
+                    authority
+                        .clone()
+                        .map(|s| Box::new(crate::canon::CanonVal::String(s))),
+                ),
+            ))
         }
         "[method]incoming-request.headers" => {
             let h = arg_u32(args, 0);
@@ -2457,14 +2497,21 @@ pub(crate) fn write_method_step(
     method: &HttpMethod,
 ) -> Result<DispatchStep, String> {
     match method {
-        HttpMethod::Other(s) => Ok(DispatchStep::WriteVariantStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            prefix: vec![9, 0, 0, 0],
-            text: s.clone(),
-        }),
+        HttpMethod::Other(s) => {
+            let mut cases = vec![None; 9];
+            cases.push(Some(crate::canon::ty_string()));
+            Ok(DispatchStep::lower_canon(
+                mem_id,
+                realloc,
+                encoding,
+                retptr,
+                crate::canon::ResolvedType::Variant(cases),
+                crate::canon::CanonVal::Variant(
+                    9,
+                    Some(Box::new(crate::canon::CanonVal::String(s.clone()))),
+                ),
+            ))
+        }
         other => {
             let mut ret = [0u8; 12];
             ret[0] = other.disc();
@@ -2486,14 +2533,24 @@ pub(crate) fn write_opt_scheme_step(
             write_retptr(Some(mem_id), retptr, &[0u8; 16])?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        Some(HttpScheme::Other(s)) => Ok(DispatchStep::WriteVariantStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            prefix: vec![1, 0, 0, 0, 2, 0, 0, 0],
-            text: s.clone(),
-        }),
+        Some(HttpScheme::Other(s)) => {
+            let scheme_ty = crate::canon::ResolvedType::Variant(vec![
+                None,
+                None,
+                Some(crate::canon::ty_string()),
+            ]);
+            Ok(DispatchStep::lower_canon(
+                mem_id,
+                realloc,
+                encoding,
+                retptr,
+                crate::canon::ty_option(scheme_ty),
+                crate::canon::CanonVal::Option(Some(Box::new(crate::canon::CanonVal::Variant(
+                    2,
+                    Some(Box::new(crate::canon::CanonVal::String(s.clone()))),
+                )))),
+            ))
+        }
         Some(other) => {
             let mut ret = [0u8; 16];
             ret[0] = 1;

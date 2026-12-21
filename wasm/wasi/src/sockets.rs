@@ -1230,12 +1230,34 @@ fn dispatch_udp(
                 let wasi_addr = wire_to_wasi_sockaddr(&addr_buf[..addr_len]).unwrap_or([0u8; 32]);
                 datagrams.push((data_buf[..n].to_vec(), wasi_addr));
             }
-            Ok(DispatchStep::WriteDatagramsRetptr {
-                mem_id: m,
+            let dg_ty = crate::canon::ResolvedType::Record(vec![
+                crate::canon::ty_bytes(),
+                crate::canon::ty_ip_socket_address(),
+            ]);
+            let ty = crate::canon::ty_result(
+                Some(crate::canon::ty_list(dg_ty)),
+                Some(crate::canon::ResolvedType::Enum(21)),
+            );
+            let vals: Vec<crate::canon::CanonVal> = datagrams
+                .into_iter()
+                .map(|(data, addr)| {
+                    crate::canon::CanonVal::Record(vec![
+                        crate::canon::CanonVal::Bytes(data),
+                        crate::canon::ip_socket_address_bytes_to_canon(&addr),
+                    ])
+                })
+                .collect();
+            let val = crate::canon::CanonVal::Result(Ok(Some(Box::new(
+                crate::canon::CanonVal::List(vals),
+            ))));
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
+                StringEncoding::Utf8,
                 retptr,
-                datagrams,
-            })
+                ty,
+                val,
+            ))
         }
         "[method]incoming-datagram-stream.subscribe" => {
             let h = arg_u32(args, 0);

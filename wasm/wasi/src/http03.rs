@@ -182,13 +182,16 @@ fn dispatch_http_types_03(
                 }) => path_with_query.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
             };
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                text,
-            })
+                retptr,
+                crate::canon::ty_option(crate::canon::ty_string()),
+                crate::canon::CanonVal::Option(
+                    text.map(|s| Box::new(crate::canon::CanonVal::String(s))),
+                ),
+            ))
         }
         "[method]request.set-path-with-query" => {
             let h = arg_u32(args, 0);
@@ -250,13 +253,16 @@ fn dispatch_http_types_03(
                 Some(HostResource::HttpRequest { authority, .. }) => authority.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
             };
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                text,
-            })
+                retptr,
+                crate::canon::ty_option(crate::canon::ty_string()),
+                crate::canon::CanonVal::Option(
+                    text.map(|s| Box::new(crate::canon::CanonVal::String(s))),
+                ),
+            ))
         }
         "[method]request.set-authority" => {
             let h = arg_u32(args, 0);

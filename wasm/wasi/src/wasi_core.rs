@@ -57,13 +57,18 @@ pub fn dispatch_wasi_core(
                 .map(|(b, _)| b)
                 .unwrap_or_default();
             let items = split_nul_strings(&raw);
-            Ok(DispatchStep::WriteStringListRetptr {
-                mem_id: m,
+            let vals = items
+                .into_iter()
+                .map(crate::canon::CanonVal::String)
+                .collect();
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                items,
-            })
+                retptr,
+                crate::canon::ty_list(crate::canon::ty_string()),
+                crate::canon::CanonVal::List(vals),
+            ))
         }
         ("wasi:cli/environment", "get-environment") => {
             let m = mem_id.ok_or_else(|| "missing memory for get-environment".to_owned())?;
@@ -71,20 +76,34 @@ pub fn dispatch_wasi_core(
             let raw = proc_info_bytes(PROC_INFO_ENV)
                 .map(|(b, _)| b)
                 .unwrap_or_default();
-            let pairs = split_nul_strings(&raw)
+            let pairs: Vec<_> = split_nul_strings(&raw)
                 .into_iter()
                 .map(|entry| match entry.split_once('=') {
                     Some((k, v)) => (k.to_owned(), v.to_owned()),
                     None => (entry, String::new()),
                 })
                 .collect();
-            Ok(DispatchStep::WriteStringPairListRetptr {
-                mem_id: m,
+            let vals = pairs
+                .into_iter()
+                .map(|(k, v)| {
+                    crate::canon::CanonVal::Tuple(vec![
+                        crate::canon::CanonVal::String(k),
+                        crate::canon::CanonVal::String(v),
+                    ])
+                })
+                .collect();
+            let ty = crate::canon::ty_list(crate::canon::ResolvedType::Tuple(vec![
+                crate::canon::ty_string(),
+                crate::canon::ty_string(),
+            ]));
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                pairs,
-            })
+                retptr,
+                ty,
+                crate::canon::CanonVal::List(vals),
+            ))
         }
         ("wasi:cli/environment", "initial-cwd") => {
             let m = mem_id.ok_or_else(|| "missing memory for initial-cwd".to_owned())?;
@@ -93,13 +112,17 @@ pub fn dispatch_wasi_core(
                 .ok()
                 .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
                 .filter(|s| !s.is_empty());
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
+            let val = crate::canon::CanonVal::Option(
+                text.map(|s| Box::new(crate::canon::CanonVal::String(s))),
+            );
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                text,
-            })
+                retptr,
+                crate::canon::ty_option(crate::canon::ty_string()),
+                val,
+            ))
         }
 
         // -- wasi:cli/stdin, stdout, stderr --
@@ -234,12 +257,14 @@ pub fn dispatch_wasi_core(
                 }
                 done += chunk;
             }
-            Ok(DispatchStep::WriteBytesRetptr {
-                mem_id: m,
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
+                StringEncoding::Utf8,
                 retptr,
-                bytes: out,
-            })
+                crate::canon::ty_bytes(),
+                crate::canon::CanonVal::Bytes(out),
+            ))
         }
         ("wasi:random/insecure-seed", "insecure-seed") => {
             let retptr = a32(0);
@@ -279,13 +304,14 @@ pub fn dispatch_wasi_core(
                 Some(HostResource::IoError { msg, .. }) => msg.clone(),
                 _ => return Err(format!("invalid error handle {h}")),
             };
-            Ok(DispatchStep::WriteStringRetptr {
-                mem_id: m,
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                text: msg,
-            })
+                retptr,
+                crate::canon::ty_string(),
+                crate::canon::CanonVal::String(msg),
+            ))
         }
         ("wasi:io/error", "[resource-drop]error") => {
             let h = a32(0);
@@ -343,12 +369,18 @@ pub fn dispatch_wasi_core(
                 .map(|i| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()))
                 .collect();
             let ready_indices = poll_handles(rt, &handles)?;
-            Ok(DispatchStep::WriteU32ListRetptr {
-                mem_id: m,
+            let vals = ready_indices
+                .into_iter()
+                .map(crate::canon::CanonVal::U32)
+                .collect();
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
+                StringEncoding::Utf8,
                 retptr,
-                items: ready_indices,
-            })
+                crate::canon::ty_list(crate::canon::ResolvedType::Prim(crate::plan::PlanPrim::U32)),
+                crate::canon::CanonVal::List(vals),
+            ))
         }
 
         // -- wasi:io/streams --
@@ -651,12 +683,26 @@ fn dispatch_io_streams(
             let retptr = a32(2);
             let blocking = name == "[method]input-stream.blocking-read";
             match stream_read_chunk(rt, h, max_len, blocking)? {
-                StreamReadResult::Data(bytes) => Ok(DispatchStep::WriteOkBytesRetptr {
-                    mem_id: m,
-                    realloc,
-                    retptr,
-                    bytes,
-                }),
+                StreamReadResult::Data(bytes) => {
+                    let ty = crate::canon::ty_result(
+                        Some(crate::canon::ty_bytes()),
+                        Some(crate::canon::ResolvedType::Variant(vec![
+                            Some(crate::canon::ResolvedType::Prim(crate::plan::PlanPrim::U32)),
+                            None,
+                        ])),
+                    );
+                    let val = crate::canon::CanonVal::Result(Ok(Some(Box::new(
+                        crate::canon::CanonVal::Bytes(bytes),
+                    ))));
+                    Ok(DispatchStep::lower_canon(
+                        m,
+                        realloc,
+                        StringEncoding::Utf8,
+                        retptr,
+                        ty,
+                        val,
+                    ))
+                }
                 StreamReadResult::Closed => {
                     let mut ret = [0u8; 12];
                     ret[0] = 1;

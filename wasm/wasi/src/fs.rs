@@ -208,13 +208,27 @@ pub fn dispatch_wasi_filesystem(
                 })?;
                 items.push((h, spec.guest_path));
             }
-            Ok(DispatchStep::WritePreopensRetptr {
-                mem_id: m,
+            let vals: Vec<crate::canon::CanonVal> = items
+                .into_iter()
+                .map(|(h, p)| {
+                    crate::canon::CanonVal::Tuple(vec![
+                        crate::canon::CanonVal::U32(h),
+                        crate::canon::CanonVal::String(p),
+                    ])
+                })
+                .collect();
+            let ty = crate::canon::ty_list(crate::canon::ResolvedType::Tuple(vec![
+                crate::canon::ResolvedType::Prim(crate::plan::PlanPrim::U32),
+                crate::canon::ty_string(),
+            ]));
+            Ok(DispatchStep::lower_canon(
+                m,
                 realloc,
-                retptr,
                 encoding,
-                items,
-            })
+                retptr,
+                ty,
+                crate::canon::CanonVal::List(vals),
+            ))
         }
         ("wasi:filesystem/types", _) => {
             dispatch_fs_types(rt, name, mem_id, realloc, encoding, args)
@@ -476,13 +490,27 @@ fn dispatch_fs_types(
                 let n = cqe.status as usize;
                 buf.truncate(n);
                 let eof = len > 0 && n == 0;
-                Ok(DispatchStep::WriteFsReadRetptr {
-                    mem_id: m,
+                let ty = crate::canon::ty_result(
+                    Some(crate::canon::ResolvedType::Tuple(vec![
+                        crate::canon::ty_bytes(),
+                        crate::canon::ResolvedType::Prim(crate::plan::PlanPrim::Bool),
+                    ])),
+                    Some(crate::canon::ResolvedType::Enum(37)),
+                );
+                let val = crate::canon::CanonVal::Result(Ok(Some(Box::new(
+                    crate::canon::CanonVal::Tuple(vec![
+                        crate::canon::CanonVal::Bytes(buf),
+                        crate::canon::CanonVal::Bool(eof),
+                    ]),
+                ))));
+                Ok(DispatchStep::lower_canon(
+                    m,
                     realloc,
+                    StringEncoding::Utf8,
                     retptr,
-                    bytes: buf,
-                    eof,
-                })
+                    ty,
+                    val,
+                ))
             }
         }
         "[method]descriptor.write" => {
@@ -579,13 +607,28 @@ fn dispatch_fs_types(
                 _ => return Err(format!("invalid directory-entry-stream handle {h}")),
             };
             match next {
-                Ok(entry) => Ok(DispatchStep::WriteDirEntryRetptr {
-                    mem_id: m,
-                    realloc,
-                    retptr,
-                    encoding,
-                    entry,
-                }),
+                Ok(entry) => {
+                    let rec_ty = crate::canon::ResolvedType::Record(vec![
+                        crate::canon::ResolvedType::Enum(8),
+                        crate::canon::ty_string(),
+                    ]);
+                    let ty = crate::canon::ty_result(
+                        Some(crate::canon::ty_option(rec_ty)),
+                        Some(crate::canon::ResolvedType::Enum(37)),
+                    );
+                    let opt_val = entry.map(|(dtype, name)| {
+                        Box::new(crate::canon::CanonVal::Record(vec![
+                            crate::canon::CanonVal::Enum(u32::from(dtype)),
+                            crate::canon::CanonVal::String(name),
+                        ]))
+                    });
+                    let val = crate::canon::CanonVal::Result(Ok(Some(Box::new(
+                        crate::canon::CanonVal::Option(opt_val),
+                    ))));
+                    Ok(DispatchStep::lower_canon(
+                        m, realloc, encoding, retptr, ty, val,
+                    ))
+                }
                 Err(e) => {
                     let mut ret = [0u8; 20];
                     ret[0] = 1;
@@ -915,13 +958,16 @@ fn dispatch_fs_types(
                 write_retptr(mem_id, retptr, &ret)?;
                 return Ok(DispatchStep::Done(Vec::new()));
             };
-            Ok(DispatchStep::WriteOkStringRetptr {
-                mem_id: m,
-                realloc,
-                retptr,
-                encoding,
-                text,
-            })
+            let ty = crate::canon::ty_result(
+                Some(crate::canon::ty_string()),
+                Some(crate::canon::ResolvedType::Enum(37)),
+            );
+            let val = crate::canon::CanonVal::Result(Ok(Some(Box::new(
+                crate::canon::CanonVal::String(text),
+            ))));
+            Ok(DispatchStep::lower_canon(
+                m, realloc, encoding, retptr, ty, val,
+            ))
         }
         "[method]descriptor.remove-directory-at" | "[method]descriptor.unlink-file-at" => {
             let h = arg_u32(args, 0);
