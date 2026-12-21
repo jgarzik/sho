@@ -140,33 +140,218 @@ pub(super) fn finish_guest_recv_copy(
     Ok(GuestCqe::new(user_data, msg.len() as i32, msg.len() as u32))
 }
 
+/// Allowed `GuestSqe::flags` contract for a single guest ring opcode.
+#[derive(Clone, Copy, Debug)]
+enum FlagRule {
+    ZeroOnly,
+    Bitmask(u16),
+    NonZeroBitmask(u16),
+    RangeInclusive(u16, u16),
+    OneOf(&'static [u16]),
+    Any,
+}
+
+impl FlagRule {
+    #[inline]
+    fn accepts(self, flags: u16) -> bool {
+        match self {
+            Self::ZeroOnly => flags == 0,
+            Self::Bitmask(mask) => (flags & !mask) == 0,
+            Self::NonZeroBitmask(mask) => flags != 0 && (flags & !mask) == 0,
+            Self::RangeInclusive(lo, hi) => (lo..=hi).contains(&flags),
+            Self::OneOf(vals) => flags == 0 || vals.contains(&flags),
+            Self::Any => true,
+        }
+    }
+}
+
+/// Declarative per-opcode flag validation specification for `sho.ring_enter`.
+#[derive(Clone, Copy, Debug)]
+struct GuestOpSpec {
+    opcode: u16,
+    flags: FlagRule,
+}
+
+const GUEST_OP_SPECS: &[GuestOpSpec] = &[
+    GuestOpSpec {
+        opcode: OP_LOG,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_IPC_SEND,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_IPC_RECV,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_IPC_CALL,
+        flags: FlagRule::Bitmask(IPC_CALL_DRAIN_REPLY),
+    },
+    GuestOpSpec {
+        opcode: OP_TIMEOUT,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_CANCEL,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_MODULE_COMPILE,
+        flags: FlagRule::Bitmask(MODULE_COMPILE_OPTIMIZE),
+    },
+    GuestOpSpec {
+        opcode: OP_MODULE_INSTANTIATE,
+        flags: FlagRule::Bitmask(MODULE_INSTANTIATE_NO_ENV),
+    },
+    GuestOpSpec {
+        opcode: OP_MODULE_CALL,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_MODULE_UNLOAD,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_WASM_CTL,
+        flags: FlagRule::RangeInclusive(WASM_CTL_MEM_NEW, WASM_CTL_FIBER_DROP),
+    },
+    GuestOpSpec {
+        opcode: OP_CLOCK_NOW,
+        flags: FlagRule::RangeInclusive(0, CLOCK_MONOTONIC_RES),
+    },
+    GuestOpSpec {
+        opcode: OP_RANDOM_BYTES,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_FS_OPENAT,
+        flags: FlagRule::Bitmask(FS_OPEN_ALL_FLAGS),
+    },
+    GuestOpSpec {
+        opcode: OP_FS_READ,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_FS_WRITE,
+        flags: FlagRule::Bitmask(FS_WRITE_APPEND),
+    },
+    GuestOpSpec {
+        opcode: OP_FS_STAT,
+        flags: FlagRule::Bitmask(FS_STAT_NOFOLLOW),
+    },
+    GuestOpSpec {
+        opcode: OP_FS_READDIR,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_FS_MKDIR,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_FS_UNLINK,
+        flags: FlagRule::Bitmask(FS_UNLINK_DIR),
+    },
+    GuestOpSpec {
+        opcode: OP_FS_RENAME,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_FS_TRUNCATE,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_FS_FSYNC,
+        flags: FlagRule::Bitmask(FS_FSYNC_DATA),
+    },
+    GuestOpSpec {
+        opcode: OP_FS_UTIMENS,
+        flags: FlagRule::Bitmask(FS_STAT_NOFOLLOW),
+    },
+    GuestOpSpec {
+        opcode: OP_FS_LINK,
+        flags: FlagRule::Bitmask(FS_LINK_FOLLOW),
+    },
+    GuestOpSpec {
+        opcode: OP_FS_SYMLINK,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_FS_READLINK,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_IO_CLOSE,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_IO_POLL,
+        flags: FlagRule::NonZeroBitmask(IO_POLL_ALL_FLAGS),
+    },
+    GuestOpSpec {
+        opcode: OP_NET_SOCKET,
+        flags: FlagRule::Any,
+    },
+    GuestOpSpec {
+        opcode: OP_NET_BIND,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_NET_LISTEN,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_NET_ACCEPT,
+        flags: FlagRule::Bitmask(NET_ACCEPT_MULTISHOT),
+    },
+    GuestOpSpec {
+        opcode: OP_NET_CONNECT,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_NET_SEND,
+        flags: FlagRule::OneOf(&[NET_MSG_ADDR, NET_SEND_NONBLOCK]),
+    },
+    GuestOpSpec {
+        opcode: OP_NET_RECV,
+        flags: FlagRule::Bitmask(NET_MSG_ADDR | NET_RECV_NONBLOCK),
+    },
+    GuestOpSpec {
+        opcode: OP_NET_SHUTDOWN,
+        flags: FlagRule::RangeInclusive(0, NET_SHUT_RDWR),
+    },
+    GuestOpSpec {
+        opcode: OP_NET_SOCKOPT,
+        flags: FlagRule::RangeInclusive(NET_SOCKOPT_SET, NET_SOCKOPT_PEER_ADDR),
+    },
+    GuestOpSpec {
+        opcode: OP_DNS_RESOLVE,
+        flags: FlagRule::RangeInclusive(0, NET_AF_INET6),
+    },
+    GuestOpSpec {
+        opcode: OP_PROC_INFO,
+        flags: FlagRule::RangeInclusive(PROC_INFO_ARGV, PROC_INFO_STDIO),
+    },
+    GuestOpSpec {
+        opcode: OP_PROC_SPAWN,
+        flags: FlagRule::Bitmask(PROC_SPAWN_ALL_FLAGS),
+    },
+    GuestOpSpec {
+        opcode: OP_PROC_WAIT,
+        flags: FlagRule::ZeroOnly,
+    },
+    GuestOpSpec {
+        opcode: OP_PROC_KILL,
+        flags: FlagRule::ZeroOnly,
+    },
+];
+
 fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
-    sqe.flags == 0
-        || (sqe.opcode == OP_MODULE_COMPILE && (sqe.flags & !MODULE_COMPILE_OPTIMIZE) == 0)
-        || (sqe.opcode == OP_MODULE_INSTANTIATE && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
-        || (sqe.opcode == OP_WASM_CTL
-            && (WASM_CTL_MEM_NEW..=WASM_CTL_FIBER_DROP).contains(&sqe.flags))
-        || (sqe.opcode == OP_CLOCK_NOW && sqe.flags <= CLOCK_MONOTONIC_RES)
-        || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
-        || (sqe.opcode == OP_FS_WRITE && (sqe.flags & !FS_WRITE_APPEND) == 0)
-        || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
-        || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
-        || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0)
-        || (sqe.opcode == OP_FS_UTIMENS && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
-        || (sqe.opcode == OP_FS_LINK && (sqe.flags & !FS_LINK_FOLLOW) == 0)
-        || (sqe.opcode == OP_IO_POLL && sqe.flags != 0 && (sqe.flags & !IO_POLL_ALL_FLAGS) == 0)
-        || sqe.opcode == OP_NET_SOCKET
-        || (sqe.opcode == OP_NET_ACCEPT && (sqe.flags & !NET_ACCEPT_MULTISHOT) == 0)
-        || (sqe.opcode == OP_NET_SEND
-            && (sqe.flags == NET_MSG_ADDR || sqe.flags == NET_SEND_NONBLOCK))
-        || (sqe.opcode == OP_NET_RECV && (sqe.flags & !(NET_MSG_ADDR | NET_RECV_NONBLOCK)) == 0)
-        || (sqe.opcode == OP_NET_SHUTDOWN && sqe.flags <= NET_SHUT_RDWR)
-        || (sqe.opcode == OP_NET_SOCKOPT
-            && (NET_SOCKOPT_SET..=NET_SOCKOPT_PEER_ADDR).contains(&sqe.flags))
-        || (sqe.opcode == OP_DNS_RESOLVE && sqe.flags <= NET_AF_INET6)
-        || (sqe.opcode == OP_PROC_INFO && (PROC_INFO_ARGV..=PROC_INFO_STDIO).contains(&sqe.flags))
-        || (sqe.opcode == OP_PROC_SPAWN && (sqe.flags & !PROC_SPAWN_ALL_FLAGS) == 0)
-        || (sqe.opcode == OP_IPC_CALL && (sqe.flags & !IPC_CALL_DRAIN_REPLY) == 0)
+    match GUEST_OP_SPECS.iter().find(|spec| spec.opcode == sqe.opcode) {
+        Some(spec) => spec.flags.accepts(sqe.flags),
+        None => sqe.flags == 0,
+    }
 }
 
 fn lookup_channel(
@@ -1404,4 +1589,42 @@ pub(super) fn register_kernel_abi(
             Ok(())
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sho_abi::ring::IO_POLL_IN;
+
+    #[test]
+    fn guest_op_specs_have_unique_opcodes_and_validate_flags() {
+        let mut seen = std::collections::HashSet::new();
+        for spec in GUEST_OP_SPECS {
+            assert!(
+                seen.insert(spec.opcode),
+                "duplicate opcode {} in GUEST_OP_SPECS",
+                spec.opcode
+            );
+        }
+        let mk = |opcode: u16, flags: u16| GuestSqe {
+            opcode,
+            flags,
+            handle: 0,
+            ptr: 0,
+            len: 0,
+            arg: 0,
+            user_data: 0,
+        };
+        assert!(sqe_flags_valid(&mk(OP_LOG, 0)));
+        assert!(!sqe_flags_valid(&mk(OP_LOG, 1)));
+        assert!(!sqe_flags_valid(&mk(OP_IO_POLL, 0)));
+        assert!(sqe_flags_valid(&mk(OP_IO_POLL, IO_POLL_IN)));
+        assert!(sqe_flags_valid(&mk(OP_NET_SEND, 0)));
+        assert!(sqe_flags_valid(&mk(OP_NET_SEND, NET_MSG_ADDR)));
+        assert!(sqe_flags_valid(&mk(OP_NET_SEND, NET_SEND_NONBLOCK)));
+        assert!(!sqe_flags_valid(&mk(
+            OP_NET_SEND,
+            NET_MSG_ADDR | NET_SEND_NONBLOCK
+        )));
+    }
 }

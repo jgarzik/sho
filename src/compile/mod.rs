@@ -211,9 +211,61 @@ pub(crate) struct DynamicCompiledData {
     pub osr_sites: Vec<OsrLoopSite>,
 }
 
+/// Borrowed unified view over compiled code metadata shared by both
+/// runtime-JIT (`Dynamic`) and compiled-in AOT (`Static`) module backings,
+/// collapsing repeated `CompiledBacking` branches into a single projection.
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleCodeMeta<'a> {
+    pub func_offsets: &'a [CodeOffset],
+    pub func_ptrs: &'a [*const u8],
+    pub clif_deltas: &'a [i32],
+    pub traps: &'a [TrapSite],
+    pub osr_sites: &'a [OsrLoopSite],
+    pub fuel_in_r13: bool,
+    pub try_tables: &'a [TryTableEntry],
+    pub try_spans: &'a [TrySpan],
+    pub catch_clauses: &'a [CompiledCatchClause],
+    pub stack_maps: &'a [StackMapEntry],
+    pub stack_map_offsets: &'a [i32],
+}
+
 pub(crate) enum CompiledBacking {
     Dynamic(Box<DynamicCompiledData>),
     Static(&'static StaticModuleData),
+}
+
+impl CompiledBacking {
+    #[inline]
+    pub(crate) fn code_meta(&self) -> ModuleCodeMeta<'_> {
+        match self {
+            CompiledBacking::Dynamic(d) => ModuleCodeMeta {
+                func_offsets: &d.func_offsets,
+                func_ptrs: &d.func_ptrs,
+                clif_deltas: &d.clif_deltas,
+                traps: &d.traps,
+                osr_sites: &d.osr_sites,
+                fuel_in_r13: d.fuel_in_r13,
+                try_tables: &d.try_tables,
+                try_spans: &d.try_spans,
+                catch_clauses: &d.catch_clauses,
+                stack_maps: &d.stack_maps,
+                stack_map_offsets: &d.stack_map_offsets,
+            },
+            CompiledBacking::Static(s) => ModuleCodeMeta {
+                func_offsets: &[],
+                func_ptrs: s.func_ptrs(),
+                clif_deltas: s.clif_deltas,
+                traps: s.traps,
+                osr_sites: &[],
+                fuel_in_r13: s.fuel_in_r13,
+                try_tables: s.try_tables,
+                try_spans: s.try_spans,
+                catch_clauses: s.catch_clauses,
+                stack_maps: s.stack_maps,
+                stack_map_offsets: s.stack_map_offsets,
+            },
+        }
+    }
 }
 
 /// Immutable compiled WebAssembly module shareable across domains and SMP cores.
@@ -277,62 +329,51 @@ impl CompiledModule {
         &self.arena
     }
 
+    /// Returns a unified borrowed view over compiled code tables for both
+    /// dynamic JIT and static AOT backings.
+    #[inline]
+    pub(crate) fn code_meta(&self) -> ModuleCodeMeta<'_> {
+        self.backing.code_meta()
+    }
+
     /// Returns byte offsets inside [`Self::arena`] for dynamically compiled modules.
     #[inline]
     pub fn func_offsets(&self) -> &[CodeOffset] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.func_offsets,
-            CompiledBacking::Static(_) => &[],
-        }
+        self.code_meta().func_offsets
     }
 
     /// Returns precomputed executable entry pointers for all functions
     /// (imports followed by locals).
     #[inline]
     pub fn func_ptrs(&self) -> &[*const u8] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.func_ptrs,
-            CompiledBacking::Static(s) => s.func_ptrs(),
-        }
+        self.code_meta().func_ptrs
     }
 
     /// Returns signed byte deltas from each function's T1-ABI entry point to its
     /// native Cranelift `CallConv::Tail` body (`0` for T1 / imports).
     #[inline]
     pub(crate) fn clif_deltas(&self) -> &[i32] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.clif_deltas,
-            CompiledBacking::Static(s) => s.clif_deltas,
-        }
+        self.code_meta().clif_deltas
     }
 
     /// Returns the sorted PC-indexed `ud2` trap table for Cranelift code.
     #[inline]
     pub(crate) fn traps(&self) -> &[TrapSite] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.traps,
-            CompiledBacking::Static(s) => s.traps,
-        }
+        self.code_meta().traps
     }
 
     /// Returns baseline T1 loop OSR site descriptors (empty for Cranelift/AOT
     /// and non-Cranelift-eligible modules).
     #[inline]
     pub(crate) fn osr_sites(&self) -> &[OsrLoopSite] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.osr_sites,
-            CompiledBacking::Static(_) => &[],
-        }
+        self.code_meta().osr_sites
     }
 
     /// Returns `true` if this module pins live fuel in `r13` (baseline T1),
     /// or `false` if fuel lives authoritatively in `StoreRuntime.fuel_remaining` (Cranelift).
     #[inline]
     pub(crate) fn fuel_in_r13(&self) -> bool {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => d.fuel_in_r13,
-            CompiledBacking::Static(s) => s.fuel_in_r13,
-        }
+        self.code_meta().fuel_in_r13
     }
 
     /// Returns the total emitted x86-64 machine-code length in bytes.
@@ -523,46 +564,31 @@ impl CompiledModule {
     /// Returns the PC-indexed `try_table` entries (ordered innermost first).
     #[inline]
     pub(crate) fn try_tables(&self) -> &[TryTableEntry] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.try_tables,
-            CompiledBacking::Static(s) => s.try_tables,
-        }
+        self.code_meta().try_tables
     }
 
     /// Returns the sorted disjoint PC spans pointing to innermost `try_table` entries.
     #[inline]
     pub(crate) fn try_spans(&self) -> &[TrySpan] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.try_spans,
-            CompiledBacking::Static(s) => s.try_spans,
-        }
+        self.code_meta().try_spans
     }
 
     /// Returns the flat catch clause table indexed by [`TryTableEntry`].
     #[inline]
     pub(crate) fn catch_clauses(&self) -> &[CompiledCatchClause] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.catch_clauses,
-            CompiledBacking::Static(s) => s.catch_clauses,
-        }
+        self.code_meta().catch_clauses
     }
 
     /// Returns the sorted PC-indexed WasmGC stack map table.
     #[inline]
     pub(crate) fn stack_maps(&self) -> &[StackMapEntry] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.stack_maps,
-            CompiledBacking::Static(s) => s.stack_maps,
-        }
+        self.code_meta().stack_maps
     }
 
     /// Returns the flat `rbp`-relative slot offset table indexed by [`StackMapEntry`].
     #[inline]
     pub(crate) fn stack_map_offsets(&self) -> &[i32] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.stack_map_offsets,
-            CompiledBacking::Static(s) => s.stack_map_offsets,
-        }
+        self.code_meta().stack_map_offsets
     }
 
     /// Looks up the live GC-traceable `rbp`-relative frame slot offsets for a
