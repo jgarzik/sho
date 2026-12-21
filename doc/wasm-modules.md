@@ -69,19 +69,23 @@ stays compatible with both JIT and build-time `shoken::aot`:
   parsers) as a strictly positive `i64` generational handle packing a 31-bit
   non-zero generation above a 32-bit dense slot index:
   `(generation << 32) | slot_index`, with `generation in 1..=0x7fff_ffff`.
-  Reserve `0` for null/absent and negative `i64`/`i32` values for ABI error
-  codes (`ERR_INVALID_HANDLE = -1`, `ERR_LIMIT = -2`, etc.). Enforce an
-  explicit `MAX_HANDLES` cap on both live handles and backing slot capacity,
-  validate generation and slot on every lookup and free, and **never wrap
-  generations** (permanently retire slots that reach `0x7fff_ffff` instead of
-  recycling them). Expose explicit `*_free(h: i64)` and `*_live_count()`
-  exports, and use typed Rust newtypes (`RegExpHandle`, `NodeId`) internally.
-  Static read-only table indices (such as Unicode property IDs) may stay
-  compact `u16`/`i32` values, provided every ABI narrowing conversion uses
-  fallible `u16::try_from` / `usize::try_from` rather than truncating `as`.
-  See `wasm/regexp/src/arena.rs` (`GenArena<T>`) for the zero-dependency
-  reference implementation reusable by new `shomado` components without
-  breaking module memory isolation.
+  Reserve `0` for null/absent and negative `i64`/`i32` values for module-defined
+  ABI error codes (for example, `shomado-regexp` uses `ERR_INVALID_HANDLE = -1`,
+  `ERR_LIMIT = -2`, `ERR_SYNTAX = -3`, `ERR_INVALID_ARG = -4`, while
+  `sho_abi::dom::DomError` uses `Stale = -1`, `Hierarchy = -2`, `Limit = -3`,
+  `Missing = -4`, `Invalid = -5`). Enforce an explicit `MAX_HANDLES` cap on
+  both live handles and backing slot capacity, validate generation and slot on
+  every lookup and free, and **never wrap generations** (permanently retire
+  slots that reach `0x7fff_ffff` instead of recycling them). Expose explicit
+  `*_free(h: i64)` and `*_live_count()` exports, and use typed Rust newtypes
+  (`RegExpHandle`, `NodeId`) internally. Static read-only table indices (such
+  as Unicode property IDs) may stay compact `u16`/`i32` values, provided every
+  ABI narrowing conversion uses fallible `u16::try_from` / `usize::try_from`
+  rather than truncating `as`. See `wasm/regexp/src/arena.rs` (`GenArena<T>`)
+  for the zero-dependency reference implementation reusable by new `shomado`
+  components without breaking module memory isolation. Note that `wasm/css`
+  currently allocates monotonic `i64` stylesheet handles rather than
+  `GenArena<T>`.
 - **Never panic on untrusted input:** Enforce explicit byte, handle-count,
   node-count, recursion-depth, quantifier, cache-size, and work-step budgets.
   Return negative error codes distinct from normal non-match/empty results,

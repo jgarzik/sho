@@ -2,7 +2,7 @@
 //! `sho` (`shomado_dom.wasm`).
 //!
 //! Design invariants:
-//! - Positive `i64` node handles ([`NodeId`]) pack a 32-bit generation above a
+//! - Positive `i64` node handles ([`NodeId`]) pack a 31-bit non-zero generation above a
 //!   32-bit dense slot index (`(gen << 32) | idx`). Zero represents null/absent.
 //! - Detached subtrees remain live until explicitly released via [`Dom::free`].
 //! - All string names and attribute keys/values live in a dense `Send + Sync`
