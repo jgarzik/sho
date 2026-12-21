@@ -76,6 +76,8 @@ fn map_host_resource(iface: &str, name: &str) -> Option<HostResourceKind> {
         ("wasi:http/types", "future-incoming-response") => {
             Some(HostResourceKind::HttpFutureIncomingResponse)
         }
+        ("wasi:http/types", "request") => Some(HostResourceKind::HttpRequest),
+        ("wasi:http/types", "response") => Some(HostResourceKind::HttpResponse),
         _ => None,
     }
 }
@@ -208,6 +210,7 @@ enum LoweredAction {
         elem_ty: Option<ResolvedType>,
     },
     FutureRead {
+        elem_ty: Option<ResolvedType>,
         mem_id: Option<u32>,
         realloc_slot: Option<u32>,
         encoding: StringEncoding,
@@ -341,6 +344,17 @@ pub struct PreparedCrossCall {
     pub borrowed_handles: Vec<BorrowGuard>,
     pub moved_own_handles: Vec<u32>,
     pub return_subtask_returned: bool,
+}
+
+/// Resolved HTTP server handler export (`V02` sync or `V03` async).
+pub enum ResolvedHttpHandler {
+    V02 {
+        slot: u32,
+        post_return_slot: Option<u32>,
+    },
+    V03 {
+        target: AsyncLiftedTarget,
+    },
 }
 
 /// Resolved root entry export (`Sync` for WASI 0.2 or `Async` for WASI 0.3).
@@ -586,12 +600,12 @@ impl ComponentRuntime {
         id
     }
 
-    /// Resolves `wasi:http/incoming-handler#handle` core function slot for `--serve`.
-    pub fn resolve_http_incoming_handler(&self) -> Result<(u32, Option<u32>), String> {
+    /// Resolves `wasi:http/incoming-handler#handle` (WASI 0.2) or
+    /// `wasi:http/handler#handle` (WASI 0.3 async) for `--serve`.
+    pub fn resolve_http_handler(&self) -> Result<ResolvedHttpHandler, String> {
         let root = &self.scopes[0];
         for (name, &(sort, idx)) in &root.comp_exports {
             if sort == PlanSort::Instance
-                && strip_interface_version(name) == "wasi:http/incoming-handler"
                 && let Some(CompInstanceVal::Exports {
                     owner_scope,
                     entries,
@@ -600,10 +614,33 @@ impl ComponentRuntime {
                 && let Some(CompFunc::Lifted(lifted)) =
                     self.scopes[*owner_scope].comp_funcs.get(fidx as usize)
             {
-                return Ok((lifted.core_func_slot, lifted.post_return_slot));
+                let clean = strip_interface_version(name);
+                if clean == "wasi:http/incoming-handler" {
+                    return Ok(ResolvedHttpHandler::V02 {
+                        slot: lifted.core_func_slot,
+                        post_return_slot: lifted.post_return_slot,
+                    });
+                }
+                if clean == "wasi:http/handler" {
+                    return Ok(ResolvedHttpHandler::V03 {
+                        target: AsyncLiftedTarget {
+                            scope_idx: lifted.scope_idx,
+                            core_func_slot: lifted.core_func_slot,
+                            callback_slot: lifted.callback_slot,
+                            mem_id: lifted.mem_id,
+                            realloc_slot: lifted.realloc_slot,
+                            post_return_slot: lifted.post_return_slot,
+                            encoding: lifted.encoding,
+                            sig: lifted.sig.clone(),
+                        },
+                    });
+                }
             }
         }
-        Err("component does not export `wasi:http/incoming-handler`".to_owned())
+        Err(
+            "component does not export `wasi:http/incoming-handler` or `wasi:http/handler`"
+                .to_owned(),
+        )
     }
 
     /// Drives the iterative component instantiation stack until either a core
@@ -1332,14 +1369,20 @@ impl ComponentRuntime {
                     };
                 push_cb(self, scope_idx, LoweredAction::FutureNew { elem_ty });
             }
-            PlanCanon::FutureRead { opts, .. } => {
+            PlanCanon::FutureRead { type_idx, opts } => {
                 let scope = &self.scopes[scope_idx];
+                let elem_ty =
+                    match resolve_val_type(PlanValType::Defined(type_idx), &scope.comp_types, 0)? {
+                        ResolvedType::Future(inner) => inner.map(|b| *b),
+                        _ => None,
+                    };
                 let mem_id = resolve_mem(scope, opts.memory);
                 let realloc_slot = resolve_fn(scope, opts.realloc);
                 push_cb(
                     self,
                     scope_idx,
                     LoweredAction::FutureRead {
+                        elem_ty,
                         mem_id,
                         realloc_slot,
                         encoding: opts.encoding,
@@ -2109,6 +2152,7 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(vec![CoreVal::I64(packed as i64)]))
             }
             LoweredAction::FutureRead {
+                elem_ty,
                 mem_id,
                 realloc_slot,
                 encoding,
@@ -2116,7 +2160,7 @@ impl ComponentRuntime {
             } => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
                 let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
-                let res = self.async_state.future_read(
+                let res = self.async_state.future_read_typed(
                     h,
                     GuestIoBuf {
                         mem_id,
@@ -2125,6 +2169,7 @@ impl ComponentRuntime {
                         ptr,
                         len: 1,
                     },
+                    elem_ty.as_ref(),
                 )?;
                 if res == BLOCKED && !is_async {
                     if self.async_state.is_in_stackful_sub_fiber() {
@@ -2310,19 +2355,30 @@ impl ComponentRuntime {
                 is_async,
             } => {
                 let clean_iface = strip_interface_version(&interface);
-                if crate::wasi03::is_wasi_03_interface(&interface)
-                    && !clean_iface.starts_with("wasi:http/")
-                {
-                    crate::wasi03::dispatch_wasi_03(
-                        self,
-                        clean_iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        is_async,
-                        args,
-                    )
+                if crate::wasi03::is_wasi_03_interface(&interface) {
+                    if clean_iface.starts_with("wasi:http/") {
+                        crate::http03::dispatch_wasi_http_03(
+                            self,
+                            clean_iface,
+                            &name,
+                            mem_id,
+                            realloc_slot,
+                            encoding,
+                            is_async,
+                            args,
+                        )
+                    } else {
+                        crate::wasi03::dispatch_wasi_03(
+                            self,
+                            clean_iface,
+                            &name,
+                            mem_id,
+                            realloc_slot,
+                            encoding,
+                            is_async,
+                            args,
+                        )
+                    }
                 } else if clean_iface.starts_with("wasi:filesystem/") {
                     crate::fs::dispatch_wasi_filesystem(
                         self,

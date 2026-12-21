@@ -944,19 +944,29 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
         },
     ];
     let mut cqes = [GuestCqe::default(); 8];
-    let n = ring_enter(&sqes, &mut cqes, 1);
-    if n <= 0 {
-        return false;
-    }
     let mut fd_ready = false;
     let mut got1 = false;
     let mut got2 = false;
-    for c in &cqes[..n as usize] {
-        if c.user_data == 1 {
-            got1 = true;
-            fd_ready = c.status >= 0;
-        } else if c.user_data == 2 {
-            got2 = true;
+    let mut submitted = false;
+    while !got1 && !got2 {
+        let n = if !submitted {
+            submitted = true;
+            ring_enter(&sqes, &mut cqes, 1)
+        } else {
+            ring_enter(&[], &mut cqes, 1)
+        };
+        if n <= 0 {
+            return false;
+        }
+        for c in &cqes[..(n as usize).min(cqes.len())] {
+            if c.user_data == 1 {
+                got1 = true;
+                fd_ready = c.status >= 0;
+            } else if c.user_data == 2 {
+                got2 = true;
+            } else {
+                crate::host::stash_async_cqe(*c);
+            }
         }
     }
     let mut cancels = Vec::with_capacity(2);
@@ -986,7 +996,7 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
         let mut got_c2 = !need_c2;
         let k = ring_enter(&cancels, &mut drain, cancels.len() as u32);
         if k > 0 {
-            for c in &drain[..k as usize] {
+            for c in &drain[..(k as usize).min(drain.len())] {
                 match c.user_data {
                     1 => {
                         got1 = true;
@@ -997,7 +1007,7 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
                     2 => got2 = true,
                     99 => got_c1 = true,
                     98 => got_c2 = true,
-                    _ => {}
+                    _ => crate::host::stash_async_cqe(*c),
                 }
             }
         }
@@ -1006,7 +1016,7 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
             if k2 <= 0 {
                 break;
             }
-            for c in &drain[..k2 as usize] {
+            for c in &drain[..(k2 as usize).min(drain.len())] {
                 match c.user_data {
                     1 => {
                         got1 = true;
@@ -1017,7 +1027,7 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
                     2 => got2 = true,
                     99 => got_c1 = true,
                     98 => got_c2 = true,
-                    _ => {}
+                    _ => crate::host::stash_async_cqe(*c),
                 }
             }
         }

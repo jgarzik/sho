@@ -251,7 +251,7 @@ pub(crate) struct Cli {
     )]
     pub(crate) dir: Vec<WasiDirMap>,
 
-    /// Serve a `wasi:http/incoming-handler` WebAssembly component on `IP:PORT`
+    /// Serve a `wasi:http/incoming-handler` (0.2) or `wasi:http/handler` (0.3) component on `IP:PORT`
     #[arg(long = "serve", value_name = "ADDR")]
     pub(crate) serve: Option<String>,
 

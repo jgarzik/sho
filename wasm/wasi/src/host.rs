@@ -187,17 +187,82 @@ pub fn ring_enter(_sqes: &[GuestSqe], _cqes: &mut [GuestCqe], _min_complete: u32
     RING_ECLOSED
 }
 
-pub fn ring_submit_one(sqe: GuestSqe) -> GuestCqe {
-    let mut cqe = GuestCqe::default();
-    let n = ring_enter(&[sqe], core::slice::from_mut(&mut cqe), 1);
-    if n < 0 {
-        GuestCqe {
-            user_data: sqe.user_data,
-            status: n,
-            aux: 0,
-        }
+use core::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+
+thread_local! {
+    static NEXT_SYNC_UD: Cell<u64> = const { Cell::new(0x1000_0000_0000_0001) };
+    static STASHED_ASYNC_CQES: RefCell<VecDeque<GuestCqe>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn alloc_sync_ud() -> u64 {
+    NEXT_SYNC_UD.with(|c| {
+        let id = c.get();
+        let next = if id >= 0x4FFF_FFFF_FFFF_FFFE {
+            0x1000_0000_0000_0001
+        } else {
+            id + 1
+        };
+        c.set(next);
+        id
+    })
+}
+
+/// Stashes an out-of-order asynchronous `sho.ring_enter` CQE received during a
+/// synchronous `ring_submit_one` / `race_with_timeout` / `fd_poll_ready_now`
+/// call so `AsyncState::poll_ring` never misses a completion.
+pub fn stash_async_cqe(cqe: GuestCqe) {
+    STASHED_ASYNC_CQES.with(|q| q.borrow_mut().push_back(cqe));
+}
+
+/// Drains all stashed asynchronous CQEs in FIFO order.
+pub fn drain_stashed_cqes() -> Vec<GuestCqe> {
+    STASHED_ASYNC_CQES.with(|q| q.borrow_mut().drain(..).collect())
+}
+
+pub fn ring_submit_one(mut sqe: GuestSqe) -> GuestCqe {
+    let target_ud = if sqe.user_data == 0 {
+        let ud = alloc_sync_ud();
+        sqe.user_data = ud;
+        ud
     } else {
-        cqe
+        sqe.user_data
+    };
+    let mut cqes = [GuestCqe::default(); 8];
+    let mut submitted = false;
+    loop {
+        let n = if !submitted {
+            submitted = true;
+            ring_enter(&[sqe], &mut cqes, 1)
+        } else {
+            ring_enter(&[], &mut cqes, 1)
+        };
+        if n < 0 {
+            return GuestCqe {
+                user_data: target_ud,
+                status: n,
+                aux: 0,
+            };
+        }
+        let count = (n as usize).min(cqes.len());
+        let mut matched: Option<GuestCqe> = None;
+        for c in &cqes[..count] {
+            if c.user_data == target_ud && matched.is_none() {
+                matched = Some(*c);
+            } else {
+                stash_async_cqe(*c);
+            }
+        }
+        if let Some(c) = matched {
+            return c;
+        }
+        if count == 0 {
+            return GuestCqe {
+                user_data: target_ud,
+                status: RING_EIO,
+                aux: 0,
+            };
+        }
     }
 }
 

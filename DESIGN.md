@@ -302,12 +302,16 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `__indirect_function_table` slot with dynamically typed signatures (`i32`,
   `i64`, `f32`, `f64`, `externref`, `funcref`, multi-value returns, and
   catchable traps via `RING_ETRAP` / `-9`) through `OP_MODULE_CALL`, inspect
-  `funcref` signatures (`WASM_CTL_FUNC_SIG`), reclaim unreachable cross-store
-  `externref` handles (`WASM_CTL_EXTERNREF_LIVE_IDS`), and null/recycle table
-  slots on `OP_MODULE_UNLOAD` (while pinning physical `CodeArena`s until domain
-  teardown to prevent UAF). Dynamic modules enforce configurable per-domain
-  module-count, binary-size, cumulative native-code, and dynamic-instance
-  count/byte quotas on `DomainSpec` and charge domain fuel.
+  `funcref` signatures (`WASM_CTL_FUNC_SIG`), spawn/resume/yield/drop bounded
+  cooperative sub-fibers with opt-in per-fiber WASM shadow-stack switching and
+  precise GC root tracing (`WASM_CTL_FIBER_{SPAWN,RESUME,YIELD,DROP}`,
+  bounded by `DomainSpec::{max_sub_fibers,sub_fiber_stack_bytes}`), reclaim
+  unreachable cross-store `externref` handles (`WASM_CTL_EXTERNREF_LIVE_IDS`),
+  and null/recycle table slots on `OP_MODULE_UNLOAD` (while pinning physical
+  `CodeArena`s until domain teardown to prevent UAF). Dynamic modules enforce
+  configurable per-domain module-count, binary-size, cumulative native-code,
+  and dynamic-instance count/byte quotas on `DomainSpec` and charge domain
+  fuel.
 - **Live logging and fault isolation.** `OP_LOG` enforces per-message byte,
   total byte, and entry-count quotas (`RING_ELIMIT`), buffering into
   `DomainOutcome::logs` or streaming live through `DomainSpec::log_sink`.
@@ -329,11 +333,12 @@ Workspace layout avoids hyper-splitting while isolating guest components:
 
 - `shoken` (root library crate): curated top-level WasmKit embedding facade,
   `shoken::aot`, `binary`, `cache`, `component` (pure-Rust Component Model
-  binary decoder, validator, and compact `SHCP` v2 nested-component
-  execution-plan encoder), `types`, `validate`, and `wit` (zero-dependency
-  pure-Rust WIT text lexer/parser, multi-file package resolver, and
-  component-to-world conformance checker); low-level engine and kernel modules
-  remain `pub(crate)`.
+  binary decoder, validator, Component Model Async types/canonical builtins,
+  and compact `SHCP` v3 nested-component execution-plan encoder), `types`,
+  `validate`, and `wit` (zero-dependency pure-Rust WIT text lexer/parser with
+  `error-context`, `stream`, `future`, and `async` functions, multi-file
+  package resolver, and component-to-world conformance checker); low-level
+  engine and kernel modules remain `pub(crate)`.
 - `shojs`: Node-compatible CLI (`shojs [OPTIONS] [ENTRY] [ARGS]...`)
   depending on `shoken` plus audited pure-Rust crypto/TLS/zlib crates (zero
   C/`*-sys` on Linux x86-64). Compiles `wasm/unicode`, `wasm/regexp`,
@@ -354,24 +359,29 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   `--serve`/`--wit`/`--wit-world` flags onto `shoken`'s default-deny
   `CapTable`, `shoken::wit`, and domain config (`shojs/src/sandbox.rs`).
   Auto-detects Component Model, Core WASI 0.1, and plain Core `.wasm` binaries
-  (keeping plain Core `.wasm` execution zero-builtin), serves
-  `wasi:http/incoming-handler` components over `--serve <ADDR>` with
-  `SO_REUSEPORT` scaling across `--workers N` and inline brokered HTTPS for
-  `wasi:http/outgoing-handler`, validates standalone WIT packages and
-  component conformance via `--wit`, and supports CommonJS (`require`,
+  (keeping plain Core `.wasm` execution zero-builtin), serves WASI 0.2
+  `wasi:http/incoming-handler` and WASI 0.3 async `wasi:http/handler`
+  components over `--serve <ADDR>` (with bounded in-flight request
+  multiplexing per worker plus `SO_REUSEPORT` scaling across `--workers N`
+  and inline brokered HTTPS for WASI 0.2/0.3 HTTP clients), validates
+  standalone WIT packages and component conformance via `--wit`, and supports
+  CommonJS (`require`,
   `package.json` `exports`/`imports`/`main`/`type`, `node_modules`), ESM
   (`node:*`, `.json`, `.wasm`, CJS interop), `-r`/`--require`, `--conditions`,
   shebangs, HTTP/HTTPS keep-alive connection pooling, and an interactive REPL
   (including `worker_threads`).
 - `wasm/wasi`: standalone `wasm32-unknown-unknown` zero-dependency pure-Rust
-  WASI 0.1 (`wasi_snapshot_preview1`, all 46 calls) and full WASI 0.2
-  Component Model runtime (`SHCP` v2 recursive nested component instantiation,
+  WASI 0.1 (`wasi_snapshot_preview1`, all 46 calls), WASI 0.2, and WASI 0.3
+  Component Model runtime (`SHCP` v3 recursive nested component instantiation,
   `AliasTarget::Outer`, component `start`, full cross-component Canonical ABI
   marshaling for primitives, UTF-8/UTF-16/Latin1+UTF-16 strings, lists,
   records, tuples, variants, enums, flags, options, results, and linear
-  `own`/`borrow` resource handles, plus `wasi:cli`, `wasi:io`, `wasi:clocks`,
-  `wasi:random`, `wasi:filesystem`, `wasi:sockets`, and `wasi:http` HTTP/1.1
-  client/server with optional inline `OP_IPC_CALL` TLS) layered directly over
+  `own`/`borrow` resource handles; Component Model Async ABI covering
+  `stream<T?>`, `future<T?>`, `error-context`, `waitable-set`, subtasks,
+  backpressure, task context slots, callback-mode and cooperative stackful
+  sub-fiber concurrency; plus WASI 0.2/0.3 `cli`, `io`, `clocks`, `random`,
+  `filesystem`, `sockets`, and `http` HTTP/1.1 client and multiplexed async
+  server with optional inline `OP_IPC_CALL` TLS) layered directly over
   `sho.ring_enter` and `OP_WASM_CTL`.
 - `wasm/unicode`: standalone `wasm32-unknown-unknown` zero-dependency
   pure-Rust Unicode 17.0.0 property and simple case-folding component exposing

@@ -9,6 +9,7 @@ pub mod core_scan;
 pub mod fs;
 pub mod host;
 pub mod http;
+pub mod http03;
 pub mod plan;
 pub mod preview1;
 pub mod resources;
@@ -35,8 +36,8 @@ mod abi {
     };
     use crate::canon::{CanonVal, LowerCtx, lower_lifted_call_params, lower_lowered_call_result};
     use crate::component::{
-        COMPONENT_CB_BASE, ComponentRuntime, DispatchStep, PlanStep, ResolvedRunEntry,
-        execute_start_call, finish_dispatch_step,
+        COMPONENT_CB_BASE, ComponentRuntime, DispatchStep, PlanStep, ResolvedHttpHandler,
+        ResolvedRunEntry, execute_start_call, finish_dispatch_step,
     };
     use crate::core_scan::scan_core_module;
     use crate::host::{
@@ -733,6 +734,7 @@ mod abi {
                                         });
                                         done_st.map(|s| {
                                             let _ = st.take_stashed_event(handle);
+                                            let _ = st.subtask_drop(handle);
                                             [s, 0, 0, 0]
                                         })
                                     } else {
@@ -850,6 +852,21 @@ mod abi {
                                 tag: sync_tag,
                                 handle,
                             };
+                        }
+                        let already_done = if sync_tag == YIELD_TAG_SYNC_SUBTASK_WAIT {
+                            st.subtasks.get(&handle).is_some_and(|s| {
+                                matches!(
+                                    s.state,
+                                    SUBTASK_RETURNED
+                                        | SUBTASK_START_CANCELLED
+                                        | SUBTASK_RETURN_CANCELLED
+                                )
+                            })
+                        } else {
+                            false
+                        };
+                        if already_done {
+                            st.enqueue_task(task_id);
                         }
                     }
                 }
@@ -1361,6 +1378,432 @@ mod abi {
         }
     }
 
+    const MAX_CONCURRENT_HTTP_REQUESTS: usize = 64;
+    const MAX_HTTP03_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    enum Http03Stage {
+        WaitingReturn,
+        Streaming {
+            status: u16,
+            headers: Vec<(String, Vec<u8>)>,
+            body_stream: u32,
+            body: Vec<u8>,
+            trailers: Option<Vec<(String, Vec<u8>)>>,
+        },
+        Sent,
+    }
+
+    struct InFlightHttp03 {
+        client_cap: u32,
+        task_id: u32,
+        req_h: u32,
+        stage: Http03Stage,
+    }
+
+    fn serve_component_http_v03(
+        listener_cap: u32,
+        target: crate::async_abi::AsyncLiftedTarget,
+        max_requests: u32,
+    ) -> Option<String> {
+        let mut accepted = 0u32;
+        let mut in_flight: Vec<InFlightHttp03> = Vec::new();
+        let mut listener_armed = false;
+        let mut loop_err: Option<String> = None;
+
+        'serve: loop {
+            let mut progressed = false;
+
+            // 1. Accept ready HTTP connections up to bounded concurrency cap.
+            while in_flight.len() < MAX_CONCURRENT_HTTP_REQUESTS
+                && (max_requests == 0 || accepted < max_requests)
+            {
+                let ready = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let ActiveRuntime::Component(rt) = &mut *g else {
+                        return false;
+                    };
+                    if rt.async_state.http_listener_ready {
+                        rt.async_state.http_listener_ready = false;
+                        listener_armed = false;
+                        true
+                    } else {
+                        !listener_armed
+                            && crate::wasi_core::fd_poll_ready_now(
+                                listener_cap,
+                                crate::host::IO_POLL_IN,
+                            )
+                    }
+                });
+                if !ready {
+                    if !listener_armed {
+                        let arm_res = ACTIVE.with(|c| {
+                            let mut g = c.borrow_mut();
+                            let ActiveRuntime::Component(rt) = &mut *g else {
+                                return Err("component runtime unavailable".to_owned());
+                            };
+                            rt.async_state.arm_http_listener_poll(listener_cap)?;
+                            let immediate = rt.async_state.http_listener_ready;
+                            Ok(immediate)
+                        });
+                        match arm_res {
+                            Ok(true) => {
+                                listener_armed = false;
+                                continue;
+                            }
+                            Ok(false) => {
+                                listener_armed = true;
+                            }
+                            Err(e) => {
+                                loop_err = Some(e);
+                                break 'serve;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                match crate::http::accept_http_client(listener_cap) {
+                    Ok((client_cap, parsed_req)) => {
+                        let spawned = ACTIVE.with(|c| {
+                            let mut g = c.borrow_mut();
+                            let ActiveRuntime::Component(rt) = &mut *g else {
+                                return Err("component runtime unavailable".to_owned());
+                            };
+                            let req_h = rt.resources.insert(
+                                crate::resources::HostResource::HttpRequest {
+                                    method: parsed_req.method,
+                                    scheme: Some(crate::resources::HttpScheme::Http),
+                                    authority: parsed_req.authority,
+                                    path_with_query: Some(parsed_req.path_with_query),
+                                    headers: parsed_req.headers,
+                                    connect_timeout_ns: None,
+                                    first_byte_timeout_ns: None,
+                                    between_bytes_timeout_ns: None,
+                                    body_bytes: Some(parsed_req.body),
+                                    body_stream: None,
+                                    trailers: parsed_req.trailers,
+                                    trailers_future: None,
+                                },
+                            )?;
+                            match rt.async_state.spawn_async_task(
+                                target.clone(),
+                                vec![CanonVal::Own(req_h)],
+                                None,
+                                false,
+                            ) {
+                                Ok((task_id, _, _)) => Ok((task_id, req_h)),
+                                Err(e) => {
+                                    let _ = rt.resources.drop_handle(req_h);
+                                    Err(e)
+                                }
+                            }
+                        });
+                        match spawned {
+                            Ok((task_id, req_h)) => {
+                                in_flight.push(InFlightHttp03 {
+                                    client_cap,
+                                    task_id,
+                                    req_h,
+                                    stage: Http03Stage::WaitingReturn,
+                                });
+                                accepted = accepted.saturating_add(1);
+                                progressed = true;
+                            }
+                            Err(e) => {
+                                let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
+                                    opcode: crate::host::OP_IO_CLOSE,
+                                    handle: client_cap,
+                                    ..crate::host::GuestSqe::default()
+                                });
+                                loop_err = Some(e);
+                                break 'serve;
+                            }
+                        }
+                    }
+                    Err(crate::http::AcceptError::ClientRequest) => {
+                        if max_requests != 0 {
+                            accepted = accepted.saturating_add(1);
+                        }
+                        progressed = true;
+                    }
+                    Err(crate::http::AcceptError::Listener(status)) => {
+                        if matches!(
+                            status,
+                            crate::host::RING_EPERM
+                                | crate::host::RING_ECLOSED
+                                | crate::host::RING_EINVAL
+                                | crate::host::RING_ENOENT
+                        ) {
+                            loop_err = Some(format!("HTTP listener accept failed ({status})"));
+                            break 'serve;
+                        }
+                        if max_requests != 0 {
+                            accepted = accepted.saturating_add(1);
+                        }
+                        if in_flight.is_empty() {
+                            let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
+                                opcode: crate::host::OP_TIMEOUT,
+                                arg: 10_000_000,
+                                ..crate::host::GuestSqe::default()
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // 2. Drive all currently runnable async handler tasks.
+            loop {
+                match step_one_async_task() {
+                    Ok(true) => progressed = true,
+                    Ok(false) => break,
+                    Err(e) => {
+                        loop_err = Some(e);
+                        break 'serve;
+                    }
+                }
+            }
+
+            // 3. Non-blocking poll for ready kernel timers / sockets / listener.
+            match poll_async_ring(false) {
+                Ok(true) => progressed = true,
+                Ok(false) => {}
+                Err(e) => {
+                    loop_err = Some(e);
+                    break 'serve;
+                }
+            }
+
+            // 4. Harvest returned responses, drain streaming bodies, and send replies.
+            for item in &mut in_flight {
+                if matches!(item.stage, Http03Stage::WaitingReturn) {
+                    enum Harvest {
+                        Pending,
+                        SendNow(Vec<u8>),
+                        StartStream {
+                            status: u16,
+                            headers: Vec<(String, Vec<u8>)>,
+                            body_stream: u32,
+                            trailers: Option<Vec<(String, Vec<u8>)>>,
+                        },
+                    }
+                    let harvest = ACTIVE.with(|c| {
+                        let mut g = c.borrow_mut();
+                        let ActiveRuntime::Component(rt) = &mut *g else {
+                            return Harvest::SendNow(crate::http::serialize_http1_response(
+                                500,
+                                &[],
+                                b"runtime error",
+                            ));
+                        };
+                        let Some(task) = rt.async_state.tasks.get_mut(&item.task_id) else {
+                            return Harvest::SendNow(crate::http::serialize_http1_response(
+                                500,
+                                &[],
+                                b"missing async handler task",
+                            ));
+                        };
+                        if !task.returned && !task.exited {
+                            return Harvest::Pending;
+                        }
+                        let ret_val = task.return_val.take();
+                        let _ = rt.resources.drop_handle(item.req_h);
+                        let resp_h = match ret_val {
+                            Some(CanonVal::Result(Ok(Some(inner)))) => match *inner {
+                                CanonVal::Own(h) => Some(h),
+                                _ => None,
+                            },
+                            Some(CanonVal::Own(h)) => Some(h),
+                            _ => None,
+                        };
+                        let Some(rh) = resp_h else {
+                            return Harvest::SendNow(crate::http::serialize_http1_response(
+                                500,
+                                &[],
+                                b"wasi:http/handler returned error or no response",
+                            ));
+                        };
+                        match rt.resources.drop_resource_matching(rh, |r| {
+                            matches!(r, crate::resources::HostResource::HttpResponse { .. })
+                        }) {
+                            Ok(Some(crate::resources::HostResource::HttpResponse {
+                                status_code,
+                                headers,
+                                body_bytes,
+                                body_stream,
+                                trailers,
+                                ..
+                            })) => {
+                                if let Some(sh) = body_stream {
+                                    Harvest::StartStream {
+                                        status: status_code,
+                                        headers,
+                                        body_stream: sh,
+                                        trailers,
+                                    }
+                                } else {
+                                    let wire = crate::http::serialize_http1_response_with_trailers(
+                                        status_code,
+                                        &headers,
+                                        body_bytes.as_deref().unwrap_or(&[]),
+                                        trailers.as_deref(),
+                                    );
+                                    Harvest::SendNow(wire)
+                                }
+                            }
+                            _ => Harvest::SendNow(crate::http::serialize_http1_response(
+                                500,
+                                &[],
+                                b"invalid http response handle",
+                            )),
+                        }
+                    });
+                    match harvest {
+                        Harvest::Pending => {}
+                        Harvest::SendNow(wire) => {
+                            crate::http::write_and_close_http_client(item.client_cap, &wire);
+                            item.stage = Http03Stage::Sent;
+                            progressed = true;
+                        }
+                        Harvest::StartStream {
+                            status,
+                            headers,
+                            body_stream,
+                            trailers,
+                        } => {
+                            item.stage = Http03Stage::Streaming {
+                                status,
+                                headers,
+                                body_stream,
+                                body: Vec::new(),
+                                trailers,
+                            };
+                            progressed = true;
+                        }
+                    }
+                }
+
+                if let Http03Stage::Streaming {
+                    status,
+                    headers,
+                    body_stream,
+                    body,
+                    trailers,
+                } = &mut item.stage
+                {
+                    let drain_res = ACTIVE.with(|c| {
+                        let mut g = c.borrow_mut();
+                        let ActiveRuntime::Component(rt) = &mut *g else {
+                            return Ok((false, true));
+                        };
+                        let (did_drain, mut eof) = rt.async_state.drain_host_bytes_step(
+                            *body_stream,
+                            body,
+                            MAX_HTTP03_RESPONSE_BODY_BYTES,
+                        )?;
+                        let exited = rt
+                            .async_state
+                            .tasks
+                            .get(&item.task_id)
+                            .is_none_or(|t| t.exited);
+                        if exited {
+                            eof = true;
+                        }
+                        if eof {
+                            let _ = rt.async_state.stream_drop_readable(*body_stream);
+                        }
+                        Ok::<(bool, bool), String>((did_drain, eof))
+                    });
+                    match drain_res {
+                        Ok((did_drain, eof)) => {
+                            if did_drain {
+                                progressed = true;
+                            }
+                            if eof {
+                                let wire = crate::http::serialize_http1_response_with_trailers(
+                                    *status,
+                                    headers,
+                                    body,
+                                    trailers.as_deref(),
+                                );
+                                crate::http::write_and_close_http_client(item.client_cap, &wire);
+                                item.stage = Http03Stage::Sent;
+                                progressed = true;
+                            }
+                        }
+                        Err(e) => {
+                            loop_err = Some(e);
+                            break 'serve;
+                        }
+                    }
+                }
+            }
+
+            // 5. Reap completed tasks whose response has been sent and task exited.
+            in_flight.retain(|item| {
+                if !matches!(item.stage, Http03Stage::Sent) {
+                    return true;
+                }
+                let exited = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let ActiveRuntime::Component(rt) = &mut *g else {
+                        return true;
+                    };
+                    let done = rt
+                        .async_state
+                        .tasks
+                        .get(&item.task_id)
+                        .is_none_or(|t| t.exited);
+                    if done {
+                        rt.async_state.tasks.remove(&item.task_id);
+                    }
+                    done
+                });
+                if exited {
+                    progressed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+
+            if max_requests != 0 && accepted >= max_requests && in_flight.is_empty() {
+                break;
+            }
+
+            if !progressed {
+                match poll_async_ring(true) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if !in_flight.is_empty() {
+                            loop_err = Some(
+                                "async deadlock: in-flight HTTP 0.3 handlers blocked with no pending I/O"
+                                    .to_owned(),
+                            );
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        loop_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        for item in in_flight {
+            if !matches!(item.stage, Http03Stage::Sent) {
+                let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
+                    opcode: crate::host::OP_IO_CLOSE,
+                    handle: item.client_cap,
+                    ..crate::host::GuestSqe::default()
+                });
+            }
+        }
+        cleanup_async_runtime();
+        loop_err
+    }
+
     fn serve_component_http(
         bind_addr: &str,
         preopens: Vec<PreopenSpec>,
@@ -1373,10 +1816,10 @@ mod abi {
         if let Some(early_exit) = instantiate_component_plan(preopens, svc_handle, plan_bytes)? {
             return Ok(early_exit);
         }
-        let (handle_slot, post_return_slot) = ACTIVE.with(|c| {
+        let handler = ACTIVE.with(|c| {
             let g = c.borrow();
             match &*g {
-                ActiveRuntime::Component(rt) => rt.resolve_http_incoming_handler(),
+                ActiveRuntime::Component(rt) => rt.resolve_http_handler(),
                 _ => Err("component runtime unavailable".to_owned()),
             }
         })?;
@@ -1389,128 +1832,143 @@ mod abi {
             let _ = ipc_send(out_handle, &ready);
         }
 
-        let mut handled = 0u32;
-        let mut loop_err: Option<String> = None;
-        loop {
-            if max_requests != 0 && handled >= max_requests {
-                break;
+        let loop_err = match handler {
+            ResolvedHttpHandler::V03 { target } => {
+                serve_component_http_v03(listener_cap, target, max_requests)
             }
-            let (client_cap, parsed_req) = match crate::http::accept_http_client(listener_cap) {
-                Ok(v) => v,
-                Err(crate::http::AcceptError::ClientRequest) => {
-                    if max_requests != 0 {
-                        handled += 1;
-                    }
-                    continue;
-                }
-                Err(crate::http::AcceptError::Listener(status)) => {
-                    if matches!(
-                        status,
-                        crate::host::RING_EPERM
-                            | crate::host::RING_ECLOSED
-                            | crate::host::RING_EINVAL
-                            | crate::host::RING_ENOENT
-                    ) {
-                        loop_err = Some(format!("HTTP listener accept failed ({status})"));
+            ResolvedHttpHandler::V02 {
+                slot: handle_slot,
+                post_return_slot,
+            } => {
+                let mut handled = 0u32;
+                let mut err: Option<String> = None;
+                loop {
+                    if max_requests != 0 && handled >= max_requests {
                         break;
                     }
-                    if max_requests != 0 {
-                        handled += 1;
-                    }
-                    // Brief 10 ms backoff on transient accept errors (e.g. EMFILE)
-                    // so --serve never busy-spins at 100% CPU.
-                    let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
-                        opcode: crate::host::OP_TIMEOUT,
-                        arg: 10_000_000,
-                        ..crate::host::GuestSqe::default()
+                    let (client_cap, parsed_req) =
+                        match crate::http::accept_http_client(listener_cap) {
+                            Ok(v) => v,
+                            Err(crate::http::AcceptError::ClientRequest) => {
+                                if max_requests != 0 {
+                                    handled += 1;
+                                }
+                                continue;
+                            }
+                            Err(crate::http::AcceptError::Listener(status)) => {
+                                if matches!(
+                                    status,
+                                    crate::host::RING_EPERM
+                                        | crate::host::RING_ECLOSED
+                                        | crate::host::RING_EINVAL
+                                        | crate::host::RING_ENOENT
+                                ) {
+                                    err = Some(format!("HTTP listener accept failed ({status})"));
+                                    break;
+                                }
+                                if max_requests != 0 {
+                                    handled += 1;
+                                }
+                                // Brief 10 ms backoff on transient accept errors (e.g. EMFILE)
+                                // so --serve never busy-spins at 100% CPU.
+                                let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
+                                    opcode: crate::host::OP_TIMEOUT,
+                                    arg: 10_000_000,
+                                    ..crate::host::GuestSqe::default()
+                                });
+                                continue;
+                            }
+                        };
+                    let inserted = ACTIVE.with(|c| {
+                        let mut g = c.borrow_mut();
+                        let ActiveRuntime::Component(rt) = &mut *g else {
+                            return Err("component runtime unavailable".to_owned());
+                        };
+                        let req_h = rt.resources.insert(
+                            crate::resources::HostResource::HttpIncomingRequest {
+                                method: parsed_req.method,
+                                scheme: Some(crate::resources::HttpScheme::Http),
+                                authority: parsed_req.authority,
+                                path_with_query: Some(parsed_req.path_with_query),
+                                headers: parsed_req.headers,
+                                body: Some(parsed_req.body),
+                                trailers: parsed_req.trailers,
+                            },
+                        )?;
+                        let slot_id = rt.alloc_http_response_slot();
+                        let outparam_h = match rt.resources.insert(
+                            crate::resources::HostResource::HttpResponseOutparam { slot_id },
+                        ) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = rt.resources.drop_handle(req_h);
+                                return Err(e);
+                            }
+                        };
+                        Ok((req_h, outparam_h, slot_id))
                     });
-                    continue;
-                }
-            };
-            let inserted = ACTIVE.with(|c| {
-                let mut g = c.borrow_mut();
-                let ActiveRuntime::Component(rt) = &mut *g else {
-                    return Err("component runtime unavailable".to_owned());
-                };
-                let req_h =
-                    rt.resources
-                        .insert(crate::resources::HostResource::HttpIncomingRequest {
-                            method: parsed_req.method,
-                            scheme: Some(crate::resources::HttpScheme::Http),
-                            authority: parsed_req.authority,
-                            path_with_query: Some(parsed_req.path_with_query),
-                            headers: parsed_req.headers,
-                            body: Some(parsed_req.body),
-                            trailers: parsed_req.trailers,
-                        })?;
-                let slot_id = rt.alloc_http_response_slot();
-                let outparam_h = match rt
-                    .resources
-                    .insert(crate::resources::HostResource::HttpResponseOutparam { slot_id })
-                {
-                    Ok(h) => h,
-                    Err(e) => {
+                    let (req_h, outparam_h, slot_id) = match inserted {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
+                                opcode: crate::host::OP_IO_CLOSE,
+                                handle: client_cap,
+                                ..crate::host::GuestSqe::default()
+                            });
+                            err = Some(e);
+                            break;
+                        }
+                    };
+
+                    let call_res = module_call(
+                        handle_slot,
+                        &[CoreVal::I32(req_h as i32), CoreVal::I32(outparam_h as i32)],
+                    );
+                    if let Some(pr) = post_return_slot
+                        && let Ok(ref vals) = call_res
+                    {
+                        let _ = module_call(pr, vals);
+                    }
+
+                    let wire_resp = ACTIVE.with(|c| {
+                        let mut g = c.borrow_mut();
+                        let ActiveRuntime::Component(rt) = &mut *g else {
+                            return crate::http::serialize_http1_response(
+                                500,
+                                &[],
+                                b"runtime error",
+                            );
+                        };
+                        // Clean up unconsumed request/outparam handles if handler didn't drop them.
                         let _ = rt.resources.drop_handle(req_h);
-                        return Err(e);
-                    }
-                };
-                Ok((req_h, outparam_h, slot_id))
-            });
-            let (req_h, outparam_h, slot_id) = match inserted {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
-                        opcode: crate::host::OP_IO_CLOSE,
-                        handle: client_cap,
-                        ..crate::host::GuestSqe::default()
+                        let _ = rt.resources.drop_handle(outparam_h);
+                        match rt.pending_http_responses.remove(&slot_id) {
+                            Some(Ok(done)) => {
+                                let body = rt
+                                    .stream_buffers
+                                    .remove(&done.body_buf_id)
+                                    .unwrap_or_default();
+                                let trailers = rt.stream_trailers.remove(&done.body_buf_id);
+                                crate::http::serialize_http1_response_with_trailers(
+                                    done.status,
+                                    &done.headers,
+                                    &body,
+                                    trailers.as_deref(),
+                                )
+                            }
+                            _ => crate::http::serialize_http1_response(
+                                500,
+                                &[],
+                                b"incoming-handler did not set response",
+                            ),
+                        }
                     });
-                    loop_err = Some(e);
-                    break;
+                    crate::http::write_and_close_http_client(client_cap, &wire_resp);
+                    handled = handled.saturating_add(1);
                 }
-            };
-
-            let call_res = module_call(
-                handle_slot,
-                &[CoreVal::I32(req_h as i32), CoreVal::I32(outparam_h as i32)],
-            );
-            if let Some(pr) = post_return_slot
-                && let Ok(ref vals) = call_res
-            {
-                let _ = module_call(pr, vals);
+                err
             }
-
-            let wire_resp = ACTIVE.with(|c| {
-                let mut g = c.borrow_mut();
-                let ActiveRuntime::Component(rt) = &mut *g else {
-                    return crate::http::serialize_http1_response(500, &[], b"runtime error");
-                };
-                // Clean up unconsumed request/outparam handles if handler didn't drop them.
-                let _ = rt.resources.drop_handle(req_h);
-                let _ = rt.resources.drop_handle(outparam_h);
-                match rt.pending_http_responses.remove(&slot_id) {
-                    Some(Ok(done)) => {
-                        let body = rt
-                            .stream_buffers
-                            .remove(&done.body_buf_id)
-                            .unwrap_or_default();
-                        let trailers = rt.stream_trailers.remove(&done.body_buf_id);
-                        crate::http::serialize_http1_response_with_trailers(
-                            done.status,
-                            &done.headers,
-                            &body,
-                            trailers.as_deref(),
-                        )
-                    }
-                    _ => crate::http::serialize_http1_response(
-                        500,
-                        &[],
-                        b"incoming-handler did not set response",
-                    ),
-                }
-            });
-            crate::http::write_and_close_http_client(client_cap, &wire_resp);
-            handled = handled.saturating_add(1);
-        }
+        };
 
         let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
             opcode: crate::host::OP_IO_CLOSE,

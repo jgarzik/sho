@@ -44,7 +44,7 @@ rustup target add wasm32-unknown-unknown
 cargo build --workspace --release --locked
 ```
 
-Run JavaScript, ES modules, WASI 0.1/0.2 components, raw `.wasm` binaries,
+Run JavaScript, ES modules, WASI 0.1/0.2/0.3 components, raw `.wasm` binaries,
 WIT checks, or an interactive REPL:
 
 ```bash

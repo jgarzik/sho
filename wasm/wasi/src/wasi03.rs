@@ -5,7 +5,8 @@
 use std::collections::VecDeque;
 
 use crate::async_abi::{
-    CallerResultSink, HostPollAction, SUBTASK_RETURNED, SUBTASK_STARTED, pack_subtask_start,
+    CallerResultSink, HostPollAction, SUBTASK_RETURNED, SUBTASK_STARTED,
+    YIELD_TAG_SYNC_SUBTASK_WAIT, pack_subtask_start,
 };
 use crate::canon::{CanonVal, ResolvedType, read_cabi_string};
 use crate::component::{ComponentRuntime, DispatchStep};
@@ -242,14 +243,33 @@ fn dispatch_monotonic_clock_03(
                 Ok(DispatchStep::Done(vec![CoreVal::I32(
                     pack_subtask_start(SUBTASK_STARTED, sub_h) as i32,
                 )]))
-            } else {
-                if dur_ns > 0 {
-                    let _ = ring_submit_one(GuestSqe {
-                        opcode: OP_TIMEOUT,
-                        arg: dur_ns,
-                        ..GuestSqe::default()
+            } else if dur_ns > 0 {
+                if rt.async_state.is_in_stackful_sub_fiber() {
+                    let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
+                    return Ok(DispatchStep::FiberYieldWait {
+                        tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        handle: sub_h,
+                        mem_id: None,
+                        retptr: 0,
                     });
                 }
+                if !rt.async_state.tasks.is_empty() {
+                    let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        handle: sub_h,
+                        caller_lower: None,
+                        result_ty: None,
+                        caller_retptr: None,
+                    });
+                }
+                let _ = ring_submit_one(GuestSqe {
+                    opcode: OP_TIMEOUT,
+                    arg: dur_ns,
+                    ..GuestSqe::default()
+                });
+                Ok(DispatchStep::Done(Vec::new()))
+            } else {
                 Ok(DispatchStep::Done(Vec::new()))
             }
         }
@@ -267,14 +287,33 @@ fn dispatch_monotonic_clock_03(
                 Ok(DispatchStep::Done(vec![CoreVal::I32(
                     pack_subtask_start(SUBTASK_STARTED, sub_h) as i32,
                 )]))
-            } else {
-                if dur_ns > 0 {
-                    let _ = ring_submit_one(GuestSqe {
-                        opcode: OP_TIMEOUT,
-                        arg: dur_ns,
-                        ..GuestSqe::default()
+            } else if dur_ns > 0 {
+                if rt.async_state.is_in_stackful_sub_fiber() {
+                    let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
+                    return Ok(DispatchStep::FiberYieldWait {
+                        tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        handle: sub_h,
+                        mem_id: None,
+                        retptr: 0,
                     });
                 }
+                if !rt.async_state.tasks.is_empty() {
+                    let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        handle: sub_h,
+                        caller_lower: None,
+                        result_ty: None,
+                        caller_retptr: None,
+                    });
+                }
+                let _ = ring_submit_one(GuestSqe {
+                    opcode: OP_TIMEOUT,
+                    arg: dur_ns,
+                    ..GuestSqe::default()
+                });
+                Ok(DispatchStep::Done(Vec::new()))
+            } else {
                 Ok(DispatchStep::Done(Vec::new()))
             }
         }

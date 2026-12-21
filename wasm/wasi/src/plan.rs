@@ -110,6 +110,8 @@ pub enum HostResourceKind {
     HttpOutgoingBody,
     HttpFutureTrailers,
     HttpFutureIncomingResponse,
+    HttpRequest,
+    HttpResponse,
 }
 
 #[derive(Clone, Debug)]

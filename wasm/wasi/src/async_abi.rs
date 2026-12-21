@@ -870,6 +870,78 @@ impl AsyncState {
         Ok(out)
     }
 
+    /// Incrementally drains readable bytes from a guest-owned `stream<u8>` into
+    /// `dst` (capped at `max_bytes`), waking any blocked writer, and returns
+    /// `Ok(true)` once the writable end has closed (EOF) or `max_bytes` is hit.
+    pub fn drain_host_bytes_step(
+        &mut self,
+        readable_h: u32,
+        dst: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> Result<(bool, bool), String> {
+        let Some(&(pair_id, true)) = self.stream_end_to_pair.get(&readable_h) else {
+            return Ok((false, true));
+        };
+        let mut progressed = false;
+        let mut wake_writer: Option<(Option<u32>, WaitEvent)> = None;
+        let mut eof = false;
+        let writable_closed;
+        if let Some(pair) = self.streams.get_mut(&pair_id) {
+            if let Some(HostStreamSource::Bytes { buf, eof: src_eof }) = &mut pair.host_source {
+                let room = max_bytes.saturating_sub(dst.len());
+                let take = room.min(buf.len());
+                for _ in 0..take {
+                    if let Some(b) = buf.pop_front() {
+                        dst.push(b);
+                    }
+                }
+                if take > 0 {
+                    progressed = true;
+                }
+                if *src_eof && buf.is_empty() {
+                    eof = true;
+                }
+            }
+            if let Some(w) = pair.pending_write.take() {
+                let room = max_bytes.saturating_sub(dst.len());
+                let n = (w.len as usize).min(room);
+                if n > 0 {
+                    let mem = w
+                        .mem_id
+                        .ok_or_else(|| "stream writer missing memory".to_owned())?;
+                    let mut tmp = vec![0u8; n];
+                    if !guest_mem_read(mem, w.ptr, &mut tmp) {
+                        return Err("guest memory read fault on stream write".to_owned());
+                    }
+                    dst.extend_from_slice(&tmp);
+                }
+                progressed = true;
+                let status = if n < w.len as usize {
+                    RETURN_DROPPED
+                } else {
+                    RETURN_COMPLETED
+                };
+                wake_writer = Some((
+                    pair.write_ws,
+                    WaitEvent {
+                        code: EVENT_STREAM_WRITE,
+                        handle: pair.writable_h,
+                        payload: pack_stream_result(status, n as u32),
+                    },
+                ));
+            }
+            writable_closed =
+                pair.writable_dropped || !self.stream_end_to_pair.contains_key(&pair.writable_h);
+            if writable_closed || dst.len() >= max_bytes {
+                eof = true;
+            }
+        }
+        if let Some((ws, ev)) = wake_writer {
+            self.emit_waitable_event(ws, ev);
+        }
+        Ok((progressed, eof))
+    }
+
     pub fn stream_read(&mut self, handle: u32, buf: GuestIoBuf) -> Result<u32, String> {
         let &(pair_id, is_readable) = self
             .stream_end_to_pair
@@ -1359,6 +1431,15 @@ impl AsyncState {
     }
 
     pub fn future_read(&mut self, handle: u32, buf: GuestIoBuf) -> Result<u32, String> {
+        self.future_read_typed(handle, buf, None)
+    }
+
+    pub fn future_read_typed(
+        &mut self,
+        handle: u32,
+        buf: GuestIoBuf,
+        reader_elem_ty: Option<&ResolvedType>,
+    ) -> Result<u32, String> {
         let &(pair_id, is_readable) = self
             .future_end_to_pair
             .get(&handle)
@@ -1379,7 +1460,8 @@ impl AsyncState {
 
         // 1. Pre-resolved host value.
         if let Some(val_opt) = pair.host_value.take() {
-            if let (Some(ty), Some(v)) = (pair.elem_ty.as_ref(), val_opt.as_ref()) {
+            let ty_opt = reader_elem_ty.or(pair.elem_ty.as_ref());
+            if let (Some(ty), Some(v)) = (ty_opt, val_opt.as_ref()) {
                 let lctx = LowerCtx {
                     mem_id: buf.mem_id,
                     realloc_slot: buf.realloc_slot,
@@ -1719,8 +1801,8 @@ impl AsyncState {
             user_data: ud,
             ..GuestSqe::default()
         };
-        let mut cqe = GuestCqe::default();
-        let n = ring_enter(&[sqe], core::slice::from_mut(&mut cqe), 0);
+        let mut cqes = [GuestCqe::default(); 8];
+        let n = ring_enter(&[sqe], &mut cqes, 0);
         if n < 0 {
             return Err(format!("OP_TIMEOUT submission failed ({n})"));
         }
@@ -1740,8 +1822,8 @@ impl AsyncState {
         );
         self.pending_ring_ops
             .insert(ud, PendingRingOp::SubtaskTimeout { subtask_handle: h });
-        if n > 0 {
-            self.process_ring_cqe(cqe)?;
+        for cqe in &cqes[..(n as usize).min(cqes.len())] {
+            self.process_ring_cqe(*cqe)?;
         }
         Ok(h)
     }
@@ -1763,8 +1845,8 @@ impl AsyncState {
             user_data: ud,
             ..GuestSqe::default()
         };
-        let mut cqe = GuestCqe::default();
-        let n = ring_enter(&[sqe], core::slice::from_mut(&mut cqe), 0);
+        let mut cqes = [GuestCqe::default(); 8];
+        let n = ring_enter(&[sqe], &mut cqes, 0);
         if n < 0 {
             return Err(format!("OP_IO_POLL submission failed ({n})"));
         }
@@ -1789,8 +1871,8 @@ impl AsyncState {
                 on_ready,
             },
         );
-        if n > 0 {
-            self.process_ring_cqe(cqe)?;
+        for cqe in &cqes[..(n as usize).min(cqes.len())] {
+            self.process_ring_cqe(*cqe)?;
         }
         Ok(h)
     }
@@ -1806,15 +1888,15 @@ impl AsyncState {
             user_data: ud,
             ..GuestSqe::default()
         };
-        let mut cqe = GuestCqe::default();
-        let n = ring_enter(&[sqe], core::slice::from_mut(&mut cqe), 0);
+        let mut cqes = [GuestCqe::default(); 8];
+        let n = ring_enter(&[sqe], &mut cqes, 0);
         if n < 0 {
             return Err(format!("HTTP listener OP_IO_POLL failed ({n})"));
         }
         self.pending_ring_ops
             .insert(ud, PendingRingOp::HttpListenerPoll { listener_cap });
-        if n > 0 {
-            self.process_ring_cqe(cqe)?;
+        for cqe in &cqes[..(n as usize).min(cqes.len())] {
+            self.process_ring_cqe(*cqe)?;
         }
         Ok(ud)
     }
@@ -1970,6 +2052,13 @@ impl AsyncState {
 
     /// Polls or blocks on `sho.ring_enter` for pending host async operations.
     pub fn poll_ring(&mut self, block: bool) -> Result<bool, String> {
+        let stashed = crate::host::drain_stashed_cqes();
+        if !stashed.is_empty() {
+            for cqe in stashed {
+                self.process_ring_cqe(cqe)?;
+            }
+            return Ok(true);
+        }
         if self.pending_ring_ops.is_empty() {
             return Ok(false);
         }

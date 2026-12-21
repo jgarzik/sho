@@ -292,6 +292,30 @@ pub enum HostResource {
     },
     /// `wasi:http/types@0.2.x` server response outparam.
     HttpResponseOutparam { slot_id: u32 },
+    /// `wasi:http/types@0.3.x` unified HTTP request resource.
+    HttpRequest {
+        method: HttpMethod,
+        scheme: Option<HttpScheme>,
+        authority: Option<String>,
+        path_with_query: Option<String>,
+        headers: Vec<(String, Vec<u8>)>,
+        connect_timeout_ns: Option<u64>,
+        first_byte_timeout_ns: Option<u64>,
+        between_bytes_timeout_ns: Option<u64>,
+        body_bytes: Option<Vec<u8>>,
+        body_stream: Option<u32>,
+        trailers: Option<Vec<(String, Vec<u8>)>>,
+        trailers_future: Option<u32>,
+    },
+    /// `wasi:http/types@0.3.x` unified HTTP response resource.
+    HttpResponse {
+        status_code: u16,
+        headers: Vec<(String, Vec<u8>)>,
+        body_bytes: Option<Vec<u8>>,
+        body_stream: Option<u32>,
+        trailers: Option<Vec<(String, Vec<u8>)>>,
+        trailers_future: Option<u32>,
+    },
 }
 
 impl HostResource {
@@ -389,6 +413,14 @@ impl HostResource {
                     HostResourceKind::HttpResponseOutparam,
                     HostResource::HttpResponseOutparam { .. }
                 )
+                | (
+                    HostResourceKind::HttpRequest,
+                    HostResource::HttpRequest { .. }
+                )
+                | (
+                    HostResourceKind::HttpResponse,
+                    HostResource::HttpResponse { .. }
+                )
         )
     }
 }
@@ -402,8 +434,14 @@ pub enum PollableKind {
 
 #[derive(Clone, Debug)]
 enum ResourceSlot {
-    Owned { res: HostResource, lend_count: u32 },
-    Borrow { owner: u32, lend_count: u32 },
+    Owned {
+        res: Box<HostResource>,
+        lend_count: u32,
+    },
+    Borrow {
+        owner: u32,
+        lend_count: u32,
+    },
 }
 
 /// Bounded Canonical ABI handle table (`handle >= 1`, `0` reserved/invalid).
@@ -431,8 +469,13 @@ impl ResourceTable {
 
     pub fn insert(&mut self, res: HostResource) -> Result<u32, String> {
         let id = self.alloc_id()?;
-        self.slots
-            .insert(id, ResourceSlot::Owned { res, lend_count: 0 });
+        self.slots.insert(
+            id,
+            ResourceSlot::Owned {
+                res: Box::new(res),
+                lend_count: 0,
+            },
+        );
         Ok(id)
     }
 
@@ -553,7 +596,7 @@ impl ResourceTable {
             }
         }
         match self.slots.remove(&id).unwrap() {
-            ResourceSlot::Owned { res, .. } => Ok(res),
+            ResourceSlot::Owned { res, .. } => Ok(*res),
             ResourceSlot::Borrow { .. } => unreachable!(),
         }
     }
@@ -600,7 +643,7 @@ impl ResourceTable {
             Ok(None)
         } else {
             match removed {
-                ResourceSlot::Owned { res, .. } => Ok(Some(res)),
+                ResourceSlot::Owned { res, .. } => Ok(Some(*res)),
                 ResourceSlot::Borrow { .. } => unreachable!(),
             }
         }
