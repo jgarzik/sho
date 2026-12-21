@@ -89,6 +89,13 @@ struct WasiRunCfg<'a> {
 }
 
 fn run_wasi_domain(cfg: WasiRunCfg<'_>) -> (Result<i32, String>, String) {
+    run_wasi_domain_with_net(cfg, None)
+}
+
+fn run_wasi_domain_with_net(
+    cfg: WasiRunCfg<'_>,
+    net_policy: Option<shoken::NetPolicy>,
+) -> (Result<i32, String>, String) {
     let wasi_mod = build_and_load_wasi_module();
     let kernel = Kernel::new(2);
     let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
@@ -98,6 +105,9 @@ fn run_wasi_domain(cfg: WasiRunCfg<'_>) -> (Result<i32, String>, String) {
     let mut caps = CapTable::new();
     caps.set_allow_code_load(true);
     caps.set_allow_random(cfg.allow_random);
+    if let Some(policy) = net_policy {
+        caps.set_net_policy(policy);
+    }
     caps.set_argv(cfg.argv);
     caps.set_env(cfg.env);
     if let Some(c) = cfg.cwd {
@@ -1331,4 +1341,1731 @@ fn component_model_external_review_regressions() {
         fuel_budget: None,
     });
     assert!(bad.is_err(), "expected missing export error, got {bad:?}");
+}
+
+#[test]
+fn component_model_nested_composition_and_cross_component_canonical_abi() {
+    // Nested Component B ("provider"):
+    // - Uses UTF-8 canonical encoding
+    // - Exports:
+    //   * `init() -> ()` (invoked via Component `start` section!)
+    //   * `greet(s: string) -> string`: prepends "hi:" to input string in B's memory
+    //   * `sum_rec(r: record { a: u32, b: u64 }) -> u64`: returns (a as u64) + b + init_flag + post_ret_count
+    //   * `post_greet(ptr: i32)`: increments post_ret_count when called as post-return
+    let provider_core = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x2000))
+          (global $init_flag (mut i32) (i32.const 0))
+          (global $post_ret_calls (mut i32) (i32.const 0))
+          (data (i32.const 0x0100) "hi:")
+
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local $align i32)
+            (local.set $align (local.get 2))
+            (if (i32.le_u (local.get $align) (i32.const 1)) (then (local.set $align (i32.const 1))))
+            (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p)
+          )
+
+          (func (export "init")
+            (global.set $init_flag (i32.const 1))
+          )
+
+          (func (export "greet") (param $ptr i32) (param $len i32) (result i32)
+            ;; Build "hi:" + input at 0x0400, store (ptr, len) pair at 0x0300 and return 0x0300.
+            (memory.copy (i32.const 0x0400) (i32.const 0x0100) (i32.const 3))
+            (memory.copy (i32.const 0x0403) (local.get $ptr) (local.get $len))
+            (i32.store (i32.const 0x0300) (i32.const 0x0400))
+            (i32.store (i32.const 0x0304) (i32.add (local.get $len) (i32.const 3)))
+            (i32.const 0x0300)
+          )
+
+          (func (export "post_greet") (param i32)
+            (global.set $post_ret_calls (i32.add (global.get $post_ret_calls) (i32.const 1)))
+          )
+
+          (func (export "sum_rec") (param $a i32) (param $b i64) (result i64)
+            (i64.add
+              (i64.add (i64.extend_i32_u (local.get $a)) (local.get $b))
+              (i64.extend_i32_u (i32.add (global.get $init_flag) (global.get $post_ret_calls)))
+            )
+          )
+        )"#,
+    );
+
+    let mut comp_b = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp_b, 1, &provider_core); // core mod 0
+    push_sec(&mut comp_b, 2, &[1, 0x00, 0, 0]); // core inst 0
+
+    // Core aliases from core inst 0:
+    //   mem 0 = "memory"
+    //   cf 0 = "cabi_realloc", cf 1 = "init", cf 2 = "greet", cf 3 = "post_greet", cf 4 = "sum_rec"
+    let mut b_ca = vec![6];
+    b_ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut b_ca, "memory");
+    for name in ["cabi_realloc", "init", "greet", "post_greet", "sum_rec"] {
+        b_ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+        push_str_leb(&mut b_ca, name);
+    }
+    push_sec(&mut comp_b, 6, &b_ca);
+
+    // Alias outer record type (count=1, idx=0) -> comp type 0!
+    push_sec(&mut comp_b, 6, &[1, 0x03, 0x02, 1, 0]);
+
+    // Comp types:
+    //   type 1: func () -> ()
+    //   type 2: func (s: string) -> string
+    //   type 3: func (r: type 0) -> u64
+    let mut b_tys = vec![3];
+    // type 1: func () -> none
+    b_tys.extend_from_slice(&[0x40, 0x00, 0x01, 0x00]);
+    // type 2: func (s: string) -> string
+    b_tys.extend_from_slice(&[0x40, 0x01]);
+    push_str_leb(&mut b_tys, "s");
+    b_tys.extend_from_slice(&[0x73, 0x00, 0x73]);
+    // type 3: func (r: type 0) -> u64
+    b_tys.extend_from_slice(&[0x40, 0x01]);
+    push_str_leb(&mut b_tys, "r");
+    b_tys.extend_from_slice(&[0x00, 0x00, 0x77]);
+    push_sec(&mut comp_b, 7, &b_tys);
+
+    // Canons:
+    //   comp func 0: lift cf 1 (init) as type 1
+    //   comp func 1: lift cf 2 (greet) with [utf8, mem 0, realloc cf 0, post-return cf 3] as type 2
+    //   comp func 2: lift cf 4 (sum_rec) as type 3
+    push_sec(
+        &mut comp_b,
+        8,
+        &[
+            3, 0x00, 0x00, 1, 0, 1, 0x00, 0x00, 2, 4, 0x00, 0x03, 0, 0x04, 0, 0x05, 3, 2, 0x00,
+            0x00, 4, 0, 3,
+        ],
+    );
+
+    // Component `start` section: invoke comp func 0 (`init`), 0 args, 0 results.
+    push_sec(&mut comp_b, 9, &[0, 0, 0]);
+
+    // Exports: "greet" = func 1, "sum-rec" = func 2
+    let mut b_exps = vec![2, 0x00];
+    push_str_leb(&mut b_exps, "greet");
+    b_exps.extend_from_slice(&[0x01, 1, 0x00, 0x00]);
+    push_str_leb(&mut b_exps, "sum-rec");
+    b_exps.extend_from_slice(&[0x01, 2, 0x00]);
+    push_sec(&mut comp_b, 11, &b_exps);
+
+    // Nested Component A ("consumer"):
+    // - Imports "provider" instance with `greet` and `sum-rec`
+    // - Uses UTF-16 canonical encoding when lowering `greet` (proving UTF-16 <-> UTF-8 transcoding!)
+    // - Calls `greet("sho")` -> expects UTF-16 "hi:sho" (6 code units = 12 bytes)
+    // - Calls `sum-rec({ a: 100, b: 200 })` -> expects 100 + 200 + 1 (init) + 1 (post_return) = 302!
+    let mem_shim = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x4000))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local $align i32)
+            (local.set $align (local.get 2))
+            (if (i32.le_u (local.get $align) (i32.const 1)) (then (local.set $align (i32.const 1))))
+            (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p)
+          )
+        )"#,
+    );
+
+    let consumer_core = wat_bytes(
+        r#"(module
+          (import "mem" "memory" (memory 1))
+          (import "prov" "greet" (func $greet (param i32 i32 i32)))
+          (import "prov" "sum-rec" (func $sum_rec (param i32 i64) (result i64)))
+          ;; UTF-16LE "sho" at 0x0100
+          (data (i32.const 0x0100) "\73\00\68\00\6f\00")
+          (func (export "run") (result i32)
+            (local $p i32)
+            (local $l i32)
+            (call $greet (i32.const 0x0100) (i32.const 3) (i32.const 0x0200))
+            (local.set $p (i32.load (i32.const 0x0200)))
+            (local.set $l (i32.load (i32.const 0x0204)))
+            (if (i32.ne (local.get $l) (i32.const 6)) (then (return (i32.const 1))))
+            (if (i32.ne (i32.load16_u (local.get $p)) (i32.const 104)) (then (return (i32.const 2))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 2))) (i32.const 105)) (then (return (i32.const 3))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 4))) (i32.const 58)) (then (return (i32.const 4))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 6))) (i32.const 115)) (then (return (i32.const 5))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 8))) (i32.const 104)) (then (return (i32.const 6))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 10))) (i32.const 111)) (then (return (i32.const 7))))
+            (if (i64.ne (call $sum_rec (i32.const 100) (i64.const 200)) (i64.const 302))
+              (then (return (i32.const 8))))
+            (i32.const 0)
+          )
+        )"#,
+    );
+
+    let mut comp_a = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp_a, 1, &mem_shim); // core mod 0
+    push_sec(&mut comp_a, 1, &consumer_core); // core mod 1
+    push_sec(&mut comp_a, 2, &[1, 0x00, 0, 0]); // core inst 0 (mem_shim)
+
+    // Core aliases from core inst 0: mem 0 = "memory", cf 0 = "cabi_realloc"
+    let mut a_ca = vec![2];
+    a_ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut a_ca, "memory");
+    a_ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut a_ca, "cabi_realloc");
+    push_sec(&mut comp_a, 6, &a_ca);
+
+    // Types in A: type 0 = instance{}, type 1 = result<_, _>, type 2 = func() -> type 1
+    push_sec(
+        &mut comp_a,
+        7,
+        &[3, 0x42, 0, 0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01],
+    );
+
+    // Import "provider" (instance, type 0) -> comp inst 0
+    let mut a_imp = vec![1, 0x00];
+    push_str_leb(&mut a_imp, "provider");
+    a_imp.extend_from_slice(&[0x05, 0]);
+    push_sec(&mut comp_a, 10, &a_imp);
+
+    // Aliases from comp inst 0: func 0 = "greet", func 1 = "sum-rec"
+    let mut a_al = vec![2];
+    a_al.extend_from_slice(&[0x01, 0x00, 0]);
+    push_str_leb(&mut a_al, "greet");
+    a_al.extend_from_slice(&[0x01, 0x00, 0]);
+    push_str_leb(&mut a_al, "sum-rec");
+    push_sec(&mut comp_a, 6, &a_al);
+
+    // Lower comp func 0 (greet) with [utf16 (0x01), mem 0, realloc cf 0] -> cf 1
+    // Lower comp func 1 (sum-rec) with [] -> cf 2
+    push_sec(
+        &mut comp_a,
+        8,
+        &[
+            2, 0x01, 0x00, 0, 3, 0x01, 0x03, 0, 0x04, 0, 0x01, 0x00, 1, 0,
+        ],
+    );
+
+    // Core inst 1 = { "greet" => cf 1, "sum-rec" => cf 2 }
+    // Core inst 2 = instantiate core mod 1 with { "mem" => ci 0, "prov" => ci 1 }
+    let mut a_ci = vec![2, 0x01, 2];
+    push_str_leb(&mut a_ci, "greet");
+    a_ci.extend_from_slice(&[0x00, 1]);
+    push_str_leb(&mut a_ci, "sum-rec");
+    a_ci.extend_from_slice(&[0x00, 2]);
+    a_ci.extend_from_slice(&[0x00, 1, 2]);
+    push_str_leb(&mut a_ci, "mem");
+    a_ci.extend_from_slice(&[0x12, 0]);
+    push_str_leb(&mut a_ci, "prov");
+    a_ci.extend_from_slice(&[0x12, 1]);
+    push_sec(&mut comp_a, 2, &a_ci);
+
+    // Alias cf 3 = core inst 2 :: "run"
+    let mut a_r = vec![1, 0x00, 0x00, 0x01, 2];
+    push_str_leb(&mut a_r, "run");
+    push_sec(&mut comp_a, 6, &a_r);
+
+    // Lift cf 3 as type 2 -> comp func 2
+    push_sec(&mut comp_a, 8, &[1, 0x00, 0x00, 3, 0, 2]);
+
+    // Export "run" = comp func 2
+    let mut a_ex = vec![1, 0x00];
+    push_str_leb(&mut a_ex, "run");
+    a_ex.extend_from_slice(&[0x01, 2, 0x00]);
+    push_sec(&mut comp_a, 11, &a_ex);
+
+    // Root Component:
+    // - Type 0: record { a: u32, b: u64 } (aliased via Outer by comp_b!)
+    // - Nested Component 0 = comp_b
+    // - Nested Component 1 = comp_a
+    // - Instance 0 = instantiate comp 0 with {}
+    // - Instance 1 = instantiate comp 1 with { "provider" => instance 0 }
+    // - Alias comp func 0 = instance 1 :: "run"
+    // - Export "run" = comp func 0
+    let mut root = COMPONENT_PREAMBLE.to_vec();
+    let mut r_ty = vec![1, 0x72, 2]; // record with 2 fields
+    push_str_leb(&mut r_ty, "a");
+    r_ty.push(0x79); // u32
+    push_str_leb(&mut r_ty, "b");
+    r_ty.push(0x77); // u64
+    push_sec(&mut root, 7, &r_ty);
+    push_sec(&mut root, 4, &comp_b);
+    push_sec(&mut root, 4, &comp_a);
+
+    let mut r_inst = vec![2];
+    // inst 0: instantiate comp 0 with 0 args
+    r_inst.extend_from_slice(&[0x00, 0, 0]);
+    // inst 1: instantiate comp 1 with 1 arg ("provider", sort=instance(0x05), idx=0)
+    r_inst.extend_from_slice(&[0x00, 1, 1]);
+    push_str_leb(&mut r_inst, "provider");
+    r_inst.extend_from_slice(&[0x05, 0]);
+    push_sec(&mut root, 5, &r_inst);
+
+    // Alias comp func 0 = inst 1 :: "run"
+    let mut r_al = vec![1, 0x01, 0x00, 1];
+    push_str_leb(&mut r_al, "run");
+    push_sec(&mut root, 6, &r_al);
+
+    // Export "run" = comp func 0
+    let mut r_ex = vec![1, 0x00];
+    push_str_leb(&mut r_ex, "run");
+    r_ex.extend_from_slice(&[0x01, 0, 0x00]);
+    push_sec(&mut root, 11, &r_ex);
+
+    let plan = decode_component(&root)
+        .expect("decode composed root component")
+        .encode_plan()
+        .expect("encode SHCP v2 plan");
+
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "",
+        payload: &plan,
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert_eq!(res, Ok(0), "nested cross-component call failed: {res:?}");
+}
+
+#[test]
+fn component_model_wasi_filesystem_preopens_io_and_sandbox() {
+    let base = std::env::temp_dir().join(format!(
+        "shoken_wasi_p2_fs_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let rw_dir = base.join("rw");
+    let ro_dir = base.join("ro");
+    fs::create_dir_all(&rw_dir).unwrap();
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("ro.txt"), b"readonly").unwrap();
+
+    let mem_shim = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x4000))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local $align i32)
+            (local.set $align (local.get 2))
+            (if (i32.le_u (local.get $align) (i32.const 1)) (then (local.set $align (i32.const 1))))
+            (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p)
+          )
+        )"#,
+    );
+
+    let main_core = wat_bytes(
+        r#"(module
+          (import "mem" "memory" (memory 1))
+          (import "preopens" "get-directories" (func $get_dirs (param i32)))
+          (import "fs" "create-directory-at" (func $mkdir (param i32 i32 i32 i32)))
+          (import "fs" "open-at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32)))
+          (import "fs" "write" (func $fs_write (param i32 i32 i32 i64 i32)))
+          (import "fs" "read" (func $fs_read (param i32 i64 i64 i32)))
+          (import "fs" "stat" (func $fs_stat (param i32 i32)))
+          (import "fs" "read-via-stream" (func $read_stream (param i32 i64 i32)))
+          (import "fs" "read-directory" (func $read_dir (param i32 i32)))
+          (import "fs" "read-directory-entry" (func $read_dir_entry (param i32 i32)))
+          (import "fs" "symlink-at" (func $symlink_at (param i32 i32 i32 i32 i32 i32)))
+          (import "fs" "readlink-at" (func $readlink_at (param i32 i32 i32 i32)))
+          (import "fs" "rename-at" (func $rename_at (param i32 i32 i32 i32 i32 i32 i32)))
+          (import "fs" "unlink-file-at" (func $unlink_at (param i32 i32 i32 i32)))
+          (import "fs" "remove-directory-at" (func $rmdir_at (param i32 i32 i32 i32)))
+          (import "fs" "is-same-object" (func $is_same (param i32 i32) (result i32)))
+          (import "fs" "drop-desc" (func $drop_desc (param i32)))
+          (import "streams" "blocking-read" (func $stream_read (param i32 i64 i32)))
+          (import "exit" "exit-with-code" (func $exit_code (param i32)))
+
+          (data (i32.const 0x0100) "sub")
+          (data (i32.const 0x0110) "sub/a.txt")
+          (data (i32.const 0x0120) "hello-wasi2")
+          (data (i32.const 0x0140) "sub/b.txt")
+          (data (i32.const 0x0150) "a.txt")
+          (data (i32.const 0x0160) "sub/link.txt")
+          (data (i32.const 0x0180) "../escape.txt")
+          (data (i32.const 0x01a0) "/etc/passwd")
+
+          (func $fail (param $c i32) (result i32)
+            (call $exit_code (local.get $c))
+            (local.get $c)
+          )
+
+          (func (export "run") (result i32)
+            (local $list_ptr i32)
+            (local $list_len i32)
+            (local $rw_dir i32)
+            (local $ro_dir i32)
+            (local $fd i32)
+            (local $st i32)
+            (local $ds i32)
+            (local $entries i32)
+
+            ;; 1. get-directories -> expect 2 preopens (rw, ro)
+            (call $get_dirs (i32.const 0x0200))
+            (local.set $list_ptr (i32.load (i32.const 0x0200)))
+            (local.set $list_len (i32.load (i32.const 0x0204)))
+            (if (i32.ne (local.get $list_len) (i32.const 2)) (then (return (call $fail (i32.const 1)))))
+            (local.set $rw_dir (i32.load (local.get $list_ptr)))
+            (local.set $ro_dir (i32.load (i32.add (local.get $list_ptr) (i32.const 12))))
+
+            ;; 2. mkdir("sub") in rw_dir -> Ok, in ro_dir -> Err(read-only = 33)
+            (call $mkdir (local.get $rw_dir) (i32.const 0x0100) (i32.const 3) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 2)))))
+            (call $mkdir (local.get $ro_dir) (i32.const 0x0100) (i32.const 3) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 1)) (then (return (call $fail (i32.const 3)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0221)) (i32.const 33)) (then (return (call $fail (i32.const 4)))))
+
+            ;; 3. Escape attempt "../escape.txt" rejected
+            (call $open_at (local.get $rw_dir) (i32.const 0) (i32.const 0x0180) (i32.const 13) (i32.const 1) (i32.const 3) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 1)) (then (return (call $fail (i32.const 5)))))
+
+            ;; 4. Absolute symlink target "/etc/passwd" rejected with not-permitted (31)
+            (call $symlink_at (local.get $rw_dir) (i32.const 0x01a0) (i32.const 11) (i32.const 0x0160) (i32.const 12) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 1)) (then (return (call $fail (i32.const 6)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0221)) (i32.const 31)) (then (return (call $fail (i32.const 7)))))
+
+            ;; 5. Open "sub/a.txt" with CREATE|TRUNCATE (9) and READ|WRITE (3)
+            (call $open_at (local.get $rw_dir) (i32.const 0) (i32.const 0x0110) (i32.const 9) (i32.const 9) (i32.const 3) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 0)) (then (return (call $fail (i32.const 8)))))
+            (local.set $fd (i32.load (i32.const 0x0234)))
+
+            ;; 6. Write "hello-wasi2" (11 bytes) at offset 0 and verify stat size == 11
+            (call $fs_write (local.get $fd) (i32.const 0x0120) (i32.const 11) (i64.const 0) (i32.const 0x0240))
+            (if (i32.ne (i32.load8_u (i32.const 0x0240)) (i32.const 0)) (then (return (call $fail (i32.const 9)))))
+            (if (i64.ne (i64.load (i32.const 0x0248)) (i64.const 11)) (then (return (call $fail (i32.const 10)))))
+
+            (call $fs_stat (local.get $fd) (i32.const 0x0300))
+            (if (i32.ne (i32.load8_u (i32.const 0x0300)) (i32.const 0)) (then (return (call $fail (i32.const 11)))))
+            ;; descriptor-stat starts at 0x0308: type @ +0 (6=regular), size @ +16 == 11
+            (if (i32.ne (i32.load8_u (i32.const 0x0308)) (i32.const 6)) (then (return (call $fail (i32.const 12)))))
+            (if (i64.ne (i64.load (i32.const 0x0318)) (i64.const 11)) (then (return (call $fail (i32.const 13)))))
+
+            ;; 7. Read at offset 6 -> "wasi2" (5 bytes)
+            (call $fs_read (local.get $fd) (i64.const 16) (i64.const 6) (i32.const 0x0250))
+            (if (i32.ne (i32.load8_u (i32.const 0x0250)) (i32.const 0)) (then (return (call $fail (i32.const 14)))))
+            (if (i32.ne (i32.load (i32.const 0x0258)) (i32.const 5)) (then (return (call $fail (i32.const 15)))))
+
+            ;; 7b. u64::MAX offset on descriptor.read / descriptor.write must fail with INVALID (12)
+            (call $fs_read (local.get $fd) (i64.const 4) (i64.const -1) (i32.const 0x0250))
+            (if (i32.ne (i32.load8_u (i32.const 0x0250)) (i32.const 1)) (then (return (call $fail (i32.const 31)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0254)) (i32.const 12)) (then (return (call $fail (i32.const 32)))))
+            (call $fs_write (local.get $fd) (i32.const 0x0120) (i32.const 5) (i64.const -1) (i32.const 0x0240))
+            (if (i32.ne (i32.load8_u (i32.const 0x0240)) (i32.const 1)) (then (return (call $fail (i32.const 33)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0248)) (i32.const 12)) (then (return (call $fail (i32.const 34)))))
+
+            ;; 7c. OFLAG_DIRECTORY | OFLAG_CREATE (3) rejected with INVALID (12); opening "sub" without OFLAG_DIRECTORY still yields usable Dir cap
+            (call $open_at (local.get $rw_dir) (i32.const 0) (i32.const 0x0100) (i32.const 3) (i32.const 3) (i32.const 1) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 1)) (then (return (call $fail (i32.const 35)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0234)) (i32.const 12)) (then (return (call $fail (i32.const 36)))))
+            (call $open_at (local.get $rw_dir) (i32.const 0) (i32.const 0x0100) (i32.const 3) (i32.const 0) (i32.const 1) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 0)) (then (return (call $fail (i32.const 37)))))
+            (local.set $ds (i32.load (i32.const 0x0234)))
+            (call $read_dir (local.get $ds) (i32.const 0x0290))
+            (if (i32.ne (i32.load8_u (i32.const 0x0290)) (i32.const 0)) (then (return (call $fail (i32.const 38)))))
+            (call $drop_desc (local.get $ds))
+
+            ;; 8. read-via-stream at offset 0 -> read 5 bytes ("hello") via wasi:io/streams
+            (call $read_stream (local.get $fd) (i64.const 0) (i32.const 0x0260))
+            (if (i32.ne (i32.load8_u (i32.const 0x0260)) (i32.const 0)) (then (return (call $fail (i32.const 16)))))
+            (local.set $st (i32.load (i32.const 0x0264)))
+            (call $stream_read (local.get $st) (i64.const 5) (i32.const 0x0270))
+            (if (i32.ne (i32.load8_u (i32.const 0x0270)) (i32.const 0)) (then (return (call $fail (i32.const 17)))))
+            (if (i32.ne (i32.load (i32.const 0x0278)) (i32.const 5)) (then (return (call $fail (i32.const 18)))))
+
+            ;; 9. is-same-object(fd, fd) == 1, is-same-object(fd, rw_dir) == 0
+            (if (i32.ne (call $is_same (local.get $fd) (local.get $fd)) (i32.const 1)) (then (return (call $fail (i32.const 19)))))
+            (if (i32.ne (call $is_same (local.get $fd) (local.get $rw_dir)) (i32.const 0)) (then (return (call $fail (i32.const 20)))))
+            (call $drop_desc (local.get $fd))
+
+            ;; 10. symlink-at("a.txt", "sub/link.txt") + readlink-at("sub/link.txt") -> "a.txt" (len 5)
+            (call $symlink_at (local.get $rw_dir) (i32.const 0x0150) (i32.const 5) (i32.const 0x0160) (i32.const 12) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 21)))))
+            (call $readlink_at (local.get $rw_dir) (i32.const 0x0160) (i32.const 12) (i32.const 0x0280))
+            (if (i32.ne (i32.load8_u (i32.const 0x0280)) (i32.const 0)) (then (return (call $fail (i32.const 22)))))
+            (if (i32.ne (i32.load (i32.const 0x0288)) (i32.const 5)) (then (return (call $fail (i32.const 23)))))
+
+            ;; 11. read-directory on rw_dir -> find "sub"
+            (call $read_dir (local.get $rw_dir) (i32.const 0x0290))
+            (if (i32.ne (i32.load8_u (i32.const 0x0290)) (i32.const 0)) (then (return (call $fail (i32.const 24)))))
+            (local.set $ds (i32.load (i32.const 0x0294)))
+            (local.set $entries (i32.const 0))
+            (block $done
+              (loop $lp
+                (call $read_dir_entry (local.get $ds) (i32.const 0x02a0))
+                (if (i32.ne (i32.load8_u (i32.const 0x02a0)) (i32.const 0)) (then (return (call $fail (i32.const 25)))))
+                (br_if $done (i32.eqz (i32.load8_u (i32.const 0x02a4))))
+                (local.set $entries (i32.add (local.get $entries) (i32.const 1)))
+                (br $lp)
+              )
+            )
+            (if (i32.ne (local.get $entries) (i32.const 1)) (then (return (call $fail (i32.const 26)))))
+
+            ;; 12. rename "sub/a.txt" -> "sub/b.txt", unlink files, rmdir "sub"
+            (call $rename_at (local.get $rw_dir) (i32.const 0x0110) (i32.const 9) (local.get $rw_dir) (i32.const 0x0140) (i32.const 9) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 27)))))
+            (call $unlink_at (local.get $rw_dir) (i32.const 0x0140) (i32.const 9) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 28)))))
+            (call $unlink_at (local.get $rw_dir) (i32.const 0x0160) (i32.const 12) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 29)))))
+            (call $rmdir_at (local.get $rw_dir) (i32.const 0x0100) (i32.const 3) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 30)))))
+
+            (i32.const 0)
+          )
+        )"#,
+    );
+
+    let mut comp = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp, 1, &mem_shim); // core mod 0
+    push_sec(&mut comp, 1, &main_core); // core mod 1
+    push_sec(&mut comp, 2, &[1, 0x00, 0, 0]); // core inst 0 (mem_shim)
+
+    // Core aliases from core inst 0: mem 0, cf 0 = cabi_realloc
+    let mut ca = vec![2];
+    ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut ca, "memory");
+    ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut ca, "cabi_realloc");
+    push_sec(&mut comp, 6, &ca);
+
+    // Types: 0=instance{}, 1=result<_, _>, 2=func() -> type 1
+    push_sec(
+        &mut comp,
+        7,
+        &[3, 0x42, 0, 0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01],
+    );
+
+    // Imports:
+    //   inst 0: wasi:filesystem/preopens@0.2.0
+    //   inst 1: wasi:filesystem/types@0.2.0
+    //   inst 2: wasi:io/streams@0.2.0
+    //   inst 3: wasi:cli/exit@0.2.0
+    let mut imps = vec![4];
+    for iface in [
+        "wasi:filesystem/preopens@0.2.0",
+        "wasi:filesystem/types@0.2.0",
+        "wasi:io/streams@0.2.0",
+        "wasi:cli/exit@0.2.0",
+    ] {
+        imps.push(0x01);
+        push_str_leb(&mut imps, iface);
+        imps.extend_from_slice(&[0x05, 0]);
+    }
+    push_sec(&mut comp, 10, &imps);
+
+    // Aliases:
+    //   func 0 = preopens::get-directories
+    //   type 3 = fs::descriptor
+    //   funcs 1..=14 = fs methods
+    //   func 15 = streams::[method]input-stream.blocking-read
+    //   func 16 = exit::exit-with-code
+    let fs_funcs = [
+        "[method]descriptor.create-directory-at",
+        "[method]descriptor.open-at",
+        "[method]descriptor.write",
+        "[method]descriptor.read",
+        "[method]descriptor.stat",
+        "[method]descriptor.read-via-stream",
+        "[method]descriptor.read-directory",
+        "[method]directory-entry-stream.read-directory-entry",
+        "[method]descriptor.symlink-at",
+        "[method]descriptor.readlink-at",
+        "[method]descriptor.rename-at",
+        "[method]descriptor.unlink-file-at",
+        "[method]descriptor.remove-directory-at",
+        "[method]descriptor.is-same-object",
+    ];
+    let mut al = vec![(1 + 1 + fs_funcs.len() + 2) as u8];
+    al.extend_from_slice(&[0x01, 0x00, 0]);
+    push_str_leb(&mut al, "get-directories");
+    al.extend_from_slice(&[0x03, 0x00, 1]);
+    push_str_leb(&mut al, "descriptor");
+    for f in fs_funcs {
+        al.extend_from_slice(&[0x01, 0x00, 1]);
+        push_str_leb(&mut al, f);
+    }
+    al.extend_from_slice(&[0x01, 0x00, 2]);
+    push_str_leb(&mut al, "[method]input-stream.blocking-read");
+    al.extend_from_slice(&[0x01, 0x00, 3]);
+    push_str_leb(&mut al, "exit-with-code");
+    push_sec(&mut comp, 6, &al);
+
+    // Canons: lower funcs 0..=16 with [mem 0, realloc cf 0] -> cf 1..=17, plus resource.drop type 3 -> cf 18
+    let mut canons = vec![18];
+    for fidx in 0..=16u8 {
+        canons.extend_from_slice(&[0x01, 0x00, fidx, 2, 0x03, 0, 0x04, 0]);
+    }
+    canons.extend_from_slice(&[0x03, 3]); // resource.drop type 3 -> cf 18
+    push_sec(&mut comp, 8, &canons);
+
+    // Core instances:
+    //   ci 1 = preopens { "get-directories" => cf 1 }
+    //   ci 2 = fs { ... cf 2..=15, "drop-desc" => cf 18 }
+    //   ci 3 = streams { "blocking-read" => cf 16 }
+    //   ci 4 = exit { "exit-with-code" => cf 17 }
+    //   ci 5 = instantiate mod 1
+    let mut cis = vec![5];
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "get-directories");
+    cis.extend_from_slice(&[0x00, 1]);
+
+    let fs_import_names = [
+        "create-directory-at",
+        "open-at",
+        "write",
+        "read",
+        "stat",
+        "read-via-stream",
+        "read-directory",
+        "read-directory-entry",
+        "symlink-at",
+        "readlink-at",
+        "rename-at",
+        "unlink-file-at",
+        "remove-directory-at",
+        "is-same-object",
+    ];
+    cis.extend_from_slice(&[0x01, (fs_import_names.len() + 1) as u8]);
+    for (i, n) in fs_import_names.iter().enumerate() {
+        push_str_leb(&mut cis, n);
+        cis.extend_from_slice(&[0x00, (2 + i) as u8]);
+    }
+    push_str_leb(&mut cis, "drop-desc");
+    cis.extend_from_slice(&[0x00, 18]);
+
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "blocking-read");
+    cis.extend_from_slice(&[0x00, 16]);
+
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str_leb(&mut cis, "exit-with-code");
+    cis.extend_from_slice(&[0x00, 17]);
+
+    cis.extend_from_slice(&[0x00, 1, 5]);
+    for &(n, idx) in &[
+        ("mem", 0u8),
+        ("preopens", 1),
+        ("fs", 2),
+        ("streams", 3),
+        ("exit", 4),
+    ] {
+        push_str_leb(&mut cis, n);
+        cis.extend_from_slice(&[0x12, idx]);
+    }
+    push_sec(&mut comp, 2, &cis);
+
+    // Alias cf 19 = ci 5 :: "run"
+    let mut ar = vec![1, 0x00, 0x00, 0x01, 5];
+    push_str_leb(&mut ar, "run");
+    push_sec(&mut comp, 6, &ar);
+
+    // Lift cf 19 as type 2 -> comp func 17
+    push_sec(&mut comp, 8, &[1, 0x00, 0x00, 19, 0, 2]);
+
+    // Export "run" = comp func 17
+    let mut ex = vec![1, 0x00];
+    push_str_leb(&mut ex, "run");
+    ex.extend_from_slice(&[0x01, 17, 0x00]);
+    push_sec(&mut comp, 11, &ex);
+
+    let plan = decode_component(&comp)
+        .expect("decode wasi:filesystem component")
+        .encode_plan()
+        .expect("encode plan");
+
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "",
+        payload: &plan,
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[(&rw_dir, false, "/work"), (&ro_dir, true, "/ro")],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    let sub_exists = rw_dir.join("sub").exists();
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(res, Ok(0), "wasi:filesystem component failed: {res:?}");
+    assert!(!sub_exists);
+}
+
+#[test]
+fn component_model_wasi_sockets_tcp_udp_dns_and_policy_denial() {
+    use std::io::Write as _;
+    use std::net::{TcpListener, UdpSocket};
+    use std::thread;
+
+    // 1. Host TCP echo server on loopback.
+    let tcp_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = tcp_srv.local_addr().unwrap().port();
+    let tcp_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = tcp_srv.accept() {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = stream.read(&mut buf) {
+                let _ = stream.write_all(&buf[..n]);
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    // 2. Host UDP echo server on loopback.
+    let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_srv
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let udp_port = udp_srv.local_addr().unwrap().port();
+    let udp_thread = thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        if let Ok((n, peer)) = udp_srv.recv_from(&mut buf) {
+            let _ = udp_srv.send_to(&buf[..n], peer);
+        }
+    });
+
+    let mem_shim = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x4000))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local $align i32)
+            (local.set $align (local.get 2))
+            (if (i32.le_u (local.get $align) (i32.const 1)) (then (local.set $align (i32.const 1))))
+            (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p)
+          )
+        )"#,
+    );
+
+    let main_wat = format!(
+        r#"(module
+          (import "mem" "memory" (memory 1))
+          (import "inet" "instance-network" (func $inst_net (result i32)))
+          (import "dns" "resolve-addresses" (func $dns_resolve (param i32 i32 i32 i32)))
+          (import "dns" "resolve-next-address" (func $dns_next (param i32 i32)))
+          (import "tcpc" "create-tcp-socket" (func $tcp_new (param i32 i32)))
+          (import "tcp" "start-connect" (func $tcp_sconn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+          (import "tcp" "finish-connect" (func $tcp_fconn (param i32 i32)))
+          (import "tcp" "set-hop-limit" (func $tcp_set_ttl (param i32 i32 i32)))
+          (import "tcp" "hop-limit" (func $tcp_get_ttl (param i32 i32)))
+          (import "tcp" "remote-address" (func $tcp_peer (param i32 i32)))
+          (import "tcp" "drop-tcp" (func $tcp_drop (param i32)))
+          (import "udpc" "create-udp-socket" (func $udp_new (param i32 i32)))
+          (import "udp" "start-bind" (func $udp_sbind (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+          (import "udp" "finish-bind" (func $udp_fbind (param i32 i32)))
+          (import "udp" "stream" (func $udp_stream (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+          (import "udp" "send" (func $udp_send (param i32 i32 i32 i32)))
+          (import "udp" "receive" (func $udp_recv (param i32 i64 i32)))
+          (import "udp" "sub-in" (func $udp_sub_in (param i32) (result i32)))
+          (import "poll" "block" (func $poll_block (param i32)))
+          (import "streams" "write" (func $s_write (param i32 i32 i32 i32)))
+          (import "streams" "blocking-read" (func $s_bread (param i32 i64 i32)))
+          (import "exit" "exit-with-code" (func $exit_code (param i32)))
+
+          (data (i32.const 0x0100) "localhost")
+          (data (i32.const 0x0120) "tcp-ping")
+          (data (i32.const 0x0130) "udp-pong")
+
+          (func $fail (param $c i32) (result i32)
+            (call $exit_code (local.get $c))
+            (local.get $c)
+          )
+
+          (func (export "run") (result i32)
+            (local $net i32)
+            (local $dns_s i32)
+            (local $ts i32)
+            (local $tin i32)
+            (local $tout i32)
+            (local $us i32)
+            (local $uin i32)
+            (local $uout i32)
+            (local $p i32)
+
+            (local.set $net (call $inst_net))
+
+            ;; 1. DNS resolve "localhost"
+            (call $dns_resolve (local.get $net) (i32.const 0x0100) (i32.const 9) (i32.const 0x0200))
+            (if (i32.ne (i32.load8_u (i32.const 0x0200)) (i32.const 0)) (then (return (call $fail (i32.const 1)))))
+            (local.set $dns_s (i32.load (i32.const 0x0204)))
+            (call $dns_next (local.get $dns_s) (i32.const 0x0210))
+            (if (i32.ne (i32.load8_u (i32.const 0x0210)) (i32.const 0)) (then (return (call $fail (i32.const 2)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0212)) (i32.const 1)) (then (return (call $fail (i32.const 3)))))
+
+            ;; 2. Create IPv4 TCP socket, set/get hop-limit=48, connect to 127.0.0.1:tcp_port
+            (call $tcp_new (i32.const 0) (i32.const 0x0200))
+            (if (i32.ne (i32.load8_u (i32.const 0x0200)) (i32.const 0)) (then (return (call $fail (i32.const 4)))))
+            (local.set $ts (i32.load (i32.const 0x0204)))
+
+            (call $tcp_set_ttl (local.get $ts) (i32.const 48) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 5)))))
+            (call $tcp_get_ttl (local.get $ts) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 6)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0221)) (i32.const 48)) (then (return (call $fail (i32.const 7)))))
+
+            (call $tcp_sconn
+              (local.get $ts) (local.get $net)
+              (i32.const 0) (i32.const {tcp_port})
+              (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
+              (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+              (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 8)))))
+            (call $tcp_fconn (local.get $ts) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 0)) (then (return (call $fail (i32.const 9)))))
+            (local.set $tin (i32.load (i32.const 0x0234)))
+            (local.set $tout (i32.load (i32.const 0x0238)))
+
+            ;; Verify remote-address port == tcp_port
+            (call $tcp_peer (local.get $ts) (i32.const 0x0240))
+            (if (i32.ne (i32.load8_u (i32.const 0x0240)) (i32.const 0)) (then (return (call $fail (i32.const 10)))))
+            (if (i32.ne (i32.load16_u (i32.const 0x0248)) (i32.const {tcp_port})) (then (return (call $fail (i32.const 11)))))
+
+            ;; Write "tcp-ping" (8 bytes) & blocking-read echoed bytes
+            (call $s_write (local.get $tout) (i32.const 0x0120) (i32.const 8) (i32.const 0x0280))
+            (if (i32.ne (i32.load8_u (i32.const 0x0280)) (i32.const 0)) (then (return (call $fail (i32.const 12)))))
+            (call $s_bread (local.get $tin) (i64.const 16) (i32.const 0x0290))
+            (if (i32.ne (i32.load8_u (i32.const 0x0290)) (i32.const 0)) (then (return (call $fail (i32.const 13)))))
+            (if (i32.ne (i32.load (i32.const 0x0298)) (i32.const 8)) (then (return (call $fail (i32.const 14)))))
+            (call $tcp_drop (local.get $ts))
+
+            ;; 3. UDP bind 127.0.0.1:0, connect stream to 127.0.0.1:udp_port, send & receive "udp-pong"
+            (call $udp_new (i32.const 0) (i32.const 0x0200))
+            (if (i32.ne (i32.load8_u (i32.const 0x0200)) (i32.const 0)) (then (return (call $fail (i32.const 15)))))
+            (local.set $us (i32.load (i32.const 0x0204)))
+
+            (call $udp_sbind
+              (local.get $us) (local.get $net)
+              (i32.const 0) (i32.const 0)
+              (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
+              (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+              (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 16)))))
+            (call $udp_fbind (local.get $us) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 17)))))
+
+            (call $udp_stream
+              (local.get $us) (i32.const 1)
+              (i32.const 0) (i32.const {udp_port})
+              (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
+              (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+              (i32.const 0x02a0))
+            (if (i32.ne (i32.load8_u (i32.const 0x02a0)) (i32.const 0)) (then (return (call $fail (i32.const 18)))))
+            (local.set $uin (i32.load (i32.const 0x02a4)))
+            (local.set $uout (i32.load (i32.const 0x02a8)))
+
+            ;; Outgoing datagram record (44 bytes at 0x0300): ptr=0x0130, len=8, remote=None(0)
+            (i32.store (i32.const 0x0300) (i32.const 0x0130))
+            (i32.store (i32.const 0x0304) (i32.const 8))
+            (i32.store8 (i32.const 0x0308) (i32.const 0))
+            (call $udp_send (local.get $uout) (i32.const 0x0300) (i32.const 1) (i32.const 0x0340))
+            (if (i32.ne (i32.load8_u (i32.const 0x0340)) (i32.const 0)) (then (return (call $fail (i32.const 19)))))
+            (if (i64.ne (i64.load (i32.const 0x0348)) (i64.const 1)) (then (return (call $fail (i32.const 20)))))
+
+            ;; Subscribe + block until datagram arrives, then receive it
+            (local.set $p (call $udp_sub_in (local.get $uin)))
+            (call $poll_block (local.get $p))
+            (call $udp_recv (local.get $uin) (i64.const 4) (i32.const 0x0360))
+            (if (i32.ne (i32.load8_u (i32.const 0x0360)) (i32.const 0)) (then (return (call $fail (i32.const 21)))))
+            (if (i32.ne (i32.load (i32.const 0x0368)) (i32.const 1)) (then (return (call $fail (i32.const 22)))))
+
+            (i32.const 0)
+          )
+        )"#
+    );
+    let main_core = wat_bytes(&main_wat);
+
+    let mut comp = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp, 1, &mem_shim);
+    push_sec(&mut comp, 1, &main_core);
+    push_sec(&mut comp, 2, &[1, 0x00, 0, 0]); // core inst 0
+
+    let mut ca = vec![2];
+    ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut ca, "memory");
+    ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut ca, "cabi_realloc");
+    push_sec(&mut comp, 6, &ca);
+
+    // Types: 0=instance{}, 1=result<_, _>, 2=func() -> type 1
+    push_sec(
+        &mut comp,
+        7,
+        &[3, 0x42, 0, 0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01],
+    );
+
+    let ifaces = [
+        "wasi:sockets/instance-network@0.2.0",  // inst 0
+        "wasi:sockets/ip-name-lookup@0.2.0",    // inst 1
+        "wasi:sockets/tcp-create-socket@0.2.0", // inst 2
+        "wasi:sockets/tcp@0.2.0",               // inst 3
+        "wasi:sockets/udp-create-socket@0.2.0", // inst 4
+        "wasi:sockets/udp@0.2.0",               // inst 5
+        "wasi:io/poll@0.2.0",                   // inst 6
+        "wasi:io/streams@0.2.0",                // inst 7
+        "wasi:cli/exit@0.2.0",                  // inst 8
+    ];
+    let mut imps = vec![ifaces.len() as u8];
+    for iface in ifaces {
+        imps.push(0x01);
+        push_str_leb(&mut imps, iface);
+        imps.extend_from_slice(&[0x05, 0]);
+    }
+    push_sec(&mut comp, 10, &imps);
+
+    let func_aliases: &[(u8, &str)] = &[
+        (0, "instance-network"),                                    // f 0 -> cf 1
+        (1, "resolve-addresses"),                                   // f 1 -> cf 2
+        (1, "[method]resolve-address-stream.resolve-next-address"), // f 2 -> cf 3
+        (2, "create-tcp-socket"),                                   // f 3 -> cf 4
+        (3, "[method]tcp-socket.start-connect"),                    // f 4 -> cf 5
+        (3, "[method]tcp-socket.finish-connect"),                   // f 5 -> cf 6
+        (3, "[method]tcp-socket.set-hop-limit"),                    // f 6 -> cf 7
+        (3, "[method]tcp-socket.hop-limit"),                        // f 7 -> cf 8
+        (3, "[method]tcp-socket.remote-address"),                   // f 8 -> cf 9
+        (4, "create-udp-socket"),                                   // f 9 -> cf 10
+        (5, "[method]udp-socket.start-bind"),                       // f 10 -> cf 11
+        (5, "[method]udp-socket.finish-bind"),                      // f 11 -> cf 12
+        (5, "[method]udp-socket.stream"),                           // f 12 -> cf 13
+        (5, "[method]outgoing-datagram-stream.send"),               // f 13 -> cf 14
+        (5, "[method]incoming-datagram-stream.receive"),            // f 14 -> cf 15
+        (5, "[method]incoming-datagram-stream.subscribe"),          // f 15 -> cf 16
+        (6, "[method]pollable.block"),                              // f 16 -> cf 17
+        (7, "[method]output-stream.write"),                         // f 17 -> cf 18
+        (7, "[method]input-stream.blocking-read"),                  // f 18 -> cf 19
+        (8, "exit-with-code"),                                      // f 19 -> cf 20
+    ];
+    let mut al = vec![(func_aliases.len() + 1) as u8];
+    for &(inst_idx, name) in func_aliases {
+        al.extend_from_slice(&[0x01, 0x00, inst_idx]);
+        push_str_leb(&mut al, name);
+    }
+    // type 3 = tcp::tcp-socket
+    al.extend_from_slice(&[0x03, 0x00, 3]);
+    push_str_leb(&mut al, "tcp-socket");
+    push_sec(&mut comp, 6, &al);
+
+    let mut canons = vec![(func_aliases.len() + 1) as u8];
+    for fidx in 0..func_aliases.len() as u8 {
+        canons.extend_from_slice(&[0x01, 0x00, fidx, 2, 0x03, 0, 0x04, 0]);
+    }
+    canons.extend_from_slice(&[0x03, 3]); // resource.drop type 3 -> cf 21
+    push_sec(&mut comp, 8, &canons);
+
+    // Core instances:
+    //   ci 1 = inet, ci 2 = dns, ci 3 = tcpc, ci 4 = tcp, ci 5 = udpc, ci 6 = udp,
+    //   ci 7 = poll, ci 8 = streams, ci 9 = exit, ci 10 = instantiate mod 1
+    let mut cis = vec![10];
+    let push_ci = |cis: &mut Vec<u8>, entries: &[(&str, u8)]| {
+        cis.extend_from_slice(&[0x01, entries.len() as u8]);
+        for &(n, cf) in entries {
+            push_str_leb(cis, n);
+            cis.extend_from_slice(&[0x00, cf]);
+        }
+    };
+    push_ci(&mut cis, &[("instance-network", 1)]);
+    push_ci(
+        &mut cis,
+        &[("resolve-addresses", 2), ("resolve-next-address", 3)],
+    );
+    push_ci(&mut cis, &[("create-tcp-socket", 4)]);
+    push_ci(
+        &mut cis,
+        &[
+            ("start-connect", 5),
+            ("finish-connect", 6),
+            ("set-hop-limit", 7),
+            ("hop-limit", 8),
+            ("remote-address", 9),
+            ("drop-tcp", 21),
+        ],
+    );
+    push_ci(&mut cis, &[("create-udp-socket", 10)]);
+    push_ci(
+        &mut cis,
+        &[
+            ("start-bind", 11),
+            ("finish-bind", 12),
+            ("stream", 13),
+            ("send", 14),
+            ("receive", 15),
+            ("sub-in", 16),
+        ],
+    );
+    push_ci(&mut cis, &[("block", 17)]);
+    push_ci(&mut cis, &[("write", 18), ("blocking-read", 19)]);
+    push_ci(&mut cis, &[("exit-with-code", 20)]);
+
+    cis.extend_from_slice(&[0x00, 1, 10]);
+    for &(n, idx) in &[
+        ("mem", 0u8),
+        ("inet", 1),
+        ("dns", 2),
+        ("tcpc", 3),
+        ("tcp", 4),
+        ("udpc", 5),
+        ("udp", 6),
+        ("poll", 7),
+        ("streams", 8),
+        ("exit", 9),
+    ] {
+        push_str_leb(&mut cis, n);
+        cis.extend_from_slice(&[0x12, idx]);
+    }
+    push_sec(&mut comp, 2, &cis);
+
+    let mut ar = vec![1, 0x00, 0x00, 0x01, 10];
+    push_str_leb(&mut ar, "run");
+    push_sec(&mut comp, 6, &ar);
+    push_sec(&mut comp, 8, &[1, 0x00, 0x00, 22, 0, 2]);
+    let mut ex = vec![1, 0x00];
+    push_str_leb(&mut ex, "run");
+    ex.extend_from_slice(&[0x01, 20, 0x00]);
+    push_sec(&mut comp, 11, &ex);
+
+    let plan = decode_component(&comp)
+        .expect("decode wasi:sockets component")
+        .encode_plan()
+        .expect("encode plan");
+
+    // A. With loopback + DNS + UDP NetPolicy -> full TCP/UDP/DNS round-trip succeeds!
+    let mut policy = shoken::NetPolicy::loopback_only();
+    policy.allow_dns = true;
+    policy.allow_udp = true;
+    let (res, _) = run_wasi_domain_with_net(
+        WasiRunCfg {
+            mode: 1,
+            export_name: "",
+            payload: &plan,
+            argv: vec![],
+            env: vec![],
+            cwd: None,
+            preopen_dirs: &[],
+            allow_random: false,
+            fuel_budget: None,
+        },
+        Some(policy),
+    );
+    assert_eq!(res, Ok(0), "wasi:sockets component failed: {res:?}");
+    let _ = tcp_thread.join();
+    let _ = udp_thread.join();
+
+    // B. With default-deny NetPolicy -> fails at step 1 (DNS access-denied).
+    let (denied, _) = run_wasi_domain_with_net(
+        WasiRunCfg {
+            mode: 1,
+            export_name: "",
+            payload: &plan,
+            argv: vec![],
+            env: vec![],
+            cwd: None,
+            preopen_dirs: &[],
+            allow_random: false,
+            fuel_budget: None,
+        },
+        None,
+    );
+    assert_eq!(denied, Ok(1), "expected step 1 DNS denial, got {denied:?}");
+}
+
+#[test]
+fn component_model_wasi_http_outgoing_client_chunked_and_tls_error() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // Local loopback HTTP/1.1 server: accepts one POST request, verifies
+    // request line, header, and body, then replies with 201 Created,
+    // chunked body ("foo" + "bar-baz"), and trailing header `X-Trailer: done`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http server");
+    let port = listener.local_addr().unwrap().port();
+    let srv_thread = std::thread::spawn(move || {
+        // Expect 2 connections: 1 plain HTTP, 1 raw TCP connect attempted before
+        // HTTPS TLS check (Wait: HTTPS fails before TCP or after TCP connect!
+        // Since `execute_http_request` connects TCP then calls `exchange_https`
+        // which immediately returns `TLS-protocol-error` when `svc_handle == 0`,
+        // accept up to 2 connections cleanly.)
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match s.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            && req_buf.len() >= pos + 4 + 11
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            assert!(
+                req_text.starts_with("POST /api/echo?k=1 HTTP/1.1\r\n"),
+                "unexpected request line: {req_text:?}"
+            );
+            assert!(
+                req_text.to_ascii_lowercase().contains("x-client: sho-test"),
+                "missing x-client header: {req_text:?}"
+            );
+            assert!(
+                req_text.ends_with("hello-world"),
+                "missing request body: {req_text:?}"
+            );
+            let resp = concat!(
+                "HTTP/1.1 201 Created\r\n",
+                "X-Server: ok\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                "3\r\nfoo\r\n",
+                "7\r\nbar-baz\r\n",
+                "0\r\n",
+                "X-Trailer: done\r\n",
+                "\r\n",
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+        // Accept second connection from the HTTPS TLS-error check (closes immediately).
+        let _ = listener.accept();
+    });
+
+    let authority = format!("127.0.0.1:{port}");
+    let auth_len = authority.len();
+
+    let mem_shim = wat_bytes(
+        r#"(module
+          (memory (export "memory") 2)
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.add (local.get $p) (i32.and (i32.add (local.get 3) (i32.const 15)) (i32.const -16))))
+            (local.get $p)
+          )
+        )"#,
+    );
+
+    let core = wat_bytes(&format!(
+        r#"
+(module
+  (import "env" "memory" (memory 2))
+  (import "http-types" "[constructor]fields" (func $fields_new (result i32)))
+  (import "http-types" "[method]fields.append" (func $fields_append (param i32 i32 i32 i32 i32 i32)))
+  (import "http-types" "[method]fields.has" (func $fields_has (param i32 i32 i32) (result i32)))
+  (import "http-types" "[constructor]outgoing-request" (func $req_new (param i32) (result i32)))
+  (import "http-types" "[method]outgoing-request.set-method" (func $req_set_method (param i32 i32 i32 i32) (result i32)))
+  (import "http-types" "[method]outgoing-request.set-scheme" (func $req_set_scheme (param i32 i32 i32 i32 i32) (result i32)))
+  (import "http-types" "[method]outgoing-request.set-authority" (func $req_set_auth (param i32 i32 i32 i32) (result i32)))
+  (import "http-types" "[method]outgoing-request.set-path-with-query" (func $req_set_path (param i32 i32 i32 i32) (result i32)))
+  (import "http-types" "[method]outgoing-request.body" (func $req_body (param i32 i32)))
+  (import "http-types" "[method]outgoing-body.write" (func $obody_write (param i32 i32)))
+  (import "http-types" "[static]outgoing-body.finish" (func $obody_finish (param i32 i32 i32 i32)))
+  (import "http-types" "[method]future-incoming-response.subscribe" (func $fresp_sub (param i32) (result i32)))
+  (import "http-types" "[method]future-incoming-response.get" (func $fresp_get (param i32 i32)))
+  (import "http-types" "[method]incoming-response.status" (func $resp_status (param i32) (result i32)))
+  (import "http-types" "[method]incoming-response.headers" (func $resp_headers (param i32) (result i32)))
+  (import "http-types" "[method]incoming-response.consume" (func $resp_consume (param i32 i32)))
+  (import "http-types" "[method]incoming-body.stream" (func $ibody_stream (param i32 i32)))
+  (import "http-types" "[static]incoming-body.finish" (func $ibody_finish (param i32) (result i32)))
+  (import "http-types" "[method]future-trailers.get" (func $ftrailers_get (param i32 i32)))
+  (import "http-out" "handle" (func $http_handle (param i32 i32 i32 i32)))
+  (import "streams" "[method]output-stream.blocking-write-and-flush" (func $out_write (param i32 i32 i32 i32)))
+  (import "streams" "[method]input-stream.blocking-read" (func $in_read (param i32 i64 i32)))
+  (import "poll" "[method]pollable.block" (func $poll_block (param i32)))
+  (import "exit" "exit" (func $exit (param i32)))
+
+  ;; Static strings in memory
+  (data (i32.const 0) "x-client")         ;; 0..8
+  (data (i32.const 16) "sho-test")        ;; 16..24
+  (data (i32.const 32) "host")            ;; 32..36
+  (data (i32.const 48) "/api/echo?k=1")   ;; 48..61
+  (data (i32.const 80) "hello-world")     ;; 80..91
+  (data (i32.const 112) "x-server")       ;; 112..120
+  (data (i32.const 128) "x-trailer")      ;; 128..137
+  (data (i32.const 160) "{authority}")    ;; 160..160+auth_len
+
+  (func $fail (param $code i32) (result i32)
+    (call $exit (local.get $code))
+    (local.get $code)
+  )
+
+  (func (export "run") (result i32)
+    (local $f i32) (local $req i32) (local $ob i32) (local $os i32)
+    (local $fut i32) (local $p i32) (local $resp i32) (local $rh i32)
+    (local $ib i32) (local $is i32) (local $ft i32) (local $tr i32)
+    (local $bptr i32) (local $blen i32)
+
+    ;; 1. Fields CRUD + forbidden header rejection
+    (local.set $f (call $fields_new))
+    (call $fields_append (local.get $f) (i32.const 0) (i32.const 8) (i32.const 16) (i32.const 8) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 1)))))
+    (if (i32.ne (call $fields_has (local.get $f) (i32.const 0) (i32.const 8)) (i32.const 1)) (then (return (call $fail (i32.const 2)))))
+    ;; Forbidden header "host" must return Err(Forbidden = 1)
+    (call $fields_append (local.get $f) (i32.const 32) (i32.const 4) (i32.const 16) (i32.const 8) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (return (call $fail (i32.const 3)))))
+    (if (i32.ne (i32.load8_u (i32.const 513)) (i32.const 1)) (then (return (call $fail (i32.const 4)))))
+
+    ;; 2. Build outgoing-request: POST http://127.0.0.1:<port>/api/echo?k=1
+    (local.set $req (call $req_new (local.get $f)))
+    (if (i32.ne (call $req_set_method (local.get $req) (i32.const 2) (i32.const 0) (i32.const 0)) (i32.const 0)) (then (return (call $fail (i32.const 5)))))
+    (if (i32.ne (call $req_set_scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)) (i32.const 0)) (then (return (call $fail (i32.const 6)))))
+    (if (i32.ne (call $req_set_auth (local.get $req) (i32.const 1) (i32.const 160) (i32.const {auth_len})) (i32.const 0)) (then (return (call $fail (i32.const 7)))))
+    (if (i32.ne (call $req_set_path (local.get $req) (i32.const 1) (i32.const 48) (i32.const 13)) (i32.const 0)) (then (return (call $fail (i32.const 8)))))
+
+    ;; 3. Take body stream and write "hello-world"
+    (call $req_body (local.get $req) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 9)))))
+    (local.set $ob (i32.load (i32.const 516)))
+    (call $obody_write (local.get $ob) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 10)))))
+    (local.set $os (i32.load (i32.const 516)))
+    (call $out_write (local.get $os) (i32.const 80) (i32.const 11) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 11)))))
+
+    ;; 4. Call outgoing-handler.handle BEFORE outgoing-body.finish (lazy execution!)
+    (call $http_handle (local.get $req) (i32.const 0) (i32.const 0) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 12)))))
+    (local.set $fut (i32.load (i32.const 520)))
+
+    ;; 5. Finish outgoing-body
+    (call $obody_finish (local.get $ob) (i32.const 0) (i32.const 0) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 13)))))
+
+    ;; 6. Subscribe, block, get response
+    (local.set $p (call $fresp_sub (local.get $fut)))
+    (call $poll_block (local.get $p))
+    (call $fresp_get (local.get $fut) (i32.const 600))
+    (if (i32.ne (i32.load8_u (i32.const 600)) (i32.const 1)) (then (return (call $fail (i32.const 14)))))
+    (if (i32.ne (i32.load8_u (i32.const 608)) (i32.const 0)) (then (return (call $fail (i32.const 15)))))
+    (if (i32.ne (i32.load8_u (i32.const 616)) (i32.const 0)) (then (return (call $fail (i32.const 16)))))
+    (local.set $resp (i32.load (i32.const 624)))
+
+    ;; 7. Check status == 201 and headers
+    (if (i32.ne (call $resp_status (local.get $resp)) (i32.const 201)) (then (return (call $fail (i32.const 17)))))
+    (local.set $rh (call $resp_headers (local.get $resp)))
+    (if (i32.ne (call $fields_has (local.get $rh) (i32.const 112) (i32.const 8)) (i32.const 1)) (then (return (call $fail (i32.const 18)))))
+    ;; Response headers must be immutable (Err(Immutable = 2))
+    (call $fields_append (local.get $rh) (i32.const 0) (i32.const 8) (i32.const 16) (i32.const 8) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (return (call $fail (i32.const 19)))))
+    (if (i32.ne (i32.load8_u (i32.const 513)) (i32.const 2)) (then (return (call $fail (i32.const 20)))))
+
+    ;; 8. Consume chunked body -> "foobar-baz" (10 bytes, starts with 'f', ends with 'z')
+    (call $resp_consume (local.get $resp) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 21)))))
+    (local.set $ib (i32.load (i32.const 516)))
+    (call $ibody_stream (local.get $ib) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 22)))))
+    (local.set $is (i32.load (i32.const 516)))
+    (call $in_read (local.get $is) (i64.const 64) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 23)))))
+    (local.set $bptr (i32.load (i32.const 516)))
+    (local.set $blen (i32.load (i32.const 520)))
+    (if (i32.ne (local.get $blen) (i32.const 10)) (then (return (call $fail (i32.const 24)))))
+    (if (i32.ne (i32.load8_u (local.get $bptr)) (i32.const 102)) (then (return (call $fail (i32.const 25))))) ;; 'f'
+    (if (i32.ne (i32.load8_u (i32.add (local.get $bptr) (i32.const 9))) (i32.const 122)) (then (return (call $fail (i32.const 26))))) ;; 'z'
+
+    ;; 9. Finish incoming-body -> check trailers contain "x-trailer"
+    (local.set $ft (call $ibody_finish (local.get $ib)))
+    (call $ftrailers_get (local.get $ft) (i32.const 600))
+    (if (i32.ne (i32.load8_u (i32.const 600)) (i32.const 1)) (then (return (call $fail (i32.const 27)))))
+    (if (i32.ne (i32.load8_u (i32.const 608)) (i32.const 0)) (then (return (call $fail (i32.const 28)))))
+    (if (i32.ne (i32.load8_u (i32.const 616)) (i32.const 0)) (then (return (call $fail (i32.const 29)))))
+    (if (i32.ne (i32.load8_u (i32.const 624)) (i32.const 1)) (then (return (call $fail (i32.const 30)))))
+    (local.set $tr (i32.load (i32.const 628)))
+    (if (i32.ne (call $fields_has (local.get $tr) (i32.const 128) (i32.const 9)) (i32.const 1)) (then (return (call $fail (i32.const 31)))))
+
+    ;; 10. HTTPS request when svc_handle == 0 must return explicit TLS-protocol-error (12)
+    (local.set $f (call $fields_new))
+    (local.set $req (call $req_new (local.get $f)))
+    (drop (call $req_set_scheme (local.get $req) (i32.const 1) (i32.const 1) (i32.const 0) (i32.const 0))) ;; Https = 1
+    (drop (call $req_set_auth (local.get $req) (i32.const 1) (i32.const 160) (i32.const {auth_len})))
+    (call $http_handle (local.get $req) (i32.const 0) (i32.const 0) (i32.const 512))
+    (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (call $fail (i32.const 32)))))
+    (local.set $fut (i32.load (i32.const 520)))
+    (call $fresp_get (local.get $fut) (i32.const 600))
+    (if (i32.ne (i32.load8_u (i32.const 616)) (i32.const 1)) (then (return (call $fail (i32.const 33))))) ;; Err(error-code)
+    (if (i32.ne (i32.load8_u (i32.const 624)) (i32.const 12)) (then (return (call $fail (i32.const 34))))) ;; TLS-protocol-error = 12
+
+    (i32.const 0)
+  )
+)
+"#
+    ));
+
+    // Build Component importing wasi:http/types, wasi:http/outgoing-handler, streams, poll, exit.
+    let mut comp = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp, 1, &mem_shim); // core mod 0
+    push_sec(&mut comp, 1, &core); // core mod 1
+    push_sec(&mut comp, 2, &[1, 0x00, 0, 0]); // core inst 0 = mem_shim
+
+    // Alias memory 0 + cabi_realloc (core func 0) from core inst 0.
+    let mut ca = vec![2];
+    ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut ca, "memory");
+    ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut ca, "cabi_realloc");
+    push_sec(&mut comp, 6, &ca);
+
+    // Types: 0=instance{}, 1=result<_, _>, 2=func() -> type 1
+    push_sec(
+        &mut comp,
+        7,
+        &[3, 0x42, 0, 0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01],
+    );
+
+    let mut imps = vec![5];
+    for name in [
+        "wasi:http/types@0.2.0",
+        "wasi:http/outgoing-handler@0.2.0",
+        "wasi:io/streams@0.2.0",
+        "wasi:io/poll@0.2.0",
+        "wasi:cli/exit@0.2.0",
+    ] {
+        imps.push(0x01);
+        push_str_leb(&mut imps, name);
+        imps.extend_from_slice(&[0x05, 0]);
+    }
+    push_sec(&mut comp, 10, &imps);
+
+    // 24 component-func aliases (indices 0..24) -> lowered to core funcs 1..25.
+    let mut aliases = vec![24];
+    for (inst, name) in [
+        (0u8, "[constructor]fields"),
+        (0, "[method]fields.append"),
+        (0, "[method]fields.has"),
+        (0, "[constructor]outgoing-request"),
+        (0, "[method]outgoing-request.set-method"),
+        (0, "[method]outgoing-request.set-scheme"),
+        (0, "[method]outgoing-request.set-authority"),
+        (0, "[method]outgoing-request.set-path-with-query"),
+        (0, "[method]outgoing-request.body"),
+        (0, "[method]outgoing-body.write"),
+        (0, "[static]outgoing-body.finish"),
+        (0, "[method]future-incoming-response.subscribe"),
+        (0, "[method]future-incoming-response.get"),
+        (0, "[method]incoming-response.status"),
+        (0, "[method]incoming-response.headers"),
+        (0, "[method]incoming-response.consume"),
+        (0, "[method]incoming-body.stream"),
+        (0, "[static]incoming-body.finish"),
+        (0, "[method]future-trailers.get"),
+        (1, "handle"),
+        (2, "[method]output-stream.blocking-write-and-flush"),
+        (2, "[method]input-stream.blocking-read"),
+        (3, "[method]pollable.block"),
+        (4, "exit"),
+    ] {
+        aliases.extend_from_slice(&[0x01, 0x00, inst]);
+        push_str_leb(&mut aliases, name);
+    }
+    push_sec(&mut comp, 6, &aliases);
+
+    // Lower all 24 funcs with Memory(0) + Realloc(0) -> core funcs 1..=24.
+    let mut lowers = vec![24];
+    for i in 0u8..24 {
+        lowers.extend_from_slice(&[0x01, 0x00, i, 2, 0x03, 0, 0x04, 0]);
+    }
+    push_sec(&mut comp, 8, &lowers);
+
+    // Core instances: 1..5 (one per WASI interface) + 6 (instantiating core module 1).
+    let mut cis = vec![6];
+    let groups: &[(&str, &[(u8, &str)])] = &[
+        (
+            "http-types",
+            &[
+                (1, "[constructor]fields"),
+                (2, "[method]fields.append"),
+                (3, "[method]fields.has"),
+                (4, "[constructor]outgoing-request"),
+                (5, "[method]outgoing-request.set-method"),
+                (6, "[method]outgoing-request.set-scheme"),
+                (7, "[method]outgoing-request.set-authority"),
+                (8, "[method]outgoing-request.set-path-with-query"),
+                (9, "[method]outgoing-request.body"),
+                (10, "[method]outgoing-body.write"),
+                (11, "[static]outgoing-body.finish"),
+                (12, "[method]future-incoming-response.subscribe"),
+                (13, "[method]future-incoming-response.get"),
+                (14, "[method]incoming-response.status"),
+                (15, "[method]incoming-response.headers"),
+                (16, "[method]incoming-response.consume"),
+                (17, "[method]incoming-body.stream"),
+                (18, "[static]incoming-body.finish"),
+                (19, "[method]future-trailers.get"),
+            ],
+        ),
+        ("http-out", &[(20, "handle")]),
+        (
+            "streams",
+            &[
+                (21, "[method]output-stream.blocking-write-and-flush"),
+                (22, "[method]input-stream.blocking-read"),
+            ],
+        ),
+        ("poll", &[(23, "[method]pollable.block")]),
+        ("exit", &[(24, "exit")]),
+    ];
+    for &(_, entries) in groups {
+        cis.push(0x01);
+        cis.push(entries.len() as u8);
+        for &(fidx, name) in entries {
+            push_str_leb(&mut cis, name);
+            cis.extend_from_slice(&[0x00, fidx]);
+        }
+    }
+    // Core instance 6 = instantiate core module 1
+    cis.extend_from_slice(&[0x00, 1, 6]);
+    push_str_leb(&mut cis, "env");
+    cis.extend_from_slice(&[0x12, 0]);
+    for (idx, &(mod_name, _)) in groups.iter().enumerate() {
+        push_str_leb(&mut cis, mod_name);
+        cis.extend_from_slice(&[0x12, (idx + 1) as u8]);
+    }
+    push_sec(&mut comp, 2, &cis);
+
+    // Alias "run" from core instance 6 -> core func 25, lift -> comp func 24, export "run".
+    let mut ar = vec![1, 0x00, 0x00, 0x01, 6];
+    push_str_leb(&mut ar, "run");
+    push_sec(&mut comp, 6, &ar);
+    push_sec(&mut comp, 8, &[1, 0x00, 0x00, 25, 0, 2]);
+    let mut ex = vec![1, 0x00];
+    push_str_leb(&mut ex, "run");
+    ex.extend_from_slice(&[0x01, 24, 0x00]);
+    push_sec(&mut comp, 11, &ex);
+
+    let plan = decode_component(&comp)
+        .expect("decode wasi:http client component")
+        .encode_plan()
+        .expect("encode plan");
+
+    let policy = shoken::NetPolicy::loopback_only();
+    let (res, _) = run_wasi_domain_with_net(
+        WasiRunCfg {
+            mode: 1,
+            export_name: "",
+            payload: &plan,
+            argv: vec![],
+            env: vec![],
+            cwd: None,
+            preopen_dirs: &[],
+            allow_random: false,
+            fuel_budget: None,
+        },
+        Some(policy),
+    );
+    assert_eq!(res, Ok(0), "wasi:http client component failed: {res:?}");
+    let _ = srv_thread.join();
+}
+
+/// Build a reusable `wasi:http/incoming-handler@0.2.0` component whose persistent
+/// instance increments a request counter across calls and replies with
+/// `HTTP 200`, header `x-count: <n>`, and body `ok:<n>:<body_len>`.
+fn build_wasi_http_server_component() -> Vec<u8> {
+    let mem_shim = wat_bytes(
+        r#"(module
+          (memory (export "memory") 2)
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.add (local.get $p) (i32.and (i32.add (local.get 3) (i32.const 15)) (i32.const -16))))
+            (local.get $p)
+          )
+        )"#,
+    );
+
+    let core = wat_bytes(
+        r#"
+(module
+  (import "env" "memory" (memory 2))
+  (import "http-types" "[method]incoming-request.consume" (func $req_consume (param i32 i32)))
+  (import "http-types" "[method]incoming-body.stream" (func $ibody_stream (param i32 i32)))
+  (import "http-types" "[constructor]fields" (func $fields_new (result i32)))
+  (import "http-types" "[method]fields.append" (func $fields_append (param i32 i32 i32 i32 i32 i32)))
+  (import "http-types" "[constructor]outgoing-response" (func $resp_new (param i32) (result i32)))
+  (import "http-types" "[method]outgoing-response.set-status-code" (func $resp_set_status (param i32 i32) (result i32)))
+  (import "http-types" "[method]outgoing-response.body" (func $resp_body (param i32 i32)))
+  (import "http-types" "[method]outgoing-body.write" (func $obody_write (param i32 i32)))
+  (import "http-types" "[static]outgoing-body.finish" (func $obody_finish (param i32 i32 i32 i32)))
+  (import "http-types" "[static]response-outparam.set" (func $outparam_set (param i32 i32 i32)))
+  (import "streams" "[method]input-stream.blocking-read" (func $in_read (param i32 i64 i32)))
+  (import "streams" "[method]output-stream.blocking-write-and-flush" (func $out_write (param i32 i32 i32 i32)))
+
+  (global $count (mut i32) (i32.const 0))
+
+  (data (i32.const 0) "x-count")    ;; 0..7
+  (data (i32.const 16) "ok:0:0")    ;; 16..22 (mutated in-place per request)
+
+  (func (export "handle") (param $req i32) (param $outparam i32)
+    (local $n i32) (local $ib i32) (local $is i32) (local $blen i32)
+    (local $f i32) (local $resp i32) (local $ob i32) (local $os i32)
+
+    (local.set $n (i32.add (global.get $count) (i32.const 1)))
+    (global.set $count (local.get $n))
+
+    ;; Consume incoming request body and measure byte length
+    (call $req_consume (local.get $req) (i32.const 512))
+    (local.set $ib (i32.load (i32.const 516)))
+    (call $ibody_stream (local.get $ib) (i32.const 512))
+    (local.set $is (i32.load (i32.const 516)))
+    (call $in_read (local.get $is) (i64.const 64) (i32.const 512))
+    (if (i32.eq (i32.load8_u (i32.const 512)) (i32.const 0))
+      (then (local.set $blen (i32.load (i32.const 520))))
+      (else (local.set $blen (i32.const 0)))
+    )
+
+    ;; Patch ASCII digits into "ok:<n>:<blen>" at 16..22 and header digit at 32
+    (i32.store8 (i32.const 19) (i32.add (i32.const 48) (local.get $n)))
+    (i32.store8 (i32.const 21) (i32.add (i32.const 48) (local.get $blen)))
+    (i32.store8 (i32.const 32) (i32.add (i32.const 48) (local.get $n)))
+
+    ;; Build outgoing-response with header x-count: <n>
+    (local.set $f (call $fields_new))
+    (call $fields_append (local.get $f) (i32.const 0) (i32.const 7) (i32.const 32) (i32.const 1) (i32.const 512))
+    (local.set $resp (call $resp_new (local.get $f)))
+    (drop (call $resp_set_status (local.get $resp) (i32.const 200)))
+    (call $resp_body (local.get $resp) (i32.const 512))
+    (local.set $ob (i32.load (i32.const 516)))
+    (call $obody_write (local.get $ob) (i32.const 512))
+    (local.set $os (i32.load (i32.const 516)))
+    (call $out_write (local.get $os) (i32.const 16) (i32.const 6) (i32.const 512))
+    (call $obody_finish (local.get $ob) (i32.const 0) (i32.const 0) (i32.const 512))
+
+    ;; Deliver response via response-outparam.set(outparam, Ok(resp))
+    (call $outparam_set (local.get $outparam) (i32.const 0) (local.get $resp))
+  )
+)
+"#,
+    );
+
+    let mut comp = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp, 1, &mem_shim); // core mod 0
+    push_sec(&mut comp, 1, &core); // core mod 1
+    push_sec(&mut comp, 2, &[1, 0x00, 0, 0]); // core inst 0 = mem_shim
+
+    // Alias memory 0 + cabi_realloc (core func 0) from core inst 0.
+    let mut ca = vec![2];
+    ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut ca, "memory");
+    ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut ca, "cabi_realloc");
+    push_sec(&mut comp, 6, &ca);
+
+    // Types: 0 = instance{}, 1 = func (param "req" u32) (param "out" u32)
+    let mut types = vec![2, 0x42, 0, 0x40, 2];
+    push_str_leb(&mut types, "req");
+    types.push(0x79); // u32
+    push_str_leb(&mut types, "out");
+    types.push(0x79); // u32
+    types.extend_from_slice(&[0x01, 0x00]); // empty results
+    push_sec(&mut comp, 7, &types);
+
+    // Import wasi:http/types@0.2.0 (inst 0) and wasi:io/streams@0.2.0 (inst 1).
+    let mut imps = vec![2];
+    for name in ["wasi:http/types@0.2.0", "wasi:io/streams@0.2.0"] {
+        imps.push(0x01);
+        push_str_leb(&mut imps, name);
+        imps.extend_from_slice(&[0x05, 0]);
+    }
+    push_sec(&mut comp, 10, &imps);
+
+    // 12 component-func aliases (0..12) -> lowered to core funcs 1..=12.
+    let mut aliases = vec![12];
+    for (inst, name) in [
+        (0u8, "[method]incoming-request.consume"),
+        (0, "[method]incoming-body.stream"),
+        (0, "[constructor]fields"),
+        (0, "[method]fields.append"),
+        (0, "[constructor]outgoing-response"),
+        (0, "[method]outgoing-response.set-status-code"),
+        (0, "[method]outgoing-response.body"),
+        (0, "[method]outgoing-body.write"),
+        (0, "[static]outgoing-body.finish"),
+        (0, "[static]response-outparam.set"),
+        (1, "[method]input-stream.blocking-read"),
+        (1, "[method]output-stream.blocking-write-and-flush"),
+    ] {
+        aliases.extend_from_slice(&[0x01, 0x00, inst]);
+        push_str_leb(&mut aliases, name);
+    }
+    push_sec(&mut comp, 6, &aliases);
+
+    let mut lowers = vec![12];
+    for i in 0u8..12 {
+        lowers.extend_from_slice(&[0x01, 0x00, i, 2, 0x03, 0, 0x04, 0]);
+    }
+    push_sec(&mut comp, 8, &lowers);
+
+    // Core instances: 1 = http-types, 2 = streams, 3 = core module 1.
+    let mut cis = vec![3];
+    cis.push(0x01);
+    cis.push(10);
+    for (fidx, name) in [
+        (1u8, "[method]incoming-request.consume"),
+        (2, "[method]incoming-body.stream"),
+        (3, "[constructor]fields"),
+        (4, "[method]fields.append"),
+        (5, "[constructor]outgoing-response"),
+        (6, "[method]outgoing-response.set-status-code"),
+        (7, "[method]outgoing-response.body"),
+        (8, "[method]outgoing-body.write"),
+        (9, "[static]outgoing-body.finish"),
+        (10, "[static]response-outparam.set"),
+    ] {
+        push_str_leb(&mut cis, name);
+        cis.extend_from_slice(&[0x00, fidx]);
+    }
+    cis.push(0x01);
+    cis.push(2);
+    for (fidx, name) in [
+        (11u8, "[method]input-stream.blocking-read"),
+        (12, "[method]output-stream.blocking-write-and-flush"),
+    ] {
+        push_str_leb(&mut cis, name);
+        cis.extend_from_slice(&[0x00, fidx]);
+    }
+    cis.extend_from_slice(&[0x00, 1, 3]);
+    push_str_leb(&mut cis, "env");
+    cis.extend_from_slice(&[0x12, 0]);
+    push_str_leb(&mut cis, "http-types");
+    cis.extend_from_slice(&[0x12, 1]);
+    push_str_leb(&mut cis, "streams");
+    cis.extend_from_slice(&[0x12, 2]);
+    push_sec(&mut comp, 2, &cis);
+
+    // Alias "handle" from core instance 3 -> core func 13, lift -> comp func 12 (type 1).
+    let mut ah = vec![1, 0x00, 0x00, 0x01, 3];
+    push_str_leb(&mut ah, "handle");
+    push_sec(&mut comp, 6, &ah);
+    push_sec(&mut comp, 8, &[1, 0x00, 0x00, 13, 0, 1]);
+
+    // Component instance 2 = FromExports([("handle", Func(12))]).
+    let mut comp_insts = vec![1, 0x01, 1, 0x00];
+    push_str_leb(&mut comp_insts, "handle");
+    comp_insts.extend_from_slice(&[0x01, 12]);
+    push_sec(&mut comp, 5, &comp_insts);
+
+    // Export component instance 2 as "wasi:http/incoming-handler@0.2.0".
+    let mut ex = vec![1, 0x01];
+    push_str_leb(&mut ex, "wasi:http/incoming-handler@0.2.0");
+    ex.extend_from_slice(&[0x05, 2, 0x00]);
+    push_sec(&mut comp, 11, &ex);
+    comp
+}
+
+#[test]
+fn component_model_wasi_http_incoming_handler_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let comp = build_wasi_http_server_component();
+    let plan = decode_component(&comp)
+        .expect("decode wasi:http incoming-handler component")
+        .encode_plan()
+        .expect("encode plan");
+
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    caps.set_net_policy(shoken::NetPolicy::loopback_only());
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    // Boot in BOOT_MODE_COMPONENT_SERVE (2), bind 127.0.0.1:0, max_requests = 3.
+    let mut boot = encode_wasi_boot(2, "127.0.0.1:0", &[], &plan);
+    boot.extend_from_slice(&0u32.to_le_bytes()); // svc_handle = 0
+    boot.push(0u8); // reuse_port = false
+    boot.extend_from_slice(&3u32.to_le_bytes()); // max_requests = 3
+    in_tx.send_blocking(boot).unwrap();
+
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    // Wait for ready message `[2, port_le2]`.
+    let ready = out_rx.recv_blocking().expect("ready message from server");
+    assert!(
+        ready.len() >= 3 && ready[0] == 2,
+        "expected server ready reply, got: {:?}",
+        String::from_utf8_lossy(&ready)
+    );
+    let port = u16::from_le_bytes([ready[1], ready[2]]);
+    assert!(port > 0, "ephemeral bound port must be > 0");
+
+    // Request 1: GET /hello (empty body -> "ok:1:0", x-count: 1)
+    {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect req 1");
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        c.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "req1: {resp:?}");
+        assert!(resp.contains("x-count: 1\r\n"), "req1: {resp:?}");
+        assert!(resp.ends_with("\r\n\r\nok:1:0"), "req1: {resp:?}");
+    }
+
+    // Request 2: POST /data with 5-byte body -> persistent instance counter == 2 ("ok:2:5")
+    {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect req 2");
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        c.write_all(
+            b"POST /data HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabcde",
+        )
+        .unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "req2: {resp:?}");
+        assert!(resp.contains("x-count: 2\r\n"), "req2: {resp:?}");
+        assert!(resp.ends_with("\r\n\r\nok:2:5"), "req2: {resp:?}");
+    }
+
+    // Request 3: Expect: 100-continue receives interim 100 Continue before sending upload body.
+    {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect req 3");
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        c.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut interim = [0u8; 25];
+        c.read_exact(&mut interim).expect("read 100 Continue");
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        c.write_all(b"wxyz").unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "req3: {resp:?}");
+        assert!(resp.contains("x-count: 3\r\n"), "req3: {resp:?}");
+        assert!(resp.ends_with("\r\n\r\nok:3:4"), "req3: {resp:?}");
+    }
+
+    // Server should exit cleanly with status 0 after max_requests = 3.
+    let done = out_rx.recv_blocking().expect("done reply");
+    let outcome = dom.join();
+    drop(in_tx);
+    assert!(outcome.result.is_ok(), "server domain trapped: {outcome:?}");
+    assert_eq!(done[0], 0, "server returned error: {done:?}");
+    assert_eq!(i32::from_le_bytes(done[1..5].try_into().unwrap()), 0);
 }

@@ -15,11 +15,11 @@ Formalize the multi-product catalog, native OS backends, and standards adapters:
   versioned `shomado` `.wasm` module catalog with `interfaces/` schemas, and
   `shojs` distribution builds while keeping `shoken::aot` build-time embedding
   seamless.
-- **Full WASI 0.2/0.3 interfaces and WIT tooling:** Extend `wasm/wasi` and
-  `shoken::component` beyond WASI 0.1 and the `wasi:cli`/`wasi:io`/
-  `wasi:clocks`/`wasi:random` Component Model runtime with `wasi:filesystem`,
-  `wasi:sockets`, `wasi:http`, nested component instantiation, async WASI 0.3
-  streams/futures, and a pure-Rust WIT text parser.
+- **WASI 0.3 async streams and futures:** Extend `wasm/wasi` and
+  `shoken::component` with Component Model async ABI (`streams`, `futures`,
+  async lifting/lowering, and subtask concurrency) on top of the implemented
+  WASI 0.1, full WASI 0.2 (`cli`, `io`, `clocks`, `random`, `filesystem`,
+  `sockets`, `http`), `SHCP` v2 nested component, and `shoken::wit` stack.
 
 ## 2. Two-tier OS-process isolation and hardening
 

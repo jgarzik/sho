@@ -23,17 +23,52 @@ pub const OP_FS_MKDIR: u16 = 19;
 pub const OP_FS_RENAME: u16 = 20;
 pub const OP_FS_UNLINK: u16 = 21;
 pub const OP_FS_FSYNC: u16 = 22;
+pub const OP_NET_SOCKET: u16 = 23;
+pub const OP_NET_BIND: u16 = 24;
+pub const OP_NET_LISTEN: u16 = 25;
 pub const OP_NET_ACCEPT: u16 = 26;
+pub const OP_NET_CONNECT: u16 = 27;
 pub const OP_NET_SEND: u16 = 28;
 pub const OP_NET_RECV: u16 = 29;
 pub const OP_NET_SHUTDOWN: u16 = 30;
+pub const OP_NET_SOCKOPT: u16 = 31;
+pub const OP_DNS_RESOLVE: u16 = 32;
 pub const OP_PROC_INFO: u16 = 33;
+pub const OP_IPC_CALL: u16 = 37;
 pub const OP_IO_POLL: u16 = 38;
 pub const OP_FS_TRUNCATE: u16 = 39;
 pub const OP_FS_UTIMENS: u16 = 40;
 pub const OP_FS_LINK: u16 = 41;
 pub const OP_FS_SYMLINK: u16 = 42;
 pub const OP_FS_READLINK: u16 = 43;
+
+pub const IPC_CALL_DRAIN_REPLY: u16 = 1 << 0;
+
+pub const NET_AF_INET: u16 = 1;
+pub const NET_AF_INET6: u16 = 2;
+pub const NET_SOCK_STREAM: u16 = 1 << 8;
+pub const NET_SOCK_DGRAM: u16 = 2 << 8;
+pub const NET_MSG_ADDR: u16 = 1 << 0;
+pub const NET_SEND_NONBLOCK: u16 = 1 << 1;
+pub const NET_RECV_NONBLOCK: u16 = 1 << 1;
+pub const NET_SOCKOPT_SET: u16 = 1;
+pub const NET_SOCKOPT_GET: u16 = 2;
+pub const NET_SOCKOPT_LOCAL_ADDR: u16 = 3;
+pub const NET_SOCKOPT_PEER_ADDR: u16 = 4;
+pub const NET_OPT_REUSEADDR: u64 = 1;
+pub const NET_OPT_NODELAY: u64 = 2;
+pub const NET_OPT_KEEPALIVE: u64 = 3;
+pub const NET_OPT_REUSEPORT: u64 = 4;
+pub const NET_OPT_RCVBUF: u64 = 5;
+pub const NET_OPT_SNDBUF: u64 = 6;
+pub const NET_OPT_IPV6_V6ONLY: u64 = 7;
+pub const NET_OPT_BROADCAST: u64 = 8;
+pub const NET_OPT_IP_TTL: u64 = 9;
+pub const NET_OPT_IPV6_UNICAST_HOPS: u64 = 10;
+pub const NET_OPT_TCP_KEEPIDLE: u64 = 11;
+pub const NET_OPT_TCP_KEEPINTVL: u64 = 12;
+pub const NET_OPT_TCP_KEEPCNT: u64 = 13;
+pub const NET_OPT_SO_ERROR: u64 = 14;
 
 pub const MODULE_COMPILE_OPTIMIZE: u16 = 1 << 0;
 
@@ -52,6 +87,7 @@ pub const FS_OPEN_DIRECTORY: u16 = 1 << 6;
 pub const FS_OPEN_NOFOLLOW: u16 = 1 << 7;
 
 pub const FS_STAT_NOFOLLOW: u16 = 1 << 0;
+pub const FS_WRITE_APPEND: u16 = 1 << 0;
 pub const FS_UNLINK_DIR: u16 = 1 << 0;
 pub const FS_FSYNC_DATA: u16 = 1 << 0;
 pub const FS_LINK_FOLLOW: u16 = 1 << 0;
@@ -195,6 +231,60 @@ pub fn ipc_send(handle: u32, data: &[u8]) -> i32 {
     .status
 }
 
+/// Synchronous inline `OP_IPC_CALL` against a host [`ServiceHandler`] capability.
+pub fn ipc_call(handle: u32, req: &[u8]) -> Result<Vec<u8>, i32> {
+    let mut reply = vec![0u8; 64 * 1024];
+    let resp_arg = u64::from(reply.as_mut_ptr() as u32) | (u64::from(reply.len() as u32) << 32);
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_IPC_CALL,
+        flags: 0,
+        handle,
+        ptr: req.as_ptr() as u32,
+        len: req.len() as u32,
+        arg: resp_arg,
+        user_data: 0,
+    });
+    if cqe.status == RING_EBUFFER_TOO_SMALL {
+        let needed = cqe.aux as usize;
+        if needed == 0 || needed > 16 * 1024 * 1024 {
+            // Explicitly discard any stashed overflow reply so the service
+            // endpoint is never left wedged on future calls.
+            let _ = ring_submit_one(GuestSqe {
+                opcode: OP_IPC_CALL,
+                flags: IPC_CALL_DRAIN_REPLY,
+                handle,
+                ptr: 0,
+                len: 0,
+                arg: 0,
+                user_data: 0,
+            });
+            return Err(RING_ELIMIT);
+        }
+        reply.resize(needed, 0);
+        let drain_arg =
+            u64::from(reply.as_mut_ptr() as u32) | (u64::from(reply.len() as u32) << 32);
+        let drain = ring_submit_one(GuestSqe {
+            opcode: OP_IPC_CALL,
+            flags: IPC_CALL_DRAIN_REPLY,
+            handle,
+            ptr: 0,
+            len: 0,
+            arg: drain_arg,
+            user_data: 0,
+        });
+        if drain.status < 0 {
+            return Err(drain.status);
+        }
+        reply.truncate(drain.status as usize);
+        return Ok(reply);
+    }
+    if cqe.status < 0 {
+        return Err(cqe.status);
+    }
+    reply.truncate(cqe.status as usize);
+    Ok(reply)
+}
+
 pub fn clock_read_u64(flag: u16) -> Result<u64, GuestCqe> {
     let mut out = [0u8; 8];
     let cqe = ring_submit_one(GuestSqe {
@@ -289,20 +379,6 @@ pub fn guest_mem_write(mem_id: u32, offset: u32, src: &[u8]) -> bool {
     cqe.status == RING_OK
 }
 
-pub fn guest_mem_size_bytes(mem_id: u32) -> Option<usize> {
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_WASM_CTL,
-        flags: WASM_CTL_MEM_SIZE,
-        handle: mem_id,
-        ..GuestSqe::default()
-    });
-    if cqe.status == RING_OK {
-        Some((cqe.aux as usize).saturating_mul(65_536))
-    } else {
-        None
-    }
-}
-
 pub fn module_compile(wasm: &[u8], optimize: bool) -> Result<u32, i32> {
     let cqe = ring_submit_one(GuestSqe {
         opcode: OP_MODULE_COMPILE,
@@ -386,24 +462,6 @@ impl CoreVal {
             Self::I32(v) => i64::from(v as u32),
             Self::F32(v) => i64::from(v.to_bits()),
             Self::F64(v) => v.to_bits() as i64,
-        }
-    }
-
-    pub fn as_f32(self) -> f32 {
-        match self {
-            Self::F32(v) => v,
-            Self::I32(v) => f32::from_bits(v as u32),
-            Self::I64(v) => f32::from_bits(v as u32),
-            Self::F64(v) => v as f32,
-        }
-    }
-
-    pub fn as_f64(self) -> f64 {
-        match self {
-            Self::F64(v) => v,
-            Self::I64(v) => f64::from_bits(v as u64),
-            Self::I32(v) => f64::from(v),
-            Self::F32(v) => f64::from(v),
         }
     }
 

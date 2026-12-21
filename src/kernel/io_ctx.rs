@@ -37,6 +37,9 @@ pub(super) enum PendingGuestSqe {
         /// True for `Send` / `SendMsg` ops so synchronous non-blocking sends
         /// never overtake an in-flight `io_uring` send on the same socket.
         is_net_send: bool,
+        /// True for `Recv` / `RecvMsg` ops so synchronous non-blocking recvs
+        /// never overtake an in-flight `io_uring` recv on the same socket.
+        is_net_recv: bool,
     },
     BlockingIo {
         user_data: u64,
@@ -121,6 +124,7 @@ pub(super) struct DomainRingState {
     pub(super) inflight_io_bytes: Arc<AtomicUsize>,
     pub(super) blocking_in_flight: Arc<AtomicUsize>,
     pub(super) inflight_net_sends: usize,
+    pub(super) inflight_net_recvs: usize,
 }
 
 impl DomainRingState {
@@ -139,20 +143,39 @@ impl DomainRingState {
             })
     }
 
+    #[inline]
+    pub(super) fn has_pending_net_recv(&self, handle: CapHandle) -> bool {
+        self.inflight_net_recvs > 0
+            && self.pending.iter().any(|op| {
+                matches!(
+                    op,
+                    PendingGuestSqe::AsyncIo {
+                        target_handle: Some(h),
+                        is_net_recv: true,
+                        ..
+                    } if *h == handle
+                )
+            })
+    }
+
     pub(super) fn remove_pending_io(&mut self, io_id: u64) -> bool {
         if let Some(pos) = self
             .pending
             .iter()
             .position(|p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id))
         {
-            if matches!(
-                self.pending.swap_remove(pos),
-                PendingGuestSqe::AsyncIo {
-                    is_net_send: true,
-                    ..
+            if let PendingGuestSqe::AsyncIo {
+                is_net_send,
+                is_net_recv,
+                ..
+            } = self.pending.swap_remove(pos)
+            {
+                if is_net_send {
+                    self.inflight_net_sends = self.inflight_net_sends.saturating_sub(1);
                 }
-            ) {
-                self.inflight_net_sends = self.inflight_net_sends.saturating_sub(1);
+                if is_net_recv {
+                    self.inflight_net_recvs = self.inflight_net_recvs.saturating_sub(1);
+                }
             }
             true
         } else {
@@ -240,6 +263,7 @@ impl DomainRingState {
             }
         }
         self.inflight_net_sends = 0;
+        self.inflight_net_recvs = 0;
         self.ready_cqes.clear();
         self.completed_io.clear();
     }
@@ -354,10 +378,19 @@ pub(super) enum IoOpResources {
 }
 
 impl IoOpResources {
+    /// Returns `true` when cancelling this operation must keep its `rs.pending`
+    /// slot alive and defer `RING_ECANCELED` until the kernel `io_uring` CQE is
+    /// reaped (preventing guest DMA buffer reuse and preserving `inflight_net_*`
+    /// ordering while async socket ops are still live in the kernel).
     pub(super) const fn uses_guest_dma(&self) -> bool {
         matches!(
             self,
-            Self::Read { .. } | Self::Write { .. } | Self::Recv { .. } | Self::Send { .. }
+            Self::Read { .. }
+                | Self::Write { .. }
+                | Self::Recv { .. }
+                | Self::Send { .. }
+                | Self::RecvMsg { .. }
+                | Self::SendMsg { .. }
         )
     }
 }
@@ -1125,6 +1158,10 @@ where
             resources,
             IoOpResources::Send { .. } | IoOpResources::SendMsg { .. }
         );
+        let is_net_recv = matches!(
+            resources,
+            IoOpResources::Recv { .. } | IoOpResources::RecvMsg { .. }
+        );
         let entry = InFlightIo {
             domain_slot: Arc::downgrade(&ctx.slot),
             ring_state: Arc::clone(ring_state),
@@ -1157,6 +1194,9 @@ where
         if is_net_send {
             rs.inflight_net_sends += 1;
         }
+        if is_net_recv {
+            rs.inflight_net_recvs += 1;
+        }
         rs.pending.push(PendingGuestSqe::AsyncIo {
             user_data,
             io_id,
@@ -1165,6 +1205,7 @@ where
             cancelled,
             uses_guest_dma,
             is_net_send,
+            is_net_recv,
         });
         Ok(())
     })

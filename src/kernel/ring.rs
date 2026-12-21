@@ -95,6 +95,7 @@ fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
             && (WASM_CTL_MEM_NEW..=WASM_CTL_OPTIMIZE_MODULE_ASYNC).contains(&sqe.flags))
         || (sqe.opcode == OP_CLOCK_NOW && sqe.flags <= CLOCK_MONOTONIC_RES)
         || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
+        || (sqe.opcode == OP_FS_WRITE && (sqe.flags & !FS_WRITE_APPEND) == 0)
         || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
         || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
         || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0)
@@ -105,7 +106,7 @@ fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
         || (sqe.opcode == OP_NET_ACCEPT && (sqe.flags & !NET_ACCEPT_MULTISHOT) == 0)
         || (sqe.opcode == OP_NET_SEND
             && (sqe.flags == NET_MSG_ADDR || sqe.flags == NET_SEND_NONBLOCK))
-        || (sqe.opcode == OP_NET_RECV && (sqe.flags & !NET_MSG_ADDR) == 0)
+        || (sqe.opcode == OP_NET_RECV && (sqe.flags & !(NET_MSG_ADDR | NET_RECV_NONBLOCK)) == 0)
         || (sqe.opcode == OP_NET_SHUTDOWN && sqe.flags <= NET_SHUT_RDWR)
         || (sqe.opcode == OP_NET_SOCKOPT
             && (NET_SOCKOPT_SET..=NET_SOCKOPT_PEER_ADDR).contains(&sqe.flags))
@@ -337,10 +338,14 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
                         owner_worker,
                         cancelled,
                         is_net_send,
+                        is_net_recv,
                         ..
                     } => {
                         if is_net_send {
                             rs.inflight_net_sends = rs.inflight_net_sends.saturating_sub(1);
+                        }
+                        if is_net_recv {
+                            rs.inflight_net_recvs = rs.inflight_net_recvs.saturating_sub(1);
                         }
                         cancelled.store(true, Ordering::SeqCst);
                         cancel_io = Some((owner_worker, io_id));
@@ -749,7 +754,7 @@ fn dispatch_guest_sqe(
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),
         },
-        OP_NET_RECV => match handle_guest_net_recv(caller, caps, ring_state, sqe) {
+        OP_NET_RECV => match handle_guest_net_recv(caller, caps, ring_state, sqe)? {
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),
         },

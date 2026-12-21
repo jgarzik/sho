@@ -35,6 +35,7 @@ pub(super) fn handle_guest_io_close(
                     cancelled,
                     uses_guest_dma,
                     is_net_send,
+                    is_net_recv,
                 } if h == handle => {
                     let already = cancelled.swap(true, Ordering::SeqCst);
                     if !already {
@@ -49,10 +50,14 @@ pub(super) fn handle_guest_io_close(
                             cancelled,
                             uses_guest_dma,
                             is_net_send,
+                            is_net_recv,
                         });
                     } else {
                         if is_net_send {
                             rs.inflight_net_sends = rs.inflight_net_sends.saturating_sub(1);
+                        }
+                        if is_net_recv {
+                            rs.inflight_net_recvs = rs.inflight_net_recvs.saturating_sub(1);
                         }
                         if !already {
                             rs.ready_cqes
@@ -470,6 +475,13 @@ pub(super) fn handle_guest_fs_write(
     sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     let handle = CapHandle::from_raw(sqe.handle);
+    if (sqe.flags & !FS_WRITE_APPEND) != 0 {
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
+    }
+    let append = (sqe.flags & FS_WRITE_APPEND) != 0;
+    if append && sqe.arg != u64::MAX {
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
+    }
     let (fd, is_regular_file) = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_WRITE)
     {
         Ok(v) => v,
@@ -513,7 +525,13 @@ pub(super) fn handle_guest_fs_write(
         let n = loop {
             // SAFETY: `mem_pin` pins `[guest_ptr, guest_ptr + len)` in committed guest memory.
             let rc = unsafe {
-                if offset == u64::MAX {
+                if append {
+                    let iov = libc::iovec {
+                        iov_base: guest_ptr.cast::<libc::c_void>(),
+                        iov_len: len,
+                    };
+                    libc::pwritev2(raw_fd, &iov, 1, -1, libc::RWF_APPEND)
+                } else if offset == u64::MAX {
                     libc::write(raw_fd, guest_ptr.cast::<libc::c_void>(), len)
                 } else {
                     libc::pwrite(
@@ -551,6 +569,11 @@ pub(super) fn handle_guest_fs_write(
         _fd: fd,
         _mem: mem_pin,
     };
+    let rw_flags = if append && is_regular_file {
+        libc::RWF_APPEND as u32
+    } else {
+        0
+    };
     match submit_worker_io(
         ring_state,
         caps,
@@ -561,7 +584,16 @@ pub(super) fn handle_guest_fs_write(
         |ring, _res, io_id| {
             // SAFETY: `_mem` (`Arc<MmapRegion>`) and `_fd` remain pinned in
             // `in_flight` until CQE, and `[guest_ptr, guest_ptr + len)` is committed.
-            unsafe { ring.push_write(raw_fd, guest_ptr.cast_const(), len as u32, offset, io_id) }
+            unsafe {
+                ring.push_write(
+                    raw_fd,
+                    guest_ptr.cast_const(),
+                    len as u32,
+                    offset,
+                    rw_flags,
+                    io_id,
+                )
+            }
         },
     ) {
         Ok(()) => Ok(None),
