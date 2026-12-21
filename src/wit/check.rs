@@ -190,15 +190,16 @@ fn extern_name_matches(comp_name: &str, world_key: &str, ext: &WorldExtern) -> b
         }
         // When both specify `@version`, require exact version match.
         // When the WIT interface is unversioned (no `@`), match `ns:pkg/iface`
-        // regardless of whether the component omits the version.
+        // regardless of whether the component carries `@version`.
+        // When the component omits `@version`, also match a versioned WIT world
+        // if the base name matches.
         if let Some(unv) = unversioned_name {
+            let comp_base = comp_name.split('@').next().unwrap_or(comp_name);
             let comp_has_ver = comp_name.contains('@');
             let wit_has_ver = wire_name.contains('@');
-            if !wit_has_ver && !comp_has_ver && comp_name == unv {
+            if !wit_has_ver && comp_base == unv {
                 return true;
             }
-            // Also accept unversioned component import matching a versioned WIT world
-            // only if the base name matches and component did not specify a conflicting version.
             if !comp_has_ver && comp_name == unv {
                 return true;
             }

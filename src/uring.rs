@@ -591,7 +591,8 @@ impl IoUring {
         })
     }
 
-    /// Enqueues an `IORING_OP_WRITE` from `buf[..len]` at `offset` (`u64::MAX` = current fd offset).
+    /// Enqueues an `IORING_OP_WRITE` from `buf[..len]` at `offset` (`u64::MAX` = current fd offset)
+    /// with Linux `rw_flags` (e.g. `libc::RWF_APPEND`).
     ///
     /// # Safety
     /// `buf` must remain valid readable memory for `len` bytes and `fd` must stay open
@@ -602,6 +603,7 @@ impl IoUring {
         buf: *const u8,
         len: u32,
         offset: u64,
+        rw_flags: u32,
         user_data: u64,
     ) -> Result<(), RingFull> {
         self.push_sqe(IoUringSqe {
@@ -610,6 +612,7 @@ impl IoUring {
             addr: buf as u64,
             len,
             off_or_addr2: offset,
+            op_flags: rw_flags,
             user_data,
             ..IoUringSqe::default()
         })

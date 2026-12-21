@@ -2404,9 +2404,33 @@ fn host_io_fs_write_append_appends_at_eof_without_o_append() {
             ;; FS_WRITE_APPEND with explicit offset must be rejected with RING_EINVAL.
             (if (i32.ne (call $do1 (i32.const {OP_FS_WRITE}) (i32.const {FS_WRITE_APPEND}) (local.get $f) (i32.const 0x220) (i32.const 6) (i64.const 0)) (i32.const {RING_EINVAL}))
               (then (return (i32.const -2))))
-            ;; FS_WRITE_APPEND with arg = u64::MAX appends at EOF even though fd lacked O_APPEND.
+            ;; FS_WRITE_APPEND with arg = u64::MAX appends at EOF even though fd lacked O_APPEND (sync_direct).
             (if (i32.ne (call $do1 (i32.const {OP_FS_WRITE}) (i32.const {FS_WRITE_APPEND}) (local.get $f) (i32.const 0x220) (i32.const 6) (i64.const -1)) (i32.const 6))
               (then (return (i32.const -3))))
+
+            ;; Batched 2-SQE ring_enter forces !sync_direct -> async io_uring IORING_OP_WRITE + RWF_APPEND.
+            (i32.store16 (i32.const 0) (i32.const {OP_FS_WRITE}))
+            (i32.store16 (i32.const 2) (i32.const {FS_WRITE_APPEND}))
+            (i32.store   (i32.const 4) (local.get $f))
+            (i32.store   (i32.const 8) (i32.const 0x220))
+            (i32.store   (i32.const 12) (i32.const 6))
+            (i64.store   (i32.const 16) (i64.const -1))
+            (i64.store   (i32.const 24) (i64.const 10))
+            (i32.store16 (i32.const 32) (i32.const {OP_TIMEOUT}))
+            (i32.store16 (i32.const 34) (i32.const 0))
+            (i32.store   (i32.const 36) (i32.const 0))
+            (i32.store   (i32.const 40) (i32.const 0))
+            (i32.store   (i32.const 44) (i32.const 0))
+            (i64.store   (i32.const 48) (i64.const 0))
+            (i64.store   (i32.const 56) (i64.const 11))
+            (if (i32.ne (call $ring_enter (i32.const 0) (i32.const 2) (i32.const 0x100) (i32.const 2) (i32.const 2)) (i32.const 2))
+              (then (return (i32.const -4))))
+            (if (i64.eq (i64.load (i32.const 0x100)) (i64.const 10))
+              (then
+                (if (i32.ne (i32.load (i32.const 0x108)) (i32.const 6)) (then (return (i32.const -5)))))
+              (else
+                (if (i32.ne (i32.load (i32.const 0x118)) (i32.const 6)) (then (return (i32.const -6))))))
+
             (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $f) (i32.const 0) (i32.const 0) (i64.const 0)))
             (i32.const 1)
           )
@@ -2431,6 +2455,6 @@ fn host_io_fs_write_append_appends_at_eof_without_o_append() {
     assert_eq!(out.result, Ok(vec![Val::I32(1)]));
     assert_eq!(
         fs::read(tmp.path().join("log.txt")).unwrap(),
-        b"hello-world!"
+        b"hello-world!world!"
     );
 }

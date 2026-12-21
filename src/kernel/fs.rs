@@ -518,7 +518,7 @@ pub(super) fn handle_guest_fs_write(
     }
     let raw_fd = fd.as_raw_fd();
     let offset = sqe.arg;
-    if (sync_direct || append) && is_regular_file {
+    if sync_direct && is_regular_file {
         if offset != u64::MAX && offset > i64::MAX as u64 {
             return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EINVAL)));
         }
@@ -569,6 +569,11 @@ pub(super) fn handle_guest_fs_write(
         _fd: fd,
         _mem: mem_pin,
     };
+    let rw_flags = if append && is_regular_file {
+        libc::RWF_APPEND as u32
+    } else {
+        0
+    };
     match submit_worker_io(
         ring_state,
         caps,
@@ -579,7 +584,16 @@ pub(super) fn handle_guest_fs_write(
         |ring, _res, io_id| {
             // SAFETY: `_mem` (`Arc<MmapRegion>`) and `_fd` remain pinned in
             // `in_flight` until CQE, and `[guest_ptr, guest_ptr + len)` is committed.
-            unsafe { ring.push_write(raw_fd, guest_ptr.cast_const(), len as u32, offset, io_id) }
+            unsafe {
+                ring.push_write(
+                    raw_fd,
+                    guest_ptr.cast_const(),
+                    len as u32,
+                    offset,
+                    rw_flags,
+                    io_id,
+                )
+            }
         },
     ) {
         Ok(()) => Ok(None),

@@ -455,6 +455,14 @@ world service {
     assert_eq!(report.checked_imports, 1);
     assert_eq!(report.checked_exports, 2);
 
+    // 1b. Unversioned WIT package matches versioned component imports/exports (@0.2.0).
+    let unv_wit = wit.replace("@0.2.0", "");
+    let unv_resolve = Resolve::parse_str(&unv_wit).expect("resolve unversioned wit");
+    let unv_report = validate_component_against_world(&ok_comp, &unv_resolve, Some("service"))
+        .expect("versioned component should match unversioned WIT package");
+    assert_eq!(unv_report.checked_imports, 1);
+    assert_eq!(unv_report.checked_exports, 2);
+
     // 2. Unexpected import is rejected.
     let bad_imp = build_comp("demo:svc/rogue@0.2.0", "demo:svc/handler@0.2.0", 1, true);
     let errs = validate_component_against_world(&bad_imp, &resolve, None).unwrap_err();
