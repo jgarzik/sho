@@ -1,0 +1,31 @@
+{
+  "unicode_version": "17.0.0",
+  "ucd_base_url": "https://www.unicode.org/Public/17.0.0/ucd/",
+  "ucd_files": [
+    "DerivedCoreProperties.txt",
+    "PropList.txt",
+    "PropertyAliases.txt",
+    "PropertyValueAliases.txt",
+    "Scripts.txt",
+    "ScriptExtensions.txt",
+    "CaseFolding.txt",
+    "extracted/DerivedGeneralCategory.txt",
+    "emoji/emoji-data.txt",
+    "emoji/emoji-sequences.txt",
+    "emoji/emoji-zwj-sequences.txt"
+  ],
+  "output": "wasm/unicode/src/tables.rs",
+  "output_sha256": "4ee2c490ae7d891277e5ce6f7dbcbdf19bf0d0c63216b483bb257ea78de161ee",
+  "counts": {
+    "RANGES": 22207,
+    "PROP_DESCS": 441,
+    "BIN_PROPS": 98,
+    "GC_PROPS": 80,
+    "SC_PROPS": 352,
+    "SCX_PROPS": 352,
+    "STR_PROP_DESCS": 7,
+    "STR_SEQ_DESCS": 5520,
+    "STR_CP_POOL": 22392,
+    "SIMPLE_CASE_FOLD": 1512
+  }
+}
