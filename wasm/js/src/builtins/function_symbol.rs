@@ -176,28 +176,9 @@ pub(super) fn call_function_symbol_native(
                             *dst = cloned.into();
                         }
                     } else {
-                        let len_val = match rt.get_property_sym(arg_arr, crate::intern::SYM_LENGTH)
-                        {
-                            Ok(v) => v,
-                            Err(JsThrow) => {
-                                rt.shadow.pop_to(saved_sp);
-                                return Err(JsThrow);
-                            }
-                        };
-                        let len_f = match rt.to_number(len_val) {
-                            Ok(n) => n,
-                            Err(JsThrow) => {
-                                rt.shadow.pop_to(saved_sp);
-                                return Err(JsThrow);
-                            }
-                        };
-                        let len = match bounded_alloc_len(rt, len_f) {
-                            Ok(n) => n,
-                            Err(JsThrow) => {
-                                rt.shadow.pop_to(saved_sp);
-                                return Err(JsThrow);
-                            }
-                        };
+                        let len_val = rt.get_property_sym(arg_arr, crate::intern::SYM_LENGTH)?;
+                        let len_f = rt.to_number(len_val)?;
+                        let len = bounded_alloc_len(rt, len_f)?;
                         for i in 0..len {
                             let elem = match rt
                                 .get_property_val(arg_arr, JsValue::from_number(i as f64))

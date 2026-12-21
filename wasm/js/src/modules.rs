@@ -345,9 +345,9 @@ pub fn get_or_build_namespace(rt: &mut Runtime, spec: &str) -> JsResult<GcRef> {
     }
 
     let ns_ref = rt.alloc_object_with_proto(None);
-    let saved = rt.shadow.sp();
-    rt.root_push(JsValue::from_object(ns_ref))?;
-    let build_res = (|| -> JsResult<()> {
+    let build_res = rt.with_shadow_scope(|rt| -> JsResult<()> {
+        rt.root_push(JsValue::from_object(ns_ref))?;
+
         for (name, target) in entries {
             let sym = rt.interner.intern(&name);
             match target {
@@ -385,8 +385,7 @@ pub fn get_or_build_namespace(rt: &mut Runtime, spec: &str) -> JsResult<GcRef> {
         );
         rt.heap.get_object_mut(ns_ref).extensible = false;
         Ok(())
-    })();
-    rt.shadow.pop_to(saved);
+    });
     build_res?;
 
     if let Some(rec) = rt.module_records.get_mut(spec) {

@@ -57,34 +57,13 @@ pub(super) fn call_array_native(
                 return Err(JsThrow);
             }
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
-            let iter_method = match rt.get_method(src, SYM_WK_ITERATOR) {
-                Ok(m) => m,
-                Err(JsThrow) => {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-            };
+            let iter_method = rt.get_method(src, SYM_WK_ITERATOR)?;
             if let Some(method) = iter_method {
-                let (iter, next_fn) = match rt.get_iterator_with_method(src, method) {
-                    Ok(pair) => pair,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                };
-                if rt.root_push_all(&[iter, next_fn]).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
+                let (iter, next_fn) = rt.get_iterator_with_method(src, method)?;
+                rt.root_push_all(&[iter, next_fn])?;
                 let mut k = 0usize;
                 loop {
-                    let step = match rt.iterator_step(iter, next_fn) {
-                        Ok(s) => s,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
+                    let step = rt.iterator_step(iter, next_fn)?;
                     let Some(item) = step else {
                         break;
                     };
@@ -118,43 +97,13 @@ pub(super) fn call_array_native(
             }
 
             // Array-like fallback
-            let len_v = match rt.get_property_sym(src, SYM_LENGTH) {
-                Ok(v) => v,
-                Err(JsThrow) => {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-            };
-            let len_f = match rt.to_number(len_v) {
-                Ok(n) => n,
-                Err(JsThrow) => {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-            };
-            let len = match bounded_alloc_len(rt, len_f) {
-                Ok(n) => n,
-                Err(JsThrow) => {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-            };
+            let len_v = rt.get_property_sym(src, SYM_LENGTH)?;
+            let len_f = rt.to_number(len_v)?;
+            let len = bounded_alloc_len(rt, len_f)?;
             for i in 0..len {
-                let item = match rt.get_property_val(src, JsValue::from_number(i as f64)) {
-                    Ok(v) => v,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                };
+                let item = rt.get_property_val(src, JsValue::from_number(i as f64))?;
                 let final_item = if has_map {
-                    match rt.call_value(map_fn, map_this, &[item, JsValue::from_number(i as f64)]) {
-                        Ok(v) => v,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    }
+                    rt.call_value(map_fn, map_this, &[item, JsValue::from_number(i as f64)])?
                 } else {
                     item
                 };
@@ -1739,9 +1688,9 @@ fn array_like_set_length(rt: &mut Runtime, obj: JsValue, len: usize) -> JsResult
 /// are never passed to `cmp_fn`).
 fn sort_values_stable(rt: &mut Runtime, snap_ref: GcRef, cmp_fn: JsValue) -> JsResult<()> {
     let len = array_len(rt, snap_ref);
-    let saved_sp = rt.shadow.sp();
-    let key_slot = rt.root_push(JsValue::UNDEFINED)?;
-    let res = (|| -> JsResult<()> {
+    rt.with_shadow_scope(|rt| -> JsResult<()> {
+        let key_slot = rt.root_push(JsValue::UNDEFINED)?;
+
         for i in 1..len {
             let key = array_get(rt, snap_ref, i);
             rt.shadow.set(key_slot, key);
@@ -1776,9 +1725,7 @@ fn sort_values_stable(rt: &mut Runtime, snap_ref: GcRef, cmp_fn: JsValue) -> JsR
             array_set(rt, snap_ref, j, key);
         }
         Ok(())
-    })();
-    rt.shadow.pop_to(saved_sp);
-    res
+    })
 }
 
 #[inline]
@@ -1847,13 +1794,7 @@ fn flatten_into_array(
             };
             if should_flatten {
                 let saved_elem = root_value(rt, elem)?;
-                let inner_len = match length_of_array_like(rt, elem) {
-                    Ok(l) => l,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_elem);
-                        return Err(JsThrow);
-                    }
-                };
+                let inner_len = length_of_array_like(rt, elem)?;
                 rt.shadow.pop_to(saved_elem);
                 push_array_elem(rt, work_sources_ref, elem);
                 frames.push((0, inner_len, frame_depth - 1, false));

@@ -29,10 +29,7 @@ pub(super) fn call_promise_native(
             let p_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
             let p_val = JsValue::from_object(p_ref);
             let (resolve_fn, reject_fn) = rt.create_resolving_functions(p_ref);
-            if rt.root_push_all(&[p_val, resolve_fn, reject_fn]).is_err() {
-                rt.shadow.pop_to(saved_sp);
-                return Err(JsThrow);
-            }
+            rt.root_push_all(&[p_val, resolve_fn, reject_fn])?;
             if rt
                 .call_value(executor, JsValue::UNDEFINED, &[resolve_fn, reject_fn])
                 .is_err()
@@ -58,10 +55,7 @@ pub(super) fn call_promise_native(
         NativeFn::PromiseReject => {
             let (promise, _resolve, reject) = rt.new_promise_capability(this_arg)?;
             let saved_sp = rt.shadow.sp();
-            if rt.root_push_all(&[promise, reject]).is_err() {
-                rt.shadow.pop_to(saved_sp);
-                return Err(JsThrow);
-            }
+            rt.root_push_all(&[promise, reject])?;
             let res = rt.call_value(reject, JsValue::UNDEFINED, &[arg(0)]);
             rt.shadow.pop_to(saved_sp);
             res?;
@@ -144,25 +138,13 @@ pub(super) fn call_promise_native(
             } else {
                 let tf =
                     JsValue::from_object(rt.alloc_promise_finally_thunk(on_finally, ctor, false));
-                if rt.root_push(tf).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
+                rt.root_push(tf)?;
                 let cf =
                     JsValue::from_object(rt.alloc_promise_finally_thunk(on_finally, ctor, true));
-                if rt.root_push(cf).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
+                rt.root_push(cf)?;
                 (tf, cf)
             };
-            let then_fn = match rt.get_property_sym(this_arg, SYM_THEN) {
-                Ok(f) => f,
-                Err(JsThrow) => {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-            };
+            let then_fn = rt.get_property_sym(this_arg, SYM_THEN)?;
             let res = rt.call_value(then_fn, this_arg, &[then_fin, catch_fin]);
             rt.shadow.pop_to(saved_sp);
             res
@@ -192,10 +174,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
     }
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
     let saved_sp = rt.shadow.sp();
-    if rt.root_push_all(&[promise, resolve, reject]).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[promise, resolve, reject])?;
 
     let resolve_sym = rt.interner.intern("resolve");
     let promise_resolve = match rt.get_property_sym(ctor, resolve_sym) {
@@ -214,10 +193,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
             return reject_promise_cap(rt, promise, reject, err, saved_sp);
         }
     };
-    if rt.root_push(promise_resolve).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push(promise_resolve)?;
 
     let (iter, next_fn) = match rt.get_iterator(iterable) {
         Ok(pair) => pair,
@@ -227,17 +203,11 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
             return reject_promise_cap(rt, promise, reject, err, saved_sp);
         }
     };
-    if rt.root_push_all(&[iter, next_fn]).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[iter, next_fn])?;
 
     let values_val = rt.alloc_array(Vec::new());
     let values_ref = values_val.as_object_ref().unwrap();
-    if rt.root_push(values_val).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push(values_val)?;
     let remaining_cell = rt.alloc_promise_all_counter(1);
     if rt
         .shadow
@@ -302,10 +272,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
             }
         };
         let iter_sp = rt.shadow.sp();
-        if rt.root_push(next_promise).is_err() {
-            rt.shadow.pop_to(saved_sp);
-            return Err(JsThrow);
-        }
+        rt.root_push(next_promise)?;
         let already_called = rt.alloc_bool_cell(false);
         let on_ful = rt.heap.alloc_object(JsObject::new_function(
             Some(rt.intrinsics.function_proto),
@@ -319,10 +286,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
             })),
         ));
         let on_ful_val = JsValue::from_object(on_ful);
-        if rt.root_push(on_ful_val).is_err() {
-            rt.shadow.pop_to(saved_sp);
-            return Err(JsThrow);
-        }
+        rt.root_push(on_ful_val)?;
         if let ObjectKind::PromiseAllCounter(c) = &mut rt.heap.get_object_mut(remaining_cell).kind {
             *c += 1;
         }
@@ -347,10 +311,7 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
     }
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
     let saved_sp = rt.shadow.sp();
-    if rt.root_push_all(&[promise, resolve, reject]).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[promise, resolve, reject])?;
 
     let resolve_sym = rt.interner.intern("resolve");
     let promise_resolve = match rt.get_property_sym(ctor, resolve_sym) {
@@ -369,10 +330,7 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
             return reject_promise_cap(rt, promise, reject, err, saved_sp);
         }
     };
-    if rt.root_push(promise_resolve).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push(promise_resolve)?;
 
     let (iter, next_fn) = match rt.get_iterator(iterable) {
         Ok(pair) => pair,
@@ -382,10 +340,7 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
             return reject_promise_cap(rt, promise, reject, err, saved_sp);
         }
     };
-    if rt.root_push_all(&[iter, next_fn]).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[iter, next_fn])?;
 
     let mut count = 0usize;
     loop {
@@ -424,10 +379,7 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
             }
         };
         let iter_sp = rt.shadow.sp();
-        if rt.root_push(next_promise).is_err() {
-            rt.shadow.pop_to(saved_sp);
-            return Err(JsThrow);
-        }
+        rt.root_push(next_promise)?;
         let then_res = rt
             .get_property_sym(next_promise, SYM_THEN)
             .and_then(|then_fn| rt.call_value(then_fn, next_promise, &[resolve, reject]));

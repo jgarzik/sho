@@ -54,8 +54,7 @@ pub(super) fn call_string_native(
                 rt.throw_type_error("Cannot convert undefined or null to object");
                 return Err(JsThrow);
             }
-            let saved = rt.shadow.sp();
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
                 rt.root_push(template)?;
                 let sym_raw = rt.interner.intern("raw");
                 let raw = rt.get_property_sym(template, sym_raw)?;
@@ -85,9 +84,7 @@ pub(super) fn call_string_native(
                     }
                 }
                 Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(out)))
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
         NativeFn::StringFromCodePoint => {
             let mut units = Vec::with_capacity(args.len());

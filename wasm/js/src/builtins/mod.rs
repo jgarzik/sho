@@ -1428,8 +1428,20 @@ pub(crate) fn link_ctor_proto(rt: &mut Runtime, ctor: GcRef, proto: GcRef) {
     );
 }
 
-/// Dispatches a built-in native function call.
+/// Dispatches a built-in native function call inside an RAII [`ShadowScope`]
+/// so any temporary roots pushed by native handlers are guaranteed to unwind on
+/// every normal return or `?` exception path.
 pub fn call_native(
+    rt: &mut Runtime,
+    func: NativeFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| call_native_inner(rt, func, this_arg, args, is_construct))
+}
+
+fn call_native_inner(
     rt: &mut Runtime,
     func: NativeFn,
     this_arg: JsValue,

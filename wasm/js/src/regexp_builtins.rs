@@ -343,8 +343,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
         .as_string_ref()
         .expect("regexp_builtin_exec expects string");
 
-    let saved_sp = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         rt.root_push(s_val)?;
         let length = rt.heap.get_string(s_ref).utf16_len() as u64;
         let last_index_val = rt.get_property_sym(rx_val, SYM_LAST_INDEX)?;
@@ -496,9 +495,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
         }
 
         Ok(arr_val)
-    })();
-    rt.shadow.pop_to(saved_sp);
-    res
+    })
 }
 
 /// ECMA-262 22.2.5.2.1 `RegExpExec(R, S)`.
@@ -566,8 +563,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
         return Err(JsThrow);
     }
     let s_str = rt.to_js_string(arg0)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
         rt.root_push(s_val)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
@@ -624,9 +620,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
                 )?;
             }
         }
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `RegExp.prototype[Symbol.matchAll](string)` (ECMA-262 22.2.5.7).
@@ -640,8 +634,7 @@ pub fn regexp_proto_match_all(
         return Err(JsThrow);
     }
     let s_str = rt.to_js_string(arg0)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str);
         rt.root_push(s_val)?;
         let species = rt.species_constructor(this_arg, rt.intrinsics.regexp_ctor)?;
@@ -677,9 +670,7 @@ pub fn regexp_proto_match_all(
         });
         let iter_ref = rt.heap.alloc_object(obj);
         Ok(JsValue::from_object(iter_ref))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `%RegExpStringIteratorPrototype%.next()` (ECMA-262 22.2.7.2.1).
@@ -702,8 +693,7 @@ pub fn regexp_string_iter_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<
     }
     let rx_val = JsValue::from_object(data.regexp);
     let s_val = JsValue::from_string(data.string);
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let m = regexp_exec(rt, rx_val, s_val)?;
         if m.is_null() {
             if let ObjectKind::RegExpStringIterator(d) = &mut rt.heap.get_object_mut(iter_ref).kind
@@ -737,9 +727,7 @@ pub fn regexp_string_iter_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<
             d.done = true;
         }
         rt.alloc_iter_result(m, false)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `RegExp.prototype[Symbol.search](string)` (ECMA-262 22.2.5.11).
@@ -753,8 +741,7 @@ pub fn regexp_proto_search(
         return Err(JsThrow);
     }
     let s_str = rt.to_js_string(arg0)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str);
         rt.root_push(s_val)?;
         let prev_li = rt.get_property_sym(this_arg, SYM_LAST_INDEX)?;
@@ -774,9 +761,7 @@ pub fn regexp_proto_search(
         } else {
             rt.get_property_sym(result, SYM_INDEX)
         }
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `RegExp.prototype[Symbol.replace](string, replaceValue)` (ECMA-262 22.2.5.10).
@@ -799,8 +784,7 @@ pub fn regexp_proto_replace(
         JsString::empty()
     };
 
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
         rt.root_push(s_val)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
@@ -854,8 +838,7 @@ pub fn regexp_proto_replace(
                 ObjectKind::Array(elems) => elems.get_val(r_idx).unwrap_or(JsValue::UNDEFINED),
                 _ => JsValue::UNDEFINED,
             };
-            let iter_sp = rt.shadow.sp();
-            let step_res = (|| -> JsResult<()> {
+            let step_res = rt.with_shadow_scope(|rt| -> JsResult<()> {
                 let len_val = rt.get_property_sym(result, SYM_LENGTH)?;
                 let n_captures = (to_length_u64(rt, len_val)? as usize).saturating_sub(1);
                 let m0_val = rt.get_property_val(result, JsValue::from_i32(0))?;
@@ -934,8 +917,7 @@ pub fn regexp_proto_replace(
                     next_source_pos = position + match_length;
                 }
                 Ok(())
-            })();
-            rt.shadow.pop_to(iter_sp);
+            });
             step_res?;
         }
         if next_source_pos < length_s {
@@ -944,9 +926,7 @@ pub fn regexp_proto_replace(
                 .push_units_to(&mut accumulated);
         }
         Ok(rt.alloc_string(JsString::from_utf16(accumulated)))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `RegExp.prototype[Symbol.split](string, limit)` (ECMA-262 22.2.5.13).
@@ -961,8 +941,7 @@ pub fn regexp_proto_split(
         return Err(JsThrow);
     }
     let s_str = rt.to_js_string(arg0)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
         rt.root_push(s_val)?;
         let species = rt.species_constructor(this_arg, rt.intrinsics.regexp_ctor)?;
@@ -1072,9 +1051,7 @@ pub fn regexp_proto_split(
         let tail = rt.alloc_string(s_str.slice_u16(p, size));
         push_array_elem(rt, out_ref, tail);
         Ok(out_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// ECMA-262 22.1.3.18.1 `GetSubstitution(matched, str, position, captures, namedCaptures, replacementTemplate)`.
@@ -1222,8 +1199,7 @@ pub fn string_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
     } else {
         rt.to_string_rust(arg0)?
     };
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
         rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "", None)?;
@@ -1231,9 +1207,7 @@ pub fn string_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
         rt.root_push(rx_val)?;
         let match_fn = rt.get_property_sym(rx_val, SYM_WK_MATCH)?;
         rt.call_value(match_fn, rx_val, &[s_val])
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `String.prototype.matchAll(regexp)` (ECMA-262 22.1.3.13).
@@ -1255,8 +1229,7 @@ pub fn string_proto_match_all(
     } else {
         rt.to_string_rust(arg0)?
     };
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
         rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "g", None)?;
@@ -1264,9 +1237,7 @@ pub fn string_proto_match_all(
         rt.root_push(rx_val)?;
         let match_all_fn = rt.get_property_sym(rx_val, SYM_WK_MATCH_ALL)?;
         rt.call_value(match_all_fn, rx_val, &[s_val])
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `String.prototype.search(regexp)` (ECMA-262 22.1.3.20).
@@ -1287,8 +1258,7 @@ pub fn string_proto_search(
     } else {
         rt.to_string_rust(arg0)?
     };
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
         rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "", None)?;
@@ -1296,9 +1266,7 @@ pub fn string_proto_search(
         rt.root_push(rx_val)?;
         let search_fn = rt.get_property_sym(rx_val, SYM_WK_SEARCH)?;
         rt.call_value(search_fn, rx_val, &[s_val])
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `String.prototype.replace(searchValue, replaceValue)` (ECMA-262 22.1.3.18).
@@ -1326,8 +1294,7 @@ pub fn string_proto_replace(
         return Ok(rt.alloc_string(s));
     };
     let replacement = if functional {
-        let saved = rt.shadow.sp();
-        let res = (|| -> JsResult<JsString> {
+        let res = rt.with_shadow_scope(|rt| -> JsResult<JsString> {
             let mv = rt.alloc_string(search_str.clone());
             rt.root_push(mv)?;
             let sv = rt.alloc_string(s.clone());
@@ -1338,8 +1305,7 @@ pub fn string_proto_replace(
                 &[mv, JsValue::from_number(pos as f64), sv],
             )?;
             rt.to_js_string(rv)
-        })();
-        rt.shadow.pop_to(saved);
+        });
         res?
     } else {
         get_substitution(
@@ -1399,8 +1365,7 @@ pub fn string_proto_replace_all(
         };
     }
 
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s.clone());
         rt.root_push(s_val)?;
         let search_val = rt.alloc_string(search_str.clone());
@@ -1434,9 +1399,7 @@ pub fn string_proto_replace_all(
             s.slice_u16(end_of_last, s_len).push_units_to(&mut out);
         }
         Ok(rt.alloc_string(JsString::from_utf16(out)))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `String.prototype.split(separator, limit)` (ECMA-262 22.1.3.23).

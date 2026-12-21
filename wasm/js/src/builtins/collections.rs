@@ -30,42 +30,18 @@ pub(super) fn call_collections_native(
             let init = arg(0);
             if !init.is_nullish() {
                 let set_sym = crate::intern::SYM_SET;
-                let adder = match rt.get_property_sym(map_val, set_sym) {
-                    Ok(v) => v,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                };
+                let adder = rt.get_property_sym(map_val, set_sym)?;
                 if !rt.is_callable(adder) {
                     rt.shadow.pop_to(saved_sp);
                     rt.throw_type_error("Map.prototype.set is not callable");
                     return Err(JsThrow);
                 }
-                if rt.root_push(adder).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-                let (iter, next_fn) = match rt.get_iterator(init) {
-                    Ok(pair) => pair,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                };
-                if rt.root_push_all(&[iter, next_fn]).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
+                rt.root_push(adder)?;
+                let (iter, next_fn) = rt.get_iterator(init)?;
+                rt.root_push_all(&[iter, next_fn])?;
                 let mut count = 0usize;
                 loop {
-                    let step = match rt.iterator_step(iter, next_fn) {
-                        Ok(s) => s,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
+                    let step = rt.iterator_step(iter, next_fn)?;
                     let Some(pair) = step else {
                         break;
                     };
@@ -247,42 +223,18 @@ pub(super) fn call_collections_native(
             let init = arg(0);
             if !init.is_nullish() {
                 let add_sym = rt.interner.intern("add");
-                let adder = match rt.get_property_sym(set_val, add_sym) {
-                    Ok(v) => v,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                };
+                let adder = rt.get_property_sym(set_val, add_sym)?;
                 if !rt.is_callable(adder) {
                     rt.shadow.pop_to(saved_sp);
                     rt.throw_type_error("Set.prototype.add is not callable");
                     return Err(JsThrow);
                 }
-                if rt.root_push(adder).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-                let (iter, next_fn) = match rt.get_iterator(init) {
-                    Ok(pair) => pair,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                };
-                if rt.root_push_all(&[iter, next_fn]).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
+                rt.root_push(adder)?;
+                let (iter, next_fn) = rt.get_iterator(init)?;
+                rt.root_push_all(&[iter, next_fn])?;
                 let mut count = 0usize;
                 loop {
-                    let step = match rt.iterator_step(iter, next_fn) {
-                        Ok(s) => s,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
+                    let step = rt.iterator_step(iter, next_fn)?;
                     let Some(item) = step else {
                         break;
                     };
@@ -435,10 +387,7 @@ pub(super) fn call_collections_native(
             let iterable = arg(0);
             if !iterable.is_nullish() {
                 let saved = rt.shadow.sp();
-                if rt.root_push_all(&[wm_val, iterable]).is_err() {
-                    rt.shadow.pop_to(saved);
-                    return Err(JsThrow);
-                }
+                rt.root_push_all(&[wm_val, iterable])?;
                 let adder_sym = rt.interner.intern("set");
                 let adder = match rt.get_property_sym(wm_val, adder_sym) {
                     Ok(v) if rt.is_callable(v) => v,
@@ -452,21 +401,9 @@ pub(super) fn call_collections_native(
                         return Err(JsThrow);
                     }
                 };
-                if rt.root_push(adder).is_err() {
-                    rt.shadow.pop_to(saved);
-                    return Err(JsThrow);
-                }
-                let (iter, next_fn) = match rt.get_iterator(iterable) {
-                    Ok(pair) => pair,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved);
-                        return Err(JsThrow);
-                    }
-                };
-                if rt.root_push_all(&[iter, next_fn]).is_err() {
-                    rt.shadow.pop_to(saved);
-                    return Err(JsThrow);
-                }
+                rt.root_push(adder)?;
+                let (iter, next_fn) = rt.get_iterator(iterable)?;
+                rt.root_push_all(&[iter, next_fn])?;
                 loop {
                     let item = match rt.iterator_step(iter, next_fn) {
                         Ok(Some(v)) => v,
@@ -482,19 +419,15 @@ pub(super) fn call_collections_native(
                         rt.shadow.pop_to(saved);
                         return Err(JsThrow);
                     }
-                    let step_sp = rt.shadow.sp();
-                    if rt.root_push(item).is_err() {
-                        rt.shadow.pop_to(saved);
-                        return Err(JsThrow);
-                    }
-                    let res = (|| -> JsResult<()> {
+                    let res = rt.with_shadow_scope(|rt| -> JsResult<()> {
+                        rt.root_push(item)?;
+
                         let k = rt.get_property_val(item, JsValue::from_i32(0))?;
                         rt.root_push(k)?;
                         let v = rt.get_property_val(item, JsValue::from_i32(1))?;
                         rt.call_value(adder, wm_val, &[k, v])?;
                         Ok(())
-                    })();
-                    rt.shadow.pop_to(step_sp);
+                    });
                     if res.is_err() {
                         let _ = rt.iterator_close(iter, true);
                         rt.shadow.pop_to(saved);
@@ -586,10 +519,7 @@ pub(super) fn call_collections_native(
             let iterable = arg(0);
             if !iterable.is_nullish() {
                 let saved = rt.shadow.sp();
-                if rt.root_push_all(&[ws_val, iterable]).is_err() {
-                    rt.shadow.pop_to(saved);
-                    return Err(JsThrow);
-                }
+                rt.root_push_all(&[ws_val, iterable])?;
                 let adder_sym = rt.interner.intern("add");
                 let adder = match rt.get_property_sym(ws_val, adder_sym) {
                     Ok(v) if rt.is_callable(v) => v,
@@ -603,21 +533,9 @@ pub(super) fn call_collections_native(
                         return Err(JsThrow);
                     }
                 };
-                if rt.root_push(adder).is_err() {
-                    rt.shadow.pop_to(saved);
-                    return Err(JsThrow);
-                }
-                let (iter, next_fn) = match rt.get_iterator(iterable) {
-                    Ok(pair) => pair,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved);
-                        return Err(JsThrow);
-                    }
-                };
-                if rt.root_push_all(&[iter, next_fn]).is_err() {
-                    rt.shadow.pop_to(saved);
-                    return Err(JsThrow);
-                }
+                rt.root_push(adder)?;
+                let (iter, next_fn) = rt.get_iterator(iterable)?;
+                rt.root_push_all(&[iter, next_fn])?;
                 loop {
                     let item = match rt.iterator_step(iter, next_fn) {
                         Ok(Some(v)) => v,
@@ -1235,10 +1153,7 @@ fn map_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
         IterKind::MapValues => rt.alloc_iter_result(v, false),
         IterKind::MapEntries => {
             let saved_sp = rt.shadow.sp();
-            if rt.root_push_all(&[k, v]).is_err() {
-                rt.shadow.pop_to(saved_sp);
-                return Err(JsThrow);
-            }
+            rt.root_push_all(&[k, v])?;
             let pair = rt.alloc_array(vec![k, v]);
             let res = rt.alloc_iter_result(pair, false);
             rt.shadow.pop_to(saved_sp);

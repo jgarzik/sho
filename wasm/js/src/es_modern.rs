@@ -32,24 +32,21 @@ pub fn install_error_cause(rt: &mut Runtime, err_ref: GcRef, options: JsValue) -
         return Ok(());
     }
     let sym_cause = rt.interner.intern("cause");
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[JsValue::from_object(err_ref), options])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<()> {
+    rt.with_shadow_scope(|rt| -> JsResult<()> {
+        if rt
+            .root_push_all(&[JsValue::from_object(err_ref), options])
+            .is_err()
+        {
+            return Err(JsThrow);
+        }
+
         let opt_ref = options.as_object_ref().unwrap();
         if crate::proxy::mop_has_property(rt, opt_ref, sym_cause)? {
             let cause = rt.get_property_sym(options, sym_cause)?;
             rt.define_own_data_property(err_ref, sym_cause, cause, PropertyAttrs::METHOD_DEFAULT);
         }
         Ok(())
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// ECMA-262 `Error` / native error constructor with optional `options.cause`.
@@ -60,12 +57,9 @@ pub fn make_error_instance(
     msg_arg: JsValue,
     options_arg: JsValue,
 ) -> JsResult<JsValue> {
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[msg_arg, options_arg]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[msg_arg, options_arg])?;
+
         let name_sym = rt.interner.intern(name);
         let mut obj = JsObject::new_ordinary(Some(proto));
         obj.kind = ObjectKind::Error { name: name_sym };
@@ -84,9 +78,7 @@ pub fn make_error_instance(
         }
         install_error_cause(rt, err_ref, options_arg)?;
         Ok(err_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// ECMA-262 20.5.7.1.1 `AggregateError(errors, message [, options])`.
@@ -95,15 +87,14 @@ pub fn aggregate_error_ctor(rt: &mut Runtime, args: &[JsValue]) -> JsResult<JsVa
     let msg_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let options_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
 
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[errors_arg, msg_arg, options_arg])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        if rt
+            .root_push_all(&[errors_arg, msg_arg, options_arg])
+            .is_err()
+        {
+            return Err(JsThrow);
+        }
+
         let name_sym = rt.interner.intern("AggregateError");
         let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.aggregate_error_proto));
         obj.kind = ObjectKind::Error { name: name_sym };
@@ -147,9 +138,7 @@ pub fn aggregate_error_ctor(rt: &mut Runtime, args: &[JsValue]) -> JsResult<JsVa
             PropertyAttrs::METHOD_DEFAULT,
         );
         Ok(err_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// ES2025 `Error.isError(arg)` — checks `[[ErrorData]]` internal slot (never unwraps Proxy).
@@ -173,12 +162,9 @@ pub fn object_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) ->
         rt.throw_type_error("Object.groupBy callback is not a function");
         return Err(JsThrow);
     }
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[items, callbackfn]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[items, callbackfn])?;
+
         let (iter, next_fn) = rt.get_iterator(items)?;
         rt.root_push_all(&[iter, next_fn])?;
         let out_ref = rt.alloc_object_with_proto(None);
@@ -228,9 +214,7 @@ pub fn object_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) ->
             k += 1;
         }
         Ok(out_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn map_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> JsResult<JsValue> {
@@ -242,12 +226,9 @@ pub fn map_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> Js
         rt.throw_type_error("Map.groupBy callback is not a function");
         return Err(JsThrow);
     }
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[items, callbackfn]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[items, callbackfn])?;
+
         let (iter, next_fn) = rt.get_iterator(items)?;
         rt.root_push_all(&[iter, next_fn])?;
         let mut map_obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
@@ -308,9 +289,7 @@ pub fn map_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> Js
             k += 1;
         }
         Ok(map_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -723,15 +702,14 @@ impl SetIterGuard {
 pub fn set_proto_union(rt: &mut Runtime, this_arg: JsValue, other: JsValue) -> JsResult<JsValue> {
     let this_ref = require_set_receiver(rt, this_arg, "union")?;
     let rec = get_set_record(rt, other)?;
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        if rt
+            .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+            .is_err()
+        {
+            return Err(JsThrow);
+        }
+
         let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
         rt.root_push_all(&[iter, next_fn])?;
         let result_ref = clone_set(rt, this_ref);
@@ -748,9 +726,7 @@ pub fn set_proto_union(rt: &mut Runtime, this_arg: JsValue, other: JsValue) -> J
             count += 1;
         }
         Ok(result_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn set_proto_intersection(
@@ -760,15 +736,14 @@ pub fn set_proto_intersection(
 ) -> JsResult<JsValue> {
     let this_ref = require_set_receiver(rt, this_arg, "intersection")?;
     let rec = get_set_record(rt, other)?;
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        if rt
+            .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+            .is_err()
+        {
+            return Err(JsThrow);
+        }
+
         let result_ref = alloc_empty_set(rt);
         let result_val = JsValue::from_object(result_ref);
         rt.root_push(result_val)?;
@@ -816,9 +791,7 @@ pub fn set_proto_intersection(
             }
         }
         Ok(result_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn set_proto_difference(
@@ -828,15 +801,14 @@ pub fn set_proto_difference(
 ) -> JsResult<JsValue> {
     let this_ref = require_set_receiver(rt, this_arg, "difference")?;
     let rec = get_set_record(rt, other)?;
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        if rt
+            .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+            .is_err()
+        {
+            return Err(JsThrow);
+        }
+
         let result_ref = clone_set(rt, this_ref);
         let result_val = JsValue::from_object(result_ref);
         rt.root_push(result_val)?;
@@ -882,9 +854,7 @@ pub fn set_proto_difference(
             }
         }
         Ok(result_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn set_proto_symmetric_difference(
@@ -894,15 +864,14 @@ pub fn set_proto_symmetric_difference(
 ) -> JsResult<JsValue> {
     let this_ref = require_set_receiver(rt, this_arg, "symmetricDifference")?;
     let rec = get_set_record(rt, other)?;
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        if rt
+            .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+            .is_err()
+        {
+            return Err(JsThrow);
+        }
+
         let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
         rt.root_push_all(&[iter, next_fn])?;
         let result_ref = clone_set(rt, this_ref);
@@ -926,9 +895,7 @@ pub fn set_proto_symmetric_difference(
             count += 1;
         }
         Ok(result_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn set_proto_is_subset_of(
@@ -986,15 +953,14 @@ pub fn set_proto_is_superset_of(
     if (set_live_len(rt, this_ref) as f64) < rec.size {
         return Ok(JsValue::FALSE);
     }
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[this_arg, rec.set_obj, rec.keys])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        if rt
+            .root_push_all(&[this_arg, rec.set_obj, rec.keys])
+            .is_err()
+        {
+            return Err(JsThrow);
+        }
+
         let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
         rt.root_push_all(&[iter, next_fn])?;
         let mut count = 0usize;
@@ -1011,9 +977,7 @@ pub fn set_proto_is_superset_of(
             count += 1;
         }
         Ok(JsValue::TRUE)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn set_proto_is_disjoint_from(
@@ -1023,15 +987,14 @@ pub fn set_proto_is_disjoint_from(
 ) -> JsResult<JsValue> {
     let this_ref = require_set_receiver(rt, this_arg, "isDisjointFrom")?;
     let rec = get_set_record(rt, other)?;
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        if rt
+            .root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])
+            .is_err()
+        {
+            return Err(JsThrow);
+        }
+
         if (set_live_len(rt, this_ref) as f64) <= rec.size {
             let guard = SetIterGuard::enter(rt, this_ref);
             let mut idx = 0usize;
@@ -1078,9 +1041,7 @@ pub fn set_proto_is_disjoint_from(
             }
             Ok(JsValue::TRUE)
         }
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,9 +1185,9 @@ fn is_instance_of_iterator(rt: &mut Runtime, obj: JsValue) -> JsResult<bool> {
 
 /// ES2025 `Iterator.from(O)`.
 pub fn iterator_from(rt: &mut Runtime, arg: JsValue) -> JsResult<JsValue> {
-    let saved = rt.shadow.sp();
-    rt.root_push(arg)?;
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push(arg)?;
+
         let (iter, next_fn) = get_iterator_flattenable(rt, arg, true)?;
         rt.root_push_all(&[iter, next_fn])?;
         if is_instance_of_iterator(rt, iter)? {
@@ -1239,9 +1200,7 @@ pub fn iterator_from(rt: &mut Runtime, arg: JsValue) -> JsResult<JsValue> {
         };
         let r = rt.heap.alloc_object(wrapper);
         Ok(JsValue::from_object(r))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn wrap_for_valid_iter_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
@@ -1323,12 +1282,9 @@ pub fn iterator_proto_map(
     mapper: JsValue,
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "map")?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[o, mapper]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[o, mapper])?;
+
         validate_callable_or_close(
             rt,
             o,
@@ -1342,9 +1298,7 @@ pub fn iterator_proto_map(
             next_fn,
             IteratorHelperKind::Map { mapper, counter: 0 },
         ))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn iterator_proto_filter(
@@ -1353,12 +1307,9 @@ pub fn iterator_proto_filter(
     predicate: JsValue,
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "filter")?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[o, predicate]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[o, predicate])?;
+
         validate_callable_or_close(
             rt,
             o,
@@ -1375,9 +1326,7 @@ pub fn iterator_proto_filter(
                 counter: 0,
             },
         ))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn iterator_proto_take(
@@ -1386,12 +1335,9 @@ pub fn iterator_proto_take(
     limit_arg: JsValue,
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "take")?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[o, limit_arg]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[o, limit_arg])?;
+
         let num = match rt.to_number(limit_arg) {
             Ok(n) => n,
             Err(JsThrow) => {
@@ -1425,9 +1371,7 @@ pub fn iterator_proto_take(
                 infinite,
             },
         ))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn iterator_proto_drop(
@@ -1436,12 +1380,9 @@ pub fn iterator_proto_drop(
     limit_arg: JsValue,
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "drop")?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[o, limit_arg]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[o, limit_arg])?;
+
         let num = match rt.to_number(limit_arg) {
             Ok(n) => n,
             Err(JsThrow) => {
@@ -1472,9 +1413,7 @@ pub fn iterator_proto_drop(
             next_fn,
             IteratorHelperKind::Drop { remaining },
         ))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn iterator_proto_flat_map(
@@ -1483,12 +1422,9 @@ pub fn iterator_proto_flat_map(
     mapper: JsValue,
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "flatMap")?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[o, mapper]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[o, mapper])?;
+
         validate_callable_or_close(
             rt,
             o,
@@ -1507,9 +1443,7 @@ pub fn iterator_proto_flat_map(
                 inner_next: JsValue::UNDEFINED,
             },
         ))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn iterator_helper_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
@@ -1833,9 +1767,9 @@ pub fn iterator_helper_return(rt: &mut Runtime, this_arg: JsValue) -> JsResult<J
 
 pub fn iterator_proto_to_array(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "toArray")?;
-    let saved = rt.shadow.sp();
-    rt.root_push(o)?;
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push(o)?;
+
         let (iter, next_fn) = get_iterator_direct(rt, o)?;
         rt.root_push_all(&[iter, next_fn])?;
         let arr = rt.alloc_array(Vec::new());
@@ -1855,9 +1789,7 @@ pub fn iterator_proto_to_array(rt: &mut Runtime, this_arg: JsValue) -> JsResult<
             count += 1;
         }
         Ok(arr)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn iterator_proto_for_each(
@@ -1866,12 +1798,9 @@ pub fn iterator_proto_for_each(
     procedure: JsValue,
 ) -> JsResult<JsValue> {
     let o = require_object_this(rt, this_arg, "forEach")?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[o, procedure]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[o, procedure])?;
+
         validate_callable_or_close(
             rt,
             o,
@@ -1896,9 +1825,7 @@ pub fn iterator_proto_for_each(
             counter += 1;
         }
         Ok(JsValue::UNDEFINED)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub fn iterator_proto_reduce(
@@ -1910,12 +1837,9 @@ pub fn iterator_proto_reduce(
     let reducer = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let has_init = args.len() >= 2;
     let init_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[o, reducer, init_val]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[o, reducer, init_val])?;
+
         validate_callable_or_close(
             rt,
             o,
@@ -1964,9 +1888,7 @@ pub fn iterator_proto_reduce(
             counter += 1;
         }
         Ok(acc)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 pub enum IterPredMode {
@@ -1987,12 +1909,9 @@ pub fn iterator_proto_predicate(
         IterPredMode::Find => "find",
     };
     let o = require_object_this(rt, this_arg, label)?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[o, predicate]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[o, predicate])?;
+
         validate_callable_or_close(
             rt,
             o,
@@ -2048,7 +1967,5 @@ pub fn iterator_proto_predicate(
             IterPredMode::Every => JsValue::TRUE,
             IterPredMode::Find => JsValue::UNDEFINED,
         })
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }

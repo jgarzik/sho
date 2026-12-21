@@ -127,8 +127,7 @@ pub fn create_list_from_array_like(rt: &mut Runtime, arg_list: JsValue) -> JsRes
         rt.throw_type_error("CreateListFromArrayLike called on non-object");
         return Err(JsThrow);
     }
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<Vec<JsValue>> {
+    rt.with_shadow_scope(|rt| -> JsResult<Vec<JsValue>> {
         rt.root_push(arg_list)?;
         let len_v = rt.get_property_sym(arg_list, SYM_LENGTH)?;
         let len_f = to_integer_or_infinity(rt.to_number(len_v)?);
@@ -150,9 +149,7 @@ pub fn create_list_from_array_like(rt: &mut Runtime, arg_list: JsValue) -> JsRes
             out.push(elem);
         }
         Ok(out)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// ECMA-262 7.2.2 `IsArray(arg)` supporting Proxies and throwing on revoked Proxies.
@@ -189,8 +186,7 @@ pub fn mop_get_prototype_of(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Option
         return Ok(rt.heap.get_object(obj_ref).proto());
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<Option<GcRef>> {
+    rt.with_shadow_scope(|rt| -> JsResult<Option<GcRef>> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -215,9 +211,7 @@ pub fn mop_get_prototype_of(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Option
             return Err(JsThrow);
         }
         Ok(handler_proto)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[SetPrototypeOf]](V)`
@@ -242,8 +236,7 @@ pub fn mop_set_prototype_of(
         return Ok(true);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         let proto_val = proto.map_or(JsValue::NULL, JsValue::from_object);
@@ -268,9 +261,7 @@ pub fn mop_set_prototype_of(
             return Err(JsThrow);
         }
         Ok(true)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[IsExtensible]]()`
@@ -279,8 +270,7 @@ pub fn mop_is_extensible(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool> {
         return Ok(rt.heap.get_object(obj_ref).extensible);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -298,9 +288,7 @@ pub fn mop_is_extensible(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool> {
             return Err(JsThrow);
         }
         Ok(bool_res)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[PreventExtensions]]()`
@@ -310,8 +298,7 @@ pub fn mop_prevent_extensions(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool
         return Ok(true);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -328,9 +315,7 @@ pub fn mop_prevent_extensions(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool
             return Err(JsThrow);
         }
         Ok(bool_res)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// Descriptor snapshot used for Proxy invariant checks.
@@ -353,8 +338,7 @@ fn read_desc_info(rt: &mut Runtime, desc_val: JsValue) -> JsResult<Option<DescIn
         rt.throw_type_error("Property description must be an object");
         return Err(JsThrow);
     };
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<Option<DescInfo>> {
+    rt.with_shadow_scope(|rt| -> JsResult<Option<DescInfo>> {
         rt.root_push(desc_val)?;
         let has_get = mop_has_property(rt, desc_ref, SYM_GET)?;
         let has_set = mop_has_property(rt, desc_ref, SYM_SET)?;
@@ -418,9 +402,7 @@ fn read_desc_info(rt: &mut Runtime, desc_val: JsValue) -> JsResult<Option<DescIn
             enumerable,
             configurable,
         }))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 fn build_complete_desc_object(rt: &mut Runtime, info: DescInfo) -> JsResult<JsValue> {
@@ -472,8 +454,7 @@ pub fn mop_get_own_property_descriptor(
         return Ok(rt.get_own_property_descriptor(obj_ref, key));
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -579,9 +560,7 @@ pub fn mop_get_own_property_descriptor(
         }
 
         build_complete_desc_object(rt, res_info)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[DefineOwnProperty]](P, Desc)` returning `bool` (false on rejection without throwing,
@@ -596,8 +575,7 @@ pub fn mop_define_own_property(
         return rt.ordinary_define_own_property(obj_ref, key, desc);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -674,9 +652,7 @@ pub fn mop_define_own_property(
             }
         }
         Ok(true)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[HasProperty]](P)`
@@ -703,8 +679,7 @@ pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResul
         return Ok(false);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -737,9 +712,7 @@ pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResul
             }
         }
         Ok(bool_res)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Get]](P, Receiver)` (ECMA-262 10.5.8).
@@ -750,8 +723,7 @@ pub fn proxy_get(
     receiver: JsValue,
 ) -> JsResult<JsValue> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -785,9 +757,7 @@ pub fn proxy_get(
             }
         }
         Ok(trap_res)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Set]](P, V, Receiver)` (ECMA-262 10.5.9).
@@ -799,8 +769,7 @@ pub fn proxy_set(
     receiver: JsValue,
 ) -> JsResult<bool> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -837,16 +806,13 @@ pub fn proxy_set(
             }
         }
         Ok(true)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Delete]](P)` (ECMA-262 10.5.10).
 pub fn proxy_delete(rt: &mut Runtime, proxy_ref: GcRef, key: SymId) -> JsResult<bool> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -879,9 +845,7 @@ pub fn proxy_delete(rt: &mut Runtime, proxy_ref: GcRef, key: SymId) -> JsResult<
             }
         }
         Ok(true)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[OwnPropertyKeys]]()` (ECMA-262 10.5.11 + OrdinaryOwnPropertyKeys).
@@ -890,8 +854,7 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
         return rt.ordinary_own_property_keys(obj_ref);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<Vec<SymId>> {
+    rt.with_shadow_scope(|rt| -> JsResult<Vec<SymId>> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -973,9 +936,7 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
             return Err(JsThrow);
         }
         Ok(trap_keys)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Call]](thisArgument, argumentsList)` (ECMA-262 10.5.12).
@@ -986,8 +947,7 @@ pub fn proxy_call(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -1002,9 +962,7 @@ pub fn proxy_call(
         let arg_arr = rt.alloc_array(args.to_vec());
         rt.root_push(arg_arr)?;
         rt.call_value(trap, handler_val, &[target_val, this_arg, arg_arr])
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Construct]](argumentsList, newTarget)` (ECMA-262 10.5.13).
@@ -1015,8 +973,7 @@ pub fn proxy_construct(
     new_target: JsValue,
 ) -> JsResult<JsValue> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -1036,9 +993,7 @@ pub fn proxy_construct(
             return Err(JsThrow);
         }
         Ok(out)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,8 +1019,7 @@ pub fn call_proxy_or_reflect(
         NativeFn::ProxyRevocable => {
             let p = proxy_create(rt, arg(0), arg(1))?;
             let p_val = JsValue::from_object(p);
-            let saved = rt.shadow.sp();
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
                 rt.root_push(p_val)?;
                 let revoke_fn = rt.heap.alloc_object(JsObject::new_function(
                     Some(rt.intrinsics.function_proto),
@@ -1091,9 +1045,7 @@ pub fn call_proxy_or_reflect(
                     PropertyAttrs::DATA_DEFAULT,
                 );
                 Ok(out)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
 
         // ---- Reflect.* ----

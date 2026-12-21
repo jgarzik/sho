@@ -98,9 +98,10 @@ pub(super) fn call_object_native(
             }
             if let Some(props_ref) = props_val.as_object_ref() {
                 let keys = rt.own_enumerable_property_keys(props_ref)?;
-                let saved = rt.shadow.sp();
-                let mut pairs: Vec<(crate::value::SymId, JsValue)> = Vec::with_capacity(keys.len());
-                let res = (|| -> JsResult<()> {
+                let res = rt.with_shadow_scope(|rt| -> JsResult<()> {
+                    let mut pairs: Vec<(crate::value::SymId, JsValue)> =
+                        Vec::with_capacity(keys.len());
+
                     for k in keys {
                         let desc = rt.get_property_sym(props_val, k)?;
                         rt.root_push(desc)?;
@@ -110,8 +111,7 @@ pub(super) fn call_object_native(
                         rt.define_property_from_desc(obj_ref, k, desc)?;
                     }
                     Ok(())
-                })();
-                rt.shadow.pop_to(saved);
+                });
                 res?;
             }
             Ok(arg(0))
@@ -232,13 +232,7 @@ pub(super) fn call_object_native(
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sym = rt.interner.intern_js_string(&k);
-                let val = match rt.get_property_sym(v, sym) {
-                    Ok(x) => x,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                };
+                let val = rt.get_property_sym(v, sym)?;
                 push_array_elem(rt, out_ref, val);
             }
             rt.shadow.pop_to(saved_sp);
@@ -253,18 +247,9 @@ pub(super) fn call_object_native(
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sym = rt.interner.intern_js_string(&k);
-                let prop_val = match rt.get_property_sym(v, sym) {
-                    Ok(x) => x,
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                };
+                let prop_val = rt.get_property_sym(v, sym)?;
                 let p_sp = rt.shadow.sp();
-                if rt.root_push(prop_val).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
+                rt.root_push(prop_val)?;
                 let key_val = rt.alloc_string(k);
                 let pair = rt.alloc_array(vec![key_val, prop_val]);
                 rt.shadow.pop_to(p_sp);
@@ -520,13 +505,7 @@ pub(super) fn call_object_native(
             }
             let saved_sp = rt.shadow.sp();
             rt.root_push(this_arg)?;
-            let custom_tag = match rt.get_property_sym(this_arg, SYM_WK_TO_STRING_TAG) {
-                Ok(v) => v,
-                Err(JsThrow) => {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-            };
+            let custom_tag = rt.get_property_sym(this_arg, SYM_WK_TO_STRING_TAG)?;
             let tag = if let Some(s_ref) = custom_tag.as_string_ref() {
                 rt.heap.get_string(s_ref).to_rust_string_lossy()
             } else if this_arg.is_bool() {

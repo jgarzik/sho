@@ -1106,8 +1106,7 @@ fn construct_typed_array(
     }
 
     // Case C: iterable or array-like object
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         rt.root_push(first)?;
         let iter_method = rt.get_method(first, SYM_WK_ITERATOR)?;
         let (_, items_val, items_ref) = alloc_rooted_empty_array(rt)?;
@@ -1154,9 +1153,7 @@ fn construct_typed_array(
             write_typed_array_elem(rt, ta_ref, i, v)?;
         }
         Ok(ta_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 fn create_ta_iterator(rt: &mut Runtime, this_arg: JsValue, kind: IterKind) -> JsResult<JsValue> {
@@ -1627,16 +1624,14 @@ pub fn call_typed_array_native(
             let len_v = JsValue::from_number(args.len() as f64);
             let out = rt.construct_value(this_arg, &[len_v])?;
             let (out_ref, _) = require_typed_array(rt, out)?;
-            let saved = rt.shadow.sp();
-            rt.root_push(out)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(out)?;
+
                 for (i, &v) in args.iter().enumerate() {
                     write_typed_array_elem(rt, out_ref, i, v)?;
                 }
                 Ok(out)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
         NativeFn::TypedArrayFrom => {
             if !rt.is_constructor(this_arg) {
@@ -1651,8 +1646,7 @@ pub fn call_typed_array_native(
                 rt.throw_type_error("TypedArray.from mapFn is not callable");
                 return Err(JsThrow);
             }
-            let saved = rt.shadow.sp();
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
                 rt.root_push(this_arg)?;
                 rt.root_push(src)?;
                 let (_, _, items_ref) = alloc_rooted_empty_array(rt)?;
@@ -1693,9 +1687,7 @@ pub fn call_typed_array_native(
                     write_typed_array_elem(rt, out_ref, i, val)?;
                 }
                 Ok(out)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
 
         // ---- TypedArray.prototype accessors ----
@@ -1873,17 +1865,15 @@ pub fn call_typed_array_native(
             let ab = alloc_array_buffer(rt, count * elem_size)?;
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, count);
             let out_val = JsValue::from_object(out_ref);
-            let saved = rt.shadow.sp();
-            rt.root_push(out_val)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(out_val)?;
+
                 for i in 0..count {
                     let v = read_typed_array_elem(rt, ta_ref, begin + i);
                     write_typed_array_elem(rt, out_ref, i, v)?;
                 }
                 Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
         NativeFn::TypedArrayProtoFill => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
@@ -1958,9 +1948,9 @@ pub fn call_typed_array_native(
             let ab = alloc_array_buffer(rt, ta.length * ta.kind.elem_size())?;
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
-            let saved = rt.shadow.sp();
-            rt.root_push(out_val)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(out_val)?;
+
                 for i in 0..ta.length {
                     let v = read_typed_array_elem(rt, ta_ref, i);
                     let mapped =
@@ -1968,9 +1958,7 @@ pub fn call_typed_array_native(
                     write_typed_array_elem(rt, out_ref, i, mapped)?;
                 }
                 Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
         NativeFn::TypedArrayProtoFilter => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
@@ -2390,17 +2378,15 @@ pub fn call_typed_array_native(
             let ab = alloc_array_buffer(rt, ta.length * elem_size)?;
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
-            let saved = rt.shadow.sp();
-            rt.root_push(out_val)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(out_val)?;
+
                 for i in 0..ta.length {
                     let v = read_typed_array_elem(rt, ta_ref, ta.length - 1 - i);
                     write_typed_array_elem(rt, out_ref, i, v)?;
                 }
                 Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
         NativeFn::TypedArrayProtoToSorted => {
             let cmp_fn = arg(0);
@@ -2450,9 +2436,9 @@ pub fn call_typed_array_native(
             } else {
                 JsValue::from_number(rt.to_number(arg(1))?)
             };
-            let saved = rt.shadow.sp();
-            rt.root_push(coerced)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(coerced)?;
+
                 let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
                     rt.throw_type_error("TypedArray buffer is detached or out of bounds");
                     return Err(JsThrow);
@@ -2476,9 +2462,7 @@ pub fn call_typed_array_native(
                     write_typed_array_elem(rt, out_ref, i, v)?;
                 }
                 Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
         NativeFn::TypedArrayProtoAt => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
@@ -2772,8 +2756,7 @@ pub fn call_typed_array_native(
             }
             let woken_count = woken.len();
             if woken_count > 0 {
-                let saved = rt.shadow.sp();
-                let res = (|| -> JsResult<()> {
+                let res = rt.with_shadow_scope(|rt| -> JsResult<()> {
                     for w in &woken {
                         rt.root_push(w.resolve_fn)?;
                     }
@@ -2786,8 +2769,7 @@ pub fn call_typed_array_native(
                         let _ = rt.call_value(w.resolve_fn, JsValue::UNDEFINED, &[ok_str]);
                     }
                     Ok(())
-                })();
-                rt.shadow.pop_to(saved);
+                });
                 res?;
             }
             Ok(JsValue::from_number(woken_count as f64))
@@ -2840,9 +2822,9 @@ pub fn call_typed_array_native(
             };
             let res_obj = rt.alloc_ordinary_object();
             let res_ref = res_obj.as_object_ref().unwrap();
-            let saved = rt.shadow.sp();
-            rt.root_push(res_obj)?;
-            let out = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(res_obj)?;
+
                 let sym_async = rt.interner.intern("async");
                 let sym_value = rt.interner.intern("value");
                 if !equal {
@@ -2913,9 +2895,7 @@ pub fn call_typed_array_native(
                     PropertyAttrs::DATA_DEFAULT,
                 );
                 Ok(res_obj)
-            })();
-            rt.shadow.pop_to(saved);
-            out
+            })
         }
         _ => unreachable!("unexpected NativeFn in call_typed_array_native"),
     }

@@ -1394,7 +1394,7 @@ impl Runtime {
     /// Executes `f` inside an RAII [`ShadowScope`] that automatically restores
     /// `self.shadow` on every return or `?` exit path.
     #[inline]
-    pub fn with_shadow_scope<R>(&mut self, f: impl FnOnce(&mut ShadowScope<'_>) -> R) -> R {
+    pub fn with_shadow_scope<R>(&mut self, f: impl FnOnce(&mut Runtime) -> R) -> R {
         let mut scope = self.shadow_scope();
         f(&mut scope)
     }
