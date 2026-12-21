@@ -543,11 +543,37 @@ mod abi {
             if max_requests != 0 && handled >= max_requests {
                 break;
             }
-            let Ok((client_cap, parsed_req)) = crate::http::accept_http_client(listener_cap) else {
-                if max_requests != 0 {
-                    handled += 1;
+            let (client_cap, parsed_req) = match crate::http::accept_http_client(listener_cap) {
+                Ok(v) => v,
+                Err(crate::http::AcceptError::ClientRequest) => {
+                    if max_requests != 0 {
+                        handled += 1;
+                    }
+                    continue;
                 }
-                continue;
+                Err(crate::http::AcceptError::Listener(status)) => {
+                    if matches!(
+                        status,
+                        crate::host::RING_EPERM
+                            | crate::host::RING_ECLOSED
+                            | crate::host::RING_EINVAL
+                            | crate::host::RING_ENOENT
+                    ) {
+                        loop_err = Some(format!("HTTP listener accept failed ({status})"));
+                        break;
+                    }
+                    if max_requests != 0 {
+                        handled += 1;
+                    }
+                    // Brief 10 ms backoff on transient accept errors (e.g. EMFILE)
+                    // so --serve never busy-spins at 100% CPU.
+                    let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
+                        opcode: crate::host::OP_TIMEOUT,
+                        arg: 10_000_000,
+                        ..crate::host::GuestSqe::default()
+                    });
+                    continue;
+                }
             };
             let inserted = ACTIVE.with(|c| {
                 let mut g = c.borrow_mut();
@@ -1024,6 +1050,12 @@ mod tests {
             parse_authority("[::1]:8080", 80).unwrap(),
             ("::1".to_owned(), 8080)
         );
+        // Reject malformed authorities: empty host, signed port, non-IPv6 brackets.
+        assert!(parse_authority("", 80).is_err());
+        assert!(parse_authority(":8080", 80).is_err());
+        assert!(parse_authority("[]:8080", 80).is_err());
+        assert!(parse_authority("example.com:+80", 80).is_err());
+        assert!(parse_authority("[example.com]:80", 80).is_err());
 
         // Chunked response with trailers
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: yes\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trail: end\r\n\r\n";
@@ -1031,8 +1063,64 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, b"hello world");
         assert!(hdrs.iter().any(|(k, v)| k == "x-test" && v == b"yes"));
-        let tr = trailers.expect("trailers");
-        assert_eq!(tr, vec![("x-trail".to_owned(), b"end".to_vec())]);
+        assert_eq!(
+            trailers.unwrap(),
+            vec![("x-trail".to_owned(), b"end".to_vec())]
+        );
+
+        // Smuggling regressions: bare LF in value, signed chunk size, duplicate TE, missing/dup Host.
+        assert!(
+            parse_http1_request(b"GET / HTTP/1.1\r\nHost: a\r\nX-A: v\nInjected: 1\r\n\r\n")
+                .is_err()
+        );
+        assert!(
+            parse_http1_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_http1_request(
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            )
+            .is_err()
+        );
+        assert!(parse_http1_request(b"GET / HTTP/1.1\r\n\r\n").is_err());
+        assert!(parse_http1_request(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").is_err());
+
+        // RFC 9112 §6.3: HEAD / 204 / 304 responses have empty bodies regardless of Content-Length
+        // and serialize_http1_response omits Content-Length & body for 204 and strips hop-by-hop.
+        let head_resp = crate::http::parse_http1_response_checked(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n",
+            false,
+            true,
+        )
+        .expect("HEAD response with Content-Length > 0");
+        assert_eq!(head_resp.0, 200);
+        assert!(head_resp.2.is_empty());
+        let resp_204 = crate::http::parse_http1_response_checked(
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            false,
+            false,
+        )
+        .expect("204 without close_notify");
+        assert_eq!(resp_204.0, 204);
+        assert!(resp_204.2.is_empty());
+        let wire_204 = serialize_http1_response(
+            204,
+            &[
+                ("upgrade".to_owned(), b"websocket".to_vec()),
+                ("x-bad".to_owned(), b"a\nb".to_vec()),
+                ("x-ok".to_owned(), b"1".to_vec()),
+            ],
+            b"ignored",
+        );
+        let wire_204_s = core::str::from_utf8(&wire_204).unwrap();
+        assert!(!wire_204_s.contains("Content-Length:"));
+        assert!(!wire_204_s.contains("upgrade"));
+        assert!(!wire_204_s.contains("x-bad"));
+        assert!(wire_204_s.contains("x-ok: 1\r\n"));
+        assert!(wire_204_s.ends_with("\r\n\r\n"));
 
         // Request parse + response serialize round-trip
         let req = parse_http1_request(

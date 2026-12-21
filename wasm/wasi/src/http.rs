@@ -6,10 +6,10 @@
 use crate::canon::read_cabi_string;
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::{
-    CoreVal, GuestSqe, NET_AF_INET, NET_AF_INET6, NET_OPT_REUSEADDR, NET_OPT_REUSEPORT,
-    NET_SOCK_STREAM, NET_SOCKOPT_LOCAL_ADDR, OP_IO_CLOSE, OP_NET_ACCEPT, OP_NET_BIND,
-    OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SOCKET, OP_NET_SOCKOPT,
-    RING_EPERM, guest_mem_read, ipc_call, ring_submit_one,
+    CoreVal, GuestSqe, MAX_IO_CHUNK_BYTES, NET_AF_INET, NET_AF_INET6, NET_OPT_REUSEADDR,
+    NET_OPT_REUSEPORT, NET_SOCK_STREAM, NET_SOCKOPT_LOCAL_ADDR, OP_IO_CLOSE, OP_NET_ACCEPT,
+    OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SOCKET,
+    OP_NET_SOCKOPT, RING_EPERM, guest_mem_read, ipc_call, ring_submit_one,
 };
 use crate::plan::StringEncoding;
 use crate::resources::{
@@ -460,7 +460,7 @@ fn dispatch_http_types(
                 unreachable!();
             };
             let buf_id = rt.alloc_stream_buffer();
-            let h = rt.resources.insert(HostResource::HttpOutgoingRequest {
+            let h = match rt.resources.insert(HostResource::HttpOutgoingRequest {
                 method: HttpMethod::Get,
                 scheme: None,
                 authority: None,
@@ -468,7 +468,13 @@ fn dispatch_http_types(
                 headers: entries,
                 body_buf_id: buf_id,
                 body_taken: false,
-            })?;
+            }) {
+                Ok(id) => id,
+                Err(e) => {
+                    rt.stream_buffers.remove(&buf_id);
+                    return Err(e);
+                }
+            };
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
         "[method]outgoing-request.body" => {
@@ -995,12 +1001,18 @@ fn dispatch_http_types(
                 unreachable!();
             };
             let buf_id = rt.alloc_stream_buffer();
-            let h = rt.resources.insert(HostResource::HttpOutgoingResponse {
+            let h = match rt.resources.insert(HostResource::HttpOutgoingResponse {
                 status: 200,
                 headers: entries,
                 body_buf_id: buf_id,
                 body_taken: false,
-            })?;
+            }) {
+                Ok(id) => id,
+                Err(e) => {
+                    rt.stream_buffers.remove(&buf_id);
+                    return Err(e);
+                }
+            };
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
         "[method]outgoing-response.status-code" => {
@@ -1139,10 +1151,13 @@ fn handle_outgoing_request(
     else {
         unreachable!();
     };
-    if has_opts {
-        let _ = rt.resources.drop_matching(opts_h, |r| {
+    if has_opts
+        && let Err(e) = rt.resources.drop_matching(opts_h, |r| {
             matches!(r, HostResource::HttpRequestOptions { .. })
-        })?;
+        })
+    {
+        rt.stream_buffers.remove(&body_buf_id);
+        return Err(e);
     }
 
     if authority.as_deref().unwrap_or("").is_empty() {
@@ -1154,7 +1169,7 @@ fn handle_outgoing_request(
         return Ok(DispatchStep::Done(Vec::new()));
     }
 
-    let fh = rt
+    let fh = match rt
         .resources
         .insert(HostResource::HttpFutureIncomingResponse {
             pending: Some(PendingHttpRequest {
@@ -1167,7 +1182,13 @@ fn handle_outgoing_request(
             }),
             result: None,
             taken: false,
-        })?;
+        }) {
+        Ok(id) => id,
+        Err(e) => {
+            rt.stream_buffers.remove(&body_buf_id);
+            return Err(e);
+        }
+    };
     let mut ret = [0u8; 40];
     ret[0] = 0; // Ok
     ret[8..12].copy_from_slice(&fh.to_le_bytes());
@@ -1279,7 +1300,21 @@ fn execute_http_request(
         ..GuestSqe::default()
     });
     let (raw_bytes, eof_authenticated) = raw_resp?;
-    parse_http1_response_checked(&raw_bytes, eof_authenticated)
+    parse_http1_response_checked(
+        &raw_bytes,
+        eof_authenticated,
+        req.method == HttpMethod::Head,
+    )
+}
+
+fn is_hop_by_hop_or_managed_header(name: &str, strip_host: bool) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("upgrade")
+        || (strip_host && name.eq_ignore_ascii_case("host"))
 }
 
 fn serialize_http1_request(
@@ -1297,12 +1332,12 @@ fn serialize_http1_request(
     out.extend_from_slice(authority.as_bytes());
     out.extend_from_slice(b"\r\nConnection: close\r\n");
     for (k, v) in &req.headers {
-        // Always emit exact Content-Length derived from `body.len()` so a
-        // guest-supplied mismatched Content-Length cannot smuggle requests.
-        if k.eq_ignore_ascii_case("content-length")
-            || k.eq_ignore_ascii_case("host")
-            || k.eq_ignore_ascii_case("connection")
-            || k.eq_ignore_ascii_case("transfer-encoding")
+        // Always emit exact Content-Length derived from `body.len()`, strip
+        // hop-by-hop headers, and reject any invalid header syntax (e.g.
+        // headers forwarded from an incoming message).
+        if is_hop_by_hop_or_managed_header(k, true)
+            || !is_valid_header_name(k)
+            || !is_valid_header_value(v)
         {
             continue;
         }
@@ -1327,11 +1362,12 @@ fn serialize_http1_request(
 fn tcp_send_all(cap: u32, data: &[u8]) -> Result<(), u8> {
     let mut off = 0usize;
     while off < data.len() {
+        let chunk = (data.len() - off).min(MAX_IO_CHUNK_BYTES);
         let cqe = ring_submit_one(GuestSqe {
             opcode: OP_NET_SEND,
             handle: cap,
             ptr: data[off..].as_ptr() as u32,
-            len: (data.len() - off) as u32,
+            len: chunk as u32,
             ..GuestSqe::default()
         });
         if cqe.status <= 0 {
@@ -1449,7 +1485,7 @@ fn run_https_session(
     sock_cap: u32,
     req_bytes: &[u8],
 ) -> Result<(Vec<u8>, bool), u8> {
-    const TLS_PLAIN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+    const TLS_PLAIN_CHUNK_BYTES: usize = 512 * 1024;
     let mut resp = Vec::with_capacity(4096);
     let mut recv_buf = [0u8; 16_384];
 
@@ -1480,8 +1516,11 @@ fn run_https_session(
         hs_done = done;
         peer_eof = eof;
     }
+    if !hs_done {
+        return Err(HTTP_ERR_TLS_PROTOCOL_ERROR);
+    }
 
-    // 2. Stream HTTP request plaintext in bounded <=2 MiB chunks.
+    // 2. Stream HTTP request plaintext in bounded <=512 KiB chunks.
     for chunk in req_bytes.chunks(TLS_PLAIN_CHUNK_BYTES) {
         let (_, eof, plain, cipher) = tls_feed(svc_handle, tls_id, chunk, &[])?;
         if !cipher.is_empty() {
@@ -1530,13 +1569,22 @@ fn run_https_session(
 // HTTP/1.1 parser & serializer (shared by client and incoming-handler server)
 // ---------------------------------------------------------------------------
 
-pub fn parse_http1_response(raw: &[u8]) -> Result<ParsedHttpResponse, u8> {
-    parse_http1_response_checked(raw, true)
+fn trim_ows(s: &str) -> &str {
+    s.trim_matches([' ', '\t'])
 }
 
-fn parse_http1_response_checked(
+fn has_bare_ctl_line_break(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
+pub fn parse_http1_response(raw: &[u8]) -> Result<ParsedHttpResponse, u8> {
+    parse_http1_response_checked(raw, true, false)
+}
+
+pub fn parse_http1_response_checked(
     raw: &[u8],
     eof_authenticated: bool,
+    is_head: bool,
 ) -> Result<ParsedHttpResponse, u8> {
     let hdr_end = find_crlf2(raw).ok_or(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE)?;
     if hdr_end > MAX_HTTP_HEADER_BYTES {
@@ -1545,18 +1593,30 @@ fn parse_http1_response_checked(
     let head = core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
     let mut lines = head.split("\r\n");
     let status_line = lines.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
+    if has_bare_ctl_line_break(status_line) {
+        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+    }
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
     }
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
+    let status_str = parts.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
+    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+    }
+    let status: u16 = status_str
+        .parse()
+        .ok()
         .filter(|&c| (100..=599).contains(&c))
         .ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
 
     let (headers, content_len, is_chunked) = parse_header_lines(lines)?;
+    // RFC 9112 §6.3: responses to HEAD and 1xx/204/304 status codes never carry
+    // a message body regardless of Content-Length or Transfer-Encoding.
+    if is_head || (100..200).contains(&status) || status == 204 || status == 304 {
+        return Ok((status, headers, Vec::new(), None));
+    }
     let body_raw = &raw[hdr_end + 4..];
     let (body, trailers) = if is_chunked {
         decode_chunked_body(body_raw)?
@@ -1593,18 +1653,27 @@ pub fn parse_http1_request(raw: &[u8]) -> Result<ParsedHttpRequest, u8> {
     let head = core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
     let mut lines = head.split("\r\n");
     let req_line = lines.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
+    if has_bare_ctl_line_break(req_line) {
+        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+    }
     let mut parts = req_line.split(' ');
     let method_str = parts.next().ok_or(HTTP_ERR_HTTP_REQUEST_METHOD_INVALID)?;
     let path = parts.next().ok_or(HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
     let version = parts.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
     if parts.next().is_some()
         || path.is_empty()
+        || !path.bytes().all(|b| b > 0x20 && b != 0x7f)
         || (version != "HTTP/1.1" && version != "HTTP/1.0")
         || !is_valid_header_name(method_str)
     {
         return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
     }
     let (headers, content_len, is_chunked) = parse_header_lines(lines)?;
+    let host_count = headers.iter().filter(|(k, _)| k == "host").count();
+    if version == "HTTP/1.1" && host_count != 1 {
+        // RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one Host header.
+        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+    }
     let authority = headers
         .iter()
         .find(|(k, _)| k == "host")
@@ -1639,6 +1708,9 @@ fn parse_header_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Parsed
     let mut content_len: Option<usize> = None;
     let mut is_chunked = false;
     for line in lines {
+        if has_bare_ctl_line_break(line) {
+            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+        }
         if line.is_empty() {
             continue;
         }
@@ -1651,7 +1723,10 @@ fn parse_header_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Parsed
             return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
         }
         let name_lower = name.to_ascii_lowercase();
-        let val_trimmed = val.trim();
+        let val_trimmed = trim_ows(val);
+        if !is_valid_header_value(val_trimmed.as_bytes()) {
+            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+        }
         if name_lower == "content-length" {
             if is_chunked {
                 // RFC 9112 §6.3: reject messages containing both TE and CL.
@@ -1674,7 +1749,8 @@ fn parse_header_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Parsed
             }
             content_len = Some(parsed);
         } else if name_lower == "transfer-encoding" {
-            if content_len.is_some() {
+            if content_len.is_some() || is_chunked {
+                // Reject both TE+CL and duplicate Transfer-Encoding headers.
                 return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
             }
             if !val_trimmed.eq_ignore_ascii_case("chunked") {
@@ -1688,6 +1764,17 @@ fn parse_header_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Parsed
     Ok((headers, content_len, is_chunked))
 }
 
+fn parse_chunk_size_line(size_line: &str) -> Result<usize, u8> {
+    if has_bare_ctl_line_break(size_line) {
+        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+    }
+    let hex = trim_ows(size_line.split(';').next().unwrap_or(""));
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+    }
+    usize::from_str_radix(hex, 16).map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)
+}
+
 fn decode_chunked_body(raw: &[u8]) -> Result<(Vec<u8>, Option<HeaderList>), u8> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -1695,8 +1782,7 @@ fn decode_chunked_body(raw: &[u8]) -> Result<(Vec<u8>, Option<HeaderList>), u8> 
         let crlf = find_crlf(&raw[pos..]).ok_or(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE)?;
         let size_line = core::str::from_utf8(&raw[pos..pos + crlf])
             .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
+        let chunk_len = parse_chunk_size_line(size_line)?;
         pos += crlf + 2;
         if chunk_len == 0 {
             // Optional trailing headers strictly terminated by `\r\n`.
@@ -1712,11 +1798,18 @@ fn decode_chunked_body(raw: &[u8]) -> Result<(Vec<u8>, Option<HeaderList>), u8> 
                 };
                 let line = core::str::from_utf8(&raw[pos..pos + line_end])
                     .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-                let (k, v) = line.split_once(':').ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-                if !is_valid_header_name(k) || trailers.len() >= MAX_HTTP_HEADERS {
+                if has_bare_ctl_line_break(line) {
                     return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
                 }
-                trailers.push((k.to_ascii_lowercase(), v.trim().as_bytes().to_vec()));
+                let (k, v) = line.split_once(':').ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
+                let vt = trim_ows(v);
+                if !is_valid_header_name(k)
+                    || !is_valid_header_value(vt.as_bytes())
+                    || trailers.len() >= MAX_HTTP_HEADERS
+                {
+                    return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+                }
+                trailers.push((k.to_ascii_lowercase(), vt.as_bytes().to_vec()));
                 pos += line_end + 2;
             }
             if !saw_end {
@@ -1746,6 +1839,92 @@ fn decode_chunked_body(raw: &[u8]) -> Result<(Vec<u8>, Option<HeaderList>), u8> 
     }
 }
 
+/// Incremental O(N) chunked framing scanner used during server socket reads so
+/// large chunked requests never trigger O(N²) full-body re-decodes.
+enum ChunkScanState {
+    SizeLine,
+    Data(usize),
+    Trailers,
+}
+
+struct ChunkFrameScanner {
+    pos: usize,
+    total_body: usize,
+    trailer_count: usize,
+    state: ChunkScanState,
+}
+
+impl ChunkFrameScanner {
+    fn new() -> Self {
+        Self {
+            pos: 0,
+            total_body: 0,
+            trailer_count: 0,
+            state: ChunkScanState::SizeLine,
+        }
+    }
+
+    /// Advances over `buf`, returning `Ok(true)` when the final `0\r\n...\r\n`
+    /// terminator has been reached, `Ok(false)` when more bytes are needed, or
+    /// `Err(())` on invalid framing/limits.
+    fn advance(&mut self, buf: &[u8]) -> Result<bool, ()> {
+        loop {
+            match self.state {
+                ChunkScanState::SizeLine => {
+                    let Some(crlf) = find_crlf(&buf[self.pos..]) else {
+                        return Ok(false);
+                    };
+                    let size_line =
+                        core::str::from_utf8(&buf[self.pos..self.pos + crlf]).map_err(|_| ())?;
+                    let chunk_len = parse_chunk_size_line(size_line).map_err(|_| ())?;
+                    self.pos += crlf + 2;
+                    if chunk_len == 0 {
+                        self.state = ChunkScanState::Trailers;
+                    } else {
+                        self.total_body = self
+                            .total_body
+                            .checked_add(chunk_len)
+                            .filter(|&t| t <= MAX_HTTP_BODY_BYTES)
+                            .ok_or(())?;
+                        self.state = ChunkScanState::Data(chunk_len);
+                    }
+                }
+                ChunkScanState::Data(chunk_len) => {
+                    let Some(end) = self
+                        .pos
+                        .checked_add(chunk_len)
+                        .and_then(|e| e.checked_add(2))
+                    else {
+                        return Err(());
+                    };
+                    if end > buf.len() {
+                        return Ok(false);
+                    }
+                    if &buf[end - 2..end] != b"\r\n" {
+                        return Err(());
+                    }
+                    self.pos = end;
+                    self.state = ChunkScanState::SizeLine;
+                }
+                ChunkScanState::Trailers => {
+                    if self.pos + 2 <= buf.len() && &buf[self.pos..self.pos + 2] == b"\r\n" {
+                        self.pos += 2;
+                        return Ok(true);
+                    }
+                    let Some(line_end) = find_crlf(&buf[self.pos..]) else {
+                        return Ok(false);
+                    };
+                    self.trailer_count += 1;
+                    if self.trailer_count > MAX_HTTP_HEADERS {
+                        return Err(());
+                    }
+                    self.pos += line_end + 2;
+                }
+            }
+        }
+    }
+}
+
 pub fn serialize_http1_response(
     status: u16,
     headers: &[(String, Vec<u8>)],
@@ -1768,14 +1947,16 @@ pub fn serialize_http1_response(
         503 => "Service Unavailable",
         _ => "OK",
     };
-    let mut out = Vec::with_capacity(256 + body.len());
+    let forbid_content_length = (100..200).contains(&status) || status == 204;
+    let forbid_body = forbid_content_length || status == 304;
+    let mut out = Vec::with_capacity(256 + if forbid_body { 0 } else { body.len() });
     out.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
     for (k, v) in headers {
-        // Always emit exact Content-Length derived from `body.len()` so
-        // mismatched guest Content-Length headers cannot smuggle responses.
-        if k.eq_ignore_ascii_case("content-length")
-            || k.eq_ignore_ascii_case("connection")
-            || k.eq_ignore_ascii_case("transfer-encoding")
+        // Always emit exact Content-Length derived from `body.len()`, strip
+        // hop-by-hop headers, and reject any invalid header syntax.
+        if is_hop_by_hop_or_managed_header(k, false)
+            || !is_valid_header_name(k)
+            || !is_valid_header_value(v)
         {
             continue;
         }
@@ -1784,9 +1965,14 @@ pub fn serialize_http1_response(
         out.extend_from_slice(v);
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    if !forbid_content_length {
+        let len = if forbid_body { 0 } else { body.len() };
+        out.extend_from_slice(format!("Content-Length: {len}\r\n").as_bytes());
+    }
     out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out.extend_from_slice(body);
+    if !forbid_body {
+        out.extend_from_slice(body);
+    }
     out
 }
 
@@ -1875,22 +2061,27 @@ pub fn bind_http_listener(bind_addr: &str, reuse_port: bool) -> Result<(u32, u16
     Ok((cap, actual_port))
 }
 
+pub enum AcceptError {
+    Listener(i32),
+    ClientRequest,
+}
+
 /// Accepts one TCP client and reads a complete HTTP/1.1 request from it.
-pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest), String> {
+pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest), AcceptError> {
     let acqe = ring_submit_one(GuestSqe {
         opcode: OP_NET_ACCEPT,
         handle: listener_cap,
         ..GuestSqe::default()
     });
     if acqe.status < 0 {
-        return Err(format!("accept failed ({})", acqe.status));
+        return Err(AcceptError::Listener(acqe.status));
     }
     let client_cap = acqe.aux;
     let mut raw = Vec::with_capacity(4096);
     let mut buf = [0u8; 16_384];
     let mut hdr_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
-    let mut is_chunked = false;
+    let mut chunk_scanner: Option<ChunkFrameScanner> = None;
 
     loop {
         let rcqe = ring_submit_one(GuestSqe {
@@ -1910,7 +2101,7 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
                 handle: client_cap,
                 ..GuestSqe::default()
             });
-            return Err("incoming HTTP request exceeds size limit".to_owned());
+            return Err(AcceptError::ClientRequest);
         }
         raw.extend_from_slice(&buf[..n]);
         if hdr_end.is_none() {
@@ -1924,8 +2115,9 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
                     .and_then(|head| parse_header_lines(head.split("\r\n").skip(1)).ok())
                 {
                     Some((_, cl, chunked)) => {
-                        is_chunked = chunked;
-                        if !chunked {
+                        if chunked {
+                            chunk_scanner = Some(ChunkFrameScanner::new());
+                        } else {
                             expected_total = Some(he + 4 + cl.unwrap_or(0));
                         }
                     }
@@ -1941,10 +2133,10 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
         {
             break;
         }
-        if is_chunked && let Some(he) = hdr_end {
-            match decode_chunked_body(&raw[he + 4..]) {
-                Ok(_) | Err(HTTP_ERR_HTTP_PROTOCOL_ERROR) => break,
-                Err(_) => {}
+        if let (Some(he), Some(scanner)) = (hdr_end, chunk_scanner.as_mut()) {
+            match scanner.advance(&raw[he + 4..]) {
+                Ok(true) | Err(()) => break,
+                Ok(false) => {}
             }
         }
     }
@@ -1960,7 +2152,7 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
                 handle: client_cap,
                 ..GuestSqe::default()
             });
-            Err("malformed incoming HTTP/1.1 request".to_owned())
+            Err(AcceptError::ClientRequest)
         }
     }
 }
@@ -1978,14 +2170,27 @@ pub fn write_and_close_http_client(client_cap: u32, wire_response: &[u8]) {
 // Parsing & ABI helpers
 // ---------------------------------------------------------------------------
 
+fn parse_strict_port(pstr: &str) -> Result<u16, u8> {
+    if pstr.is_empty() || !pstr.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HTTP_ERR_HTTP_REQUEST_URI_INVALID);
+    }
+    pstr.parse::<u16>()
+        .map_err(|_| HTTP_ERR_HTTP_REQUEST_URI_INVALID)
+}
+
 pub fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), u8> {
+    if authority.is_empty() {
+        return Err(HTTP_ERR_HTTP_REQUEST_URI_INVALID);
+    }
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, after) = rest
             .split_once(']')
             .ok_or(HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
+        if host.is_empty() || host.parse::<core::net::Ipv6Addr>().is_err() {
+            return Err(HTTP_ERR_HTTP_REQUEST_URI_INVALID);
+        }
         let port = if let Some(pstr) = after.strip_prefix(':') {
-            pstr.parse::<u16>()
-                .map_err(|_| HTTP_ERR_HTTP_REQUEST_URI_INVALID)?
+            parse_strict_port(pstr)?
         } else if after.is_empty() {
             default_port
         } else {
@@ -1993,12 +2198,10 @@ pub fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u1
         };
         Ok((host.to_owned(), port))
     } else if let Some((host, pstr)) = authority.rsplit_once(':') {
-        if host.contains(':') {
+        if host.is_empty() || host.contains(':') {
             return Err(HTTP_ERR_HTTP_REQUEST_URI_INVALID);
         }
-        let port = pstr
-            .parse::<u16>()
-            .map_err(|_| HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
+        let port = parse_strict_port(pstr)?;
         Ok((host.to_owned(), port))
     } else {
         Ok((authority.to_owned(), default_port))

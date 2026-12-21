@@ -119,7 +119,7 @@ pub fn dispatch_wasi_sockets(
             let h = arg_u32(args, 0);
             let _ = rt
                 .resources
-                .drop_matching(h, |r| matches!(r, HostResource::Network))?;
+                .drop_resource_matching(h, |r| matches!(r, HostResource::Network))?;
             Ok(DispatchStep::Done(Vec::new()))
         }
         ("wasi:sockets/ip-name-lookup", _) => dispatch_dns(rt, name, mem_id, encoding, args),
@@ -268,7 +268,7 @@ fn dispatch_dns(
         }
         "[resource-drop]resolve-address-stream" => {
             let h = arg_u32(args, 0);
-            let _ = rt.resources.drop_matching(h, |r| {
+            let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::ResolveAddressStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
@@ -297,6 +297,7 @@ pub fn resolve_host_to_wire_addrs(host: &str, port: u16) -> Result<Vec<Vec<u8>>,
     if cqe.status < 0 {
         let err = match cqe.status {
             RING_EPERM => SOCK_ERR_ACCESS_DENIED,
+            RING_ENOENT => SOCK_ERR_NAME_UNRESOLVABLE,
             RING_EIO if cqe.aux == 11 => SOCK_ERR_TEMPORARY_RESOLVER_FAILURE,
             RING_EIO if cqe.aux == 2 => SOCK_ERR_NAME_UNRESOLVABLE,
             _ => SOCK_ERR_PERMANENT_RESOLVER_FAILURE,
@@ -354,10 +355,12 @@ fn dispatch_tcp(
     match name {
         "[resource-drop]tcp-socket" => {
             let h = arg_u32(args, 0);
-            let res = rt
+            if let Some(res) = rt
                 .resources
-                .drop_matching(h, |r| matches!(r, HostResource::TcpSocket { .. }))?;
-            close_dropped_socket(&res);
+                .drop_resource_matching(h, |r| matches!(r, HostResource::TcpSocket { .. }))?
+            {
+                close_dropped_socket(&res);
+            }
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]tcp-socket.start-bind" => {
@@ -496,17 +499,23 @@ fn dispatch_tcp(
             let mut ret = [0u8; 12];
             match state {
                 TcpState::ConnectPending(None) => {
-                    if let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) {
-                        *state = TcpState::Connected;
-                    }
                     let in_h = rt.resources.insert(HostResource::InputStream {
                         kind: InputStreamKind::Socket { cap_handle },
                         closed: false,
                     })?;
-                    let out_h = rt.resources.insert(HostResource::OutputStream {
+                    let out_h = match rt.resources.insert(HostResource::OutputStream {
                         kind: OutputStreamKind::Socket { cap_handle },
                         closed: false,
-                    })?;
+                    }) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            let _ = rt.resources.drop_handle(in_h);
+                            return Err(e);
+                        }
+                    };
+                    if let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) {
+                        *state = TcpState::Connected;
+                    }
                     ret[0] = 0;
                     ret[4..8].copy_from_slice(&in_h.to_le_bytes());
                     ret[8..12].copy_from_slice(&out_h.to_le_bytes());
@@ -612,7 +621,13 @@ fn dispatch_tcp(
             let h = arg_u32(args, 0);
             let retptr = arg_u32(args, 1);
             let (cap_handle, _, state) = get_tcp(rt, h)?;
-            if matches!(state, TcpState::Unbound | TcpState::Closed) {
+            if !matches!(
+                state,
+                TcpState::Bound
+                    | TcpState::ListenPending(_)
+                    | TcpState::Listening
+                    | TcpState::Connected
+            ) {
                 return write_sockaddr_res(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
             }
             write_sockaddr_res(
@@ -904,22 +919,24 @@ fn dispatch_udp(
     match name {
         "[resource-drop]udp-socket" => {
             let h = arg_u32(args, 0);
-            let res = rt
+            if let Some(res) = rt
                 .resources
-                .drop_matching(h, |r| matches!(r, HostResource::UdpSocket { .. }))?;
-            close_dropped_socket(&res);
+                .drop_resource_matching(h, |r| matches!(r, HostResource::UdpSocket { .. }))?
+            {
+                close_dropped_socket(&res);
+            }
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]incoming-datagram-stream" => {
             let h = arg_u32(args, 0);
-            let _ = rt.resources.drop_matching(h, |r| {
+            let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::IncomingDatagramStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]outgoing-datagram-stream" => {
             let h = arg_u32(args, 0);
-            let _ = rt.resources.drop_matching(h, |r| {
+            let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::OutgoingDatagramStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
@@ -986,6 +1003,15 @@ fn dispatch_udp(
                 write_retptr(mem_id, retptr, &ret)?;
                 return Ok(DispatchStep::Done(Vec::new()));
             }
+            if !has_remote && state == UdpState::Connected {
+                // Linux UDP disconnect requires `connect(AF_UNSPEC)`, which is
+                // not exposed by OP_NET_CONNECT; fail explicitly rather than
+                // desynchronizing guest state from the connected OS socket.
+                ret[0] = 1;
+                ret[4] = SOCK_ERR_NOT_SUPPORTED;
+                write_retptr(mem_id, retptr, &ret)?;
+                return Ok(DispatchStep::Done(Vec::new()));
+            }
             let mut connected = false;
             let mut remote_wasi = None;
             if has_remote {
@@ -1014,6 +1040,20 @@ fn dispatch_udp(
                 connected = true;
                 remote_wasi = wire_to_wasi_sockaddr(&wire);
             }
+            let in_h = rt
+                .resources
+                .insert(HostResource::IncomingDatagramStream { cap_handle, family })?;
+            let out_h = match rt.resources.insert(HostResource::OutgoingDatagramStream {
+                cap_handle,
+                family,
+                remote_addr: remote_wasi,
+            }) {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = rt.resources.drop_handle(in_h);
+                    return Err(e);
+                }
+            };
             if let Some(HostResource::UdpSocket {
                 state, remote_addr, ..
             }) = rt.resources.get_mut(h)
@@ -1025,14 +1065,6 @@ fn dispatch_udp(
                 };
                 *remote_addr = remote_wasi;
             }
-            let in_h = rt
-                .resources
-                .insert(HostResource::IncomingDatagramStream { cap_handle, family })?;
-            let out_h = rt.resources.insert(HostResource::OutgoingDatagramStream {
-                cap_handle,
-                family,
-                connected,
-            })?;
             ret[0] = 0;
             ret[4..8].copy_from_slice(&in_h.to_le_bytes());
             ret[8..12].copy_from_slice(&out_h.to_le_bytes());
@@ -1043,7 +1075,7 @@ fn dispatch_udp(
             let h = arg_u32(args, 0);
             let retptr = arg_u32(args, 1);
             let (cap_handle, _, state) = get_udp(rt, h)?;
-            if matches!(state, UdpState::Unbound | UdpState::Closed) {
+            if !matches!(state, UdpState::Bound | UdpState::Connected) {
                 return write_sockaddr_res(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
             }
             write_sockaddr_res(
@@ -1236,12 +1268,12 @@ fn dispatch_udp(
             let list_ptr = arg_u32(args, 1);
             let list_len = arg_u32(args, 2) as usize;
             let retptr = arg_u32(args, 3);
-            let (cap_handle, family, connected) = match rt.resources.get(h) {
+            let (cap_handle, family, remote_addr) = match rt.resources.get(h) {
                 Some(HostResource::OutgoingDatagramStream {
                     cap_handle,
                     family,
-                    connected,
-                }) => (*cap_handle, *family, *connected),
+                    remote_addr,
+                }) => (*cap_handle, *family, *remote_addr),
                 _ => return Err(format!("invalid outgoing-datagram-stream handle {h}")),
             };
             let count = list_len.min(MAX_DATAGRAM_BATCH);
@@ -1278,20 +1310,41 @@ fn dispatch_udp(
                             );
                         }
                     };
-                    let mut desc = [0u8; 16];
-                    desc[0..4].copy_from_slice(&(wire.as_ptr() as u32).to_le_bytes());
-                    desc[4..8].copy_from_slice(&(wire.len() as u32).to_le_bytes());
-                    desc[8..12].copy_from_slice(&(payload.as_ptr() as u32).to_le_bytes());
-                    desc[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-                    ring_submit_one(GuestSqe {
-                        opcode: OP_NET_SEND,
-                        flags: NET_MSG_ADDR,
-                        handle: cap_handle,
-                        ptr: desc.as_ptr() as u32,
-                        len: 16,
-                        ..GuestSqe::default()
-                    })
-                } else if connected {
+                    if let Some(expected_peer) = remote_addr {
+                        if wire_to_wasi_sockaddr(&wire) != Some(expected_peer) {
+                            return write_res_u64(
+                                mem_id,
+                                retptr,
+                                if sent > 0 {
+                                    Ok(sent)
+                                } else {
+                                    Err(SOCK_ERR_INVALID_ARGUMENT)
+                                },
+                            );
+                        }
+                        ring_submit_one(GuestSqe {
+                            opcode: OP_NET_SEND,
+                            handle: cap_handle,
+                            ptr: payload.as_ptr() as u32,
+                            len: payload.len() as u32,
+                            ..GuestSqe::default()
+                        })
+                    } else {
+                        let mut desc = [0u8; 16];
+                        desc[0..4].copy_from_slice(&(wire.as_ptr() as u32).to_le_bytes());
+                        desc[4..8].copy_from_slice(&(wire.len() as u32).to_le_bytes());
+                        desc[8..12].copy_from_slice(&(payload.as_ptr() as u32).to_le_bytes());
+                        desc[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                        ring_submit_one(GuestSqe {
+                            opcode: OP_NET_SEND,
+                            flags: NET_MSG_ADDR,
+                            handle: cap_handle,
+                            ptr: desc.as_ptr() as u32,
+                            len: 16,
+                            ..GuestSqe::default()
+                        })
+                    }
+                } else if remote_addr.is_some() {
                     ring_submit_one(GuestSqe {
                         opcode: OP_NET_SEND,
                         handle: cap_handle,

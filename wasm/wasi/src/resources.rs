@@ -214,7 +214,7 @@ pub enum HostResource {
     OutgoingDatagramStream {
         cap_handle: u32,
         family: u8,
-        connected: bool,
+        remote_addr: Option<[u8; 32]>,
     },
     /// `wasi:sockets/ip-name-lookup@0.2.x` address resolution iterator.
     ResolveAddressStream {
