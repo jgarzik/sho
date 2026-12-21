@@ -631,7 +631,7 @@ mod abi {
                 let Some(task) = st.tasks.get(&tid) else {
                     continue;
                 };
-                if task.exited {
+                if task.is_exited() {
                     continue;
                 }
                 let scope_idx = task.target.scope_idx;
@@ -654,8 +654,7 @@ mod abi {
                         };
                         let sig = t.target.sig.clone();
                         let parent_sub = t.parent_subtask;
-                        let need_notify = !t.notified_started;
-                        t.notified_started = true;
+                        let need_notify = t.begin_start();
                         if let TaskExecMode::Callback { started, .. } = &mut t.mode {
                             *started = true;
                         }
@@ -685,7 +684,7 @@ mod abi {
                         },
                         ws,
                     ) => {
-                        let ev_opt = if task.cancel_requested {
+                        let ev_opt = if task.has_pending_cancel() {
                             Some((EVENT_TASK_CANCELLED, 0u32, 0u32))
                         } else {
                             match ws {
@@ -708,7 +707,7 @@ mod abi {
                         if let Some((event_code, p1, p2)) = ev_opt {
                             if let Some(t) = st.tasks.get_mut(&tid) {
                                 if event_code == EVENT_TASK_CANCELLED {
-                                    t.cancel_requested = false;
+                                    t.consume_cancel_request();
                                 }
                                 t.wait_state = TaskWaitState::Runnable;
                             }
@@ -745,8 +744,7 @@ mod abi {
                         };
                         let sig = t.target.sig.clone();
                         let parent_sub = t.parent_subtask;
-                        let need_notify = !t.notified_started;
-                        t.notified_started = true;
+                        let need_notify = t.begin_start();
                         t.wait_state = TaskWaitState::Runnable;
                         if need_notify && let Some(sub_h) = parent_sub {
                             st.transition_subtask(sub_h, SUBTASK_STARTED);
@@ -772,7 +770,7 @@ mod abi {
                         },
                         ws,
                     ) => {
-                        let resume_opt = if task.cancel_requested
+                        let resume_opt = if task.has_pending_cancel()
                             && matches!(ws, TaskWaitState::WaitingSet(_) | TaskWaitState::Yielded)
                         {
                             Some([EVENT_TASK_CANCELLED, 0, 0, 0])
@@ -814,7 +812,7 @@ mod abi {
                         if let Some(payload) = resume_opt {
                             if let Some(t) = st.tasks.get_mut(&tid) {
                                 if payload[0] == EVENT_TASK_CANCELLED {
-                                    t.cancel_requested = false;
+                                    t.consume_cancel_request();
                                 }
                                 t.wait_state = TaskWaitState::Runnable;
                             }
@@ -869,9 +867,7 @@ mod abi {
             };
             match code {
                 CALLBACK_EXIT => {
-                    task.exited = true;
-                    let borrows = core::mem::take(&mut task.borrowed_handles);
-                    let returned = task.returned;
+                    let (returned, borrows) = task.mark_exited();
                     st.reap_if_detached(task_id);
                     if !borrows.is_empty() {
                         rt.release_borrows(&borrows);
@@ -983,9 +979,7 @@ mod abi {
                         verify_shadow_stack_canary(task)?;
                         task.mode = TaskExecMode::Stackful { fiber_id: None };
                         task.shadow_stack = Vec::new();
-                        task.exited = true;
-                        borrows = core::mem::take(&mut task.borrowed_handles);
-                        returned = task.returned;
+                        (returned, borrows) = task.mark_exited();
                     }
                     rt.async_state.reap_if_detached(task_id);
                     if !borrows.is_empty() {
@@ -1447,7 +1441,11 @@ mod abi {
                         let ActiveRuntime::Component(rt) = &*g else {
                             return (true, None);
                         };
-                        let exited = rt.async_state.tasks.get(&root_tid).is_none_or(|t| t.exited);
+                        let exited = rt
+                            .async_state
+                            .tasks
+                            .get(&root_tid)
+                            .is_none_or(crate::async_abi::AsyncTask::is_exited);
                         (exited, rt.exit_code)
                     });
                     if done || exit_now.is_some() {
@@ -1742,7 +1740,7 @@ mod abi {
                                 b"missing async handler task",
                             ));
                         };
-                        if !task.returned && !task.exited {
+                        if !task.has_returned() && !task.is_exited() {
                             return Harvest::Pending;
                         }
                         let ret_val = task.return_val.take();
@@ -1846,7 +1844,7 @@ mod abi {
                             .async_state
                             .tasks
                             .get(&item.task_id)
-                            .is_none_or(|t| t.exited);
+                            .is_none_or(crate::async_abi::AsyncTask::is_exited);
                         if exited {
                             eof = true;
                         }
@@ -1894,7 +1892,7 @@ mod abi {
                         .async_state
                         .tasks
                         .get(&item.task_id)
-                        .is_none_or(|t| t.exited);
+                        .is_none_or(crate::async_abi::AsyncTask::is_exited);
                     if done {
                         let _ = rt.resources.drop_handle(item.req_h);
                         rt.async_state.tasks.remove(&item.task_id);

@@ -256,6 +256,27 @@ pub struct AsyncLiftedTarget {
     pub sig: ResolvedFuncType,
 }
 
+/// Explicit lifecycle phase of an [`AsyncTask`], making invalid combinations
+/// of started/returned/cancelled/exited states unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskPhase {
+    /// Spawned under backpressure; parent subtask has not yet received
+    /// `SUBTASK_STARTED`.
+    Starting,
+    /// Active task (or spawned without backpressure so caller already observed
+    /// `SUBTASK_STARTED`).
+    Running,
+    /// Running with a pending cancellation delivery (`EVENT_TASK_CANCELLED`).
+    CancelRequested,
+    /// Task invoked `task.return` and is completing post-return execution.
+    ReturnedRunning,
+    /// Task invoked `task.cancel` and is completing post-cancel execution.
+    CancelledRunning,
+    /// Task finished executing (callback `EXIT`, stackful fiber finished, or
+    /// cancelled before starting).
+    Exited { returned_or_cancelled: bool },
+}
+
 /// One live Component Model Async task (root export or cross-component subtask).
 pub struct AsyncTask {
     pub id: u32,
@@ -267,11 +288,8 @@ pub struct AsyncTask {
     pub shadow_stack: Vec<u8>,
     pub context_slots: Vec<u32>,
     pub pending_args: Option<Vec<CanonVal>>,
-    pub returned: bool,
+    pub phase: TaskPhase,
     pub return_val: Option<CanonVal>,
-    pub cancel_requested: bool,
-    pub cancelled: bool,
-    pub exited: bool,
     /// `true` for root component/server entry tasks whose return value is
     /// inspected by the host driver; `false` for child subtask tasks reaped
     /// automatically once both exited and detached from their parent subtask.
@@ -281,8 +299,97 @@ pub struct AsyncTask {
     /// Borrowed resource guards held for the lifetime of this async task and
     /// released when the task exits (or is cancelled before exit).
     pub borrowed_handles: Vec<crate::canon::BorrowGuard>,
-    /// Tracks whether `SUBTASK_STARTED` was already notified to parent.
-    pub notified_started: bool,
+}
+
+impl AsyncTask {
+    #[inline]
+    pub const fn is_exited(&self) -> bool {
+        matches!(self.phase, TaskPhase::Exited { .. })
+    }
+
+    #[inline]
+    pub const fn has_returned(&self) -> bool {
+        matches!(
+            self.phase,
+            TaskPhase::ReturnedRunning
+                | TaskPhase::CancelledRunning
+                | TaskPhase::Exited {
+                    returned_or_cancelled: true
+                }
+        )
+    }
+
+    #[inline]
+    pub const fn has_pending_cancel(&self) -> bool {
+        matches!(self.phase, TaskPhase::CancelRequested)
+    }
+
+    /// Transitions `Starting -> Running` and returns `true` when the parent
+    /// subtask still needs a `SUBTASK_STARTED` notification.
+    pub fn begin_start(&mut self) -> bool {
+        if self.phase == TaskPhase::Starting {
+            self.phase = TaskPhase::Running;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a cancellation request when the task is still running.
+    pub fn request_cancel(&mut self) {
+        if self.phase == TaskPhase::Running {
+            self.phase = TaskPhase::CancelRequested;
+        }
+    }
+
+    /// Clears a pending cancellation once `EVENT_TASK_CANCELLED` is delivered.
+    pub fn consume_cancel_request(&mut self) {
+        if self.phase == TaskPhase::CancelRequested {
+            self.phase = TaskPhase::Running;
+        }
+    }
+
+    /// Cancels a task before it ever entered guest code (`SUBTASK_STARTING`).
+    pub fn cancel_before_start(&mut self) -> Vec<crate::canon::BorrowGuard> {
+        self.phase = TaskPhase::Exited {
+            returned_or_cancelled: true,
+        };
+        core::mem::take(&mut self.borrowed_handles)
+    }
+
+    /// Marks the task as having called `task.return`.
+    pub fn mark_returned(
+        &mut self,
+        val: Option<CanonVal>,
+    ) -> Result<Vec<crate::canon::BorrowGuard>, String> {
+        if self.has_returned() || self.is_exited() {
+            return Err("task.return called more than once for the same task".to_owned());
+        }
+        self.phase = TaskPhase::ReturnedRunning;
+        self.return_val = val;
+        Ok(core::mem::take(&mut self.borrowed_handles))
+    }
+
+    /// Marks the task as having called `task.cancel`.
+    pub fn mark_cancelled(&mut self) -> Result<Vec<crate::canon::BorrowGuard>, String> {
+        if self.has_returned() || self.is_exited() {
+            return Err("task.cancel called after task already returned/cancelled".to_owned());
+        }
+        self.phase = TaskPhase::CancelledRunning;
+        Ok(core::mem::take(&mut self.borrowed_handles))
+    }
+
+    /// Transitions the task to `Exited`, returning `(returned_or_cancelled, borrows)`.
+    pub fn mark_exited(&mut self) -> (bool, Vec<crate::canon::BorrowGuard>) {
+        let returned_or_cancelled = self.has_returned();
+        self.phase = TaskPhase::Exited {
+            returned_or_cancelled,
+        };
+        (
+            returned_or_cancelled,
+            core::mem::take(&mut self.borrowed_handles),
+        )
+    }
 }
 
 /// Waitable subtask handle returned to a caller from `canon lower ... async`.
@@ -517,7 +624,7 @@ impl AsyncState {
                 .tasks
                 .values()
                 .filter(|t| {
-                    !t.exited
+                    !t.is_exited()
                         && t.target.scope_idx == scope_idx
                         && t.wait_state == TaskWaitState::WaitingBackpressure
                 })
@@ -700,7 +807,7 @@ impl AsyncState {
             .tasks
             .values()
             .find(|t| {
-                !t.exited
+                !t.is_exited()
                     && matches!(
                         t.wait_state,
                         TaskWaitState::SyncWait { handle, .. } if handle == ev.handle
@@ -780,7 +887,7 @@ impl AsyncState {
             .tasks
             .values()
             .filter(|t| {
-                !t.exited
+                !t.is_exited()
                     && matches!(
                         t.wait_state,
                         TaskWaitState::WaitingSet(w) | TaskWaitState::PollingSet(w) if w == ws_h
@@ -2466,6 +2573,12 @@ impl AsyncState {
             None => TaskExecMode::Stackful { fiber_id: None },
         };
 
+        let initial_phase = if initial_subtask_state == SUBTASK_STARTED {
+            TaskPhase::Running
+        } else {
+            TaskPhase::Starting
+        };
+
         self.tasks.insert(
             task_id,
             AsyncTask {
@@ -2476,16 +2589,12 @@ impl AsyncState {
                 shadow_stack: Vec::new(),
                 context_slots: Vec::new(),
                 pending_args: Some(args),
-                returned: false,
+                phase: initial_phase,
                 return_val: None,
-                cancel_requested: false,
-                cancelled: false,
-                exited: false,
                 is_root: !create_subtask,
                 parent_subtask: subtask_h,
                 caller_sink,
                 borrowed_handles: Vec::new(),
-                notified_started: initial_subtask_state == SUBTASK_STARTED,
             },
         );
         if initial_wait == TaskWaitState::Runnable {
@@ -2617,12 +2726,7 @@ impl AsyncState {
                 .tasks
                 .get_mut(&tid)
                 .ok_or_else(|| format!("missing active task {tid}"))?;
-            if task.returned {
-                return Err("task.return called more than once for the same task".to_owned());
-            }
-            task.returned = true;
-            task.return_val = val.clone();
-            let borrows = core::mem::take(&mut task.borrowed_handles);
+            let borrows = task.mark_returned(val.clone())?;
             (task.parent_subtask, task.caller_sink.clone(), borrows)
         };
 
@@ -2646,12 +2750,7 @@ impl AsyncState {
                 .tasks
                 .get_mut(&tid)
                 .ok_or_else(|| format!("missing active task {tid}"))?;
-            if task.returned || task.cancelled {
-                return Err("task.cancel called after task already returned/cancelled".to_owned());
-            }
-            task.cancelled = true;
-            task.returned = true;
-            let borrows = core::mem::take(&mut task.borrowed_handles);
+            let borrows = task.mark_cancelled()?;
             (task.parent_subtask, borrows)
         };
         if let Some(sub_h) = parent_sub {
@@ -2687,7 +2786,7 @@ impl AsyncState {
         if self
             .tasks
             .get(&task_id)
-            .is_some_and(|t| t.exited && !t.is_root && t.parent_subtask.is_none())
+            .is_some_and(|t| t.is_exited() && !t.is_root && t.parent_subtask.is_none())
         {
             self.tasks.remove(&task_id);
         }
@@ -2726,19 +2825,17 @@ impl AsyncState {
         }
         if let Some(tid) = child_tid {
             if cur_state == SUBTASK_STARTING {
-                let mut borrows = Vec::new();
-                if let Some(t) = self.tasks.get_mut(&tid) {
-                    t.exited = true;
-                    t.cancelled = true;
-                    borrows = core::mem::take(&mut t.borrowed_handles);
-                }
+                let borrows = self
+                    .tasks
+                    .get_mut(&tid)
+                    .map_or_else(Vec::new, AsyncTask::cancel_before_start);
                 if let Some(sub) = self.subtasks.get_mut(&sub_h) {
                     sub.state = SUBTASK_START_CANCELLED;
                 }
                 return Ok((SUBTASK_START_CANCELLED, borrows));
             }
             if let Some(t) = self.tasks.get_mut(&tid) {
-                t.cancel_requested = true;
+                t.request_cancel();
                 if matches!(
                     t.wait_state,
                     TaskWaitState::WaitingSet(_) | TaskWaitState::PollingSet(_)
@@ -2746,9 +2843,7 @@ impl AsyncState {
                     self.enqueue_task(tid);
                 }
             }
-            if is_async {
-                return Ok((BLOCKED, Vec::new()));
-            }
+            let _ = is_async;
             return Ok((BLOCKED, Vec::new()));
         }
         Ok((SUBTASK_RETURN_CANCELLED, Vec::new()))
@@ -2774,7 +2869,7 @@ impl AsyncState {
             && let Some(t) = self.tasks.get_mut(&tid)
         {
             t.parent_subtask = None;
-            if t.exited {
+            if t.is_exited() {
                 self.tasks.remove(&tid);
             }
         }
@@ -3411,4 +3506,104 @@ pub fn execute_deferred_lower(item: &DeferredLowerResult) -> Result<(), String> 
         encoding: item.sink.encoding,
     };
     lower_value_to_mem(lctx, ty, &item.val, item.sink.retptr, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canon::ResolvedFuncType;
+
+    fn dummy_target() -> AsyncLiftedTarget {
+        AsyncLiftedTarget {
+            scope_idx: 0,
+            core_func_slot: 1,
+            callback_slot: Some(2),
+            mem_id: Some(0),
+            realloc_slot: None,
+            post_return_slot: None,
+            encoding: StringEncoding::Utf8,
+            sig: ResolvedFuncType {
+                is_async: true,
+                params: Vec::new(),
+                result: None,
+            },
+        }
+    }
+
+    #[test]
+    fn task_phase_lifecycle_normal_return_and_double_return_rejection() {
+        let mut st = AsyncState::new();
+        let (tid, sub_h, state) = st
+            .spawn_async_task(dummy_target(), Vec::new(), None, true)
+            .unwrap();
+        assert_eq!(state, SUBTASK_STARTED);
+        let sub_h = sub_h.unwrap();
+        let task = st.tasks.get_mut(&tid).unwrap();
+        assert_eq!(task.phase, TaskPhase::Running);
+        assert!(!task.begin_start()); // already started (no backpressure)
+        assert!(!task.has_returned());
+        assert!(!task.is_exited());
+
+        st.active_task_stack.push(tid);
+        st.task_return(Some(CanonVal::U32(7))).unwrap();
+        assert_eq!(st.tasks[&tid].phase, TaskPhase::ReturnedRunning);
+        assert!(st.tasks[&tid].has_returned());
+        assert!(st.task_return(None).is_err());
+        assert!(st.task_cancel().is_err());
+        st.active_task_stack.pop();
+
+        // Drop parent subtask before exit, then exit -> detached child reaped.
+        st.subtask_drop(sub_h).unwrap();
+        assert!(st.tasks.contains_key(&tid));
+        let (returned, _) = st.tasks.get_mut(&tid).unwrap().mark_exited();
+        assert!(returned);
+        st.reap_if_detached(tid);
+        assert!(!st.tasks.contains_key(&tid));
+    }
+
+    #[test]
+    fn task_phase_backpressure_start_cancel_and_exit_without_return() {
+        let mut st = AsyncState::new();
+        st.backpressure_inc(0).unwrap();
+        let (tid1, sub1, state1) = st
+            .spawn_async_task(dummy_target(), Vec::new(), None, true)
+            .unwrap();
+        assert_eq!(state1, SUBTASK_STARTING);
+        assert_eq!(st.tasks[&tid1].phase, TaskPhase::Starting);
+
+        // Cancel before start transitions directly to Exited { returned_or_cancelled: true }.
+        let (cstate, _) = st.subtask_cancel(sub1.unwrap(), true).unwrap();
+        assert_eq!(cstate, SUBTASK_START_CANCELLED);
+        assert_eq!(
+            st.tasks[&tid1].phase,
+            TaskPhase::Exited {
+                returned_or_cancelled: true
+            }
+        );
+
+        // Second task starts after backpressure clears, receives cancel request, then cancels.
+        let (tid2, sub2, _) = st
+            .spawn_async_task(dummy_target(), Vec::new(), None, true)
+            .unwrap();
+        st.backpressure_dec(0).unwrap();
+        assert!(st.tasks.get_mut(&tid2).unwrap().begin_start());
+        assert_eq!(st.tasks[&tid2].phase, TaskPhase::Running);
+        st.transition_subtask(sub2.unwrap(), SUBTASK_STARTED);
+
+        let (c2, _) = st.subtask_cancel(sub2.unwrap(), true).unwrap();
+        assert_eq!(c2, BLOCKED);
+        assert!(st.tasks[&tid2].has_pending_cancel());
+        st.tasks.get_mut(&tid2).unwrap().consume_cancel_request();
+        assert!(!st.tasks[&tid2].has_pending_cancel());
+
+        // Exiting without task.return / task.cancel reports `returned_or_cancelled == false`.
+        let (returned, _) = st.tasks.get_mut(&tid2).unwrap().mark_exited();
+        assert!(!returned);
+        assert_eq!(
+            st.tasks[&tid2].phase,
+            TaskPhase::Exited {
+                returned_or_cancelled: false
+            }
+        );
+    }
 }
