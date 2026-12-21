@@ -620,7 +620,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::Unary(op, arg) => self.compile_unary(*op, arg, dst),
             Expr::Update { op, prefix, target } => self.compile_update(*op, *prefix, target, dst),
             Expr::Binary(op, lhs, rhs) => {
-                if !self.is_suspendable() && super::fast_val::is_fast_binop(*op) {
+                if !self.is_suspendable() && super::fast_ops::is_fast_binop(*op) {
                     self.compile_expr_i64(expr)?;
                     self.body.local_set(self.l_tmp_i64_a);
                     self.body.local_get(self.l_faddr);
