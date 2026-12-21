@@ -1,10 +1,9 @@
 //! End-to-end integration tests for the `shoken` x86-64-v3 WASM microkernel and
 //! the pure-Rust `wasm/js` JavaScript interpreter component.
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use shoken::{
@@ -12,103 +11,16 @@ use shoken::{
     Module, OP_CANCEL, OP_IPC_RECV, OP_TIMEOUT, RING_ECANCELED, RING_OK, Sqe, Trap, Val, ValType,
 };
 
-/// Compiles `wasm/js` to `wasm32-unknown-unknown` once per test binary and
-/// returns the compiled native x86-64-v3 module.
 fn js_wasm_module() -> Arc<Module> {
-    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(JS_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/js");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-            ])
-            .output()
-            .expect("invoke cargo to build wasm/js component");
-        assert!(
-            output.status.success(),
-            "building wasm/js failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = root.join("wasm/js/target/wasm32-unknown-unknown/release/shomado_js.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_js.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile shomado_js.wasm")
-    }))
+    common::js_module()
 }
 
 fn regexp_wasm_module() -> Arc<Module> {
-    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(REGEXP_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/regexp");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("invoke cargo to build wasm/regexp component");
-        assert!(
-            output.status.success(),
-            "building wasm/regexp failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path =
-            root.join("wasm/regexp/target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_regexp.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile shomado_regexp.wasm")
-    }))
+    common::regexp_module()
 }
 
 fn unicode_wasm_module() -> Arc<Module> {
-    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(UNICODE_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/unicode");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("invoke cargo to build wasm/unicode component");
-        assert!(
-            output.status.success(),
-            "building wasm/unicode failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path =
-            root.join("wasm/unicode/target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_unicode.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile shomado_unicode.wasm")
-    }))
+    common::unicode_module()
 }
 
 fn js_domain_spec(compiled: Arc<Module>) -> DomainSpec {

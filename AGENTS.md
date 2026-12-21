@@ -31,6 +31,9 @@ Rules that are easy to miss:
 - Always delete dead code. Never hide obsolete code behind conditional
   compilation.
 - Every semantic change carries a unit or integration test run by
-  `cargo test --workspace`.
+  `cargo test --workspace`. Name tests after the behavior or subsystem
+  invariant under test (never after review rounds, phases, tracks, or dates),
+  keep regression tests next to their owning subsystem, and share guest WASM
+  builders via `tests/common/mod.rs`.
 - Commit sequentially to `updates`; never amend commits; never create
   changelog files.

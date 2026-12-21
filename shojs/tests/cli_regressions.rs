@@ -177,7 +177,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
 }
 
 #[test]
-fn external_review_24_findings_regressions() {
+fn cli_node_runtime_edge_case_regressions() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new("ext-review-24");
@@ -851,7 +851,7 @@ w.on('message', (res) => {{
 }
 
 #[test]
-fn external_review_16_findings_regressions() {
+fn cli_fs_streams_and_worker_edge_case_regressions() {
     let tmp = TempDir::new("shojs_ext_rev16");
 
     // #3: Missing `-r` preload must fail (non-zero) and MUST NOT run entry script.
@@ -1125,7 +1125,7 @@ async function testUncaught() {{
 }
 
 #[test]
-fn phase8_audit_hardening_regressions() {
+fn cli_sandbox_and_resource_limit_hardening() {
     let tmp = TempDir::new("phase8");
 
     // 1. ESM bundler under `--deny-fs` must block `../` escape outside `entry_dir`.
@@ -1363,7 +1363,7 @@ console.log('SYMLINK_ALLOW_READ_OK');
 }
 
 #[test]
-fn external_review_12_findings_regressions() {
+fn cli_module_loader_and_async_edge_case_regressions() {
     let tmp = TempDir::new("ext12");
 
     // 1. Finding #3: package whose `main` points to missing file falls back to `index.js`.
@@ -1538,7 +1538,7 @@ assert.throws(() => { throw new Error('ok'); }, nullProtoPred);
 }
 
 #[test]
-fn track4_checkpoint_self_review_regressions() {
+fn jit_tiering_and_runtime_checkpoint_regressions() {
     let dir = TempDir::new("shojs_t4_rev");
 
     // 1. Lazy global / FastConsole descriptor preservation & method identity BEFORE globals boot.
@@ -1646,7 +1646,7 @@ assert.strictEqual(created, path.join({work:?}, 'rel_dir'));
 }
 
 #[test]
-fn track4d1_inline_numeric_and_prop_ic_invalidation() {
+fn inline_numeric_and_prop_ic_invalidation() {
     let dir = TempDir::new("shojs_t4d1");
     let script = dir.path().join("ic_and_num.js");
     fs::write(
@@ -1753,7 +1753,7 @@ console.log('T4D1_OK');
 }
 
 #[test]
-fn track4d2_dynamic_cranelift_tier_up_and_5param_call_abi() {
+fn dynamic_cranelift_tier_up_and_5param_call_abi() {
     let tmp = TempDir::new("t4d2");
     let script = tmp.path().join("t4d2.js");
     fs::write(
@@ -1830,7 +1830,7 @@ console.log('T4D2_OK');
 }
 
 #[test]
-fn track4d_self_review_6_findings_regressions() {
+fn jit_tier2_and_ic_invalidation_regressions() {
     let tmp = TempDir::new("t4d_rev");
     let script = tmp.path().join("t4d_rev.js");
     fs::write(
@@ -1947,7 +1947,7 @@ console.log('T4D_REV_OK');
 }
 
 #[test]
-fn track5a_inline_monomorphic_prop_ic_invariants() {
+fn inline_monomorphic_prop_ic_invariants() {
     let tmp = TempDir::new("track5a-mono-ic");
     let script = tmp.path().join("t5a_mono_ic.cjs");
     fs::write(
@@ -2083,7 +2083,7 @@ console.log('T5A_MONO_IC_OK');
 }
 
 #[test]
-fn track5b_inline_array_and_math_fast_path_invariants() {
+fn inline_array_and_math_fast_path_invariants() {
     let tmp = TempDir::new("track5b-array-math");
     let script = tmp.path().join("t5b_array_math.cjs");
     fs::write(
@@ -2215,7 +2215,7 @@ console.log('T5B_ARRAY_MATH_OK');
 }
 
 #[test]
-fn track5c_register_locals_and_fast_val_invariants() {
+fn register_locals_and_fast_val_invariants() {
     let tmp = TempDir::new("track5c-fast-val");
     let script = tmp.path().join("t5c_fast_val.cjs");
     fs::write(
@@ -2351,7 +2351,7 @@ console.log('T5C_FAST_VAL_OK');
 }
 
 #[test]
-fn track5d_inline_call_indirect_and_env_invariants() {
+fn inline_call_indirect_and_env_invariants() {
     let dir = TempDir::new("shojs_t5d");
     let script = dir.path().join("t5d_call_env.js");
     fs::write(
@@ -2496,7 +2496,7 @@ console.log('T5D_CALL_ENV_OK');
 }
 
 #[test]
-fn track5e_polymorphic_proto_and_getter_ic_invariants() {
+fn polymorphic_proto_and_getter_ic_invariants() {
     let dir = TempDir::new("shojs_t5e");
     let script = dir.path().join("t5e_poly_ic.js");
     fs::write(
@@ -2638,7 +2638,7 @@ console.log('T5E_POLY_IC_OK');
 }
 
 #[test]
-fn track5f_unboxed_numeric_locals_and_f64_lowering_invariants() {
+fn unboxed_numeric_locals_and_f64_lowering_invariants() {
     let dir = TempDir::new("shojs_t5f");
     let script = dir.path().join("t5f_unboxed_num.js");
     fs::write(
@@ -2788,7 +2788,7 @@ console.log('T5F_UNBOXED_NUM_OK');
 }
 
 #[test]
-fn track5g_inline_array_push_string_and_iter_invariants() {
+fn inline_array_push_string_and_iter_invariants() {
     let dir = TempDir::new("shojs_t5g");
     let script = dir.path().join("t5g.js");
     fs::write(
@@ -2966,7 +2966,7 @@ console.log('T5G_FAST_BUILTINS_OK');
 }
 
 #[test]
-fn track5h_fast_reg_abi_direct_calls_and_lazy_frame_invariants() {
+fn fast_reg_abi_direct_calls_and_lazy_frame_invariants() {
     let dir = TempDir::new("shojs_t5h");
     let script = dir.path().join("t5h.js");
     fs::write(
@@ -3156,7 +3156,7 @@ console.log('T5H_FAST_REG_CALL_OK');
 }
 
 #[test]
-fn track5_fresh_eyes_review_10_findings_regressions() {
+fn fast_path_ic_and_reg_abi_regressions() {
     let dir = TempDir::new("shojs_t5rev");
     let script = dir.path().join("t5rev.js");
     fs::write(
@@ -3314,7 +3314,7 @@ fn large_script_exceeding_1mib_dynamic_wasm_compiles_and_runs() {
 }
 
 #[test]
-fn io_phase0_shape_leak_proto_epoch_duplex_close_and_fd_cap_regressions() {
+fn shape_leak_proto_epoch_duplex_close_and_fd_cap_regressions() {
     let dir = TempDir::new("shojs_io_p0");
     let script = dir.path().join("p0.cjs");
     fs::write(
@@ -3413,7 +3413,7 @@ for (const fd of fds) fs.closeSync(fd);
 }
 
 #[test]
-fn io_phase2_batched_sqes_buffers_stats_and_backpressure_regressions() {
+fn batched_sqes_buffers_stats_and_backpressure_regressions() {
     let dir = TempDir::new("io-phase2-reg");
     let script = dir.path().join("phase2.cjs");
     fs::write(
@@ -3548,7 +3548,7 @@ assert.ok(sawBackpressure);
 }
 
 #[test]
-fn io_phase3_http_native_parser_chunked_writev_and_smuggling_regressions() {
+fn http_native_parser_chunked_writev_and_smuggling_regressions() {
     let dir = TempDir::new("io-phase3-reg");
     let script = dir.path().join("phase3.cjs");
     fs::write(
@@ -3910,7 +3910,7 @@ const BIG_DIR = {big_dir:?};
 }
 
 #[test]
-fn external_review_2026_12_18_regressions() {
+fn node_net_http_and_tls_edge_case_regressions() {
     let dir = std::env::temp_dir().join(format!("shojs_ext_rev_1218_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -4534,7 +4534,7 @@ assert.strictEqual(flushed, 2000);
 }
 
 #[test]
-fn audit_hardening_global_agent_pool_ee_writable_and_header_types() {
+fn http_global_agent_pool_ee_writable_and_header_types() {
     let script = r#"
 const assert = require('node:assert/strict');
 const EventEmitter = require('node:events');
@@ -5098,7 +5098,7 @@ console.log('NODE_WASI_SEC_OK');
 }
 
 #[test]
-fn shojs_wasi_and_node_wasi_external_review_regressions() {
+fn shojs_wasi_and_node_wasi_edge_case_regressions() {
     let base = std::env::temp_dir().join(format!(
         "shojs_wasi_ext_rev_{}_{}",
         std::process::id(),

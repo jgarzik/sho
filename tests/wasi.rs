@@ -2,41 +2,19 @@
 //! on `shoken::Kernel`: complete WASI 0.1 (`wasi_snapshot_preview1`) and
 //! Component Model (`shoken::component` + Canonical ABI + `wasi:cli`/`io`/`clocks`/`random`).
 
+mod common;
+
 use std::fs;
 use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::path::Path;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use shoken::component::{COMPONENT_PREAMBLE, decode_component};
-use shoken::{CapTable, DomainSpec, Engine, Kernel, Module, Rights, Val};
-
-static WASI_MODULE: OnceLock<Arc<Module>> = OnceLock::new();
+use shoken::{CapTable, DomainSpec, Kernel, Module, Rights, Val};
 
 fn build_and_load_wasi_module() -> Arc<Module> {
-    Arc::clone(WASI_MODULE.get_or_init(|| {
-        let wasm_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wasm/wasi");
-        let status = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--locked",
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-            ])
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .status()
-            .expect("invoke cargo build for wasm/wasi");
-        assert!(status.success(), "building wasm/wasi failed");
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_wasi.wasm");
-        let bytes = fs::read(&wasm_path).expect("read shomado_wasi.wasm");
-        Engine::new()
-            .compile_optimized(&bytes)
-            .expect("compile shomado_wasi.wasm")
-    }))
+    common::wasi_module()
 }
 
 fn wat_bytes(src: &str) -> Vec<u8> {
@@ -1007,7 +985,7 @@ fn component_model_reentrant_dtor_and_resource_type_confusion_rejection() {
 }
 
 #[test]
-fn wasi_preview1_external_review_regressions() {
+fn wasi_preview1_edge_case_regressions() {
     let dir = std::env::temp_dir().join(format!(
         "sho_wasi_ext_p1_{}_{}",
         std::process::id(),
@@ -1153,7 +1131,7 @@ fn wasi_preview1_external_review_regressions() {
 }
 
 #[test]
-fn component_model_external_review_regressions() {
+fn component_model_edge_case_regressions() {
     // Tests:
     // 1. Standard `canon resource.drop` on an imported host `output-stream` type!
     // 2. `wasi:cli/terminal-stdout#get-terminal-stdout` + `wasi:random/insecure` + `write-zeroes`.

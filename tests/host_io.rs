@@ -1639,7 +1639,7 @@ fn op_io_close_cancels_inflight_socket_recv_and_sends_fin() {
 }
 
 #[test]
-fn host_io_external_review_regressions() {
+fn host_io_edge_case_regressions() {
     let tmp = TempDir::new("ext-review");
     let readdir_dir = tmp.path().join("rd");
     fs::create_dir(&readdir_dir).unwrap();
@@ -2083,7 +2083,7 @@ fn solo_wait_cancel_fifo_nonblocking_and_sync_direct_aux_regressions() {
 }
 
 #[test]
-fn external_review_2026_12_18_fifo_writer_and_async_stat_readdir_regressions() {
+fn host_io_fifo_writer_and_async_stat_readdir_regressions() {
     let tmp = TempDir::new("ext-rev-1218");
     std::fs::write(tmp.path().join("alpha.txt"), b"hello").unwrap();
     let fifo_path = tmp.path().join("reader_writer.fifo");

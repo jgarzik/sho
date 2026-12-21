@@ -1,53 +1,21 @@
 //! Layer B (`wasm/js`) steady-state optimization compliance and regression tests.
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+mod common;
 
-use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+use std::sync::Arc;
 
-fn build_wasm(rel_dir: &str, wasm_name: &str) -> Arc<Module> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wasm_dir = root.join(rel_dir);
-    let manifest = wasm_dir.join("Cargo.toml");
-    let output = Command::new("cargo")
-        .current_dir(&wasm_dir)
-        .args([
-            "build",
-            "--manifest-path",
-            manifest.to_str().unwrap(),
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            "--locked",
-        ])
-        .output()
-        .unwrap_or_else(|e| panic!("build {rel_dir}: {e}"));
-    assert!(
-        output.status.success(),
-        "building {rel_dir} failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let wasm_path = wasm_dir
-        .join("target/wasm32-unknown-unknown/release")
-        .join(wasm_name);
-    let bytes = std::fs::read(&wasm_path).expect("read wasm");
-    Engine::new().compile(&bytes).expect("compile wasm")
-}
+use shoken::{CapTable, DomainSpec, InstanceConfig, Kernel, Module, Val};
 
 fn js_wasm_module() -> Arc<Module> {
-    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(JS_MOD.get_or_init(|| build_wasm("wasm/js", "shomado_js.wasm")))
+    common::js_module()
 }
 
 fn regexp_wasm_module() -> Arc<Module> {
-    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(REGEXP_MOD.get_or_init(|| build_wasm("wasm/regexp", "shomado_regexp.wasm")))
+    common::regexp_module()
 }
 
 fn unicode_wasm_module() -> Arc<Module> {
-    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(UNICODE_MOD.get_or_init(|| build_wasm("wasm/unicode", "shomado_unicode.wasm")))
+    common::unicode_module()
 }
 
 fn eval_batch(scripts: &[&str]) -> Vec<String> {

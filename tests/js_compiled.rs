@@ -2,106 +2,22 @@
 //! running natively on `shoken`'s x86-64-v3 microkernel via capability-gated
 //! dynamic WebAssembly loading (`sho.ring_enter`).
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+mod common;
 
-use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+use std::sync::Arc;
+
+use shoken::{CapTable, DomainSpec, InstanceConfig, Kernel, Module, Val};
 
 fn js_wasm_module() -> Arc<Module> {
-    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(JS_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/js");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/js");
-        assert!(
-            output.status.success(),
-            "building wasm/js failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_js.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read shomado_js.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_js.wasm")
-    }))
+    common::js_module()
 }
 
 fn regexp_wasm_module() -> Arc<Module> {
-    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(REGEXP_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/regexp");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/regexp");
-        assert!(
-            output.status.success(),
-            "building wasm/regexp failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read shomado_regexp.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_regexp.wasm")
-    }))
+    common::regexp_module()
 }
 
 fn unicode_wasm_module() -> Arc<Module> {
-    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(UNICODE_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/unicode");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/unicode");
-        assert!(
-            output.status.success(),
-            "building wasm/unicode failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read shomado_unicode.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_unicode.wasm")
-    }))
+    common::unicode_module()
 }
 
 fn eval_batch(scripts: &[&str]) -> Vec<String> {
@@ -4113,7 +4029,7 @@ fn fresh_eyes_review_regressions() {
 }
 
 #[test]
-fn external_review_updates_regressions() {
+fn js_runtime_semantics_and_edge_case_regressions() {
     let replies = eval_batch(&[
         r#"
         function throwsType(fn, Ctor) {
@@ -4426,7 +4342,7 @@ fn array_prototype_generic_array_like_methods() {
 }
 
 #[test]
-fn array_prototype_external_review_regressions() {
+fn array_prototype_edge_case_regressions() {
     let reply = eval_one(
         r#"
         // #1: Real arrays over 1,000,000 elements work in slice/indexOf/includes/concat.
@@ -5146,7 +5062,7 @@ fn webassembly_import_object_shared_resources_and_gc_refs() {
 }
 
 #[test]
-fn external_review_22_findings_gc_wasm_and_js_regressions() {
+fn gc_wasm_and_js_memory_safety_regressions() {
     let mod_111 = wat_js_array(
         r#"(module
             (import "env" "tbl" (table 2 funcref))
@@ -5473,7 +5389,7 @@ fn external_review_22_findings_gc_wasm_and_js_regressions() {
 }
 
 #[test]
-fn external_review_finding_5_fatal_import_callback_trap_terminates_domain() {
+fn fatal_import_callback_trap_terminates_domain() {
     let bytes_js = wat_js_array(
         r#"(module
             (import "env" "boom" (func $boom))

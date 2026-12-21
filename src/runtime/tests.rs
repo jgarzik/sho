@@ -2091,7 +2091,7 @@ fn v128_simd_with_host_imports_exceptions_globals_and_memory64() {
 }
 
 #[test]
-fn failed_instantiation_phase2_leaves_store_untouched() {
+fn failed_instantiation_cleanup_leaves_store_untouched() {
     // Module with 1 local function + 1 table exceeding `max_table_elements`
     // (and separately a memory exceeding `max_memory_pages`).
     // Must fail in Phase 2 BEFORE mutating `funcs`, `memories`, `tables`,
@@ -2946,7 +2946,7 @@ fn instantiate_gc_quota_exceeded_is_transactional_and_array_ops_bounded() {
 }
 
 #[test]
-fn phase2_audit_tier2_upgrade_eh_standalone_reftest_and_released_handles() {
+fn tier2_upgrade_eh_standalone_reftest_and_released_handles() {
     // 1. Standalone host function matches open `(sub (func ...))` in both
     //    `validate_val_canon` (call argument) and `ref.test`.
     let reftest_mod = CompiledModule::from_bytes(&wat_bytes(
