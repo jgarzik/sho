@@ -1681,48 +1681,153 @@ fn array_like_set_length(rt: &mut Runtime, obj: JsValue, len: usize) -> JsResult
     Ok(())
 }
 
-/// Stable insertion sort over a GC-rooted `ObjectKind::Array` snapshot.
-///
-/// Roots `key` across every shift and comparison, and enforces ECMA-262
-/// `CompareArrayElements` (`undefined` elements always sort to the end and
-/// are never passed to `cmp_fn`).
-fn sort_values_stable(rt: &mut Runtime, snap_ref: GcRef, cmp_fn: JsValue) -> JsResult<()> {
-    let len = array_len(rt, snap_ref);
-    rt.with_shadow_scope(|rt| -> JsResult<()> {
-        let key_slot = rt.root_push(JsValue::UNDEFINED)?;
+/// Compares two snapshot elements per ECMA-262 `CompareArrayElements`:
+/// `undefined` always sorts to the end and is never passed to `cmp_fn`.
+/// Returns `true` iff `a` must be placed strictly after `b`, preserving
+/// stability (`false` for equal or `NaN` results).
+fn compare_sort_gt(
+    rt: &mut Runtime,
+    a: JsValue,
+    b: JsValue,
+    cmp_fn: JsValue,
+    cmp_res_slot: usize,
+) -> JsResult<bool> {
+    if a.is_undefined() && b.is_undefined() {
+        return Ok(false);
+    }
+    if a.is_undefined() {
+        return Ok(true);
+    }
+    if b.is_undefined() {
+        return Ok(false);
+    }
+    if cmp_fn.is_undefined() {
+        let sa = rt.to_string_rust(a)?;
+        let sb = rt.to_string_rust(b)?;
+        Ok(sa.encode_utf16().cmp(sb.encode_utf16()) == std::cmp::Ordering::Greater)
+    } else {
+        let c = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[a, b])?;
+        rt.root_set(cmp_res_slot, c);
+        let n = rt.to_number(c)?;
+        rt.root_set(cmp_res_slot, JsValue::UNDEFINED);
+        Ok(n > 0.0)
+    }
+}
 
-        for i in 1..len {
-            let key = array_get(rt, snap_ref, i);
-            rt.shadow.set(key_slot, key);
-            let mut j = i;
-            while j > 0 {
-                let prev = array_get(rt, snap_ref, j - 1);
-                let ord = if prev.is_undefined() && key.is_undefined() {
-                    0.0
-                } else if prev.is_undefined() {
-                    1.0
-                } else if key.is_undefined() {
-                    -1.0
-                } else if cmp_fn.is_undefined() {
-                    let sa = rt.to_string_rust(prev)?;
-                    let sb = rt.to_string_rust(key)?;
-                    match sa.cmp(&sb) {
-                        std::cmp::Ordering::Less => -1.0,
-                        std::cmp::Ordering::Equal => 0.0,
-                        std::cmp::Ordering::Greater => 1.0,
+/// Stable O(n log n) bottom-up merge sort over a GC-rooted `ObjectKind::Array`
+/// snapshot, with insertion-sort base runs of width `MIN_RUN`.
+///
+/// Roots `snap_ref`, `cmp_fn`, the scratch merge buffer `aux`, the active
+/// insertion-sort `key`, and comparator return values across every comparison
+/// and enforces ECMA-262 `CompareArrayElements` stability (`undefined` elements
+/// sort to the end and are never passed to `cmp_fn`).
+pub(crate) fn sort_values_stable(
+    rt: &mut Runtime,
+    snap_ref: GcRef,
+    cmp_fn: JsValue,
+) -> JsResult<()> {
+    const MIN_RUN: usize = 16;
+    let len = array_len(rt, snap_ref);
+    if len <= 1 {
+        return Ok(());
+    }
+    rt.with_shadow_scope(|rt| -> JsResult<()> {
+        rt.root_push(JsValue::from_object(snap_ref))?;
+        rt.root_push(cmp_fn)?;
+        let key_slot = rt.root_push(JsValue::UNDEFINED)?;
+        let cmp_res_slot = rt.root_push(JsValue::UNDEFINED)?;
+
+        // Phase 1: sort small runs in-place via stable insertion sort.
+        let mut run_start = 0;
+        while run_start < len {
+            let run_end = (run_start + MIN_RUN).min(len);
+            for i in (run_start + 1)..run_end {
+                let key = array_get(rt, snap_ref, i);
+                rt.root_set(key_slot, key);
+                let mut j = i;
+                while j > run_start {
+                    let prev = array_get(rt, snap_ref, j - 1);
+                    if compare_sort_gt(rt, prev, key, cmp_fn, cmp_res_slot)? {
+                        array_set(rt, snap_ref, j, prev);
+                        j -= 1;
+                    } else {
+                        break;
                     }
-                } else {
-                    let c = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[prev, key])?;
-                    rt.to_number(c)?
-                };
-                if ord > 0.0 {
-                    array_set(rt, snap_ref, j, prev);
-                    j -= 1;
-                } else {
+                }
+                array_set(rt, snap_ref, j, key);
+            }
+            run_start = run_end;
+        }
+        rt.root_set(key_slot, JsValue::UNDEFINED);
+        if len <= MIN_RUN {
+            return Ok(());
+        }
+
+        // Phase 2: iterative bottom-up stable merge passes ping-ponging
+        // between `snap_ref` and a single GC-rooted scratch array `aux_ref`.
+        let mut aux_buf = Vec::new();
+        if aux_buf.try_reserve_exact(len).is_err() {
+            rt.throw_range_error("Invalid array length");
+            return Err(JsThrow);
+        }
+        aux_buf.resize(len, JsValue::UNDEFINED);
+        let aux_val = rt.alloc_array(aux_buf);
+        let aux_ref = aux_val.as_object_ref().unwrap();
+        rt.root_push(aux_val)?;
+
+        let mut src_ref = snap_ref;
+        let mut dst_ref = aux_ref;
+        let mut width = MIN_RUN;
+        while width < len {
+            let mut left = 0;
+            while left < len {
+                let mid = (left + width).min(len);
+                let right = (mid + width).min(len);
+                if mid == right {
+                    for idx in left..right {
+                        let v = array_get(rt, src_ref, idx);
+                        array_set(rt, dst_ref, idx, v);
+                    }
                     break;
                 }
+                let mut i = left;
+                let mut j = mid;
+                let mut k = left;
+                while i < mid && j < right {
+                    let lv = array_get(rt, src_ref, i);
+                    let rv = array_get(rt, src_ref, j);
+                    if compare_sort_gt(rt, lv, rv, cmp_fn, cmp_res_slot)? {
+                        array_set(rt, dst_ref, k, rv);
+                        j += 1;
+                    } else {
+                        array_set(rt, dst_ref, k, lv);
+                        i += 1;
+                    }
+                    k += 1;
+                }
+                while i < mid {
+                    let lv = array_get(rt, src_ref, i);
+                    array_set(rt, dst_ref, k, lv);
+                    i += 1;
+                    k += 1;
+                }
+                while j < right {
+                    let rv = array_get(rt, src_ref, j);
+                    array_set(rt, dst_ref, k, rv);
+                    j += 1;
+                    k += 1;
+                }
+                left = right;
             }
-            array_set(rt, snap_ref, j, key);
+            std::mem::swap(&mut src_ref, &mut dst_ref);
+            width = width.saturating_mul(2);
+        }
+
+        if src_ref != snap_ref {
+            for idx in 0..len {
+                let v = array_get(rt, src_ref, idx);
+                array_set(rt, snap_ref, idx, v);
+            }
         }
         Ok(())
     })
@@ -1960,4 +2065,133 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     let res = rt.alloc_iter_result(pair, false);
     rt.shadow.pop_to(saved_sp);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext::HostFnId;
+    use crate::gc::PropertyAttrs;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CMP_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn counting_key_cmp(
+        rt: &mut Runtime,
+        _this: JsValue,
+        args: &[JsValue],
+        _is_construct: bool,
+    ) -> JsResult<JsValue> {
+        CMP_CALLS.with(|c| c.set(c.get() + 1));
+        let a = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        let b = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+        let k_sym = rt.interner.intern("k");
+        let ka = rt.get_property_sym(a, k_sym)?;
+        let kb = rt.get_property_sym(b, k_sym)?;
+        Ok(JsValue::from_number(rt.to_number(ka)? - rt.to_number(kb)?))
+    }
+
+    #[test]
+    fn sort_values_stable_is_n_log_n_and_preserves_stability_and_undefined_tail() {
+        let mut rt = Runtime::new();
+        let cmp_id: HostFnId = rt.register_host_fn(counting_key_cmp);
+        let cmp_fn = JsValue::from_object(rt.alloc_host_fn("cmp", cmp_id, 2, false));
+
+        // 1,024 elements in reverse key order with 16 groups of 64 equal keys
+        // plus trailing/interleaved `undefined` entries.
+        let n = 1024usize;
+        let snap_val = rt.alloc_array(Vec::with_capacity(n + 4));
+        let snap_ref = snap_val.as_object_ref().unwrap();
+        let k_sym = rt.interner.intern("k");
+        let id_sym = rt.interner.intern("id");
+        rt.with_shadow_scope(|rt| -> JsResult<()> {
+            rt.root_push(snap_val)?;
+            rt.root_push(cmp_fn)?;
+            for i in 0..n {
+                if i == 17 || i == 500 {
+                    push_array_elem(rt, snap_ref, JsValue::UNDEFINED);
+                }
+                let obj = rt.alloc_ordinary_object();
+                let obj_ref = obj.as_object_ref().unwrap();
+                let key = (15 - (i % 16)) as f64;
+                rt.define_own_data_property(
+                    obj_ref,
+                    k_sym,
+                    JsValue::from_number(key),
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                rt.define_own_data_property(
+                    obj_ref,
+                    id_sym,
+                    JsValue::from_number(i as f64),
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                push_array_elem(rt, snap_ref, obj);
+            }
+
+            CMP_CALLS.with(|c| c.set(0));
+            sort_values_stable(rt, snap_ref, cmp_fn)?;
+            let calls = CMP_CALLS.with(|c| c.get());
+            // Quadratic insertion sort on 1,024 elements does ~250k+ comparisons;
+            // O(n log n) merge sort must stay well under 25,000.
+            assert!(
+                calls < 25_000,
+                "expected O(n log n) comparator calls, got {calls}"
+            );
+
+            // Verify sorted by `k`, strictly ascending `id` within equal `k`
+            // (stability), and `undefined` elements at the end.
+            let total = array_len(rt, snap_ref);
+            assert_eq!(total, n + 2);
+            let mut prev_k = -1.0f64;
+            let mut prev_id = -1.0f64;
+            for idx in 0..n {
+                let item = array_get(rt, snap_ref, idx);
+                let kv = rt.get_property_sym(item, k_sym)?;
+                let k = rt.to_number(kv)?;
+                let idv = rt.get_property_sym(item, id_sym)?;
+                let id = rt.to_number(idv)?;
+                assert!(k >= prev_k, "out of order at {idx}: {k} < {prev_k}");
+                if k == prev_k {
+                    assert!(
+                        id > prev_id,
+                        "stability violated at {idx}: id {id} <= {prev_id}"
+                    );
+                }
+                prev_k = k;
+                prev_id = id;
+            }
+            assert!(array_get(rt, snap_ref, n).is_undefined());
+            assert!(array_get(rt, snap_ref, n + 1).is_undefined());
+            Ok(())
+        })
+        .expect("sort test");
+    }
+
+    #[test]
+    fn sort_values_stable_default_orders_by_utf16_code_units() {
+        let mut rt = Runtime::new();
+        let snap_val = rt.alloc_array(Vec::new());
+        let snap_ref = snap_val.as_object_ref().unwrap();
+        rt.with_shadow_scope(|rt| -> JsResult<()> {
+            rt.root_push(snap_val)?;
+            // U+1F600 (UTF-16 surrogate pair 0xD83D 0xDE00) sorts BEFORE U+E000
+            // in UTF-16 code-unit order (opposite of UTF-8 / codepoint order).
+            for s in ["\u{E000}", "10", "2", "\u{1F600}", "1"] {
+                let v = rt.alloc_string(s);
+                push_array_elem(rt, snap_ref, v);
+            }
+            push_array_elem(rt, snap_ref, JsValue::UNDEFINED);
+            sort_values_stable(rt, snap_ref, JsValue::UNDEFINED)?;
+            let got: Vec<String> = (0..5)
+                .map(|i| rt.to_string_rust(array_get(rt, snap_ref, i)).unwrap())
+                .collect();
+            assert_eq!(got, vec!["1", "10", "2", "\u{1F600}", "\u{E000}"]);
+            assert!(array_get(rt, snap_ref, 5).is_undefined());
+            Ok(())
+        })
+        .expect("default sort test");
+    }
 }

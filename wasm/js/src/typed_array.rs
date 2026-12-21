@@ -2299,33 +2299,7 @@ pub fn call_typed_array_native(
             }
             let res = (|| -> JsResult<()> {
                 let n = ta.length;
-                for i in 1..n {
-                    let key = match &rt.heap.get_object(snap_ref).kind {
-                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    let mut j = i;
-                    while j > 0 {
-                        let prev = match &rt.heap.get_object(snap_ref).kind {
-                            ObjectKind::Array(e) => e.get_val(j - 1).unwrap_or(JsValue::UNDEFINED),
-                            _ => JsValue::UNDEFINED,
-                        };
-                        let ord_v = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[prev, key])?;
-                        let ord = rt.to_number(ord_v)?;
-                        if ord > 0.0 {
-                            if let ObjectKind::Array(e) = &mut rt.heap.get_object_mut(snap_ref).kind
-                            {
-                                e.set_val(j, prev);
-                            }
-                            j -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if let ObjectKind::Array(e) = &mut rt.heap.get_object_mut(snap_ref).kind {
-                        e.set_val(j, key);
-                    }
-                }
+                crate::builtins::array::sort_values_stable(rt, snap_ref, cmp_fn)?;
                 for i in 0..n {
                     let v = match &rt.heap.get_object(snap_ref).kind {
                         ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),

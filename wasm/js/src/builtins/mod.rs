@@ -1,6 +1,6 @@
 //! ECMAScript standard built-in constructors, prototypes, and global functions.
 
-mod array;
+pub(crate) mod array;
 mod collections;
 mod function_symbol;
 mod number_math;
