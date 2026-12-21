@@ -500,4 +500,159 @@ world service {
             ..
         } if member == "handle"
     ));
+
+    // 6. Exported instance containing a TYPE named `handle` (not a FUNC) must fail.
+    let mut type_not_func = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut type_not_func, 1, &core);
+    push_sec(&mut type_not_func, 2, &[1, 0x00, 0, 0]);
+    // Component type 0 = empty instance, type 1 = func (u32) -> u32, type 2 = s32 defined type.
+    push_sec(
+        &mut type_not_func,
+        7,
+        &[3, 0x42, 0, 0x40, 1, 1, b'x', 0x79, 0x00, 0x79, 0x79],
+    );
+    // Import instance 0 as demo:svc/host-api@0.2.0 (type 0).
+    let mut imp = vec![1, 0x01];
+    push_str_leb(&mut imp, "demo:svc/host-api@0.2.0");
+    imp.extend_from_slice(&[0x05, 0]);
+    push_sec(&mut type_not_func, 10, &imp);
+    let mut al = vec![1, 0x00, 0x00, 0x01, 0];
+    push_str_leb(&mut al, "health");
+    push_sec(&mut type_not_func, 6, &al);
+    push_sec(&mut type_not_func, 8, &[1, 0x00, 0x00, 0, 0, 1]);
+    // Component instance 1 = FromExports([("handle", Type(2))]).
+    let mut ci = vec![1, 0x01, 1, 0x00];
+    push_str_leb(&mut ci, "handle");
+    ci.extend_from_slice(&[0x03, 2]);
+    push_sec(&mut type_not_func, 5, &ci);
+    let mut ex = vec![2, 0x01];
+    push_str_leb(&mut ex, "demo:svc/handler@0.2.0");
+    ex.extend_from_slice(&[0x05, 1, 0x00, 0x00]);
+    push_str_leb(&mut ex, "health");
+    ex.extend_from_slice(&[0x01, 0, 0x00]);
+    push_sec(&mut type_not_func, 11, &ex);
+    let type_only_comp = decode_component(&type_not_func).expect("decode type-only comp");
+    let errs = validate_component_against_world(&type_only_comp, &resolve, None).unwrap_err();
+    assert!(
+        errs.iter().any(|e| matches!(
+            e,
+            ConformanceError::MissingInterfaceMember {
+                direction: "export",
+                member,
+                ..
+            } if member == "handle"
+        )),
+        "expected MissingInterfaceMember when exported instance only exports a type: {errs:?}"
+    );
+
+    // 7. Re-exporting an empty imported instance (instance 0) must fail member validation.
+    let mut reexp = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut reexp, 1, &core);
+    push_sec(&mut reexp, 2, &[1, 0x00, 0, 0]);
+    push_sec(
+        &mut reexp,
+        7,
+        &[2, 0x42, 0, 0x40, 1, 1, b'x', 0x79, 0x00, 0x79],
+    );
+    let mut imp2 = vec![1, 0x01];
+    push_str_leb(&mut imp2, "demo:svc/host-api@0.2.0");
+    imp2.extend_from_slice(&[0x05, 0]);
+    push_sec(&mut reexp, 10, &imp2);
+    let mut al2 = vec![1, 0x00, 0x00, 0x01, 0];
+    push_str_leb(&mut al2, "health");
+    push_sec(&mut reexp, 6, &al2);
+    push_sec(&mut reexp, 8, &[1, 0x00, 0x00, 0, 0, 1]);
+    let mut ex2 = vec![2, 0x01];
+    push_str_leb(&mut ex2, "demo:svc/handler@0.2.0");
+    ex2.extend_from_slice(&[0x05, 0, 0x00, 0x00]);
+    push_str_leb(&mut ex2, "health");
+    ex2.extend_from_slice(&[0x01, 0, 0x00]);
+    push_sec(&mut reexp, 11, &ex2);
+    let reexp_comp = decode_component(&reexp).expect("decode reexport comp");
+    let errs = validate_component_against_world(&reexp_comp, &resolve, None).unwrap_err();
+    assert!(
+        errs.iter().any(|e| matches!(
+            e,
+            ConformanceError::MissingInterfaceMember {
+                direction: "export",
+                member,
+                ..
+            } if member == "handle"
+        )),
+        "expected MissingInterfaceMember on empty re-exported instance: {errs:?}"
+    );
+}
+
+#[test]
+fn wit_multifile_dir_backfills_package_and_validates_world_and_inline_interfaces() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("sho_wit_multifile_{uniq}"));
+    let dep_io = dir.join("deps").join("io");
+    std::fs::create_dir_all(&dep_io).unwrap();
+
+    // Standard WASI layout: `package.wit` declares package; sibling `.wit` files omit header.
+    std::fs::write(dep_io.join("package.wit"), "package wasi:io@0.2.0;\n").unwrap();
+    std::fs::write(
+        dep_io.join("streams.wit"),
+        "interface streams {\n  resource input-stream {\n    read: func(len: u64) -> list<u8>;\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("package.wit"), "package demo:app@0.1.0;\n").unwrap();
+    std::fs::write(
+        dir.join("world.wit"),
+        r#"
+world base {
+  import helper: func(x: u32) -> u32;
+}
+world app {
+  include base with { helper as host-helper };
+  resource handle {
+    ping: func() -> u32;
+  }
+  type handle-alias = handle;
+  import wasi:io/streams@0.2.0;
+  import use-handle: func(h: borrow<handle-alias>);
+  export api: interface {
+    use wasi:io/streams@0.2.0.{input-stream};
+    consume: func(s: borrow<input-stream>) -> u32;
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let resolved = Resolve::parse_path(&dir).expect("multi-file dir should resolve");
+    let world = resolved.select_world(Some("app")).expect("select app");
+    match world.imports.get("host-helper") {
+        Some(WorldExtern::Func(f)) => assert_eq!(f.name, "host-helper"),
+        other => panic!("expected renamed host-helper func, got {other:?}"),
+    }
+    assert!(world.imports.contains_key("wasi:io/streams@0.2.0"));
+    assert!(world.exports.contains_key("api"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Unresolved type inside world-level resource method must be rejected.
+    let bad_res_method = r#"
+package demo:bad@0.1.0;
+world w {
+  resource r {
+    m: func(x: missing-type);
+  }
+}
+"#;
+    assert!(Resolve::parse_str(bad_res_method).is_err());
+
+    // Unresolved type inside inline interface must be rejected.
+    let bad_inline = r#"
+package demo:bad@0.1.0;
+world w {
+  export api: interface {
+    f: func(x: missing-type);
+  }
+}
+"#;
+    assert!(Resolve::parse_str(bad_inline).is_err());
 }

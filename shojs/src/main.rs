@@ -187,6 +187,9 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             io::stdin()
                 .read_to_end(&mut bytes)
                 .map_err(|e| CliError::Io(format!("failed to read stdin: {e}")))?;
+            if let Some(wit_path) = cli.wit.as_deref() {
+                validate_component_with_wit(wit_path, cli.wit_world.as_deref(), "-", &bytes)?;
+            }
             let opts = RunOptions {
                 fuel,
                 workers: cli.workers,

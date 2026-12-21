@@ -16,17 +16,17 @@ use std::time::Duration;
 use shoken::{
     CapTable, DomainSpec, Engine, FS_FSYNC_DATA, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY,
     FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE,
-    FS_UNLINK_DIR, Kernel, MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET,
-    NET_AF_INET6, NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_NODELAY, NET_OPT_REUSEADDR, NET_SHUT_WR,
-    NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR,
-    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, NetPolicy, OP_CANCEL, OP_DNS_RESOLVE, OP_FS_FSYNC,
-    OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK,
-    OP_FS_WRITE, OP_IO_CLOSE, OP_IPC_SEND, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT,
-    OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT,
-    OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT, OP_RANDOM_BYTES, OP_TIMEOUT,
-    PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO, PROC_SPAWN_PIPE_STDIN,
-    PROC_SPAWN_PIPE_STDOUT, ProcPolicy, RING_ECANCELED, RING_EINVAL, RING_EIO, RING_ELIMIT,
-    RING_ENOENT, RING_EPERM, RING_MORE, RING_OK, Rights, Val,
+    FS_UNLINK_DIR, FS_WRITE_APPEND, Kernel, MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES,
+    NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6, NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_NODELAY,
+    NET_OPT_REUSEADDR, NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET,
+    NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, NetPolicy, OP_CANCEL,
+    OP_DNS_RESOLVE, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR,
+    OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK, OP_FS_WRITE, OP_IO_CLOSE, OP_IPC_SEND, OP_NET_ACCEPT,
+    OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN,
+    OP_NET_SOCKET, OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT,
+    OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
+    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, ProcPolicy, RING_ECANCELED, RING_EINVAL,
+    RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK, Rights, Val,
 };
 
 struct TempDir(PathBuf);
@@ -2368,4 +2368,69 @@ fn host_io_wasi_sockopts_and_nonblock_recv() {
         .expect("sockopt + nonblock recv finished");
     server.join().unwrap();
     assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+}
+
+#[test]
+fn host_io_fs_write_append_appends_at_eof_without_o_append() {
+    let tmp = TempDir::new("fs_write_append");
+    fs::write(tmp.path().join("log.txt"), b"hello-").unwrap();
+
+    let open_rw = FS_OPEN_READ | FS_OPEN_WRITE;
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x200) "log.txt")
+          (data (i32.const 0x220) "world!")
+
+          (func $do1 (param $op i32) (param $flags i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+            (i32.store16 (i32.const 0) (local.get $op))
+            (i32.store16 (i32.const 2) (local.get $flags))
+            (i32.store   (i32.const 4) (local.get $h))
+            (i32.store   (i32.const 8) (local.get $ptr))
+            (i32.store   (i32.const 12) (local.get $len))
+            (i64.store   (i32.const 16) (local.get $arg))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x108))
+          )
+
+          (func (export "run") (param $dir i32) (result i32)
+            (local $f i32)
+            (if (i32.ne (call $do1 (i32.const {OP_FS_OPENAT}) (i32.const {open_rw}) (local.get $dir) (i32.const 0x200) (i32.const 7) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -1))))
+            (local.set $f (i32.load (i32.const 0x10c)))
+            ;; FS_WRITE_APPEND with explicit offset must be rejected with RING_EINVAL.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_WRITE}) (i32.const {FS_WRITE_APPEND}) (local.get $f) (i32.const 0x220) (i32.const 6) (i64.const 0)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -2))))
+            ;; FS_WRITE_APPEND with arg = u64::MAX appends at EOF even though fd lacked O_APPEND.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_WRITE}) (i32.const {FS_WRITE_APPEND}) (local.get $f) (i32.const 0x220) (i32.const 6) (i64.const -1)) (i32.const 6))
+              (then (return (i32.const -3))))
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $f) (i32.const 0) (i32.const 0) (i64.const 0)))
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+
+    let kernel = Kernel::new(1);
+    let mut caps = CapTable::new();
+    let dir_h = caps
+        .insert_dir(tmp.path(), Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let mut spec = DomainSpec::new(compile_wat(&wat), "run");
+    spec.args = vec![Val::I32(dir_h.raw() as i32)];
+    spec.caps = caps;
+    let out = kernel
+        .spawn(spec)
+        .unwrap()
+        .join_timeout(Duration::from_secs(5))
+        .expect("fs_write_append finished");
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+    assert_eq!(
+        fs::read(tmp.path().join("log.txt")).unwrap(),
+        b"hello-world!"
+    );
 }

@@ -378,10 +378,19 @@ pub(super) enum IoOpResources {
 }
 
 impl IoOpResources {
+    /// Returns `true` when cancelling this operation must keep its `rs.pending`
+    /// slot alive and defer `RING_ECANCELED` until the kernel `io_uring` CQE is
+    /// reaped (preventing guest DMA buffer reuse and preserving `inflight_net_*`
+    /// ordering while async socket ops are still live in the kernel).
     pub(super) const fn uses_guest_dma(&self) -> bool {
         matches!(
             self,
-            Self::Read { .. } | Self::Write { .. } | Self::Recv { .. } | Self::Send { .. }
+            Self::Read { .. }
+                | Self::Write { .. }
+                | Self::Recv { .. }
+                | Self::Send { .. }
+                | Self::RecvMsg { .. }
+                | Self::SendMsg { .. }
         )
     }
 }

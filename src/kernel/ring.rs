@@ -95,6 +95,7 @@ fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
             && (WASM_CTL_MEM_NEW..=WASM_CTL_OPTIMIZE_MODULE_ASYNC).contains(&sqe.flags))
         || (sqe.opcode == OP_CLOCK_NOW && sqe.flags <= CLOCK_MONOTONIC_RES)
         || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
+        || (sqe.opcode == OP_FS_WRITE && (sqe.flags & !FS_WRITE_APPEND) == 0)
         || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
         || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
         || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0)

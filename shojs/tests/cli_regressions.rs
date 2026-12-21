@@ -5613,4 +5613,20 @@ world minimal {
         err_txt.contains("does not conform to WIT world") && err_txt.contains("missing-fn"),
         "unexpected mismatch stderr: {err_txt}"
     );
+
+    // 3d. `--wit` with stdin (`-`) must also enforce conformance instead of bypassing.
+    let comp_bytes = fs::read(&comp_path).unwrap();
+    let stdin_mismatch = run_shojs(
+        &["--wit", wrong_wit.to_str().unwrap(), "-"],
+        Some(&comp_bytes),
+    );
+    assert!(
+        !stdin_mismatch.status.success(),
+        "expected mismatched stdin component to fail --wit check"
+    );
+    let stdin_err = String::from_utf8_lossy(&stdin_mismatch.stderr);
+    assert!(
+        stdin_err.contains("does not conform to WIT world") && stdin_err.contains("missing-fn"),
+        "unexpected stdin mismatch stderr: {stdin_err}"
+    );
 }

@@ -52,7 +52,7 @@ target/release/shojs -p 'const sq = x => x * x; sq(7)'
 target/release/shojs app.mjs
 target/release/shojs --deny-all --allow-read=. app.js
 target/release/shojs --serve 127.0.0.1:8080 --workers 4 handler.wasm
-target/release/shojs --wit wit/ --wit-world proxy handler.wasm
+target/release/shojs --wit wit/ --wit-world proxy --serve 127.0.0.1:8080 handler.wasm
 target/release/shojs --no-builtins module.wasm
 ```
 

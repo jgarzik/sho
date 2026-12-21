@@ -350,20 +350,49 @@ fn exported_func_type_idx(comp: &Component, func_idx: u32) -> Option<u32> {
     func_types.get(func_idx as usize).copied().flatten()
 }
 
-fn exported_instance_members(comp: &Component, inst_idx: u32) -> Option<Vec<&str>> {
-    let mut inst_members: Vec<Option<Vec<&str>>> = Vec::new();
+fn instance_type_func_exports<'a>(
+    type_space: &[Option<&'a ComponentType>],
+    ty_idx: u32,
+) -> Option<Vec<&'a str>> {
+    if let Some(Some(ComponentType::Instance(decls))) = type_space.get(ty_idx as usize) {
+        Some(
+            decls
+                .iter()
+                .filter_map(|d| match d {
+                    InstanceDecl::Export {
+                        name,
+                        desc: ExternDesc::Func(_),
+                    } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+fn exported_instance_members<'a>(
+    comp: &'a Component,
+    type_space: &[Option<&'a ComponentType>],
+    inst_idx: u32,
+) -> Option<Vec<&'a str>> {
+    let mut inst_members: Vec<Option<Vec<&'a str>>> = Vec::new();
     for item in &comp.items {
         match *item {
             crate::component::ComponentItem::Import(i) => {
-                if matches!(comp.imports[i as usize].desc, ExternDesc::Instance(_)) {
-                    inst_members.push(None);
+                if let ExternDesc::Instance(ty_idx) = comp.imports[i as usize].desc {
+                    inst_members.push(instance_type_func_exports(type_space, ty_idx));
                 }
             }
             crate::component::ComponentItem::Instance(i) => {
                 let members = match &comp.instances[i as usize] {
-                    ComponentInstance::FromExports(exps) => {
-                        Some(exps.iter().map(|(n, _, _)| n.as_str()).collect())
-                    }
+                    ComponentInstance::FromExports(exps) => Some(
+                        exps.iter()
+                            .filter(|(_, s, _)| *s == Sort::Func)
+                            .map(|(n, _, _)| n.as_str())
+                            .collect(),
+                    ),
                     ComponentInstance::Instantiate { .. } => None,
                 };
                 inst_members.push(members);
@@ -376,9 +405,14 @@ fn exported_instance_members(comp: &Component, inst_idx: u32) -> Option<Vec<&str
             crate::component::ComponentItem::Export(i)
                 if comp.exports[i as usize].sort == Sort::Instance =>
             {
-                let target = comp.exports[i as usize].idx as usize;
-                let cloned = inst_members.get(target).cloned().flatten();
-                inst_members.push(cloned);
+                let exp = &comp.exports[i as usize];
+                let members = match exp.desc {
+                    Some(ExternDesc::Instance(ty_idx)) => {
+                        instance_type_func_exports(type_space, ty_idx)
+                    }
+                    _ => inst_members.get(exp.idx as usize).cloned().flatten(),
+                };
+                inst_members.push(members);
             }
             _ => {}
         }
@@ -400,15 +434,8 @@ fn check_export_sort(
     match (expected, sort) {
         (WorldExtern::Interface { funcs, .. }, Sort::Instance) => {
             if let Some(ExternDesc::Instance(ty_idx)) = desc
-                && let Some(Some(ComponentType::Instance(decls))) = type_space.get(*ty_idx as usize)
+                && let Some(exported_names) = instance_type_func_exports(type_space, *ty_idx)
             {
-                let exported_names: Vec<&str> = decls
-                    .iter()
-                    .filter_map(|d| match d {
-                        InstanceDecl::Export { name, .. } => Some(name.as_str()),
-                        _ => None,
-                    })
-                    .collect();
                 for fn_name in funcs.keys() {
                     if !exported_names.contains(&fn_name.as_str()) {
                         errors.push(ConformanceError::MissingInterfaceMember {
@@ -418,7 +445,7 @@ fn check_export_sort(
                         });
                     }
                 }
-            } else if let Some(exported_names) = exported_instance_members(comp, idx) {
+            } else if let Some(exported_names) = exported_instance_members(comp, type_space, idx) {
                 for fn_name in funcs.keys() {
                     if !exported_names.contains(&fn_name.as_str()) {
                         errors.push(ConformanceError::MissingInterfaceMember {

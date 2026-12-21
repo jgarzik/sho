@@ -475,6 +475,13 @@ pub(super) fn handle_guest_fs_write(
     sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     let handle = CapHandle::from_raw(sqe.handle);
+    if (sqe.flags & !FS_WRITE_APPEND) != 0 {
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
+    }
+    let append = (sqe.flags & FS_WRITE_APPEND) != 0;
+    if append && sqe.arg != u64::MAX {
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
+    }
     let (fd, is_regular_file) = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_WRITE)
     {
         Ok(v) => v,
@@ -511,14 +518,20 @@ pub(super) fn handle_guest_fs_write(
     }
     let raw_fd = fd.as_raw_fd();
     let offset = sqe.arg;
-    if sync_direct && is_regular_file {
+    if (sync_direct || append) && is_regular_file {
         if offset != u64::MAX && offset > i64::MAX as u64 {
             return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EINVAL)));
         }
         let n = loop {
             // SAFETY: `mem_pin` pins `[guest_ptr, guest_ptr + len)` in committed guest memory.
             let rc = unsafe {
-                if offset == u64::MAX {
+                if append {
+                    let iov = libc::iovec {
+                        iov_base: guest_ptr.cast::<libc::c_void>(),
+                        iov_len: len,
+                    };
+                    libc::pwritev2(raw_fd, &iov, 1, -1, libc::RWF_APPEND)
+                } else if offset == u64::MAX {
                     libc::write(raw_fd, guest_ptr.cast::<libc::c_void>(), len)
                 } else {
                     libc::pwrite(

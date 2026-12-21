@@ -304,6 +304,8 @@ pub(super) const FS_OPEN_ALL_FLAGS: u16 = FS_OPEN_READ
 
 /// `OP_FS_STAT` flag: do not follow trailing symlink (`AT_SYMLINK_NOFOLLOW`).
 pub const FS_STAT_NOFOLLOW: u16 = 1 << 0;
+/// `OP_FS_WRITE` flag: atomically append at EOF (`RWF_APPEND`; requires `arg == u64::MAX`).
+pub const FS_WRITE_APPEND: u16 = 1 << 0;
 /// `OP_FS_UNLINK` flag: remove directory (`AT_REMOVEDIR`).
 pub const FS_UNLINK_DIR: u16 = 1 << 0;
 /// `OP_FS_FSYNC` flag: flush data only (`IORING_FSYNC_DATASYNC`).

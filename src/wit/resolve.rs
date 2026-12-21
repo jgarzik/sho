@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -101,38 +102,9 @@ impl Resolve {
         }
 
         let mut files_loaded = 0usize;
-        let mut docs = Vec::new();
 
         // 1. Load all `*.wit` files directly in `path` (root package).
-        let root_files = collect_wit_files_in_dir(path)?;
-        if root_files.is_empty() {
-            return Err(WitError::Resolve(format!(
-                "no `.wit` files found in `{}`",
-                path.display()
-            )));
-        }
-        let mut root_pkg: Option<PackageName> = None;
-        for f in &root_files {
-            files_loaded += 1;
-            if files_loaded > limits.max_files {
-                return Err(WitError::LimitExceeded("max_files"));
-            }
-            let src = read_wit_file_bounded(f, limits)?;
-            let doc = parse_wit_str_with_limits(&src, limits)?;
-            if let Some(pkg) = &doc.package {
-                if let Some(existing) = &root_pkg {
-                    if existing != pkg {
-                        return Err(WitError::Resolve(format!(
-                            "conflicting package declarations in `{}`: `{existing}` vs `{pkg}`",
-                            path.display()
-                        )));
-                    }
-                } else {
-                    root_pkg = Some(pkg.clone());
-                }
-            }
-            docs.push(doc);
-        }
+        let mut docs = load_wit_package_dir(path, limits, &mut files_loaded, true)?;
 
         // 2. Load optional `deps/` subdirectories (and `deps/*.wit`).
         let deps_dir = path.join("deps");
@@ -144,15 +116,13 @@ impl Resolve {
             dep_entries.sort();
             for entry in dep_entries {
                 if entry.is_dir() {
-                    for f in collect_wit_files_in_dir(&entry)? {
-                        files_loaded += 1;
-                        if files_loaded > limits.max_files {
-                            return Err(WitError::LimitExceeded("max_files"));
-                        }
-                        let src = read_wit_file_bounded(&f, limits)?;
-                        docs.push(parse_wit_str_with_limits(&src, limits)?);
-                    }
-                } else if entry.extension().is_some_and(|e| e == "wit") {
+                    docs.extend(load_wit_package_dir(
+                        &entry,
+                        limits,
+                        &mut files_loaded,
+                        false,
+                    )?);
+                } else if entry.is_file() && entry.extension().is_some_and(|e| e == "wit") {
                     files_loaded += 1;
                     if files_loaded > limits.max_files {
                         return Err(WitError::LimitExceeded("max_files"));
@@ -499,14 +469,69 @@ impl Resolve {
     }
 }
 
+fn load_wit_package_dir(
+    dir: &Path,
+    limits: WitLimits,
+    files_loaded: &mut usize,
+    require_non_empty: bool,
+) -> Result<Vec<Document>, WitError> {
+    let files = collect_wit_files_in_dir(dir)?;
+    if require_non_empty && files.is_empty() {
+        return Err(WitError::Resolve(format!(
+            "no `.wit` files found in `{}`",
+            dir.display()
+        )));
+    }
+    let mut dir_pkg: Option<PackageName> = None;
+    let mut docs = Vec::with_capacity(files.len());
+    for f in &files {
+        *files_loaded += 1;
+        if *files_loaded > limits.max_files {
+            return Err(WitError::LimitExceeded("max_files"));
+        }
+        let src = read_wit_file_bounded(f, limits)?;
+        let doc = parse_wit_str_with_limits(&src, limits)?;
+        if let Some(pkg) = &doc.package {
+            if let Some(existing) = &dir_pkg {
+                if existing != pkg {
+                    return Err(WitError::Resolve(format!(
+                        "conflicting package declarations in `{}`: `{existing}` vs `{pkg}`",
+                        dir.display()
+                    )));
+                }
+            } else {
+                dir_pkg = Some(pkg.clone());
+            }
+        }
+        docs.push(doc);
+    }
+    if let Some(pkg) = dir_pkg {
+        for doc in &mut docs {
+            if doc.package.is_none() {
+                doc.package = Some(pkg.clone());
+            }
+        }
+    }
+    Ok(docs)
+}
+
 fn read_wit_file_bounded(path: &Path, limits: WitLimits) -> Result<String, WitError> {
-    let meta = fs::metadata(path)
-        .map_err(|e| WitError::Io(format!("failed to stat `{}`: {e}", path.display())))?;
-    if meta.len() > limits.max_bytes as u64 {
+    let file = fs::File::open(path)
+        .map_err(|e| WitError::Io(format!("failed to open `{}`: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    let max_read = (limits.max_bytes as u64).saturating_add(1);
+    file.take(max_read)
+        .read_to_end(&mut bytes)
+        .map_err(|e| WitError::Io(format!("failed to read `{}`: {e}", path.display())))?;
+    if bytes.len() > limits.max_bytes {
         return Err(WitError::LimitExceeded("max_bytes"));
     }
-    fs::read_to_string(path)
-        .map_err(|e| WitError::Io(format!("failed to read `{}`: {e}", path.display())))
+    String::from_utf8(bytes).map_err(|e| {
+        WitError::Io(format!(
+            "failed to decode UTF-8 in `{}`: {e}",
+            path.display()
+        ))
+    })
 }
 
 fn collect_wit_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, WitError> {
@@ -784,16 +809,78 @@ fn build_world_extern(
             ))
         }
         WorldExternKind::InlineInterface { name, items } => {
+            let mut inline_types: HashMap<String, bool> = HashMap::new();
+            let mut local_defs: HashMap<String, &TypeDef> = HashMap::new();
             let mut funcs = BTreeMap::new();
+
+            for item in items {
+                match item {
+                    InterfaceItem::Use(u) => {
+                        let (tpkg, tiface) = resolve_interface_ref(packages, pkg_idx, &u.path)?;
+                        let ti = &packages[tpkg].interfaces[&tiface];
+                        for (orig, alias) in &u.names {
+                            if !ti.types.contains_key(orig) && !ti.imported_types.contains_key(orig)
+                            {
+                                return Err(WitError::Resolve(format!(
+                                    "unresolved symbol `{orig}` in inline interface `{name}`"
+                                )));
+                            }
+                            let local_name = alias.as_ref().unwrap_or(orig).clone();
+                            let is_res =
+                                is_resource_type(packages, tpkg, tiface.clone(), orig.clone());
+                            if inline_types.insert(local_name.clone(), is_res).is_some() {
+                                return Err(WitError::Resolve(format!(
+                                    "duplicate type `{local_name}` in inline interface `{name}`"
+                                )));
+                            }
+                        }
+                    }
+                    InterfaceItem::Type(td) => {
+                        if inline_types
+                            .insert(td.name.clone(), matches!(td.kind, TypeDefKind::Resource(_)))
+                            .is_some()
+                        {
+                            return Err(WitError::Resolve(format!(
+                                "duplicate type `{}` in inline interface `{name}`",
+                                td.name
+                            )));
+                        }
+                        local_defs.insert(td.name.clone(), td);
+                    }
+                    InterfaceItem::Func(_) => {}
+                }
+            }
+            resolve_local_resource_aliases(&mut inline_types, &local_defs);
+
             for item in items {
                 match item {
                     InterfaceItem::Func(f) => {
-                        funcs.insert(f.name.clone(), f.clone());
+                        validate_func_type_refs(
+                            f,
+                            &inline_types,
+                            &format!("inline interface `{name}`"),
+                        )?;
+                        if funcs.insert(f.name.clone(), f.clone()).is_some() {
+                            return Err(WitError::Resolve(format!(
+                                "duplicate function `{}` in inline interface `{name}`",
+                                f.name
+                            )));
+                        }
                     }
                     InterfaceItem::Type(td) => {
+                        validate_scope_typedef_refs(
+                            td,
+                            &inline_types,
+                            &format!("inline interface `{name}`"),
+                        )?;
                         if let TypeDefKind::Resource(r) = &td.kind {
                             for m in &r.methods {
-                                funcs.insert(m.name.clone(), m.clone());
+                                if funcs.insert(m.name.clone(), m.clone()).is_some() {
+                                    return Err(WitError::Resolve(format!(
+                                        "duplicate method `{}` in inline interface `{name}`",
+                                        m.name
+                                    )));
+                                }
                             }
                         }
                     }
@@ -810,6 +897,138 @@ fn build_world_extern(
             ))
         }
         WorldExternKind::Func(f) => Ok((f.name.clone(), WorldExtern::Func(f.clone()))),
+    }
+}
+
+fn resolve_local_resource_aliases(
+    types: &mut HashMap<String, bool>,
+    local_defs: &HashMap<String, &TypeDef>,
+) {
+    let names: Vec<String> = local_defs.keys().cloned().collect();
+    for name in names {
+        let mut cur = name.as_str();
+        let mut is_res = false;
+        for _ in 0..64 {
+            if let Some(td) = local_defs.get(cur) {
+                match &td.kind {
+                    TypeDefKind::Resource(_) => {
+                        is_res = true;
+                        break;
+                    }
+                    TypeDefKind::Alias(TypeRef::Named(target)) => {
+                        cur = target.as_str();
+                    }
+                    _ => break,
+                }
+            } else {
+                is_res = types.get(cur).copied().unwrap_or(false);
+                break;
+            }
+        }
+        types.insert(name, is_res);
+    }
+}
+
+fn validate_scope_type_ref(
+    tr: &TypeRef,
+    types: &HashMap<String, bool>,
+    scope_desc: &str,
+) -> Result<(), WitError> {
+    match tr {
+        TypeRef::Primitive(_) => Ok(()),
+        TypeRef::Named(n) => {
+            if types.contains_key(n) {
+                Ok(())
+            } else {
+                Err(WitError::Resolve(format!(
+                    "unresolved type `{n}` in {scope_desc}"
+                )))
+            }
+        }
+        TypeRef::Own(n) | TypeRef::Borrow(n) => match types.get(n) {
+            Some(true) => Ok(()),
+            Some(false) => Err(WitError::Resolve(format!(
+                "`{n}` in `own`/`borrow` is not a resource in {scope_desc}"
+            ))),
+            None => Err(WitError::Resolve(format!(
+                "unresolved resource `{n}` in {scope_desc}"
+            ))),
+        },
+        TypeRef::List(t) | TypeRef::FixedList(t, _) | TypeRef::Option(t) => {
+            validate_scope_type_ref(t, types, scope_desc)
+        }
+        TypeRef::Result { ok, err } => {
+            if let Some(t) = ok {
+                validate_scope_type_ref(t, types, scope_desc)?;
+            }
+            if let Some(t) = err {
+                validate_scope_type_ref(t, types, scope_desc)?;
+            }
+            Ok(())
+        }
+        TypeRef::Tuple(es) => {
+            for e in es {
+                validate_scope_type_ref(e, types, scope_desc)?;
+            }
+            Ok(())
+        }
+        TypeRef::Future(t) | TypeRef::Stream(t) => {
+            if let Some(t) = t {
+                validate_scope_type_ref(t, types, scope_desc)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_func_type_refs(
+    f: &FuncDef,
+    types: &HashMap<String, bool>,
+    scope_desc: &str,
+) -> Result<(), WitError> {
+    for (_, t) in &f.params {
+        validate_scope_type_ref(t, types, scope_desc)?;
+    }
+    match &f.results {
+        FuncResults::None => Ok(()),
+        FuncResults::Anon(t) => validate_scope_type_ref(t, types, scope_desc),
+        FuncResults::Named(l) => {
+            for (_, t) in l {
+                validate_scope_type_ref(t, types, scope_desc)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_scope_typedef_refs(
+    td: &TypeDef,
+    types: &HashMap<String, bool>,
+    scope_desc: &str,
+) -> Result<(), WitError> {
+    match &td.kind {
+        TypeDefKind::Alias(t) => validate_scope_type_ref(t, types, scope_desc),
+        TypeDefKind::Record(fs) => {
+            for (_, t) in fs {
+                validate_scope_type_ref(t, types, scope_desc)?;
+            }
+            Ok(())
+        }
+        TypeDefKind::Variant(cs) => {
+            for (_, t) in cs {
+                if let Some(ty) = t {
+                    validate_scope_type_ref(ty, types, scope_desc)?;
+                }
+            }
+            Ok(())
+        }
+        TypeDefKind::Resource(r) => {
+            for m in &r.methods {
+                validate_func_type_refs(m, types, scope_desc)?;
+            }
+            Ok(())
+        }
+        TypeDefKind::Enum(_) | TypeDefKind::Flags(_) => Ok(()),
     }
 }
 
@@ -849,10 +1068,12 @@ fn resolve_world_rec(
 
     // Collect world-local types and `use`-imported types for world-level validation.
     let mut world_types: HashMap<String, bool> = HashMap::new();
+    let mut world_local_defs: HashMap<String, &TypeDef> = HashMap::new();
     for item in &raw.items {
         match item {
             WorldItem::Type(td) => {
                 world_types.insert(td.name.clone(), matches!(td.kind, TypeDefKind::Resource(_)));
+                world_local_defs.insert(td.name.clone(), td);
             }
             WorldItem::Use(u) => {
                 let (tpkg, tiface) = resolve_interface_ref(packages, pkg_idx, &u.path)?;
@@ -870,107 +1091,23 @@ fn resolve_world_rec(
             _ => {}
         }
     }
+    resolve_local_resource_aliases(&mut world_types, &world_local_defs);
 
-    let validate_world_tr = |tr: &TypeRef| -> Result<(), WitError> {
-        fn walk(tr: &TypeRef, wt: &HashMap<String, bool>, wn: &str) -> Result<(), WitError> {
-            match tr {
-                TypeRef::Primitive(_) => Ok(()),
-                TypeRef::Named(n) => {
-                    if wt.contains_key(n) {
-                        Ok(())
-                    } else {
-                        Err(WitError::Resolve(format!(
-                            "unresolved type `{n}` in world `{wn}`"
-                        )))
-                    }
-                }
-                TypeRef::Own(n) | TypeRef::Borrow(n) => match wt.get(n) {
-                    Some(true) => Ok(()),
-                    Some(false) => Err(WitError::Resolve(format!(
-                        "`{n}` in `own`/`borrow` is not a resource in world `{wn}`"
-                    ))),
-                    None => Err(WitError::Resolve(format!(
-                        "unresolved resource `{n}` in world `{wn}`"
-                    ))),
-                },
-                TypeRef::List(t) | TypeRef::FixedList(t, _) | TypeRef::Option(t) => walk(t, wt, wn),
-                TypeRef::Result { ok, err } => {
-                    if let Some(t) = ok {
-                        walk(t, wt, wn)?;
-                    }
-                    if let Some(t) = err {
-                        walk(t, wt, wn)?;
-                    }
-                    Ok(())
-                }
-                TypeRef::Tuple(es) => {
-                    for e in es {
-                        walk(e, wt, wn)?;
-                    }
-                    Ok(())
-                }
-                TypeRef::Future(t) | TypeRef::Stream(t) => {
-                    if let Some(t) = t {
-                        walk(t, wt, wn)?;
-                    }
-                    Ok(())
-                }
-            }
-        }
-        walk(tr, &world_types, world_name)
-    };
-
+    let world_scope = format!("world `{world_name}`");
     for item in &raw.items {
         match item {
             WorldItem::Use(_) => {}
-            WorldItem::Type(td) => match &td.kind {
-                TypeDefKind::Alias(t) => validate_world_tr(t)?,
-                TypeDefKind::Record(fs) => {
-                    for (_, t) in fs {
-                        validate_world_tr(t)?;
-                    }
-                }
-                TypeDefKind::Variant(cs) => {
-                    for (_, t) in cs {
-                        if let Some(ty) = t {
-                            validate_world_tr(ty)?;
-                        }
-                    }
-                }
-                TypeDefKind::Enum(_) | TypeDefKind::Flags(_) | TypeDefKind::Resource(_) => {}
-            },
+            WorldItem::Type(td) => validate_scope_typedef_refs(td, &world_types, &world_scope)?,
             WorldItem::Import { kind, .. } => {
                 if let WorldExternKind::Func(f) = kind {
-                    for (_, t) in &f.params {
-                        validate_world_tr(t)?;
-                    }
-                    match &f.results {
-                        FuncResults::None => {}
-                        FuncResults::Anon(t) => validate_world_tr(t)?,
-                        FuncResults::Named(l) => {
-                            for (_, t) in l {
-                                validate_world_tr(t)?;
-                            }
-                        }
-                    }
+                    validate_func_type_refs(f, &world_types, &world_scope)?;
                 }
                 let (name, ext) = build_world_extern(kind, packages, pkg_idx)?;
                 imports.insert(name, ext);
             }
             WorldItem::Export { kind, .. } => {
                 if let WorldExternKind::Func(f) = kind {
-                    for (_, t) in &f.params {
-                        validate_world_tr(t)?;
-                    }
-                    match &f.results {
-                        FuncResults::None => {}
-                        FuncResults::Anon(t) => validate_world_tr(t)?,
-                        FuncResults::Named(l) => {
-                            for (_, t) in l {
-                                validate_world_tr(t)?;
-                            }
-                        }
-                    }
+                    validate_func_type_refs(f, &world_types, &world_scope)?;
                 }
                 let (name, ext) = build_world_extern(kind, packages, pkg_idx)?;
                 exports.insert(name, ext);
@@ -993,15 +1130,21 @@ fn resolve_world_rec(
                 for (k, mut v) in included.imports {
                     let renamed = rename_map.get(k.as_str()).copied();
                     let final_name = renamed.map(str::to_owned).unwrap_or(k);
-                    if let WorldExtern::Interface {
-                        wire_name,
-                        unversioned_name,
-                        ..
-                    } = &mut v
-                    {
-                        *wire_name = final_name.clone();
-                        if renamed.is_some() {
-                            *unversioned_name = None;
+                    match &mut v {
+                        WorldExtern::Interface {
+                            wire_name,
+                            unversioned_name,
+                            ..
+                        } => {
+                            *wire_name = final_name.clone();
+                            if renamed.is_some() {
+                                *unversioned_name = None;
+                            }
+                        }
+                        WorldExtern::Func(f) => {
+                            if renamed.is_some() {
+                                f.name = final_name.clone();
+                            }
                         }
                     }
                     imports.insert(final_name, v);
@@ -1009,15 +1152,21 @@ fn resolve_world_rec(
                 for (k, mut v) in included.exports {
                     let renamed = rename_map.get(k.as_str()).copied();
                     let final_name = renamed.map(str::to_owned).unwrap_or(k);
-                    if let WorldExtern::Interface {
-                        wire_name,
-                        unversioned_name,
-                        ..
-                    } = &mut v
-                    {
-                        *wire_name = final_name.clone();
-                        if renamed.is_some() {
-                            *unversioned_name = None;
+                    match &mut v {
+                        WorldExtern::Interface {
+                            wire_name,
+                            unversioned_name,
+                            ..
+                        } => {
+                            *wire_name = final_name.clone();
+                            if renamed.is_some() {
+                                *unversioned_name = None;
+                            }
+                        }
+                        WorldExtern::Func(f) => {
+                            if renamed.is_some() {
+                                f.name = final_name.clone();
+                            }
                         }
                     }
                     exports.insert(final_name, v);
