@@ -800,7 +800,7 @@ fn dispatch_io_streams(
             let h = a32(0);
             let mut rem = a64(1);
             let retptr = a32(2);
-            let zeros = [0u8; 4096];
+            let zeros = vec![0u8; 4096];
             let mut ret = [0u8; 12];
             if rem == 0 {
                 match stream_write_all(rt, h, &[])? {

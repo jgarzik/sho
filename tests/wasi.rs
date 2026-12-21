@@ -5567,3 +5567,492 @@ fn wasi03_live_streams_and_listen() {
     let _ = bulk_thread.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cm_async_lifecycle_regressions() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    // Part 1: Stackful sync->async return + live borrow (#2), sync subtask.cancel (#3),
+    // and >550 async subtasks with post-return exit after subtask.drop (#6).
+    let wat = r#"(component
+      (component $callee
+        (core module $mem_mod
+          (memory (export "mem") 1)
+          (global $dropped (mut i32) (i32.const 0))
+          (func (export "dtor") (param $rep i32)
+            (global.set $dropped (i32.add (global.get $dropped) (i32.const 1))))
+          (func (export "get_dropped") (result i32) (global.get $dropped))
+        )
+        (core instance $mem_i (instantiate $mem_mod))
+        (alias core export $mem_i "mem" (core memory $mem))
+        (alias core export $mem_i "dtor" (core func $dtor))
+        (alias core export $mem_i "get_dropped" (core func $get_dropped))
+
+        (type $res (resource (rep i32) (dtor (core func $dtor))))
+        (core func $res_new (canon resource.new $res))
+        (core func $res_rep (canon resource.rep $res))
+
+        (core func $tr_u32 (canon task.return (result u32)))
+        (core func $tc (canon task.cancel))
+        (core func $ty (canon thread.yield))
+        (core func $wsn (canon waitable-set.new))
+        (core func $wsd (canon waitable-set.drop))
+
+        (core module $impl
+          (import "env" "mem" (memory 1))
+          (import "env" "get_dropped" (func $get_dropped (result i32)))
+          (import "cm" "res_new" (func $res_new (param i32) (result i32)))
+          (import "cm" "res_rep" (func $res_rep (param i32) (result i32)))
+          (import "cm" "tr_u32" (func $tr_u32 (param i32)))
+          (import "cm" "tc" (func $tc))
+          (import "cm" "ty" (func $ty (result i32)))
+          (import "cm" "wsn" (func $wsn (result i32)))
+          (import "cm" "wsd" (func $wsd (param i32)))
+
+          (global $cancel_ws (mut i32) (i32.const 0))
+
+          (func (export "make_res") (param $v i32) (result i32)
+            (call $res_new (local.get $v)))
+
+          ;; Stackful async callee: yields while holding borrowed $res, checks $res
+          ;; was NOT prematurely dropped, calls task.return(rep + x), yields again!
+          (func (export "compute") (param $rep i32) (param $x i32)
+            (drop (call $ty))
+            (if (i32.ne (call $get_dropped) (i32.const 0)) (then (unreachable)))
+            (call $tr_u32 (i32.add (local.get $rep) (local.get $x)))
+            (drop (call $ty))
+          )
+
+          ;; Callback-mode cancellable async callee: waits on empty waitable-set until
+          ;; EVENT_TASK_CANCELLED (6), then calls task.cancel and exits.
+          (func (export "cancellable") (result i32)
+            (local $ws i32)
+            (local.set $ws (call $wsn))
+            (global.set $cancel_ws (local.get $ws))
+            (i32.or (i32.const 2) (i32.shl (local.get $ws) (i32.const 4)))
+          )
+          (func (export "cancellable_cb") (param $ev i32) (param $p1 i32) (param $p2 i32) (result i32)
+            (if (i32.eq (local.get $ev) (i32.const 6))
+              (then
+                (call $wsd (global.get $cancel_ws))
+                (call $tc)
+                (return (i32.const 0))))
+            (i32.or (i32.const 2) (i32.shl (global.get $cancel_ws) (i32.const 4)))
+          )
+
+          ;; Callback-mode post-return worker: returns IMMEDIATELY in entry, then
+          ;; returns CALLBACK_YIELD (1) so parent drops subtask BEFORE child exits!
+          (func (export "post_ret") (param $x i32) (result i32)
+            (call $tr_u32 (local.get $x))
+            (i32.const 1)
+          )
+          (func (export "post_ret_cb") (param $ev i32) (param $p1 i32) (param $p2 i32) (result i32)
+            (i32.const 0)
+          )
+        )
+        (core instance $env (export "mem" (memory $mem)) (export "get_dropped" (func $get_dropped)))
+        (core instance $cm
+          (export "res_new" (func $res_new))
+          (export "res_rep" (func $res_rep))
+          (export "tr_u32" (func $tr_u32))
+          (export "tc" (func $tc))
+          (export "ty" (func $ty))
+          (export "wsn" (func $wsn))
+          (export "wsd" (func $wsd))
+        )
+        (core instance $impl_i (instantiate $impl (with "env" (instance $env)) (with "cm" (instance $cm))))
+        (alias core export $impl_i "make_res" (core func $c_make_res))
+        (alias core export $impl_i "compute" (core func $c_compute))
+        (alias core export $impl_i "cancellable" (core func $c_cancellable))
+        (alias core export $impl_i "cancellable_cb" (core func $c_cancellable_cb))
+        (alias core export $impl_i "post_ret" (core func $c_post_ret))
+        (alias core export $impl_i "post_ret_cb" (core func $c_post_ret_cb))
+
+        (type $own_res (own $res))
+        (type $borrow_res (borrow $res))
+        (type $make_ty (func (param "v" u32) (result $own_res)))
+        (type $compute_ty (func async (param "r" $borrow_res) (param "x" u32) (result u32)))
+        (type $cancel_ty (func async))
+        (type $post_ret_ty (func async (param "x" u32) (result u32)))
+
+        (func $f_make (type $make_ty) (canon lift (core func $c_make_res)))
+        (func $f_compute (type $compute_ty) (canon lift (core func $c_compute) async (memory $mem)))
+        (func $f_cancel (type $cancel_ty) (canon lift (core func $c_cancellable) async (callback (core func $c_cancellable_cb))))
+        (func $f_post_ret (type $post_ret_ty) (canon lift (core func $c_post_ret) async (callback (core func $c_post_ret_cb))))
+
+        (export "res" (type $res))
+        (export "make-res" (func $f_make))
+        (export "compute" (func $f_compute))
+        (export "cancellable" (func $f_cancel))
+        (export "post-ret" (func $f_post_ret))
+      )
+
+      (instance $cal (instantiate $callee))
+      (alias export $cal "res" (type $cal_res))
+      (alias export $cal "make-res" (func $f_make))
+      (alias export $cal "compute" (func $f_compute))
+      (alias export $cal "cancellable" (func $f_cancel))
+      (alias export $cal "post-ret" (func $f_post_ret))
+
+      (core module $mem_mod (memory (export "mem") 1))
+      (core instance $mem_i (instantiate $mem_mod))
+      (alias core export $mem_i "mem" (core memory $mem))
+
+      (core func $c_make (canon lower (func $f_make)))
+      ;; Sync-lowered async callee inside a stackful sub-fiber (#2)!
+      (core func $c_compute_sync (canon lower (func $f_compute)))
+      (core func $c_cancel_async (canon lower (func $f_cancel) async))
+      (core func $c_post_ret_async (canon lower (func $f_post_ret) async (memory $mem)))
+      (core func $c_res_drop (canon resource.drop $cal_res))
+
+      (type $res_unit (result))
+      (core func $tr (canon task.return (result $res_unit)))
+      ;; Sync subtask.cancel (#3)!
+      (core func $sc_sync (canon subtask.cancel))
+      (core func $sd (canon subtask.drop))
+      (core func $ty (canon thread.yield))
+      (core func $wsn (canon waitable-set.new))
+      (core func $wsw (canon waitable-set.wait (memory $mem)))
+      (core func $wsd (canon waitable-set.drop))
+      (core func $wj (canon waitable.join))
+
+      (core module $app
+        (import "env" "mem" (memory 1))
+        (import "cal" "make" (func $make (param i32) (result i32)))
+        (import "cal" "compute" (func $compute (param i32 i32) (result i32)))
+        (import "cal" "cancellable" (func $cancellable (result i32)))
+        (import "cal" "post_ret" (func $post_ret (param i32 i32) (result i32)))
+        (import "cal" "res_drop" (func $res_drop (param i32)))
+        (import "cm" "tr" (func $tr (param i32)))
+        (import "cm" "sc_sync" (func $sc_sync (param i32) (result i32)))
+        (import "cm" "sd" (func $sd (param i32)))
+        (import "cm" "ty" (func $ty (result i32)))
+        (import "cm" "wsn" (func $wsn (result i32)))
+        (import "cm" "wsw" (func $wsw (param i32 i32) (result i32)))
+        (import "cm" "wsd" (func $wsd (param i32)))
+        (import "cm" "wj" (func $wj (param i32 i32)))
+
+        (func (export "run")
+          (local $r i32) (local $v i32) (local $st i32) (local $sub i32)
+          (local $ws i32) (local $i i32)
+
+          ;; 1. Sync-lowered call to async callee with borrowed resource (#2):
+          ;;    MUST return 100 + 42 = 142 (NOT SUBTASK_RETURNED=2)!
+          (local.set $r (call $make (i32.const 100)))
+          (local.set $v (call $compute (local.get $r) (i32.const 42)))
+          (if (i32.ne (local.get $v) (i32.const 142))
+            (then (call $tr (i32.const 1)) (return)))
+          (call $res_drop (local.get $r))
+
+          ;; 2. Sync subtask.cancel (#3) on a running async subtask:
+          ;;    blocks until child calls task.cancel, returns 4 (RETURN_CANCELLED), then drops cleanly.
+          (local.set $st (call $cancellable))
+          (if (i32.ne (i32.and (local.get $st) (i32.const 0xF)) (i32.const 1))
+            (then (call $tr (i32.const 1)) (return)))
+          (local.set $sub (i32.shr_u (local.get $st) (i32.const 4)))
+          (if (i32.ne (call $sc_sync (local.get $sub)) (i32.const 4))
+            (then (call $tr (i32.const 1)) (return)))
+          (call $sd (local.get $sub))
+
+          ;; 3. 560 sequential async subtasks (> MAX_TASKS=512) where child exits AFTER
+          ;;    parent calls subtask.drop (#6): proves detached child reaping!
+          (local.set $ws (call $wsn))
+          (local.set $i (i32.const 0))
+          (block $done_loop (loop $lp
+            (br_if $done_loop (i32.ge_u (local.get $i) (i32.const 560)))
+            (local.set $st (call $post_ret (local.get $i) (i32.const 0x100)))
+            (if (i32.ne (i32.and (local.get $st) (i32.const 0xF)) (i32.const 2))
+              (then
+                (local.set $sub (i32.shr_u (local.get $st) (i32.const 4)))
+                (call $wj (local.get $sub) (local.get $ws))
+                (drop (call $wsw (local.get $ws) (i32.const 0x110)))
+                (call $wj (local.get $sub) (i32.const 0))
+                (call $sd (local.get $sub))
+              )
+            )
+            (if (i32.ne (i32.load (i32.const 0x100)) (local.get $i))
+              (then (call $tr (i32.const 1)) (return)))
+            ;; Let child finish its post-return turn and get reaped by reap_if_detached!
+            (drop (call $ty))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $lp)
+          ))
+          (call $wsd (local.get $ws))
+
+          (call $tr (i32.const 0))
+        )
+      )
+
+      (core instance $env (export "mem" (memory $mem)))
+      (core instance $cal_i
+        (export "make" (func $c_make))
+        (export "compute" (func $c_compute_sync))
+        (export "cancellable" (func $c_cancel_async))
+        (export "post_ret" (func $c_post_ret_async))
+        (export "res_drop" (func $c_res_drop))
+      )
+      (core instance $cm
+        (export "tr" (func $tr))
+        (export "sc_sync" (func $sc_sync))
+        (export "sd" (func $sd))
+        (export "ty" (func $ty))
+        (export "wsn" (func $wsn))
+        (export "wsw" (func $wsw))
+        (export "wsd" (func $wsd))
+        (export "wj" (func $wj))
+      )
+      (core instance $app_i (instantiate $app (with "env" (instance $env)) (with "cal" (instance $cal_i)) (with "cm" (instance $cm))))
+      (alias core export $app_i "run" (core func $run_core))
+      (type $run_ty (func async (result $res_unit)))
+      (func $run_lifted (type $run_ty) (canon lift (core func $run_core) async (memory $mem)))
+      (instance $cli_run (export "run" (func $run_lifted)))
+      (export "wasi:cli/run@0.3.0" (instance $cli_run))
+    )"#;
+
+    let buf = wast::parser::ParseBuffer::new(wat).expect("lex lifecycle wat");
+    let mut parsed = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse lifecycle wat");
+    let comp_bytes = parsed.encode().expect("encode lifecycle wat");
+    let plan = decode_component(&comp_bytes)
+        .expect("decode lifecycle component")
+        .encode_plan()
+        .expect("encode SHCP v3 plan");
+
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut boot = encode_wasi_boot(1, "", &[], &plan);
+    boot.extend_from_slice(&0u32.to_le_bytes());
+    in_tx.send_blocking(boot).unwrap();
+
+    let mut spec = DomainSpec::new(wasi_mod.clone(), "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    let reply = out_rx.recv_blocking().expect("lifecycle reply");
+    let outcome = dom.join();
+    drop(in_tx);
+    assert!(
+        outcome.result.is_ok(),
+        "lifecycle domain trapped: {outcome:?}"
+    );
+    assert_eq!(
+        reply[0],
+        0,
+        "lifecycle component failed: {}",
+        String::from_utf8_lossy(&reply[5..])
+    );
+    assert_eq!(i32::from_le_bytes(reply[1..5].try_into().unwrap()), 0);
+
+    // Part 2: `--serve` WASI 0.3 handler calling `request.consume-body` AFTER `task.return` (#14).
+    let srv_wat = r#"(component
+      (type $t_err (variant (case "dns-timeout") (case "body-size" (option u64))))
+      (type $t_res_unit (result (error $t_err)))
+      (type $t_stream_u8 (stream u8))
+      (type $t_opt_stream (option $t_stream_u8))
+      (type $t_fut_unit (future $t_res_unit))
+
+      (import "wasi:http/types@0.3.0" (instance $htypes
+        (export "fields" (type $fields (sub resource)))
+        (export "request" (type $request (sub resource)))
+        (export "response" (type $response (sub resource)))
+        (export "[constructor]fields" (func (result (own $fields))))
+        (export "[static]request.consume-body" (func
+          (param "this" (own $request))
+          (param "res" (future $t_res_unit))
+          (result (tuple $t_stream_u8 (future (result (option (own $fields)) (error $t_err)))))
+        ))
+        (export "[static]response.new" (func
+          (param "headers" (own $fields))
+          (param "contents" $t_opt_stream)
+          (param "trailers" (future (result (option (own $fields)) (error $t_err))))
+          (result (tuple (own $response) $t_fut_unit))
+        ))
+      ))
+
+      (alias export $htypes "fields" (type $fields_t))
+      (alias export $htypes "request" (type $request_t))
+      (alias export $htypes "response" (type $response_t))
+      (type $t_opt_fields (option (own $fields_t)))
+      (type $t_res_trailers (result $t_opt_fields (error $t_err)))
+      (type $t_fut_trailers (future $t_res_trailers))
+      (type $t_res_resp (result (own $response_t) (error $t_err)))
+
+      (core module $mem_mod (memory (export "mem") 1))
+      (core instance $mem_i (instantiate $mem_mod))
+      (alias core export $mem_i "mem" (core memory $mem))
+
+      (alias export $htypes "[constructor]fields" (func $f_fields_new))
+      (alias export $htypes "[static]request.consume-body" (func $f_req_consume))
+      (alias export $htypes "[static]response.new" (func $f_resp_new))
+
+      (core func $c_fields_new (canon lower (func $f_fields_new)))
+      (core func $c_req_consume (canon lower (func $f_req_consume) (memory $mem)))
+      (core func $c_resp_new (canon lower (func $f_resp_new) (memory $mem)))
+
+      (core func $tr (canon task.return (result $t_res_resp)))
+      (core func $sn (canon stream.new $t_stream_u8))
+      (core func $sr (canon stream.read $t_stream_u8 (memory $mem)))
+      (core func $sw (canon stream.write $t_stream_u8 (memory $mem)))
+      (core func $sdr (canon stream.drop-readable $t_stream_u8))
+      (core func $sdw (canon stream.drop-writable $t_stream_u8))
+      (core func $fn_u (canon future.new $t_fut_unit))
+      (core func $fdr_u (canon future.drop-readable $t_fut_unit))
+      (core func $fdw_u (canon future.drop-writable $t_fut_unit))
+      (core func $fn_t (canon future.new $t_fut_trailers))
+      (core func $fdr_t (canon future.drop-readable $t_fut_trailers))
+      (core func $fdw_t (canon future.drop-writable $t_fut_trailers))
+
+      (core module $app
+        (import "env" "mem" (memory 1))
+        (import "w" "fields_new" (func $fields_new (result i32)))
+        (import "w" "req_consume" (func $req_consume (param i32 i32 i32)))
+        (import "w" "resp_new" (func $resp_new (param i32 i32 i32 i32 i32)))
+        (import "cm" "tr" (func $tr (param i32 i32 i32 i64)))
+        (import "cm" "sn" (func $sn (result i64)))
+        (import "cm" "sr" (func $sr (param i32 i32 i32) (result i32)))
+        (import "cm" "sw" (func $sw (param i32 i32 i32) (result i32)))
+        (import "cm" "sdr" (func $sdr (param i32)))
+        (import "cm" "sdw" (func $sdw (param i32)))
+        (import "cm" "fn_u" (func $fn_u (result i64)))
+        (import "cm" "fdr_u" (func $fdr_u (param i32)))
+        (import "cm" "fdw_u" (func $fdw_u (param i32)))
+        (import "cm" "fn_t" (func $fn_t (result i64)))
+        (import "cm" "fdr_t" (func $fdr_t (param i32)))
+        (import "cm" "fdw_t" (func $fdw_t (param i32)))
+
+        (func (export "handle") (param $req i32)
+          (local $packed i64) (local $out_sr i32) (local $out_sw i32)
+          (local $fh i32) (local $resp i32) (local $done_fut i32)
+          (local $fu_r i32) (local $fu_w i32) (local $ft_r i32) (local $ft_w i32)
+          (local $body_sr i32) (local $tr_fut i32) (local $n i32)
+
+          ;; 1. Construct response and call task.return(Ok(resp)) BEFORE consuming request!
+          (local.set $fh (call $fields_new))
+          (local.set $packed (call $sn))
+          (local.set $out_sr (i32.wrap_i64 (local.get $packed)))
+          (local.set $out_sw (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))
+          (local.set $packed (call $fn_t))
+          (local.set $ft_r (i32.wrap_i64 (local.get $packed)))
+          (local.set $ft_w (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))
+          (call $resp_new (local.get $fh) (i32.const 1) (local.get $out_sr) (local.get $ft_r) (i32.const 0x100))
+          (local.set $resp (i32.load (i32.const 0x100)))
+          (local.set $done_fut (i32.load (i32.const 0x104)))
+          (call $tr (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0))
+
+          ;; 2. NOW consume request body AFTER task.return (#14) and echo it into response!
+          (local.set $packed (call $fn_u))
+          (local.set $fu_r (i32.wrap_i64 (local.get $packed)))
+          (local.set $fu_w (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))
+          (call $req_consume (local.get $req) (local.get $fu_r) (i32.const 0x110))
+          (local.set $body_sr (i32.load (i32.const 0x110)))
+          (local.set $tr_fut (i32.load (i32.const 0x114)))
+          (local.set $n (i32.shr_u (call $sr (local.get $body_sr) (i32.const 0x200) (i32.const 64)) (i32.const 4)))
+          (drop (call $sw (local.get $out_sw) (i32.const 0x200) (local.get $n)))
+          (call $sdr (local.get $body_sr))
+          (call $sdw (local.get $out_sw))
+          (call $fdr_t (local.get $tr_fut))
+          (call $fdw_u (local.get $fu_w))
+          (call $fdr_u (local.get $done_fut))
+          (call $fdw_t (local.get $ft_w))
+        )
+      )
+
+      (core instance $env (export "mem" (memory $mem)))
+      (core instance $w
+        (export "fields_new" (func $c_fields_new))
+        (export "req_consume" (func $c_req_consume))
+        (export "resp_new" (func $c_resp_new))
+      )
+      (core instance $cm
+        (export "tr" (func $tr))
+        (export "sn" (func $sn))
+        (export "sr" (func $sr))
+        (export "sw" (func $sw))
+        (export "sdr" (func $sdr))
+        (export "sdw" (func $sdw))
+        (export "fn_u" (func $fn_u))
+        (export "fdr_u" (func $fdr_u))
+        (export "fdw_u" (func $fdw_u))
+        (export "fn_t" (func $fn_t))
+        (export "fdr_t" (func $fdr_t))
+        (export "fdw_t" (func $fdw_t))
+      )
+      (core instance $app_i (instantiate $app (with "env" (instance $env)) (with "w" (instance $w)) (with "cm" (instance $cm))))
+      (alias core export $app_i "handle" (core func $handle_core))
+      (type $handle_ty (func async (param "request" (own $request_t)) (result $t_res_resp)))
+      (func $handle_lifted (type $handle_ty) (canon lift (core func $handle_core) async (memory $mem)))
+      (instance $handler (export "handle" (func $handle_lifted)))
+      (export "wasi:http/handler@0.3.0" (instance $handler))
+    )"#;
+
+    let sbuf = wast::parser::ParseBuffer::new(srv_wat).expect("lex late-consume server wat");
+    let mut sparsed =
+        wast::parser::parse::<wast::Wat<'_>>(&sbuf).expect("parse late-consume server wat");
+    let srv_bytes = sparsed.encode().expect("encode late-consume server wat");
+    let srv_plan = decode_component(&srv_bytes)
+        .expect("decode late-consume server")
+        .encode_plan()
+        .expect("encode late-consume plan");
+
+    let (sin_tx, sin_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (sout_tx, sout_rx) = kernel.create_channel(4, 1024 * 1024);
+    let mut scaps = CapTable::new();
+    scaps.set_allow_code_load(true);
+    let mut snet = shoken::NetPolicy::loopback_only();
+    snet.allow_tcp_listen = true;
+    scaps.set_net_policy(snet);
+    let sh_in = scaps.insert(sin_rx).unwrap();
+    let sh_out = scaps.insert(sout_tx).unwrap();
+
+    let mut sboot = encode_wasi_boot(2, "127.0.0.1:0", &[], &srv_plan);
+    sboot.extend_from_slice(&0u32.to_le_bytes()); // svc_handle = 0
+    sboot.push(0u8); // reuse_port = false
+    sboot.extend_from_slice(&1u32.to_le_bytes()); // max_requests = 1
+    sin_tx.send_blocking(sboot).unwrap();
+
+    let mut sspec = DomainSpec::new(wasi_mod, "wasi_run");
+    sspec.caps = scaps;
+    sspec.args = vec![Val::I32(sh_in.raw() as i32), Val::I32(sh_out.raw() as i32)];
+    let sdom = kernel.spawn(sspec).unwrap();
+
+    let ready = sout_rx.recv_blocking().expect("server ready");
+    assert_eq!(ready[0], 2, "expected ready status=2, got {:?}", &ready[..]);
+    let port = u16::from_le_bytes(ready[1..3].try_into().unwrap());
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect late-consume server");
+    client
+        .write_all(b"POST /late HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\nlate-body")
+        .expect("write HTTP request");
+    let mut resp_str = String::new();
+    client
+        .read_to_string(&mut resp_str)
+        .expect("read HTTP response");
+
+    let sreply = sout_rx.recv_blocking().expect("server exit reply");
+    let soutcome = sdom.join();
+    drop(sin_tx);
+    assert!(soutcome.result.is_ok(), "server trapped: {soutcome:?}");
+    assert_eq!(
+        sreply[0],
+        0,
+        "server error: {}",
+        String::from_utf8_lossy(&sreply[5..])
+    );
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200"),
+        "unexpected status: {resp_str}"
+    );
+    assert!(
+        resp_str.ends_with("\r\n\r\nlate-body"),
+        "expected late-consumed body echoed back, got: {resp_str}"
+    );
+}

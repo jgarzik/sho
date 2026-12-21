@@ -605,21 +605,25 @@ mod abi {
             };
             let st = &mut rt.async_state;
 
-            // Scan queued tasks first, then fall back to any live task whose wait condition cleared.
-            let mut candidates: Vec<u32> = Vec::with_capacity(st.task_queue.len() + st.tasks.len());
+            // Preserve fair round-robin ordering: scan queued tasks first, then
+            // any unqueued live tasks whose wait condition cleared, and re-queue
+            // unvisited candidates whenever a task is selected so earlier queued
+            // peers are never starved by a yielding task.
+            let mut candidates: std::collections::VecDeque<u32> =
+                std::collections::VecDeque::with_capacity(st.task_queue.len() + st.tasks.len());
             while let Some(tid) = st.task_queue.pop_front() {
                 if !candidates.contains(&tid) {
-                    candidates.push(tid);
+                    candidates.push_back(tid);
                 }
             }
             for &tid in st.tasks.keys() {
                 if !candidates.contains(&tid) {
-                    candidates.push(tid);
+                    candidates.push_back(tid);
                 }
             }
 
             let mut deferred = Vec::new();
-            for tid in candidates {
+            while let Some(tid) = candidates.pop_front() {
                 if st.active_task_stack.contains(&tid) {
                     continue;
                 }
@@ -657,6 +661,9 @@ mod abi {
                         t.wait_state = TaskWaitState::Runnable;
                         if need_notify && let Some(sub_h) = parent_sub {
                             st.transition_subtask(sub_h, SUBTASK_STARTED);
+                        }
+                        for r in candidates {
+                            st.enqueue_task(r);
                         }
                         for d in deferred {
                             st.enqueue_task(d);
@@ -704,6 +711,9 @@ mod abi {
                                 }
                                 t.wait_state = TaskWaitState::Runnable;
                             }
+                            for r in candidates {
+                                st.enqueue_task(r);
+                            }
                             for d in deferred {
                                 st.enqueue_task(d);
                             }
@@ -739,6 +749,9 @@ mod abi {
                         t.wait_state = TaskWaitState::Runnable;
                         if need_notify && let Some(sub_h) = parent_sub {
                             st.transition_subtask(sub_h, SUBTASK_STARTED);
+                        }
+                        for r in candidates {
+                            st.enqueue_task(r);
                         }
                         for d in deferred {
                             st.enqueue_task(d);
@@ -804,6 +817,9 @@ mod abi {
                                 }
                                 t.wait_state = TaskWaitState::Runnable;
                             }
+                            for r in candidates {
+                                st.enqueue_task(r);
+                            }
                             for d in deferred {
                                 st.enqueue_task(d);
                             }
@@ -822,6 +838,23 @@ mod abi {
         })
     }
 
+    /// Dedicated WASM linear-memory shadow stack size per cooperative sub-fiber
+    /// (matches `shoken`'s 256 KiB native sub-fiber stack budget).
+    const SUB_FIBER_SHADOW_STACK_BYTES: usize = 256 * 1024;
+    /// 64-byte guard canary written at the bottom (`[0..64]`) of every
+    /// sub-fiber's shadow stack and verified on every yield/resume/finish.
+    const SHADOW_STACK_CANARY: [u8; 64] = [0xA5; 64];
+
+    fn verify_shadow_stack_canary(task: &crate::async_abi::AsyncTask) -> Result<(), String> {
+        if !task.shadow_stack.is_empty()
+            && (task.shadow_stack.len() < SHADOW_STACK_CANARY.len()
+                || task.shadow_stack[..SHADOW_STACK_CANARY.len()] != SHADOW_STACK_CANARY)
+        {
+            return Err("sub-fiber WASM shadow stack overflow detected".to_owned());
+        }
+        Ok(())
+    }
+
     fn apply_callback_return(task_id: u32, raw_code: u32) -> Result<(), String> {
         let (code, ws) = unpack_callback_code(raw_code);
         ACTIVE.with(|c| {
@@ -838,6 +871,7 @@ mod abi {
                     task.exited = true;
                     let borrows = core::mem::take(&mut task.borrowed_handles);
                     let returned = task.returned;
+                    st.reap_if_detached(task_id);
                     if !borrows.is_empty() {
                         rt.release_borrows(&borrows);
                     }
@@ -884,6 +918,9 @@ mod abi {
                     return Err("component runtime unavailable".to_owned());
                 };
                 let st = &mut rt.async_state;
+                if let Some(t) = st.tasks.get(&task_id) {
+                    verify_shadow_stack_canary(t)?;
+                }
                 let tag = words[0];
                 let handle = words[1];
                 match tag {
@@ -942,12 +979,14 @@ mod abi {
                     let mut borrows = Vec::new();
                     let mut returned = true;
                     if let Some(task) = rt.async_state.tasks.get_mut(&task_id) {
+                        verify_shadow_stack_canary(task)?;
                         task.mode = TaskExecMode::Stackful { fiber_id: None };
                         task.shadow_stack = Vec::new();
                         task.exited = true;
                         borrows = core::mem::take(&mut task.borrowed_handles);
                         returned = task.returned;
                     }
+                    rt.async_state.reap_if_detached(task_id);
                     if !borrows.is_empty() {
                         rt.release_borrows(&borrows);
                     }
@@ -1045,17 +1084,20 @@ mod abi {
                         return Err(e);
                     }
                 };
-                // Allocate a dedicated 64 KiB WASM shadow stack for this
-                // sub-fiber's `shomado-wasi` trampoline frames so concurrent
-                // sub-fibers never overlap on global 0 (`__stack_pointer`).
+                // Allocate a dedicated 256 KiB WASM shadow stack with a 64-byte
+                // guard canary at the bottom so concurrent sub-fibers never
+                // overlap on global 0 (`__stack_pointer`) and stack overflow is
+                // caught deterministically.
                 let shadow_sp_top = ACTIVE.with(|c| {
                     let mut g = c.borrow_mut();
                     let ActiveRuntime::Component(rt) = &mut *g else {
                         return 0u32;
                     };
                     if let Some(t) = rt.async_state.tasks.get_mut(&task_id) {
-                        t.shadow_stack = vec![0u8; 64 * 1024];
-                        let top = (t.shadow_stack.as_ptr() as usize + t.shadow_stack.len()) & !15;
+                        let mut stack = vec![0u8; SUB_FIBER_SHADOW_STACK_BYTES];
+                        stack[..SHADOW_STACK_CANARY.len()].copy_from_slice(&SHADOW_STACK_CANARY);
+                        let top = (stack.as_ptr() as usize + stack.len()) & !15;
+                        t.shadow_stack = stack;
                         top as u32
                     } else {
                         0

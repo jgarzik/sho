@@ -2168,12 +2168,18 @@ impl ComponentRuntime {
                 })))
             }
             LoweredAction::TaskCancel => {
-                self.async_state.task_cancel()?;
+                let borrows = self.async_state.task_cancel()?;
+                if !borrows.is_empty() {
+                    self.release_borrows(&borrows);
+                }
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::SubtaskCancel { is_async } => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let res = self.async_state.subtask_cancel(h, is_async)?;
+                let (res, borrows) = self.async_state.subtask_cancel(h, is_async)?;
+                if !borrows.is_empty() {
+                    self.release_borrows(&borrows);
+                }
                 if res == BLOCKED && !is_async {
                     if self.async_state.is_in_stackful_sub_fiber() {
                         return Ok(DispatchStep::FiberYieldWait {
@@ -2203,7 +2209,10 @@ impl ComponentRuntime {
                 if let (Some(ty), Some(v)) = (result_ty.as_ref(), val.as_mut()) {
                     let _ = validate_return_resource(&mut self.resources, ty, v)?;
                 }
-                self.async_state.task_return(val)?;
+                let borrows = self.async_state.task_return(val)?;
+                if !borrows.is_empty() {
+                    self.release_borrows(&borrows);
+                }
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::ContextGet { slot } => {

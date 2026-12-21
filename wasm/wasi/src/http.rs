@@ -1663,7 +1663,7 @@ fn exchange_plain_http(
 ) -> Result<Vec<u8>, u8> {
     tcp_send_all(sock_cap, req_bytes)?;
     let mut resp = Vec::with_capacity(4096);
-    let mut buf = [0u8; 16_384];
+    let mut buf = vec![0u8; 16_384];
     loop {
         let timeout = if resp.is_empty() {
             first_byte_timeout
@@ -1783,7 +1783,7 @@ fn run_https_session(
 ) -> Result<(Vec<u8>, bool), u8> {
     const TLS_PLAIN_CHUNK_BYTES: usize = 512 * 1024;
     let mut resp = Vec::with_capacity(4096);
-    let mut recv_buf = [0u8; 16_384];
+    let mut recv_buf = vec![0u8; 16_384];
 
     // 1. Drive TLS handshake to completion before streaming plaintext so
     //    requests >4 MiB never overflow rustls's pre-handshake buffer limit.
@@ -2472,7 +2472,7 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
     }
     let client_cap = acqe.aux;
     let mut raw = Vec::with_capacity(4096);
-    let mut buf = [0u8; 16_384];
+    let mut buf = vec![0u8; 16_384];
     let mut hdr_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
     let mut chunk_scanner: Option<ChunkFrameScanner> = None;

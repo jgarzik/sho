@@ -272,6 +272,10 @@ pub struct AsyncTask {
     pub cancel_requested: bool,
     pub cancelled: bool,
     pub exited: bool,
+    /// `true` for root component/server entry tasks whose return value is
+    /// inspected by the host driver; `false` for child subtask tasks reaped
+    /// automatically once both exited and detached from their parent subtask.
+    pub is_root: bool,
     pub parent_subtask: Option<u32>,
     pub caller_sink: Option<CallerResultSink>,
     /// Borrowed resource guards held for the lifetime of this async task and
@@ -2477,6 +2481,7 @@ impl AsyncState {
                 cancel_requested: false,
                 cancelled: false,
                 exited: false,
+                is_root: !create_subtask,
                 parent_subtask: subtask_h,
                 caller_sink,
                 borrowed_handles: Vec::new(),
@@ -2600,11 +2605,14 @@ impl AsyncState {
         Ok(ud)
     }
 
-    pub fn task_return(&mut self, val: Option<CanonVal>) -> Result<(), String> {
+    pub fn task_return(
+        &mut self,
+        val: Option<CanonVal>,
+    ) -> Result<Vec<crate::canon::BorrowGuard>, String> {
         let tid = self
             .current_task_id()
             .ok_or_else(|| "task.return called outside an async task".to_owned())?;
-        let (parent_sub, sink) = {
+        let (parent_sub, sink, borrows) = {
             let task = self
                 .tasks
                 .get_mut(&tid)
@@ -2614,7 +2622,8 @@ impl AsyncState {
             }
             task.returned = true;
             task.return_val = val.clone();
-            (task.parent_subtask, task.caller_sink.clone())
+            let borrows = core::mem::take(&mut task.borrowed_handles);
+            (task.parent_subtask, task.caller_sink.clone(), borrows)
         };
 
         if let (Some(s), Some(v)) = (sink, val) {
@@ -2625,14 +2634,14 @@ impl AsyncState {
         if let Some(sub_h) = parent_sub {
             self.transition_subtask(sub_h, SUBTASK_RETURNED);
         }
-        Ok(())
+        Ok(borrows)
     }
 
-    pub fn task_cancel(&mut self) -> Result<(), String> {
+    pub fn task_cancel(&mut self) -> Result<Vec<crate::canon::BorrowGuard>, String> {
         let tid = self
             .current_task_id()
             .ok_or_else(|| "task.cancel called outside an async task".to_owned())?;
-        let parent_sub = {
+        let (parent_sub, borrows) = {
             let task = self
                 .tasks
                 .get_mut(&tid)
@@ -2642,12 +2651,13 @@ impl AsyncState {
             }
             task.cancelled = true;
             task.returned = true;
-            task.parent_subtask
+            let borrows = core::mem::take(&mut task.borrowed_handles);
+            (task.parent_subtask, borrows)
         };
         if let Some(sub_h) = parent_sub {
             self.transition_subtask(sub_h, SUBTASK_RETURN_CANCELLED);
         }
-        Ok(())
+        Ok(borrows)
     }
 
     pub fn transition_subtask(&mut self, sub_h: u32, new_state: u32) {
@@ -2671,7 +2681,23 @@ impl AsyncState {
         );
     }
 
-    pub fn subtask_cancel(&mut self, sub_h: u32, is_async: bool) -> Result<u32, String> {
+    /// Removes a completed non-root child task once its parent subtask has
+    /// already been dropped, closing the post-drop exit leak window.
+    pub fn reap_if_detached(&mut self, task_id: u32) {
+        if self
+            .tasks
+            .get(&task_id)
+            .is_some_and(|t| t.exited && !t.is_root && t.parent_subtask.is_none())
+        {
+            self.tasks.remove(&task_id);
+        }
+    }
+
+    pub fn subtask_cancel(
+        &mut self,
+        sub_h: u32,
+        is_async: bool,
+    ) -> Result<(u32, Vec<crate::canon::BorrowGuard>), String> {
         let (child_tid, ring_ud, cur_state) = {
             let sub = self
                 .subtasks
@@ -2683,7 +2709,7 @@ impl AsyncState {
             cur_state,
             SUBTASK_RETURNED | SUBTASK_START_CANCELLED | SUBTASK_RETURN_CANCELLED
         ) {
-            return Ok(cur_state);
+            return Ok((cur_state, Vec::new()));
         }
         if let Some(ud) = ring_ud {
             self.pending_ring_ops.remove(&ud);
@@ -2696,18 +2722,20 @@ impl AsyncState {
                 sub.state = SUBTASK_RETURN_CANCELLED;
                 sub.ring_user_data = None;
             }
-            return Ok(SUBTASK_RETURN_CANCELLED);
+            return Ok((SUBTASK_RETURN_CANCELLED, Vec::new()));
         }
         if let Some(tid) = child_tid {
             if cur_state == SUBTASK_STARTING {
+                let mut borrows = Vec::new();
                 if let Some(t) = self.tasks.get_mut(&tid) {
                     t.exited = true;
                     t.cancelled = true;
+                    borrows = core::mem::take(&mut t.borrowed_handles);
                 }
                 if let Some(sub) = self.subtasks.get_mut(&sub_h) {
                     sub.state = SUBTASK_START_CANCELLED;
                 }
-                return Ok(SUBTASK_START_CANCELLED);
+                return Ok((SUBTASK_START_CANCELLED, borrows));
             }
             if let Some(t) = self.tasks.get_mut(&tid) {
                 t.cancel_requested = true;
@@ -2719,11 +2747,11 @@ impl AsyncState {
                 }
             }
             if is_async {
-                return Ok(BLOCKED);
+                return Ok((BLOCKED, Vec::new()));
             }
-            return Ok(BLOCKED);
+            return Ok((BLOCKED, Vec::new()));
         }
-        Ok(SUBTASK_RETURN_CANCELLED)
+        Ok((SUBTASK_RETURN_CANCELLED, Vec::new()))
     }
 
     pub fn subtask_drop(&mut self, sub_h: u32) -> Result<(), String> {
