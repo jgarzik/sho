@@ -625,6 +625,7 @@ pub fn eval_precompiled_script(
         rt.throw_range_error("Invalid precompiled AOT bundle script ID");
         return Err(JsThrow);
     }
+    rt.reserved_aot_scripts = rt.reserved_aot_scripts.max(NUM_AOT_NODE_BUNDLES);
     let Some(meta) = decode_program_meta(meta_bytes) else {
         let _ = host_module_unload(mod_id);
         rt.throw_range_error("Invalid precompiled AOT bundle metadata");

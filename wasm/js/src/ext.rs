@@ -121,7 +121,14 @@ pub struct HostClassOps {
     pub finalize: Option<HostFinalizeHook>,
 }
 
-/// Runtime-wide external GC and checkpoint hooks installed via [`Runtime::set_host_hooks`].
+/// Host ES module specifier resolver hook: `(rt, referrer, specifier) -> resolved`.
+pub type HostResolveModuleHook = fn(&mut Runtime, Option<&str>, &str) -> String;
+
+/// Runtime-wide external GC, event-loop, and module-loader hooks installed via
+/// [`Runtime::set_host_hooks`].
+///
+/// Keeping host embedder callbacks behind this hook table keeps core ECMAScript
+/// modules (`runtime/`, `modules.rs`) decoupled from specific hosts like `node`.
 #[derive(Clone, Copy, Default)]
 pub struct HostRuntimeHooks {
     /// Called during GC root gathering to mark external roots held outside the JS heap.
@@ -130,6 +137,24 @@ pub struct HostRuntimeHooks {
     pub on_gc_sweep_done: Option<fn()>,
     /// Called at microtask / script checkpoints (end of `drain_microtasks` and `run_checkpoint`).
     pub on_checkpoint: Option<fn(&mut Runtime) -> JsResult<()>>,
+    /// Drives a host-managed event loop (replacing the default timer-only loop).
+    pub on_drive_event_loop: Option<fn(&mut Runtime) -> JsResult<()>>,
+    /// Drains host micro-phase queues (e.g. Node `process.nextTick`) between
+    /// Promise microtasks. Returns `Ok(true)` if any host ticks were pending.
+    pub on_drain_host_ticks: Option<fn(&mut Runtime) -> JsResult<bool>>,
+    /// Invoked when a Promise is rejected with no rejection handler attached.
+    pub on_unhandled_rejection: Option<fn(&mut Runtime, GcRef)>,
+    /// Invoked when a previously unhandled rejected Promise receives a handler.
+    pub on_rejection_handled: Option<fn(&mut Runtime, GcRef)>,
+    /// Invoked when an uncaught exception escapes a microtask/tick callback.
+    pub on_uncaught_error: Option<fn(&mut Runtime, JsValue)>,
+    /// Resolves an ES module specifier via host rules (e.g. Node ESM resolution).
+    pub on_resolve_module: Option<HostResolveModuleHook>,
+    /// Loads a host-backed ES/CJS/JSON/WASM module record into `rt`.
+    pub on_load_module: Option<fn(&mut Runtime, &str) -> JsResult<bool>>,
+    /// Exposes `file://` URLs plus `filename`/`dirname` on `import.meta` for
+    /// absolute host module paths.
+    pub import_meta_file_urls: bool,
 }
 
 #[cfg(test)]
@@ -351,6 +376,7 @@ mod tests {
                 // Re-entrant checkpoint call must be a no-op.
                 rt.run_checkpoint()
             }),
+            ..HostRuntimeHooks::default()
         });
 
         // 1. Host object with indexed/named hooks + expando fallback + `in`/`delete`/`ownKeys`
@@ -662,6 +688,7 @@ mod tests {
                 }
                 Ok(())
             }),
+            ..HostRuntimeHooks::default()
         });
 
         let sentinel = JsValue::from_number(12345.0);

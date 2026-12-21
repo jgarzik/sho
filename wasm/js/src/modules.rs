@@ -182,8 +182,8 @@ fn collect_var_names_in_stmt(stmt: &Stmt, out: &mut Vec<String>) {
 }
 
 fn resolve_spec(rt: &mut Runtime, referrer: Option<&str>, spec: &str) -> String {
-    if rt.node.is_some() {
-        crate::node::loader::resolve_node_esm_specifier(rt, referrer, spec)
+    if let Some(resolve) = rt.host_hooks.on_resolve_module {
+        resolve(rt, referrer, spec)
     } else {
         resolve_specifier(referrer, spec)
     }
@@ -227,8 +227,8 @@ fn parse_graph(
         return Ok(());
     }
     if !rt.module_sources.contains_key(spec)
-        && rt.node.is_some()
-        && crate::node::loader::load_node_esm_or_synthetic(rt, spec)?
+        && let Some(load) = rt.host_hooks.on_load_module
+        && load(rt, spec)?
     {
         return Ok(());
     }
@@ -676,14 +676,15 @@ fn link_new_modules_inner(
             return Err(JsThrow);
         }
         let url_sym = rt.interner.intern("url");
-        let url_str = if rt.node.is_some() && spec.starts_with('/') {
+        let use_file_urls = rt.host_hooks.import_meta_file_urls && spec.starts_with('/');
+        let url_str = if use_file_urls {
             path_to_file_url_string(spec)
         } else {
             spec.clone()
         };
         let url_val = rt.alloc_string(url_str);
         rt.define_own_data_property(meta_ref, url_sym, url_val, PropertyAttrs::DATA_DEFAULT);
-        if rt.node.is_some() && spec.starts_with('/') {
+        if use_file_urls {
             let fn_sym = rt.interner.intern("filename");
             let fn_val = rt.alloc_string(spec.clone());
             rt.define_own_data_property(meta_ref, fn_sym, fn_val, PropertyAttrs::DATA_DEFAULT);

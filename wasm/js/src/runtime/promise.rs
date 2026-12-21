@@ -148,11 +148,8 @@ impl Runtime {
             }
             _ => return,
         };
-        if !was_handled
-            && let Some(node) = self.node.as_mut()
-            && !node.exited
-        {
-            node.unhandled_rejections.push_back(promise);
+        if !was_handled && let Some(hook) = self.host_hooks.on_unhandled_rejection {
+            hook(self, promise);
         }
         if let Some(reaction) = first {
             self.microtasks.push_back(Microtask::Reaction {
@@ -412,9 +409,9 @@ impl Runtime {
             _ => return,
         };
         if state == PromiseState::Rejected
-            && let Some(node) = self.node.as_mut()
+            && let Some(hook) = self.host_hooks.on_rejection_handled
         {
-            node.unhandled_rejections.retain(|&r| r != promise_ref);
+            hook(self, promise_ref);
         }
         let reaction = if state == PromiseState::Fulfilled {
             ful_rx
@@ -558,10 +555,8 @@ impl Runtime {
                             }
                             let exc = self.pending_exception;
                             self.pending_exception = JsValue::UNDEFINED;
-                            if let Some(node) = self.node.as_mut()
-                                && node.uncaught_error.is_none()
-                            {
-                                node.uncaught_error = Some(exc);
+                            if let Some(hook) = self.host_hooks.on_uncaught_error {
+                                hook(self, exc);
                             }
                         }
                         self.pending_exception = JsValue::UNDEFINED;
@@ -635,42 +630,41 @@ impl Runtime {
                     return;
                 }
             }
-            if self
-                .node
-                .as_ref()
-                .is_some_and(|n| !n.exited && !n.next_tick_queue.is_empty())
-            {
+            if let Some(drain_ticks) = self.host_hooks.on_drain_host_ticks {
                 let saved_exc = self.pending_exception;
                 let saved_sp = self.shadow.sp();
                 let pushed = self.try_root_push(saved_exc).is_some();
                 self.pending_exception = JsValue::UNDEFINED;
-                if crate::node::drain_next_ticks(self).is_err() {
-                    if !self.is_exiting() {
-                        let exc = self.pending_exception;
-                        self.pending_exception = JsValue::UNDEFINED;
-                        if let Some(node) = self.node.as_mut()
-                            && node.uncaught_error.is_none()
-                        {
-                            node.uncaught_error = Some(exc);
+                match drain_ticks(self) {
+                    Ok(ran) => {
+                        if pushed {
+                            self.shadow.pop_to(saved_sp);
                         }
-                    } else {
-                        self.pending_exception = JsValue::UNDEFINED;
+                        self.pending_exception = saved_exc;
+                        if self.is_exiting() {
+                            return;
+                        }
+                        if ran && !self.microtasks.is_empty() && executed < MAX_MICROTASKS_PER_TURN
+                        {
+                            continue;
+                        }
                     }
-                    if pushed {
-                        self.shadow.pop_to(saved_sp);
+                    Err(JsThrow) => {
+                        if !self.is_exiting() {
+                            let exc = self.pending_exception;
+                            self.pending_exception = JsValue::UNDEFINED;
+                            if let Some(hook) = self.host_hooks.on_uncaught_error {
+                                hook(self, exc);
+                            }
+                        } else {
+                            self.pending_exception = JsValue::UNDEFINED;
+                        }
+                        if pushed {
+                            self.shadow.pop_to(saved_sp);
+                        }
+                        self.pending_exception = saved_exc;
+                        break;
                     }
-                    self.pending_exception = saved_exc;
-                    break;
-                }
-                if pushed {
-                    self.shadow.pop_to(saved_sp);
-                }
-                self.pending_exception = saved_exc;
-                if self.is_exiting() {
-                    return;
-                }
-                if !self.microtasks.is_empty() && executed < MAX_MICROTASKS_PER_TURN {
-                    continue;
                 }
             }
             if executed >= MAX_MICROTASKS_PER_TURN
@@ -722,8 +716,8 @@ impl Runtime {
     /// `setTimeout`/`setInterval` timers have completed, parking via kernel
     /// `OP_TIMEOUT` (`io_uring` `IORING_OP_TIMEOUT`) between timer expirations.
     pub fn run_event_loop(&mut self) -> JsResult<()> {
-        if self.node.is_some() {
-            return crate::node::drive_node_event_loop(self);
+        if let Some(drive) = self.host_hooks.on_drive_event_loop {
+            return drive(self);
         }
         const MAX_TIMER_TICKS: usize = 100_000;
         self.drain_microtasks();

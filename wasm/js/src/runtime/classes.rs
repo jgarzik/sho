@@ -420,7 +420,7 @@ impl Runtime {
         argc: u32,
         env: Option<GcRef>,
     ) -> JsResult<JsValue> {
-        if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
+        if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
             self.maybe_tier_up_script(script_id, false, 1);
         }
         let saved_sp = self.shadow.sp();
@@ -641,7 +641,7 @@ impl Runtime {
                     }
                 }
             };
-            if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
+            if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
                 self.maybe_tier_up_script(script_id, false, 1);
             }
             #[cfg(target_arch = "wasm32")]
@@ -728,10 +728,10 @@ impl Runtime {
             return 1;
         }
         let pushed_script = self.active_scripts.last().copied() != Some(script_id);
-        if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
+        if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
             if pushed_script {
                 let is_cross_entry = self.active_scripts.last().is_some_and(|&caller_sid| {
-                    caller_sid >= crate::compiler::NUM_AOT_NODE_BUNDLES
+                    caller_sid >= self.reserved_aot_scripts
                         && !self.active_scripts.contains(&script_id)
                 });
                 self.maybe_tier_up_script(script_id, is_cross_entry, 1);
@@ -826,7 +826,7 @@ impl Runtime {
         args: &[JsValue],
         env: Option<GcRef>,
     ) -> JsResult<JsValue> {
-        if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
+        if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
             self.maybe_tier_up_script(script_id, false, 1);
         }
         let saved_sp = self.shadow.sp();

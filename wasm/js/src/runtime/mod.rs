@@ -387,6 +387,9 @@ pub struct Runtime {
     pub script_ic_ptrs: Vec<u32>,
     /// Number of currently loaded dynamic user scripts eligible for Tier-1 -> Cranelift Tier-2 promotion.
     pub unoptimized_scripts: u32,
+    /// Number of leading `scripts` slots reserved for precompiled AOT bundles
+    /// (excluded from dynamic runtime tier-up).
+    pub reserved_aot_scripts: u32,
     /// Low-overhead sampling counter for intra-script tier-up accounting.
     tier_up_sample: u32,
     /// Stack of `script_id`s currently executing on the call stack (pinned from GC unload).
@@ -462,7 +465,7 @@ pub struct Runtime {
     /// Registered host extension function callbacks indexed by [`HostFnId`].
     host_fns: Vec<HostFnCallback>,
     /// Runtime-wide external GC and script checkpoint hooks.
-    host_hooks: HostRuntimeHooks,
+    pub host_hooks: HostRuntimeHooks,
     /// Re-entrancy guard preventing recursive checkpoint dispatch.
     in_checkpoint: bool,
     /// PRNG state for `Math.random()`.
@@ -914,6 +917,7 @@ impl Runtime {
             scripts: Vec::new(),
             script_ic_ptrs: Vec::new(),
             unoptimized_scripts: 0,
+            reserved_aot_scripts: 0,
             tier_up_sample: 0,
             active_scripts: Vec::new(),
             new_target_stack: Vec::new(),
@@ -2120,6 +2124,40 @@ impl Runtime {
 
     pub fn throw_range_error(&mut self, msg: &str) {
         self.throw_error(self.intrinsics.range_error_proto, "RangeError", msg);
+    }
+
+    pub fn throw_compile_error(&mut self, err: &crate::error::CompileError) {
+        match err.kind {
+            crate::error::CompileErrorKind::Syntax => self.throw_syntax_error(&err.message),
+            crate::error::CompileErrorKind::Range => self.throw_range_error(&err.message),
+            crate::error::CompileErrorKind::Internal => {
+                self.throw_error(self.intrinsics.error_proto, "Error", &err.message);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn err_type<T>(&mut self, msg: &str) -> JsResult<T> {
+        self.throw_type_error(msg);
+        Err(JsThrow)
+    }
+
+    #[inline]
+    pub fn err_range<T>(&mut self, msg: &str) -> JsResult<T> {
+        self.throw_range_error(msg);
+        Err(JsThrow)
+    }
+
+    #[inline]
+    pub fn err_syntax<T>(&mut self, msg: &str) -> JsResult<T> {
+        self.throw_syntax_error(msg);
+        Err(JsThrow)
+    }
+
+    #[inline]
+    pub fn err_reference<T>(&mut self, msg: &str) -> JsResult<T> {
+        self.throw_reference_error(msg);
+        Err(JsThrow)
     }
 
     pub fn take_exception(&mut self) -> JsValue {

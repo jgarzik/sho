@@ -451,7 +451,7 @@ fn constant_folding_preserves_ieee754_and_ecma262_edge_cases() {
 }
 
 #[test]
-fn layer_b_fresh_eyes_review_regressions() {
+fn layer_b_optimization_edge_cases() {
     let replies = eval_batch(&[
         r#"
         (function() {

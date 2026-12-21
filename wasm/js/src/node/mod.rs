@@ -1747,6 +1747,40 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
     res
 }
 
+fn drain_node_next_ticks_hook(rt: &mut Runtime) -> JsResult<bool> {
+    if !rt
+        .node
+        .as_ref()
+        .is_some_and(|n| !n.exited && !n.next_tick_queue.is_empty())
+    {
+        return Ok(false);
+    }
+    drain_next_ticks(rt)?;
+    Ok(true)
+}
+
+fn record_node_unhandled_rejection(rt: &mut Runtime, promise: GcRef) {
+    if let Some(node) = rt.node.as_mut()
+        && !node.exited
+    {
+        node.unhandled_rejections.push_back(promise);
+    }
+}
+
+fn clear_node_unhandled_rejection(rt: &mut Runtime, promise: GcRef) {
+    if let Some(node) = rt.node.as_mut() {
+        node.unhandled_rejections.retain(|&r| r != promise);
+    }
+}
+
+fn record_node_uncaught_error(rt: &mut Runtime, exc: JsValue) {
+    if let Some(node) = rt.node.as_mut()
+        && node.uncaught_error.is_none()
+    {
+        node.uncaught_error = Some(exc);
+    }
+}
+
 /// Installs the opt-in Node.js runtime state, native fast `console`, and lazy
 /// global accessors on `rt` (invoked on `\0NODE_HOST\n`), deferring `GLOBALS_JS`
 /// compilation until first Node/Web global or module access.
@@ -1754,6 +1788,14 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     let eager_load = !boot.preloads.is_empty() || boot.worker_id != 0;
     let state = NodeState::from_boot(boot);
     rt.node = Some(Box::new(state));
+    rt.host_hooks.on_drive_event_loop = Some(drive_node_event_loop);
+    rt.host_hooks.on_drain_host_ticks = Some(drain_node_next_ticks_hook);
+    rt.host_hooks.on_unhandled_rejection = Some(record_node_unhandled_rejection);
+    rt.host_hooks.on_rejection_handled = Some(clear_node_unhandled_rejection);
+    rt.host_hooks.on_uncaught_error = Some(record_node_uncaught_error);
+    rt.host_hooks.on_resolve_module = Some(loader::resolve_node_esm_specifier);
+    rt.host_hooks.on_load_module = Some(loader::load_node_esm_or_synthetic);
+    rt.host_hooks.import_meta_file_urls = true;
 
     let global_obj = rt.global_obj;
     let sym_global = rt.interner.intern("global");

@@ -44,7 +44,7 @@ fn time_within_day(t: f64) -> i64 {
 }
 
 #[inline]
-fn is_leap_year(y: i64) -> bool {
+pub(crate) fn is_leap_year(y: i64) -> bool {
     (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
 }
 

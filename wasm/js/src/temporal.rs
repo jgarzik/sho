@@ -791,8 +791,7 @@ pub fn install_temporal_builtins(rt: &mut Runtime, global: GcRef) {
 
 #[inline]
 fn is_leap_year(y: i32) -> bool {
-    let y = i64::from(y);
-    (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
+    crate::date::is_leap_year(i64::from(y))
 }
 
 #[inline]
