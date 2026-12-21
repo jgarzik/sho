@@ -4,6 +4,7 @@ use crate::ast::{
     BinOp, ExportDefaultKind, Expr, ForEachLeft, ForInit, Pattern, Stmt, SwitchCase, VarDeclarator,
     VarKind,
 };
+use crate::error::{CompileError, CompileResult};
 use crate::fxhash::FxHashSet as HashSet;
 
 use super::capture::{collect_block_lex_names, collect_pattern_names};
@@ -16,14 +17,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Statement Compilation
     // -----------------------------------------------------------------------
 
-    pub(super) fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+    pub(super) fn compile_stmt(&mut self, stmt: &Stmt) -> CompileResult<()> {
         let mark = self.save_temps();
         let res = self.compile_stmt_inner(stmt);
         self.restore_temps(mark);
         res
     }
 
-    pub(super) fn compile_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), String> {
+    pub(super) fn compile_stmt_inner(&mut self, stmt: &Stmt) -> CompileResult<()> {
         if self.is_suspendable() {
             return self.compile_gen_stmt_inner(stmt);
         }
@@ -174,9 +175,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 is_await,
             } => {
                 if *is_await {
-                    return Err(
-                        "SyntaxError: for await...of is only valid in async functions".to_owned(),
-                    );
+                    return Err(CompileError::syntax(
+                        "for await...of is only valid in async functions".to_owned(),
+                    ));
                 }
                 self.compile_for_of(left, right, body)
             }
@@ -310,15 +311,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
-    pub(super) fn compile_block_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+    pub(super) fn compile_block_stmts(&mut self, stmts: &[Stmt]) -> CompileResult<()> {
         let lex = collect_block_lex_names(stmts);
         let mut lex_seen = HashSet::default();
         let mut env_vars = Vec::new();
         for (n, is_const, _, _) in &lex {
             if !lex_seen.insert(n.clone()) {
-                return Err(format!(
-                    "SyntaxError: Identifier '{n}' has already been declared"
-                ));
+                return Err(CompileError::syntax(format!(
+                    "Identifier '{n}' has already been declared"
+                )));
             }
             if self.needs_env_capture(n) {
                 env_vars.push((n.clone(), *is_const));
@@ -354,7 +355,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         let cse_mark = self.enter_block_prop_cse(stmts);
-        let res = (|| -> Result<(), String> {
+        let res = (|| -> CompileResult<()> {
             for s in stmts {
                 self.compile_stmt(s)?;
             }
@@ -369,7 +370,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         kind: VarKind,
         decls: &[VarDeclarator],
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         for d in decls {
             if let Some(init) = &d.init {
                 if let Pattern::Ident(name) = &d.pat
@@ -449,7 +450,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         test: Option<&Expr>,
         update: Option<&Expr>,
         body: &Stmt,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
         let continue_id = self.fresh_jump_id();
@@ -579,7 +580,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         left: &ForEachLeft,
         right: &Expr,
         body: &Stmt,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
         let continue_id = self.fresh_jump_id();
@@ -702,7 +703,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         left: &ForEachLeft,
         right: &Expr,
         body: &Stmt,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
         let continue_id = self.fresh_jump_id();
@@ -944,7 +945,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         disc: &Expr,
         cases: &[SwitchCase],
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
         let disc_slot = self.alloc_slot();
@@ -970,9 +971,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let mut env_vars = Vec::new();
         for (n, is_const, _, _) in &lex {
             if !lex_seen.insert(n.clone()) {
-                return Err(format!(
-                    "SyntaxError: Identifier '{n}' has already been declared"
-                ));
+                return Err(CompileError::syntax(format!(
+                    "Identifier '{n}' has already been declared"
+                )));
             }
             if self.needs_env_capture(n) {
                 env_vars.push((n.clone(), *is_const));
@@ -1077,7 +1078,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         label: Option<&str>,
         is_break: bool,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mut crossed_try_depth: Option<u32> = None;
         for t in self.targets.iter().rev() {
             match t {
@@ -1144,7 +1145,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 _ => {}
             }
         }
-        Err("SyntaxError: illegal break/continue target".to_owned())
+        Err(CompileError::syntax("illegal break/continue target"))
     }
 
     pub(super) fn compile_try(
@@ -1152,7 +1153,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         try_body: &[Stmt],
         catch: Option<&(Option<Pattern>, Vec<Stmt>)>,
         finally: Option<&[Stmt]>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         // Save cur_env in case `try` exits abruptly from inside a nested block scope!
         let saved_env = self.add_i32_local();
         self.body.local_get(self.l_cur_env);

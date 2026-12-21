@@ -16,6 +16,15 @@ pub struct CompileError {
     pub message: String,
 }
 
+/// Convenience result alias for lexer, parser, and WASM compiler passes.
+pub type CompileResult<T> = Result<T, CompileError>;
+
+/// Shorthand constructor for a syntax [`CompileError`].
+#[inline]
+pub fn syntax_err(msg: impl Into<String>) -> CompileError {
+    CompileError::syntax(msg)
+}
+
 impl CompileError {
     pub fn syntax(msg: impl Into<String>) -> Self {
         Self {
@@ -30,18 +39,6 @@ impl CompileError {
             message: msg.into(),
         }
     }
-
-    /// Classifies a legacy string diagnostic (`"SyntaxError: ..."` / `"RangeError: ..."`)
-    /// into a structured [`CompileError`].
-    pub fn from_legacy_message(raw: String) -> Self {
-        if let Some(rest) = raw.strip_prefix("SyntaxError: ") {
-            Self::syntax(rest.to_owned())
-        } else if let Some(rest) = raw.strip_prefix("RangeError: ") {
-            Self::range(rest.to_owned())
-        } else {
-            Self::syntax(raw)
-        }
-    }
 }
 
 impl fmt::Display for CompileError {
@@ -53,25 +50,20 @@ impl fmt::Display for CompileError {
     }
 }
 
-impl From<String> for CompileError {
-    fn from(s: String) -> Self {
-        Self::from_legacy_message(s)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn compile_error_classification_and_display() {
-        let s = CompileError::from("SyntaxError: unexpected token".to_owned());
+        let s = CompileError::syntax("unexpected token");
         assert_eq!(s.kind, CompileErrorKind::Syntax);
         assert_eq!(s.message, "unexpected token");
         assert_eq!(s.to_string(), "SyntaxError: unexpected token");
 
-        let r = CompileError::from("RangeError: nesting limit exceeded".to_owned());
+        let r = CompileError::range("nesting limit exceeded");
         assert_eq!(r.kind, CompileErrorKind::Range);
+        assert_eq!(r.message, "nesting limit exceeded");
         assert_eq!(r.to_string(), "RangeError: nesting limit exceeded");
     }
 }

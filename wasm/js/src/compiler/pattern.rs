@@ -1,6 +1,7 @@
 //! ES6 NamedEvaluation, destructuring pattern binding, and property-key lowering.
 
 use crate::ast::{AssignTarget, Expr, MemberProp, Pattern, PropKey};
+use crate::error::{CompileError, CompileResult};
 use crate::value::TAG_UNDEFINED;
 
 use super::capture::is_anonymous_fn_def;
@@ -16,7 +17,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         expr: &Expr,
         dst: u32,
         name: &str,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if is_anonymous_fn_def(expr) {
             let sym = self.mc.intern_sym(name);
             self.compile_expr_named_sym(expr, dst, sym)
@@ -30,7 +31,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         expr: &Expr,
         dst: u32,
         sym: SymRef,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         self.compile_expr(expr, dst)?;
         if is_anonymous_fn_def(expr) {
             let f = self.mc.import_rt(crate::rt_abi::RtFn::SetFnName);
@@ -47,7 +48,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         effective: u32,
         default: &Expr,
         name_hint: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if self.is_suspendable() {
             let eval_bb = self.new_gen_block();
             let join_bb = self.new_gen_block();
@@ -95,7 +96,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         pat: &Pattern,
         val_slot: u32,
         is_init: bool,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         match pat {
             Pattern::Ident(name) => {
                 if is_init {
@@ -391,7 +392,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         key: &PropKey,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         match key {
             PropKey::Ident(s) => {
                 self.emit_const_str(s, dst);
@@ -414,7 +415,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_check_throw();
                 Ok(())
             }
-            PropKey::Private(s) => Err(format!("SyntaxError: unexpected private name `{s}`")),
+            PropKey::Private(s) => Err(CompileError::syntax(format!(
+                "unexpected private name `{s}`"
+            ))),
         }
     }
 }

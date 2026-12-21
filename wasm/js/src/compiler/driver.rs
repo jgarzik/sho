@@ -248,8 +248,7 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
     });
     let compiled = match compiled {
         Ok(c) => c,
-        Err(msg) => {
-            let err = crate::error::CompileError::from_legacy_message(msg);
+        Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
@@ -323,51 +322,51 @@ pub fn delazify_function(
     } else {
         crate::parser::LazyParseConfig::DISABLED
     };
-    let compiled: Result<CompiledProgram, String> = crate::slab_alloc::with_compile_scratch(|| {
-        let func = parse_lazy_func_slice(
-            &src,
-            entry.params_start,
-            entry.body_start,
-            entry.body_end,
-            &entry.ctx,
-            inner_lazy_cfg,
-        )
-        .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
-        let outer_envs: Vec<Vec<EnvVarInfo>> = entry
-            .outer_envs
-            .iter()
-            .map(|frame| {
-                frame
-                    .iter()
-                    .map(|(name, slot, is_const)| EnvVarInfo {
-                        name: name.clone(),
-                        slot: *slot,
-                        is_const: *is_const,
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut mc = ModuleCompiler::new(rt, child_script_id);
-        mc.module_imports = entry.module_imports.clone();
-        mc.module_ns_imports = entry.module_ns_imports.clone();
-        mc.compile_nested_function_full(
-            &func,
-            &outer_envs,
-            &HashMap::default(),
-            entry.is_constructor,
-            entry.self_expr_name.is_some(),
-            entry.in_static_class_member,
-            false,
-            false,
-            None,
-        )
-        .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
-        Ok(mc.finish())
-    });
+    let compiled: crate::error::CompileResult<CompiledProgram> =
+        crate::slab_alloc::with_compile_scratch(|| {
+            let func = parse_lazy_func_slice(
+                &src,
+                entry.params_start,
+                entry.body_start,
+                entry.body_end,
+                &entry.ctx,
+                inner_lazy_cfg,
+            )
+            .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+            let outer_envs: Vec<Vec<EnvVarInfo>> = entry
+                .outer_envs
+                .iter()
+                .map(|frame| {
+                    frame
+                        .iter()
+                        .map(|(name, slot, is_const)| EnvVarInfo {
+                            name: name.clone(),
+                            slot: *slot,
+                            is_const: *is_const,
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut mc = ModuleCompiler::new(rt, child_script_id);
+            mc.module_imports = entry.module_imports.clone();
+            mc.module_ns_imports = entry.module_ns_imports.clone();
+            mc.compile_nested_function_full(
+                &func,
+                &outer_envs,
+                &HashMap::default(),
+                entry.is_constructor,
+                entry.self_expr_name.is_some(),
+                entry.in_static_class_member,
+                false,
+                false,
+                None,
+            )
+            .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+            Ok(mc.finish())
+        });
     let compiled = match compiled {
         Ok(c) => c,
-        Err(msg) => {
-            let err = crate::error::CompileError::from_legacy_message(msg);
+        Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
@@ -754,8 +753,7 @@ pub fn eval_direct_source(
     });
     let compiled = match compiled {
         Ok(c) => c,
-        Err(msg) => {
-            let err = crate::error::CompileError::from_legacy_message(msg);
+        Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
@@ -814,8 +812,7 @@ pub fn compile_and_instantiate_module(
     });
     let compiled = match compiled {
         Ok(c) => c,
-        Err(msg) => {
-            let err = crate::error::CompileError::from_legacy_message(msg);
+        Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
         }

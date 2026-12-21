@@ -53,9 +53,8 @@ pub(super) fn call_function_symbol_native(
             let params_src = params.join(", ");
             // Validate parameter list independently to reject injected `){...}` payloads.
             let param_check = format!("({kw}({params_src}\n) {{}})");
-            if let Err(msg) = crate::parser::parse_program(&param_check, false) {
-                let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-                rt.throw_syntax_error(clean);
+            if let Err(err) = crate::parser::parse_program(&param_check, false) {
+                rt.throw_compile_error(&err);
                 return Err(JsThrow);
             }
             let src = format!("({kw}({params_src}\n) {{\n{body}\n}})");

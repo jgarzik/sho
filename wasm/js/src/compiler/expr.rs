@@ -10,6 +10,7 @@ use crate::ast::{
     ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElem, ClassElemKind, ClassNode, Expr,
     FuncNode, LogicOp, MemberProp, ObjProp, Pattern, PropKey, Stmt, UnaryOp, UpdateOp,
 };
+use crate::error::{CompileError, CompileResult};
 use crate::fxhash::FxHashSet as HashSet;
 use crate::gc::{PropertyAttrs, ShapeTable, SuspendKind};
 use crate::value::{
@@ -125,14 +126,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Expression Compilation
     // -----------------------------------------------------------------------
 
-    pub(super) fn compile_expr(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+    pub(super) fn compile_expr(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {
         let mark = self.save_temps();
         let res = self.compile_expr_inner(expr, dst);
         self.restore_temps(mark);
         res
     }
 
-    pub(super) fn compile_expr_inner(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+    pub(super) fn compile_expr_inner(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {
         if let Some(val) = const_eval_expr(expr) {
             self.body.local_get(self.l_faddr);
             self.body.i64_const(val.to_bits() as i64);
@@ -144,8 +145,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 unreachable!("handled by const_eval_expr")
             }
             Expr::BigInt(raw) => {
-                let bi = crate::bigint::JsBigInt::parse_literal(raw)
-                    .ok_or_else(|| format!("SyntaxError: invalid BigInt literal `{raw}n`"))?;
+                let bi = crate::bigint::JsBigInt::parse_literal(raw).ok_or_else(|| {
+                    CompileError::syntax(format!("invalid BigInt literal `{raw}n`"))
+                })?;
                 let idx = self.mc.intern_bigint_const(bi);
                 let f = self.mc.import_rt(crate::rt_abi::RtFn::ConstBigint);
                 self.body.local_get(P_RT);
@@ -471,9 +473,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_check_throw();
                         }
                         ObjProp::CoverInit(..) => {
-                            return Err(
-                                "SyntaxError: invalid shorthand property initializer".to_owned()
-                            );
+                            return Err(CompileError::syntax(
+                                "invalid shorthand property initializer",
+                            ));
                         }
                     }
                 }
@@ -868,9 +870,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                     MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
                     MemberProp::Private(s) => {
-                        return Err(format!(
-                            "SyntaxError: Private field `{s}` cannot be accessed on `super`"
-                        ));
+                        return Err(CompileError::syntax(format!(
+                            "Private field `{s}` cannot be accessed on `super`"
+                        )));
                     }
                 }
                 let helper = if self.in_static_class_member {
@@ -906,11 +908,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
-    pub(super) fn compile_await(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+    pub(super) fn compile_await(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {
         if !self.is_async {
-            return Err(
-                "SyntaxError: await expression is only valid inside an async function".to_owned(),
-            );
+            return Err(CompileError::syntax(
+                "await expression is only valid inside an async function".to_owned(),
+            ));
         }
         let val_slot = self.alloc_slot();
         self.compile_expr(expr, val_slot)?;
@@ -923,11 +925,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         arg: Option<&Expr>,
         delegate: bool,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if !self.is_generator {
-            return Err(
-                "SyntaxError: yield expression is only valid inside a generator".to_owned(),
-            );
+            return Err(CompileError::syntax(
+                "yield expression is only valid inside a generator".to_owned(),
+            ));
         }
         if !delegate {
             let val_slot = self.alloc_slot();
@@ -1017,7 +1019,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         // `yield* expr` (ECMA-262 15.5.5)
-        let expr = arg.ok_or_else(|| "SyntaxError: yield* requires an expression".to_owned())?;
+        let expr = arg.ok_or_else(|| CompileError::syntax("yield* requires an expression"))?;
         if self.is_async {
             return self.compile_async_yield_star(expr, dst);
         }
@@ -1109,7 +1111,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     /// Compiles ES2018 `yield* expr` inside an `async function*` (ECMA-262 15.5.5).
-    pub(super) fn compile_async_yield_star(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+    pub(super) fn compile_async_yield_star(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {
         let rhs_slot = self.alloc_slot();
         let iter_slot = self.alloc_slot();
         let next_slot = self.alloc_slot();
@@ -1280,7 +1282,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    pub(super) fn compile_class(&mut self, class: &ClassNode, dst: u32) -> Result<(), String> {
+    pub(super) fn compile_class(&mut self, class: &ClassNode, dst: u32) -> CompileResult<()> {
         let sup_slot = self.alloc_slot();
         let has_super = class.super_class.is_some();
         if let Some(sup) = &class.super_class {
@@ -1716,7 +1718,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         obj_slot: u32,
         prop: &MemberProp,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         match prop {
             MemberProp::Named(name) => {
                 let sym = self.mc.intern_sym(name);
@@ -1744,12 +1746,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
-    pub(super) fn compile_unary(
-        &mut self,
-        op: UnaryOp,
-        arg: &Expr,
-        dst: u32,
-    ) -> Result<(), String> {
+    pub(super) fn compile_unary(&mut self, op: UnaryOp, arg: &Expr, dst: u32) -> CompileResult<()> {
         // Special cases: `typeof undeclaredIdent` never throws ReferenceError!
         if op == UnaryOp::Typeof
             && let Expr::Ident(name) = arg
@@ -1786,7 +1783,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                         MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
                         MemberProp::Private(_) => {
-                            return Err("SyntaxError: Private fields can not be deleted".to_owned());
+                            return Err(CompileError::syntax("Private fields can not be deleted"));
                         }
                     }
                     let f = self.mc.import_rt(crate::rt_abi::RtFn::DeleteElem);
@@ -1909,7 +1906,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         lhs: u32,
         rhs: u32,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let l_off = lhs * 8;
         let r_off = rhs * 8;
         let d_off = dst * 8;
@@ -2314,7 +2311,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         prefix: bool,
         target: &AssignTarget,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let delta = if op == UpdateOp::Inc { 1.0 } else { -1.0 };
         let old_num = self.alloc_slot();
         let new_num = self.alloc_slot();
@@ -2372,7 +2369,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_copy_rel_to_rel(if prefix { new_num } else { old_num }, dst);
             }
             AssignTarget::Pattern(_) => {
-                return Err("SyntaxError: invalid update target".to_owned());
+                return Err(CompileError::syntax("invalid update target"));
             }
         }
         Ok(())
@@ -2435,7 +2432,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         left: &AssignTarget,
         right: &Expr,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if op == AssignOp::Assign {
             match left {
                 AssignTarget::Ident(name) => {
@@ -2558,7 +2555,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
             }
             AssignTarget::Pattern(_) => {
-                return Err("SyntaxError: invalid compound assignment target".to_owned());
+                return Err(CompileError::syntax("invalid compound assignment target"));
             }
         }
         Ok(())
@@ -2572,9 +2569,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         rhs_slot: u32,
         dst: u32,
         mut store: F,
-    ) -> Result<(), String>
+    ) -> CompileResult<()>
     where
-        F: FnMut(&mut Self, u32) -> Result<(), String>,
+        F: FnMut(&mut Self, u32) -> CompileResult<()>,
     {
         match op {
             AssignOp::And | AssignOp::Or | AssignOp::Nullish => {
@@ -2659,7 +2656,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         target: &AssignTarget,
         src: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         match target {
             AssignTarget::Ident(name) => self.emit_var_set(name, src),
             AssignTarget::Pattern(pat) => self.compile_pattern_bind(pat, src, false),
@@ -2699,7 +2696,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         args: &[CallArg],
         optional: bool,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         // Inline unary intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)` fast path
         // guarded by `rt.fast_math_valid` (cleared on any mutation of `Math` or
         // `globalThis.Math` and disabled inside `vm.runInContext`).
@@ -2920,7 +2917,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         args: &[CallArg],
         optional: bool,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if optional {
             if self.is_suspendable() {
                 let call_bb = self.new_gen_block();
@@ -2961,7 +2958,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         callee: &Expr,
         args: &[CallArg],
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let callee_slot = self.alloc_slot();
         self.compile_expr(callee, callee_slot)?;
         let dummy_this = self.alloc_slot();
@@ -2975,7 +2972,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         args: &[CallArg],
         dst: u32,
         kind: InvokeKind,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         if has_spread {
             let arr_slot = self.alloc_slot();

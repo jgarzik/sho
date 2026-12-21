@@ -238,9 +238,8 @@ fn parse_graph(
     };
     let prog = match parse_module_with_lazy(&src, rt.lazy_parse_config) {
         Ok(p) => p,
-        Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
+        Err(err) => {
+            rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
     };

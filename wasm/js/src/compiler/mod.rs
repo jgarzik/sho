@@ -39,9 +39,9 @@ use capture::{
     pattern_has_direct_eval, stmts_have_direct_eval, stmts_reference_ident,
 };
 
-use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
-
 use crate::ast::{ExportDefaultKind, Expr, FuncNode, Pattern, Program, PropKey, Stmt};
+use crate::error::{CompileResult, syntax_err};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::SuspendKind;
 use crate::js_string::JsString;
 use crate::runtime::{LazyFuncEntry, Runtime};
@@ -122,7 +122,7 @@ pub fn compile_program_to_wasm(
     rt: &mut Runtime,
     script_id: u32,
     prog: &Program,
-) -> Result<CompiledProgram, String> {
+) -> CompileResult<CompiledProgram> {
     let mut mc = ModuleCompiler::new(rt, script_id);
     mc.compile_script(prog)?;
     Ok(mc.finish())
@@ -132,7 +132,7 @@ pub fn compile_program_to_wasm(
 /// module suitable for build-time AOT compilation (`shoken::aot`). All symbols
 /// and object-literal shapes are resolved via per-script runtime tables
 /// (`js_rt_script_sym` / `js_rt_script_shape`) at load time.
-pub fn compile_program_portable(script_id: u32, prog: &Program) -> Result<CompiledProgram, String> {
+pub fn compile_program_portable(script_id: u32, prog: &Program) -> CompileResult<CompiledProgram> {
     let mut mc = ModuleCompiler::new_portable(script_id);
     mc.compile_script(prog)?;
     Ok(mc.finish())
@@ -424,7 +424,7 @@ impl<'a> ModuleCompiler<'a> {
         idx
     }
 
-    pub(super) fn compile_script(&mut self, prog: &Program) -> Result<(), String> {
+    pub(super) fn compile_script(&mut self, prog: &Program) -> CompileResult<()> {
         let export_idx = self.wasm.export_count();
         let fn_idx = self.reserve_func(PendingFuncMeta {
             arity: 0,
@@ -466,7 +466,7 @@ impl<'a> ModuleCompiler<'a> {
         &mut self,
         prog: &Program,
         outer_envs: &[Vec<EnvVarInfo>],
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let export_idx = self.wasm.export_count();
         let fn_idx = self.reserve_func(PendingFuncMeta {
             arity: 0,
@@ -508,7 +508,7 @@ impl<'a> ModuleCompiler<'a> {
         &mut self,
         prog: &Program,
         outer_envs: &[Vec<EnvVarInfo>],
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         // f0: Hoisted function declaration initializer (runs at link time before any module body).
         let init_export_idx = self.wasm.export_count();
         let init_idx = self.reserve_func(PendingFuncMeta {
@@ -562,7 +562,7 @@ impl<'a> ModuleCompiler<'a> {
         fn_idx: u32,
         stmts: &[Stmt],
         outer_envs: &[Vec<EnvVarInfo>],
-    ) -> Result<FuncBody, String> {
+    ) -> CompileResult<FuncBody> {
         let mut fc = FuncCompiler::new(
             self,
             fn_idx,
@@ -631,7 +631,7 @@ impl<'a> ModuleCompiler<'a> {
         fn_idx: u32,
         stmts: &[Stmt],
         outer_envs: &[Vec<EnvVarInfo>],
-    ) -> Result<FuncBody, String> {
+    ) -> CompileResult<FuncBody> {
         let mut captured_names = HashSet::default();
         let mut arrow_uses_this = false;
         for s in stmts {
@@ -784,7 +784,7 @@ impl<'a> ModuleCompiler<'a> {
         outer_envs: &[Vec<EnvVarInfo>],
         is_constructor: bool,
         is_fn_expr: bool,
-    ) -> Result<u32, String> {
+    ) -> CompileResult<u32> {
         self.compile_nested_function_full(
             func,
             outer_envs,
@@ -807,7 +807,7 @@ impl<'a> ModuleCompiler<'a> {
         is_fn_expr: bool,
         in_static_class_member: bool,
         base_ctor_init_fields: bool,
-    ) -> Result<u32, String> {
+    ) -> CompileResult<u32> {
         self.compile_nested_function_full(
             func,
             outer_envs,
@@ -833,7 +833,7 @@ impl<'a> ModuleCompiler<'a> {
         base_ctor_init_fields: bool,
         disallow_fast_reg: bool,
         pre_reserved: Option<(u32, usize, usize, u8)>,
-    ) -> Result<u32, String> {
+    ) -> CompileResult<u32> {
         // ECMA-262 ExpectedArgumentCount: count params before the first default initializer.
         let arity = func
             .params
@@ -1007,7 +1007,7 @@ impl<'a> ModuleCompiler<'a> {
         has_instance_brand: bool,
         instance_fields: &[(Option<usize>, &PropKey, Option<&Expr>, bool)],
         outer_envs: &[Vec<EnvVarInfo>],
-    ) -> Result<u32, String> {
+    ) -> CompileResult<u32> {
         let export_idx = self.wasm.export_count();
         let fn_idx = self.reserve_func(PendingFuncMeta {
             arity: 0,
@@ -1155,7 +1155,7 @@ impl<'a> ModuleCompiler<'a> {
         outer_envs: &[Vec<EnvVarInfo>],
         outer_direct_fns: &HashMap<String, DirectFnInfo>,
         fast_reg: Option<(u8, capture::FastFuncAnalysis)>,
-    ) -> Result<FuncBody, String> {
+    ) -> CompileResult<FuncBody> {
         crate::slab_alloc::with_scratch_checkpoint(|| {
             // Analyze names referenced inside nested functions to decide which
             // bindings must be heap-allocated in a `JsEnv` vs shadow-stack locals.
@@ -2520,7 +2520,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         (total_envs - 1 - env_idx) as u32
     }
 
-    fn emit_var_init(&mut self, name: &str, src_rel: u32) -> Result<(), String> {
+    fn emit_var_init(&mut self, name: &str, src_rel: u32) -> CompileResult<()> {
         let Some(storage) = self.resolve_var(name) else {
             let sym = self.mc.intern_sym(name);
             if self.has_direct_eval || self.is_direct_eval {
@@ -2625,7 +2625,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    pub(super) fn emit_var_get(&mut self, name: &str, dst_rel: u32) -> Result<(), String> {
+    pub(super) fn emit_var_get(&mut self, name: &str, dst_rel: u32) -> CompileResult<()> {
         if let Some(storage) = self.resolve_var(name) {
             match storage {
                 VarStorage::Local {
@@ -2768,7 +2768,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    pub(super) fn emit_var_set(&mut self, name: &str, src_rel: u32) -> Result<(), String> {
+    pub(super) fn emit_var_set(&mut self, name: &str, src_rel: u32) -> CompileResult<()> {
         if let Some(storage) = self.resolve_var(name) {
             match storage {
                 VarStorage::Local {
@@ -2951,7 +2951,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self_expr_name: Option<&str>,
         uses_arguments: bool,
         arrow_uses_this: bool,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         // Reserve the prologue placeholder by compiling the body into `self.body`
         // and prepending the exact inline shadow-stack prologue in `finish()`.
         if !self.is_fast_reg || self.has_try {
@@ -3231,9 +3231,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 continue;
             }
             if !lex_seen.insert(n.clone()) {
-                return Err(format!(
-                    "SyntaxError: Identifier '{n}' has already been declared"
-                ));
+                return Err(syntax_err(format!(
+                    "Identifier '{n}' has already been declared"
+                )));
             }
             if self.is_script {
                 let sym = self.mc.intern_sym(n);
@@ -3581,7 +3581,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     /// Prepends the exact inline shadow-stack frame prologue using `self.max_slots`.
-    fn finish(self) -> Result<FuncBody, String> {
+    fn finish(self) -> CompileResult<FuncBody> {
         if self.is_suspendable() {
             return self.finish_generator();
         }
@@ -3644,12 +3644,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     /// Assembles a compiled ES6 Generator state machine as a `loop` + `br_table`
     /// basic-block dispatcher with shadow-frame snapshot/restore prologue.
-    fn finish_generator(mut self) -> Result<FuncBody, String> {
+    fn finish_generator(mut self) -> CompileResult<FuncBody> {
         // Flush active basic block back into `self.gen_blocks`.
         self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
         let n = self.gen_blocks.len();
         if n > 900 {
-            return Err("SyntaxError: generator or async function too complex".to_owned());
+            return Err(syntax_err("generator or async function too complex"));
         }
 
         let f_overflow = self.mc.import_rt(crate::rt_abi::RtFn::StackOverflow);

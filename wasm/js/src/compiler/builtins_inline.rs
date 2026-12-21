@@ -3,6 +3,7 @@
 //! `String.prototype.{charCodeAt,slice,indexOf}`).
 
 use crate::ast::{Expr, MemberProp};
+use crate::error::CompileResult;
 use crate::value::{
     TAG_OBJECT, TAG_STRING, V_BOOL_FALSE, V_EMPTY, V_I32_LO, V_INT_BIAS, V_INT_LO, V_TAG_BASE,
     V_UNDEFINED,
@@ -69,7 +70,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         prop: &MemberProp,
         this_slot: u32,
         callee_slot: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         self.body.local_get(fast_kind);
         self.body.i32_eqz();
         self.body.if_void();
@@ -117,7 +118,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         prop: &MemberProp,
         key_expr: &Expr,
         res_loc: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let key_val = self.alloc_i64_temp();
@@ -174,7 +175,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         key_expr: &Expr,
         val_expr: &Expr,
         res_loc: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let key_val = self.alloc_i64_temp();
@@ -238,7 +239,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         prop: &MemberProp,
         key_expr: &Expr,
         res_loc: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let key_val = self.alloc_i64_temp();
@@ -294,7 +295,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         key_expr: &Expr,
         is_delete: bool,
         res_loc: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let key_val = self.alloc_i64_temp();
@@ -426,7 +427,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         ful_expr: &Expr,
         rej_expr: Option<&Expr>,
         res_loc: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let ful_val = self.alloc_i64_temp();
@@ -518,7 +519,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         prop: &MemberProp,
         arg_expr: &Expr,
         res_loc: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let val_loc = self.alloc_i64_temp();
@@ -765,7 +766,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         prop: &MemberProp,
         idx_expr: &Expr,
         res_loc: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let idx_val = self.alloc_i64_temp();
@@ -933,7 +934,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         start_expr: &Expr,
         end_expr: &Expr,
         res_loc: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let fast_kind = self.alloc_i32_temp();
         self.emit_ensure_lazy_frame();
@@ -1002,7 +1003,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         prop: &MemberProp,
         needle_expr: &Expr,
         res_loc: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let fast_kind = self.alloc_i32_temp();
         self.emit_ensure_lazy_frame();

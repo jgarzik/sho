@@ -180,7 +180,7 @@ pub const WEB_EXTRA_GLOBALS: &[&str] = &[
 
 /// Single source of truth mapping negative `sho.ring_enter` status codes and
 /// positive Linux errnos to `(POSIX code, human message)`.
-pub const RING_ERRNO_ENTRIES: &[(i32, &str, &str)] = &[
+pub const ERRNO_TABLE: &[(i32, &str, &str)] = &[
     // Negative `sho.ring_enter` status codes
     (RING_EPERM, "EACCES", "permission denied"),
     (RING_ECLOSED, "EBADF", "bad file descriptor"),
@@ -225,7 +225,7 @@ pub const RING_ERRNO_ENTRIES: &[(i32, &str, &str)] = &[
 
 /// Lookup `(code, description)` for a negative ring status or positive Linux errno.
 pub fn lookup_ring_errno(status: i32) -> (&'static str, &'static str) {
-    for &(k, code, desc) in RING_ERRNO_ENTRIES {
+    for &(k, code, desc) in ERRNO_TABLE {
         if k == status {
             return (code, desc);
         }
@@ -344,7 +344,7 @@ pub(super) fn build_js_manifest(rt: &mut Runtime) -> JsResult<JsValue> {
     let errno_ref = rt.alloc_object_with_proto(None);
     let errno_val = JsValue::from_object(errno_ref);
     rt.root(errno_val)?;
-    for &(key, code, desc) in RING_ERRNO_ENTRIES {
+    for &(key, code, desc) in ERRNO_TABLE {
         let mut inner = rt.shadow_scope();
         let code_v = inner.alloc_string(code);
         inner.root(code_v)?;
@@ -361,7 +361,7 @@ pub(super) fn build_js_manifest(rt: &mut Runtime) -> JsResult<JsValue> {
     let os_errno_val = rt.alloc_ordinary_object();
     let os_errno_ref = os_errno_val.as_object_ref().unwrap();
     rt.root(os_errno_val)?;
-    for &(key, code, _) in RING_ERRNO_ENTRIES {
+    for &(key, code, _) in ERRNO_TABLE {
         if key > 0 {
             set_data_prop(&mut rt, os_errno_ref, code, JsValue::from_i32(key));
         }
@@ -392,8 +392,8 @@ pub(super) fn build_js_manifest(rt: &mut Runtime) -> JsResult<JsValue> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTIN_MODULES, MODULE_BUNDLE_MAP, NODE_BUNDLE_SOURCES, RING_ERRNO_ENTRIES,
-        SIGNAL_ENTRIES, WEB_CORE_GLOBALS, WEB_EXTRA_GLOBALS,
+        BUILTIN_MODULES, ERRNO_TABLE, MODULE_BUNDLE_MAP, NODE_BUNDLE_SOURCES, SIGNAL_ENTRIES,
+        WEB_CORE_GLOBALS, WEB_EXTRA_GLOBALS,
     };
 
     #[test]
@@ -413,7 +413,7 @@ mod tests {
             assert!(seen_mods.insert(mod_name), "duplicate module `{mod_name}`");
         }
         let mut seen_errnos = std::collections::HashSet::new();
-        for &(errno, _, _) in RING_ERRNO_ENTRIES {
+        for &(errno, _, _) in ERRNO_TABLE {
             assert!(seen_errnos.insert(errno), "duplicate errno {errno}");
         }
         let mut seen_sigs = std::collections::HashSet::new();

@@ -9,7 +9,7 @@ use crate::value::{
 };
 
 use super::expr::binop_code;
-use super::{ABRUPT_THROW, FuncCompiler, P_RT, SymRef};
+use super::{ABRUPT_THROW, CompileResult, FuncCompiler, P_RT, SymRef};
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
     // -----------------------------------------------------------------------
@@ -124,7 +124,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         callee: &Expr,
         args: &[CallArg],
         res_loc: Option<u32>,
-    ) -> Result<bool, String> {
+    ) -> CompileResult<bool> {
         if self.is_suspendable() || self.has_direct_eval || self.is_direct_eval {
             return Ok(false);
         }
@@ -668,7 +668,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         obj: &Expr,
         name: &str,
         res_loc: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let cse = self
             .resolve_prop_cse_var(obj)
             .and_then(|v| self.lookup_prop_cse(v, name));
@@ -1023,7 +1023,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         shape_loc: u32,
         slots_base_loc: u32,
         set_addr: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let cur_val = self.alloc_i64_temp();

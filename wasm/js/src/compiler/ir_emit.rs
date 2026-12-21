@@ -7,6 +7,7 @@
 //! representation coercions in [`FuncCompiler::emit_coerce`].
 
 use crate::ast::{AssignOp, BinOp, Expr, LogicOp, UnaryOp, UpdateOp};
+use crate::error::CompileResult;
 use crate::value::{TAG_OBJECT, V_BOOL_FALSE, V_INT_BIAS, V_INT_LO, V_TAG_BASE};
 
 use super::expr::emit_math_unary_f64_op;
@@ -85,36 +86,36 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     /// Evaluates `expr` directly to a raw unboxed signed `i64` in `[-2^48, 2^48]`.
     #[inline]
-    pub(super) fn compile_expr_int64(&mut self, expr: &Expr) -> Result<(), String> {
+    pub(super) fn compile_expr_int64(&mut self, expr: &Expr) -> CompileResult<()> {
         self.compile_expr_repr(expr, ValRepr::Int64)
     }
 
     /// Evaluates `expr` directly to a raw IEEE-754 `f64` register.
     #[inline]
-    pub(super) fn compile_expr_f64(&mut self, expr: &Expr) -> Result<(), String> {
+    pub(super) fn compile_expr_f64(&mut self, expr: &Expr) -> CompileResult<()> {
         self.compile_expr_repr(expr, ValRepr::Float64)
     }
 
     /// Evaluates `expr` and pushes its NaN-boxed 64-bit `JsValue` onto the WASM stack.
     #[inline]
-    pub(super) fn compile_expr_i64(&mut self, expr: &Expr) -> Result<(), String> {
+    pub(super) fn compile_expr_i64(&mut self, expr: &Expr) -> CompileResult<()> {
         self.compile_expr_repr(expr, ValRepr::JsVal)
     }
 
     /// Evaluates `expr` as a truthiness boolean (`0` or `1`) pushed as WASM `i32`.
     #[inline]
-    pub(super) fn compile_cond_i32(&mut self, expr: &Expr) -> Result<(), String> {
+    pub(super) fn compile_cond_i32(&mut self, expr: &Expr) -> CompileResult<()> {
         self.compile_expr_repr(expr, ValRepr::BoolI32)
     }
 
     /// Evaluates `expr` for its side effects only, leaving the WASM stack unchanged.
     #[inline]
-    pub(super) fn compile_expr_discard(&mut self, expr: &Expr) -> Result<(), String> {
+    pub(super) fn compile_expr_discard(&mut self, expr: &Expr) -> CompileResult<()> {
         self.compile_expr_repr(expr, ValRepr::Discard)
     }
 
     /// Lowers `expr` once into a stack-inline [`IrArena`] and emits WASM for `want`.
-    fn compile_expr_repr(&mut self, expr: &Expr, want: ValRepr) -> Result<(), String> {
+    fn compile_expr_repr(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
         if self.is_suspendable() {
             return self.emit_opaque_suspendable(expr, want);
         }
@@ -123,7 +124,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_ir(&arena, root, want)
     }
 
-    fn emit_opaque_suspendable(&mut self, expr: &Expr, want: ValRepr) -> Result<(), String> {
+    fn emit_opaque_suspendable(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
         let tmp = self.alloc_slot();
         self.compile_expr(expr, tmp)?;
         match want {
@@ -142,7 +143,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    fn emit_opaque(&mut self, expr: &Expr, want: ValRepr) -> Result<(), String> {
+    fn emit_opaque(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
         let mark = self.save_temps();
         let tmp = self.alloc_slot();
         self.compile_expr(expr, tmp)?;
@@ -340,7 +341,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Single Unified IR Emitter
     // -----------------------------------------------------------------------
 
-    fn emit_ir(&mut self, arena: &IrArena<'_>, id: IrId, want: ValRepr) -> Result<(), String> {
+    fn emit_ir(&mut self, arena: &IrArena<'_>, id: IrId, want: ValRepr) -> CompileResult<()> {
         let node = *arena.get(id);
         match node.kind {
             IrKind::Empty => unreachable!("uninitialized IrNode"),
@@ -555,7 +556,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         name: &str,
         storage: Option<VarStorage>,
         want: ValRepr,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if let Some(st) = storage {
             match st {
                 VarStorage::UnboxedInt { wasm_local, .. } => {
@@ -653,7 +654,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         arg: IrId,
         raw: &Expr,
         want: ValRepr,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         match op {
             UnaryOp::Not => {
                 self.emit_ir(arena, arg, ValRepr::BoolI32)?;
@@ -747,7 +748,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         rhs: IrId,
         raw: &Expr,
         want: ValRepr,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let node = *arena.get(id);
         let l_flags = arena.get(lhs).flags;
         let r_flags = arena.get(rhs).flags;
@@ -897,7 +898,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         obj: IrId,
         key: IrId,
         want: ValRepr,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let obj_flags = arena.get(obj).flags;
         let key_flags = arena.get(key).flags;
 
@@ -1027,7 +1028,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         args: &[crate::ast::CallArg],
         raw: &Expr,
         want: ValRepr,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if want == ValRepr::Float64 {
             let res_f = self.alloc_f64_temp();
             self.body.local_get(P_RT);
@@ -1130,7 +1131,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         kind: BuiltinFastCall<'_>,
         want: ValRepr,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let out = if want == ValRepr::Discard {
             None
         } else {
@@ -1309,7 +1310,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         name: &str,
         storage: Option<VarStorage>,
         right: IrId,
-    ) -> Result<bool, String> {
+    ) -> CompileResult<bool> {
         let r_flags = arena.get(right).flags;
 
         if op == AssignOp::Assign {
@@ -1524,7 +1525,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         name: &str,
         right: IrId,
         right_ast: &Expr,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let obj_flags = arena.get(obj).flags;
         let r_flags = arena.get(right).flags;
         let cse = self.resolve_prop_cse_var(obj_ast).and_then(|v| {
@@ -1616,7 +1617,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         obj: IrId,
         key: IrId,
         right: IrId,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let obj_flags = arena.get(obj).flags;
         let key_flags = arena.get(key).flags;
         let r_flags = arena.get(right).flags;

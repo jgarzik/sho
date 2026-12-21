@@ -1,6 +1,7 @@
 //! Generator / async-function / async-generator flat-CFG state-machine lowering.
 
 use crate::ast::{BinOp, Expr, ForEachLeft, ForInit, Pattern, Stmt, SwitchCase, VarKind};
+use crate::error::{CompileError, CompileResult};
 use crate::fxhash::FxHashSet as HashSet;
 use crate::gc::SuspendKind;
 
@@ -14,7 +15,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Generator State-Machine Statement Lowering (Flat CFG Basic Blocks)
     // -----------------------------------------------------------------------
 
-    pub(super) fn compile_gen_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), String> {
+    pub(super) fn compile_gen_stmt_inner(&mut self, stmt: &Stmt) -> CompileResult<()> {
         match stmt {
             Stmt::Empty
             | Stmt::FuncDecl(_)
@@ -257,7 +258,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         test: Option<&Expr>,
         update: Option<&Expr>,
         body: &Stmt,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
         let continue_id = self.fresh_jump_id();
@@ -372,7 +373,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         left: &ForEachLeft,
         right: &Expr,
         body: &Stmt,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
         let continue_id = self.fresh_jump_id();
@@ -495,7 +496,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         left: &ForEachLeft,
         right: &Expr,
         body: &Stmt,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
         let continue_id = self.fresh_jump_id();
@@ -658,9 +659,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         left: &ForEachLeft,
         right: &Expr,
         body: &Stmt,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if !self.is_async {
-            return Err("SyntaxError: for-await-of is only valid in async functions".to_owned());
+            return Err(CompileError::syntax(
+                "for-await-of is only valid in async functions",
+            ));
         }
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
@@ -933,7 +936,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         disc: &Expr,
         cases: &[SwitchCase],
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
         let disc_slot = self.alloc_slot();
@@ -951,9 +954,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let mut env_vars: Vec<(String, bool)> = Vec::new();
         for (n, is_const, _, _) in &lex_decls {
             if !lex_seen.insert(n.clone()) {
-                return Err(format!(
-                    "SyntaxError: Identifier '{n}' has already been declared"
-                ));
+                return Err(CompileError::syntax(format!(
+                    "Identifier '{n}' has already been declared"
+                )));
             }
             if self.needs_env_capture(n) {
                 env_vars.push((n.clone(), *is_const));
@@ -1059,7 +1062,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         try_body: &[Stmt],
         catch: Option<(Option<&Pattern>, &[Stmt])>,
         finally: Option<&[Stmt]>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let saved_env_slot = self.alloc_slot();
         self.emit_gen_save_env(saved_env_slot);
 
@@ -1241,7 +1244,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         label: Option<&str>,
         is_break: bool,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         let mut first_unwind: Option<u32> = None;
         for t in self.gen_targets.iter().rev() {
             match t {
@@ -1311,7 +1314,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 _ => {}
             }
         }
-        Err("SyntaxError: illegal break/continue target".to_owned())
+        Err(CompileError::syntax("illegal break/continue target"))
     }
 
     pub(super) fn emit_gen_propagate_abrupt(&mut self) {
