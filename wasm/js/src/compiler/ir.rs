@@ -1,0 +1,1107 @@
+//! Compact flat-arena typed expression IR for the JS-to-WASM compiler.
+//!
+//! Lowers an AST [`Expr`] subtree once into a contiguous flat arena of
+//! [`IrNode`] entries with bottom-up constant folding, single-pass variable
+//! resolution, and single-pass static type/effect flags (`CANNOT_GC`,
+//! `PURE_NUMBER`, `UNBOXED_INT`, `DEFINITELY_NUMBER`, `HAS_F64_HINT`,
+//! `CONST_LOCAL`).
+//!
+//! Eliminates the repeated O(N^2) recursive AST predicate walks and allows the
+//! single [`ValRepr`]-polymorphic emitter in `ir_emit.rs` to replace the five
+//! parallel `compile_expr_{int64,f64,i64,discard}` / `compile_cond_i32` match
+//! trees.
+
+use crate::ast::{
+    AssignOp, AssignTarget, BinOp, CallArg, Expr, LogicOp, MemberProp, UnaryOp, UpdateOp,
+};
+use crate::value::{JsValue, to_int32, to_uint32};
+
+use super::VarStorage;
+use super::capture::is_anonymous_fn_def;
+use super::fast_ops::{compound_fast_binop, is_fast_binop, is_fast_cmp};
+use super::num_analysis::as_safe_i64_lit;
+
+/// Inline stack capacity before spilling to a heap `Vec`.
+/// Covers typical JS expressions with zero heap allocations on `wasm32` while
+/// keeping stack frames compact.
+const INLINE_CAP: usize = 8;
+
+/// Index into an [`IrArena`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IrId(pub(super) u32);
+
+/// Requested WASM value representation for emitting an [`IrNode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ValRepr {
+    /// NaN-boxed 64-bit [`JsValue`] pushed as WASM `i64`.
+    JsVal,
+    /// Unboxed signed integer in `[-2^48, 2^48]` pushed as WASM `i64`.
+    Int64,
+    /// Unboxed IEEE-754 number pushed as WASM `f64`.
+    Float64,
+    /// Truthiness boolean (`0` or `1`) pushed as WASM `i32`.
+    BoolI32,
+    /// Value discarded (nothing left on the WASM stack).
+    Discard,
+}
+
+/// Statically inferred primary type of an [`IrNode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IrType {
+    Int64,
+    Float64,
+    Bool,
+    Any,
+}
+
+/// Bitflags summarizing static type, side-effect, and rooting invariants of an
+/// [`IrNode`], computed once bottom-up during AST -> IR lowering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct IrFlags(u8);
+
+impl IrFlags {
+    pub(super) const NONE: Self = Self(0);
+    pub(super) const CANNOT_GC: Self = Self(1 << 0);
+    pub(super) const PURE_NUMBER: Self = Self(1 << 1);
+    pub(super) const UNBOXED_INT: Self = Self(1 << 2);
+    pub(super) const DEFINITELY_NUMBER: Self = Self(1 << 3);
+    pub(super) const HAS_F64_HINT: Self = Self(1 << 4);
+    pub(super) const CONST_LOCAL: Self = Self(1 << 5);
+
+    #[inline]
+    pub(super) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(super) const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[inline]
+    pub(super) const fn cannot_gc(self) -> bool {
+        self.contains(Self::CANNOT_GC)
+    }
+
+    #[inline]
+    pub(super) const fn is_pure_number(self) -> bool {
+        self.contains(Self::PURE_NUMBER)
+    }
+
+    #[inline]
+    pub(super) const fn is_unboxed_int(self) -> bool {
+        self.contains(Self::UNBOXED_INT)
+    }
+
+    #[inline]
+    pub(super) const fn is_definitely_number(self) -> bool {
+        self.contains(Self::DEFINITELY_NUMBER)
+    }
+
+    #[inline]
+    pub(super) const fn has_f64_hint(self) -> bool {
+        self.contains(Self::HAS_F64_HINT)
+    }
+
+    #[inline]
+    pub(super) const fn prefers_f64(self) -> bool {
+        self.is_definitely_number() && self.has_f64_hint()
+    }
+
+    #[inline]
+    pub(super) const fn is_const_local(self) -> bool {
+        self.contains(Self::CONST_LOCAL)
+    }
+}
+
+/// Recognized inline built-in method call pattern detected once during lowering.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BuiltinFastCall<'ast> {
+    ArrayPush {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        arg: &'ast Expr,
+    },
+    StrCharCodeAt {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        idx: &'ast Expr,
+    },
+    StrSlice {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        start: &'ast Expr,
+        end: &'ast Expr,
+    },
+    StrIndexOf {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        needle: &'ast Expr,
+    },
+    MapGet {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        key: &'ast Expr,
+    },
+    MapSet {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        key: &'ast Expr,
+        val: &'ast Expr,
+    },
+    SetAdd {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        key: &'ast Expr,
+    },
+    MapSetBool {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        key: &'ast Expr,
+        is_delete: bool,
+    },
+    PromiseThen {
+        obj: &'ast Expr,
+        prop: &'ast MemberProp,
+        ful: &'ast Expr,
+        rej: Option<&'ast Expr>,
+    },
+}
+
+/// Compact expression IR instruction stored in [`IrArena`].
+#[derive(Clone, Copy, Debug)]
+pub(super) enum IrKind<'ast> {
+    /// Unused placeholder for inline array initialization.
+    Empty,
+    /// Compile-time folded primitive constant (`Number`, `Bool`, `Null`, `Undefined`).
+    Const(JsValue),
+    /// Fast register-ABI `this` load.
+    This,
+    /// Identifier read with binding resolved once during lowering.
+    Ident {
+        name: &'ast str,
+        storage: Option<VarStorage>,
+    },
+    /// Unary operator (`!`, `-`, `+`, `~`).
+    Unary {
+        op: UnaryOp,
+        arg: IrId,
+        raw: &'ast Expr,
+    },
+    /// Binary arithmetic, bitwise, or comparison operator.
+    Binary {
+        op: BinOp,
+        lhs: IrId,
+        rhs: IrId,
+        raw: &'ast Expr,
+    },
+    /// Short-circuit logical `&&` / `||` (fast-pathed for `ValRepr::BoolI32`).
+    Logical {
+        op: LogicOp,
+        lhs: IrId,
+        rhs: IrId,
+        raw: &'ast Expr,
+    },
+    /// Ternary `test ? cons : alt`.
+    Conditional { test: IrId, cons: IrId, alt: IrId },
+    /// Non-optional named property access `obj.name`.
+    MemberNamed {
+        obj_ast: &'ast Expr,
+        name: &'ast str,
+    },
+    /// Non-optional computed element access `obj[key]`.
+    MemberComputed { obj: IrId, key: IrId },
+    /// Guarded intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)`.
+    MathUnary {
+        math_op: u32,
+        obj_ast: &'ast Expr,
+        prop: &'ast MemberProp,
+        arg: IrId,
+        args: &'ast [CallArg],
+        raw: &'ast Expr,
+    },
+    /// Guarded inline fast path for `Array`/`String`/`Map`/`Set`/`Promise` methods.
+    BuiltinCall { kind: BuiltinFastCall<'ast> },
+    /// Non-optional call eligible for `try_emit_fast_reg_call_val`.
+    DirectCall {
+        raw: &'ast Expr,
+        callee: &'ast Expr,
+        args: &'ast [CallArg],
+    },
+    /// `++x` / `--x` / `x++` / `x--` on an identifier (fast-pathed when discarded).
+    UpdateIdent {
+        op: UpdateOp,
+        name: &'ast str,
+        storage: Option<VarStorage>,
+        raw: &'ast Expr,
+    },
+    /// `x = rhs` or `x op= rhs` on an identifier (fast-pathed when discarded).
+    AssignIdent {
+        op: AssignOp,
+        name: &'ast str,
+        storage: Option<VarStorage>,
+        right: IrId,
+        raw: &'ast Expr,
+    },
+    /// `obj.prop = rhs` or `obj.prop op= rhs` (fast-pathed when discarded).
+    AssignMemberNamed {
+        op: AssignOp,
+        obj: IrId,
+        obj_ast: &'ast Expr,
+        name: &'ast str,
+        right: IrId,
+        right_ast: &'ast Expr,
+        raw: &'ast Expr,
+    },
+    /// `obj[key] = rhs` (fast-pathed when discarded).
+    AssignMemberComputed {
+        obj: IrId,
+        key: IrId,
+        right: IrId,
+        raw: &'ast Expr,
+    },
+    /// Cold or general expression lowered via slot-based `compile_expr`.
+    Opaque(&'ast Expr),
+}
+
+/// One node inside an [`IrArena`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct IrNode<'ast> {
+    pub(super) kind: IrKind<'ast>,
+    pub(super) ty: IrType,
+    pub(super) flags: IrFlags,
+}
+
+impl<'ast> IrNode<'ast> {
+    const EMPTY: Self = Self {
+        kind: IrKind::Empty,
+        ty: IrType::Any,
+        flags: IrFlags::NONE,
+    };
+}
+
+/// Minimal read-only environment queried by AST -> IR lowering so the lowerer
+/// is decoupled from WASM emission and directly unit-testable.
+pub(super) trait IrEnv {
+    fn resolve_var(&self, name: &str) -> Option<VarStorage>;
+    fn has_direct_eval(&self) -> bool;
+    fn is_direct_eval(&self) -> bool;
+    fn is_fast_reg(&self) -> bool;
+    fn uses_captured_this(&self) -> bool;
+}
+
+/// Contiguous flat arena of [`IrNode`]s for a single lowered expression tree.
+///
+/// Uses an inline stack buffer for the first [`INLINE_CAP`] nodes and spills to
+/// a `Vec` only for unusually large expression trees.
+pub(super) struct IrArena<'ast> {
+    inline: [IrNode<'ast>; INLINE_CAP],
+    inline_len: usize,
+    spill: Vec<IrNode<'ast>>,
+}
+
+impl<'ast> IrArena<'ast> {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            inline: [IrNode::EMPTY; INLINE_CAP],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.inline_len + self.spill.len()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: IrId) -> &IrNode<'ast> {
+        let idx = id.0 as usize;
+        if idx < INLINE_CAP {
+            &self.inline[idx]
+        } else {
+            &self.spill[idx - INLINE_CAP]
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, node: IrNode<'ast>) -> IrId {
+        let idx = self.len() as u32;
+        if self.inline_len < INLINE_CAP {
+            self.inline[self.inline_len] = node;
+            self.inline_len += 1;
+        } else {
+            self.spill.push(node);
+        }
+        IrId(idx)
+    }
+
+    /// Lowers `expr` into this arena in a single bottom-up pass, folding
+    /// pure constant subtrees and computing all [`IrFlags`] and [`IrType`]s.
+    pub(super) fn lower_expr(&mut self, env: &impl IrEnv, expr: &'ast Expr) -> IrId {
+        match expr {
+            Expr::Number(n) => {
+                let v = JsValue::from_number(*n);
+                self.push(const_node(v))
+            }
+            Expr::Bool(b) => self.push(IrNode {
+                kind: IrKind::Const(JsValue::from_bool(*b)),
+                ty: IrType::Bool,
+                flags: IrFlags::CANNOT_GC,
+            }),
+            Expr::Null => self.push(IrNode {
+                kind: IrKind::Const(JsValue::NULL),
+                ty: IrType::Any,
+                flags: IrFlags::CANNOT_GC,
+            }),
+            Expr::This if env.is_fast_reg() && !env.uses_captured_this() => self.push(IrNode {
+                kind: IrKind::This,
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Ident(name) => {
+                let storage = env.resolve_var(name);
+                let (ty, flags) = match storage {
+                    Some(VarStorage::UnboxedInt { .. }) => (
+                        IrType::Int64,
+                        IrFlags::CANNOT_GC
+                            .union(IrFlags::PURE_NUMBER)
+                            .union(IrFlags::UNBOXED_INT)
+                            .union(IrFlags::DEFINITELY_NUMBER),
+                    ),
+                    Some(VarStorage::UnboxedF64 { .. }) => (
+                        IrType::Float64,
+                        IrFlags::CANNOT_GC
+                            .union(IrFlags::PURE_NUMBER)
+                            .union(IrFlags::DEFINITELY_NUMBER)
+                            .union(IrFlags::HAS_F64_HINT),
+                    ),
+                    Some(VarStorage::Local {
+                        wasm_local: Some(_),
+                        tdz: false,
+                        is_const,
+                        ..
+                    }) => (
+                        IrType::Any,
+                        if is_const {
+                            IrFlags::CANNOT_GC.union(IrFlags::CONST_LOCAL)
+                        } else {
+                            IrFlags::CANNOT_GC
+                        },
+                    ),
+                    Some(VarStorage::Local { is_const: true, .. }) => {
+                        (IrType::Any, IrFlags::CONST_LOCAL)
+                    }
+                    Some(VarStorage::FastParam { .. }) => (IrType::Any, IrFlags::CANNOT_GC),
+                    _ => (IrType::Any, IrFlags::NONE),
+                };
+                self.push(IrNode {
+                    kind: IrKind::Ident {
+                        name: name.as_str(),
+                        storage,
+                    },
+                    ty,
+                    flags,
+                })
+            }
+            Expr::Unary(op, inner) => {
+                let arg_id = self.lower_expr(env, inner);
+                let arg = *self.get(arg_id);
+                if let IrKind::Const(v) = arg.kind
+                    && let Some(folded) = fold_unary(*op, v)
+                {
+                    return self.push(const_node(folded));
+                }
+                let mut flags = IrFlags::NONE;
+                match op {
+                    UnaryOp::Neg => {
+                        if arg.flags.is_pure_number() {
+                            flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
+                        }
+                        if arg.flags.is_definitely_number() {
+                            flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                        }
+                        if arg.flags.has_f64_hint() {
+                            flags = flags.union(IrFlags::HAS_F64_HINT);
+                        }
+                    }
+                    UnaryOp::Pos => {
+                        if arg.flags.is_pure_number() {
+                            flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
+                        }
+                        flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                        if arg.flags.has_f64_hint() {
+                            flags = flags.union(IrFlags::HAS_F64_HINT);
+                        }
+                    }
+                    UnaryOp::BitNot => {
+                        if arg.flags.is_pure_number() {
+                            flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
+                        }
+                        if arg.flags.is_definitely_number() {
+                            flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                        }
+                    }
+                    _ => {}
+                }
+                let ty = match op {
+                    UnaryOp::Not => IrType::Bool,
+                    _ if flags.prefers_f64() => IrType::Float64,
+                    _ => IrType::Any,
+                };
+                self.push(IrNode {
+                    kind: IrKind::Unary {
+                        op: *op,
+                        arg: arg_id,
+                        raw: expr,
+                    },
+                    ty,
+                    flags,
+                })
+            }
+            Expr::Binary(op, lhs, rhs) => {
+                let l_id = self.lower_expr(env, lhs);
+                let r_id = self.lower_expr(env, rhs);
+                let l = *self.get(l_id);
+                let r = *self.get(r_id);
+                if let (IrKind::Const(lv), IrKind::Const(rv)) = (l.kind, r.kind)
+                    && let Some(folded) = fold_binary(*op, lv, rv)
+                {
+                    return self.push(const_node(folded));
+                }
+                let mut flags = IrFlags::NONE;
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Shl
+                        | BinOp::Shr
+                        | BinOp::UShr
+                ) && l.flags.is_pure_number()
+                    && r.flags.is_pure_number()
+                {
+                    flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
+                }
+                if matches!(
+                    op,
+                    BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Shl
+                        | BinOp::Shr
+                        | BinOp::UShr
+                ) && l.flags.is_unboxed_int()
+                    && r.flags.is_unboxed_int()
+                {
+                    flags = flags.union(IrFlags::UNBOXED_INT);
+                }
+                let def_num = match op {
+                    BinOp::Add => l.flags.is_definitely_number() && r.flags.is_definitely_number(),
+                    BinOp::UShr => true,
+                    BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::Pow
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr => {
+                        l.flags.is_definitely_number() || r.flags.is_definitely_number()
+                    }
+                    _ => false,
+                };
+                if def_num {
+                    flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                }
+                let f64_hint = match op {
+                    BinOp::Div => true,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                        l.flags.has_f64_hint() || r.flags.has_f64_hint()
+                    }
+                    _ => false,
+                };
+                if f64_hint {
+                    flags = flags.union(IrFlags::HAS_F64_HINT);
+                }
+                let ty = if is_fast_cmp(*op) {
+                    IrType::Bool
+                } else if flags.is_unboxed_int() {
+                    IrType::Int64
+                } else if flags.prefers_f64() {
+                    IrType::Float64
+                } else {
+                    IrType::Any
+                };
+                let kind = if is_fast_binop(*op) || is_fast_cmp(*op) {
+                    IrKind::Binary {
+                        op: *op,
+                        lhs: l_id,
+                        rhs: r_id,
+                        raw: expr,
+                    }
+                } else {
+                    IrKind::Opaque(expr)
+                };
+                self.push(IrNode { kind, ty, flags })
+            }
+            Expr::Logical(op @ (LogicOp::And | LogicOp::Or), lhs, rhs) => {
+                let l_id = self.lower_expr(env, lhs);
+                let r_id = self.lower_expr(env, rhs);
+                self.push(IrNode {
+                    kind: IrKind::Logical {
+                        op: *op,
+                        lhs: l_id,
+                        rhs: r_id,
+                        raw: expr,
+                    },
+                    ty: IrType::Any,
+                    flags: IrFlags::NONE,
+                })
+            }
+            Expr::Conditional { test, cons, alt } => {
+                let t_id = self.lower_expr(env, test);
+                let c_id = self.lower_expr(env, cons);
+                let a_id = self.lower_expr(env, alt);
+                let mut flags = IrFlags::NONE;
+                if self.get(c_id).flags.is_definitely_number()
+                    && self.get(a_id).flags.is_definitely_number()
+                {
+                    flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                }
+                self.push(IrNode {
+                    kind: IrKind::Conditional {
+                        test: t_id,
+                        cons: c_id,
+                        alt: a_id,
+                    },
+                    ty: IrType::Any,
+                    flags,
+                })
+            }
+            Expr::Member {
+                obj,
+                prop: MemberProp::Named(name),
+                optional: false,
+            } => self.push(IrNode {
+                kind: IrKind::MemberNamed {
+                    obj_ast: obj,
+                    name: name.as_str(),
+                },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Member {
+                obj,
+                prop: MemberProp::Computed(key),
+                optional: false,
+            } => {
+                let obj_id = self.lower_expr(env, obj);
+                let key_id = self.lower_expr(env, key);
+                self.push(IrNode {
+                    kind: IrKind::MemberComputed {
+                        obj: obj_id,
+                        key: key_id,
+                    },
+                    ty: IrType::Any,
+                    flags: IrFlags::NONE,
+                })
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional: false,
+            } => self.lower_call(env, expr, callee, args),
+            Expr::Update {
+                op,
+                target: AssignTarget::Ident(name),
+                ..
+            } => {
+                let storage = env.resolve_var(name);
+                self.push(IrNode {
+                    kind: IrKind::UpdateIdent {
+                        op: *op,
+                        name: name.as_str(),
+                        storage,
+                        raw: expr,
+                    },
+                    ty: IrType::Any,
+                    flags: IrFlags::NONE,
+                })
+            }
+            Expr::Assign {
+                op,
+                left: AssignTarget::Ident(name),
+                right,
+            } if *op != AssignOp::Assign || !is_anonymous_fn_def(right) => {
+                if *op == AssignOp::Assign || compound_fast_binop(*op).is_some() {
+                    let storage = env.resolve_var(name);
+                    let r_id = self.lower_expr(env, right);
+                    self.push(IrNode {
+                        kind: IrKind::AssignIdent {
+                            op: *op,
+                            name: name.as_str(),
+                            storage,
+                            right: r_id,
+                            raw: expr,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    })
+                } else {
+                    self.push(IrNode {
+                        kind: IrKind::Opaque(expr),
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    })
+                }
+            }
+            Expr::Assign {
+                op,
+                left:
+                    AssignTarget::Member {
+                        obj,
+                        prop: MemberProp::Named(name),
+                    },
+                right,
+            } if *op == AssignOp::Assign || compound_fast_binop(*op).is_some() => {
+                let obj_id = self.lower_expr(env, obj);
+                let r_id = self.lower_expr(env, right);
+                self.push(IrNode {
+                    kind: IrKind::AssignMemberNamed {
+                        op: *op,
+                        obj: obj_id,
+                        obj_ast: obj,
+                        name: name.as_str(),
+                        right: r_id,
+                        right_ast: right,
+                        raw: expr,
+                    },
+                    ty: IrType::Any,
+                    flags: IrFlags::NONE,
+                })
+            }
+            Expr::Assign {
+                op: AssignOp::Assign,
+                left:
+                    AssignTarget::Member {
+                        obj,
+                        prop: MemberProp::Computed(key),
+                    },
+                right,
+            } => {
+                let obj_id = self.lower_expr(env, obj);
+                let key_id = self.lower_expr(env, key);
+                let r_id = self.lower_expr(env, right);
+                self.push(IrNode {
+                    kind: IrKind::AssignMemberComputed {
+                        obj: obj_id,
+                        key: key_id,
+                        right: r_id,
+                        raw: expr,
+                    },
+                    ty: IrType::Any,
+                    flags: IrFlags::NONE,
+                })
+            }
+            _ => self.push(IrNode {
+                kind: IrKind::Opaque(expr),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+        }
+    }
+
+    fn lower_call(
+        &mut self,
+        env: &impl IrEnv,
+        raw: &'ast Expr,
+        callee: &'ast Expr,
+        args: &'ast [CallArg],
+    ) -> IrId {
+        if let Expr::Member {
+            obj,
+            prop: prop @ MemberProp::Named(method),
+            optional: false,
+        } = callee
+        {
+            if !env.has_direct_eval()
+                && !env.is_direct_eval()
+                && env.resolve_var("Math").is_none()
+                && let [CallArg::Expr(arg_expr)] = args
+                && matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
+                && let Some(math_op) = match method.as_str() {
+                    "sqrt" => Some(crate::abi::MATH_UNOP_SQRT),
+                    "abs" => Some(crate::abi::MATH_UNOP_ABS),
+                    "floor" => Some(crate::abi::MATH_UNOP_FLOOR),
+                    "ceil" => Some(crate::abi::MATH_UNOP_CEIL),
+                    "trunc" => Some(crate::abi::MATH_UNOP_TRUNC),
+                    _ => None,
+                }
+            {
+                let arg_id = self.lower_expr(env, arg_expr);
+                return self.push(IrNode {
+                    kind: IrKind::MathUnary {
+                        math_op,
+                        obj_ast: obj,
+                        prop,
+                        arg: arg_id,
+                        args,
+                        raw,
+                    },
+                    ty: IrType::Any,
+                    flags: IrFlags::NONE,
+                });
+            }
+
+            let builtin = match (method.as_str(), args) {
+                ("push", [CallArg::Expr(arg)]) => {
+                    Some(BuiltinFastCall::ArrayPush { obj, prop, arg })
+                }
+                ("charCodeAt", [CallArg::Expr(idx)]) => {
+                    Some(BuiltinFastCall::StrCharCodeAt { obj, prop, idx })
+                }
+                ("slice", [CallArg::Expr(start), CallArg::Expr(end)]) => {
+                    Some(BuiltinFastCall::StrSlice {
+                        obj,
+                        prop,
+                        start,
+                        end,
+                    })
+                }
+                ("indexOf", [CallArg::Expr(needle)]) => {
+                    Some(BuiltinFastCall::StrIndexOf { obj, prop, needle })
+                }
+                ("get", [CallArg::Expr(key)]) => Some(BuiltinFastCall::MapGet { obj, prop, key }),
+                ("set", [CallArg::Expr(key), CallArg::Expr(val)]) => {
+                    Some(BuiltinFastCall::MapSet {
+                        obj,
+                        prop,
+                        key,
+                        val,
+                    })
+                }
+                ("add", [CallArg::Expr(key)]) => Some(BuiltinFastCall::SetAdd { obj, prop, key }),
+                ("has", [CallArg::Expr(key)]) => Some(BuiltinFastCall::MapSetBool {
+                    obj,
+                    prop,
+                    key,
+                    is_delete: false,
+                }),
+                ("delete", [CallArg::Expr(key)]) => Some(BuiltinFastCall::MapSetBool {
+                    obj,
+                    prop,
+                    key,
+                    is_delete: true,
+                }),
+                ("then", [CallArg::Expr(ful)]) => Some(BuiltinFastCall::PromiseThen {
+                    obj,
+                    prop,
+                    ful,
+                    rej: None,
+                }),
+                ("then", [CallArg::Expr(ful), CallArg::Expr(rej)]) => {
+                    Some(BuiltinFastCall::PromiseThen {
+                        obj,
+                        prop,
+                        ful,
+                        rej: Some(rej),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(kind) = builtin {
+                return self.push(IrNode {
+                    kind: IrKind::BuiltinCall { kind },
+                    ty: IrType::Any,
+                    flags: IrFlags::NONE,
+                });
+            }
+        }
+
+        self.push(IrNode {
+            kind: IrKind::DirectCall { raw, callee, args },
+            ty: IrType::Any,
+            flags: IrFlags::NONE,
+        })
+    }
+}
+
+/// Builds a [`IrNode`] for a folded constant value with exact numeric/boolean
+/// type and flag metadata.
+fn const_node<'ast>(v: JsValue) -> IrNode<'ast> {
+    if let Some(n) = v.as_number() {
+        let mut flags = IrFlags::CANNOT_GC
+            .union(IrFlags::PURE_NUMBER)
+            .union(IrFlags::DEFINITELY_NUMBER);
+        let ty = if as_safe_i64_lit(n).is_some() {
+            flags = flags.union(IrFlags::UNBOXED_INT);
+            IrType::Int64
+        } else {
+            flags = flags.union(IrFlags::HAS_F64_HINT);
+            IrType::Float64
+        };
+        IrNode {
+            kind: IrKind::Const(v),
+            ty,
+            flags,
+        }
+    } else if v.as_bool().is_some() {
+        IrNode {
+            kind: IrKind::Const(v),
+            ty: IrType::Bool,
+            flags: IrFlags::CANNOT_GC,
+        }
+    } else {
+        IrNode {
+            kind: IrKind::Const(v),
+            ty: IrType::Any,
+            flags: IrFlags::CANNOT_GC,
+        }
+    }
+}
+
+fn fold_unary(op: UnaryOp, v: JsValue) -> Option<JsValue> {
+    match op {
+        UnaryOp::Neg => v.as_number().map(|n| JsValue::from_number(-n)),
+        UnaryOp::Pos => v.as_number().map(JsValue::from_number),
+        UnaryOp::BitNot => v.as_number().map(|n| JsValue::from_i32(!to_int32(n))),
+        UnaryOp::Not => Some(JsValue::from_bool(!const_truthy(v))),
+        UnaryOp::Void => Some(JsValue::UNDEFINED),
+        _ => None,
+    }
+}
+
+fn fold_binary(op: BinOp, lhs: JsValue, rhs: JsValue) -> Option<JsValue> {
+    let x = lhs.as_number()?;
+    let y = rhs.as_number()?;
+    let out = match op {
+        BinOp::Add => JsValue::from_number(x + y),
+        BinOp::Sub => JsValue::from_number(x - y),
+        BinOp::Mul => JsValue::from_number(x * y),
+        BinOp::Div => JsValue::from_number(x / y),
+        BinOp::Mod => JsValue::from_number(x % y),
+        BinOp::BitAnd => JsValue::from_i32(to_int32(x) & to_int32(y)),
+        BinOp::BitOr => JsValue::from_i32(to_int32(x) | to_int32(y)),
+        BinOp::BitXor => JsValue::from_i32(to_int32(x) ^ to_int32(y)),
+        BinOp::Shl => JsValue::from_i32(to_int32(x).wrapping_shl(to_uint32(y) & 31)),
+        BinOp::Shr => JsValue::from_i32(to_int32(x).wrapping_shr(to_uint32(y) & 31)),
+        BinOp::UShr => {
+            JsValue::from_number(f64::from(to_uint32(x).wrapping_shr(to_uint32(y) & 31)))
+        }
+        BinOp::Lt => JsValue::from_bool(x < y),
+        BinOp::Le => JsValue::from_bool(x <= y),
+        BinOp::Gt => JsValue::from_bool(x > y),
+        BinOp::Ge => JsValue::from_bool(x >= y),
+        BinOp::Eq | BinOp::StrictEq => JsValue::from_bool(x == y),
+        BinOp::Neq | BinOp::StrictNeq => JsValue::from_bool(x != y),
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Evaluates JS truthiness (`ToBoolean`) for any folded primitive [`JsValue`].
+#[inline]
+pub(super) fn const_truthy(v: JsValue) -> bool {
+    if let Some(n) = v.as_number() {
+        n != 0.0 && !n.is_nan()
+    } else {
+        v.as_bool().unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fxhash::FxHashMap as HashMap;
+
+    struct MockEnv {
+        vars: HashMap<String, VarStorage>,
+        has_direct_eval: bool,
+        is_fast_reg: bool,
+    }
+
+    impl MockEnv {
+        fn new() -> Self {
+            Self {
+                vars: HashMap::default(),
+                has_direct_eval: false,
+                is_fast_reg: true,
+            }
+        }
+    }
+
+    impl IrEnv for MockEnv {
+        fn resolve_var(&self, name: &str) -> Option<VarStorage> {
+            self.vars.get(name).copied()
+        }
+        fn has_direct_eval(&self) -> bool {
+            self.has_direct_eval
+        }
+        fn is_direct_eval(&self) -> bool {
+            false
+        }
+        fn is_fast_reg(&self) -> bool {
+            self.is_fast_reg
+        }
+        fn uses_captured_this(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn ir_folds_constants_and_preserves_negative_zero_and_nan() {
+        let env = MockEnv::new();
+        let mut arena = IrArena::new();
+
+        // `10 + 20 * 2` folds to Int64 50.
+        let e1 = Expr::Binary(
+            BinOp::Add,
+            Box::new(Expr::Number(10.0)),
+            Box::new(Expr::Binary(
+                BinOp::Mul,
+                Box::new(Expr::Number(20.0)),
+                Box::new(Expr::Number(2.0)),
+            )),
+        );
+        let id1 = arena.lower_expr(&env, &e1);
+        let n1 = arena.get(id1);
+        assert_eq!(n1.ty, IrType::Int64);
+        assert!(n1.flags.is_unboxed_int());
+        assert!(n1.flags.cannot_gc());
+        match n1.kind {
+            IrKind::Const(v) => assert_eq!(v.as_int(), Some(50)),
+            other => panic!("expected Const(50), got {other:?}"),
+        }
+
+        // `-0.0` must stay Float64 (never folded to unboxed Int64 0).
+        let e2 = Expr::Unary(UnaryOp::Neg, Box::new(Expr::Number(0.0)));
+        let id2 = arena.lower_expr(&env, &e2);
+        let n2 = arena.get(id2);
+        assert_eq!(n2.ty, IrType::Float64);
+        assert!(!n2.flags.is_unboxed_int());
+        assert!(n2.flags.prefers_f64());
+        match n2.kind {
+            IrKind::Const(v) => {
+                let f = v.as_number().expect("number");
+                assert!(f == 0.0 && f.is_sign_negative());
+                assert!(!const_truthy(v));
+            }
+            other => panic!("expected Const(-0.0), got {other:?}"),
+        }
+
+        // `0 / 0` folds to NaN and `const_truthy(NaN) == false`.
+        let e3 = Expr::Binary(
+            BinOp::Div,
+            Box::new(Expr::Number(0.0)),
+            Box::new(Expr::Number(0.0)),
+        );
+        let id3 = arena.lower_expr(&env, &e3);
+        match arena.get(id3).kind {
+            IrKind::Const(v) => {
+                assert!(v.as_number().unwrap().is_nan());
+                assert!(!const_truthy(v));
+            }
+            other => panic!("expected Const(NaN), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ir_infers_types_effects_and_f64_hints_in_single_pass() {
+        let mut env = MockEnv::new();
+        env.vars.insert(
+            "i".to_owned(),
+            VarStorage::UnboxedInt {
+                wasm_local: 5,
+                is_const: false,
+            },
+        );
+        env.vars.insert(
+            "x".to_owned(),
+            VarStorage::UnboxedF64 {
+                wasm_local: 6,
+                is_const: false,
+            },
+        );
+        env.vars.insert(
+            "c".to_owned(),
+            VarStorage::Local {
+                slot: 0,
+                wasm_local: Some(7),
+                is_const: true,
+                tdz: false,
+            },
+        );
+
+        let mut arena = IrArena::new();
+
+        // `(i & 255) ^ 7` -> Int64, CANNOT_GC, PURE_NUMBER, UNBOXED_INT.
+        let bit_expr = Expr::Binary(
+            BinOp::BitXor,
+            Box::new(Expr::Binary(
+                BinOp::BitAnd,
+                Box::new(Expr::Ident("i".to_owned())),
+                Box::new(Expr::Number(255.0)),
+            )),
+            Box::new(Expr::Number(7.0)),
+        );
+        let bit_id = arena.lower_expr(&env, &bit_expr);
+        let bit_node = arena.get(bit_id);
+        assert_eq!(bit_node.ty, IrType::Int64);
+        assert!(bit_node.flags.is_unboxed_int());
+        assert!(bit_node.flags.is_pure_number());
+        assert!(bit_node.flags.cannot_gc());
+        assert!(!bit_node.flags.prefers_f64());
+
+        // `x * i + 1` -> Float64, PREFERS_F64, PURE_NUMBER, CANNOT_GC.
+        let f64_expr = Expr::Binary(
+            BinOp::Add,
+            Box::new(Expr::Binary(
+                BinOp::Mul,
+                Box::new(Expr::Ident("x".to_owned())),
+                Box::new(Expr::Ident("i".to_owned())),
+            )),
+            Box::new(Expr::Number(1.0)),
+        );
+        let f64_id = arena.lower_expr(&env, &f64_expr);
+        let f64_node = arena.get(f64_id);
+        assert_eq!(f64_node.ty, IrType::Float64);
+        assert!(f64_node.flags.prefers_f64());
+        assert!(f64_node.flags.cannot_gc());
+
+        // `c` -> CONST_LOCAL & CANNOT_GC.
+        let c_expr = Expr::Ident("c".to_owned());
+        let c_id = arena.lower_expr(&env, &c_expr);
+        assert!(arena.get(c_id).flags.is_const_local());
+        assert!(arena.get(c_id).flags.cannot_gc());
+    }
+
+    #[test]
+    fn ir_arena_spills_cleanly_beyond_inline_capacity() {
+        let mut env = MockEnv::new();
+        env.vars.insert(
+            "i".to_owned(),
+            VarStorage::UnboxedInt {
+                wasm_local: 5,
+                is_const: false,
+            },
+        );
+        // Build a 30-node chain `(i + (i + ...))` exceeding INLINE_CAP (16).
+        let mut expr = Expr::Ident("i".to_owned());
+        for _ in 0..20 {
+            expr = Expr::Binary(BinOp::Add, Box::new(expr), Box::new(Expr::Number(1.0)));
+        }
+        let mut arena = IrArena::new();
+        let root = arena.lower_expr(&env, &expr);
+        assert!(arena.len() > INLINE_CAP);
+        assert!(arena.get(root).flags.is_pure_number());
+        assert!(arena.get(root).flags.cannot_gc());
+    }
+}

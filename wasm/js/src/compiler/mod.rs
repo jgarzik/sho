@@ -17,9 +17,10 @@ mod capture;
 mod driver;
 mod expr;
 mod fast_ops;
-mod fast_val;
 mod gen_cfg;
 mod ic_emit;
+mod ir;
+mod ir_emit;
 mod num_analysis;
 mod pattern;
 mod prop_cse;
@@ -1240,7 +1241,7 @@ pub(super) struct EnvVarInfo {
     pub(super) is_const: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum VarStorage {
     /// Local slot on `ShadowStack` (`frame_base + slot`), optionally shadowed
     /// in a WASM `i64` local register (`wasm_local`) for zero-load reads and
@@ -2479,7 +2480,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     pub(super) fn resolve_var(&self, name: &str) -> Option<VarStorage> {
         for scope in self.scopes.iter().rev() {
             if let Some(s) = scope.vars.get(name) {
-                return Some(s.clone());
+                return Some(*s);
             }
         }
         // Search outer closure environments (innermost first).
