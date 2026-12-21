@@ -8,18 +8,29 @@ Hard failures (exit non-zero):
    `wasm/js/src/runtime/mod.rs` (in non-test code).
 3. Zero raw `"js_rt_` import strings in `wasm/js/src/compiler/` (must use
    compile-time `crate::rt_abi::RtFn`).
+4. Zero duplicated wire-contract constants (`OP_*`, `RING_E*`,
+   `MAX_HTTP_HEADER_BYTES`, `SHCP_*`, `BROKER_*`) defined outside `wasm/abi/`
+   and `wasm/http/`.
+5. File-size ratchet (`tools/file_size_ratchet.json`): no non-generated,
+   non-test `.rs` file may newly exceed 2,000 lines, and no grandfathered
+   oversized file may grow past its ratcheted ceiling.
+6. Node JS bundle hygiene (`wasm/js/src/node/js/*.js`): valid UTF-8,
+   non-empty, no merge conflict markers or stray `debugger;` statements.
 
-Soft warnings (GitHub Actions `::warning::` annotations, exit 0):
-- Non-generated, non-test `.rs` files exceeding 2,000 lines.
+Use `--update-ratchet` to ratchet down (or initialize) `file_size_ratchet.json`
+after shrinking oversized files.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import re
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+RATCHET_PATH = REPO_ROOT / "tools" / "file_size_ratchet.json"
 GENERATED_FILES = {
     "wasm/unicode/src/tables.rs",
     "wasm/html/src/entities.rs",
@@ -28,7 +39,16 @@ SHADOW_PUSH_ALLOWED_PREFIXES = (
     "wasm/js/src/gc/",
     "wasm/js/src/runtime/mod.rs",
 )
+WIRE_CONTRACT_OWNERS = (
+    "wasm/abi/",
+    "wasm/http/",
+)
 MAX_SOFT_LINES = 2000
+
+WIRE_CONST_RE = re.compile(
+    r"\b(?:pub(?:\([^)]*\))?\s+)?const\s+"
+    r"(?:OP_[A-Z0-9_]+|RING_E[A-Z0-9_]+|MAX_HTTP_HEADER_BYTES|SHCP_[A-Z0-9_]+|BROKER_[A-Z0-9_]+)\s*:"
+)
 
 
 def is_test_file(rel: str) -> bool:
@@ -100,7 +120,6 @@ def _strip_comments_and_strings(line: str, in_block_comment: bool) -> tuple[str,
                     i += 1
             continue
         if ch == "'":
-            # Distinguish char literal ('a', '\n', '\x7f', '\u{...}') from lifetime ('a).
             if i + 2 < n and line[i + 1] == "\\":
                 end = line.find("'", i + 2)
                 if end != -1:
@@ -134,7 +153,6 @@ def non_test_lines(lines: list[str]) -> list[tuple[int, str]]:
 
         if skipping_cfg_test:
             if awaiting_item:
-                # Skip stacked attributes (`#[allow(...)]`, `#[inline]`, etc.) and blank lines.
                 if not stripped or stripped.startswith("#["):
                     continue
                 opens = code.count("{")
@@ -146,7 +164,6 @@ def non_test_lines(lines: list[str]) -> list[tuple[int, str]]:
                         skipping_cfg_test = False
                         brace_depth = 0
                 elif ";" in code:
-                    # Single-item declaration such as `#[cfg(test)] mod ops_tests;` or `use ...;`.
                     skipping_cfg_test = False
                     awaiting_item = False
             else:
@@ -167,9 +184,59 @@ def non_test_lines(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
-def main() -> int:
+def load_ratchet() -> dict[str, int]:
+    if not RATCHET_PATH.is_file():
+        return {}
+    data = json.loads(RATCHET_PATH.read_text(encoding="utf-8"))
+    return {str(k): int(v) for k, v in data.get("files", {}).items()}
+
+
+def save_ratchet(oversized: dict[str, int]) -> None:
+    payload = {
+        "max_soft_lines": MAX_SOFT_LINES,
+        "files": dict(sorted(oversized.items())),
+    }
+    RATCHET_PATH.write_text(
+        json.dumps(payload, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def check_js_bundles(errors: list[str]) -> int:
+    js_dir = REPO_ROOT / "wasm" / "js" / "src" / "node" / "js"
+    if not js_dir.is_dir():
+        return 0
+    count = 0
+    for path in sorted(js_dir.rglob("*.js")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        count += 1
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            errors.append(f"{rel}: invalid UTF-8 in JS bundle ({exc})")
+            continue
+        if not text.strip():
+            errors.append(f"{rel}: empty JS bundle file")
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if line.startswith(("<<<<<<<", "=======", ">>>>>>>")):
+                errors.append(f"{rel}:{lineno}: merge conflict marker in JS bundle")
+            if re.match(r"^\s*debugger\s*;?\s*$", line):
+                errors.append(f"{rel}:{lineno}: stray `debugger;` statement in JS bundle")
+    return count
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--update-ratchet",
+        action="store_true",
+        help="Write current oversized file line counts to tools/file_size_ratchet.json",
+    )
+    args = parser.parse_args(argv)
+
     errors: list[str] = []
-    warnings: list[tuple[str, int]] = []
+    oversized: dict[str, int] = {}
 
     for rel, path in iter_source_files():
         if rel in GENERATED_FILES or is_test_file(rel):
@@ -178,7 +245,7 @@ def main() -> int:
         nt_lines = non_test_lines(lines)
 
         if len(nt_lines) > MAX_SOFT_LINES:
-            warnings.append((rel, len(nt_lines)))
+            oversized[rel] = len(nt_lines)
 
         for lineno, line in nt_lines:
             stripped = line.strip()
@@ -206,9 +273,49 @@ def main() -> int:
                     "(use `crate::rt_abi::RtFn`)"
                 )
 
-    for rel, count in sorted(warnings, key=lambda kv: -kv[1]):
+            if not rel.startswith(WIRE_CONTRACT_OWNERS) and WIRE_CONST_RE.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: duplicated wire-contract constant outside `wasm/abi` or "
+                    "`wasm/http` (import from `sho-abi` or `sho-http`)"
+                )
+
+    js_count = check_js_bundles(errors)
+
+    if args.update_ratchet:
+        save_ratchet(oversized)
         print(
-            f"::warning file={rel}::{rel} has {count} non-test lines (soft budget: {MAX_SOFT_LINES})"
+            f"Updated {RATCHET_PATH.relative_to(REPO_ROOT)} with {len(oversized)} oversized file(s)."
+        )
+        return 0
+
+    ratchet = load_ratchet()
+    for rel, count in sorted(oversized.items(), key=lambda kv: -kv[1]):
+        ceiling = ratchet.get(rel)
+        if ceiling is None:
+            errors.append(
+                f"{rel}: {count} non-test lines exceeds {MAX_SOFT_LINES}-line budget "
+                "(new oversized files are forbidden; split before committing)"
+            )
+        elif count > ceiling:
+            errors.append(
+                f"{rel}: grew from {ceiling} to {count} non-test lines "
+                f"(ratchet ceiling is {ceiling}; split instead of growing oversized files)"
+            )
+        elif count < ceiling:
+            print(
+                f"::notice file={rel}::{rel} shrank from {ceiling} to {count} lines "
+                "(run `python3 tools/check_arch_guardrails.py --update-ratchet` to lock in)"
+            )
+        else:
+            print(
+                f"::warning file={rel}::{rel} has {count} non-test lines "
+                f"(ratcheted ceiling: {ceiling}, target: <={MAX_SOFT_LINES})"
+            )
+
+    for rel in sorted(set(ratchet) - set(oversized)):
+        print(
+            f"::notice file={rel}::{rel} is now within the {MAX_SOFT_LINES}-line budget "
+            "(run `python3 tools/check_arch_guardrails.py --update-ratchet` to remove from ratchet)"
         )
 
     if errors:
@@ -218,8 +325,8 @@ def main() -> int:
         return 1
 
     print(
-        f"Architecture guardrails OK (0 hard violations; {len(warnings)} file(s) above "
-        f"{MAX_SOFT_LINES}-line soft budget)."
+        f"Architecture guardrails OK (0 hard violations; {len(oversized)} ratcheted file(s) above "
+        f"{MAX_SOFT_LINES} lines; {js_count} JS bundle(s) checked)."
     )
     return 0
 

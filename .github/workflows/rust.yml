@@ -42,34 +42,8 @@ jobs:
             wasm/regexp
             wasm/wasi
             wasm/js
-      - name: Check pure-Rust sources and dependencies
-        run: |
-          if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
-          cargo tree --workspace --edges normal,build --locked --prefix none > "$RUNNER_TEMP/deps"
-          if grep -E '^(cc|cmake|bindgen|wasmtime|wasmer|wasmi) |^[a-zA-Z0-9_-]+-sys ' "$RUNNER_TEMP/deps"; then exit 1; fi
-          cargo tree -p shoken --depth 1 --edges normal,build --locked --prefix none > "$RUNNER_TEMP/shoken-deps"
-          if grep -Ev '^(shoken |sho-abi |libc |cranelift-codegen |cranelift-frontend )' "$RUNNER_TEMP/shoken-deps"; then exit 1; fi
-      - name: Format checks
-        run: |
-          cargo fmt --all --check
-          for m in dom html css unicode regexp wasi js; do
-            cargo fmt --manifest-path "wasm/$m/Cargo.toml" --check
-          done
-      - name: Architecture guardrails and Unicode table manifest
-        run: |
-          python3 tools/check_arch_guardrails.py
-          python3 tools/gen_unicode_tables.py --check
-      - name: Clippy and unit tests for wasm/* modules
-        run: |
-          cargo test -p sho-abi -p sho-http --locked
-          cargo clippy -p sho-abi -p sho-http --locked --target wasm32-unknown-unknown --release -- -D warnings -D clippy::undocumented_unsafe_blocks
-          for m in dom html css unicode regexp wasi js; do
-            cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
-            cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --target wasm32-unknown-unknown --release -- -D warnings -D clippy::undocumented_unsafe_blocks
-            cargo test --manifest-path "wasm/$m/Cargo.toml" --locked
-          done
-      - name: Workspace clippy
-        run: cargo clippy --workspace --release --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+      - name: Lint, guardrails, clippy, and wasm/* unit + gc-stress tests
+        run: python3 -B tools/check.py --lint
 
   test-release:
     runs-on: ubuntu-24.04

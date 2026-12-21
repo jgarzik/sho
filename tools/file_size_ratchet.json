@@ -1,0 +1,33 @@
+{
+  "max_soft_lines": 2000,
+  "files": {
+    "src/binary.rs": 3029,
+    "src/compile/func.rs": 2733,
+    "src/component.rs": 2540,
+    "src/cranelift/translate.rs": 2735,
+    "src/kernel/dynamic.rs": 2174,
+    "src/runtime/store.rs": 2639,
+    "src/validate.rs": 3253,
+    "wasm/html/src/tree.rs": 2030,
+    "wasm/js/src/abi.rs": 3642,
+    "wasm/js/src/builtins/array.rs": 2069,
+    "wasm/js/src/builtins/mod.rs": 2169,
+    "wasm/js/src/compiler/expr.rs": 3093,
+    "wasm/js/src/compiler/fast_ops.rs": 2496,
+    "wasm/js/src/compiler/mod.rs": 3974,
+    "wasm/js/src/intl.rs": 4357,
+    "wasm/js/src/node/mod.rs": 2816,
+    "wasm/js/src/parser.rs": 4579,
+    "wasm/js/src/runtime/mod.rs": 2139,
+    "wasm/js/src/runtime/property.rs": 2886,
+    "wasm/js/src/temporal.rs": 4829,
+    "wasm/js/src/typed_array.rs": 3074,
+    "wasm/js/src/wasm_api.rs": 2949,
+    "wasm/regexp/src/parser.rs": 2109,
+    "wasm/wasi/src/async_abi.rs": 3448,
+    "wasm/wasi/src/canon.rs": 2408,
+    "wasm/wasi/src/component.rs": 2732,
+    "wasm/wasi/src/http.rs": 2572,
+    "wasm/wasi/src/preview1.rs": 2021
+  }
+}
