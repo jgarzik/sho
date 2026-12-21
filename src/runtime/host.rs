@@ -131,6 +131,12 @@ impl<'a> HostCaller<'a> {
         }
     }
 
+    /// Validates `[ptr, ptr + len)` in linear memory `0` and returns a mutable
+    /// raw pointer without creating a `&mut [u8]` whole-memory borrow.
+    pub(crate) fn guest_ptr_mut(&self, ptr: u32, len: usize) -> Result<*mut u8, GuestMemoryError> {
+        self.guest_ptr(ptr, len).map(|p| p.cast_mut())
+    }
+
     /// Borrows a byte slice from linear memory `0` over `[ptr, ptr + len)`
     /// without allocating or forming a whole-memory slice borrow.
     pub(crate) fn read_slice(&self, ptr: u32, len: usize) -> Result<&[u8], GuestMemoryError> {

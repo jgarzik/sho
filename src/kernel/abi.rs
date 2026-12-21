@@ -247,6 +247,10 @@ pub const NET_MSG_ADDR: u16 = 1 << 0;
 /// `aux` with `RING_EIO` status when the kernel send buffer is full or another
 /// async send is already in flight on this socket) without submitting to `io_uring`.
 pub const NET_SEND_NONBLOCK: u16 = 1 << 1;
+/// `OP_NET_RECV` flag: perform a non-blocking `recv`/`recvmsg` (`MSG_DONTWAIT`)
+/// and return immediately (`EAGAIN` in `aux` with `RING_EIO` status when no
+/// data is queued) without submitting to `io_uring`.
+pub const NET_RECV_NONBLOCK: u16 = 1 << 1;
 /// `OP_NET_SHUTDOWN` flags.
 pub const NET_SHUT_RD: u16 = 0;
 pub const NET_SHUT_WR: u16 = 1;
@@ -265,6 +269,12 @@ pub const NET_OPT_RCVBUF: u64 = 5;
 pub const NET_OPT_SNDBUF: u64 = 6;
 pub const NET_OPT_IPV6_V6ONLY: u64 = 7;
 pub const NET_OPT_BROADCAST: u64 = 8;
+pub const NET_OPT_IP_TTL: u64 = 9;
+pub const NET_OPT_IPV6_UNICAST_HOPS: u64 = 10;
+pub const NET_OPT_TCP_KEEPIDLE: u64 = 11;
+pub const NET_OPT_TCP_KEEPINTVL: u64 = 12;
+pub const NET_OPT_TCP_KEEPCNT: u64 = 13;
+pub const NET_OPT_SO_ERROR: u64 = 14;
 
 /// `GuestCqe.status` for a continuing multishot `OP_NET_ACCEPT` CQE (`IORING_CQE_F_MORE`
 /// set, accepted client socket handle in `aux`). Note: byte-transfer opcodes

@@ -2229,3 +2229,143 @@ fn external_review_2026_12_18_fifo_writer_and_async_stat_readdir_regressions() {
         .expect("async stat + readdir completed");
     assert_eq!(out2.result, Ok(vec![Val::I32(1)]));
 }
+
+#[test]
+fn host_io_wasi_sockopts_and_nonblock_recv() {
+    use shoken::{
+        NET_OPT_IP_TTL, NET_OPT_SO_ERROR, NET_OPT_TCP_KEEPCNT, NET_OPT_TCP_KEEPIDLE,
+        NET_OPT_TCP_KEEPINTVL, NET_RECV_NONBLOCK, NET_SOCKOPT_GET, NET_SOCKOPT_SET, OP_NET_SOCKOPT,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Wait until guest has observed EAGAIN on non-blocking recv before sending.
+        let _ = rx_ready.recv_timeout(Duration::from_secs(3));
+        stream.write_all(b"hi!").unwrap();
+        let _ = stream.flush();
+        thread::sleep(Duration::from_millis(50));
+    });
+
+    let udp_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_peer_port = udp_peer.local_addr().unwrap().port();
+    let tcp4 = NET_AF_INET | NET_SOCK_STREAM;
+    let udp4 = NET_AF_INET | NET_SOCK_DGRAM;
+    let port_lo = port & 0xff;
+    let port_hi = (port >> 8) & 0xff;
+    let eagain = libc::EAGAIN;
+    let nb_addr_flags = NET_MSG_ADDR | NET_RECV_NONBLOCK;
+
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x300) "\01\00\{port_lo:02x}\{port_hi:02x}\7f\00\00\01")
+          (data (i32.const 0x310) "\01\00\00\00\7f\00\00\01")
+          (func $do1 (param $op i32) (param $fl i32) (param $h i32) (param $p i32) (param $l i32) (param $arg i64) (result i32)
+            (i32.store16 (i32.const 0) (local.get $op))
+            (i32.store16 (i32.const 2) (local.get $fl))
+            (i32.store   (i32.const 4) (local.get $h))
+            (i32.store   (i32.const 8) (local.get $p))
+            (i32.store   (i32.const 12) (local.get $l))
+            (i64.store   (i32.const 16) (local.get $arg))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x108))
+          )
+          (func (export "run") (param $ch i32) (result i32)
+            (local $s i32)
+            (local $u i32)
+            (local $st i32)
+            ;; 1. Create TCP socket
+            (local.set $st (call $do1 (i32.const {OP_NET_SOCKET}) (i32.const {tcp4}) (i32.const 0) (i32.const 0) (i32.const 0) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+            (local.set $s (i32.load (i32.const 0x10c)))
+
+            ;; 2. Set & get IP_TTL = 42
+            (i32.store (i32.const 0x200) (i32.const 42))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s) (i32.const 0x200) (i32.const 4) (i64.const {NET_OPT_IP_TTL})) (i32.const {RING_OK}))
+              (then (return (i32.const -2))))
+            (i32.store (i32.const 0x204) (i32.const 0))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_GET}) (local.get $s) (i32.const 0x204) (i32.const 4) (i64.const {NET_OPT_IP_TTL})) (i32.const {RING_OK}))
+              (then (return (i32.const -3))))
+            (if (i32.ne (i32.load (i32.const 0x204)) (i32.const 42)) (then (return (i32.const -4))))
+
+            ;; 3. Set & get TCP keepalive idle=30, intvl=10, cnt=5
+            (i32.store (i32.const 0x200) (i32.const 30))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s) (i32.const 0x200) (i32.const 4) (i64.const {NET_OPT_TCP_KEEPIDLE})) (i32.const {RING_OK}))
+              (then (return (i32.const -5))))
+            (i32.store (i32.const 0x200) (i32.const 10))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s) (i32.const 0x200) (i32.const 4) (i64.const {NET_OPT_TCP_KEEPINTVL})) (i32.const {RING_OK}))
+              (then (return (i32.const -6))))
+            (i32.store (i32.const 0x200) (i32.const 5))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s) (i32.const 0x200) (i32.const 4) (i64.const {NET_OPT_TCP_KEEPCNT})) (i32.const {RING_OK}))
+              (then (return (i32.const -7))))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_GET}) (local.get $s) (i32.const 0x204) (i32.const 4) (i64.const {NET_OPT_TCP_KEEPCNT})) (i32.const {RING_OK}))
+              (then (return (i32.const -8))))
+            (if (i32.ne (i32.load (i32.const 0x204)) (i32.const 5)) (then (return (i32.const -9))))
+
+            ;; 4. SO_ERROR: SET rejected with RING_EINVAL, GET == 0
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s) (i32.const 0x200) (i32.const 4) (i64.const {NET_OPT_SO_ERROR})) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -10))))
+            (i32.store (i32.const 0x204) (i32.const 99))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_GET}) (local.get $s) (i32.const 0x204) (i32.const 4) (i64.const {NET_OPT_SO_ERROR})) (i32.const {RING_OK}))
+              (then (return (i32.const -11))))
+            (if (i32.ne (i32.load (i32.const 0x204)) (i32.const 0)) (then (return (i32.const -12))))
+
+            ;; 5. Connect TCP, verify non-blocking recv returns EAGAIN before peer writes
+            (if (i32.ne (call $do1 (i32.const {OP_NET_CONNECT}) (i32.const 0) (local.get $s) (i32.const 0x300) (i32.const 8) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -13))))
+            (local.set $st (call $do1 (i32.const {OP_NET_RECV}) (i32.const {NET_RECV_NONBLOCK}) (local.get $s) (i32.const 0x400) (i32.const 16) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_EIO})) (then (return (i32.const -14))))
+            (if (i32.ne (i32.load (i32.const 0x10c)) (i32.const {eagain})) (then (return (i32.const -15))))
+
+            ;; Signal host via IPC to write "hi!" then blocking-recv it
+            (drop (call $do1 (i32.const {OP_IPC_SEND}) (i32.const 0) (local.get $ch) (i32.const 0x300) (i32.const 1) (i64.const 0)))
+            (local.set $st (call $do1 (i32.const {OP_NET_RECV}) (i32.const 0) (local.get $s) (i32.const 0x400) (i32.const 16) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const 3)) (then (return (i32.const -16))))
+
+            ;; 6. UDP non-blocking recvmsg returns EAGAIN on empty socket
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKET}) (i32.const {udp4}) (i32.const 0) (i32.const 0) (i32.const 0) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -17))))
+            (local.set $u (i32.load (i32.const 0x10c)))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_BIND}) (i32.const 0) (local.get $u) (i32.const 0x310) (i32.const 8) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -18))))
+            (i32.store (i32.const 0x380) (i32.const 0x500))
+            (i32.store (i32.const 0x384) (i32.const 32))
+            (i32.store (i32.const 0x388) (i32.const 0x540))
+            (i32.store (i32.const 0x38c) (i32.const 32))
+            (local.set $st (call $do1 (i32.const {OP_NET_RECV}) (i32.const {nb_addr_flags}) (local.get $u) (i32.const 0x380) (i32.const 16) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_EIO})) (then (return (i32.const -19))))
+            (if (i32.ne (i32.load (i32.const 0x10c)) (i32.const {eagain})) (then (return (i32.const -20))))
+
+            ;; 7. Invalid flag on OP_NET_RECV rejected with RING_EINVAL
+            (if (i32.ne (call $do1 (i32.const {OP_NET_RECV}) (i32.const 16) (local.get $s) (i32.const 0x400) (i32.const 16) (i64.const 0)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -21))))
+
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+    let _ = udp_peer_port;
+    let kernel = Kernel::new(1);
+    let (tx, rx) = kernel.create_channel(4, 64);
+    let mut caps = CapTable::new();
+    caps.set_net_policy(NetPolicy::loopback_only());
+    let ch_h = caps.insert(tx).unwrap();
+    let mut spec = DomainSpec::new(compile_wat(&wat), "run");
+    spec.args = vec![Val::I32(ch_h.raw() as i32)];
+    spec.caps = caps;
+    let dom = kernel.spawn(spec).unwrap();
+    let _ = rx.recv_blocking();
+    let _ = tx_ready.send(());
+    let out = dom
+        .join_timeout(Duration::from_secs(5))
+        .expect("sockopt + nonblock recv finished");
+    server.join().unwrap();
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+}

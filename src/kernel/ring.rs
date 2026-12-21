@@ -105,7 +105,7 @@ fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
         || (sqe.opcode == OP_NET_ACCEPT && (sqe.flags & !NET_ACCEPT_MULTISHOT) == 0)
         || (sqe.opcode == OP_NET_SEND
             && (sqe.flags == NET_MSG_ADDR || sqe.flags == NET_SEND_NONBLOCK))
-        || (sqe.opcode == OP_NET_RECV && (sqe.flags & !NET_MSG_ADDR) == 0)
+        || (sqe.opcode == OP_NET_RECV && (sqe.flags & !(NET_MSG_ADDR | NET_RECV_NONBLOCK)) == 0)
         || (sqe.opcode == OP_NET_SHUTDOWN && sqe.flags <= NET_SHUT_RDWR)
         || (sqe.opcode == OP_NET_SOCKOPT
             && (NET_SOCKOPT_SET..=NET_SOCKOPT_PEER_ADDR).contains(&sqe.flags))
@@ -749,7 +749,7 @@ fn dispatch_guest_sqe(
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),
         },
-        OP_NET_RECV => match handle_guest_net_recv(caller, caps, ring_state, sqe) {
+        OP_NET_RECV => match handle_guest_net_recv(caller, caps, ring_state, sqe)? {
             Some(cqe) => push_ready(cqe),
             None => return Ok(true),
         },
