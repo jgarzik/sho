@@ -25,100 +25,40 @@ pub enum HostModuleCallError {
     Ring(i32),
 }
 
-#[cfg(target_arch = "wasm32")]
-#[link(wasm_import_module = "sho")]
-unsafe extern "C" {
-    fn ring_enter(sq_ptr: i32, sq_len: i32, cq_ptr: i32, cq_cap: i32, min_complete: i32) -> i32;
-}
-
 /// Submits a batch of `sqes` and reaps up to `cqes.len()` completions (blocking
 /// until at least `min_complete` CQEs are ready or no pending SQEs remain).
-#[cfg(target_arch = "wasm32")]
+#[inline]
 pub fn host_ring_enter(sqes: &[GuestSqe], cqes: &mut [GuestCqe], min_complete: usize) -> i32 {
-    let sq_ptr = if sqes.is_empty() {
-        0
-    } else {
-        sqes.as_ptr() as i32
-    };
-    let cq_ptr = if cqes.is_empty() {
-        0
-    } else {
-        cqes.as_mut_ptr() as i32
-    };
-    // SAFETY: `sqes` and `cqes` are valid slices in guest linear memory for the
-    // duration of `sho.ring_enter`, which reads `sq_len` SQEs and writes at
-    // most `cq_cap` CQEs.
-    unsafe {
-        ring_enter(
-            sq_ptr,
-            sqes.len() as i32,
-            cq_ptr,
-            cqes.len() as i32,
-            min_complete as i32,
-        )
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn host_ring_enter(_sqes: &[GuestSqe], _cqes: &mut [GuestCqe], _min_complete: usize) -> i32 {
-    RING_ECLOSED
-}
-
-/// Tag bit distinguishing synchronous one-shot `host_ring_submit_one` SQEs
-/// from async event-loop `user_data` IDs (`1..`).
-const SYNC_USER_DATA_BIT: u64 = 1u64 << 63;
-
-thread_local! {
-    static NEXT_SYNC_UD: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
-    static STASHED_CQES: std::cell::RefCell<std::collections::VecDeque<GuestCqe>> =
-        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    sho_guest::ring::ring_enter(sqes, cqes, min_complete)
 }
 
 /// Stashes async event-loop CQEs so they are dispatched cleanly on the next
 /// event-loop turn instead of re-entering JS callbacks synchronously.
+#[inline]
 pub fn host_stash_cqes(cqes: &[GuestCqe]) {
-    if cqes.is_empty() {
-        return;
-    }
-    STASHED_CQES.with(|q| {
-        q.borrow_mut().extend(cqes.iter().copied());
-    });
+    sho_guest::ring::stash_cqes(cqes);
 }
 
 /// Pushes undispatched async CQEs back onto the front of the stash queue in
 /// their original FIFO order so they are delivered before any newer CQEs
 /// stashed during an earlier callback.
+#[inline]
 pub fn host_unstash_cqes_front(cqes: &[GuestCqe]) {
-    if cqes.is_empty() {
-        return;
-    }
-    STASHED_CQES.with(|q| {
-        let mut q = q.borrow_mut();
-        for &cqe in cqes.iter().rev() {
-            q.push_front(cqe);
-        }
-    });
+    sho_guest::ring::unstash_cqes_front(cqes);
 }
 
 /// Drains any async event-loop CQEs stashed while synchronous ring calls were
 /// waiting for their own completions.
+#[inline]
 pub fn host_drain_stashed_cqes(out: &mut Vec<GuestCqe>) {
-    STASHED_CQES.with(|q| {
-        let mut q = q.borrow_mut();
-        while let Some(cqe) = q.pop_front() {
-            out.push(cqe);
-        }
-    });
+    sho_guest::ring::drain_stashed_cqes(out);
 }
 
 /// Allocates a unique synchronous `user_data` tag (with `SYNC_USER_DATA_BIT` set)
 /// guaranteed not to collide with async event-loop `user_data` IDs.
+#[inline]
 pub fn host_next_sync_ud() -> u64 {
-    NEXT_SYNC_UD.with(|c| {
-        let n = c.get();
-        c.set(n.wrapping_add(1).max(1));
-        SYNC_USER_DATA_BIT | n
-    })
+    sho_guest::ring::next_sync_ud()
 }
 
 /// Synchronously submits a batch of `OP_TIMEOUT` / `OP_IO_POLL` SQEs, waits for
@@ -215,48 +155,9 @@ pub fn host_poll_sync(sqes_in: &[GuestSqe]) -> Vec<(usize, GuestCqe)> {
 /// Submits a single synchronous `GuestSqe` with a unique tagged `user_data`
 /// and waits until its matching CQE arrives, stashing any unrelated async CQEs
 /// for the event loop so concurrent sockets/timers/FS ops never lose events.
-pub fn host_ring_submit_one(mut sqe: GuestSqe) -> GuestCqe {
-    let ud = host_next_sync_ud();
-    sqe.user_data = ud;
-    let mut cqes = [GuestCqe::default(); 16];
-    let mut submitted = false;
-    loop {
-        let rc = if !submitted {
-            submitted = true;
-            host_ring_enter(&[sqe], &mut cqes, 1)
-        } else {
-            host_ring_enter(&[], &mut cqes, 1)
-        };
-        if rc < 0 {
-            return GuestCqe {
-                user_data: ud,
-                status: rc,
-                aux: 0,
-            };
-        }
-        let n = (rc as usize).min(cqes.len());
-        if n == 0 {
-            return GuestCqe {
-                user_data: ud,
-                status: RING_ECLOSED,
-                aux: 0,
-            };
-        }
-        let mut matched: Option<GuestCqe> = None;
-        STASHED_CQES.with(|q| {
-            let mut q = q.borrow_mut();
-            for &cqe in &cqes[..n] {
-                if matched.is_none() && cqe.user_data == ud {
-                    matched = Some(cqe);
-                } else {
-                    q.push_back(cqe);
-                }
-            }
-        });
-        if let Some(cqe) = matched {
-            return cqe;
-        }
-    }
+#[inline]
+pub fn host_ring_submit_one(sqe: GuestSqe) -> GuestCqe {
+    sho_guest::ring::ring_submit_one_sync(sqe)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -314,14 +215,7 @@ pub fn host_log(_msg: &str) {}
 
 #[cfg(target_arch = "wasm32")]
 pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
-    ring_submit_one(GuestSqe {
-        opcode: OP_IPC_SEND,
-        handle: handle as u32,
-        ptr: data.as_ptr() as u32,
-        len: data.len() as u32,
-        ..GuestSqe::default()
-    })
-    .status
+    sho_guest::ring::ipc_send(handle as u32, data)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -334,52 +228,7 @@ pub fn host_ipc_send(_handle: i32, _data: &[u8]) -> i32 {
 /// `IPC_CALL_DRAIN_REPLY` on `RING_EBUFFER_TOO_SMALL` (`-5`).
 #[cfg(target_arch = "wasm32")]
 pub fn host_ipc_call(handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32 {
-    const MAX_SVC_GROW_BYTES: usize = 16 * 1024 * 1024;
-    if resp.len() < 64 * 1024 {
-        resp.resize(64 * 1024, 0);
-    }
-    let arg = ((resp.len() as u64) << 32) | (resp.as_mut_ptr() as u32 as u64);
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_IPC_CALL,
-        flags: 0,
-        handle,
-        ptr: req.as_ptr() as u32,
-        len: req.len() as u32,
-        arg,
-        user_data: 0,
-    });
-    if cqe.status == RING_EBUFFER_TOO_SMALL {
-        let needed = cqe.aux as usize;
-        if needed == 0 || needed > MAX_SVC_GROW_BYTES {
-            // Explicitly discard the oversized buffered reply (`resp_cap == 0`)
-            // so the service endpoint never remains wedged.
-            let _ = ring_submit_one(GuestSqe {
-                opcode: OP_IPC_CALL,
-                flags: IPC_CALL_DRAIN_REPLY,
-                handle,
-                ptr: 0,
-                len: 0,
-                arg: 0,
-                user_data: 0,
-            });
-            return RING_EBUFFER_TOO_SMALL;
-        }
-        if resp.len() < needed {
-            resp.resize(needed, 0);
-        }
-        let drain_arg = ((resp.len() as u64) << 32) | (resp.as_mut_ptr() as u32 as u64);
-        return ring_submit_one(GuestSqe {
-            opcode: OP_IPC_CALL,
-            flags: IPC_CALL_DRAIN_REPLY,
-            handle,
-            ptr: 0,
-            len: 0,
-            arg: drain_arg,
-            user_data: 0,
-        })
-        .status;
-    }
-    cqe.status
+    sho_guest::ring::ipc_call(handle, req, resp, 16 * 1024 * 1024)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -391,28 +240,7 @@ pub fn host_ipc_call(_handle: u32, _req: &[u8], _resp: &mut Vec<u8>) -> i32 {
 /// on `RING_EBUFFER_TOO_SMALL` (`-5`) using the exact required length reported in `cqe.aux`.
 #[cfg(target_arch = "wasm32")]
 pub fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
-    const MAX_RECV_GROW_BYTES: usize = 16 * 1024 * 1024;
-    if buf.is_empty() {
-        buf.resize(4096, 0);
-    }
-    loop {
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_IPC_RECV,
-            handle: handle as u32,
-            ptr: buf.as_mut_ptr() as u32,
-            len: buf.len() as u32,
-            ..GuestSqe::default()
-        });
-        if cqe.status == -5 {
-            let needed = cqe.aux as usize;
-            if needed == 0 || needed > MAX_RECV_GROW_BYTES || needed <= buf.len() {
-                return -5;
-            }
-            buf.resize(needed, 0);
-            continue;
-        }
-        return cqe.status;
-    }
+    sho_guest::ring::ipc_recv(handle as u32, buf, 16 * 1024 * 1024)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -108,13 +108,15 @@ def lint_and_wasm(*, nice: bool) -> None:
     fmt_all(check=True, nice=nice)
     guardrails_and_unicode()
 
-    run(["cargo", "test", "-p", "sho-abi", "-p", "sho-http", "--locked"], nice=nice)
+    run(["cargo", "test", "-p", "sho-abi", "-p", "sho-guest", "-p", "sho-http", "--locked"], nice=nice)
     run(
         [
             "cargo",
             "clippy",
             "-p",
             "sho-abi",
+            "-p",
+            "sho-guest",
             "-p",
             "sho-http",
             "--locked",
@@ -179,7 +181,7 @@ def lint_and_wasm(*, nice: bool) -> None:
 def quick_check(*, nice: bool) -> None:
     fmt_all(check=True, nice=nice)
     guardrails_and_unicode()
-    run(["cargo", "test", "-p", "sho-abi", "-p", "sho-http", "--locked"], nice=nice)
+    run(["cargo", "test", "-p", "sho-abi", "-p", "sho-guest", "-p", "sho-http", "--locked"], nice=nice)
     for m in WASM_CRATES:
         run(["cargo", "test", "--manifest-path", f"wasm/{m}/Cargo.toml", "--locked"], nice=nice)
     run(

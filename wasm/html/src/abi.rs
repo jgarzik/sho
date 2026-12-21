@@ -17,22 +17,21 @@ const MAX_INPUT_BYTES: usize = 4 << 20;
 /// Maximum concurrent active parsers inside one guest instance.
 const MAX_PARSERS: usize = 128;
 
+use sho_guest::staging::Staging;
+
 #[derive(Default)]
 struct Guest {
     parsers: BTreeMap<NodeId, Parser>,
-    input: Vec<u8>,
-    output: Vec<u8>,
-    last_error: String,
+    staging: Staging<1>,
 }
 
 impl Guest {
-    fn set_error(&mut self, code: DomError, detail: impl Into<String>) -> i64 {
-        self.last_error = detail.into();
-        code as i64
+    fn set_error(&mut self, code: DomError, detail: &str) -> i64 {
+        self.staging.set_error(code, detail)
     }
 
     fn clear_error(&mut self) {
-        self.last_error.clear();
+        self.staging.clear_error();
     }
 }
 
@@ -40,114 +39,20 @@ thread_local! {
     static GUEST: RefCell<Guest> = RefCell::new(Guest::default());
 }
 
-/// Resets the staged input buffer and reserves `cap_bytes` (up to 4 MiB).
-#[unsafe(no_mangle)]
-pub extern "C" fn html_stage_reset(cap_bytes: i32) -> i64 {
-    GUEST.with_borrow_mut(|g| {
-        if cap_bytes < 0 {
-            return g.set_error(DomError::Invalid, "negative stage capacity");
-        }
-        let cap = cap_bytes as usize;
-        if cap > MAX_INPUT_BYTES {
-            return g.set_error(DomError::Limit, "stage capacity exceeds 4 MiB");
-        }
-        g.input.clear();
-        if g.input.capacity() < cap {
-            g.input.reserve(cap - g.input.len());
-        }
-        g.clear_error();
-        0
-    })
-}
-
-/// Appends `len` bytes (`1..=8`) from little-endian `word` to the staged input buffer.
-#[unsafe(no_mangle)]
-pub extern "C" fn html_push_u64(word: i64, len: i32) -> i64 {
-    GUEST.with_borrow_mut(|g| {
-        if !(1..=8).contains(&len) {
-            return g.set_error(DomError::Invalid, "push_u64 len must be 1..=8");
-        }
-        let count = len as usize;
-        if g.input.len().saturating_add(count) > MAX_INPUT_BYTES {
-            return g.set_error(DomError::Limit, "staged input exceeds 4 MiB");
-        }
-        let bytes = word.to_le_bytes();
-        g.input.extend_from_slice(&bytes[..count]);
-        0
-    })
-}
-
-/// Reads up to 8 bytes starting at byte `offset` from the output buffer as a
-/// zero-padded little-endian `i64`. Returns `0` when `offset` is out of range.
-#[unsafe(no_mangle)]
-pub extern "C" fn html_pull_u64(offset: i32) -> i64 {
-    GUEST.with_borrow(|g| {
-        let Ok(off) = usize::try_from(offset) else {
-            return 0;
-        };
-        if off >= g.output.len() {
-            return 0;
-        }
-        let mut word = [0u8; 8];
-        let avail = (g.output.len() - off).min(8);
-        word[..avail].copy_from_slice(&g.output[off..off + avail]);
-        i64::from_le_bytes(word)
-    })
-}
-
-/// Single-byte input staging convenience export (`b == -1` clears the buffer).
-#[unsafe(no_mangle)]
-pub extern "C" fn html_stage(b: i32) -> i64 {
-    GUEST.with_borrow_mut(|g| {
-        if b == -1 {
-            g.input.clear();
-            g.clear_error();
-            return 0;
-        }
-        if !(0..=255).contains(&b) {
-            return g.set_error(DomError::Invalid, "stage byte out of range");
-        }
-        if g.input.len() >= MAX_INPUT_BYTES {
-            return g.set_error(DomError::Limit, "staged input exceeds 4 MiB");
-        }
-        g.input.push(b as u8);
-        0
-    })
-}
-
-/// Single-byte output read convenience export (`-5` if out of bounds).
-#[unsafe(no_mangle)]
-pub extern "C" fn html_byte(index: i32) -> i64 {
-    GUEST.with_borrow(|g| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| g.output.get(i))
-            .map_or(DomError::Invalid as i64, |&x| i64::from(x))
-    })
-}
-
-/// Returns the byte length of the current output buffer.
-#[unsafe(no_mangle)]
-pub extern "C" fn html_read_len() -> i64 {
-    GUEST.with_borrow(|g| g.output.len() as i64)
-}
-
-/// Returns the byte length of the last diagnostic error message.
-#[unsafe(no_mangle)]
-pub extern "C" fn html_last_error_len() -> i64 {
-    GUEST.with_borrow(|g| g.last_error.len() as i64)
-}
-
-/// Returns byte `index` of the last diagnostic error message, or `-1`.
-#[unsafe(no_mangle)]
-pub extern "C" fn html_last_error_byte(index: i32) -> i64 {
-    GUEST.with_borrow(|g| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| g.last_error.as_bytes().get(i))
-            .map_or(-1, |&x| i64::from(x))
-    })
-}
+sho_guest::define_staging_exports!(
+    single_slot,
+    guest = GUEST,
+    field = staging,
+    max_bytes = MAX_INPUT_BYTES,
+    stage_reset = html_stage_reset,
+    push_u64 = html_push_u64,
+    pull_u64 = html_pull_u64,
+    stage = html_stage,
+    byte = html_byte,
+    read_len = html_read_len,
+    last_error_len = html_last_error_len,
+    last_error_byte = html_last_error_byte,
+);
 
 /// Tokenizes staged input (`input[..last_len]` = `last_start_tag`,
 /// `input[last_len..]` = HTML text) in `mode` (`0..=5`) and writes the
@@ -161,13 +66,13 @@ pub extern "C" fn html_tokenize(mode: i32, last_len: i32) -> i64 {
         let Ok(split) = usize::try_from(last_len) else {
             return g.set_error(DomError::Invalid, "negative last_len");
         };
-        let Some((last, input)) = g.input.split_at_checked(split) else {
+        let Some((last, input)) = g.staging.input[0].split_at_checked(split) else {
             return g.set_error(DomError::Invalid, "last_len exceeds staged input");
         };
         let Ok(last) = std::str::from_utf8(last) else {
             return g.set_error(DomError::Invalid, "invalid UTF-8 in last_start_tag");
         };
-        g.output = match std::str::from_utf8(input) {
+        g.staging.output = match std::str::from_utf8(input) {
             Ok(s) => crate::tokenize(s, tok_mode, last).into_bytes(),
             // Tokenizer clients can supply isolated UTF-16 surrogates in WTF-8.
             // Preserve ordinary character runs verbatim, including unpaired units.
@@ -190,7 +95,7 @@ pub extern "C" fn html_tokenize(mode: i32, last_len: i32) -> i64 {
             Err(_) => return g.set_error(DomError::Invalid, "invalid UTF-8 input"),
         };
         g.clear_error();
-        g.output.len() as i64
+        g.staging.output.len() as i64
     })
 }
 
@@ -203,7 +108,7 @@ pub extern "C" fn html_begin(flags: i32) -> i64 {
         if g.parsers.len() >= MAX_PARSERS {
             return g.set_error(DomError::Limit, "parser limit exceeded");
         }
-        let Ok(ctx) = std::str::from_utf8(&g.input) else {
+        let Ok(ctx) = std::str::from_utf8(&g.staging.input[0]) else {
             return g.set_error(DomError::Invalid, "invalid UTF-8 context tag");
         };
         let mut dom = WasmDom;
@@ -211,7 +116,7 @@ pub extern "C" fn html_begin(flags: i32) -> i64 {
             Ok(parser) => {
                 let doc = parser.doc;
                 g.parsers.insert(doc, parser);
-                g.input.clear();
+                g.staging.input[0].clear();
                 g.clear_error();
                 doc
             }
@@ -230,14 +135,14 @@ pub extern "C" fn html_feed(doc: NodeId, flags: i32) -> i64 {
         if parser.done || parser.failed {
             return g.set_error(DomError::Invalid, "parser already finished or failed");
         }
-        if parser.input.len().saturating_add(g.input.len()) > MAX_INPUT_BYTES {
+        if parser.input.len().saturating_add(g.staging.input[0].len()) > MAX_INPUT_BYTES {
             return g.set_error(DomError::Limit, "parser input exceeds 4 MiB");
         }
         let is_doc_write = flags & feed_flags::DOCUMENT_WRITE != 0;
         if is_doc_write {
-            parser.input.splice(..0, g.input.drain(..));
+            parser.input.splice(..0, g.staging.input[0].drain(..));
         } else {
-            parser.input.append(&mut g.input);
+            parser.input.append(&mut g.staging.input[0]);
         }
         parser.eof |= flags & feed_flags::EOF != 0;
         let mut dom = WasmDom;
@@ -267,7 +172,7 @@ pub extern "C" fn html_info(doc: NodeId, key: i32) -> i64 {
             InfoKey::Encoding => {
                 let bytes = parser.encoding.as_bytes().to_vec();
                 let len = bytes.len() as i64;
-                g.output = bytes;
+                g.staging.output = bytes;
                 g.clear_error();
                 len
             }
@@ -295,11 +200,11 @@ pub extern "C" fn html_filter(doc: NodeId, is_attribute: i32) -> i64 {
         let Some(parser) = g.parsers.get_mut(&doc) else {
             return g.set_error(DomError::Stale, "unknown parser handle");
         };
-        let Ok(name) = std::str::from_utf8(&g.input) else {
+        let Ok(name) = std::str::from_utf8(&g.staging.input[0]) else {
             return g.set_error(DomError::Invalid, "invalid UTF-8 filter name");
         };
         let res = parser.filter(name, is_attribute != 0);
-        g.input.clear();
+        g.staging.input[0].clear();
         match res {
             Ok(()) => {
                 g.clear_error();

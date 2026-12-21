@@ -7,10 +7,18 @@ name = "sho-abi"
 version = "0.1.0"
 
 [[package]]
+name = "sho-guest"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+]
+
+[[package]]
 name = "shomado-dom"
 version = "0.1.0"
 dependencies = [
  "sho-abi",
+ "sho-guest",
 ]
 
 [[package]]
@@ -18,5 +26,6 @@ name = "shomado-html"
 version = "0.1.0"
 dependencies = [
  "sho-abi",
+ "sho-guest",
  "shomado-dom",
 ]

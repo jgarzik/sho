@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 sho-abi = { path = "../abi" }
+sho-guest = { path = "../guest" }
 
 # On `wasm32-unknown-unknown`, `shomado_html.wasm` has zero external Cargo
 # dependencies (only the internal `#![no_std]` `sho-abi` contract crate) and
