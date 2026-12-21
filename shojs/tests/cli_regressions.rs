@@ -5276,3 +5276,249 @@ console.log('EXT_REVIEW_ALL_OK');
     );
     assert_eq!(stdout.matches("SHO_WASI_CLI\n").count(), 16);
 }
+
+#[test]
+fn shojs_serve_wasi_http_incoming_handler_component() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDir::new("shojs_wasi_http_serve");
+    let push_leb = |out: &mut Vec<u8>, mut v: usize| loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    };
+    let push_str = |out: &mut Vec<u8>, s: &str| {
+        push_leb(out, s.len());
+        out.extend_from_slice(s.as_bytes());
+    };
+    let push_sec = |out: &mut Vec<u8>, id: u8, body: &[u8]| {
+        out.push(id);
+        push_leb(out, body.len());
+        out.extend_from_slice(body);
+    };
+
+    // Memory shim core module exporting 1-page memory.
+    let mut mem_shim = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    push_sec(&mut mem_shim, 5, &[1, 0x00, 1]);
+    let mut ms_exps = vec![1];
+    push_str(&mut ms_exps, "memory");
+    ms_exps.extend_from_slice(&[0x02, 0]);
+    push_sec(&mut mem_shim, 7, &ms_exps);
+
+    // Minimal core module implementing wasi:http/incoming-handler::handle
+    // responding 200 OK with body "hello-from-shojs-serve".
+    // Encode directly in binary (no wast dependency in shojs).
+    let mut core = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    push_sec(
+        &mut core,
+        1,
+        &[
+            5, // 5 types
+            0x60, 0, 1, 0x7f, // type 0
+            0x60, 1, 0x7f, 1, 0x7f, // type 1
+            0x60, 2, 0x7f, 0x7f, 0, // type 2
+            0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0, // type 3
+            0x60, 3, 0x7f, 0x7f, 0x7f, 0, // type 4
+        ],
+    );
+    // Import section (2): 1 memory + 7 funcs
+    let mut core_imps = vec![8];
+    push_str(&mut core_imps, "env");
+    push_str(&mut core_imps, "memory");
+    core_imps.extend_from_slice(&[0x02, 0x00, 1]);
+    for (m, n, ty) in [
+        ("t", "[constructor]fields", 0u8),
+        ("t", "[constructor]outgoing-response", 1),
+        ("t", "[method]outgoing-response.body", 2),
+        ("t", "[method]outgoing-body.write", 2),
+        ("t", "[static]outgoing-body.finish", 3),
+        ("t", "[static]response-outparam.set", 4),
+        ("s", "[method]output-stream.blocking-write-and-flush", 3),
+    ] {
+        push_str(&mut core_imps, m);
+        push_str(&mut core_imps, n);
+        core_imps.extend_from_slice(&[0x00, ty]);
+    }
+    push_sec(&mut core, 2, &core_imps);
+    push_sec(&mut core, 3, &[1, 2]);
+    let mut core_exps = vec![1];
+    push_str(&mut core_exps, "handle");
+    core_exps.extend_from_slice(&[0x00, 7]);
+    push_sec(&mut core, 7, &core_exps);
+    let mut fn_body = vec![
+        1, 3, 0x7f, // 3 i32 locals
+        0x10, 0, // call [constructor]fields
+        0x10, 1, // call [constructor]outgoing-response
+        0x22, 2, // local.tee $resp
+        0x41, 0x80, 0x02, // i32.const 256 (retptr)
+        0x10, 2, // call [method]outgoing-response.body
+        0x41, 0x84, 0x02, // i32.const 260
+        0x28, 2, 0, // i32.load -> $ob
+        0x22, 3, // local.tee $ob
+        0x41, 0x80, 0x02, // i32.const 256
+        0x10, 3, // call [method]outgoing-body.write
+        0x41, 0x84, 0x02, // i32.const 260
+        0x28, 2, 0, // i32.load -> $os
+        0x41, 0, // ptr = 0 ("hello-from-shojs-serve")
+        0x41, 22, // len = 22
+        0x41, 0x80, 0x02, // retptr = 256
+        0x10, 6, // call blocking-write-and-flush
+        0x20, 3, // local.get $ob
+        0x41, 0, // has_trailers = 0
+        0x41, 0, // trailers = 0
+        0x41, 0x80, 0x02, // retptr = 256
+        0x10, 4, // call [static]outgoing-body.finish
+        0x20, 1, // local.get $outparam
+        0x41, 0, // Ok
+        0x20, 2, // local.get $resp
+        0x10, 5,    // call [static]response-outparam.set
+        0x0b, // end
+    ];
+    let mut code_sec = vec![1];
+    push_leb(&mut code_sec, fn_body.len());
+    code_sec.append(&mut fn_body);
+    push_sec(&mut core, 10, &code_sec);
+    let msg = b"hello-from-shojs-serve";
+    let mut data_sec = vec![1, 0x00, 0x41, 0, 0x0b];
+    push_leb(&mut data_sec, msg.len());
+    data_sec.extend_from_slice(msg);
+    push_sec(&mut core, 11, &data_sec);
+
+    // Wrap into a Component Model binary exporting wasi:http/incoming-handler@0.2.0.
+    let mut comp = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+    push_sec(&mut comp, 1, &mem_shim); // core mod 0
+    push_sec(&mut comp, 1, &core); // core mod 1
+    push_sec(&mut comp, 2, &[1, 0x00, 0, 0]); // core inst 0 = mem_shim
+    let mut ma = vec![1, 0x00, 0x02, 0x01, 0];
+    push_str(&mut ma, "memory");
+    push_sec(&mut comp, 6, &ma);
+    let mut types = vec![2, 0x42, 0, 0x40, 2];
+    push_str(&mut types, "req");
+    types.push(0x79);
+    push_str(&mut types, "out");
+    types.push(0x79);
+    types.extend_from_slice(&[0x01, 0x00]);
+    push_sec(&mut comp, 7, &types);
+    let mut imps = vec![2];
+    for name in ["wasi:http/types@0.2.0", "wasi:io/streams@0.2.0"] {
+        imps.push(0x01);
+        push_str(&mut imps, name);
+        imps.extend_from_slice(&[0x05, 0]);
+    }
+    push_sec(&mut comp, 10, &imps);
+    let mut aliases = vec![7];
+    for (inst, name) in [
+        (0u8, "[constructor]fields"),
+        (0, "[constructor]outgoing-response"),
+        (0, "[method]outgoing-response.body"),
+        (0, "[method]outgoing-body.write"),
+        (0, "[static]outgoing-body.finish"),
+        (0, "[static]response-outparam.set"),
+        (1, "[method]output-stream.blocking-write-and-flush"),
+    ] {
+        aliases.extend_from_slice(&[0x01, 0x00, inst]);
+        push_str(&mut aliases, name);
+    }
+    push_sec(&mut comp, 6, &aliases);
+    let mut lowers = vec![7];
+    for i in 0u8..7 {
+        lowers.extend_from_slice(&[0x01, 0x00, i, 1, 0x03, 0]);
+    }
+    push_sec(&mut comp, 8, &lowers);
+    let mut cis = vec![3];
+    cis.extend_from_slice(&[0x01, 6]);
+    for (fidx, name) in [
+        (0u8, "[constructor]fields"),
+        (1, "[constructor]outgoing-response"),
+        (2, "[method]outgoing-response.body"),
+        (3, "[method]outgoing-body.write"),
+        (4, "[static]outgoing-body.finish"),
+        (5, "[static]response-outparam.set"),
+    ] {
+        push_str(&mut cis, name);
+        cis.extend_from_slice(&[0x00, fidx]);
+    }
+    cis.extend_from_slice(&[0x01, 1]);
+    push_str(&mut cis, "[method]output-stream.blocking-write-and-flush");
+    cis.extend_from_slice(&[0x00, 6]);
+    cis.extend_from_slice(&[0x00, 1, 3]);
+    push_str(&mut cis, "env");
+    cis.extend_from_slice(&[0x12, 0]);
+    push_str(&mut cis, "t");
+    cis.extend_from_slice(&[0x12, 1]);
+    push_str(&mut cis, "s");
+    cis.extend_from_slice(&[0x12, 2]);
+    push_sec(&mut comp, 2, &cis);
+    let mut ah = vec![1, 0x00, 0x00, 0x01, 3];
+    push_str(&mut ah, "handle");
+    push_sec(&mut comp, 6, &ah);
+    push_sec(&mut comp, 8, &[1, 0x00, 0x00, 7, 0, 1]);
+    let mut comp_insts = vec![1, 0x01, 1, 0x00];
+    push_str(&mut comp_insts, "handle");
+    comp_insts.extend_from_slice(&[0x01, 7]);
+    push_sec(&mut comp, 5, &comp_insts);
+    let mut ex = vec![1, 0x01];
+    push_str(&mut ex, "wasi:http/incoming-handler@0.2.0");
+    ex.extend_from_slice(&[0x05, 2, 0x00]);
+    push_sec(&mut comp, 11, &ex);
+
+    let comp_path = tmp.path().join("http_srv.wasm");
+    let core_path = tmp.path().join("core_only.wasm");
+    fs::write(&comp_path, &comp).unwrap();
+    fs::write(&core_path, &core).unwrap();
+
+    // 1. --serve rejects a non-component core module cleanly.
+    let bad = run_shojs(
+        &["--serve", "127.0.0.1:0", core_path.to_str().unwrap()],
+        None,
+    );
+    assert!(
+        !bad.status.success(),
+        "expected --serve to reject core module"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("Component Model"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // 2. --serve 127.0.0.1:0 launches and answers HTTP/1.1 requests.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shojs"))
+        .args(["--serve", "127.0.0.1:0", comp_path.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shojs --serve");
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).expect("read listening line");
+    let port: u16 = line
+        .trim()
+        .strip_prefix("listening on http://127.0.0.1:")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected --serve stderr line: {line:?}"));
+
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).expect("connect to shojs --serve");
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    conn.write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {resp:?}");
+    assert!(
+        resp.ends_with("\r\n\r\nhello-from-shojs-serve"),
+        "resp: {resp:?}"
+    );
+}

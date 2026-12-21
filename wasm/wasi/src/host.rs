@@ -230,6 +230,49 @@ pub fn ipc_send(handle: u32, data: &[u8]) -> i32 {
     .status
 }
 
+/// Synchronous inline `OP_IPC_CALL` against a host [`ServiceHandler`] capability.
+pub fn ipc_call(handle: u32, req: &[u8]) -> Result<Vec<u8>, i32> {
+    let mut reply = vec![0u8; 64 * 1024];
+    let mut desc = [0u8; 16];
+    desc[0..4].copy_from_slice(&(req.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(req.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(reply.as_mut_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(reply.len() as u32).to_le_bytes());
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_IPC_CALL,
+        flags: 0,
+        handle,
+        ptr: desc.as_ptr() as u32,
+        len: 16,
+        ..GuestSqe::default()
+    });
+    if cqe.status == RING_EBUFFER_TOO_SMALL {
+        let needed = cqe.aux as usize;
+        if needed == 0 || needed > 16 * 1024 * 1024 {
+            return Err(RING_ELIMIT);
+        }
+        reply.resize(needed, 0);
+        let drain = ring_submit_one(GuestSqe {
+            opcode: OP_IPC_CALL,
+            flags: IPC_CALL_DRAIN_REPLY,
+            handle,
+            ptr: reply.as_mut_ptr() as u32,
+            len: reply.len() as u32,
+            ..GuestSqe::default()
+        });
+        if drain.status < 0 {
+            return Err(drain.status);
+        }
+        reply.truncate(drain.status as usize);
+        return Ok(reply);
+    }
+    if cqe.status < 0 {
+        return Err(cqe.status);
+    }
+    reply.truncate(cqe.status as usize);
+    Ok(reply)
+}
+
 pub fn clock_read_u64(flag: u16) -> Result<u64, GuestCqe> {
     let mut out = [0u8; 8];
     let cqe = ring_submit_one(GuestSqe {

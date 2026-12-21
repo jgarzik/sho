@@ -61,6 +61,107 @@ pub enum UdpState {
     Closed,
 }
 
+/// HTTP method representation (`wasi:http/types::method`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Connect,
+    Options,
+    Trace,
+    Patch,
+    Other(String),
+}
+
+impl HttpMethod {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Connect => "CONNECT",
+            Self::Options => "OPTIONS",
+            Self::Trace => "TRACE",
+            Self::Patch => "PATCH",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+
+    pub fn from_token(s: &str) -> Self {
+        match s {
+            "GET" => Self::Get,
+            "HEAD" => Self::Head,
+            "POST" => Self::Post,
+            "PUT" => Self::Put,
+            "DELETE" => Self::Delete,
+            "CONNECT" => Self::Connect,
+            "OPTIONS" => Self::Options,
+            "TRACE" => Self::Trace,
+            "PATCH" => Self::Patch,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    pub fn disc(&self) -> u8 {
+        match self {
+            Self::Get => 0,
+            Self::Head => 1,
+            Self::Post => 2,
+            Self::Put => 3,
+            Self::Delete => 4,
+            Self::Connect => 5,
+            Self::Options => 6,
+            Self::Trace => 7,
+            Self::Patch => 8,
+            Self::Other(_) => 9,
+        }
+    }
+}
+
+/// HTTP scheme representation (`wasi:http/types::scheme`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpScheme {
+    Http,
+    Https,
+    Other(String),
+}
+
+impl HttpScheme {
+    pub fn disc(&self) -> u8 {
+        match self {
+            Self::Http => 0,
+            Self::Https => 1,
+            Self::Other(_) => 2,
+        }
+    }
+}
+
+/// Captured outgoing HTTP request parameters pending execution on `future.get()`.
+#[derive(Clone, Debug)]
+pub struct PendingHttpRequest {
+    pub method: HttpMethod,
+    pub scheme: Option<HttpScheme>,
+    pub authority: Option<String>,
+    pub path_with_query: Option<String>,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body_buf_id: u32,
+    pub connect_timeout_ns: Option<u64>,
+    pub first_byte_timeout_ns: Option<u64>,
+}
+
+/// Completed outgoing HTTP response captured by `response-outparam.set`.
+#[derive(Clone, Debug)]
+pub struct CompletedServerResponse {
+    pub status: u16,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body_buf_id: u32,
+}
+
 /// Runtime representation of a resource owned in a component's handle table.
 #[derive(Clone, Debug)]
 pub enum HostResource {
@@ -123,6 +224,71 @@ pub enum HostResource {
         pos: usize,
         err: Option<u8>,
     },
+    /// `wasi:http/types@0.2.x` header/trailer map.
+    HttpFields {
+        entries: Vec<(String, Vec<u8>)>,
+        immutable: bool,
+    },
+    /// `wasi:http/types@0.2.x` request timeouts.
+    HttpRequestOptions {
+        connect_timeout: Option<u64>,
+        first_byte_timeout: Option<u64>,
+        between_bytes_timeout: Option<u64>,
+    },
+    /// `wasi:http/types@0.2.x` incoming HTTP request (server-side).
+    HttpIncomingRequest {
+        method: HttpMethod,
+        scheme: Option<HttpScheme>,
+        authority: Option<String>,
+        path_with_query: Option<String>,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Option<Vec<u8>>,
+        trailers: Option<Vec<(String, Vec<u8>)>>,
+    },
+    /// `wasi:http/types@0.2.x` outgoing HTTP request (client-side).
+    HttpOutgoingRequest {
+        method: HttpMethod,
+        scheme: Option<HttpScheme>,
+        authority: Option<String>,
+        path_with_query: Option<String>,
+        headers: Vec<(String, Vec<u8>)>,
+        body_buf_id: u32,
+        body_taken: bool,
+    },
+    /// `wasi:http/types@0.2.x` incoming HTTP response (client-side).
+    HttpIncomingResponse {
+        status: u16,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Option<Vec<u8>>,
+        trailers: Option<Vec<(String, Vec<u8>)>>,
+    },
+    /// `wasi:http/types@0.2.x` outgoing HTTP response (server-side).
+    HttpOutgoingResponse {
+        status: u16,
+        headers: Vec<(String, Vec<u8>)>,
+        body_buf_id: u32,
+        body_taken: bool,
+    },
+    /// `wasi:http/types@0.2.x` incoming body resource.
+    HttpIncomingBody {
+        data: Option<Vec<u8>>,
+        trailers: Option<Vec<(String, Vec<u8>)>>,
+    },
+    /// `wasi:http/types@0.2.x` outgoing body resource.
+    HttpOutgoingBody { buf_id: u32, stream_taken: bool },
+    /// `wasi:http/types@0.2.x` future trailers.
+    HttpFutureTrailers {
+        trailers: Option<Vec<(String, Vec<u8>)>>,
+        taken: bool,
+    },
+    /// `wasi:http/types@0.2.x` future incoming response (executes lazily on `get()`).
+    HttpFutureIncomingResponse {
+        pending: Option<PendingHttpRequest>,
+        result: Option<Result<u32, u8>>,
+        taken: bool,
+    },
+    /// `wasi:http/types@0.2.x` server response outparam.
+    HttpResponseOutparam { slot_id: u32 },
 }
 
 impl HostResource {
@@ -175,6 +341,50 @@ impl HostResource {
                 | (
                     HostResourceKind::ResolveAddressStream,
                     HostResource::ResolveAddressStream { .. }
+                )
+                | (
+                    HostResourceKind::HttpFields,
+                    HostResource::HttpFields { .. }
+                )
+                | (
+                    HostResourceKind::HttpRequestOptions,
+                    HostResource::HttpRequestOptions { .. }
+                )
+                | (
+                    HostResourceKind::HttpIncomingRequest,
+                    HostResource::HttpIncomingRequest { .. }
+                )
+                | (
+                    HostResourceKind::HttpOutgoingRequest,
+                    HostResource::HttpOutgoingRequest { .. }
+                )
+                | (
+                    HostResourceKind::HttpIncomingResponse,
+                    HostResource::HttpIncomingResponse { .. }
+                )
+                | (
+                    HostResourceKind::HttpOutgoingResponse,
+                    HostResource::HttpOutgoingResponse { .. }
+                )
+                | (
+                    HostResourceKind::HttpIncomingBody,
+                    HostResource::HttpIncomingBody { .. }
+                )
+                | (
+                    HostResourceKind::HttpOutgoingBody,
+                    HostResource::HttpOutgoingBody { .. }
+                )
+                | (
+                    HostResourceKind::HttpFutureTrailers,
+                    HostResource::HttpFutureTrailers { .. }
+                )
+                | (
+                    HostResourceKind::HttpFutureIncomingResponse,
+                    HostResource::HttpFutureIncomingResponse { .. }
+                )
+                | (
+                    HostResourceKind::HttpResponseOutparam,
+                    HostResource::HttpResponseOutparam { .. }
                 )
         )
     }

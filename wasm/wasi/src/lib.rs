@@ -7,6 +7,7 @@ pub mod component;
 pub mod core_scan;
 pub mod fs;
 pub mod host;
+pub mod http;
 pub mod plan;
 pub mod preview1;
 pub mod resources;
@@ -17,6 +18,7 @@ pub mod wasi_core;
 /// Boot payload mode constants sent over `in_handle` to `wasi_run`.
 pub const BOOT_MODE_PREVIEW1: u8 = 0;
 pub const BOOT_MODE_COMPONENT_PLAN: u8 = 1;
+pub const BOOT_MODE_COMPONENT_SERVE: u8 = 2;
 
 /// Guest ABI entry points and dynamic import trampolines (`wasm32` only).
 #[cfg(target_arch = "wasm32")]
@@ -37,7 +39,7 @@ mod abi {
         PreopenSpec, Preview1Fn, WasiPreview1Ctx, build_preview1_instantiate_req, read_boot_bytes,
         read_boot_str, read_boot_u32,
     };
-    use crate::{BOOT_MODE_COMPONENT_PLAN, BOOT_MODE_PREVIEW1};
+    use crate::{BOOT_MODE_COMPONENT_PLAN, BOOT_MODE_COMPONENT_SERVE, BOOT_MODE_PREVIEW1};
 
     enum ActiveRuntime {
         None,
@@ -293,17 +295,18 @@ mod abi {
         }
     }
 
-    fn run_component_plan(
-        export_name: &str,
+    fn instantiate_component_plan(
         preopens: Vec<PreopenSpec>,
+        svc_handle: u32,
         plan_bytes: &[u8],
-    ) -> Result<i32, String> {
+    ) -> Result<Option<i32>, String> {
         let plan = decode_plan(plan_bytes)?;
         // Install the runtime in `ACTIVE` BEFORE instantiating core modules so
         // any Core `start` or Component `start` function finds an active,
         // unborrowed runtime.
         ACTIVE.with(|c| {
-            *c.borrow_mut() = ActiveRuntime::Component(ComponentRuntime::new(plan, preopens))
+            *c.borrow_mut() =
+                ActiveRuntime::Component(ComponentRuntime::new(plan, preopens, svc_handle))
         });
 
         loop {
@@ -315,7 +318,7 @@ mod abi {
                 }
             });
             match step {
-                Ok(PlanStep::Finished) => break,
+                Ok(PlanStep::Finished) => return Ok(None),
                 Ok(PlanStep::InstantiateCore(prep)) => {
                     let raw_exports = match wasm_ctl_instantiate(prep.mod_id, &prep.req) {
                         Ok(exps) => exps,
@@ -332,7 +335,7 @@ mod abi {
                                 out
                             });
                             if let Some(code) = exit_code {
-                                return Ok(code);
+                                return Ok(Some(code));
                             }
                             if let Some(err) = trap_err {
                                 return Err(err);
@@ -369,7 +372,7 @@ mod abi {
                                 out
                             });
                             if let Some(code) = exit_code {
-                                return Ok(code);
+                                return Ok(Some(code));
                             }
                             return Err(trap_err.unwrap_or(err));
                         }
@@ -385,6 +388,17 @@ mod abi {
                     return Err(e);
                 }
             }
+        }
+    }
+
+    fn run_component_plan(
+        export_name: &str,
+        preopens: Vec<PreopenSpec>,
+        svc_handle: u32,
+        plan_bytes: &[u8],
+    ) -> Result<i32, String> {
+        if let Some(early_exit) = instantiate_component_plan(preopens, svc_handle, plan_bytes)? {
+            return Ok(early_exit);
         }
 
         let (run_slot, post_return_slot, returns_result) = ACTIVE.with(|c| {
@@ -436,6 +450,116 @@ mod abi {
                 cqe.status, cqe.aux
             )),
         }
+    }
+
+    fn serve_component_http(
+        bind_addr: &str,
+        preopens: Vec<PreopenSpec>,
+        svc_handle: u32,
+        reuse_port: bool,
+        max_requests: u32,
+        out_handle: u32,
+        plan_bytes: &[u8],
+    ) -> Result<i32, String> {
+        if let Some(early_exit) = instantiate_component_plan(preopens, svc_handle, plan_bytes)? {
+            return Ok(early_exit);
+        }
+        let (handle_slot, post_return_slot) = ACTIVE.with(|c| {
+            let g = c.borrow();
+            match &*g {
+                ActiveRuntime::Component(rt) => rt.resolve_http_incoming_handler(),
+                _ => Err("component runtime unavailable".to_owned()),
+            }
+        })?;
+        let (listener_cap, bound_port) = crate::http::bind_http_listener(bind_addr, reuse_port)?;
+        // Notify host that listener is bound & ready with status=2 + bound_port.
+        if out_handle != 0 {
+            let mut ready = [0u8; 5];
+            ready[0] = 2;
+            ready[1..3].copy_from_slice(&bound_port.to_le_bytes());
+            let _ = ipc_send(out_handle, &ready);
+        }
+
+        let mut handled = 0u32;
+        loop {
+            if max_requests != 0 && handled >= max_requests {
+                break;
+            }
+            let Ok((client_cap, parsed_req)) = crate::http::accept_http_client(listener_cap) else {
+                if max_requests != 0 {
+                    handled += 1;
+                }
+                continue;
+            };
+            let (req_h, outparam_h, slot_id) = ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                let ActiveRuntime::Component(rt) = &mut *g else {
+                    return Err("component runtime unavailable".to_owned());
+                };
+                let req_h =
+                    rt.resources
+                        .insert(crate::resources::HostResource::HttpIncomingRequest {
+                            method: parsed_req.method,
+                            scheme: Some(crate::resources::HttpScheme::Http),
+                            authority: parsed_req.authority,
+                            path_with_query: Some(parsed_req.path_with_query),
+                            headers: parsed_req.headers,
+                            body: Some(parsed_req.body),
+                            trailers: parsed_req.trailers,
+                        })?;
+                let slot_id = rt.alloc_http_response_slot();
+                let outparam_h = rt
+                    .resources
+                    .insert(crate::resources::HostResource::HttpResponseOutparam { slot_id })?;
+                Ok((req_h, outparam_h, slot_id))
+            })?;
+
+            let call_res = module_call(
+                handle_slot,
+                &[CoreVal::I32(req_h as i32), CoreVal::I32(outparam_h as i32)],
+            );
+            if let Some(pr) = post_return_slot
+                && let Ok(ref vals) = call_res
+            {
+                let _ = module_call(pr, vals);
+            }
+
+            let wire_resp = ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                let ActiveRuntime::Component(rt) = &mut *g else {
+                    return crate::http::serialize_http1_response(500, &[], b"runtime error");
+                };
+                // Clean up unconsumed request/outparam handles if handler didn't drop them.
+                let _ = rt.resources.drop_handle(req_h);
+                let _ = rt.resources.drop_handle(outparam_h);
+                let resp = match rt.pending_http_responses.remove(&slot_id) {
+                    Some(Ok(done)) => {
+                        let body = rt
+                            .stream_buffers
+                            .remove(&done.body_buf_id)
+                            .unwrap_or_default();
+                        crate::http::serialize_http1_response(done.status, &done.headers, &body)
+                    }
+                    _ => crate::http::serialize_http1_response(
+                        500,
+                        &[],
+                        b"incoming-handler did not set response",
+                    ),
+                };
+                rt.stream_buffers.clear();
+                resp
+            });
+            crate::http::write_and_close_http_client(client_cap, &wire_resp);
+            handled = handled.saturating_add(1);
+        }
+
+        let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
+            opcode: crate::host::OP_IO_CLOSE,
+            handle: listener_cap,
+            ..crate::host::GuestSqe::default()
+        });
+        ACTIVE.with(|c| *c.borrow_mut() = ActiveRuntime::None);
+        Ok(0)
     }
 
     fn ensure_indirect_table() {
@@ -501,10 +625,27 @@ mod abi {
             send_reply(out_h, 1, 1, "malformed WASI payload bytes");
             return 1;
         };
+        let svc_handle = read_boot_u32(&boot, &mut pos).unwrap_or(0);
+        let serve_reuse_port = boot.get(pos).copied().unwrap_or(0) != 0;
+        if pos < boot.len() {
+            pos += 1;
+        }
+        let serve_max_requests = read_boot_u32(&boot, &mut pos).unwrap_or(0);
 
         let result = match mode {
             BOOT_MODE_PREVIEW1 => run_preview1(&export_name, &preopens, payload),
-            BOOT_MODE_COMPONENT_PLAN => run_component_plan(&export_name, preopens, payload),
+            BOOT_MODE_COMPONENT_PLAN => {
+                run_component_plan(&export_name, preopens, svc_handle, payload)
+            }
+            BOOT_MODE_COMPONENT_SERVE => serve_component_http(
+                &export_name,
+                preopens,
+                svc_handle,
+                serve_reuse_port,
+                serve_max_requests,
+                out_h,
+                payload,
+            ),
             other => Err(format!("unknown WASI boot mode {other}")),
         };
         match result {
@@ -705,6 +846,53 @@ mod tests {
         let ip = wire_to_wasi_ip(&v4_wire).expect("v4 ip");
         assert_eq!(ip[0], 0);
         assert_eq!(&ip[2..6], &[127, 0, 0, 1]);
+    }
+
+    #[test]
+    fn wasi_http_parser_serializer_and_header_validation() {
+        use crate::http::{
+            is_valid_header_name, is_valid_header_value, parse_authority, parse_http1_request,
+            parse_http1_response, serialize_http1_response,
+        };
+
+        assert!(is_valid_header_name("x-custom-header"));
+        assert!(!is_valid_header_name("bad header"));
+        assert!(is_valid_header_value(b"ok-value"));
+        assert!(!is_valid_header_value(b"bad\r\nInjected: 1"));
+
+        assert_eq!(
+            parse_authority("example.com:8443", 443).unwrap(),
+            ("example.com".to_owned(), 8443)
+        );
+        assert_eq!(
+            parse_authority("[::1]:8080", 80).unwrap(),
+            ("::1".to_owned(), 8080)
+        );
+
+        // Chunked response with trailers
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: yes\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trail: end\r\n\r\n";
+        let (status, hdrs, body, trailers) = parse_http1_response(raw).expect("parse chunked");
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello world");
+        assert!(hdrs.iter().any(|(k, v)| k == "x-test" && v == b"yes"));
+        let tr = trailers.expect("trailers");
+        assert_eq!(tr, vec![("x-trail".to_owned(), b"end".to_vec())]);
+
+        // Request parse + response serialize round-trip
+        let req = parse_http1_request(
+            b"POST /api?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 4\r\n\r\nping",
+        )
+        .expect("parse request");
+        assert_eq!(req.method.as_str(), "POST");
+        assert_eq!(req.path_with_query, "/api?x=1");
+        assert_eq!(req.authority.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(req.body, b"ping");
+
+        let wire = serialize_http1_response(201, &[("x-ok".to_owned(), b"1".to_vec())], b"done");
+        let (s2, h2, b2, _) = parse_http1_response(&wire).expect("roundtrip response");
+        assert_eq!(s2, 201);
+        assert_eq!(b2, b"done");
+        assert!(h2.iter().any(|(k, v)| k == "x-ok" && v == b"1"));
     }
 
     #[test]

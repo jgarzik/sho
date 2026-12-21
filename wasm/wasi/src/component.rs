@@ -335,6 +335,27 @@ pub enum DispatchStep {
         retptr: u32,
         datagrams: Vec<(Vec<u8>, [u8; 32])>,
     },
+    WriteBytesListRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        items: Vec<Vec<u8>>,
+    },
+    WriteHeaderEntriesRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        entries: Vec<(String, Vec<u8>)>,
+    },
+    WriteVariantStringRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        encoding: StringEncoding,
+        prefix: Vec<u8>,
+        text: String,
+    },
 }
 
 pub struct ComponentRuntime {
@@ -346,13 +367,18 @@ pub struct ComponentRuntime {
     next_resource_type_id: u32,
     pub preopens: Vec<PreopenSpec>,
     pub stdio_caps: [u32; 3],
+    pub svc_handle: u32,
     pub stream_buffers: BTreeMap<u32, Vec<u8>>,
+    next_stream_buf_id: u32,
+    pub pending_http_responses:
+        BTreeMap<u32, Result<crate::resources::CompletedServerResponse, u8>>,
+    next_http_slot_id: u32,
     pub exit_code: Option<i32>,
     pub trap_error: Option<String>,
 }
 
 impl ComponentRuntime {
-    pub fn new(plan: DecodedPlan, preopens: Vec<PreopenSpec>) -> Self {
+    pub fn new(plan: DecodedPlan, preopens: Vec<PreopenSpec>, svc_handle: u32) -> Self {
         let root = ComponentScope::new(None, plan.root, BTreeMap::new());
         Self {
             scopes: vec![root],
@@ -366,10 +392,47 @@ impl ComponentRuntime {
             next_resource_type_id: 1,
             preopens,
             stdio_caps: proc_stdio_handles(),
+            svc_handle,
             stream_buffers: BTreeMap::new(),
+            next_stream_buf_id: 1,
+            pending_http_responses: BTreeMap::new(),
+            next_http_slot_id: 1,
             exit_code: None,
             trap_error: None,
         }
+    }
+
+    pub fn alloc_stream_buffer(&mut self) -> u32 {
+        let id = self.next_stream_buf_id.max(1);
+        self.next_stream_buf_id = id.wrapping_add(1).max(1);
+        self.stream_buffers.insert(id, Vec::new());
+        id
+    }
+
+    pub fn alloc_http_response_slot(&mut self) -> u32 {
+        let id = self.next_http_slot_id.max(1);
+        self.next_http_slot_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Resolves `wasi:http/incoming-handler#handle` core function slot for `--serve`.
+    pub fn resolve_http_incoming_handler(&self) -> Result<(u32, Option<u32>), String> {
+        let root = &self.scopes[0];
+        for (name, &(sort, idx)) in &root.comp_exports {
+            if sort == PlanSort::Instance
+                && strip_interface_version(name) == "wasi:http/incoming-handler"
+                && let Some(CompInstanceVal::Exports {
+                    owner_scope,
+                    entries,
+                }) = root.comp_instances.get(idx as usize)
+                && let Some(&(PlanSort::Func, fidx)) = entries.get("handle")
+                && let Some(CompFunc::Lifted(lifted)) =
+                    self.scopes[*owner_scope].comp_funcs.get(fidx as usize)
+            {
+                return Ok((lifted.core_func_slot, lifted.post_return_slot));
+            }
+        }
+        Err("component does not export `wasi:http/incoming-handler`".to_owned())
     }
 
     /// Drives the iterative component instantiation stack until either a core
@@ -1373,6 +1436,16 @@ impl ComponentRuntime {
                         encoding,
                         args,
                     )
+                } else if clean_iface.starts_with("wasi:http/") {
+                    crate::http::dispatch_wasi_http(
+                        self,
+                        clean_iface,
+                        &name,
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        args,
+                    )
                 } else {
                     dispatch_wasi_core(
                         self,
@@ -1680,6 +1753,74 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
             ret[4..8].copy_from_slice(&list_ptr.to_le_bytes());
             ret[8..12].copy_from_slice(&(datagrams.len() as u32).to_le_bytes());
             if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteBytesListRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            items,
+        } => {
+            let mut pairs = Vec::with_capacity(items.len() * 8);
+            for b in &items {
+                let (p, l) = write_cabi_bytes(mem_id, realloc, b)?;
+                pairs.extend_from_slice(&p.to_le_bytes());
+                pairs.extend_from_slice(&l.to_le_bytes());
+            }
+            let list_ptr = cabi_alloc(realloc, 4, pairs.len() as u32)?;
+            if !pairs.is_empty() && !guest_mem_write(mem_id, list_ptr, &pairs) {
+                return Err("guest memory write fault in bytes list".to_owned());
+            }
+            let mut ret = [0u8; 8];
+            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
+            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteHeaderEntriesRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            entries,
+        } => {
+            let mut tuples = Vec::with_capacity(entries.len() * 16);
+            for (k, v) in &entries {
+                let (kp, kl) = write_cabi_string(mem_id, realloc, encoding, k)?;
+                let (vp, vl) = write_cabi_bytes(mem_id, realloc, v)?;
+                tuples.extend_from_slice(&kp.to_le_bytes());
+                tuples.extend_from_slice(&kl.to_le_bytes());
+                tuples.extend_from_slice(&vp.to_le_bytes());
+                tuples.extend_from_slice(&vl.to_le_bytes());
+            }
+            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
+            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
+                return Err("guest memory write fault in header entries".to_owned());
+            }
+            let mut ret = [0u8; 8];
+            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
+            ret[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteVariantStringRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            encoding,
+            mut prefix,
+            text,
+        } => {
+            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
+            prefix.extend_from_slice(&p.to_le_bytes());
+            prefix.extend_from_slice(&l.to_le_bytes());
+            if !guest_mem_write(mem_id, retptr, &prefix) {
                 return Err("guest memory write fault at retptr".to_owned());
             }
             Ok(Vec::new())

@@ -14,7 +14,9 @@ use clap::Parser;
 
 use crate::cli::{BuiltinRegistry, Cli, CliError, InputType, build_node_argv};
 use crate::code_cache::DiskCodeCache;
-use crate::runner::{RunOptions, run_bytes, run_js_module, run_js_script, run_repl};
+use crate::runner::{
+    RunOptions, run_bytes, run_js_module, run_js_script, run_repl, serve_wasi_http,
+};
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 
 fn main() -> ExitCode {
@@ -34,6 +36,47 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     let code_cache =
         DiskCodeCache::from_cli(cli.no_code_cache, &policy, cli.code_cache_dir.as_deref());
     let fuel = cli.fuel.unwrap_or(u64::MAX);
+
+    // 0. `--serve <ADDR>` mode for `wasi:http/incoming-handler` components.
+    if let Some(bind_addr) = cli.serve.as_deref() {
+        if cli.eval.is_some() || cli.print.is_some() {
+            return Err(CliError::Config(
+                "--serve cannot be combined with --eval/--print".to_owned(),
+            ));
+        }
+        let Some(entry) = cli.entry() else {
+            return Err(CliError::Config(
+                "--serve requires a Component Model .wasm entry path".to_owned(),
+            ));
+        };
+        let path = Path::new(entry);
+        let bytes =
+            fs::read(path).map_err(|e| CliError::Io(format!("failed to read `{entry}`: {e}")))?;
+        if !shoken::component::is_component_binary(&bytes) {
+            return Err(CliError::Config(format!(
+                "`{entry}` is not a WebAssembly Component Model binary"
+            )));
+        }
+        let comp = shoken::component::decode_component(&bytes)
+            .map_err(|e| CliError::Runtime(format!("invalid WebAssembly component: {e}")))?;
+        let plan = comp
+            .encode_plan()
+            .map_err(|e| CliError::Runtime(format!("unsupported WebAssembly component: {e}")))?;
+        let wasi_mod = builtins.resolve("wasi")?;
+        let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
+        let opts = RunOptions {
+            fuel,
+            workers: cli.workers,
+            policy: &policy,
+            argv: build_node_argv(&abs_entry.to_string_lossy(), cli.script_args()),
+            conditions: &cli.conditions,
+            preloads: &cli.require,
+            code_cache,
+            no_osr: cli.no_osr,
+            wasi_dirs: &cli.dir,
+        };
+        return serve_wasi_http(wasi_mod, bind_addr, &plan, opts);
+    }
 
     // 1. `-e` / `--eval` or `-p` / `--print` inline JavaScript evaluation.
     if let Some(code) = cli.eval.as_deref().or(cli.print.as_deref()) {

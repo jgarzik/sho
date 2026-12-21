@@ -251,6 +251,10 @@ pub(crate) struct Cli {
     )]
     pub(crate) dir: Vec<WasiDirMap>,
 
+    /// Serve a `wasi:http/incoming-handler` WebAssembly component on `IP:PORT`
+    #[arg(long = "serve", value_name = "ADDR")]
+    pub(crate) serve: Option<String>,
+
     /// Disable autoloading all compiled-in modules (currently: js, regexp, unicode, wasi)
     #[arg(long = "no-builtins")]
     pub(crate) no_builtins: bool,
