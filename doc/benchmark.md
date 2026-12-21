@@ -190,6 +190,17 @@ Measured with `--no-code-cache` (A/B `--no-osr` vs default OSR + async Tier-2,
 In-process warm-up stall on `nbody_warm_stall` drops from `7–10 ms` (sync
 foreground compile) to `0.00 ms` with `WASM_CTL_OPTIMIZE_MODULE_ASYNC`.
 
+### WASI 0.2 HTTP serving and WIT parsing
+
+Measured with release `shojs` and `shomado_wasi.wasm` (`447 KiB`, zero
+external `wasm32` dependencies, `opt-level = "s"`, LTO, stripped) on the same
+x86-64-v3 Linux host:
+
+| Workload | Result | Notes |
+| :--- | ---: | :--- |
+| `shojs --serve 127.0.0.1:0` (`wasi:http/incoming-handler`, 500 fresh TCP reqs) | 33.2 µs/req (`30,085 req/s`) | Single worker, persistent component instance |
+| `shojs --wit` cold CLI (50 runs, WASI 0.2 WIT package) | 0.79 ms/run | Process spawn + lex/parse/resolve + exit |
+
 ### Layer-A raw WASM
 
 | Kernel | `sho` ms | V8 ms | `v8 / sho` | Dyn x64 |

@@ -44,12 +44,15 @@ rustup target add wasm32-unknown-unknown
 cargo build --workspace --release --locked
 ```
 
-Run JavaScript, ES modules, raw `.wasm` binaries, or an interactive REPL:
+Run JavaScript, ES modules, WASI 0.1/0.2 components, raw `.wasm` binaries,
+WIT checks, or an interactive REPL:
 
 ```bash
 target/release/shojs -p 'const sq = x => x * x; sq(7)'
 target/release/shojs app.mjs
 target/release/shojs --deny-all --allow-read=. app.js
+target/release/shojs --serve 127.0.0.1:8080 --workers 4 handler.wasm
+target/release/shojs --wit wit/ --wit-world proxy handler.wasm
 target/release/shojs --no-builtins module.wasm
 ```
 
