@@ -89,6 +89,13 @@ struct WasiRunCfg<'a> {
 }
 
 fn run_wasi_domain(cfg: WasiRunCfg<'_>) -> (Result<i32, String>, String) {
+    run_wasi_domain_with_net(cfg, None)
+}
+
+fn run_wasi_domain_with_net(
+    cfg: WasiRunCfg<'_>,
+    net_policy: Option<shoken::NetPolicy>,
+) -> (Result<i32, String>, String) {
     let wasi_mod = build_and_load_wasi_module();
     let kernel = Kernel::new(2);
     let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
@@ -98,6 +105,9 @@ fn run_wasi_domain(cfg: WasiRunCfg<'_>) -> (Result<i32, String>, String) {
     let mut caps = CapTable::new();
     caps.set_allow_code_load(true);
     caps.set_allow_random(cfg.allow_random);
+    if let Some(policy) = net_policy {
+        caps.set_net_policy(policy);
+    }
     caps.set_argv(cfg.argv);
     caps.set_env(cfg.env);
     if let Some(c) = cfg.cwd {
@@ -1970,4 +1980,382 @@ fn component_model_wasi_filesystem_preopens_io_and_sandbox() {
     let _ = fs::remove_dir_all(&base);
     assert_eq!(res, Ok(0), "wasi:filesystem component failed: {res:?}");
     assert!(!sub_exists);
+}
+
+#[test]
+fn component_model_wasi_sockets_tcp_udp_dns_and_policy_denial() {
+    use std::io::Write as _;
+    use std::net::{TcpListener, UdpSocket};
+    use std::thread;
+
+    // 1. Host TCP echo server on loopback.
+    let tcp_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = tcp_srv.local_addr().unwrap().port();
+    let tcp_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = tcp_srv.accept() {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = stream.read(&mut buf) {
+                let _ = stream.write_all(&buf[..n]);
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    // 2. Host UDP echo server on loopback.
+    let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_srv
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let udp_port = udp_srv.local_addr().unwrap().port();
+    let udp_thread = thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        if let Ok((n, peer)) = udp_srv.recv_from(&mut buf) {
+            let _ = udp_srv.send_to(&buf[..n], peer);
+        }
+    });
+
+    let mem_shim = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x4000))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local $align i32)
+            (local.set $align (local.get 2))
+            (if (i32.le_u (local.get $align) (i32.const 1)) (then (local.set $align (i32.const 1))))
+            (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p)
+          )
+        )"#,
+    );
+
+    let main_wat = format!(
+        r#"(module
+          (import "mem" "memory" (memory 1))
+          (import "inet" "instance-network" (func $inst_net (result i32)))
+          (import "dns" "resolve-addresses" (func $dns_resolve (param i32 i32 i32 i32)))
+          (import "dns" "resolve-next-address" (func $dns_next (param i32 i32)))
+          (import "tcpc" "create-tcp-socket" (func $tcp_new (param i32 i32)))
+          (import "tcp" "start-connect" (func $tcp_sconn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+          (import "tcp" "finish-connect" (func $tcp_fconn (param i32 i32)))
+          (import "tcp" "set-hop-limit" (func $tcp_set_ttl (param i32 i32 i32)))
+          (import "tcp" "hop-limit" (func $tcp_get_ttl (param i32 i32)))
+          (import "tcp" "remote-address" (func $tcp_peer (param i32 i32)))
+          (import "tcp" "drop-tcp" (func $tcp_drop (param i32)))
+          (import "udpc" "create-udp-socket" (func $udp_new (param i32 i32)))
+          (import "udp" "start-bind" (func $udp_sbind (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+          (import "udp" "finish-bind" (func $udp_fbind (param i32 i32)))
+          (import "udp" "stream" (func $udp_stream (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+          (import "udp" "send" (func $udp_send (param i32 i32 i32 i32)))
+          (import "udp" "receive" (func $udp_recv (param i32 i64 i32)))
+          (import "udp" "sub-in" (func $udp_sub_in (param i32) (result i32)))
+          (import "poll" "block" (func $poll_block (param i32)))
+          (import "streams" "write" (func $s_write (param i32 i32 i32 i32)))
+          (import "streams" "blocking-read" (func $s_bread (param i32 i64 i32)))
+          (import "exit" "exit-with-code" (func $exit_code (param i32)))
+
+          (data (i32.const 0x0100) "localhost")
+          (data (i32.const 0x0120) "tcp-ping")
+          (data (i32.const 0x0130) "udp-pong")
+
+          (func $fail (param $c i32) (result i32)
+            (call $exit_code (local.get $c))
+            (local.get $c)
+          )
+
+          (func (export "run") (result i32)
+            (local $net i32)
+            (local $dns_s i32)
+            (local $ts i32)
+            (local $tin i32)
+            (local $tout i32)
+            (local $us i32)
+            (local $uin i32)
+            (local $uout i32)
+            (local $p i32)
+
+            (local.set $net (call $inst_net))
+
+            ;; 1. DNS resolve "localhost"
+            (call $dns_resolve (local.get $net) (i32.const 0x0100) (i32.const 9) (i32.const 0x0200))
+            (if (i32.ne (i32.load8_u (i32.const 0x0200)) (i32.const 0)) (then (return (call $fail (i32.const 1)))))
+            (local.set $dns_s (i32.load (i32.const 0x0204)))
+            (call $dns_next (local.get $dns_s) (i32.const 0x0210))
+            (if (i32.ne (i32.load8_u (i32.const 0x0210)) (i32.const 0)) (then (return (call $fail (i32.const 2)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0212)) (i32.const 1)) (then (return (call $fail (i32.const 3)))))
+
+            ;; 2. Create IPv4 TCP socket, set/get hop-limit=48, connect to 127.0.0.1:tcp_port
+            (call $tcp_new (i32.const 0) (i32.const 0x0200))
+            (if (i32.ne (i32.load8_u (i32.const 0x0200)) (i32.const 0)) (then (return (call $fail (i32.const 4)))))
+            (local.set $ts (i32.load (i32.const 0x0204)))
+
+            (call $tcp_set_ttl (local.get $ts) (i32.const 48) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 5)))))
+            (call $tcp_get_ttl (local.get $ts) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 6)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0221)) (i32.const 48)) (then (return (call $fail (i32.const 7)))))
+
+            (call $tcp_sconn
+              (local.get $ts) (local.get $net)
+              (i32.const 0) (i32.const {tcp_port})
+              (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
+              (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+              (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 8)))))
+            (call $tcp_fconn (local.get $ts) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 0)) (then (return (call $fail (i32.const 9)))))
+            (local.set $tin (i32.load (i32.const 0x0234)))
+            (local.set $tout (i32.load (i32.const 0x0238)))
+
+            ;; Verify remote-address port == tcp_port
+            (call $tcp_peer (local.get $ts) (i32.const 0x0240))
+            (if (i32.ne (i32.load8_u (i32.const 0x0240)) (i32.const 0)) (then (return (call $fail (i32.const 10)))))
+            (if (i32.ne (i32.load16_u (i32.const 0x0248)) (i32.const {tcp_port})) (then (return (call $fail (i32.const 11)))))
+
+            ;; Write "tcp-ping" (8 bytes) & blocking-read echoed bytes
+            (call $s_write (local.get $tout) (i32.const 0x0120) (i32.const 8) (i32.const 0x0280))
+            (if (i32.ne (i32.load8_u (i32.const 0x0280)) (i32.const 0)) (then (return (call $fail (i32.const 12)))))
+            (call $s_bread (local.get $tin) (i64.const 16) (i32.const 0x0290))
+            (if (i32.ne (i32.load8_u (i32.const 0x0290)) (i32.const 0)) (then (return (call $fail (i32.const 13)))))
+            (if (i32.ne (i32.load (i32.const 0x0298)) (i32.const 8)) (then (return (call $fail (i32.const 14)))))
+            (call $tcp_drop (local.get $ts))
+
+            ;; 3. UDP bind 127.0.0.1:0, connect stream to 127.0.0.1:udp_port, send & receive "udp-pong"
+            (call $udp_new (i32.const 0) (i32.const 0x0200))
+            (if (i32.ne (i32.load8_u (i32.const 0x0200)) (i32.const 0)) (then (return (call $fail (i32.const 15)))))
+            (local.set $us (i32.load (i32.const 0x0204)))
+
+            (call $udp_sbind
+              (local.get $us) (local.get $net)
+              (i32.const 0) (i32.const 0)
+              (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
+              (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+              (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 16)))))
+            (call $udp_fbind (local.get $us) (i32.const 0x0220))
+            (if (i32.ne (i32.load8_u (i32.const 0x0220)) (i32.const 0)) (then (return (call $fail (i32.const 17)))))
+
+            (call $udp_stream
+              (local.get $us) (i32.const 1)
+              (i32.const 0) (i32.const {udp_port})
+              (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
+              (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+              (i32.const 0x02a0))
+            (if (i32.ne (i32.load8_u (i32.const 0x02a0)) (i32.const 0)) (then (return (call $fail (i32.const 18)))))
+            (local.set $uin (i32.load (i32.const 0x02a4)))
+            (local.set $uout (i32.load (i32.const 0x02a8)))
+
+            ;; Outgoing datagram record (44 bytes at 0x0300): ptr=0x0130, len=8, remote=None(0)
+            (i32.store (i32.const 0x0300) (i32.const 0x0130))
+            (i32.store (i32.const 0x0304) (i32.const 8))
+            (i32.store8 (i32.const 0x0308) (i32.const 0))
+            (call $udp_send (local.get $uout) (i32.const 0x0300) (i32.const 1) (i32.const 0x0340))
+            (if (i32.ne (i32.load8_u (i32.const 0x0340)) (i32.const 0)) (then (return (call $fail (i32.const 19)))))
+            (if (i64.ne (i64.load (i32.const 0x0348)) (i64.const 1)) (then (return (call $fail (i32.const 20)))))
+
+            ;; Subscribe + block until datagram arrives, then receive it
+            (local.set $p (call $udp_sub_in (local.get $uin)))
+            (call $poll_block (local.get $p))
+            (call $udp_recv (local.get $uin) (i64.const 4) (i32.const 0x0360))
+            (if (i32.ne (i32.load8_u (i32.const 0x0360)) (i32.const 0)) (then (return (call $fail (i32.const 21)))))
+            (if (i32.ne (i32.load (i32.const 0x0368)) (i32.const 1)) (then (return (call $fail (i32.const 22)))))
+
+            (i32.const 0)
+          )
+        )"#
+    );
+    let main_core = wat_bytes(&main_wat);
+
+    let mut comp = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp, 1, &mem_shim);
+    push_sec(&mut comp, 1, &main_core);
+    push_sec(&mut comp, 2, &[1, 0x00, 0, 0]); // core inst 0
+
+    let mut ca = vec![2];
+    ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut ca, "memory");
+    ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut ca, "cabi_realloc");
+    push_sec(&mut comp, 6, &ca);
+
+    // Types: 0=instance{}, 1=result<_, _>, 2=func() -> type 1
+    push_sec(
+        &mut comp,
+        7,
+        &[3, 0x42, 0, 0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01],
+    );
+
+    let ifaces = [
+        "wasi:sockets/instance-network@0.2.0",  // inst 0
+        "wasi:sockets/ip-name-lookup@0.2.0",    // inst 1
+        "wasi:sockets/tcp-create-socket@0.2.0", // inst 2
+        "wasi:sockets/tcp@0.2.0",               // inst 3
+        "wasi:sockets/udp-create-socket@0.2.0", // inst 4
+        "wasi:sockets/udp@0.2.0",               // inst 5
+        "wasi:io/poll@0.2.0",                   // inst 6
+        "wasi:io/streams@0.2.0",                // inst 7
+        "wasi:cli/exit@0.2.0",                  // inst 8
+    ];
+    let mut imps = vec![ifaces.len() as u8];
+    for iface in ifaces {
+        imps.push(0x01);
+        push_str_leb(&mut imps, iface);
+        imps.extend_from_slice(&[0x05, 0]);
+    }
+    push_sec(&mut comp, 10, &imps);
+
+    let func_aliases: &[(u8, &str)] = &[
+        (0, "instance-network"),                                    // f 0 -> cf 1
+        (1, "resolve-addresses"),                                   // f 1 -> cf 2
+        (1, "[method]resolve-address-stream.resolve-next-address"), // f 2 -> cf 3
+        (2, "create-tcp-socket"),                                   // f 3 -> cf 4
+        (3, "[method]tcp-socket.start-connect"),                    // f 4 -> cf 5
+        (3, "[method]tcp-socket.finish-connect"),                   // f 5 -> cf 6
+        (3, "[method]tcp-socket.set-hop-limit"),                    // f 6 -> cf 7
+        (3, "[method]tcp-socket.hop-limit"),                        // f 7 -> cf 8
+        (3, "[method]tcp-socket.remote-address"),                   // f 8 -> cf 9
+        (4, "create-udp-socket"),                                   // f 9 -> cf 10
+        (5, "[method]udp-socket.start-bind"),                       // f 10 -> cf 11
+        (5, "[method]udp-socket.finish-bind"),                      // f 11 -> cf 12
+        (5, "[method]udp-socket.stream"),                           // f 12 -> cf 13
+        (5, "[method]outgoing-datagram-stream.send"),               // f 13 -> cf 14
+        (5, "[method]incoming-datagram-stream.receive"),            // f 14 -> cf 15
+        (5, "[method]incoming-datagram-stream.subscribe"),          // f 15 -> cf 16
+        (6, "[method]pollable.block"),                              // f 16 -> cf 17
+        (7, "[method]output-stream.write"),                         // f 17 -> cf 18
+        (7, "[method]input-stream.blocking-read"),                  // f 18 -> cf 19
+        (8, "exit-with-code"),                                      // f 19 -> cf 20
+    ];
+    let mut al = vec![(func_aliases.len() + 1) as u8];
+    for &(inst_idx, name) in func_aliases {
+        al.extend_from_slice(&[0x01, 0x00, inst_idx]);
+        push_str_leb(&mut al, name);
+    }
+    // type 3 = tcp::tcp-socket
+    al.extend_from_slice(&[0x03, 0x00, 3]);
+    push_str_leb(&mut al, "tcp-socket");
+    push_sec(&mut comp, 6, &al);
+
+    let mut canons = vec![(func_aliases.len() + 1) as u8];
+    for fidx in 0..func_aliases.len() as u8 {
+        canons.extend_from_slice(&[0x01, 0x00, fidx, 2, 0x03, 0, 0x04, 0]);
+    }
+    canons.extend_from_slice(&[0x03, 3]); // resource.drop type 3 -> cf 21
+    push_sec(&mut comp, 8, &canons);
+
+    // Core instances:
+    //   ci 1 = inet, ci 2 = dns, ci 3 = tcpc, ci 4 = tcp, ci 5 = udpc, ci 6 = udp,
+    //   ci 7 = poll, ci 8 = streams, ci 9 = exit, ci 10 = instantiate mod 1
+    let mut cis = vec![10];
+    let push_ci = |cis: &mut Vec<u8>, entries: &[(&str, u8)]| {
+        cis.extend_from_slice(&[0x01, entries.len() as u8]);
+        for &(n, cf) in entries {
+            push_str_leb(cis, n);
+            cis.extend_from_slice(&[0x00, cf]);
+        }
+    };
+    push_ci(&mut cis, &[("instance-network", 1)]);
+    push_ci(
+        &mut cis,
+        &[("resolve-addresses", 2), ("resolve-next-address", 3)],
+    );
+    push_ci(&mut cis, &[("create-tcp-socket", 4)]);
+    push_ci(
+        &mut cis,
+        &[
+            ("start-connect", 5),
+            ("finish-connect", 6),
+            ("set-hop-limit", 7),
+            ("hop-limit", 8),
+            ("remote-address", 9),
+            ("drop-tcp", 21),
+        ],
+    );
+    push_ci(&mut cis, &[("create-udp-socket", 10)]);
+    push_ci(
+        &mut cis,
+        &[
+            ("start-bind", 11),
+            ("finish-bind", 12),
+            ("stream", 13),
+            ("send", 14),
+            ("receive", 15),
+            ("sub-in", 16),
+        ],
+    );
+    push_ci(&mut cis, &[("block", 17)]);
+    push_ci(&mut cis, &[("write", 18), ("blocking-read", 19)]);
+    push_ci(&mut cis, &[("exit-with-code", 20)]);
+
+    cis.extend_from_slice(&[0x00, 1, 10]);
+    for &(n, idx) in &[
+        ("mem", 0u8),
+        ("inet", 1),
+        ("dns", 2),
+        ("tcpc", 3),
+        ("tcp", 4),
+        ("udpc", 5),
+        ("udp", 6),
+        ("poll", 7),
+        ("streams", 8),
+        ("exit", 9),
+    ] {
+        push_str_leb(&mut cis, n);
+        cis.extend_from_slice(&[0x12, idx]);
+    }
+    push_sec(&mut comp, 2, &cis);
+
+    let mut ar = vec![1, 0x00, 0x00, 0x01, 10];
+    push_str_leb(&mut ar, "run");
+    push_sec(&mut comp, 6, &ar);
+    push_sec(&mut comp, 8, &[1, 0x00, 0x00, 22, 0, 2]);
+    let mut ex = vec![1, 0x00];
+    push_str_leb(&mut ex, "run");
+    ex.extend_from_slice(&[0x01, 20, 0x00]);
+    push_sec(&mut comp, 11, &ex);
+
+    let plan = decode_component(&comp)
+        .expect("decode wasi:sockets component")
+        .encode_plan()
+        .expect("encode plan");
+
+    // A. With loopback + DNS + UDP NetPolicy -> full TCP/UDP/DNS round-trip succeeds!
+    let mut policy = shoken::NetPolicy::loopback_only();
+    policy.allow_dns = true;
+    policy.allow_udp = true;
+    let (res, _) = run_wasi_domain_with_net(
+        WasiRunCfg {
+            mode: 1,
+            export_name: "",
+            payload: &plan,
+            argv: vec![],
+            env: vec![],
+            cwd: None,
+            preopen_dirs: &[],
+            allow_random: false,
+            fuel_budget: None,
+        },
+        Some(policy),
+    );
+    assert_eq!(res, Ok(0), "wasi:sockets component failed: {res:?}");
+    let _ = tcp_thread.join();
+    let _ = udp_thread.join();
+
+    // B. With default-deny NetPolicy -> fails at step 1 (DNS access-denied).
+    let (denied, _) = run_wasi_domain_with_net(
+        WasiRunCfg {
+            mode: 1,
+            export_name: "",
+            payload: &plan,
+            argv: vec![],
+            env: vec![],
+            cwd: None,
+            preopen_dirs: &[],
+            allow_random: false,
+            fuel_budget: None,
+        },
+        None,
+    );
+    assert_eq!(denied, Ok(1), "expected step 1 DNS denial, got {denied:?}");
 }

@@ -329,6 +329,12 @@ pub enum DispatchStep {
         encoding: StringEncoding,
         entry: Option<(u8, String)>,
     },
+    WriteDatagramsRetptr {
+        mem_id: u32,
+        realloc: Option<u32>,
+        retptr: u32,
+        datagrams: Vec<(Vec<u8>, [u8; 32])>,
+    },
 }
 
 pub struct ComponentRuntime {
@@ -340,6 +346,7 @@ pub struct ComponentRuntime {
     next_resource_type_id: u32,
     pub preopens: Vec<PreopenSpec>,
     pub stdio_caps: [u32; 3],
+    pub stream_buffers: BTreeMap<u32, Vec<u8>>,
     pub exit_code: Option<i32>,
     pub trap_error: Option<String>,
 }
@@ -359,6 +366,7 @@ impl ComponentRuntime {
             next_resource_type_id: 1,
             preopens,
             stdio_caps: proc_stdio_handles(),
+            stream_buffers: BTreeMap::new(),
             exit_code: None,
             trap_error: None,
         }
@@ -1283,6 +1291,7 @@ impl ComponentRuntime {
                     .resources
                     .drop_matching(h, |r| r.matches_host_kind(kind))?;
                 crate::fs::close_dropped_descriptor(&dropped);
+                crate::sockets::close_dropped_socket(&dropped);
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::ResourceRep { type_id } => {
@@ -1346,6 +1355,16 @@ impl ComponentRuntime {
                 let clean_iface = strip_interface_version(&interface);
                 if clean_iface.starts_with("wasi:filesystem/") {
                     crate::fs::dispatch_wasi_filesystem(
+                        self,
+                        clean_iface,
+                        &name,
+                        mem_id,
+                        realloc_slot,
+                        encoding,
+                        args,
+                    )
+                } else if clean_iface.starts_with("wasi:sockets/") {
+                    crate::sockets::dispatch_wasi_sockets(
                         self,
                         clean_iface,
                         &name,
@@ -1634,6 +1653,32 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
                 ret[12..16].copy_from_slice(&p.to_le_bytes());
                 ret[16..20].copy_from_slice(&l.to_le_bytes());
             }
+            if !guest_mem_write(mem_id, retptr, &ret) {
+                return Err("guest memory write fault at retptr".to_owned());
+            }
+            Ok(Vec::new())
+        }
+        DispatchStep::WriteDatagramsRetptr {
+            mem_id,
+            realloc,
+            retptr,
+            datagrams,
+        } => {
+            let mut items = Vec::with_capacity(datagrams.len() * 40);
+            for (data, addr) in &datagrams {
+                let (p, l) = write_cabi_bytes(mem_id, realloc, data)?;
+                items.extend_from_slice(&p.to_le_bytes());
+                items.extend_from_slice(&l.to_le_bytes());
+                items.extend_from_slice(addr);
+            }
+            let list_ptr = cabi_alloc(realloc, 4, items.len() as u32)?;
+            if !items.is_empty() && !guest_mem_write(mem_id, list_ptr, &items) {
+                return Err("guest memory write fault in udp receive".to_owned());
+            }
+            let mut ret = [0u8; 12];
+            ret[0] = 0; // Ok
+            ret[4..8].copy_from_slice(&list_ptr.to_le_bytes());
+            ret[8..12].copy_from_slice(&(datagrams.len() as u32).to_le_bytes());
             if !guest_mem_write(mem_id, retptr, &ret) {
                 return Err("guest memory write fault at retptr".to_owned());
             }

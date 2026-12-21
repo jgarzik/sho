@@ -10,6 +10,7 @@ pub mod host;
 pub mod plan;
 pub mod preview1;
 pub mod resources;
+pub mod sockets;
 pub mod types;
 pub mod wasi_core;
 
@@ -679,6 +680,31 @@ mod tests {
         assert_eq!(mode_to_descriptor_type(0o040755), 3); // directory
         assert_eq!(mode_to_descriptor_type(0o100644), 6); // regular-file
         assert_eq!(mode_to_descriptor_type(0o120777), 5); // symbolic-link
+    }
+
+    #[test]
+    fn wasi_sockets_wire_and_errno_mappings() {
+        use crate::sockets::{
+            SOCK_ERR_ACCESS_DENIED, SOCK_ERR_ADDRESS_IN_USE, SOCK_ERR_CONNECTION_REFUSED,
+            SOCK_ERR_WOULD_BLOCK, linux_errno_to_sock_error, wire_to_wasi_ip,
+            wire_to_wasi_sockaddr,
+        };
+        assert_eq!(linux_errno_to_sock_error(13), SOCK_ERR_ACCESS_DENIED);
+        assert_eq!(linux_errno_to_sock_error(11), SOCK_ERR_WOULD_BLOCK);
+        assert_eq!(linux_errno_to_sock_error(98), SOCK_ERR_ADDRESS_IN_USE);
+        assert_eq!(linux_errno_to_sock_error(111), SOCK_ERR_CONNECTION_REFUSED);
+
+        // IPv4 127.0.0.1:8080 wire format: [1, 0, port_lo, port_hi, 127, 0, 0, 1]
+        let port = 8080u16.to_le_bytes();
+        let v4_wire = [1, 0, port[0], port[1], 127, 0, 0, 1];
+        let sa = wire_to_wasi_sockaddr(&v4_wire).expect("v4 sockaddr");
+        assert_eq!(sa[0], 0); // ipv4
+        assert_eq!(u16::from_le_bytes([sa[4], sa[5]]), 8080);
+        assert_eq!(&sa[6..10], &[127, 0, 0, 1]);
+
+        let ip = wire_to_wasi_ip(&v4_wire).expect("v4 ip");
+        assert_eq!(ip[0], 0);
+        assert_eq!(&ip[2..6], &[127, 0, 0, 1]);
     }
 
     #[test]

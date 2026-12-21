@@ -6,6 +6,61 @@ use crate::plan::HostResourceKind;
 
 const MAX_RESOURCES: usize = 8_192;
 
+/// Backing transport for a `wasi:io/streams@0.2.x` input-stream.
+#[derive(Clone, Debug)]
+pub enum InputStreamKind {
+    Fd {
+        cap_handle: u32,
+        file_offset: Option<u64>,
+    },
+    Socket {
+        cap_handle: u32,
+    },
+    Memory {
+        data: Vec<u8>,
+        pos: usize,
+    },
+}
+
+/// Backing transport for a `wasi:io/streams@0.2.x` output-stream.
+#[derive(Clone, Debug)]
+pub enum OutputStreamKind {
+    Fd {
+        cap_handle: u32,
+        file_offset: Option<u64>,
+        append: bool,
+    },
+    Socket {
+        cap_handle: u32,
+    },
+    Buffer {
+        target_id: u32,
+    },
+}
+
+/// State machine for a WASI 0.2 TCP socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpState {
+    Unbound,
+    BindPending(Option<u8>),
+    Bound,
+    ListenPending(Option<u8>),
+    Listening,
+    ConnectPending(Option<u8>),
+    Connected,
+    Closed,
+}
+
+/// State machine for a WASI 0.2 UDP socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpState {
+    Unbound,
+    BindPending(Option<u8>),
+    Bound,
+    Connected,
+    Closed,
+}
+
 /// Runtime representation of a resource owned in a component's handle table.
 #[derive(Clone, Debug)]
 pub enum HostResource {
@@ -17,18 +72,12 @@ pub enum HostResource {
     },
     /// `wasi:io/error@0.2.x` error resource.
     IoError { msg: String, fs_errno: Option<u8> },
-    /// `wasi:io/streams@0.2.x` input-stream backed by a `shoken` cap handle.
-    InputStream {
-        cap_handle: u32,
-        closed: bool,
-        file_offset: Option<u64>,
-    },
-    /// `wasi:io/streams@0.2.x` output-stream backed by a `shoken` cap handle.
+    /// `wasi:io/streams@0.2.x` input-stream.
+    InputStream { kind: InputStreamKind, closed: bool },
+    /// `wasi:io/streams@0.2.x` output-stream.
     OutputStream {
-        cap_handle: u32,
+        kind: OutputStreamKind,
         closed: bool,
-        file_offset: Option<u64>,
-        append: bool,
     },
     /// `wasi:io/poll@0.2.x` pollable backed by monotonic deadline or fd readiness.
     Pollable(PollableKind),
@@ -43,6 +92,36 @@ pub enum HostResource {
     DirectoryEntryStream {
         entries: Vec<(u8, String)>,
         pos: usize,
+    },
+    /// `wasi:sockets/network@0.2.x` capability token.
+    Network,
+    /// `wasi:sockets/tcp@0.2.x` TCP socket.
+    TcpSocket {
+        cap_handle: u32,
+        family: u8,
+        state: TcpState,
+        backlog: u64,
+    },
+    /// `wasi:sockets/udp@0.2.x` UDP socket.
+    UdpSocket {
+        cap_handle: u32,
+        family: u8,
+        state: UdpState,
+        remote_addr: Option<[u8; 32]>,
+    },
+    /// `wasi:sockets/udp@0.2.x` incoming datagram stream.
+    IncomingDatagramStream { cap_handle: u32, family: u8 },
+    /// `wasi:sockets/udp@0.2.x` outgoing datagram stream.
+    OutgoingDatagramStream {
+        cap_handle: u32,
+        family: u8,
+        connected: bool,
+    },
+    /// `wasi:sockets/ip-name-lookup@0.2.x` address resolution iterator.
+    ResolveAddressStream {
+        addrs: Vec<[u8; 18]>,
+        pos: usize,
+        err: Option<u8>,
     },
 }
 
@@ -81,6 +160,21 @@ impl HostResource {
                 | (
                     HostResourceKind::DirectoryEntryStream,
                     HostResource::DirectoryEntryStream { .. }
+                )
+                | (HostResourceKind::Network, HostResource::Network)
+                | (HostResourceKind::TcpSocket, HostResource::TcpSocket { .. })
+                | (HostResourceKind::UdpSocket, HostResource::UdpSocket { .. })
+                | (
+                    HostResourceKind::IncomingDatagramStream,
+                    HostResource::IncomingDatagramStream { .. }
+                )
+                | (
+                    HostResourceKind::OutgoingDatagramStream,
+                    HostResource::OutgoingDatagramStream { .. }
+                )
+                | (
+                    HostResourceKind::ResolveAddressStream,
+                    HostResource::ResolveAddressStream { .. }
                 )
         )
     }

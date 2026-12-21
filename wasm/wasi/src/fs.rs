@@ -13,7 +13,7 @@ use crate::host::{
     RING_EPERM, guest_mem_read, ring_submit_one,
 };
 use crate::plan::StringEncoding;
-use crate::resources::HostResource;
+use crate::resources::{HostResource, InputStreamKind, OutputStreamKind};
 use crate::wasi_core::write_retptr;
 
 // `wasi:filesystem/types::error-code` discriminants (WASI 0.2.x).
@@ -279,9 +279,11 @@ fn dispatch_fs_types(
                 );
             }
             let sh = rt.resources.insert(HostResource::InputStream {
-                cap_handle,
+                kind: InputStreamKind::Fd {
+                    cap_handle,
+                    file_offset: Some(offset),
+                },
                 closed: false,
-                file_offset: Some(offset),
             })?;
             write_res_ok_u32(mem_id, retptr, sh)
         }
@@ -302,10 +304,12 @@ fn dispatch_fs_types(
                 );
             }
             let sh = rt.resources.insert(HostResource::OutputStream {
-                cap_handle,
+                kind: OutputStreamKind::Fd {
+                    cap_handle,
+                    file_offset: Some(offset),
+                    append: false,
+                },
                 closed: false,
-                file_offset: Some(offset),
-                append: false,
             })?;
             write_res_ok_u32(mem_id, retptr, sh)
         }
@@ -325,10 +329,12 @@ fn dispatch_fs_types(
                 );
             }
             let sh = rt.resources.insert(HostResource::OutputStream {
-                cap_handle,
+                kind: OutputStreamKind::Fd {
+                    cap_handle,
+                    file_offset: None,
+                    append: true,
+                },
                 closed: false,
-                file_offset: None,
-                append: true,
             })?;
             write_res_ok_u32(mem_id, retptr, sh)
         }
