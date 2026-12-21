@@ -55,16 +55,21 @@ jobs:
           for m in dom html css unicode regexp wasi js; do
             cargo fmt --manifest-path "wasm/$m/Cargo.toml" --check
           done
+      - name: Architecture guardrails and Unicode table manifest
+        run: |
+          python3 tools/check_arch_guardrails.py
+          python3 tools/gen_unicode_tables.py --check
       - name: Clippy and unit tests for wasm/* modules
         run: |
-          cargo clippy -p sho-abi -p sho-http --locked --target wasm32-unknown-unknown --release -- -D warnings
+          cargo test -p sho-abi -p sho-http --locked
+          cargo clippy -p sho-abi -p sho-http --locked --target wasm32-unknown-unknown --release -- -D warnings -D clippy::undocumented_unsafe_blocks
           for m in dom html css unicode regexp wasi js; do
-            cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --all-targets -- -D warnings
-            cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --target wasm32-unknown-unknown --release -- -D warnings
+            cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+            cargo clippy --manifest-path "wasm/$m/Cargo.toml" --locked --target wasm32-unknown-unknown --release -- -D warnings -D clippy::undocumented_unsafe_blocks
             cargo test --manifest-path "wasm/$m/Cargo.toml" --locked
           done
       - name: Workspace clippy
-        run: cargo clippy --workspace --release --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --release --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
 
   test-release:
     runs-on: ubuntu-24.04
