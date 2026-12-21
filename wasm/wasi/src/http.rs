@@ -630,11 +630,10 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
         "[resource-drop]outgoing-request" => {
-            let dropped = rt.resources.drop_matching(arg_u32(args, 0), |r| {
+            if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
                 matches!(r, HostResource::HttpOutgoingRequest { .. })
-            })?;
-            if let HostResource::HttpOutgoingRequest { body_buf_id, .. } = dropped {
-                rt.stream_buffers.remove(&body_buf_id);
+            })? {
+                reclaim_dropped_http_resource(&mut rt.stream_buffers, &dropped);
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
@@ -891,14 +890,10 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]future-incoming-response" => {
-            let dropped = rt.resources.drop_matching(arg_u32(args, 0), |r| {
+            if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
                 matches!(r, HostResource::HttpFutureIncomingResponse { .. })
-            })?;
-            if let HostResource::HttpFutureIncomingResponse {
-                pending: Some(req), ..
-            } = dropped
-            {
-                rt.stream_buffers.remove(&req.body_buf_id);
+            })? {
+                reclaim_dropped_http_resource(&mut rt.stream_buffers, &dropped);
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
@@ -1065,11 +1060,10 @@ fn dispatch_http_types(
             write_res_ok_u32(mem_id, retptr, bh)
         }
         "[resource-drop]outgoing-response" => {
-            let dropped = rt.resources.drop_matching(arg_u32(args, 0), |r| {
+            if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
                 matches!(r, HostResource::HttpOutgoingResponse { .. })
-            })?;
-            if let HostResource::HttpOutgoingResponse { body_buf_id, .. } = dropped {
-                rt.stream_buffers.remove(&body_buf_id);
+            })? {
+                reclaim_dropped_http_resource(&mut rt.stream_buffers, &dropped);
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
@@ -2049,11 +2043,30 @@ fn arg_u64(args: &[CoreVal], idx: usize) -> u64 {
     args.get(idx).map_or(0u64, |v| v.as_i64() as u64)
 }
 
+/// Reclaims any `stream_buffers` entry owned by a dropped HTTP resource.
+pub fn reclaim_dropped_http_resource(
+    stream_buffers: &mut std::collections::BTreeMap<u32, Vec<u8>>,
+    dropped: &HostResource,
+) {
+    match dropped {
+        HostResource::HttpOutgoingRequest { body_buf_id, .. }
+        | HostResource::HttpOutgoingResponse { body_buf_id, .. } => {
+            stream_buffers.remove(body_buf_id);
+        }
+        HostResource::HttpFutureIncomingResponse {
+            pending: Some(req), ..
+        } => {
+            stream_buffers.remove(&req.body_buf_id);
+        }
+        _ => {}
+    }
+}
+
 fn drop_res<F>(rt: &mut ComponentRuntime, h: u32, pred: F) -> Result<DispatchStep, String>
 where
     F: FnOnce(&HostResource) -> bool,
 {
-    let _ = rt.resources.drop_matching(h, pred)?;
+    let _ = rt.resources.drop_resource_matching(h, pred)?;
     Ok(DispatchStep::Done(Vec::new()))
 }
 

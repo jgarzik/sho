@@ -5,9 +5,10 @@
 use std::collections::BTreeMap;
 
 use crate::canon::{
-    CanonVal, LiftCtx, LowerCtx, ResolvedFuncType, cabi_alloc, lift_lifted_call_result,
-    lift_lowered_call_args, lower_lifted_call_params, lower_lowered_call_result, resolve_func_type,
-    validate_and_borrow_resources, write_cabi_bytes, write_cabi_string,
+    BorrowGuard, CanonVal, LiftCtx, LowerCtx, ResolvedFuncType, cabi_alloc,
+    lift_lifted_call_result, lift_lowered_call_args, lower_lifted_call_params,
+    lower_lowered_call_result, resolve_func_type, validate_and_borrow_resources, write_cabi_bytes,
+    write_cabi_string,
 };
 use crate::core_scan::scan_core_module;
 use crate::host::{CoreVal, guest_mem_write, module_call, module_compile, proc_stdio_handles};
@@ -91,6 +92,7 @@ struct CompRef {
 
 #[derive(Clone, Debug)]
 struct LiftedFunc {
+    scope_idx: usize,
     core_func_slot: u32,
     mem_id: Option<u32>,
     realloc_slot: Option<u32>,
@@ -241,7 +243,8 @@ pub struct PreparedCrossCall {
     pub caller_retptr: Option<u32>,
     pub sig: ResolvedFuncType,
     pub arg_vals: Vec<CanonVal>,
-    pub borrowed_handles: Vec<u32>,
+    pub borrowed_handles: Vec<BorrowGuard>,
+    pub moved_own_handles: Vec<u32>,
 }
 
 /// Deferred guest callback / Canonical ABI allocation step returned by
@@ -403,8 +406,11 @@ impl ComponentRuntime {
     }
 
     pub fn alloc_stream_buffer(&mut self) -> u32 {
-        let id = self.next_stream_buf_id.max(1);
-        self.next_stream_buf_id = id.wrapping_add(1).max(1);
+        let mut id = self.next_stream_buf_id.max(1);
+        while self.stream_buffers.contains_key(&id) {
+            id = if id == u32::MAX { 1 } else { id + 1 };
+        }
+        self.next_stream_buf_id = if id == u32::MAX { 1 } else { id + 1 };
         self.stream_buffers.insert(id, Vec::new());
         id
     }
@@ -503,7 +509,11 @@ impl ComponentRuntime {
                         });
                         let type_id = self.next_resource_type_id;
                         self.next_resource_type_id = self.next_resource_type_id.saturating_add(1);
-                        PlanType::RuntimeResource { type_id, dtor_slot }
+                        PlanType::RuntimeResource {
+                            type_id,
+                            dtor_slot,
+                            defining_scope: Some(scope_idx),
+                        }
                     }
                     other => other,
                 };
@@ -512,12 +522,12 @@ impl ComponentRuntime {
             PlanItem::Import {
                 name,
                 desc_kind,
-                desc_idx: _,
+                desc_idx,
             } => {
                 if let Some(bound) = self.scopes[scope_idx].import_bindings.get(&name).cloned() {
                     self.bind_imported_extern(scope_idx, desc_kind, &name, bound)?;
                 } else if self.scopes[scope_idx].parent_scope.is_none() {
-                    self.bind_root_host_import(scope_idx, &name, desc_kind)?;
+                    self.bind_root_host_import(scope_idx, &name, desc_kind, desc_idx)?;
                 } else {
                     return Err(format!("missing instantiation argument `{name}`"));
                 }
@@ -661,7 +671,7 @@ impl ComponentRuntime {
                 self.scopes[scope_idx]
                     .comp_exports
                     .insert(name, (sort, idx));
-                self.append_export_to_index_space(scope_idx, sort, idx);
+                self.append_export_to_index_space(scope_idx, sort, idx)?;
             }
         }
         Ok(None)
@@ -696,22 +706,28 @@ impl ComponentRuntime {
         scope_idx: usize,
         name: &str,
         desc_kind: u8,
+        desc_idx: Option<u32>,
     ) -> Result<(), String> {
-        let scope = &mut self.scopes[scope_idx];
         match desc_kind {
-            1 => scope.comp_funcs.push(CompFunc::Host {
+            1 => self.scopes[scope_idx].comp_funcs.push(CompFunc::Host {
                 interface: String::new(),
                 name: name.to_owned(),
             }),
             3 => {
-                let type_id = self.next_resource_type_id;
-                self.next_resource_type_id = self.next_resource_type_id.saturating_add(1);
-                scope.comp_types.push(PlanType::RuntimeResource {
-                    type_id,
-                    dtor_slot: None,
-                });
+                let ty = if let Some(eq_idx) = desc_idx {
+                    resolve_type_for_transfer(&self.scopes[scope_idx].comp_types, eq_idx)?
+                } else {
+                    let type_id = self.next_resource_type_id;
+                    self.next_resource_type_id = self.next_resource_type_id.saturating_add(1);
+                    PlanType::RuntimeResource {
+                        type_id,
+                        dtor_slot: None,
+                        defining_scope: None,
+                    }
+                };
+                self.scopes[scope_idx].comp_types.push(ty);
             }
-            5 => scope
+            5 => self.scopes[scope_idx]
                 .comp_instances
                 .push(CompInstanceVal::HostInterface(name.to_owned())),
             other => {
@@ -749,12 +765,9 @@ impl ComponentRuntime {
                 .cloned()
                 .map(BoundExtern::Value)
                 .ok_or_else(|| format!("invalid component value index {idx}")),
-            PlanSort::Type => scope
-                .comp_types
-                .get(idx as usize)
-                .cloned()
-                .map(BoundExtern::Type)
-                .ok_or_else(|| format!("invalid component type index {idx}")),
+            PlanSort::Type => {
+                resolve_type_for_transfer(&scope.comp_types, idx).map(BoundExtern::Type)
+            }
             PlanSort::Component => scope
                 .nested_components
                 .get(idx as usize)
@@ -801,6 +814,7 @@ impl ComponentRuntime {
                             PlanType::RuntimeResource {
                                 type_id,
                                 dtor_slot: None,
+                                defining_scope: None,
                             }
                         };
                         self.scopes[scope_idx].comp_types.push(ty);
@@ -897,20 +911,7 @@ impl ComponentRuntime {
                 self.scopes[dst_scope].comp_values.push(v);
             }
             PlanSort::Type => {
-                let src_types = &self.scopes[src_scope].comp_types;
-                let t = src_types
-                    .get(idx as usize)
-                    .ok_or_else(|| format!("invalid type idx {idx}"))?
-                    .clone();
-                let resolved = match t {
-                    PlanType::Defined(_) => PlanType::ResolvedDefined(
-                        crate::canon::resolve_val_type(PlanValType::Defined(idx), src_types, 0)?,
-                    ),
-                    PlanType::Func(ref ft) => {
-                        PlanType::ResolvedFunc(resolve_func_type(ft, src_types)?)
-                    }
-                    other => other,
-                };
+                let resolved = resolve_type_for_transfer(&self.scopes[src_scope].comp_types, idx)?;
                 self.scopes[dst_scope].comp_types.push(resolved);
             }
             PlanSort::Component => {
@@ -975,6 +976,7 @@ impl ComponentRuntime {
                 self.scopes[scope_idx]
                     .comp_funcs
                     .push(CompFunc::Lifted(Box::new(LiftedFunc {
+                        scope_idx,
                         core_func_slot: slot,
                         mem_id,
                         realloc_slot,
@@ -1024,9 +1026,9 @@ impl ComponentRuntime {
             PlanCanon::ResourceNew { type_idx } => {
                 let (type_id, dtor_slot) =
                     match self.scopes[scope_idx].comp_types.get(type_idx as usize) {
-                        Some(PlanType::RuntimeResource { type_id, dtor_slot }) => {
-                            (*type_id, *dtor_slot)
-                        }
+                        Some(PlanType::RuntimeResource {
+                            type_id, dtor_slot, ..
+                        }) => (*type_id, *dtor_slot),
                         _ => {
                             return Err(format!(
                                 "canon resource.new type {type_idx} is not a resource"
@@ -1077,61 +1079,91 @@ impl ComponentRuntime {
         Ok(())
     }
 
-    fn append_export_to_index_space(&mut self, scope_idx: usize, sort: PlanSort, idx: u32) {
+    fn append_export_to_index_space(
+        &mut self,
+        scope_idx: usize,
+        sort: PlanSort,
+        idx: u32,
+    ) -> Result<(), String> {
         let scope = &mut self.scopes[scope_idx];
         match sort {
             PlanSort::Func => {
-                if let Some(f) = scope.comp_funcs.get(idx as usize).cloned() {
-                    scope.comp_funcs.push(f);
-                }
+                let f = scope
+                    .comp_funcs
+                    .get(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("invalid exported component func index {idx}"))?;
+                scope.comp_funcs.push(f);
             }
             PlanSort::Value => {
-                if let Some(v) = scope.comp_values.get(idx as usize).cloned() {
-                    scope.comp_values.push(v);
-                }
+                let v = scope
+                    .comp_values
+                    .get(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("invalid exported component value index {idx}"))?;
+                scope.comp_values.push(v);
             }
             PlanSort::Instance => {
-                if let Some(i) = scope.comp_instances.get(idx as usize).cloned() {
-                    scope.comp_instances.push(i);
-                }
+                let i = scope
+                    .comp_instances
+                    .get(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("invalid exported component instance index {idx}"))?;
+                scope.comp_instances.push(i);
             }
             PlanSort::Type => {
-                if let Some(t) = scope.comp_types.get(idx as usize).cloned() {
-                    scope.comp_types.push(t);
-                }
+                let t = scope
+                    .comp_types
+                    .get(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("invalid exported component type index {idx}"))?;
+                scope.comp_types.push(t);
             }
             PlanSort::Component => {
-                if let Some(&c) = scope.nested_components.get(idx as usize) {
-                    scope.nested_components.push(c);
-                }
+                let c = *scope
+                    .nested_components
+                    .get(idx as usize)
+                    .ok_or_else(|| format!("invalid exported nested component index {idx}"))?;
+                scope.nested_components.push(c);
             }
             PlanSort::Core(0x00) => {
-                if let Some(&f) = scope.core_funcs.get(idx as usize) {
-                    scope.core_funcs.push(f);
-                }
+                let f = *scope
+                    .core_funcs
+                    .get(idx as usize)
+                    .ok_or_else(|| format!("invalid exported core func index {idx}"))?;
+                scope.core_funcs.push(f);
             }
             PlanSort::Core(0x01) => {
-                if let Some(&t) = scope.core_tables.get(idx as usize) {
-                    scope.core_tables.push(t);
-                }
+                let t = *scope
+                    .core_tables
+                    .get(idx as usize)
+                    .ok_or_else(|| format!("invalid exported core table index {idx}"))?;
+                scope.core_tables.push(t);
             }
             PlanSort::Core(0x02) => {
-                if let Some(&m) = scope.core_memories.get(idx as usize) {
-                    scope.core_memories.push(m);
-                }
+                let m = *scope
+                    .core_memories
+                    .get(idx as usize)
+                    .ok_or_else(|| format!("invalid exported core memory index {idx}"))?;
+                scope.core_memories.push(m);
             }
             PlanSort::Core(0x03) => {
-                if let Some(&g) = scope.core_globals.get(idx as usize) {
-                    scope.core_globals.push(g);
-                }
+                let g = *scope
+                    .core_globals
+                    .get(idx as usize)
+                    .ok_or_else(|| format!("invalid exported core global index {idx}"))?;
+                scope.core_globals.push(g);
             }
             PlanSort::Core(0x11) => {
-                if let Some(&m) = scope.core_modules.get(idx as usize) {
-                    scope.core_modules.push(m);
-                }
+                let m = *scope
+                    .core_modules
+                    .get(idx as usize)
+                    .ok_or_else(|| format!("invalid exported core module index {idx}"))?;
+                scope.core_modules.push(m);
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn prepare_core_instantiate(
@@ -1336,15 +1368,15 @@ impl ComponentRuntime {
             }
             LoweredAction::ResourceDrop { type_id } => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let dropped = self.resources.drop_matching(
+                let dropped = self.resources.drop_resource_matching(
                     h,
                     |r| matches!(r, HostResource::Guest { type_id: t, .. } if *t == type_id),
                 )?;
-                if let HostResource::Guest {
+                if let Some(HostResource::Guest {
                     rep,
                     dtor_slot: Some(slot),
                     ..
-                } = dropped
+                }) = dropped
                 {
                     Ok(DispatchStep::CallDtor { slot, rep })
                 } else {
@@ -1353,11 +1385,12 @@ impl ComponentRuntime {
             }
             LoweredAction::HostResourceDrop(kind) => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let dropped = self
+                if let Some(dropped) = self
                     .resources
-                    .drop_matching(h, |r| r.matches_host_kind(kind))?;
-                crate::fs::close_dropped_descriptor(&dropped);
-                crate::sockets::close_dropped_socket(&dropped);
+                    .drop_resource_matching(h, |r| r.matches_host_kind(kind))?
+                {
+                    self.reclaim_dropped_host_resource(&dropped);
+                }
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::ResourceRep { type_id } => {
@@ -1382,8 +1415,9 @@ impl ComponentRuntime {
                 let (mut arg_vals, caller_retptr) =
                     lift_lowered_call_args(caller_lift, &callee.sig, args)?;
                 let mut borrowed_handles = Vec::new();
-                validate_and_borrow_resources(
+                let moved_own_handles = validate_and_borrow_resources(
                     &mut self.resources,
+                    callee.scope_idx,
                     &callee.sig.params,
                     &mut arg_vals,
                     &mut borrowed_handles,
@@ -1409,6 +1443,7 @@ impl ComponentRuntime {
                     sig: callee.sig,
                     arg_vals,
                     borrowed_handles,
+                    moved_own_handles,
                 })))
             }
             LoweredAction::HostCall {
@@ -1464,10 +1499,45 @@ impl ComponentRuntime {
         }
     }
 
-    pub fn release_borrows(&mut self, handles: &[u32]) {
-        for &h in handles {
-            self.resources.borrow_exit(h);
+    pub fn release_borrows(&mut self, guards: &[BorrowGuard]) {
+        for &g in guards {
+            match g {
+                BorrowGuard::DirectRep { owner_handle } => self.resources.borrow_exit(owner_handle),
+                BorrowGuard::BorrowHandle { borrow_handle } => {
+                    self.resources.release_borrow_handle(borrow_handle);
+                }
+            }
         }
+    }
+
+    pub fn reclaim_dropped_host_resource(&mut self, dropped: &HostResource) {
+        crate::fs::close_dropped_descriptor(dropped);
+        crate::sockets::close_dropped_socket(dropped);
+        crate::http::reclaim_dropped_http_resource(&mut self.stream_buffers, dropped);
+    }
+
+    pub fn reclaim_moved_own_handles(&mut self, handles: &[u32]) {
+        for &h in handles {
+            if let Ok(dropped) = self.resources.drop_handle(h) {
+                self.reclaim_dropped_host_resource(&dropped);
+            }
+        }
+    }
+}
+
+fn resolve_type_for_transfer(src_types: &[PlanType], idx: u32) -> Result<PlanType, String> {
+    let t = src_types
+        .get(idx as usize)
+        .ok_or_else(|| format!("invalid type idx {idx}"))?
+        .clone();
+    match t {
+        PlanType::Defined(_) => Ok(PlanType::ResolvedDefined(crate::canon::resolve_val_type(
+            PlanValType::Defined(idx),
+            src_types,
+            0,
+        )?)),
+        PlanType::Func(ref ft) => Ok(PlanType::ResolvedFunc(resolve_func_type(ft, src_types)?)),
+        other => Ok(other),
     }
 }
 
@@ -1483,12 +1553,19 @@ pub fn execute_start_call(prep: &PreparedStartCall) -> Result<Option<CanonVal>, 
     Ok(val)
 }
 
+/// Lowers cross-component parameters into the callee's linear memory/ABI.
+pub fn lower_cross_call_params(prep: &PreparedCrossCall) -> Result<Vec<CoreVal>, String> {
+    lower_lifted_call_params(prep.callee_lower, &prep.sig, &prep.arg_vals)
+}
+
 /// Runs a cross-component callee outside of `ACTIVE`'s `RefCell` borrow and
 /// returns the lifted Canonical ABI result (if any) so the caller can validate
 /// and move returned `own<T>` resources before lowering into the caller.
-pub fn call_cross_callee(prep: &PreparedCrossCall) -> Result<Option<CanonVal>, String> {
-    let core_args = lower_lifted_call_params(prep.callee_lower, &prep.sig, &prep.arg_vals)?;
-    let core_rets = module_call(prep.callee_slot, &core_args)
+pub fn invoke_cross_callee(
+    prep: &PreparedCrossCall,
+    core_args: &[CoreVal],
+) -> Result<Option<CanonVal>, String> {
+    let core_rets = module_call(prep.callee_slot, core_args)
         .map_err(|cqe| format!("cross-component callee trapped ({})", cqe.status))?;
     let val = lift_lifted_call_result(prep.callee_lift, prep.sig.result.as_ref(), &core_rets)?;
     if let Some(pr) = prep.callee_post_return {

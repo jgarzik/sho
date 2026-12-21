@@ -143,24 +143,72 @@ mod abi {
             });
             let finished = match step {
                 Ok(DispatchStep::CrossCall(prep)) => {
-                    let raw_res = crate::component::call_cross_callee(&prep);
-                    let validated = ACTIVE.with(|cell| {
-                        let Ok(mut guard) = cell.try_borrow_mut() else {
-                            return Err("re-entrant component runtime borrow".to_owned());
-                        };
-                        if let ActiveRuntime::Component(rt) = &mut *guard {
-                            rt.release_borrows(&prep.borrowed_handles);
-                            let mut val = raw_res?;
-                            if let (Some(rty), Some(v)) = (prep.sig.result.as_ref(), val.as_mut()) {
-                                crate::canon::validate_return_resource(&mut rt.resources, rty, v)?;
-                            }
-                            Ok(val)
-                        } else {
-                            raw_res
+                    let lowered_args = crate::component::lower_cross_call_params(&prep);
+                    let raw_res = match lowered_args {
+                        Ok(core_args) => crate::component::invoke_cross_callee(&prep, &core_args),
+                        Err(e) => {
+                            ACTIVE.with(|cell| {
+                                if let Ok(mut guard) = cell.try_borrow_mut()
+                                    && let ActiveRuntime::Component(rt) = &mut *guard
+                                {
+                                    rt.release_borrows(&prep.borrowed_handles);
+                                    rt.reclaim_moved_own_handles(&prep.moved_own_handles);
+                                }
+                            });
+                            Err(e)
                         }
-                    });
-                    validated
-                        .and_then(|v| crate::component::finish_cross_call_lower(&prep, v.as_ref()))
+                    };
+                    let validated = match raw_res {
+                        Ok(mut val) => ACTIVE.with(|cell| {
+                            let Ok(mut guard) = cell.try_borrow_mut() else {
+                                return Err("re-entrant component runtime borrow".to_owned());
+                            };
+                            if let ActiveRuntime::Component(rt) = &mut *guard {
+                                rt.release_borrows(&prep.borrowed_handles);
+                                let ret_moved = if let (Some(rty), Some(v)) =
+                                    (prep.sig.result.as_ref(), val.as_mut())
+                                {
+                                    crate::canon::validate_return_resource(
+                                        &mut rt.resources,
+                                        rty,
+                                        v,
+                                    )?
+                                } else {
+                                    Vec::new()
+                                };
+                                Ok((val, ret_moved))
+                            } else {
+                                Ok((val, Vec::new()))
+                            }
+                        }),
+                        Err(e) => {
+                            ACTIVE.with(|cell| {
+                                if let Ok(mut guard) = cell.try_borrow_mut()
+                                    && let ActiveRuntime::Component(rt) = &mut *guard
+                                {
+                                    rt.release_borrows(&prep.borrowed_handles);
+                                }
+                            });
+                            Err(e)
+                        }
+                    };
+                    match validated {
+                        Ok((val, ret_moved)) => {
+                            let lowered =
+                                crate::component::finish_cross_call_lower(&prep, val.as_ref());
+                            if lowered.is_err() && !ret_moved.is_empty() {
+                                ACTIVE.with(|cell| {
+                                    if let Ok(mut guard) = cell.try_borrow_mut()
+                                        && let ActiveRuntime::Component(rt) = &mut *guard
+                                    {
+                                        rt.reclaim_moved_own_handles(&ret_moved);
+                                    }
+                                });
+                            }
+                            lowered
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Ok(other) => finish_dispatch_step(other),
                 Err(e) => Err(e),
@@ -800,7 +848,7 @@ mod tests {
             vec![FlatType::I32, FlatType::I32]
         );
 
-        use crate::canon::{ResourceExpectation, validate_return_resource};
+        use crate::canon::{BorrowGuard, ResourceExpectation, validate_return_resource};
         // Linear move semantics for `Own` and borrow guard for `Borrow`.
         let mut tbl = ResourceTable::default();
         let h = tbl
@@ -812,9 +860,14 @@ mod tests {
             .unwrap();
         let mut vals = vec![CanonVal::Own(h)];
         let mut borrowed = Vec::new();
-        validate_and_borrow_resources(
+        let exp_rt = ResourceExpectation::Runtime {
+            type_id: 7,
+            defining_scope: Some(2),
+        };
+        let moved = validate_and_borrow_resources(
             &mut tbl,
-            &[ResolvedType::Own(ResourceExpectation::Runtime(7))],
+            1,
+            &[ResolvedType::Own(exp_rt)],
             &mut vals,
             &mut borrowed,
         )
@@ -822,16 +875,63 @@ mod tests {
         let CanonVal::Own(new_h) = vals[0] else {
             unreachable!();
         };
+        assert_eq!(moved, vec![new_h]);
         assert_ne!(new_h, h);
         assert!(tbl.get(h).is_none());
         assert!(tbl.get(new_h).is_some());
+
+        // Borrow targeting defining scope lowers `rep` directly (42) and lends `new_h`.
+        let mut b_def = vec![CanonVal::Borrow(new_h)];
+        let mut b_guards = Vec::new();
+        validate_and_borrow_resources(
+            &mut tbl,
+            2,
+            &[ResolvedType::Borrow(exp_rt)],
+            &mut b_def,
+            &mut b_guards,
+        )
+        .unwrap();
+        assert_eq!(b_def[0], CanonVal::Borrow(42));
+        assert_eq!(
+            b_guards,
+            vec![BorrowGuard::DirectRep {
+                owner_handle: new_h
+            }]
+        );
+        assert!(tbl.drop_handle(new_h).is_err());
+        tbl.borrow_exit(new_h);
+
+        // Borrow targeting non-defining scope creates a distinct borrow handle that
+        // `drop_resource_matching` drops cleanly without dropping the owner.
+        let mut b_nondef = vec![CanonVal::Borrow(new_h)];
+        let mut b_guards2 = Vec::new();
+        validate_and_borrow_resources(
+            &mut tbl,
+            3,
+            &[ResolvedType::Borrow(exp_rt)],
+            &mut b_nondef,
+            &mut b_guards2,
+        )
+        .unwrap();
+        let CanonVal::Borrow(bh) = b_nondef[0] else {
+            unreachable!();
+        };
+        assert_ne!(bh, new_h);
+        assert!(tbl.drop_handle(new_h).is_err());
+        // Dropping the borrow handle returns Ok(None) and releases lend_count on owner.
+        assert!(tbl.drop_resource_matching(bh, |_| true).unwrap().is_none());
+        assert!(!tbl.is_borrowed_out(new_h));
 
         // Type mismatch rejected (runtime & host resources).
         let mut bad = vec![CanonVal::Borrow(new_h)];
         assert!(
             validate_and_borrow_resources(
                 &mut tbl,
-                &[ResolvedType::Borrow(ResourceExpectation::Runtime(9))],
+                1,
+                &[ResolvedType::Borrow(ResourceExpectation::Runtime {
+                    type_id: 9,
+                    defining_scope: None,
+                })],
                 &mut bad,
                 &mut borrowed
             )
@@ -840,6 +940,7 @@ mod tests {
         assert!(
             validate_and_borrow_resources(
                 &mut tbl,
+                1,
                 &[ResolvedType::Borrow(ResourceExpectation::Host(
                     crate::plan::HostResourceKind::Descriptor
                 ))],
@@ -850,12 +951,7 @@ mod tests {
         );
         // Returned own<T> is moved to a fresh handle; returned borrow<T> is rejected.
         let mut ret_own = CanonVal::Own(new_h);
-        validate_return_resource(
-            &mut tbl,
-            &ResolvedType::Own(ResourceExpectation::Runtime(7)),
-            &mut ret_own,
-        )
-        .unwrap();
+        validate_return_resource(&mut tbl, &ResolvedType::Own(exp_rt), &mut ret_own).unwrap();
         let CanonVal::Own(ret_h) = ret_own else {
             unreachable!();
         };
@@ -863,12 +959,8 @@ mod tests {
         assert!(tbl.get(new_h).is_none());
         let mut ret_borrow = CanonVal::Borrow(ret_h);
         assert!(
-            validate_return_resource(
-                &mut tbl,
-                &ResolvedType::Borrow(ResourceExpectation::Runtime(7)),
-                &mut ret_borrow,
-            )
-            .is_err()
+            validate_return_resource(&mut tbl, &ResolvedType::Borrow(exp_rt), &mut ret_borrow)
+                .is_err()
         );
     }
 

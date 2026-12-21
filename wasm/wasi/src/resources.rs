@@ -396,9 +396,9 @@ pub enum PollableKind {
 }
 
 #[derive(Clone, Debug)]
-struct ResourceSlot {
-    res: HostResource,
-    lend_count: u32,
+enum ResourceSlot {
+    Owned { res: HostResource, lend_count: u32 },
+    Borrow { owner: u32, lend_count: u32 },
 }
 
 /// Bounded Canonical ABI handle table (`handle >= 1`, `0` reserved/invalid).
@@ -409,7 +409,7 @@ pub struct ResourceTable {
 }
 
 impl ResourceTable {
-    pub fn insert(&mut self, res: HostResource) -> Result<u32, String> {
+    fn alloc_id(&mut self) -> Result<u32, String> {
         if self.slots.len() >= MAX_RESOURCES {
             return Err("component resource table limit exceeded".to_owned());
         }
@@ -417,7 +417,6 @@ impl ResourceTable {
         for _ in 0..=MAX_RESOURCES {
             if !self.slots.contains_key(&id) {
                 self.next_id = if id == u32::MAX { 1 } else { id + 1 };
-                self.slots.insert(id, ResourceSlot { res, lend_count: 0 });
                 return Ok(id);
             }
             id = if id == u32::MAX { 1 } else { id + 1 };
@@ -425,12 +424,68 @@ impl ResourceTable {
         Err("component resource handle space exhausted".to_owned())
     }
 
+    pub fn insert(&mut self, res: HostResource) -> Result<u32, String> {
+        let id = self.alloc_id()?;
+        self.slots
+            .insert(id, ResourceSlot::Owned { res, lend_count: 0 });
+        Ok(id)
+    }
+
+    /// Creates a distinct borrowed handle aliasing `owner` (incrementing
+    /// `owner`'s `lend_count`) so a non-defining callee can pass the handle to
+    /// host methods or `canon resource.drop` without running the destructor.
+    pub fn insert_borrow(&mut self, owner: u32) -> Result<u32, String> {
+        if self.resolve_owned_id(owner).is_none() {
+            return Err(format!("invalid resource handle {owner}"));
+        }
+        let id = self.alloc_id()?;
+        self.borrow_enter(owner)?;
+        self.slots.insert(
+            id,
+            ResourceSlot::Borrow {
+                owner,
+                lend_count: 0,
+            },
+        );
+        Ok(id)
+    }
+
+    fn resolve_owned_id(&self, mut id: u32) -> Option<u32> {
+        for _ in 0..64 {
+            match self.slots.get(&id)? {
+                ResourceSlot::Owned { .. } => return Some(id),
+                ResourceSlot::Borrow { owner, .. } => id = *owner,
+            }
+        }
+        None
+    }
+
+    pub fn is_owned(&self, id: u32) -> bool {
+        matches!(self.slots.get(&id), Some(ResourceSlot::Owned { .. }))
+    }
+
+    pub fn is_borrowed_out(&self, id: u32) -> bool {
+        match self.slots.get(&id) {
+            Some(ResourceSlot::Owned { lend_count, .. })
+            | Some(ResourceSlot::Borrow { lend_count, .. }) => *lend_count != 0,
+            None => false,
+        }
+    }
+
     pub fn get(&self, id: u32) -> Option<&HostResource> {
-        self.slots.get(&id).map(|s| &s.res)
+        let owned_id = self.resolve_owned_id(id)?;
+        match self.slots.get(&owned_id) {
+            Some(ResourceSlot::Owned { res, .. }) => Some(res),
+            _ => None,
+        }
     }
 
     pub fn get_mut(&mut self, id: u32) -> Option<&mut HostResource> {
-        self.slots.get_mut(&id).map(|s| &mut s.res)
+        let owned_id = self.resolve_owned_id(id)?;
+        match self.slots.get_mut(&owned_id) {
+            Some(ResourceSlot::Owned { res, .. }) => Some(res),
+            _ => None,
+        }
     }
 
     pub fn borrow_enter(&mut self, id: u32) -> Result<(), String> {
@@ -438,8 +493,12 @@ impl ResourceTable {
             .slots
             .get_mut(&id)
             .ok_or_else(|| format!("invalid resource handle {id}"))?;
-        slot.lend_count = slot
-            .lend_count
+        let lc = match slot {
+            ResourceSlot::Owned { lend_count, .. } | ResourceSlot::Borrow { lend_count, .. } => {
+                lend_count
+            }
+        };
+        *lc = lc
             .checked_add(1)
             .ok_or_else(|| "resource borrow count overflow".to_owned())?;
         Ok(())
@@ -447,27 +506,98 @@ impl ResourceTable {
 
     pub fn borrow_exit(&mut self, id: u32) {
         if let Some(slot) = self.slots.get_mut(&id) {
-            slot.lend_count = slot.lend_count.saturating_sub(1);
+            let lc = match slot {
+                ResourceSlot::Owned { lend_count, .. }
+                | ResourceSlot::Borrow { lend_count, .. } => lend_count,
+            };
+            *lc = lc.saturating_sub(1);
         }
     }
 
+    /// Reclaims an undropped borrow handle at the end of a cross-component call.
+    pub fn release_borrow_handle(&mut self, id: u32) {
+        if let Some(ResourceSlot::Borrow { owner, .. }) = self.slots.remove(&id) {
+            self.borrow_exit(owner);
+        }
+    }
+
+    /// Drops an owned handle (rejecting borrow handles and lent handles).
     pub fn drop_handle(&mut self, id: u32) -> Result<HostResource, String> {
         self.drop_matching(id, |_| true)
     }
 
+    /// Drops an owned handle matching `pred` (rejecting borrow handles).
     pub fn drop_matching<F>(&mut self, id: u32, pred: F) -> Result<HostResource, String>
     where
         F: FnOnce(&HostResource) -> bool,
     {
-        let Some(slot) = self.slots.get(&id) else {
-            return Err(format!("invalid resource handle {id} on drop"));
+        match self.slots.get(&id) {
+            None => return Err(format!("invalid resource handle {id} on drop")),
+            Some(ResourceSlot::Borrow { .. }) => {
+                return Err(format!(
+                    "cannot consume borrowed resource handle {id} as own"
+                ));
+            }
+            Some(ResourceSlot::Owned { res, lend_count }) => {
+                if !pred(res) {
+                    return Err(format!("resource handle {id} type mismatch on drop"));
+                }
+                if *lend_count != 0 {
+                    return Err(format!("cannot drop borrowed resource handle {id}"));
+                }
+            }
+        }
+        match self.slots.remove(&id).unwrap() {
+            ResourceSlot::Owned { res, .. } => Ok(res),
+            ResourceSlot::Borrow { .. } => unreachable!(),
+        }
+    }
+
+    /// Drops either an owned handle (returning `Ok(Some(res))` for destructor/OS
+    /// cleanup) or a borrow handle (decrementing the lender's `lend_count` and
+    /// returning `Ok(None)` without running the destructor).
+    pub fn drop_resource_matching<F>(
+        &mut self,
+        id: u32,
+        pred: F,
+    ) -> Result<Option<HostResource>, String>
+    where
+        F: FnOnce(&HostResource) -> bool,
+    {
+        let (is_borrow, owner_id) = match self.slots.get(&id) {
+            None => return Err(format!("invalid resource handle {id} on drop")),
+            Some(ResourceSlot::Owned { res, lend_count }) => {
+                if !pred(res) {
+                    return Err(format!("resource handle {id} type mismatch on drop"));
+                }
+                if *lend_count != 0 {
+                    return Err(format!("cannot drop borrowed resource handle {id}"));
+                }
+                (false, 0)
+            }
+            Some(ResourceSlot::Borrow { owner, lend_count }) => {
+                if *lend_count != 0 {
+                    return Err(format!("cannot drop borrowed resource handle {id}"));
+                }
+                let owner_id = *owner;
+                let Some(res) = self.get(owner_id) else {
+                    return Err(format!("invalid borrowed resource target {owner_id}"));
+                };
+                if !pred(res) {
+                    return Err(format!("resource handle {id} type mismatch on drop"));
+                }
+                (true, owner_id)
+            }
         };
-        if !pred(&slot.res) {
-            return Err(format!("resource handle {id} type mismatch on drop"));
+        let removed = self.slots.remove(&id).unwrap();
+        if is_borrow {
+            self.borrow_exit(owner_id);
+            Ok(None)
+        } else {
+            match removed {
+                ResourceSlot::Owned { res, .. } => Ok(Some(res)),
+                ResourceSlot::Borrow { .. } => unreachable!(),
+            }
         }
-        if slot.lend_count != 0 {
-            return Err(format!("cannot drop borrowed resource handle {id}"));
-        }
-        Ok(self.slots.remove(&id).unwrap().res)
     }
 }

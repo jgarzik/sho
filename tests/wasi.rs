@@ -1756,6 +1756,25 @@ fn component_model_wasi_filesystem_preopens_io_and_sandbox() {
             (if (i32.ne (i32.load8_u (i32.const 0x0250)) (i32.const 0)) (then (return (call $fail (i32.const 14)))))
             (if (i32.ne (i32.load (i32.const 0x0258)) (i32.const 5)) (then (return (call $fail (i32.const 15)))))
 
+            ;; 7b. u64::MAX offset on descriptor.read / descriptor.write must fail with INVALID (12)
+            (call $fs_read (local.get $fd) (i64.const 4) (i64.const -1) (i32.const 0x0250))
+            (if (i32.ne (i32.load8_u (i32.const 0x0250)) (i32.const 1)) (then (return (call $fail (i32.const 31)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0254)) (i32.const 12)) (then (return (call $fail (i32.const 32)))))
+            (call $fs_write (local.get $fd) (i32.const 0x0120) (i32.const 5) (i64.const -1) (i32.const 0x0240))
+            (if (i32.ne (i32.load8_u (i32.const 0x0240)) (i32.const 1)) (then (return (call $fail (i32.const 33)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0248)) (i32.const 12)) (then (return (call $fail (i32.const 34)))))
+
+            ;; 7c. OFLAG_DIRECTORY | OFLAG_CREATE (3) rejected with INVALID (12); opening "sub" without OFLAG_DIRECTORY still yields usable Dir cap
+            (call $open_at (local.get $rw_dir) (i32.const 0) (i32.const 0x0100) (i32.const 3) (i32.const 3) (i32.const 1) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 1)) (then (return (call $fail (i32.const 35)))))
+            (if (i32.ne (i32.load8_u (i32.const 0x0234)) (i32.const 12)) (then (return (call $fail (i32.const 36)))))
+            (call $open_at (local.get $rw_dir) (i32.const 0) (i32.const 0x0100) (i32.const 3) (i32.const 0) (i32.const 1) (i32.const 0x0230))
+            (if (i32.ne (i32.load8_u (i32.const 0x0230)) (i32.const 0)) (then (return (call $fail (i32.const 37)))))
+            (local.set $ds (i32.load (i32.const 0x0234)))
+            (call $read_dir (local.get $ds) (i32.const 0x0290))
+            (if (i32.ne (i32.load8_u (i32.const 0x0290)) (i32.const 0)) (then (return (call $fail (i32.const 38)))))
+            (call $drop_desc (local.get $ds))
+
             ;; 8. read-via-stream at offset 0 -> read 5 bytes ("hello") via wasi:io/streams
             (call $read_stream (local.get $fd) (i64.const 0) (i32.const 0x0260))
             (if (i32.ne (i32.load8_u (i32.const 0x0260)) (i32.const 0)) (then (return (call $fail (i32.const 16)))))

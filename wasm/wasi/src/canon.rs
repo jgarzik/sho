@@ -6,6 +6,8 @@
 //! and `own<T>`/`borrow<T>` resource handles) with bounded recursion and byte
 //! caps so untrusted components cannot OOM or stack-overflow the runtime.
 
+use std::collections::BTreeSet;
+
 use crate::host::{CoreVal, guest_mem_read, guest_mem_write, module_call};
 use crate::plan::{
     HostResourceKind, PlanDefinedType, PlanFuncType, PlanPrim, PlanType, PlanValType,
@@ -44,16 +46,26 @@ impl FlatType {
     }
 }
 
-/// Resolved self-contained Canonical ABI type (independent of component scope
 /// Expected resource identity for Canonical ABI `own<T>` / `borrow<T>` checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceExpectation {
-    /// Guest-defined component resource with globally unique runtime type ID.
-    Runtime(u32),
+    /// Guest-defined component resource with globally unique runtime type ID
+    /// and optional defining component scope (for `borrow<T>` -> `rep` lowering).
+    Runtime {
+        type_id: u32,
+        defining_scope: Option<usize>,
+    },
     /// Host-provided WASI resource kind (strictly checked against `HostResourceKind`).
     Host(HostResourceKind),
-    /// Opaque abstract resource type (when component binary omitted resource kind).
-    Any,
+}
+
+/// Active borrow guard tracked across a cross-component call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowGuard {
+    /// `borrow<T>` lowered as `rep` into the defining component (`owner_handle` lent directly).
+    DirectRep { owner_handle: u32 },
+    /// `borrow<T>` lowered as a fresh borrow handle into a non-defining component.
+    BorrowHandle { borrow_handle: u32 },
 }
 
 /// Resolved Canonical ABI type (fully expanded without component-scope type
@@ -176,21 +188,39 @@ pub fn resolve_val_type(
                     }),
                     PlanDefinedType::Own(r_idx) => {
                         let exp = match types.get(*r_idx as usize) {
-                            Some(PlanType::RuntimeResource { type_id, .. }) => {
-                                ResourceExpectation::Runtime(*type_id)
-                            }
+                            Some(PlanType::RuntimeResource {
+                                type_id,
+                                defining_scope,
+                                ..
+                            }) => ResourceExpectation::Runtime {
+                                type_id: *type_id,
+                                defining_scope: *defining_scope,
+                            },
                             Some(PlanType::HostResource(kind)) => ResourceExpectation::Host(*kind),
-                            _ => ResourceExpectation::Any,
+                            _ => {
+                                return Err(format!(
+                                    "own<T> type index {r_idx} is not a resource type"
+                                ));
+                            }
                         };
                         Ok(ResolvedType::Own(exp))
                     }
                     PlanDefinedType::Borrow(r_idx) => {
                         let exp = match types.get(*r_idx as usize) {
-                            Some(PlanType::RuntimeResource { type_id, .. }) => {
-                                ResourceExpectation::Runtime(*type_id)
-                            }
+                            Some(PlanType::RuntimeResource {
+                                type_id,
+                                defining_scope,
+                                ..
+                            }) => ResourceExpectation::Runtime {
+                                type_id: *type_id,
+                                defining_scope: *defining_scope,
+                            },
                             Some(PlanType::HostResource(kind)) => ResourceExpectation::Host(*kind),
-                            _ => ResourceExpectation::Any,
+                            _ => {
+                                return Err(format!(
+                                    "borrow<T> type index {r_idx} is not a resource type"
+                                ));
+                            }
                         };
                         Ok(ResolvedType::Borrow(exp))
                     }
@@ -477,28 +507,41 @@ pub fn read_cabi_string(
     ptr: u32,
     tagged_len: u32,
 ) -> Result<String, String> {
+    let mut unlimited = MAX_LIST_BYTES;
+    read_cabi_string_budgeted(mem_id, encoding, ptr, tagged_len, &mut unlimited)
+}
+
+fn read_cabi_string_budgeted(
+    mem_id: u32,
+    encoding: StringEncoding,
+    ptr: u32,
+    tagged_len: u32,
+    budget: &mut usize,
+) -> Result<String, String> {
     match encoding {
         StringEncoding::Utf8 => {
             let len = tagged_len as usize;
             if len > MAX_LIST_BYTES {
                 return Err("UTF-8 string exceeds 16 MiB limit".to_owned());
             }
+            charge_lift_budget(budget, len.max(1))?;
             let mut buf = vec![0u8; len];
             if len > 0 && !guest_mem_read(mem_id, ptr, &mut buf) {
                 return Err("guest memory read fault in UTF-8 string".to_owned());
             }
             String::from_utf8(buf).map_err(|_| "invalid UTF-8 in canonical string".to_owned())
         }
-        StringEncoding::Utf16 => read_utf16_string(mem_id, ptr, tagged_len as usize),
+        StringEncoding::Utf16 => read_utf16_string(mem_id, ptr, tagged_len as usize, budget),
         StringEncoding::Latin1Utf16 => {
             let is_utf16 = (tagged_len & 0x8000_0000) != 0;
             let len = (tagged_len & 0x7FFF_FFFF) as usize;
             if is_utf16 {
-                read_utf16_string(mem_id, ptr, len)
+                read_utf16_string(mem_id, ptr, len, budget)
             } else {
                 if len > MAX_LIST_BYTES {
                     return Err("Latin1 string exceeds 16 MiB limit".to_owned());
                 }
+                charge_lift_budget(budget, len.max(1))?;
                 let mut buf = vec![0u8; len];
                 if len > 0 && !guest_mem_read(mem_id, ptr, &mut buf) {
                     return Err("guest memory read fault in Latin1 string".to_owned());
@@ -509,7 +552,12 @@ pub fn read_cabi_string(
     }
 }
 
-fn read_utf16_string(mem_id: u32, ptr: u32, code_units: usize) -> Result<String, String> {
+fn read_utf16_string(
+    mem_id: u32,
+    ptr: u32,
+    code_units: usize,
+    budget: &mut usize,
+) -> Result<String, String> {
     let byte_len = code_units
         .checked_mul(2)
         .ok_or_else(|| "UTF-16 byte length overflow".to_owned())?;
@@ -519,6 +567,7 @@ fn read_utf16_string(mem_id: u32, ptr: u32, code_units: usize) -> Result<String,
     if code_units > 0 && !ptr.is_multiple_of(2) {
         return Err("misaligned UTF-16 string pointer".to_owned());
     }
+    charge_lift_budget(budget, byte_len.max(1))?;
     let mut raw = vec![0u8; byte_len];
     if byte_len > 0 && !guest_mem_read(mem_id, ptr, &mut raw) {
         return Err("guest memory read fault in UTF-16 string".to_owned());
@@ -608,8 +657,7 @@ pub fn lift_value_from_mem(
             PlanPrim::String => {
                 let sp = read_u32_mem(m, ptr)?;
                 let sl = read_u32_mem(m, ptr.checked_add(4).ok_or("ptr overflow")?)?;
-                let s = read_cabi_string(m, ctx.encoding, sp, sl)?;
-                charge_lift_budget(budget, s.len().max(1))?;
+                let s = read_cabi_string_budgeted(m, ctx.encoding, sp, sl, budget)?;
                 Ok(CanonVal::String(s))
             }
         },
@@ -885,8 +933,7 @@ pub fn lift_value_flat(
                 let m = ctx.require_mem()?;
                 let sp = next(pos)?.as_i32() as u32;
                 let sl = next(pos)?.as_i32() as u32;
-                let s = read_cabi_string(m, ctx.encoding, sp, sl)?;
-                charge_lift_budget(budget, s.len().max(1))?;
+                let s = read_cabi_string_budgeted(m, ctx.encoding, sp, sl, budget)?;
                 Ok(CanonVal::String(s))
             }
         },
@@ -1036,6 +1083,14 @@ pub fn lift_lowered_call_args(
             .first()
             .ok_or_else(|| "missing indirect params pointer".to_owned())?
             .as_i32() as u32;
+        let mut tuple_align = 1u32;
+        for pty in &sig.params {
+            let (_, a) = size_align(pty)?;
+            tuple_align = tuple_align.max(a);
+        }
+        if !tuple_ptr.is_multiple_of(tuple_align) {
+            return Err("misaligned indirect params pointer".to_owned());
+        }
         pos = 1;
         lift_fields_from_mem(ctx, &sig.params, tuple_ptr, 0, &mut budget)?
     };
@@ -1092,6 +1147,10 @@ pub fn lift_lifted_call_result(
             .first()
             .ok_or_else(|| "missing lifted return pointer".to_owned())?
             .as_i32() as u32;
+        let (_, align) = size_align(rty)?;
+        if !retptr.is_multiple_of(align) {
+            return Err("misaligned lifted return pointer".to_owned());
+        }
         Ok(Some(lift_value_from_mem(ctx, rty, retptr, 0, &mut budget)?))
     }
 }
@@ -1508,6 +1567,10 @@ pub fn lower_lowered_call_result(
         Ok(out)
     } else {
         let rp = retptr.ok_or_else(|| "missing retptr for lowered compound result".to_owned())?;
+        let (_, align) = size_align(rty)?;
+        if !rp.is_multiple_of(align) {
+            return Err("misaligned lowered retptr".to_owned());
+        }
         lower_value_to_mem(ctx, rty, v, rp, 0)?;
         Ok(Vec::new())
     }
@@ -1518,46 +1581,158 @@ pub fn lower_lowered_call_result(
 // ---------------------------------------------------------------------------
 
 /// Validates and moves any `own<T>` resources returned by a cross-component
-/// callee (and rejects any illegal `borrow<T>` return handles).
+/// callee (and rejects any illegal `borrow<T>` return handles). Returns the
+/// newly-allocated handle IDs so the caller can reclaim them on lowering error.
 pub fn validate_return_resource(
     resources: &mut ResourceTable,
     ty: &ResolvedType,
     val: &mut CanonVal,
-) -> Result<(), String> {
-    validate_one_resource(resources, ty, val, &mut Vec::new(), true, 0)
+) -> Result<Vec<u32>, String> {
+    let mut seen_own = BTreeSet::new();
+    prevalidate_one_resource(resources, ty, val, &mut seen_own, true, 0)?;
+    let mut moved_own = Vec::new();
+    if let Err(e) = apply_one_resource(
+        resources,
+        ty,
+        val,
+        None,
+        &mut Vec::new(),
+        &mut moved_own,
+        true,
+        0,
+    ) {
+        for h in moved_own {
+            let _ = resources.drop_handle(h);
+        }
+        return Err(e);
+    }
+    Ok(moved_own)
 }
 
 /// Validates and transfers resource handles inside `vals` before crossing a
 /// component boundary:
-/// - `Own(h)` verifies handle exists (matching `type_id` if specified) and is
-///   not currently borrowed, removes `h` from the caller's handle space, and
-///   re-inserts it under a fresh handle ID (true move semantics so the caller
-///   cannot use-after-move).
-/// - `Borrow(h)` verifies handle exists (matching `type_id` if specified),
-///   enters a borrow guard (`lend_count += 1`), and records `h` in
-///   `borrowed_out` for exit cleanup.
+/// - `Own(h)` verifies handle is owned (matching type) and not currently
+///   borrowed, removes `h` from the caller's handle space, and re-inserts it
+///   under a fresh handle ID (true move semantics so the caller cannot
+///   use-after-move).
+/// - `Borrow(h)` verifies handle exists (matching type); when targeting the
+///   defining component of a guest resource, lowers its `rep` directly and
+///   tracks `BorrowGuard::DirectRep`; otherwise allocates a distinct borrow
+///   handle (`BorrowGuard::BorrowHandle`) so non-defining callees can call
+///   `canon resource.drop` without running the destructor.
+///
+/// Returns the newly-allocated `own<T>` handle IDs so the caller can reclaim
+/// them if parameter lowering traps before invoking the callee.
 pub fn validate_and_borrow_resources(
     resources: &mut ResourceTable,
+    callee_scope: usize,
     types: &[ResolvedType],
     vals: &mut [CanonVal],
-    borrowed_out: &mut Vec<u32>,
-) -> Result<(), String> {
+    borrowed_out: &mut Vec<BorrowGuard>,
+) -> Result<Vec<u32>, String> {
+    let mut seen_own = BTreeSet::new();
+    for (ty, val) in types.iter().zip(vals.iter()) {
+        prevalidate_one_resource(resources, ty, val, &mut seen_own, false, 0)?;
+    }
+    let mut moved_own = Vec::new();
     for (ty, val) in types.iter().zip(vals.iter_mut()) {
-        if let Err(e) = validate_one_resource(resources, ty, val, borrowed_out, false, 0) {
-            for h in borrowed_out.drain(..) {
-                resources.borrow_exit(h);
+        if let Err(e) = apply_one_resource(
+            resources,
+            ty,
+            val,
+            Some(callee_scope),
+            borrowed_out,
+            &mut moved_own,
+            false,
+            0,
+        ) {
+            for guard in borrowed_out.drain(..) {
+                match guard {
+                    BorrowGuard::DirectRep { owner_handle } => resources.borrow_exit(owner_handle),
+                    BorrowGuard::BorrowHandle { borrow_handle } => {
+                        resources.release_borrow_handle(borrow_handle);
+                    }
+                }
+            }
+            for h in moved_own {
+                let _ = resources.drop_handle(h);
             }
             return Err(e);
         }
     }
-    Ok(())
+    Ok(moved_own)
 }
 
-fn validate_one_resource(
+fn prevalidate_one_resource(
+    resources: &ResourceTable,
+    ty: &ResolvedType,
+    val: &CanonVal,
+    seen_own: &mut BTreeSet<u32>,
+    is_return: bool,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err("resource validation depth exceeded".to_owned());
+    }
+    match (ty, val) {
+        (ResolvedType::Own(expected), CanonVal::Own(h)) => {
+            if !resources.is_owned(*h) {
+                return Err(format!("resource handle {h} is not owned"));
+            }
+            if resources.is_borrowed_out(*h) {
+                return Err(format!("cannot move borrowed resource handle {h}"));
+            }
+            if !seen_own.insert(*h) {
+                return Err(format!("duplicate own resource handle {h} in call"));
+            }
+            check_resource_type(resources, *h, *expected)
+        }
+        (ResolvedType::Borrow(expected), CanonVal::Borrow(h)) => {
+            if is_return {
+                return Err("cannot return a borrowed resource handle".to_owned());
+            }
+            check_resource_type(resources, *h, *expected)
+        }
+        (ResolvedType::Record(fs), CanonVal::Record(vs))
+        | (ResolvedType::Tuple(fs), CanonVal::Tuple(vs)) => {
+            for (f, v) in fs.iter().zip(vs.iter()) {
+                prevalidate_one_resource(resources, f, v, seen_own, is_return, depth + 1)?;
+            }
+            Ok(())
+        }
+        (ResolvedType::List(elem), CanonVal::List(items)) => {
+            for it in items {
+                prevalidate_one_resource(resources, elem, it, seen_own, is_return, depth + 1)?;
+            }
+            Ok(())
+        }
+        (ResolvedType::Option(inner), CanonVal::Option(Some(v))) => {
+            prevalidate_one_resource(resources, inner, v, seen_own, is_return, depth + 1)
+        }
+        (ResolvedType::Result { ok: Some(t), .. }, CanonVal::Result(Ok(Some(v)))) => {
+            prevalidate_one_resource(resources, t, v, seen_own, is_return, depth + 1)
+        }
+        (ResolvedType::Result { err: Some(t), .. }, CanonVal::Result(Err(Some(v)))) => {
+            prevalidate_one_resource(resources, t, v, seen_own, is_return, depth + 1)
+        }
+        (ResolvedType::Variant(cases), CanonVal::Variant(d, Some(v))) => {
+            if let Some(Some(t)) = cases.get(*d as usize) {
+                prevalidate_one_resource(resources, t, v, seen_own, is_return, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_one_resource(
     resources: &mut ResourceTable,
     ty: &ResolvedType,
     val: &mut CanonVal,
-    borrowed_out: &mut Vec<u32>,
+    callee_scope: Option<usize>,
+    borrowed_out: &mut Vec<BorrowGuard>,
+    moved_own: &mut Vec<u32>,
     is_return: bool,
     depth: usize,
 ) -> Result<(), String> {
@@ -1570,6 +1745,7 @@ fn validate_one_resource(
             let res = resources.drop_handle(*h)?;
             let new_h = resources.insert(res)?;
             *h = new_h;
+            moved_own.push(new_h);
             Ok(())
         }
         (ResolvedType::Borrow(expected), CanonVal::Borrow(h)) => {
@@ -1577,35 +1753,106 @@ fn validate_one_resource(
                 return Err("cannot return a borrowed resource handle".to_owned());
             }
             check_resource_type(resources, *h, *expected)?;
-            resources.borrow_enter(*h)?;
-            borrowed_out.push(*h);
+            if let (
+                Some(cscope),
+                ResourceExpectation::Runtime {
+                    defining_scope: Some(ds),
+                    ..
+                },
+            ) = (callee_scope, *expected)
+                && cscope == ds
+            {
+                let rep = match resources.get(*h) {
+                    Some(HostResource::Guest { rep, .. }) => *rep,
+                    _ => return Err(format!("invalid guest resource handle {h}")),
+                };
+                resources.borrow_enter(*h)?;
+                borrowed_out.push(BorrowGuard::DirectRep { owner_handle: *h });
+                *h = rep;
+                return Ok(());
+            }
+            let bh = resources.insert_borrow(*h)?;
+            borrowed_out.push(BorrowGuard::BorrowHandle { borrow_handle: bh });
+            *h = bh;
             Ok(())
         }
         (ResolvedType::Record(fs), CanonVal::Record(vs))
         | (ResolvedType::Tuple(fs), CanonVal::Tuple(vs)) => {
             for (f, v) in fs.iter().zip(vs.iter_mut()) {
-                validate_one_resource(resources, f, v, borrowed_out, is_return, depth + 1)?;
+                apply_one_resource(
+                    resources,
+                    f,
+                    v,
+                    callee_scope,
+                    borrowed_out,
+                    moved_own,
+                    is_return,
+                    depth + 1,
+                )?;
             }
             Ok(())
         }
         (ResolvedType::List(elem), CanonVal::List(items)) => {
             for it in items.iter_mut() {
-                validate_one_resource(resources, elem, it, borrowed_out, is_return, depth + 1)?;
+                apply_one_resource(
+                    resources,
+                    elem,
+                    it,
+                    callee_scope,
+                    borrowed_out,
+                    moved_own,
+                    is_return,
+                    depth + 1,
+                )?;
             }
             Ok(())
         }
-        (ResolvedType::Option(inner), CanonVal::Option(Some(v))) => {
-            validate_one_resource(resources, inner, v, borrowed_out, is_return, depth + 1)
-        }
+        (ResolvedType::Option(inner), CanonVal::Option(Some(v))) => apply_one_resource(
+            resources,
+            inner,
+            v,
+            callee_scope,
+            borrowed_out,
+            moved_own,
+            is_return,
+            depth + 1,
+        ),
         (ResolvedType::Result { ok: Some(t), .. }, CanonVal::Result(Ok(Some(v)))) => {
-            validate_one_resource(resources, t, v, borrowed_out, is_return, depth + 1)
+            apply_one_resource(
+                resources,
+                t,
+                v,
+                callee_scope,
+                borrowed_out,
+                moved_own,
+                is_return,
+                depth + 1,
+            )
         }
         (ResolvedType::Result { err: Some(t), .. }, CanonVal::Result(Err(Some(v)))) => {
-            validate_one_resource(resources, t, v, borrowed_out, is_return, depth + 1)
+            apply_one_resource(
+                resources,
+                t,
+                v,
+                callee_scope,
+                borrowed_out,
+                moved_own,
+                is_return,
+                depth + 1,
+            )
         }
         (ResolvedType::Variant(cases), CanonVal::Variant(d, Some(v))) => {
             if let Some(Some(t)) = cases.get(*d as usize) {
-                validate_one_resource(resources, t, v, borrowed_out, is_return, depth + 1)?;
+                apply_one_resource(
+                    resources,
+                    t,
+                    v,
+                    callee_scope,
+                    borrowed_out,
+                    moved_own,
+                    is_return,
+                    depth + 1,
+                )?;
             }
             Ok(())
         }
@@ -1622,7 +1869,7 @@ fn check_resource_type(
         return Err(format!("invalid resource handle {handle}"));
     };
     match expected {
-        ResourceExpectation::Runtime(tid) => match res {
+        ResourceExpectation::Runtime { type_id: tid, .. } => match res {
             HostResource::Guest { type_id, .. } if *type_id == tid => Ok(()),
             _ => Err(format!("resource handle {handle} type mismatch")),
         },
@@ -1633,6 +1880,5 @@ fn check_resource_type(
                 Err(format!("host resource handle {handle} type mismatch"))
             }
         }
-        ResourceExpectation::Any => Ok(()),
     }
 }

@@ -123,6 +123,7 @@ pub enum PlanType {
     RuntimeResource {
         type_id: u32,
         dtor_slot: Option<u32>,
+        defining_scope: Option<usize>,
     },
     Instance,
     Component,
@@ -245,12 +246,6 @@ pub struct PlanComponent {
 #[derive(Clone, Debug)]
 pub struct DecodedPlan {
     pub root: PlanComponent,
-}
-
-impl DecodedPlan {
-    pub fn item_count(&self) -> usize {
-        self.root.items.len()
-    }
 }
 
 struct PlanReader<'a> {

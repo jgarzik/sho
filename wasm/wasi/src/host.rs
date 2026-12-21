@@ -87,6 +87,7 @@ pub const FS_OPEN_DIRECTORY: u16 = 1 << 6;
 pub const FS_OPEN_NOFOLLOW: u16 = 1 << 7;
 
 pub const FS_STAT_NOFOLLOW: u16 = 1 << 0;
+pub const FS_WRITE_APPEND: u16 = 1 << 0;
 pub const FS_UNLINK_DIR: u16 = 1 << 0;
 pub const FS_FSYNC_DATA: u16 = 1 << 0;
 pub const FS_LINK_FOLLOW: u16 = 1 << 0;
@@ -233,32 +234,43 @@ pub fn ipc_send(handle: u32, data: &[u8]) -> i32 {
 /// Synchronous inline `OP_IPC_CALL` against a host [`ServiceHandler`] capability.
 pub fn ipc_call(handle: u32, req: &[u8]) -> Result<Vec<u8>, i32> {
     let mut reply = vec![0u8; 64 * 1024];
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(req.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(req.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(reply.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(reply.len() as u32).to_le_bytes());
+    let resp_arg = u64::from(reply.as_mut_ptr() as u32) | (u64::from(reply.len() as u32) << 32);
     let cqe = ring_submit_one(GuestSqe {
         opcode: OP_IPC_CALL,
         flags: 0,
         handle,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
-        ..GuestSqe::default()
+        ptr: req.as_ptr() as u32,
+        len: req.len() as u32,
+        arg: resp_arg,
+        user_data: 0,
     });
     if cqe.status == RING_EBUFFER_TOO_SMALL {
         let needed = cqe.aux as usize;
         if needed == 0 || needed > 16 * 1024 * 1024 {
+            // Explicitly discard any stashed overflow reply so the service
+            // endpoint is never left wedged on future calls.
+            let _ = ring_submit_one(GuestSqe {
+                opcode: OP_IPC_CALL,
+                flags: IPC_CALL_DRAIN_REPLY,
+                handle,
+                ptr: 0,
+                len: 0,
+                arg: 0,
+                user_data: 0,
+            });
             return Err(RING_ELIMIT);
         }
         reply.resize(needed, 0);
+        let drain_arg =
+            u64::from(reply.as_mut_ptr() as u32) | (u64::from(reply.len() as u32) << 32);
         let drain = ring_submit_one(GuestSqe {
             opcode: OP_IPC_CALL,
             flags: IPC_CALL_DRAIN_REPLY,
             handle,
-            ptr: reply.as_mut_ptr() as u32,
-            len: reply.len() as u32,
-            ..GuestSqe::default()
+            ptr: 0,
+            len: 0,
+            arg: drain_arg,
+            user_data: 0,
         });
         if drain.status < 0 {
             return Err(drain.status);
@@ -367,20 +379,6 @@ pub fn guest_mem_write(mem_id: u32, offset: u32, src: &[u8]) -> bool {
     cqe.status == RING_OK
 }
 
-pub fn guest_mem_size_bytes(mem_id: u32) -> Option<usize> {
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_WASM_CTL,
-        flags: WASM_CTL_MEM_SIZE,
-        handle: mem_id,
-        ..GuestSqe::default()
-    });
-    if cqe.status == RING_OK {
-        Some((cqe.aux as usize).saturating_mul(65_536))
-    } else {
-        None
-    }
-}
-
 pub fn module_compile(wasm: &[u8], optimize: bool) -> Result<u32, i32> {
     let cqe = ring_submit_one(GuestSqe {
         opcode: OP_MODULE_COMPILE,
@@ -464,24 +462,6 @@ impl CoreVal {
             Self::I32(v) => i64::from(v as u32),
             Self::F32(v) => i64::from(v.to_bits()),
             Self::F64(v) => v.to_bits() as i64,
-        }
-    }
-
-    pub fn as_f32(self) -> f32 {
-        match self {
-            Self::F32(v) => v,
-            Self::I32(v) => f32::from_bits(v as u32),
-            Self::I64(v) => f32::from_bits(v as u32),
-            Self::F64(v) => v as f32,
-        }
-    }
-
-    pub fn as_f64(self) -> f64 {
-        match self {
-            Self::F64(v) => v,
-            Self::I64(v) => f64::from_bits(v as u64),
-            Self::I32(v) => f64::from(v),
-            Self::F32(v) => f64::from(v),
         }
     }
 

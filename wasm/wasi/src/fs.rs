@@ -249,15 +249,17 @@ fn dispatch_fs_types(
         }
         "[resource-drop]descriptor" => {
             let h = arg_u32(args, 0);
-            let res = rt
+            if let Some(res) = rt
                 .resources
-                .drop_matching(h, |r| matches!(r, HostResource::Descriptor { .. }))?;
-            close_dropped_descriptor(&res);
+                .drop_resource_matching(h, |r| matches!(r, HostResource::Descriptor { .. }))?
+            {
+                close_dropped_descriptor(&res);
+            }
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]directory-entry-stream" => {
             let h = arg_u32(args, 0);
-            let _ = rt.resources.drop_matching(h, |r| {
+            let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::DirectoryEntryStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
@@ -277,6 +279,9 @@ fn dispatch_fs_types(
                         FS_ERR_BAD_DESCRIPTOR
                     },
                 );
+            }
+            if offset > i64::MAX as u64 {
+                return write_res_err_u32(mem_id, retptr, FS_ERR_INVALID);
             }
             let sh = rt.resources.insert(HostResource::InputStream {
                 kind: InputStreamKind::Fd {
@@ -302,6 +307,9 @@ fn dispatch_fs_types(
                         FS_ERR_BAD_DESCRIPTOR
                     },
                 );
+            }
+            if offset > i64::MAX as u64 {
+                return write_res_err_u32(mem_id, retptr, FS_ERR_INVALID);
             }
             let sh = rt.resources.insert(HostResource::OutputStream {
                 kind: OutputStreamKind::Fd {
@@ -435,13 +443,15 @@ fn dispatch_fs_types(
             let offset = arg_u64(args, 2);
             let retptr = arg_u32(args, 3);
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
-            if is_dir || (flags & DFLAG_READ) == 0 {
+            if is_dir || (flags & DFLAG_READ) == 0 || offset > i64::MAX as u64 {
                 let mut ret = [0u8; 16];
                 ret[0] = 1;
                 ret[4] = if is_dir {
                     FS_ERR_IS_DIRECTORY
-                } else {
+                } else if (flags & DFLAG_READ) == 0 {
                     FS_ERR_BAD_DESCRIPTOR
+                } else {
+                    FS_ERR_INVALID
                 };
                 write_retptr(mem_id, retptr, &ret)?;
                 return Ok(DispatchStep::Done(Vec::new()));
@@ -483,12 +493,14 @@ fn dispatch_fs_types(
             let retptr = arg_u32(args, 4);
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             let mut ret = [0u8; 16];
-            if is_dir || (flags & DFLAG_WRITE) == 0 {
+            if is_dir || (flags & DFLAG_WRITE) == 0 || offset > i64::MAX as u64 {
                 ret[0] = 1;
                 ret[8] = if is_dir {
                     FS_ERR_IS_DIRECTORY
-                } else {
+                } else if (flags & DFLAG_WRITE) == 0 {
                     FS_ERR_BAD_DESCRIPTOR
+                } else {
+                    FS_ERR_INVALID
                 };
                 write_retptr(mem_id, retptr, &ret)?;
                 return Ok(DispatchStep::Done(Vec::new()));
@@ -610,6 +622,9 @@ fn dispatch_fs_types(
                 return write_descriptor_stat_result(mem_id, retptr, Err(FS_ERR_NOT_DIRECTORY));
             }
             let path = read_fs_path(mem_id, encoding, path_ptr, path_len)?;
+            if path.is_empty() {
+                return write_descriptor_stat_result(mem_id, retptr, Err(FS_ERR_NO_ENTRY));
+            }
             let nofollow = (path_flags & PFLAG_SYMLINK_FOLLOW) == 0;
             write_descriptor_stat_result(
                 mem_id,
@@ -636,6 +651,9 @@ fn dispatch_fs_types(
                 );
             }
             let path = read_fs_path(mem_id, encoding, path_ptr, path_len)?;
+            if path.is_empty() {
+                return write_res_unit(mem_id, retptr, Err(FS_ERR_NO_ENTRY));
+            }
             let times = match encode_new_timestamps(args, 4, 7) {
                 Ok(t) => t,
                 Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
@@ -719,10 +737,19 @@ fn dispatch_fs_types(
                 return write_res_err_u32(mem_id, retptr, FS_ERR_NOT_DIRECTORY);
             }
             let path = read_fs_path(mem_id, encoding, path_ptr, path_len)?;
+            if path.is_empty() {
+                return write_res_err_u32(mem_id, retptr, FS_ERR_NO_ENTRY);
+            }
             let want_dir = (open_flags & OFLAG_DIRECTORY) != 0;
+            if want_dir && (open_flags & (OFLAG_CREATE | OFLAG_TRUNCATE | OFLAG_EXCLUSIVE)) != 0 {
+                return write_res_err_u32(mem_id, retptr, FS_ERR_INVALID);
+            }
+            let want_create = (open_flags & OFLAG_CREATE) != 0;
+            if want_create && (dir_flags & DFLAG_MUTATE_DIRECTORY) == 0 {
+                return write_res_err_u32(mem_id, retptr, FS_ERR_READ_ONLY);
+            }
             let want_write = !want_dir
-                && ((desc_flags & DFLAG_WRITE) != 0
-                    || (open_flags & (OFLAG_CREATE | OFLAG_TRUNCATE)) != 0);
+                && ((desc_flags & DFLAG_WRITE) != 0 || (open_flags & OFLAG_TRUNCATE) != 0);
             if want_write && (dir_flags & DFLAG_WRITE) == 0 {
                 return write_res_err_u32(mem_id, retptr, FS_ERR_READ_ONLY);
             }
@@ -736,7 +763,7 @@ fn dispatch_fs_types(
                 if want_write {
                     kflags |= FS_OPEN_WRITE;
                 }
-                if (open_flags & OFLAG_CREATE) != 0 {
+                if want_create {
                     kflags |= FS_OPEN_CREATE;
                 }
                 if (open_flags & OFLAG_TRUNCATE) != 0 {
@@ -761,7 +788,7 @@ fn dispatch_fs_types(
             if cqe.status < 0 {
                 return write_res_err_u32(mem_id, retptr, cqe_to_fs_error(cqe));
             }
-            let new_cap = cqe.aux;
+            let mut new_cap = cqe.aux;
             let opened_is_dir = if want_dir {
                 true
             } else {
@@ -770,6 +797,32 @@ fn dispatch_fs_types(
                     mode_to_descriptor_type(mode) == DTYPE_DIRECTORY
                 })
             };
+            if opened_is_dir && !want_dir {
+                let _ = ring_submit_one(GuestSqe {
+                    opcode: OP_IO_CLOSE,
+                    handle: new_cap,
+                    ..GuestSqe::default()
+                });
+                let dir_kflags = FS_OPEN_DIRECTORY
+                    | if (path_flags & PFLAG_SYMLINK_FOLLOW) == 0 {
+                        FS_OPEN_NOFOLLOW
+                    } else {
+                        0
+                    };
+                let cqe2 = ring_submit_one(GuestSqe {
+                    opcode: OP_FS_OPENAT,
+                    flags: dir_kflags,
+                    handle: dir_cap,
+                    ptr: path.as_ptr() as u32,
+                    len: path.len() as u32,
+                    arg: 0,
+                    user_data: 0,
+                });
+                if cqe2.status < 0 {
+                    return write_res_err_u32(mem_id, retptr, cqe_to_fs_error(cqe2));
+                }
+                new_cap = cqe2.aux;
+            }
             let eff_flags = desc_flags & dir_flags;
             let new_h = match rt.resources.insert(HostResource::Descriptor {
                 cap_handle: new_cap,
@@ -998,6 +1051,9 @@ fn dispatch_fs_types(
                 return write_metadata_hash_result(mem_id, retptr, Err(FS_ERR_NOT_DIRECTORY));
             }
             let path = read_fs_path(mem_id, encoding, path_ptr, path_len)?;
+            if path.is_empty() {
+                return write_metadata_hash_result(mem_id, retptr, Err(FS_ERR_NO_ENTRY));
+            }
             let nofollow = (path_flags & PFLAG_SYMLINK_FOLLOW) == 0;
             write_metadata_hash_result(
                 mem_id,
@@ -1177,7 +1233,8 @@ fn encode_new_timestamps(args: &[CoreVal], a_idx: usize, m_idx: usize) -> Result
                 if nsecs >= 1_000_000_000 {
                     return Err(FS_ERR_INVALID);
                 }
-                Ok((secs as i64, i64::from(nsecs)))
+                let sec = i64::try_from(secs).map_err(|_| FS_ERR_OVERFLOW)?;
+                Ok((sec, i64::from(nsecs)))
             }
             _ => Err(FS_ERR_INVALID),
         }
