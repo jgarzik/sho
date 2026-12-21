@@ -2,24 +2,18 @@
 //! `wasi:cli`, `wasi:filesystem`, `wasi:sockets`) built over `async_abi`
 //! (`stream<T>`, `future<T>`, waitable subtasks) and `sho.ring_enter`.
 
-use std::collections::VecDeque;
-
 use crate::async_abi::{
-    CallerResultSink, HostPollAction, SUBTASK_RETURNED, SUBTASK_STARTED,
+    CallerResultSink, HostErrStyle, HostPollAction, SUBTASK_RETURNED, SUBTASK_STARTED,
     YIELD_TAG_SYNC_SUBTASK_WAIT, pack_subtask_start,
 };
 use crate::canon::{CanonVal, ResolvedType, read_cabi_string};
 use crate::component::{ComponentRuntime, DispatchStep};
-use crate::fs::{
-    FS_ERR_ACCESS, FS_ERR_BAD_DESCRIPTOR, FS_ERR_IO, FS_ERR_NOT_DIRECTORY, cqe_to_fs_error,
-    dispatch_wasi_filesystem, get_descriptor, read_next_dir_batch,
-};
+use crate::fs::{FS_ERR_ACCESS, FS_ERR_NOT_DIRECTORY, dispatch_wasi_filesystem, get_descriptor};
 use crate::host::{
     CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, CoreVal,
-    FS_WRITE_APPEND, GuestSqe, IO_POLL_OUT, MAX_IO_CHUNK_BYTES, NET_MSG_ADDR, NET_OPT_REUSEADDR,
-    NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, OP_FS_READ, OP_FS_WRITE, OP_NET_ACCEPT,
-    OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_TIMEOUT, RING_EIO,
-    clock_read_u64, guest_mem_read, ring_submit_one,
+    GuestSqe, IO_POLL_OUT, NET_MSG_ADDR, NET_OPT_REUSEADDR, NET_SOCKOPT_LOCAL_ADDR,
+    NET_SOCKOPT_PEER_ADDR, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND,
+    OP_TIMEOUT, RING_EIO, clock_read_u64, guest_mem_read, ring_submit_one,
 };
 use crate::plan::{PlanPrim, StringEncoding};
 use crate::resources::{HostResource, TcpState, UdpState};
@@ -29,8 +23,6 @@ use crate::sockets::{
     get_udp, resolve_host_to_wasi_ips, set_sockopt_i32, wire_to_wasi_sockaddr,
 };
 use crate::wasi_core::{dispatch_wasi_core, write_retptr};
-
-const MAX_STREAM_READ_BYTES: usize = 32 * 1024 * 1024;
 
 /// Returns `true` when a WIT interface name carries a WASI 0.3 version suffix.
 pub fn is_wasi_03_interface(full_iface: &str) -> bool {
@@ -75,79 +67,29 @@ fn result_unit_enum_type(num_err_cases: usize) -> ResolvedType {
     }
 }
 
-fn read_all_fd_bytes(fd_cap: u32, start_offset: Option<u64>) -> Result<Vec<u8>, u8> {
-    if fd_cap == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut off = start_offset;
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        if out.len() >= MAX_STREAM_READ_BYTES {
-            break;
+fn finish_subtask_for_sync_or_async(
+    rt: &ComponentRuntime,
+    is_async: bool,
+    sub_h: u32,
+) -> DispatchStep {
+    if is_async {
+        DispatchStep::AsyncSubtaskStatus(pack_subtask_start(SUBTASK_STARTED, sub_h))
+    } else if rt.async_state.is_in_stackful_sub_fiber() {
+        DispatchStep::FiberYieldWait {
+            tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+            handle: sub_h,
+            mem_id: None,
+            retptr: 0,
         }
-        let max_read = chunk
-            .len()
-            .min(MAX_STREAM_READ_BYTES - out.len())
-            .min(MAX_IO_CHUNK_BYTES);
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_READ,
-            handle: fd_cap,
-            ptr: chunk.as_mut_ptr() as u32,
-            len: max_read as u32,
-            arg: off.unwrap_or(u64::MAX),
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            return Err(cqe_to_fs_error(cqe));
-        }
-        let n = cqe.status as usize;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&chunk[..n]);
-        if let Some(o) = off.as_mut() {
-            *o = o.saturating_add(n as u64);
+    } else {
+        DispatchStep::DriveSyncWait {
+            tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
+            handle: sub_h,
+            caller_lower: None,
+            result_ty: None,
+            caller_retptr: None,
         }
     }
-    Ok(out)
-}
-
-fn write_all_fd_bytes(
-    fd_cap: u32,
-    mut offset: Option<u64>,
-    append: bool,
-    data: &[u8],
-) -> Result<(), u8> {
-    if fd_cap == 0 {
-        return Err(FS_ERR_BAD_DESCRIPTOR);
-    }
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let end = (pos + MAX_IO_CHUNK_BYTES).min(data.len());
-        let slice = &data[pos..end];
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_WRITE,
-            flags: if append { FS_WRITE_APPEND } else { 0 },
-            handle: fd_cap,
-            ptr: slice.as_ptr() as u32,
-            len: slice.len() as u32,
-            arg: offset.unwrap_or(u64::MAX),
-            user_data: 0,
-        });
-        if cqe.status < 0 {
-            return Err(cqe_to_fs_error(cqe));
-        }
-        let n = cqe.status as usize;
-        if n == 0 {
-            return Err(FS_ERR_IO);
-        }
-        pos += n;
-        if let Some(o) = offset.as_mut() {
-            *o = o.saturating_add(n as u64);
-        }
-    }
-    Ok(())
 }
 
 /// Dispatches WASI 0.3 (`@0.3*`) host interface calls (`clocks`, `random`,
@@ -354,17 +296,26 @@ fn dispatch_cli_stdin_03(
     }
     let retptr = arg_u32(args, 0);
     let fut_ty = result_unit_enum_type(4);
-    let (data, fut_val) = match read_all_fd_bytes(rt.stdio_caps[0], None) {
-        Ok(bytes) => (bytes, CanonVal::Result(Ok(None))),
-        Err(_) => (
-            Vec::new(),
-            CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(0))))),
-        ),
+    let cap = rt.stdio_caps[0];
+    let (stream_h, future_h) = if cap == 0 {
+        let sh = rt.async_state.stream_from_host_bytes(Vec::new(), true)?;
+        let fh = rt
+            .async_state
+            .future_from_host(Some(fut_ty), Some(Some(CanonVal::Result(Ok(None)))))?;
+        (sh, fh)
+    } else {
+        // Live non-blocking stdin stream backed by OP_IO_POLL + OP_FS_READ.
+        let fh = rt.async_state.future_from_host(Some(fut_ty), None)?;
+        let sh = rt.async_state.stream_from_host_fd(
+            cap,
+            None,
+            false,
+            true,
+            Some(fh),
+            HostErrStyle::IoError,
+        )?;
+        (sh, fh)
     };
-    let stream_h = rt.async_state.stream_from_host_bytes(data, true)?;
-    let future_h = rt
-        .async_state
-        .future_from_host(Some(fut_ty), Some(Some(fut_val)))?;
     write_stream_future_pair(mem_id, retptr, stream_h, future_h)
 }
 
@@ -381,28 +332,37 @@ fn dispatch_cli_out_03(
     }
     let stream_h = arg_u32(args, 0);
     let retptr = arg_u32(args, 1);
-    let bytes = rt.async_state.drain_host_bytes_from_readable(stream_h)?;
-    let _ = rt.async_state.stream_drop_readable(stream_h);
     let cap = rt.stdio_caps[stdio_idx];
-    let res = if cap == 0 {
-        // Silently accept when stdio handle is absent (e.g. headless test).
-        Ok(())
-    } else {
-        write_all_fd_bytes(cap, None, false, &bytes)
+    let sink = CallerResultSink {
+        mem_id,
+        realloc_slot: None,
+        encoding: StringEncoding::Utf8,
+        retptr,
+        result_ty: Some(result_unit_enum_type(4)),
     };
-    let mut out = [0u8; 2];
-    match res {
-        Ok(()) => out[0] = 0,
-        Err(_) => {
-            out[0] = 1;
-            out[1] = 0; // io error
+    match rt.async_state.attach_fd_write_consumer(
+        stream_h,
+        cap,
+        None,
+        false,
+        false,
+        HostErrStyle::IoError,
+        sink,
+    )? {
+        Ok(Some(sub_h)) => Ok(finish_subtask_for_sync_or_async(rt, is_async, sub_h)),
+        Ok(None) => {
+            if mem_id.is_some() && retptr != 0 {
+                write_retptr(mem_id, retptr, &[0u8, 0])?;
+            }
+            Ok(DispatchStep::Done(Vec::new()))
+        }
+        Err(e) => {
+            if mem_id.is_some() && retptr != 0 {
+                write_retptr(mem_id, retptr, &[1u8, e])?;
+            }
+            Ok(DispatchStep::Done(Vec::new()))
         }
     }
-    if mem_id.is_some() && retptr != 0 {
-        write_retptr(mem_id, retptr, &out)?;
-    }
-    let _ = is_async;
-    Ok(DispatchStep::Done(Vec::new()))
 }
 
 // ---------------------------------------------------------------------------
@@ -426,26 +386,28 @@ fn dispatch_fs_types_03(
             let retptr = arg_u32(args, 2);
             let (fd_cap, flags, _) = get_descriptor(rt, desc_h)?;
             let fut_ty = result_unit_enum_type(37);
-            let (bytes, fut_val) = if (flags & crate::fs::DFLAG_READ) == 0 {
-                (
-                    Vec::new(),
-                    CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(u32::from(
-                        FS_ERR_ACCESS,
-                    )))))),
-                )
+            let (stream_h, future_h) = if (flags & crate::fs::DFLAG_READ) == 0 {
+                let sh = rt.async_state.stream_from_host_bytes(Vec::new(), true)?;
+                let fh = rt.async_state.future_from_host(
+                    Some(fut_ty),
+                    Some(Some(CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(
+                        u32::from(FS_ERR_ACCESS),
+                    ))))))),
+                )?;
+                (sh, fh)
             } else {
-                match read_all_fd_bytes(fd_cap, Some(offset)) {
-                    Ok(b) => (b, CanonVal::Result(Ok(None))),
-                    Err(code) => (
-                        Vec::new(),
-                        CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(u32::from(code)))))),
-                    ),
-                }
+                // Live incremental file read stream (zero size cap!).
+                let fh = rt.async_state.future_from_host(Some(fut_ty), None)?;
+                let sh = rt.async_state.stream_from_host_fd(
+                    fd_cap,
+                    Some(offset),
+                    false,
+                    false,
+                    Some(fh),
+                    HostErrStyle::FsError,
+                )?;
+                (sh, fh)
             };
-            let stream_h = rt.async_state.stream_from_host_bytes(bytes, true)?;
-            let future_h = rt
-                .async_state
-                .future_from_host(Some(fut_ty), Some(Some(fut_val)))?;
             write_stream_future_pair(mem_id, retptr, stream_h, future_h)
         }
         "[method]descriptor.write-via-stream" => {
@@ -454,44 +416,74 @@ fn dispatch_fs_types_03(
             let offset = arg_u64(args, 2);
             let retptr = arg_u32(args, 3);
             let (fd_cap, flags, _) = get_descriptor(rt, desc_h)?;
-            let bytes = rt.async_state.drain_host_bytes_from_readable(data_h)?;
-            let _ = rt.async_state.stream_drop_readable(data_h);
-            let res = if (flags & crate::fs::DFLAG_WRITE) == 0 {
-                Err(FS_ERR_ACCESS)
-            } else {
-                write_all_fd_bytes(fd_cap, Some(offset), false, &bytes)
+            if (flags & crate::fs::DFLAG_WRITE) == 0 {
+                let _ = rt.async_state.stream_drop_readable(data_h);
+                write_retptr(mem_id, retptr, &[1u8, FS_ERR_ACCESS])?;
+                return Ok(DispatchStep::Done(Vec::new()));
+            }
+            let sink = CallerResultSink {
+                mem_id,
+                realloc_slot: realloc,
+                encoding,
+                retptr,
+                result_ty: Some(result_unit_enum_type(37)),
             };
-            let out = match res {
-                Ok(()) => [0u8, 0],
-                Err(e) => [1u8, e],
-            };
-            write_retptr(mem_id, retptr, &out)?;
-            Ok(finish_async_or_sync(
-                is_async,
-                DispatchStep::Done(Vec::new()),
-            ))
+            match rt.async_state.attach_fd_write_consumer(
+                data_h,
+                fd_cap,
+                Some(offset),
+                false,
+                false,
+                HostErrStyle::FsError,
+                sink,
+            )? {
+                Ok(Some(sub_h)) => Ok(finish_subtask_for_sync_or_async(rt, is_async, sub_h)),
+                Ok(None) => {
+                    write_retptr(mem_id, retptr, &[0u8, 0])?;
+                    Ok(DispatchStep::Done(Vec::new()))
+                }
+                Err(e) => {
+                    write_retptr(mem_id, retptr, &[1u8, e])?;
+                    Ok(DispatchStep::Done(Vec::new()))
+                }
+            }
         }
         "[method]descriptor.append-via-stream" => {
             let desc_h = arg_u32(args, 0);
             let data_h = arg_u32(args, 1);
             let retptr = arg_u32(args, 2);
             let (fd_cap, flags, _) = get_descriptor(rt, desc_h)?;
-            let bytes = rt.async_state.drain_host_bytes_from_readable(data_h)?;
-            let _ = rt.async_state.stream_drop_readable(data_h);
-            let res = if (flags & crate::fs::DFLAG_WRITE) == 0 {
-                Err(FS_ERR_ACCESS)
-            } else {
-                write_all_fd_bytes(fd_cap, None, true, &bytes)
+            if (flags & crate::fs::DFLAG_WRITE) == 0 {
+                let _ = rt.async_state.stream_drop_readable(data_h);
+                write_retptr(mem_id, retptr, &[1u8, FS_ERR_ACCESS])?;
+                return Ok(DispatchStep::Done(Vec::new()));
+            }
+            let sink = CallerResultSink {
+                mem_id,
+                realloc_slot: realloc,
+                encoding,
+                retptr,
+                result_ty: Some(result_unit_enum_type(37)),
             };
-            let out = match res {
-                Ok(()) => [0u8, 0],
-                Err(e) => [1u8, e],
-            };
-            write_retptr(mem_id, retptr, &out)?;
-            Ok(finish_async_or_sync(
-                is_async,
-                DispatchStep::Done(Vec::new()),
-            ))
+            match rt.async_state.attach_fd_write_consumer(
+                data_h,
+                fd_cap,
+                None,
+                true,
+                false,
+                HostErrStyle::FsError,
+                sink,
+            )? {
+                Ok(Some(sub_h)) => Ok(finish_subtask_for_sync_or_async(rt, is_async, sub_h)),
+                Ok(None) => {
+                    write_retptr(mem_id, retptr, &[0u8, 0])?;
+                    Ok(DispatchStep::Done(Vec::new()))
+                }
+                Err(e) => {
+                    write_retptr(mem_id, retptr, &[1u8, e])?;
+                    Ok(DispatchStep::Done(Vec::new()))
+                }
+            }
         }
         "[method]descriptor.read-directory" => {
             let desc_h = arg_u32(args, 0);
@@ -502,48 +494,23 @@ fn dispatch_fs_types_03(
                 ResolvedType::Prim(PlanPrim::String),
             ]);
             let fut_ty = result_unit_enum_type(37);
-            let (items, fut_val) = if !is_dir {
-                (
-                    Vec::new(),
-                    CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(u32::from(
-                        FS_ERR_NOT_DIRECTORY,
-                    )))))),
-                )
+            let (stream_h, future_h) = if !is_dir {
+                let sh = rt.async_state.stream_empty_eof(entry_ty)?;
+                let fh = rt.async_state.future_from_host(
+                    Some(fut_ty),
+                    Some(Some(CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(
+                        u32::from(FS_ERR_NOT_DIRECTORY),
+                    ))))))),
+                )?;
+                (sh, fh)
             } else {
-                let mut cookie = 0u64;
-                let mut eof = false;
-                let mut raw_q = VecDeque::new();
-                let mut err_code: Option<u8> = None;
-                let mut entries = Vec::new();
-                while !eof && entries.len() < 16_384 {
-                    if let Err(e) = read_next_dir_batch(fd_cap, &mut cookie, &mut raw_q, &mut eof) {
-                        err_code = Some(e);
-                        break;
-                    }
-                    while let Some(it) = raw_q.pop_front() {
-                        match it {
-                            Ok((dt, nm)) => entries.push(CanonVal::Record(vec![
-                                CanonVal::Enum(u32::from(dt)),
-                                CanonVal::String(nm),
-                            ])),
-                            Err(e) => {
-                                err_code = Some(e);
-                                eof = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                let fv = match err_code {
-                    None => CanonVal::Result(Ok(None)),
-                    Some(e) => CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(u32::from(e)))))),
-                };
-                (entries, fv)
+                // Live incremental directory stream (no entry limit!).
+                let fh = rt.async_state.future_from_host(Some(fut_ty), None)?;
+                let sh = rt
+                    .async_state
+                    .stream_from_host_dir(entry_ty, fd_cap, Some(fh))?;
+                (sh, fh)
             };
-            let stream_h = rt.async_state.stream_from_host_values(entry_ty, items)?;
-            let future_h = rt
-                .async_state
-                .future_from_host(Some(fut_ty), Some(Some(fut_val)))?;
             write_stream_future_pair(mem_id, retptr, stream_h, future_h)
         }
         _ => {
@@ -750,32 +717,10 @@ fn dispatch_sockets_types_03(
             if let Some(HostResource::TcpSocket { state: st, .. }) = rt.resources.get_mut(sock_h) {
                 *st = TcpState::Listening;
             }
-            // Accept ready pending peers non-blockingly so `listen` never hangs
-            // when no client has connected yet.
-            let mut accepted = Vec::new();
-            while crate::wasi_core::fd_poll_ready_now(cap_handle, crate::host::IO_POLL_IN)
-                && accepted.len() < 64
-            {
-                let accept_cqe = ring_submit_one(GuestSqe {
-                    opcode: OP_NET_ACCEPT,
-                    handle: cap_handle,
-                    ..GuestSqe::default()
-                });
-                if accept_cqe.status < 0 {
-                    break;
-                }
-                let peer_h = rt.resources.insert(HostResource::TcpSocket {
-                    cap_handle: accept_cqe.aux,
-                    family,
-                    state: TcpState::Connected,
-                    backlog: 128,
-                })?;
-                accepted.push(CanonVal::Own(peer_h));
-            }
-            let elem_ty = ResolvedType::Own(crate::canon::ResourceExpectation::Host(
-                crate::plan::HostResourceKind::TcpSocket,
-            ));
-            let stream_h = rt.async_state.stream_from_host_values(elem_ty, accepted)?;
+            // Return an open live TCP accept stream driven via OP_IO_POLL(IO_POLL_IN).
+            let stream_h = rt
+                .async_state
+                .stream_from_host_tcp_accept(cap_handle, family)?;
             let mut out = [0u8; 8];
             out[0] = 0; // Ok
             out[4..8].copy_from_slice(&stream_h.to_le_bytes());
@@ -787,83 +732,65 @@ fn dispatch_sockets_types_03(
             let data_h = arg_u32(args, 1);
             let retptr = arg_u32(args, 2);
             let (cap_handle, _, state) = get_tcp(rt, sock_h)?;
-            let bytes = rt.async_state.drain_host_bytes_from_readable(data_h)?;
-            let _ = rt.async_state.stream_drop_readable(data_h);
             if state != TcpState::Connected {
+                let _ = rt.async_state.stream_drop_readable(data_h);
                 write_retptr(mem_id, retptr, &[1, SOCK_ERR_INVALID_STATE])?;
-                return Ok(finish_async_or_sync(
-                    is_async,
-                    DispatchStep::Done(Vec::new()),
-                ));
+                return Ok(DispatchStep::Done(Vec::new()));
             }
-            let mut sent = 0usize;
-            let mut err_code: Option<u8> = None;
-            while sent < bytes.len() {
-                let chunk = &bytes[sent..(sent + MAX_IO_CHUNK_BYTES).min(bytes.len())];
-                let cqe = ring_submit_one(GuestSqe {
-                    opcode: OP_NET_SEND,
-                    handle: cap_handle,
-                    ptr: chunk.as_ptr() as u32,
-                    len: chunk.len() as u32,
-                    ..GuestSqe::default()
-                });
-                if cqe.status < 0 {
-                    err_code = Some(cqe_to_sock_error(cqe));
-                    break;
-                }
-                let n = cqe.status as usize;
-                if n == 0 {
-                    break;
-                }
-                sent += n;
-            }
-            let out = match err_code {
-                None => [0u8, 0],
-                Some(e) => [1u8, e],
+            let sink = CallerResultSink {
+                mem_id,
+                realloc_slot: realloc,
+                encoding,
+                retptr,
+                result_ty: Some(result_unit_enum_type(21)),
             };
-            write_retptr(mem_id, retptr, &out)?;
-            Ok(finish_async_or_sync(
-                is_async,
-                DispatchStep::Done(Vec::new()),
-            ))
+            match rt.async_state.attach_fd_write_consumer(
+                data_h,
+                cap_handle,
+                None,
+                false,
+                true,
+                HostErrStyle::SockError,
+                sink,
+            )? {
+                Ok(Some(sub_h)) => Ok(finish_subtask_for_sync_or_async(rt, is_async, sub_h)),
+                Ok(None) => {
+                    write_retptr(mem_id, retptr, &[0u8, 0])?;
+                    Ok(DispatchStep::Done(Vec::new()))
+                }
+                Err(e) => {
+                    write_retptr(mem_id, retptr, &[1u8, e])?;
+                    Ok(DispatchStep::Done(Vec::new()))
+                }
+            }
         }
         "[method]tcp-socket.receive" => {
             let sock_h = arg_u32(args, 0);
             let retptr = arg_u32(args, 1);
             let (cap_handle, _, state) = get_tcp(rt, sock_h)?;
             let fut_ty = result_unit_enum_type(21);
-            let (data, fut_val) = if state != TcpState::Connected {
-                (
-                    Vec::new(),
-                    CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(u32::from(
-                        SOCK_ERR_INVALID_STATE,
-                    )))))),
-                )
+            let (stream_h, future_h) = if state != TcpState::Connected {
+                let sh = rt.async_state.stream_from_host_bytes(Vec::new(), true)?;
+                let fh = rt.async_state.future_from_host(
+                    Some(fut_ty),
+                    Some(Some(CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(
+                        u32::from(SOCK_ERR_INVALID_STATE),
+                    ))))))),
+                )?;
+                (sh, fh)
             } else {
-                let mut buf = vec![0u8; 64 * 1024];
-                let cqe = ring_submit_one(GuestSqe {
-                    opcode: OP_NET_RECV,
-                    handle: cap_handle,
-                    ptr: buf.as_mut_ptr() as u32,
-                    len: buf.len() as u32,
-                    ..GuestSqe::default()
-                });
-                if cqe.status < 0 {
-                    (
-                        Vec::new(),
-                        CanonVal::Result(Err(Some(Box::new(CanonVal::Enum(u32::from(
-                            cqe_to_sock_error(cqe),
-                        )))))),
-                    )
-                } else {
-                    buf.truncate(cqe.status as usize);
-                    (buf, CanonVal::Result(Ok(None)))
-                }
+                // Live non-blocking TCP receive stream across unlimited chunks until EOF.
+                let fh = rt.async_state.future_from_host(Some(fut_ty), None)?;
+                let sh = rt.async_state.stream_from_host_fd(
+                    cap_handle,
+                    None,
+                    true,
+                    true,
+                    Some(fh),
+                    HostErrStyle::SockError,
+                )?;
+                (sh, fh)
             };
-            let stream_h = rt.async_state.stream_from_host_bytes(data, true)?;
-            let future_h = rt
-                .async_state
-                .future_from_host(Some(fut_ty), Some(Some(fut_val)))?;
             write_stream_future_pair(mem_id, retptr, stream_h, future_h)
         }
         "[method]tcp-socket.get-local-address" => {

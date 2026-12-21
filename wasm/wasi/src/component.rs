@@ -2254,6 +2254,7 @@ impl ComponentRuntime {
                         ptr,
                         len,
                     },
+                    &mut self.resources,
                 )?;
                 if res == BLOCKED && !is_async {
                     if self.async_state.is_in_stackful_sub_fiber() {
@@ -2329,7 +2330,8 @@ impl ComponentRuntime {
             }
             LoweredAction::StreamDropWritable => {
                 let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                self.async_state.stream_drop_writable(h)?;
+                self.async_state
+                    .stream_drop_writable(h, &mut self.resources)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::FutureNew { elem_ty } => {

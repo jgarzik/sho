@@ -534,14 +534,6 @@ fn dispatch_http_client_03(
         let _ = rt.async_state.future_drop_readable(fh);
     }
 
-    let body = if let Some(sh) = body_stream {
-        let b = rt.async_state.drain_host_bytes_from_readable(sh)?;
-        let _ = rt.async_state.stream_drop_readable(sh);
-        b
-    } else {
-        body_bytes.unwrap_or_default()
-    };
-
     let pending = PendingHttpRequest {
         method,
         scheme,
@@ -553,6 +545,53 @@ fn dispatch_http_client_03(
         first_byte_timeout: first_byte_timeout_ns,
         between_bytes_timeout: between_bytes_timeout_ns,
     };
+
+    let (pending, trailers, body) = if let Some(sh) = body_stream {
+        let sink = crate::async_abi::CallerResultSink {
+            mem_id,
+            realloc_slot: None,
+            encoding: StringEncoding::Utf8,
+            retptr,
+            result_ty: None,
+        };
+        match rt.async_state.attach_http_send_consumer(
+            sh,
+            rt.svc_handle,
+            pending,
+            trailers,
+            sink,
+        )? {
+            Ok(sub_h) => {
+                if is_async {
+                    return Ok(DispatchStep::AsyncSubtaskStatus(
+                        crate::async_abi::pack_subtask_start(
+                            crate::async_abi::SUBTASK_STARTED,
+                            sub_h,
+                        ),
+                    ));
+                } else if rt.async_state.is_in_stackful_sub_fiber() {
+                    return Ok(DispatchStep::FiberYieldWait {
+                        tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        handle: sub_h,
+                        mem_id: None,
+                        retptr: 0,
+                    });
+                } else {
+                    return Ok(DispatchStep::DriveSyncWait {
+                        tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
+                        handle: sub_h,
+                        caller_lower: None,
+                        result_ty: None,
+                        caller_retptr: None,
+                    });
+                }
+            }
+            Err(ready) => ready,
+        }
+    } else {
+        (pending, trailers, body_bytes.unwrap_or_default())
+    };
+
     match execute_http_request(rt.svc_handle, &pending, &body, trailers.as_deref()) {
         Ok((status_code, resp_headers, resp_body, resp_trailers)) => {
             let resp_h = rt.resources.insert(HostResource::HttpResponse {

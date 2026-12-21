@@ -1155,7 +1155,7 @@ mod abi {
             let ActiveRuntime::Component(rt) = &mut *g else {
                 return Err("component runtime unavailable".to_owned());
             };
-            rt.async_state.poll_ring(block)
+            rt.async_state.poll_ring(block, &mut rt.resources)
         })?;
         flush_deferred_lowers()?;
         Ok(progressed)
@@ -2699,9 +2699,13 @@ mod tests {
             ptr: 0,
             len: 5,
         };
-        assert_eq!(st.stream_read(sr, dummy_buf).unwrap(), BLOCKED);
+        let mut res_tbl = ResourceTable::default();
+        assert_eq!(
+            st.stream_read(sr, dummy_buf, &mut res_tbl).unwrap(),
+            BLOCKED
+        );
         // Dropping writable end wakes reader with RETURN_DROPPED in ws1.
-        st.stream_drop_writable(sw).unwrap();
+        st.stream_drop_writable(sw, &mut res_tbl).unwrap();
         // Moving `sr` from ws1 -> ws2 migrates its queued event to ws2!
         st.waitable_join(sr, ws2).unwrap();
         assert!(st.pop_waitable_set_event(ws1).unwrap().is_none());
@@ -2734,5 +2738,42 @@ mod tests {
         st.future_drop_readable(fr).unwrap();
         st.future_drop_writable(fw).unwrap();
         st.waitable_set_drop(ws3).unwrap();
+
+        // 5. Finding #7: cancel-read on a waitable-set-joined stream/future whose
+        //    completion is already queued on `ws.ready` returns the completed
+        //    payload and removes the stale event from `ws`.
+        let (sr4, sw4) = st.stream_new(None).unwrap();
+        let ws4 = st.waitable_set_new().unwrap();
+        st.waitable_join(sr4, ws4).unwrap();
+        assert_eq!(
+            st.stream_read(sr4, dummy_buf, &mut res_tbl).unwrap(),
+            BLOCKED
+        );
+        // Writer completes 5 unit items -> queues EVENT_STREAM_READ(COMPLETED, 5) on ws4.
+        assert_eq!(
+            st.stream_write(sw4, dummy_buf).unwrap(),
+            pack_stream_result(RETURN_COMPLETED, 5)
+        );
+        // Guest calls stream.cancel-read before waitable-set.wait -> must get COMPLETED(5),
+        // NOT CANCELLED(0), and ws4 must have no stale event left behind!
+        assert_eq!(
+            st.stream_cancel_read(sr4).unwrap(),
+            pack_stream_result(RETURN_COMPLETED, 5)
+        );
+        assert!(st.pop_waitable_set_event(ws4).unwrap().is_none());
+        st.stream_drop_readable(sr4).unwrap();
+        st.stream_drop_writable(sw4, &mut res_tbl).unwrap();
+        st.waitable_set_drop(ws4).unwrap();
+
+        let (fr4, fw4) = st.future_new(None).unwrap();
+        let ws5 = st.waitable_set_new().unwrap();
+        st.waitable_join(fr4, ws5).unwrap();
+        assert_eq!(st.future_read(fr4, dummy_buf).unwrap(), BLOCKED);
+        assert_eq!(st.future_write(fw4, dummy_buf).unwrap(), RETURN_COMPLETED);
+        assert_eq!(st.future_cancel_read(fr4).unwrap(), RETURN_COMPLETED);
+        assert!(st.pop_waitable_set_event(ws5).unwrap().is_none());
+        st.future_drop_readable(fr4).unwrap();
+        st.future_drop_writable(fw4).unwrap();
+        st.waitable_set_drop(ws5).unwrap();
     }
 }
