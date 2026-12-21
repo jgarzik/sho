@@ -1202,7 +1202,7 @@ impl<'a> CtrlFrame<'a> {
 
 #[inline]
 fn may_hold_gc_ref(registry: &TypeRegistry, ty: CanonValType) -> bool {
-    crate::gc::storage_may_hold_gc_ref(registry, crate::types::CanonStorageType::Val(ty))
+    registry.storage_may_hold_gc_ref(crate::types::CanonStorageType::Val(ty))
 }
 
 struct FuncValidator<'a> {

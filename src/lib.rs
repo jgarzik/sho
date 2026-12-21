@@ -17,8 +17,9 @@ use std::sync::{Arc, OnceLock};
 pub mod aot;
 #[doc(hidden)]
 pub mod binary;
-pub mod cache;
+pub(crate) mod cache;
 pub mod component;
+#[doc(hidden)]
 pub mod types;
 pub(crate) mod validate;
 pub mod wit;
@@ -43,44 +44,30 @@ pub(crate) mod runtime;
 pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
+pub(crate) mod vm_abi;
 pub(crate) mod wx_arena;
 pub(crate) mod x64;
 
 pub use binary::{
-    ArrayType, CatchClause, CompositeType, DecodeConfig, DecodeError, ExportKind, FieldType,
-    FuncType, GcInstr, GlobalType, HeapType, Limits, MemType, PackedType, RecGroup, RefType,
-    SimdInstr, StorageType, StructType, SubType, TableDef, TableType, TagType, ValType,
+    DecodeConfig, DecodeError, GlobalType, HeapType, Limits, MemType, RefType, TableType, ValType,
 };
 pub use cache::{CodeCache, CodeCacheKey};
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
-pub use gc::{DEFAULT_MAX_GC_BYTES, DEFAULT_MAX_GC_OBJECTS, GcRef, I31};
+pub use gc::{GcRef, I31};
 pub use ipc::{
-    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DEFAULT_MAX_OPEN_FDS, DomainId,
-    NetAddrRule, NetPolicy, ProcPolicy, Rights, ServiceHandler,
+    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, NetAddrRule, NetPolicy,
+    ProcPolicy, Rights, ServiceHandler,
 };
 pub use kernel::{
-    CompletionRing, Cqe, CqeResult, DEFAULT_MAX_DYNAMIC_CODE_BYTES, DEFAULT_MAX_DYNAMIC_INSTANCES,
-    DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES, DEFAULT_MAX_DYNAMIC_MODULE_BYTES,
-    DEFAULT_MAX_DYNAMIC_MODULES, DEFAULT_MAX_SUB_FIBERS, DEFAULT_SUB_FIBER_STACK_BYTES,
-    DomainHandle, DomainOutcome, DomainSpec, DomainStats, Kernel, LogSink, PrecompiledModule,
-    RingError, Sqe,
+    CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, DomainStats, Kernel,
+    LogSink, PrecompiledModule, RingError, Sqe,
 };
-pub use memory::{CodeArena, CodeOffset, MemoryError};
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
-    HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, RawVal,
-    Store, TableHandle, TagHandle, Val,
+    HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, Store,
+    TableHandle, TagHandle, Val,
 };
 pub use trap::Trap;
-pub use types::{
-    CanonArrayType, CanonCompositeType, CanonFieldType, CanonFuncType, CanonHeapType,
-    CanonRecGroup, CanonRefType, CanonStorageType, CanonStructType, CanonSubType, CanonValType,
-    CanonicalTypeEntry, CanonicalTypeId, CompositeKind, TypeRegistry, TypeRegistryError,
-};
-pub use wx_arena::{
-    WX_DEFAULT_MAX_RETAINED_FREE_SLABS, WX_DEFAULT_RECLAIM_BATCH_PAGES, WX_MAX_POOLED_BYTES,
-    WX_SLAB_BYTES, WxArenaConfig, WxArenaPool, WxArenaStats, WxPageState,
-};
 
 /// Reusable WebAssembly compilation engine holding decode/compile limits and
 /// an optional authenticated [`CodeCache`] for Cranelift Tier-2 artifacts.
@@ -150,25 +137,13 @@ impl Engine {
     }
 }
 
-/// Returns a diagnostic snapshot of the process-wide strict single-mapping W^X
-/// 2 MiB slab pool (fragmentation, VMA run count, syscall counters, quarantines).
-pub fn wx_arena_stats() -> WxArenaStats {
-    wx_arena::global_wx_pool().stats()
-}
-
-/// Reclaims all retired pages in the process-wide W^X slab pool via coalesced
-/// `mprotect(RW)` transitions and unmaps excess idle slabs.
-pub fn wx_arena_reclaim_retired() {
-    wx_arena::global_wx_pool().reclaim_retired();
-}
-
 /// Returns the crate version string.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
 /// Returns the cached host OS virtual memory page size in bytes.
-pub fn host_page_size() -> usize {
+pub(crate) fn host_page_size() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns a

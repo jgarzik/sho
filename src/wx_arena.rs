@@ -75,6 +75,7 @@ pub enum WxPageState {
     Quarantined,
 }
 
+#[cfg(test)]
 impl WxPageState {
     #[inline]
     fn hw_prot_class(self) -> u8 {
@@ -88,8 +89,9 @@ impl WxPageState {
 
 /// Diagnostic snapshot of a [`WxArenaPool`] tracking fragmentation, VMA runs,
 /// syscall counts, and fail-closed quarantines.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WxArenaStats {
+pub(crate) struct WxArenaStats {
     pub total_slabs: usize,
     pub free_slabs: usize,
     pub quarantined_slabs: usize,
@@ -301,6 +303,7 @@ impl SlabMeta {
         runs
     }
 
+    #[cfg(test)]
     fn vma_run_count(&self) -> usize {
         let mut runs = 0usize;
         let mut prev: Option<u8> = None;
@@ -474,6 +477,7 @@ impl WxArenaPoolInner {
         drop(to_unmap);
     }
 
+    #[cfg(test)]
     fn reclaim_all_retired(&self) {
         let leases = {
             let mut st = self.lock_state();
@@ -905,13 +909,15 @@ impl WxArenaPool {
 
     /// Reclaims all `Retired` pages across all slabs via coalesced `mprotect(RW)`
     /// transitions and unmaps excess completely-free slabs.
-    pub fn reclaim_retired(&self) {
+    #[cfg(test)]
+    pub(crate) fn reclaim_retired(&self) {
         self.inner.reclaim_all_retired();
     }
 
     /// Explicitly unmaps completely-free slabs beyond `max_keep` (useful under
     /// memory pressure).
-    pub fn trim_free_slabs(&self, max_keep: usize) {
+    #[cfg(test)]
+    pub(crate) fn trim_free_slabs(&self, max_keep: usize) {
         let to_unmap = {
             let mut st = self.inner.lock_state();
             st.take_excess_free_slabs(max_keep)
@@ -921,7 +927,8 @@ impl WxArenaPool {
 
     /// Returns a point-in-time diagnostic snapshot of slab/page states,
     /// fragmentation, estimated VMA runs, and syscall counts.
-    pub fn stats(&self) -> WxArenaStats {
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> WxArenaStats {
         let st = self.inner.lock_state();
         let mut stats = WxArenaStats {
             total_slabs: st.slabs.len(),

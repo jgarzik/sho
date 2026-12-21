@@ -23,8 +23,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::binary::PackedType;
-use crate::runtime::{RawVal, ValSlot};
 use crate::types::{CanonHeapType, CanonStorageType, CanonValType, CanonicalTypeId, TypeRegistry};
+use crate::vm_abi::{RawVal, ValSlot};
 
 /// Default upper bound on live WasmGC objects per [`crate::Store`].
 pub const DEFAULT_MAX_GC_OBJECTS: usize = 1_000_000;
@@ -978,13 +978,7 @@ impl GcHeap {
 /// (either `Any`-hierarchy or `Extern`-hierarchy via `extern.convert_any`).
 #[inline]
 pub(crate) fn storage_may_hold_gc_ref(registry: &TypeRegistry, storage: CanonStorageType) -> bool {
-    match storage {
-        CanonStorageType::Val(CanonValType::Ref(rt)) => matches!(
-            registry.top_heap_type(rt.heap),
-            Some(CanonHeapType::Any | CanonHeapType::Extern)
-        ),
-        _ => false,
-    }
+    registry.storage_may_hold_gc_ref(storage)
 }
 
 #[cfg(test)]
