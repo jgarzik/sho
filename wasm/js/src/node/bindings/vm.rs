@@ -227,6 +227,15 @@ pub(super) fn b_resolve_module(
     }
 }
 
+pub(super) fn b_node_manifest(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    crate::node::manifest::build_js_manifest(rt)
+}
+
 pub(super) fn b_builtin_modules(
     rt: &mut Runtime,
     _this: JsValue,

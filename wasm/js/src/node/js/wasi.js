@@ -53,23 +53,23 @@
   const SUBCLOCKFLAGS_ABSTIME = 1;
   const EVENTRWFLAGS_HANGUP = 1;
 
-  // Kernel `OP_CLOCK_NOW` & `OP_FS_UTIMENS` constants.
-  const CLOCK_REALTIME_NS = 1;
-  const CLOCK_MONOTONIC_NS = 2;
-  const CLOCK_REALTIME_RES = 3;
-  const CLOCK_MONOTONIC_RES = 4;
-  const FS_UTIME_NOW = 0x3fffffffn;
-  const FS_UTIME_OMIT = 0x3ffffffen;
+  // Kernel `OP_CLOCK_NOW`, `OP_FS_UTIMENS`, and `OP_FS_OPENAT` constants from Rust `sho-abi`.
+  const abi = internal.manifest.abi;
+  const CLOCK_REALTIME_NS = abi.CLOCK_REALTIME_NS;
+  const CLOCK_MONOTONIC_NS = abi.CLOCK_MONOTONIC_NS;
+  const CLOCK_REALTIME_RES = abi.CLOCK_REALTIME_RES;
+  const CLOCK_MONOTONIC_RES = abi.CLOCK_MONOTONIC_RES;
+  const FS_UTIME_NOW = BigInt(abi.FS_UTIME_NOW);
+  const FS_UTIME_OMIT = BigInt(abi.FS_UTIME_OMIT);
 
-  // Kernel `OP_FS_OPENAT` flag bits.
-  const FS_OPEN_READ = 1 << 0;
-  const FS_OPEN_WRITE = 1 << 1;
-  const FS_OPEN_CREATE = 1 << 2;
-  const FS_OPEN_TRUNC = 1 << 3;
-  const FS_OPEN_APPEND = 1 << 4;
-  const FS_OPEN_EXCL = 1 << 5;
-  const FS_OPEN_DIRECTORY = 1 << 6;
-  const FS_OPEN_NOFOLLOW = 1 << 7;
+  const FS_OPEN_READ = abi.FS_OPEN_READ;
+  const FS_OPEN_WRITE = abi.FS_OPEN_WRITE;
+  const FS_OPEN_CREATE = abi.FS_OPEN_CREATE;
+  const FS_OPEN_TRUNC = abi.FS_OPEN_TRUNC;
+  const FS_OPEN_APPEND = abi.FS_OPEN_APPEND;
+  const FS_OPEN_EXCL = abi.FS_OPEN_EXCL;
+  const FS_OPEN_DIRECTORY = abi.FS_OPEN_DIRECTORY;
+  const FS_OPEN_NOFOLLOW = abi.FS_OPEN_NOFOLLOW;
 
   // WASI Preview 1 capability right bits.
   const RIGHT_FD_DATASYNC = 1n << 0n;

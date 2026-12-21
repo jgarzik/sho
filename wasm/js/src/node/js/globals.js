@@ -3,57 +3,11 @@
 
   const g = globalThis;
   const boot = b.bootConfig();
+  const manifest = b.nodeManifest();
 
-  // Bundle IDs must match `wasm/js/src/node/mod.rs::ensure_bundle_loaded`.
-  const BUNDLE_WEB_CORE = 1;
-  const BUNDLE_WEB_EXTRA = 2;
-  const BUNDLE_PATH = 3;
-  const BUNDLE_FS = 4;
-  const BUNDLE_STREAM = 5;
-  const BUNDLE_UTIL_ASSERT = 6;
-  const BUNDLE_MISC_T1 = 7;
-  const BUNDLE_CRYPTO_ZLIB = 8;
-  const BUNDLE_NET_DNS = 9;
-  const BUNDLE_TLS_HTTP = 10;
-  const BUNDLE_PROC = 11;
-  const BUNDLE_WORKER_VM_TEST = 12;
-  const BUNDLE_WASI = 13;
-
-  const MODULE_BUNDLES = Object.assign(Object.create(null), {
-    path: BUNDLE_PATH,
-    'path/posix': BUNDLE_PATH,
-    'path/win32': BUNDLE_PATH,
-    fs: BUNDLE_FS,
-    'fs/promises': BUNDLE_FS,
-    stream: BUNDLE_STREAM,
-    'stream/consumers': BUNDLE_STREAM,
-    'stream/promises': BUNDLE_STREAM,
-    'stream/web': BUNDLE_STREAM,
-    events: BUNDLE_UTIL_ASSERT,
-    assert: BUNDLE_UTIL_ASSERT,
-    'assert/strict': BUNDLE_UTIL_ASSERT,
-    util: BUNDLE_UTIL_ASSERT,
-    'util/types': BUNDLE_UTIL_ASSERT,
-    os: BUNDLE_MISC_T1,
-    querystring: BUNDLE_MISC_T1,
-    url: BUNDLE_MISC_T1,
-    string_decoder: BUNDLE_MISC_T1,
-    timers: BUNDLE_MISC_T1,
-    'timers/promises': BUNDLE_MISC_T1,
-    crypto: BUNDLE_CRYPTO_ZLIB,
-    zlib: BUNDLE_CRYPTO_ZLIB,
-    dns: BUNDLE_NET_DNS,
-    'dns/promises': BUNDLE_NET_DNS,
-    net: BUNDLE_NET_DNS,
-    tls: BUNDLE_TLS_HTTP,
-    http: BUNDLE_TLS_HTTP,
-    https: BUNDLE_TLS_HTTP,
-    child_process: BUNDLE_PROC,
-    worker_threads: BUNDLE_WORKER_VM_TEST,
-    vm: BUNDLE_WORKER_VM_TEST,
-    test: BUNDLE_WORKER_VM_TEST,
-    wasi: BUNDLE_WASI,
-  });
+  const BUNDLE_WEB_CORE = manifest.bundles.web_core;
+  const BUNDLE_WEB_EXTRA = manifest.bundles.web_extra;
+  const MODULE_BUNDLES = manifest.moduleBundles;
 
   // Internal shared registry for per-module lazy built-ins.
   const builtinFactories = Object.create(null);
@@ -61,46 +15,8 @@
   const internal = Object.create(null);
   internal.binding = b;
   internal.boot = boot;
-  const RING_ERRNO_MAP = Object.assign(Object.create(null), {
-    [-1]: ['EACCES', 'permission denied'],
-    [-2]: ['EBADF', 'bad file descriptor'],
-    [-3]: ['EFAULT', 'bad address'],
-    [-4]: ['EMFILE', 'resource limit exceeded'],
-    [-5]: ['ERANGE', 'buffer too small'],
-    [-6]: ['EINVAL', 'invalid argument'],
-    [-7]: ['ECANCELED', 'operation canceled'],
-    [-8]: ['ENOENT', 'no such file or directory'],
-    [-10]: ['EIO', 'i/o error'],
-    1: ['EPERM', 'operation not permitted'],
-    2: ['ENOENT', 'no such file or directory'],
-    4: ['EINTR', 'interrupted system call'],
-    5: ['EIO', 'i/o error'],
-    9: ['EBADF', 'bad file descriptor'],
-    11: ['EAGAIN', 'resource temporarily unavailable'],
-    12: ['ENOMEM', 'not enough memory'],
-    13: ['EACCES', 'permission denied'],
-    14: ['EFAULT', 'bad address'],
-    17: ['EEXIST', 'file already exists'],
-    18: ['EXDEV', 'cross-device link not permitted'],
-    20: ['ENOTDIR', 'not a directory'],
-    21: ['EISDIR', 'illegal operation on a directory'],
-    22: ['EINVAL', 'invalid argument'],
-    24: ['EMFILE', 'too many open files'],
-    28: ['ENOSPC', 'no space left on device'],
-    32: ['EPIPE', 'broken pipe'],
-    36: ['ENAMETOOLONG', 'name too long'],
-    39: ['ENOTEMPTY', 'directory not empty'],
-    40: ['ELOOP', 'too many symbolic links encountered'],
-    98: ['EADDRINUSE', 'address already in use'],
-    99: ['EADDRNOTAVAIL', 'address not available'],
-    103: ['ECONNABORTED', 'software caused connection abort'],
-    104: ['ECONNRESET', 'connection reset by peer'],
-    107: ['ENOTCONN', 'socket is not connected'],
-    110: ['ETIMEDOUT', 'connection timed out'],
-    111: ['ECONNREFUSED', 'connection refused'],
-    113: ['EHOSTUNREACH', 'host is unreachable'],
-    125: ['ECANCELED', 'operation canceled'],
-  });
+  internal.manifest = manifest;
+  const RING_ERRNO_MAP = manifest.errnoMap;
   internal.makeRingError = function makeRingError(status, syscall, osErrno) {
     const key = typeof osErrno === 'number' && osErrno > 0 ? osErrno : status;
     const [code, desc] = RING_ERRNO_MAP[key] || RING_ERRNO_MAP[status] || ['EIO', 'i/o error'];
@@ -110,14 +26,7 @@
     err.syscall = syscall;
     return err;
   };
-  internal.SIGNAL_TO_NUM = Object.freeze({
-    SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
-    SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
-    SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17,
-    SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22,
-    SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27,
-    SIGWINCH: 28, SIGIO: 29, SIGPWR: 30, SIGSYS: 31,
-  });
+  internal.SIGNAL_TO_NUM = Object.freeze(manifest.signals);
   internal.registerBuiltin = function registerBuiltin(name, factory) {
     builtinFactories[name] = factory;
   };
@@ -1254,18 +1163,10 @@
       },
     });
   }
-  for (const name of [
-    'btoa', 'atob', 'TextEncoder', 'TextDecoder', 'URL', 'URLSearchParams',
-    'structuredClone', 'Event', 'CustomEvent', 'EventTarget', 'AbortSignal',
-    'AbortController', 'performance',
-  ]) {
+  for (const name of manifest.webCoreGlobals) {
     defineLazyGlobal(name, BUNDLE_WEB_CORE);
   }
-  for (const name of [
-    'crypto', 'CryptoKey', 'ReadableStream', 'WritableStream',
-    'TransformStream', 'CountQueuingStrategy', 'ByteLengthQueuingStrategy',
-    'Headers', 'Request', 'Response', 'fetch',
-  ]) {
+  for (const name of manifest.webExtraGlobals) {
     defineLazyGlobal(name, BUNDLE_WEB_EXTRA);
   }
 

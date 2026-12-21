@@ -6,47 +6,9 @@ use crate::node::{normalize_posix_path, strip_shebang};
 use crate::runtime::{ModuleExportTarget, ModuleRecord, ModuleStatus, Runtime};
 use crate::value::{JsResult, JsThrow, JsValue, SymId};
 
-/// Built-in `node:*` module names recognized by `shojs`.
-pub const BUILTIN_MODULES: &[&str] = &[
-    "assert",
-    "assert/strict",
-    "buffer",
-    "child_process",
-    "console",
-    "crypto",
-    "dns",
-    "dns/promises",
-    "events",
-    "fs",
-    "fs/promises",
-    "http",
-    "https",
-    "module",
-    "net",
-    "os",
-    "path",
-    "path/posix",
-    "path/win32",
-    "perf_hooks",
-    "process",
-    "querystring",
-    "stream",
-    "stream/consumers",
-    "stream/promises",
-    "stream/web",
-    "string_decoder",
-    "test",
-    "timers",
-    "timers/promises",
-    "tls",
-    "url",
-    "util",
-    "util/types",
-    "vm",
-    "wasi",
-    "worker_threads",
-    "zlib",
-];
+/// Built-in `node:*` module names recognized by `shojs` (single source of
+/// truth in `crate::node::manifest`).
+pub use crate::node::manifest::BUILTIN_MODULES;
 
 pub fn is_builtin_module(name: &str) -> bool {
     let bare = name.strip_prefix("node:").unwrap_or(name);

@@ -16,7 +16,7 @@
     "wasm/js/src/compiler/fast_ops.rs": 2496,
     "wasm/js/src/compiler/mod.rs": 3974,
     "wasm/js/src/intl.rs": 4357,
-    "wasm/js/src/node/mod.rs": 2815,
+    "wasm/js/src/node/mod.rs": 2784,
     "wasm/js/src/parser.rs": 4579,
     "wasm/js/src/runtime/mod.rs": 2139,
     "wasm/js/src/runtime/property.rs": 2886,

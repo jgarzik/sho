@@ -43,8 +43,8 @@ use svc::{
     b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op, b_zlib_open,
 };
 use vm::{
-    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_resolve_module,
-    b_set_node_hooks, b_vm_run_in_context, b_vm_run_in_this_context,
+    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_node_manifest,
+    b_resolve_module, b_set_node_hooks, b_vm_run_in_context, b_vm_run_in_this_context,
 };
 
 use crate::ext::{HostClassOps, HostPropDescriptor, HostPropResult};
@@ -54,9 +54,8 @@ use crate::gc::{
 use crate::host::{
     CLOCK_MONOTONIC_NS, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
     IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, OP_FS_READ, OP_IO_POLL, OP_TIMEOUT, RING_EBUFFER_TOO_SMALL,
-    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT,
-    RING_EPERM, RING_MORE, host_clock_now_ms, host_clock_read_u64, host_poll_sync,
-    host_ring_submit_one,
+    RING_ECANCELED, RING_ECLOSED, RING_EINVAL, RING_EIO, RING_ENOENT, RING_EPERM, RING_MORE,
+    host_clock_now_ms, host_clock_read_u64, host_poll_sync, host_ring_submit_one,
 };
 use crate::node::{
     EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, ImmediateEntry, PendingAsyncOp, SVC_CHDIR,
@@ -309,49 +308,7 @@ pub(super) fn cqe_err(cqe: GuestCqe) -> i32 {
 }
 
 pub(crate) fn ring_status_to_code(status: i32) -> (&'static str, &'static str) {
-    match status {
-        // Negative `sho.ring_enter` status codes
-        RING_ENOENT => ("ENOENT", "no such file or directory"),
-        RING_EPERM => ("EACCES", "permission denied"),
-        RING_EINVAL => ("EINVAL", "invalid argument"),
-        RING_ECLOSED => ("EBADF", "bad file descriptor"),
-        RING_ECANCELED => ("ECANCELED", "operation canceled"),
-        RING_ELIMIT => ("EMFILE", "resource limit exceeded"),
-        RING_EFAULT => ("EFAULT", "bad address"),
-        RING_EBUFFER_TOO_SMALL => ("ERANGE", "buffer too small"),
-        RING_EIO => ("EIO", "i/o error"),
-        // Positive Linux errnos returned by `cqe_err` / `cqe_to_errno` / `NodeState::fs_*`
-        1 => ("EPERM", "operation not permitted"),
-        2 => ("ENOENT", "no such file or directory"),
-        4 => ("EINTR", "interrupted system call"),
-        5 => ("EIO", "i/o error"),
-        9 => ("EBADF", "bad file descriptor"),
-        11 => ("EAGAIN", "resource temporarily unavailable"),
-        12 => ("ENOMEM", "not enough memory"),
-        13 => ("EACCES", "permission denied"),
-        14 => ("EFAULT", "bad address"),
-        17 => ("EEXIST", "file already exists"),
-        18 => ("EXDEV", "cross-device link not permitted"),
-        20 => ("ENOTDIR", "not a directory"),
-        21 => ("EISDIR", "illegal operation on a directory"),
-        22 => ("EINVAL", "invalid argument"),
-        24 => ("EMFILE", "too many open files"),
-        28 => ("ENOSPC", "no space left on device"),
-        32 => ("EPIPE", "broken pipe"),
-        36 => ("ENAMETOOLONG", "name too long"),
-        39 => ("ENOTEMPTY", "directory not empty"),
-        40 => ("ELOOP", "too many symbolic links encountered"),
-        98 => ("EADDRINUSE", "address already in use"),
-        99 => ("EADDRNOTAVAIL", "address not available"),
-        103 => ("ECONNABORTED", "software caused connection abort"),
-        104 => ("ECONNRESET", "connection reset by peer"),
-        107 => ("ENOTCONN", "socket is not connected"),
-        110 => ("ETIMEDOUT", "connection timed out"),
-        111 => ("ECONNREFUSED", "connection refused"),
-        113 => ("EHOSTUNREACH", "host is unreachable"),
-        125 => ("ECANCELED", "operation canceled"),
-        _ => ("EIO", "i/o error"),
-    }
+    crate::node::manifest::lookup_ring_errno(status)
 }
 
 pub(super) fn make_sys_error(
@@ -1545,6 +1502,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
 
     // Boot / Process / Timers / Stdio
     register_binding_fn(rt, r, "bootConfig", b_boot_config, 0);
+    register_binding_fn(rt, r, "nodeManifest", b_node_manifest, 0);
     register_binding_fn(rt, r, "argv", b_argv, 0);
     register_binding_fn(rt, r, "cwd", b_cwd, 0);
     register_binding_fn(rt, r, "chdir", b_chdir, 1);

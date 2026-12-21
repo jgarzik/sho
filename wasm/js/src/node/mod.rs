@@ -9,6 +9,9 @@
 
 pub mod bindings;
 pub mod loader;
+pub mod manifest;
+
+pub use manifest::NODE_BUNDLE_SOURCES;
 
 use std::collections::VecDeque;
 
@@ -1165,40 +1168,6 @@ fn query_proc_info_stdio() -> (u32, u32, u32) {
     }
 }
 
-const GLOBALS_JS: &str = include_str!("js/globals.js");
-const WEB_CORE_JS: &str = include_str!("js/web_core.js");
-const WEB_EXTRA_JS: &str = include_str!("js/web_extra.js");
-const PATH_JS: &str = include_str!("js/path.js");
-const FS_JS: &str = include_str!("js/fs.js");
-const STREAM_JS: &str = include_str!("js/stream.js");
-const UTIL_ASSERT_JS: &str = include_str!("js/util_assert.js");
-const MISC_T1_JS: &str = include_str!("js/misc_t1.js");
-const CRYPTO_ZLIB_JS: &str = include_str!("js/crypto_zlib.js");
-const NET_DNS_JS: &str = include_str!("js/net_dns.js");
-const TLS_HTTP_JS: &str = include_str!("js/tls_http.js");
-const PROC_JS: &str = include_str!("js/proc.js");
-const WORKER_VM_TEST_JS: &str = include_str!("js/worker_vm_test.js");
-const WASI_JS: &str = include_str!("js/wasi.js");
-
-/// Ordered table of all 14 built-in Node/Web JS runtime bundles (`0..14`).
-/// Shared between runtime lazy loading and `precompile_node_bundles` AOT build.
-pub const NODE_BUNDLE_SOURCES: [(&str, &str); 14] = [
-    ("globals", GLOBALS_JS),
-    ("web_core", WEB_CORE_JS),
-    ("web_extra", WEB_EXTRA_JS),
-    ("path", PATH_JS),
-    ("fs", FS_JS),
-    ("stream", STREAM_JS),
-    ("util_assert", UTIL_ASSERT_JS),
-    ("misc_t1", MISC_T1_JS),
-    ("crypto_zlib", CRYPTO_ZLIB_JS),
-    ("net_dns", NET_DNS_JS),
-    ("tls_http", TLS_HTTP_JS),
-    ("proc", PROC_JS),
-    ("worker_vm_test", WORKER_VM_TEST_JS),
-    ("wasi", WASI_JS),
-];
-
 /// Evaluates a built-in Node/Web JS bundle (`0..13`), preferring a host-provided
 /// Cranelift AOT precompiled module via `WASM_CTL_LOAD_PRECOMPILED` and falling
 /// back seamlessly to runtime JS compilation when absent.
@@ -1257,7 +1226,7 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
     res
 }
 
-const LAZY_NODE_GLOBALS: &[&str] = &[
+pub(super) const LAZY_NODE_GLOBALS: &[&str] = &[
     "process",
     "Buffer",
     "require",
@@ -1696,7 +1665,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
 
         let binding = bindings::create_internal_binding_object(&mut rt)?;
         rt.root(binding)?;
-        let init_fn = eval_node_bundle(&mut rt, 0, GLOBALS_JS)?;
+        let init_fn = eval_node_bundle(&mut rt, 0, NODE_BUNDLE_SOURCES[0].1)?;
         rt.root(init_fn)?;
         rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
         let default_console = rt.get_property_sym(global_val, sym_console)?;
