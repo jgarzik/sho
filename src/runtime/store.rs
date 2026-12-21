@@ -2271,6 +2271,32 @@ impl Store {
         self.validate_func_call_args(func_addr, args)
     }
 
+    /// Resolves a mutable `i32` shadow stack-pointer global (`global 0`) for
+    /// `inst_id`, returning its `Store` global address when present.
+    pub(crate) fn instance_shadow_sp_global(&self, inst_id: InstanceId) -> Option<u32> {
+        let gaddr = *self
+            .instances
+            .get(inst_id.id as usize)?
+            .global_ids
+            .first()?;
+        let g = self.globals.get(gaddr as usize)?;
+        if g.ty.mutable && g.ty.val_type == ValType::I32 {
+            Some(gaddr)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_i32_global_raw(&self, gaddr: u32) -> i32 {
+        self.globals[gaddr as usize].val.lo as u32 as i32
+    }
+
+    #[inline]
+    pub(crate) fn write_i32_global_raw(&mut self, gaddr: u32, val: i32) {
+        self.globals[gaddr as usize].val = ValSlot::from_u64(u64::from(val as u32));
+    }
+
     /// Executes a previously validated `func_addr` on the current guarded fiber
     /// stack and returns its result values.
     pub(crate) fn exec_sub_fiber_func(

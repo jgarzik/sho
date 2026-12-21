@@ -1117,6 +1117,22 @@ impl<'a> HostCaller<'a> {
     pub(crate) fn drop_suspended_jit_chain(&mut self, key: u32) {
         self.store.drop_suspended_jit_chain(key);
     }
+
+    #[inline]
+    pub(crate) fn caller_shadow_sp_global(&self) -> Option<u32> {
+        let inst = self.caller_instance()?;
+        self.store.instance_shadow_sp_global(inst)
+    }
+
+    #[inline]
+    pub(crate) fn read_i32_global_raw(&self, gaddr: u32) -> i32 {
+        self.store.read_i32_global_raw(gaddr)
+    }
+
+    #[inline]
+    pub(crate) fn write_i32_global_raw(&mut self, gaddr: u32, val: i32) {
+        self.store.write_i32_global_raw(gaddr, val);
+    }
 }
 
 pub(crate) enum DynamicExportItem {

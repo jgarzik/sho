@@ -2,6 +2,7 @@
 //! Canonical ABI (`wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random`) guest
 //! runtime component for `shoken` / `shomado`.
 
+pub mod async_abi;
 pub mod canon;
 pub mod component;
 pub mod core_scan;
@@ -25,14 +26,21 @@ pub const BOOT_MODE_COMPONENT_SERVE: u8 = 2;
 mod abi {
     use core::cell::RefCell;
 
+    use crate::async_abi::{
+        CALLBACK_EXIT, CALLBACK_POLL, CALLBACK_WAIT, CALLBACK_YIELD, EVENT_NONE,
+        EVENT_TASK_CANCELLED, SUBTASK_RETURN_CANCELLED, SUBTASK_RETURNED, SUBTASK_START_CANCELLED,
+        SUBTASK_STARTED, TaskExecMode, TaskWaitState, YIELD_TAG_SYNC_SUBTASK_WAIT,
+        YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, execute_deferred_lower, unpack_callback_code,
+    };
+    use crate::canon::{CanonVal, LowerCtx, lower_lifted_call_params, lower_lowered_call_result};
     use crate::component::{
-        COMPONENT_CB_BASE, ComponentRuntime, DispatchStep, PlanStep, execute_start_call,
-        finish_dispatch_step,
+        COMPONENT_CB_BASE, ComponentRuntime, DispatchStep, PlanStep, ResolvedRunEntry,
+        execute_start_call, finish_dispatch_step,
     };
     use crate::core_scan::scan_core_module;
     use crate::host::{
-        CoreVal, ipc_recv_all, ipc_send, module_call, module_compile, module_unload,
-        wasm_ctl_instantiate,
+        CoreVal, FiberStep, fiber_drop, fiber_resume, fiber_spawn, fiber_yield, guest_mem_write,
+        ipc_recv_all, ipc_send, module_call, module_compile, module_unload, wasm_ctl_instantiate,
     };
     use crate::plan::decode_plan;
     use crate::preview1::{
@@ -44,7 +52,7 @@ mod abi {
     enum ActiveRuntime {
         None,
         Preview1(WasiPreview1Ctx),
-        Component(ComponentRuntime),
+        Component(Box<ComponentRuntime>),
     }
 
     thread_local! {
@@ -210,6 +218,49 @@ mod abi {
                         Err(e) => Err(e),
                     }
                 }
+                Ok(DispatchStep::FiberYieldWait {
+                    tag,
+                    handle,
+                    mem_id,
+                    retptr,
+                }) => {
+                    let res = fiber_yield([tag, handle, 0, 0])
+                        .map_err(|cqe| format!("sub-fiber yield failed ({})", cqe.status));
+                    res.and_then(|words| {
+                        if tag == YIELD_TAG_WAIT_SET {
+                            let mem =
+                                mem_id.ok_or_else(|| "missing waitable-set memory".to_owned())?;
+                            let mut pair = [0u8; 8];
+                            pair[0..4].copy_from_slice(&words[1].to_le_bytes());
+                            pair[4..8].copy_from_slice(&words[2].to_le_bytes());
+                            if !guest_mem_write(mem, retptr, &pair) {
+                                return Err(
+                                    "guest memory write fault in waitable-set.wait".to_owned()
+                                );
+                            }
+                            Ok(vec![CoreVal::I32(words[0] as i32)])
+                        } else {
+                            Ok(vec![CoreVal::I32(words[0] as i32)])
+                        }
+                    })
+                }
+                Ok(DispatchStep::DriveWaitableSet {
+                    ws_h,
+                    mem_id,
+                    retptr,
+                }) => drive_until_waitable_set(ws_h, mem_id, retptr),
+                Ok(DispatchStep::DrivePollOnce {
+                    ws_h,
+                    mem_id,
+                    retptr,
+                }) => drive_poll_once(ws_h, mem_id, retptr),
+                Ok(DispatchStep::DriveSyncWait {
+                    tag,
+                    handle,
+                    caller_lower,
+                    result_ty,
+                    caller_retptr,
+                }) => drive_until_sync_wait(tag, handle, caller_lower, result_ty, caller_retptr),
                 Ok(other) => finish_dispatch_step(other),
                 Err(e) => Err(e),
             };
@@ -362,8 +413,9 @@ mod abi {
         // any Core `start` or Component `start` function finds an active,
         // unborrowed runtime.
         ACTIVE.with(|c| {
-            *c.borrow_mut() =
-                ActiveRuntime::Component(ComponentRuntime::new(plan, preopens, svc_handle))
+            *c.borrow_mut() = ActiveRuntime::Component(Box::new(ComponentRuntime::new(
+                plan, preopens, svc_handle,
+            )))
         });
 
         loop {
@@ -448,6 +500,717 @@ mod abi {
         }
     }
 
+    fn flush_deferred_lowers() -> Result<(), String> {
+        loop {
+            let next = ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                match &mut *g {
+                    ActiveRuntime::Component(rt) => rt.async_state.deferred_lowers.pop_front(),
+                    _ => None,
+                }
+            });
+            let Some(item) = next else {
+                return Ok(());
+            };
+            execute_deferred_lower(&item)?;
+        }
+    }
+
+    enum NextTaskStep {
+        None,
+        CallbackStart {
+            task_id: u32,
+            slot: u32,
+            lower_ctx: LowerCtx,
+            sig: crate::canon::ResolvedFuncType,
+            args: Vec<CanonVal>,
+        },
+        CallbackInvoke {
+            task_id: u32,
+            callback_slot: u32,
+            event_code: u32,
+            p1: u32,
+            p2: u32,
+        },
+        StackfulStart {
+            task_id: u32,
+            slot: u32,
+            lower_ctx: LowerCtx,
+            sig: crate::canon::ResolvedFuncType,
+            args: Vec<CanonVal>,
+        },
+        StackfulResume {
+            task_id: u32,
+            fiber_id: u32,
+            payload: [u32; 4],
+        },
+    }
+
+    fn pick_next_task_step() -> Result<NextTaskStep, String> {
+        ACTIVE.with(|c| {
+            let mut g = c.borrow_mut();
+            let ActiveRuntime::Component(rt) = &mut *g else {
+                return Err("component runtime unavailable".to_owned());
+            };
+            let st = &mut rt.async_state;
+
+            // Scan queued tasks first, then fall back to any live task whose wait condition cleared.
+            let mut candidates: Vec<u32> = Vec::with_capacity(st.task_queue.len() + st.tasks.len());
+            while let Some(tid) = st.task_queue.pop_front() {
+                if !candidates.contains(&tid) {
+                    candidates.push(tid);
+                }
+            }
+            for &tid in st.tasks.keys() {
+                if !candidates.contains(&tid) {
+                    candidates.push(tid);
+                }
+            }
+
+            let mut deferred = Vec::new();
+            for tid in candidates {
+                if st.active_task_stack.contains(&tid) {
+                    continue;
+                }
+                let Some(task) = st.tasks.get(&tid) else {
+                    continue;
+                };
+                if task.exited {
+                    continue;
+                }
+                let scope_idx = task.target.scope_idx;
+                let bp = st.scope_backpressure.get(&scope_idx).copied().unwrap_or(0);
+                match (task.mode, task.wait_state) {
+                    (TaskExecMode::Callback { started: false, .. }, _) => {
+                        if bp > 0 {
+                            if let Some(t) = st.tasks.get_mut(&tid) {
+                                t.wait_state = TaskWaitState::WaitingBackpressure;
+                            }
+                            continue;
+                        }
+                        let t = st.tasks.get_mut(&tid).unwrap();
+                        let args = t.pending_args.take().unwrap_or_default();
+                        let slot = t.target.core_func_slot;
+                        let lower_ctx = LowerCtx {
+                            mem_id: t.target.mem_id,
+                            realloc_slot: t.target.realloc_slot,
+                            encoding: t.target.encoding,
+                        };
+                        let sig = t.target.sig.clone();
+                        let parent_sub = t.parent_subtask;
+                        let need_notify = !t.notified_started;
+                        t.notified_started = true;
+                        if let TaskExecMode::Callback { started, .. } = &mut t.mode {
+                            *started = true;
+                        }
+                        t.wait_state = TaskWaitState::Runnable;
+                        if need_notify && let Some(sub_h) = parent_sub {
+                            st.transition_subtask(sub_h, SUBTASK_STARTED);
+                        }
+                        for d in deferred {
+                            st.enqueue_task(d);
+                        }
+                        st.active_task_stack.push(tid);
+                        return Ok(NextTaskStep::CallbackStart {
+                            task_id: tid,
+                            slot,
+                            lower_ctx,
+                            sig,
+                            args,
+                        });
+                    }
+                    (
+                        TaskExecMode::Callback {
+                            started: true,
+                            callback_slot,
+                        },
+                        ws,
+                    ) => {
+                        let ev_opt = if task.cancel_requested {
+                            Some((EVENT_TASK_CANCELLED, 0u32, 0u32))
+                        } else {
+                            match ws {
+                                TaskWaitState::Yielded | TaskWaitState::Runnable => {
+                                    Some((EVENT_NONE, 0, 0))
+                                }
+                                TaskWaitState::WaitingSet(wsh) => st
+                                    .pop_waitable_set_event(wsh)?
+                                    .map(|e| (e.code, e.handle, e.payload)),
+                                TaskWaitState::PollingSet(wsh) => {
+                                    let ev = st.pop_waitable_set_event(wsh)?;
+                                    Some(match ev {
+                                        Some(e) => (e.code, e.handle, e.payload),
+                                        None => (EVENT_NONE, 0, 0),
+                                    })
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some((event_code, p1, p2)) = ev_opt {
+                            if let Some(t) = st.tasks.get_mut(&tid) {
+                                if event_code == EVENT_TASK_CANCELLED {
+                                    t.cancel_requested = false;
+                                }
+                                t.wait_state = TaskWaitState::Runnable;
+                            }
+                            for d in deferred {
+                                st.enqueue_task(d);
+                            }
+                            st.active_task_stack.push(tid);
+                            return Ok(NextTaskStep::CallbackInvoke {
+                                task_id: tid,
+                                callback_slot,
+                                event_code,
+                                p1,
+                                p2,
+                            });
+                        }
+                    }
+                    (TaskExecMode::Stackful { fiber_id: None }, _) => {
+                        if bp > 0 {
+                            if let Some(t) = st.tasks.get_mut(&tid) {
+                                t.wait_state = TaskWaitState::WaitingBackpressure;
+                            }
+                            continue;
+                        }
+                        let t = st.tasks.get_mut(&tid).unwrap();
+                        let args = t.pending_args.take().unwrap_or_default();
+                        let slot = t.target.core_func_slot;
+                        let lower_ctx = LowerCtx {
+                            mem_id: t.target.mem_id,
+                            realloc_slot: t.target.realloc_slot,
+                            encoding: t.target.encoding,
+                        };
+                        let sig = t.target.sig.clone();
+                        let parent_sub = t.parent_subtask;
+                        let need_notify = !t.notified_started;
+                        t.notified_started = true;
+                        t.wait_state = TaskWaitState::Runnable;
+                        if need_notify && let Some(sub_h) = parent_sub {
+                            st.transition_subtask(sub_h, SUBTASK_STARTED);
+                        }
+                        for d in deferred {
+                            st.enqueue_task(d);
+                        }
+                        st.active_task_stack.push(tid);
+                        return Ok(NextTaskStep::StackfulStart {
+                            task_id: tid,
+                            slot,
+                            lower_ctx,
+                            sig,
+                            args,
+                        });
+                    }
+                    (
+                        TaskExecMode::Stackful {
+                            fiber_id: Some(fid),
+                        },
+                        ws,
+                    ) => {
+                        let resume_opt = if task.cancel_requested
+                            && matches!(ws, TaskWaitState::WaitingSet(_) | TaskWaitState::Yielded)
+                        {
+                            Some([EVENT_TASK_CANCELLED, 0, 0, 0])
+                        } else {
+                            match ws {
+                                TaskWaitState::Yielded | TaskWaitState::Runnable => {
+                                    Some([0, 0, 0, 0])
+                                }
+                                TaskWaitState::WaitingSet(wsh) => st
+                                    .pop_waitable_set_event(wsh)?
+                                    .map(|e| [e.code, e.handle, e.payload, 0]),
+                                TaskWaitState::SyncWait { tag, handle } => {
+                                    if tag == YIELD_TAG_SYNC_SUBTASK_WAIT {
+                                        let done_st = st.subtasks.get(&handle).and_then(|s| {
+                                            matches!(
+                                                s.state,
+                                                SUBTASK_RETURNED
+                                                    | SUBTASK_START_CANCELLED
+                                                    | SUBTASK_RETURN_CANCELLED
+                                            )
+                                            .then_some(s.state)
+                                        });
+                                        done_st.map(|s| {
+                                            let _ = st.take_stashed_event(handle);
+                                            [s, 0, 0, 0]
+                                        })
+                                    } else {
+                                        st.take_stashed_event(handle).map(|p| [p, 0, 0, 0])
+                                    }
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(payload) = resume_opt {
+                            if let Some(t) = st.tasks.get_mut(&tid) {
+                                if payload[0] == EVENT_TASK_CANCELLED {
+                                    t.cancel_requested = false;
+                                }
+                                t.wait_state = TaskWaitState::Runnable;
+                            }
+                            for d in deferred {
+                                st.enqueue_task(d);
+                            }
+                            st.active_task_stack.push(tid);
+                            return Ok(NextTaskStep::StackfulResume {
+                                task_id: tid,
+                                fiber_id: fid,
+                                payload,
+                            });
+                        }
+                        deferred.push(tid);
+                    }
+                }
+            }
+            Ok(NextTaskStep::None)
+        })
+    }
+
+    fn apply_callback_return(task_id: u32, raw_code: u32) -> Result<(), String> {
+        let (code, ws) = unpack_callback_code(raw_code);
+        ACTIVE.with(|c| {
+            let mut g = c.borrow_mut();
+            let ActiveRuntime::Component(rt) = &mut *g else {
+                return Err("component runtime unavailable".to_owned());
+            };
+            let st = &mut rt.async_state;
+            let Some(task) = st.tasks.get_mut(&task_id) else {
+                return Ok(());
+            };
+            match code {
+                CALLBACK_EXIT => {
+                    task.exited = true;
+                    if !task.returned {
+                        return Err(
+                            "async callback task returned EXIT without calling task.return or task.cancel"
+                                .to_owned(),
+                        );
+                    }
+                }
+                CALLBACK_YIELD => {
+                    task.wait_state = TaskWaitState::Yielded;
+                    st.enqueue_task(task_id);
+                }
+                CALLBACK_WAIT => {
+                    if !st.waitable_sets.contains_key(&ws) {
+                        return Err(format!("callback WAIT on invalid waitable-set {ws}"));
+                    }
+                    task.wait_state = TaskWaitState::WaitingSet(ws);
+                    if st.waitable_sets[&ws].ready.front().is_some() {
+                        st.enqueue_task(task_id);
+                    }
+                }
+                CALLBACK_POLL => {
+                    if !st.waitable_sets.contains_key(&ws) {
+                        return Err(format!("callback POLL on invalid waitable-set {ws}"));
+                    }
+                    task.wait_state = TaskWaitState::PollingSet(ws);
+                    st.enqueue_task(task_id);
+                }
+                other => {
+                    return Err(format!("invalid async callback return code {other}"));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn apply_stackful_step(task_id: u32, fiber_id: u32, step: FiberStep) -> Result<(), String> {
+        match step {
+            FiberStep::Yielded(words) => ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                let ActiveRuntime::Component(rt) = &mut *g else {
+                    return Err("component runtime unavailable".to_owned());
+                };
+                let st = &mut rt.async_state;
+                let tag = words[0];
+                let handle = words[1];
+                match tag {
+                    YIELD_TAG_YIELD => {
+                        if let Some(t) = st.tasks.get_mut(&task_id) {
+                            t.wait_state = TaskWaitState::Yielded;
+                        }
+                        st.enqueue_task(task_id);
+                    }
+                    YIELD_TAG_WAIT_SET => {
+                        if !st.waitable_sets.contains_key(&handle) {
+                            return Err(format!("stackful wait on invalid waitable-set {handle}"));
+                        }
+                        if let Some(t) = st.tasks.get_mut(&task_id) {
+                            t.wait_state = TaskWaitState::WaitingSet(handle);
+                        }
+                        if st.waitable_sets[&handle].ready.front().is_some() {
+                            st.enqueue_task(task_id);
+                        }
+                    }
+                    sync_tag => {
+                        if let Some(t) = st.tasks.get_mut(&task_id) {
+                            t.wait_state = TaskWaitState::SyncWait {
+                                tag: sync_tag,
+                                handle,
+                            };
+                        }
+                    }
+                }
+                Ok(())
+            }),
+            FiberStep::Finished(_) => {
+                fiber_drop(fiber_id);
+                ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let ActiveRuntime::Component(rt) = &mut *g else {
+                        return Err("component runtime unavailable".to_owned());
+                    };
+                    if let Some(task) = rt.async_state.tasks.get_mut(&task_id) {
+                        task.mode = TaskExecMode::Stackful { fiber_id: None };
+                        task.exited = true;
+                        if !task.returned {
+                            return Err(
+                                "stackful async task exited without calling task.return or task.cancel"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    fn step_one_async_task() -> Result<bool, String> {
+        flush_deferred_lowers()?;
+        let step = pick_next_task_step()?;
+        match step {
+            NextTaskStep::None => Ok(false),
+            NextTaskStep::CallbackStart {
+                task_id,
+                slot,
+                lower_ctx,
+                sig,
+                args,
+            } => {
+                let core_args = lower_lifted_call_params(lower_ctx, &sig, &args);
+                let res = core_args.and_then(|ca| {
+                    module_call(slot, &ca).map_err(|cqe| {
+                        format!(
+                            "async task entry trapped (status={}, aux={})",
+                            cqe.status, cqe.aux
+                        )
+                    })
+                });
+                ACTIVE.with(|c| {
+                    if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                        let _ = rt.async_state.active_task_stack.pop();
+                    }
+                });
+                flush_deferred_lowers()?;
+                let vals = res?;
+                let raw = vals.first().map_or(0u32, |v| v.as_i32() as u32);
+                apply_callback_return(task_id, raw)?;
+                Ok(true)
+            }
+            NextTaskStep::CallbackInvoke {
+                task_id,
+                callback_slot,
+                event_code,
+                p1,
+                p2,
+            } => {
+                let res = module_call(
+                    callback_slot,
+                    &[
+                        CoreVal::I32(event_code as i32),
+                        CoreVal::I32(p1 as i32),
+                        CoreVal::I32(p2 as i32),
+                    ],
+                )
+                .map_err(|cqe| {
+                    format!(
+                        "async callback trapped (status={}, aux={})",
+                        cqe.status, cqe.aux
+                    )
+                });
+                ACTIVE.with(|c| {
+                    if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                        let _ = rt.async_state.active_task_stack.pop();
+                    }
+                });
+                flush_deferred_lowers()?;
+                let vals = res?;
+                let raw = vals.first().map_or(0u32, |v| v.as_i32() as u32);
+                apply_callback_return(task_id, raw)?;
+                Ok(true)
+            }
+            NextTaskStep::StackfulStart {
+                task_id,
+                slot,
+                lower_ctx,
+                sig,
+                args,
+            } => {
+                let core_args = match lower_lifted_call_params(lower_ctx, &sig, &args) {
+                    Ok(ca) => ca,
+                    Err(e) => {
+                        ACTIVE.with(|c| {
+                            if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                                let _ = rt.async_state.active_task_stack.pop();
+                            }
+                        });
+                        return Err(e);
+                    }
+                };
+                // Allocate a dedicated 64 KiB WASM shadow stack for this
+                // sub-fiber's `shomado-wasi` trampoline frames so concurrent
+                // sub-fibers never overlap on global 0 (`__stack_pointer`).
+                let shadow_sp_top = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let ActiveRuntime::Component(rt) = &mut *g else {
+                        return 0u32;
+                    };
+                    if let Some(t) = rt.async_state.tasks.get_mut(&task_id) {
+                        t.shadow_stack = vec![0u8; 64 * 1024];
+                        let top = (t.shadow_stack.as_ptr() as usize + t.shadow_stack.len()) & !15;
+                        top as u32
+                    } else {
+                        0
+                    }
+                });
+                let fid = match fiber_spawn(slot, &core_args, shadow_sp_top) {
+                    Ok(id) => id,
+                    Err(cqe) => {
+                        ACTIVE.with(|c| {
+                            if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                                let _ = rt.async_state.active_task_stack.pop();
+                            }
+                        });
+                        return Err(format!("sub-fiber spawn failed ({})", cqe.status));
+                    }
+                };
+                ACTIVE.with(|c| {
+                    if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut()
+                        && let Some(t) = rt.async_state.tasks.get_mut(&task_id)
+                    {
+                        t.mode = TaskExecMode::Stackful {
+                            fiber_id: Some(fid),
+                        };
+                    }
+                });
+                let res = fiber_resume(fid, [0; 4], 0).map_err(|cqe| {
+                    format!(
+                        "stackful async task trapped (status={}, aux={})",
+                        cqe.status, cqe.aux
+                    )
+                });
+                ACTIVE.with(|c| {
+                    if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                        let _ = rt.async_state.active_task_stack.pop();
+                    }
+                });
+                flush_deferred_lowers()?;
+                let fstep = match res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        fiber_drop(fid);
+                        return Err(e);
+                    }
+                };
+                apply_stackful_step(task_id, fid, fstep)?;
+                Ok(true)
+            }
+            NextTaskStep::StackfulResume {
+                task_id,
+                fiber_id,
+                payload,
+            } => {
+                let res = fiber_resume(fiber_id, payload, 0).map_err(|cqe| {
+                    format!(
+                        "stackful async task trapped (status={}, aux={})",
+                        cqe.status, cqe.aux
+                    )
+                });
+                ACTIVE.with(|c| {
+                    if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                        let _ = rt.async_state.active_task_stack.pop();
+                    }
+                });
+                flush_deferred_lowers()?;
+                let fstep = match res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        fiber_drop(fiber_id);
+                        return Err(e);
+                    }
+                };
+                apply_stackful_step(task_id, fiber_id, fstep)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn poll_async_ring(block: bool) -> Result<bool, String> {
+        let progressed = ACTIVE.with(|c| {
+            let mut g = c.borrow_mut();
+            let ActiveRuntime::Component(rt) = &mut *g else {
+                return Err("component runtime unavailable".to_owned());
+            };
+            rt.async_state.poll_ring(block)
+        })?;
+        flush_deferred_lowers()?;
+        Ok(progressed)
+    }
+
+    fn drive_poll_once(ws_h: u32, mem_id: u32, retptr: u32) -> Result<Vec<CoreVal>, String> {
+        let _ = step_one_async_task()?;
+        let _ = poll_async_ring(false)?;
+        let ev = ACTIVE.with(|c| {
+            let mut g = c.borrow_mut();
+            let ActiveRuntime::Component(rt) = &mut *g else {
+                return Err("component runtime unavailable".to_owned());
+            };
+            rt.async_state.pop_waitable_set_event(ws_h)
+        })?;
+        let (code, p1, p2) = match ev {
+            Some(e) => (e.code, e.handle, e.payload),
+            None => (EVENT_NONE, 0, 0),
+        };
+        let mut pair = [0u8; 8];
+        pair[0..4].copy_from_slice(&p1.to_le_bytes());
+        pair[4..8].copy_from_slice(&p2.to_le_bytes());
+        if !guest_mem_write(mem_id, retptr, &pair) {
+            return Err("guest memory write fault in waitable-set.poll".to_owned());
+        }
+        Ok(vec![CoreVal::I32(code as i32)])
+    }
+
+    fn drive_until_waitable_set(
+        ws_h: u32,
+        mem_id: u32,
+        retptr: u32,
+    ) -> Result<Vec<CoreVal>, String> {
+        loop {
+            let ev = ACTIVE.with(|c| {
+                let mut g = c.borrow_mut();
+                let ActiveRuntime::Component(rt) = &mut *g else {
+                    return Err("component runtime unavailable".to_owned());
+                };
+                rt.async_state.pop_waitable_set_event(ws_h)
+            })?;
+            if let Some(e) = ev {
+                let mut pair = [0u8; 8];
+                pair[0..4].copy_from_slice(&e.handle.to_le_bytes());
+                pair[4..8].copy_from_slice(&e.payload.to_le_bytes());
+                if !guest_mem_write(mem_id, retptr, &pair) {
+                    return Err("guest memory write fault in waitable-set.wait".to_owned());
+                }
+                return Ok(vec![CoreVal::I32(e.code as i32)]);
+            }
+            if step_one_async_task()? {
+                continue;
+            }
+            if poll_async_ring(true)? {
+                continue;
+            }
+            return Err(format!(
+                "async deadlock: waitable-set {ws_h} has no runnable tasks or pending host I/O"
+            ));
+        }
+    }
+
+    fn drive_until_sync_wait(
+        tag: u32,
+        handle: u32,
+        caller_lower: Option<LowerCtx>,
+        result_ty: Option<crate::canon::ResolvedType>,
+        caller_retptr: Option<u32>,
+    ) -> Result<Vec<CoreVal>, String> {
+        loop {
+            if tag == YIELD_TAG_SYNC_SUBTASK_WAIT {
+                let done = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let ActiveRuntime::Component(rt) = &mut *g else {
+                        return Err("component runtime unavailable".to_owned());
+                    };
+                    let st = &mut rt.async_state;
+                    let sub_state = st.subtasks.get(&handle).map(|s| (s.state, s.child_task_id));
+                    match sub_state {
+                        Some((
+                            s @ (SUBTASK_RETURNED
+                            | SUBTASK_START_CANCELLED
+                            | SUBTASK_RETURN_CANCELLED),
+                            child_tid,
+                        )) => {
+                            let val = child_tid
+                                .and_then(|tid| st.tasks.get(&tid))
+                                .and_then(|t| t.return_val.clone())
+                                .or_else(|| {
+                                    st.subtasks
+                                        .get_mut(&handle)
+                                        .and_then(|sub| sub.host_result.take())
+                                });
+                            let _ = st.subtask_drop(handle);
+                            Ok(Some((s, val)))
+                        }
+                        Some(_) => Ok(None),
+                        None => Err(format!("invalid subtask handle {handle}")),
+                    }
+                })?;
+                if let Some((state, val)) = done {
+                    if let Some(cl) = caller_lower {
+                        return lower_lowered_call_result(
+                            cl,
+                            result_ty.as_ref(),
+                            val.as_ref(),
+                            caller_retptr,
+                        );
+                    }
+                    return Ok(vec![CoreVal::I32(state as i32)]);
+                }
+            } else {
+                let ready = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    match &mut *g {
+                        ActiveRuntime::Component(rt) => rt.async_state.take_stashed_event(handle),
+                        _ => None,
+                    }
+                });
+                if let Some(code) = ready {
+                    return Ok(vec![CoreVal::I32(code as i32)]);
+                }
+            }
+
+            if step_one_async_task()? {
+                continue;
+            }
+            if poll_async_ring(true)? {
+                continue;
+            }
+            return Err(
+                "async deadlock: synchronous wait has no runnable tasks or pending I/O".to_owned(),
+            );
+        }
+    }
+
+    fn cleanup_async_runtime() {
+        let fids: Vec<u32> = ACTIVE.with(|c| {
+            let mut g = c.borrow_mut();
+            let ActiveRuntime::Component(rt) = &mut *g else {
+                return Vec::new();
+            };
+            rt.async_state.cancel_all_ring_ops();
+            rt.async_state
+                .tasks
+                .values_mut()
+                .filter_map(|t| match &mut t.mode {
+                    TaskExecMode::Stackful { fiber_id } => fiber_id.take(),
+                    _ => None,
+                })
+                .collect()
+        });
+        for fid in fids {
+            fiber_drop(fid);
+        }
+    }
+
     fn run_component_plan(
         export_name: &str,
         preopens: Vec<PreopenSpec>,
@@ -458,43 +1221,135 @@ mod abi {
             return Ok(early_exit);
         }
 
-        let (run_slot, post_return_slot, returns_result) = ACTIVE.with(|c| {
+        let entry = ACTIVE.with(|c| {
             let g = c.borrow();
             match &*g {
-                ActiveRuntime::Component(rt) => rt.resolve_run_slots(export_name),
+                ActiveRuntime::Component(rt) => rt.resolve_run_entry(export_name),
                 _ => Err("component runtime unavailable".to_owned()),
             }
         })?;
 
-        let call_res = module_call(run_slot, &[]);
-        if let Some(pr_slot) = post_return_slot
-            && let Ok(ref vals) = call_res
-        {
-            let _ = module_call(pr_slot, vals);
-        }
+        match entry {
+            ResolvedRunEntry::Sync {
+                slot: run_slot,
+                post_return_slot,
+                returns_result,
+            } => {
+                let call_res = module_call(run_slot, &[]);
+                if let Some(pr_slot) = post_return_slot
+                    && let Ok(ref vals) = call_res
+                {
+                    let _ = module_call(pr_slot, vals);
+                }
+                cleanup_async_runtime();
 
-        let (exit_code, trap_err) = ACTIVE.with(|c| {
-            let mut g = c.borrow_mut();
-            let out = match &*g {
-                ActiveRuntime::Component(rt) => (rt.exit_code, rt.trap_error.clone()),
-                _ => (None, None),
-            };
-            *g = ActiveRuntime::None;
-            out
-        });
+                let (exit_code, trap_err) = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let out = match &*g {
+                        ActiveRuntime::Component(rt) => (rt.exit_code, rt.trap_error.clone()),
+                        _ => (None, None),
+                    };
+                    *g = ActiveRuntime::None;
+                    out
+                });
 
-        if let Some(code) = exit_code {
-            return Ok(code);
-        }
-        if let Some(err) = trap_err {
-            return Err(err);
-        }
-        match call_res {
-            Ok(vals) => {
+                if let Some(code) = exit_code {
+                    return Ok(code);
+                }
+                if let Some(err) = trap_err {
+                    return Err(err);
+                }
+                match call_res {
+                    Ok(vals) => {
+                        let code = if returns_result {
+                            match vals.first() {
+                                Some(CoreVal::I32(0)) | None => 0,
+                                Some(CoreVal::I32(_)) => 1,
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        Ok(code)
+                    }
+                    Err(cqe) => Err(format!(
+                        "component execution trapped (ring status {}, aux {})",
+                        cqe.status, cqe.aux
+                    )),
+                }
+            }
+            ResolvedRunEntry::Async {
+                target,
+                returns_result,
+            } => {
+                let root_tid = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let ActiveRuntime::Component(rt) = &mut *g else {
+                        return Err("component runtime unavailable".to_owned());
+                    };
+                    let (tid, _, _) =
+                        rt.async_state
+                            .spawn_async_task(target, Vec::new(), None, false)?;
+                    Ok(tid)
+                })?;
+
+                let run_err = loop {
+                    let (done, exit_now) = ACTIVE.with(|c| {
+                        let g = c.borrow();
+                        let ActiveRuntime::Component(rt) = &*g else {
+                            return (true, None);
+                        };
+                        let exited = rt.async_state.tasks.get(&root_tid).is_none_or(|t| t.exited);
+                        (exited, rt.exit_code)
+                    });
+                    if done || exit_now.is_some() {
+                        break Ok(());
+                    }
+                    match step_one_async_task() {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => break Err(e),
+                    }
+                    match poll_async_ring(true) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            break Err(
+                                "async deadlock: root task blocked with no pending host I/O"
+                                    .to_owned(),
+                            );
+                        }
+                        Err(e) => break Err(e),
+                    }
+                };
+                cleanup_async_runtime();
+
+                let (exit_code, trap_err, ret_val) = ACTIVE.with(|c| {
+                    let mut g = c.borrow_mut();
+                    let out = match &*g {
+                        ActiveRuntime::Component(rt) => (
+                            rt.exit_code,
+                            rt.trap_error.clone(),
+                            rt.async_state
+                                .tasks
+                                .get(&root_tid)
+                                .and_then(|t| t.return_val.clone()),
+                        ),
+                        _ => (None, None, None),
+                    };
+                    *g = ActiveRuntime::None;
+                    out
+                });
+
+                if let Some(code) = exit_code {
+                    return Ok(code);
+                }
+                if let Some(err) = trap_err {
+                    return Err(err);
+                }
+                run_err?;
                 let code = if returns_result {
-                    match vals.first() {
-                        Some(CoreVal::I32(0)) | None => 0,
-                        Some(CoreVal::I32(_)) => 1,
+                    match ret_val {
+                        Some(CanonVal::Result(Err(_))) => 1,
                         _ => 0,
                     }
                 } else {
@@ -502,10 +1357,6 @@ mod abi {
                 };
                 Ok(code)
             }
-            Err(cqe) => Err(format!(
-                "component execution trapped (ring status {}, aux {})",
-                cqe.status, cqe.aux
-            )),
         }
     }
 
@@ -1255,5 +2106,75 @@ mod tests {
         assert_eq!(meta.imports[0].name, "proc_exit");
         assert_eq!(meta.exports.len(), 1);
         assert_eq!(meta.exports[0].name, "_start");
+    }
+
+    #[test]
+    fn async_state_waitable_sets_backpressure_streams_futures_and_error_contexts() {
+        use crate::async_abi::{
+            AsyncState, BLOCKED, EVENT_FUTURE_READ, EVENT_STREAM_READ, GuestIoBuf,
+            RETURN_COMPLETED, RETURN_DROPPED, pack_stream_result,
+        };
+        use crate::plan::StringEncoding;
+
+        let mut st = AsyncState::new();
+
+        // 1. Error-context creation, lookup, drop, and double-drop rejection.
+        let ec = st.error_context_new("boom".to_owned()).unwrap();
+        assert_eq!(st.error_context_message(ec).unwrap(), "boom");
+        st.error_context_drop(ec).unwrap();
+        assert!(st.error_context_drop(ec).is_err());
+
+        // 2. Backpressure inc/dec + underflow rejection.
+        st.backpressure_inc(0).unwrap();
+        st.backpressure_dec(0).unwrap();
+        assert!(st.backpressure_dec(0).is_err());
+
+        // 3. Unit stream rendezvous + drop wakeup + moving stashed event into a WaitableSet.
+        let (sr, sw) = st.stream_new(None).unwrap();
+        let ws1 = st.waitable_set_new().unwrap();
+        let ws2 = st.waitable_set_new().unwrap();
+        st.waitable_join(sr, ws1).unwrap();
+        let dummy_buf = GuestIoBuf {
+            mem_id: None,
+            realloc_slot: None,
+            encoding: StringEncoding::Utf8,
+            ptr: 0,
+            len: 5,
+        };
+        assert_eq!(st.stream_read(sr, dummy_buf).unwrap(), BLOCKED);
+        // Dropping writable end wakes reader with RETURN_DROPPED in ws1.
+        st.stream_drop_writable(sw).unwrap();
+        // Moving `sr` from ws1 -> ws2 migrates its queued event to ws2!
+        st.waitable_join(sr, ws2).unwrap();
+        assert!(st.pop_waitable_set_event(ws1).unwrap().is_none());
+        let ev = st
+            .pop_waitable_set_event(ws2)
+            .unwrap()
+            .expect("migrated event");
+        assert_eq!(ev.code, EVENT_STREAM_READ);
+        assert_eq!(ev.handle, sr);
+        assert_eq!(ev.payload, pack_stream_result(RETURN_DROPPED, 0));
+        // Dropping ws2 while `sr` is still joined fails; after drop_readable it succeeds.
+        assert!(st.waitable_set_drop(ws2).is_err());
+        st.stream_drop_readable(sr).unwrap();
+        st.waitable_set_drop(ws1).unwrap();
+        st.waitable_set_drop(ws2).unwrap();
+
+        // 4. Unit future rendezvous.
+        let (fr, fw) = st.future_new(None).unwrap();
+        let ws3 = st.waitable_set_new().unwrap();
+        st.waitable_join(fr, ws3).unwrap();
+        assert_eq!(st.future_read(fr, dummy_buf).unwrap(), BLOCKED);
+        assert_eq!(st.future_write(fw, dummy_buf).unwrap(), RETURN_COMPLETED);
+        let fev = st
+            .pop_waitable_set_event(ws3)
+            .unwrap()
+            .expect("future event");
+        assert_eq!(fev.code, EVENT_FUTURE_READ);
+        assert_eq!(fev.handle, fr);
+        assert_eq!(fev.payload, RETURN_COMPLETED);
+        st.future_drop_readable(fr).unwrap();
+        st.future_drop_writable(fw).unwrap();
+        st.waitable_set_drop(ws3).unwrap();
     }
 }

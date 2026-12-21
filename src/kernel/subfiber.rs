@@ -28,6 +28,8 @@ pub(super) struct SubFiberExec {
     ret_count: usize,
     store_ptr: *mut Store,
     saved_ctx: Option<FiberExecSnapshot>,
+    shadow_sp_global: Option<u32>,
+    shadow_sp_val: i32,
     yield_payload: [u32; 4],
     resume_payload: [u32; 4],
     aborting: bool,
@@ -159,6 +161,18 @@ pub(super) fn handle_wasm_ctl_fiber_spawn(
 
     caller.consume_fuel(32u64.saturating_add(args.len() as u64))?;
 
+    let shadow_sp_global = if sqe.arg != 0 {
+        let Ok(sp) = u32::try_from(sqe.arg) else {
+            return err(RING_EINVAL, 0);
+        };
+        if sp == 0 || !sp.is_multiple_of(16) {
+            return err(RING_EINVAL, 0);
+        }
+        caller.caller_shadow_sp_global()
+    } else {
+        None
+    };
+
     let stack = match FiberStack::new(stack_bytes) {
         Ok(s) => s,
         Err(_) => return err(RING_ELIMIT, 0),
@@ -174,6 +188,8 @@ pub(super) fn handle_wasm_ctl_fiber_spawn(
         ret_count: validated_rets,
         store_ptr: std::ptr::null_mut(),
         saved_ctx: None,
+        shadow_sp_global,
+        shadow_sp_val: sqe.arg as u32 as i32,
         yield_payload: [0; 4],
         resume_payload: [0; 4],
         aborting: false,
@@ -238,6 +254,12 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
 
     let parent_snap = caller.snapshot_fiber_ctx();
     caller.suspend_active_jit_chain(parent_key);
+    let shadow_sp_saved = unsafe { (*sf_ptr).shadow_sp_global }.map(|g| {
+        let prev = caller.read_i32_global_raw(g);
+        let child_sp = unsafe { (*sf_ptr).shadow_sp_val };
+        caller.write_i32_global_raw(g, child_sp);
+        (g, prev)
+    });
     let store_ptr = caller.raw_store_ptr();
 
     match initial_state {
@@ -272,6 +294,9 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
 
     caller.resume_active_jit_chain(parent_key);
     caller.restore_fiber_ctx(parent_snap);
+    if let Some((g, prev)) = shadow_sp_saved {
+        caller.write_i32_global_raw(g, prev);
+    }
 
     // SAFETY: Sub-fiber is no longer running (`Suspended` or `Finished`).
     let post_state = unsafe { (*sf_ptr).state };
@@ -358,6 +383,10 @@ pub(super) fn handle_wasm_ctl_fiber_yield(
 
     let child_snap = caller.snapshot_fiber_ctx();
     caller.suspend_active_jit_chain(fiber_id);
+    if let Some(g) = unsafe { (*sf_ptr).shadow_sp_global } {
+        let sp_now = caller.read_i32_global_raw(g);
+        unsafe { (*sf_ptr).shadow_sp_val = sp_now };
+    }
     // SAFETY: `sf_ptr` is exclusively accessed by this active sub-fiber.
     unsafe {
         (*sf_ptr).saved_ctx = Some(child_snap);
@@ -392,6 +421,12 @@ fn unwind_suspended_sub_fiber_on_store(
     };
     let parent_snap = store.snapshot_fiber_ctx();
     store.suspend_active_jit_chain(parent_key);
+    let shadow_sp_saved = unsafe { (*sf_ptr).shadow_sp_global }.map(|g| {
+        let prev = store.read_i32_global_raw(g);
+        let child_sp = unsafe { (*sf_ptr).shadow_sp_val };
+        store.write_i32_global_raw(g, child_sp);
+        (g, prev)
+    });
     let child_snap =
         unsafe { (*sf_ptr).saved_ctx.take() }.expect("suspended sub-fiber must hold saved context");
     store.restore_fiber_ctx(child_snap);
@@ -414,6 +449,9 @@ fn unwind_suspended_sub_fiber_on_store(
     store.drop_suspended_jit_chain(fiber_id);
     store.resume_active_jit_chain(parent_key);
     store.restore_fiber_ctx(parent_snap);
+    if let Some((g, prev)) = shadow_sp_saved {
+        store.write_i32_global_raw(g, prev);
+    }
 }
 
 pub(super) fn handle_wasm_ctl_fiber_drop(

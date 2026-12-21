@@ -3069,3 +3069,570 @@ fn component_model_wasi_http_incoming_handler_server() {
     assert_eq!(done[0], 0, "server returned error: {done:?}");
     assert_eq!(i32::from_le_bytes(done[1..5].try_into().unwrap()), 0);
 }
+
+fn run_component_wat(export: &str, wat: &str) -> (i32, std::time::Duration) {
+    let buf = wast::parser::ParseBuffer::new(wat).expect("lex component wat");
+    let mut parsed = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse component wat");
+    let comp_bytes = parsed.encode().expect("encode component wat");
+    let plan = decode_component(&comp_bytes)
+        .expect("decode component")
+        .encode_plan()
+        .expect("encode SHCP v3 plan");
+
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut boot = encode_wasi_boot(1, export, &[], &plan);
+    boot.extend_from_slice(&0u32.to_le_bytes()); // svc_handle = 0
+    in_tx.send_blocking(boot).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    let reply = out_rx.recv_blocking().expect("component reply");
+    let elapsed = t0.elapsed();
+    let outcome = dom.join();
+    drop(in_tx);
+    assert!(
+        outcome.result.is_ok(),
+        "component domain trapped: {outcome:?}"
+    );
+    assert_eq!(
+        reply[0],
+        0,
+        "component failed: {}",
+        String::from_utf8_lossy(&reply[5..])
+    );
+    let exit_code = i32::from_le_bytes(reply[1..5].try_into().unwrap());
+    (exit_code, elapsed)
+}
+
+#[test]
+fn component_model_async_callback_context_error_context_and_streams_futures() {
+    // Exercises callback-mode async export (`canon lift ... async (callback $cb)`),
+    // task-local `context.{get,set}`, `error-context.{new,debug-message,drop}`,
+    // `waitable-set.{new,poll,drop}`, `stream<u8>`, `future<u32>`, and `task.return`
+    // across a YIELD -> callback -> EXIT cycle.
+    let wat = r#"(component
+      (core module $m
+        (import "cm" "task_return" (func $task_return (param i32)))
+        (import "cm" "ctx_get" (func $ctx_get (result i32)))
+        (import "cm" "ctx_set" (func $ctx_set (param i32)))
+        (import "cm" "err_new" (func $err_new (param i32 i32) (result i32)))
+        (import "cm" "err_msg" (func $err_msg (param i32 i32)))
+        (import "cm" "err_drop" (func $err_drop (param i32)))
+        (import "cm" "ws_new" (func $ws_new (result i32)))
+        (import "cm" "ws_poll" (func $ws_poll (param i32 i32) (result i32)))
+        (import "cm" "ws_drop" (func $ws_drop (param i32)))
+        (import "cm" "s_new" (func $s_new (result i64)))
+        (import "cm" "s_drop_r" (func $s_drop_r (param i32)))
+        (import "cm" "s_drop_w" (func $s_drop_w (param i32)))
+        (import "cm" "f_new" (func $f_new (result i64)))
+        (import "cm" "f_read" (func $f_read (param i32 i32) (result i32)))
+        (import "cm" "f_write" (func $f_write (param i32 i32) (result i32)))
+        (import "cm" "f_drop_r" (func $f_drop_r (param i32)))
+        (import "cm" "f_drop_w" (func $f_drop_w (param i32)))
+
+        (memory (export "mem") 2)
+        (data (i32.const 0x100) "async-err-ok")
+        (global $bump (mut i32) (i32.const 0x2000))
+
+        (func (export "realloc") (param $op i32) (param $os i32) (param $al i32) (param $ns i32) (result i32)
+          (local $p i32)
+          (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (i32.add (local.get $ns) (i32.const 16))))
+          (local.get $p)
+        )
+
+        ;; Entry: sets context slot 0 = 0x1234, yields (callback code = 1).
+        (func (export "run") (result i32)
+          (call $ctx_set (i32.const 0x1234))
+          (i32.const 1) ;; CALLBACK_YIELD
+        )
+
+        ;; Callback: verifies context slot 0 == 0x1234, tests error-context round-trip,
+        ;; waitable-set poll -> EVENT_NONE, future<u32> async read+write rendezvous,
+        ;; and calls task.return(Ok).
+        (func (export "cb") (param $ev i32) (param $p1 i32) (param $p2 i32) (result i32)
+          (local $ec i32)
+          (local $msg_ptr i32)
+          (local $msg_len i32)
+          (local $ws i32)
+          (local $pair i64)
+          (local $fr i32)
+          (local $fw i32)
+          (local $sr i32)
+          (local $sw i32)
+
+          ;; 1. Verify context slot persisted across YIELD.
+          (if (i32.ne (call $ctx_get) (i32.const 0x1234))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+
+          ;; 2. Error-context round-trip ("async-err-ok", len 12).
+          (local.set $ec (call $err_new (i32.const 0x100) (i32.const 12)))
+          (call $err_msg (local.get $ec) (i32.const 0x200))
+          (local.set $msg_ptr (i32.load (i32.const 0x200)))
+          (local.set $msg_len (i32.load (i32.const 0x204)))
+          (call $err_drop (local.get $ec))
+          (if (i32.or
+                (i32.ne (local.get $msg_len) (i32.const 12))
+                (i32.ne (i32.load8_u (local.get $msg_ptr)) (i32.const 97))) ;; 'a'
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+
+          ;; 3. Waitable-set poll on empty set returns EVENT_NONE (0).
+          (local.set $ws (call $ws_new))
+          (if (i32.ne (call $ws_poll (local.get $ws) (i32.const 0x210)) (i32.const 0))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (call $ws_drop (local.get $ws))
+
+          ;; 4. Stream new + drop both ends cleanly.
+          (local.set $pair (call $s_new))
+          (local.set $sr (i32.wrap_i64 (local.get $pair)))
+          (local.set $sw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+          (call $s_drop_r (local.get $sr))
+          (call $s_drop_w (local.get $sw))
+
+          ;; 5. Future<u32> async read (BLOCKED) followed by async write (COMPLETED) transfers 0xCAFEBABE.
+          (local.set $pair (call $f_new))
+          (local.set $fr (i32.wrap_i64 (local.get $pair)))
+          (local.set $fw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+          (i32.store (i32.const 0x220) (i32.const 0))
+          (i32.store (i32.const 0x224) (i32.const 0xCAFEBABE))
+          (if (i32.ne (call $f_read (local.get $fr) (i32.const 0x220)) (i32.const -1))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (if (i32.ne (call $f_write (local.get $fw) (i32.const 0x224)) (i32.const 0))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (if (i32.ne (i32.load (i32.const 0x220)) (i32.const 0xCAFEBABE))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (call $f_drop_r (local.get $fr))
+          (call $f_drop_w (local.get $fw))
+
+          ;; Success: task.return(Ok = 0) and CALLBACK_EXIT = 0.
+          (call $task_return (i32.const 0))
+          (i32.const 0)
+        )
+      )
+
+      (core module $shim
+        (memory (export "mem") 2)
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $si (instantiate $shim))
+      ;; Note: we instantiate $m with its own exported mem/realloc via a tiny two-module pattern.
+      (core module $alloc
+        (memory (export "mem") 2)
+        (global $bump (mut i32) (i32.const 0x2000))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32)
+          (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (i32.add (local.get 3) (i32.const 16))))
+          (local.get $p)
+        )
+      )
+      (core instance $ai (instantiate $alloc))
+      (alias core export $ai "mem" (core memory $mem))
+      (alias core export $ai "realloc" (core func $realloc))
+
+      (type $res (result))
+      (type $st8 (stream u8))
+      (type $fu32 (future u32))
+      (type $run_ty (func async (result $res)))
+
+      (core func $tr (canon task.return (result $res)))
+      (core func $cg (canon context.get i32 0))
+      (core func $cs (canon context.set i32 0))
+      (core func $en (canon error-context.new (memory $mem)))
+      (core func $em (canon error-context.debug-message (memory $mem) (realloc $realloc)))
+      (core func $ed (canon error-context.drop))
+      (core func $wsn (canon waitable-set.new))
+      (core func $wsp (canon waitable-set.poll (memory $mem)))
+      (core func $wsd (canon waitable-set.drop))
+      (core func $sn (canon stream.new $st8))
+      (core func $sdr (canon stream.drop-readable $st8))
+      (core func $sdw (canon stream.drop-writable $st8))
+      (core func $fn (canon future.new $fu32))
+      (core func $fr (canon future.read $fu32 async (memory $mem)))
+      (core func $fw (canon future.write $fu32 async (memory $mem)))
+      (core func $fdr (canon future.drop-readable $fu32))
+      (core func $fdw (canon future.drop-writable $fu32))
+
+      ;; Re-define core module importing `$mem` from `$ai` so canonical ops and guest share one memory.
+      (core module $worker
+        (import "env" "mem" (memory 2))
+        (import "cm" "task_return" (func $task_return (param i32)))
+        (import "cm" "ctx_get" (func $ctx_get (result i32)))
+        (import "cm" "ctx_set" (func $ctx_set (param i32)))
+        (import "cm" "err_new" (func $err_new (param i32 i32) (result i32)))
+        (import "cm" "err_msg" (func $err_msg (param i32 i32)))
+        (import "cm" "err_drop" (func $err_drop (param i32)))
+        (import "cm" "ws_new" (func $ws_new (result i32)))
+        (import "cm" "ws_poll" (func $ws_poll (param i32 i32) (result i32)))
+        (import "cm" "ws_drop" (func $ws_drop (param i32)))
+        (import "cm" "s_new" (func $s_new (result i64)))
+        (import "cm" "s_drop_r" (func $s_drop_r (param i32)))
+        (import "cm" "s_drop_w" (func $s_drop_w (param i32)))
+        (import "cm" "f_new" (func $f_new (result i64)))
+        (import "cm" "f_read" (func $f_read (param i32 i32) (result i32)))
+        (import "cm" "f_write" (func $f_write (param i32 i32) (result i32)))
+        (import "cm" "f_drop_r" (func $f_drop_r (param i32)))
+        (import "cm" "f_drop_w" (func $f_drop_w (param i32)))
+        (data (i32.const 0x100) "async-err-ok")
+
+        (func (export "run") (result i32)
+          (call $ctx_set (i32.const 0x1234))
+          (i32.const 1)
+        )
+        (func (export "cb") (param i32 i32 i32) (result i32)
+          (local $ec i32) (local $mp i32) (local $ml i32) (local $ws i32)
+          (local $pair i64) (local $fr i32) (local $fw i32) (local $sr i32) (local $sw i32)
+          (if (i32.ne (call $ctx_get) (i32.const 0x1234))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (local.set $ec (call $err_new (i32.const 0x100) (i32.const 12)))
+          (call $err_msg (local.get $ec) (i32.const 0x200))
+          (local.set $mp (i32.load (i32.const 0x200)))
+          (local.set $ml (i32.load (i32.const 0x204)))
+          (call $err_drop (local.get $ec))
+          (if (i32.or (i32.ne (local.get $ml) (i32.const 12)) (i32.ne (i32.load8_u (local.get $mp)) (i32.const 97)))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (local.set $ws (call $ws_new))
+          (if (i32.ne (call $ws_poll (local.get $ws) (i32.const 0x210)) (i32.const 0))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (call $ws_drop (local.get $ws))
+          (local.set $pair (call $s_new))
+          (local.set $sr (i32.wrap_i64 (local.get $pair)))
+          (local.set $sw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+          (call $s_drop_r (local.get $sr))
+          (call $s_drop_w (local.get $sw))
+          (local.set $pair (call $f_new))
+          (local.set $fr (i32.wrap_i64 (local.get $pair)))
+          (local.set $fw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+          (i32.store (i32.const 0x220) (i32.const 0))
+          (i32.store (i32.const 0x224) (i32.const 0xCAFEBABE))
+          (if (i32.ne (call $f_read (local.get $fr) (i32.const 0x220)) (i32.const -1))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (if (i32.ne (call $f_write (local.get $fw) (i32.const 0x224)) (i32.const 0))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (if (i32.ne (i32.load (i32.const 0x220)) (i32.const 0xCAFEBABE))
+            (then (call $task_return (i32.const 1)) (return (i32.const 0))))
+          (call $f_drop_r (local.get $fr))
+          (call $f_drop_w (local.get $fw))
+          (call $task_return (i32.const 0))
+          (i32.const 0)
+        )
+      )
+      (core instance $env (export "mem" (memory $mem)))
+      (core instance $cm
+        (export "task_return" (func $tr))
+        (export "ctx_get" (func $cg))
+        (export "ctx_set" (func $cs))
+        (export "err_new" (func $en))
+        (export "err_msg" (func $em))
+        (export "err_drop" (func $ed))
+        (export "ws_new" (func $wsn))
+        (export "ws_poll" (func $wsp))
+        (export "ws_drop" (func $wsd))
+        (export "s_new" (func $sn))
+        (export "s_drop_r" (func $sdr))
+        (export "s_drop_w" (func $sdw))
+        (export "f_new" (func $fn))
+        (export "f_read" (func $fr))
+        (export "f_write" (func $fw))
+        (export "f_drop_r" (func $fdr))
+        (export "f_drop_w" (func $fdw))
+      )
+      (core instance $wi (instantiate $worker (with "env" (instance $env)) (with "cm" (instance $cm))))
+      (alias core export $wi "run" (core func $run_core))
+      (alias core export $wi "cb" (core func $cb_core))
+      (func $run_lifted (type $run_ty) (canon lift (core func $run_core) async (callback $cb_core)))
+      (export "run" (func $run_lifted))
+    )"#;
+
+    let (code, _) = run_component_wat("run", wat);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn component_model_async_concurrent_stackful_subtasks_and_stream_throughput() {
+    // End-to-end test of TWO concurrent stackful async subtasks (`canon lift ... async`
+    // without callback, running on shoken cooperative sub-fibers) streaming 1 MiB
+    // (2 x 32 chunks x 16 KiB) over `stream<u8>` into a stackful async consumer that
+    // multiplexes both streams + subtasks via `waitable-set.wait`, verifying exact
+    // byte-level checksums and measuring guest-to-guest `stream<u8>` throughput.
+    let wat = r#"(component
+      ;; Nested stackful producer component: writes $chunks blocks of 16 KiB filled with $seed
+      ;; synchronously to $sw (suspending its shoken sub-fiber until consumer reads), yields
+      ;; cooperatively via `thread.yield`, drops $sw, and calls `task.return(total_bytes)`.
+      (component $producer_comp
+        (type $st8 (stream u8))
+        (type $prod_ty (func async (param "sw" $st8) (param "seed" u32) (param "chunks" u32) (result u32)))
+
+        (core module $alloc
+          (memory (export "mem") 2)
+        )
+        (core instance $ai (instantiate $alloc))
+        (alias core export $ai "mem" (core memory $mem))
+
+        (core func $tr (canon task.return (result u32)))
+        (core func $ty (canon thread.yield))
+        (core func $sw_sync (canon stream.write $st8 (memory $mem)))
+        (core func $sdw (canon stream.drop-writable $st8))
+
+        (core module $pm
+          (import "env" "mem" (memory 2))
+          (import "cm" "task_return" (func $task_return (param i32)))
+          (import "cm" "yield" (func $yield (result i32)))
+          (import "cm" "s_write" (func $s_write (param i32 i32 i32) (result i32)))
+          (import "cm" "s_drop_w" (func $s_drop_w (param i32)))
+
+          (func (export "produce") (param $sw i32) (param $seed i32) (param $chunks i32)
+            (local $i i32)
+            (local $off i32)
+            (local $res i32)
+            (local $total i32)
+            ;; Fill 16 KiB buffer at 0x10000 with $seed byte.
+            (memory.fill (i32.const 0x10000) (local.get $seed) (i32.const 16384))
+            (loop $l
+              (if (i32.lt_u (local.get $i) (local.get $chunks))
+                (then
+                  (local.set $res (call $s_write (local.get $sw) (i32.const 0x10000) (i32.const 16384)))
+                  ;; Low 4 bits must be 0 (COMPLETED), count = res >> 4
+                  (if (i32.ne (i32.and (local.get $res) (i32.const 0xF)) (i32.const 0))
+                    (then (unreachable)))
+                  (local.set $total (i32.add (local.get $total) (i32.shr_u (local.get $res) (i32.const 4))))
+                  (drop (call $yield))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $l)
+                )
+              )
+            )
+            (call $s_drop_w (local.get $sw))
+            (call $task_return (local.get $total))
+          )
+        )
+        (core instance $env (export "mem" (memory $mem)))
+        (core instance $cm
+          (export "task_return" (func $tr))
+          (export "yield" (func $ty))
+          (export "s_write" (func $sw_sync))
+          (export "s_drop_w" (func $sdw))
+        )
+        (core instance $pi (instantiate $pm (with "env" (instance $env)) (with "cm" (instance $cm))))
+        (alias core export $pi "produce" (core func $prod_core))
+        (func $prod_lifted (type $prod_ty) (canon lift (core func $prod_core) async (memory $mem)))
+        (export "produce" (func $prod_lifted))
+      )
+
+      (instance $p1 (instantiate $producer_comp))
+      (instance $p2 (instantiate $producer_comp))
+      (alias export $p1 "produce" (func $produce1))
+      (alias export $p2 "produce" (func $produce2))
+
+      (core module $alloc
+        (memory (export "mem") 4)
+      )
+      (core instance $ai (instantiate $alloc))
+      (alias core export $ai "mem" (core memory $mem))
+
+      (type $res (result))
+      (type $st8 (stream u8))
+      (type $run_ty (func async (result $res)))
+
+      (core func $tr (canon task.return (result $res)))
+      (core func $call_p1 (canon lower (func $produce1) async (memory $mem)))
+      (core func $call_p2 (canon lower (func $produce2) async (memory $mem)))
+      (core func $sn (canon stream.new $st8))
+      (core func $sr (canon stream.read $st8 async (memory $mem)))
+      (core func $sdr (canon stream.drop-readable $st8))
+      (core func $sd (canon subtask.drop))
+      (core func $wsn (canon waitable-set.new))
+      (core func $wsw (canon waitable-set.wait (memory $mem)))
+      (core func $wsd (canon waitable-set.drop))
+      (core func $wj (canon waitable.join))
+
+      (core module $consumer
+        (import "env" "mem" (memory 4))
+        (import "cm" "task_return" (func $task_return (param i32)))
+        (import "cm" "p1" (func $p1 (param i32 i32 i32 i32) (result i32)))
+        (import "cm" "p2" (func $p2 (param i32 i32 i32 i32) (result i32)))
+        (import "cm" "s_new" (func $s_new (result i64)))
+        (import "cm" "s_read" (func $s_read (param i32 i32 i32) (result i32)))
+        (import "cm" "s_drop_r" (func $s_drop_r (param i32)))
+        (import "cm" "sub_drop" (func $sub_drop (param i32)))
+        (import "cm" "ws_new" (func $ws_new (result i32)))
+        (import "cm" "ws_wait" (func $ws_wait (param i32 i32) (result i32)))
+        (import "cm" "ws_drop" (func $ws_drop (param i32)))
+        (import "cm" "w_join" (func $w_join (param i32 i32)))
+
+        (func (export "run")
+          (local $ws i32)
+          (local $pair i64)
+          (local $r1 i32) (local $w1 i32)
+          (local $r2 i32) (local $w2 i32)
+          (local $sub1 i32) (local $sub2 i32)
+          (local $open i32)
+          (local $ev i32) (local $h i32) (local $payload i32)
+          (local $st i32) (local $n i32)
+          (local $sum1 i64) (local $sum2 i64)
+          (local $k i32)
+          (local $buf i32)
+
+          (local.set $ws (call $ws_new))
+          ;; Create two stream<u8> channels.
+          (local.set $pair (call $s_new))
+          (local.set $r1 (i32.wrap_i64 (local.get $pair)))
+          (local.set $w1 (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+          (local.set $pair (call $s_new))
+          (local.set $r2 (i32.wrap_i64 (local.get $pair)))
+          (local.set $w2 (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+
+          ;; Spawn TWO concurrent stackful producer subtasks (32 x 16 KiB = 512 KiB each -> 1 MiB total):
+          ;; producer 1 fills with byte 3; producer 2 fills with byte 5.
+          (local.set $sub1 (i32.shr_u (call $p1 (local.get $w1) (i32.const 3) (i32.const 32) (i32.const 0x100)) (i32.const 4)))
+          (local.set $sub2 (i32.shr_u (call $p2 (local.get $w2) (i32.const 5) (i32.const 32) (i32.const 0x104)) (i32.const 4)))
+
+          (call $w_join (local.get $r1) (local.get $ws))
+          (call $w_join (local.get $r2) (local.get $ws))
+          (call $w_join (local.get $sub1) (local.get $ws))
+          (call $w_join (local.get $sub2) (local.get $ws))
+
+          ;; Prime async reads on both streams (r1 -> 0x10000, r2 -> 0x20000).
+          (drop (call $s_read (local.get $r1) (i32.const 0x10000) (i32.const 16384)))
+          (drop (call $s_read (local.get $r2) (i32.const 0x20000) (i32.const 16384)))
+          (local.set $open (i32.const 4)) ;; 2 streams + 2 subtasks
+
+          (loop $wait_loop
+            (if (i32.gt_u (local.get $open) (i32.const 0))
+              (then
+                (local.set $ev (call $ws_wait (local.get $ws) (i32.const 0x200)))
+                (local.set $h (i32.load (i32.const 0x200)))
+                (local.set $payload (i32.load (i32.const 0x204)))
+                ;; EVENT_SUBTASK (1): decrement open when state == SUBTASK_RETURNED (2).
+                (if (i32.eq (local.get $ev) (i32.const 1))
+                  (then
+                    (if (i32.eq (local.get $payload) (i32.const 2))
+                      (then
+                        (call $sub_drop (local.get $h))
+                        (local.set $open (i32.sub (local.get $open) (i32.const 1)))
+                      )
+                    )
+                    (br $wait_loop)
+                  )
+                )
+                ;; EVENT_STREAM_READ (2): sum received bytes and re-issue read until DROPPED (1).
+                (if (i32.eq (local.get $ev) (i32.const 2))
+                  (then
+                    (local.set $st (i32.and (local.get $payload) (i32.const 0xF)))
+                    (local.set $n (i32.shr_u (local.get $payload) (i32.const 4)))
+                    (local.set $buf (select (i32.const 0x10000) (i32.const 0x20000) (i32.eq (local.get $h) (local.get $r1))))
+                    (local.set $k (i32.const 0))
+                    (loop $sum_l
+                      (if (i32.lt_u (local.get $k) (local.get $n))
+                        (then
+                          (if (i32.eq (local.get $h) (local.get $r1))
+                            (then (local.set $sum1 (i64.add (local.get $sum1) (i64.extend_i32_u (i32.load8_u (i32.add (local.get $buf) (local.get $k)))))))
+                            (else (local.set $sum2 (i64.add (local.get $sum2) (i64.extend_i32_u (i32.load8_u (i32.add (local.get $buf) (local.get $k)))))))
+                          )
+                          (local.set $k (i32.add (local.get $k) (i32.const 1)))
+                          (br $sum_l)
+                        )
+                      )
+                    )
+                    (if (i32.eq (local.get $st) (i32.const 1))
+                      (then
+                        (call $s_drop_r (local.get $h))
+                        (local.set $open (i32.sub (local.get $open) (i32.const 1)))
+                      )
+                      (else
+                        ;; Re-issue read; if it completes synchronously, handle inline!
+                        (block $re_done
+                          (loop $re_read
+                            (local.set $payload (call $s_read (local.get $h) (local.get $buf) (i32.const 16384)))
+                            (br_if $re_done (i32.eq (local.get $payload) (i32.const -1)))
+                            (local.set $st (i32.and (local.get $payload) (i32.const 0xF)))
+                            (local.set $n (i32.shr_u (local.get $payload) (i32.const 4)))
+                            (local.set $k (i32.const 0))
+                            (loop $sum_l2
+                              (if (i32.lt_u (local.get $k) (local.get $n))
+                                (then
+                                  (if (i32.eq (local.get $h) (local.get $r1))
+                                    (then (local.set $sum1 (i64.add (local.get $sum1) (i64.extend_i32_u (i32.load8_u (i32.add (local.get $buf) (local.get $k)))))))
+                                    (else (local.set $sum2 (i64.add (local.get $sum2) (i64.extend_i32_u (i32.load8_u (i32.add (local.get $buf) (local.get $k)))))))
+                                  )
+                                  (local.set $k (i32.add (local.get $k) (i32.const 1)))
+                                  (br $sum_l2)
+                                )
+                              )
+                            )
+                            (if (i32.eq (local.get $st) (i32.const 1))
+                              (then
+                                (call $s_drop_r (local.get $h))
+                                (local.set $open (i32.sub (local.get $open) (i32.const 1)))
+                                (br $re_done)
+                              )
+                            )
+                            (br $re_read)
+                          )
+                        )
+                      )
+                    )
+                    (br $wait_loop)
+                  )
+                )
+              )
+            )
+          )
+
+          (call $ws_drop (local.get $ws))
+
+          ;; Verify exact retptr values (524288 each) and byte sums (524288*3 = 1572864, 524288*5 = 2621440).
+          (if (i32.or
+                (i32.ne (i32.load (i32.const 0x100)) (i32.const 524288))
+                (i32.ne (i32.load (i32.const 0x104)) (i32.const 524288)))
+            (then (call $task_return (i32.const 1)) (return)))
+          (if (i32.or
+                (i64.ne (local.get $sum1) (i64.const 1572864))
+                (i64.ne (local.get $sum2) (i64.const 2621440)))
+            (then (call $task_return (i32.const 1)) (return)))
+
+          (call $task_return (i32.const 0))
+        )
+      )
+
+      (core instance $env (export "mem" (memory $mem)))
+      (core instance $cm
+        (export "task_return" (func $tr))
+        (export "p1" (func $call_p1))
+        (export "p2" (func $call_p2))
+        (export "s_new" (func $sn))
+        (export "s_read" (func $sr))
+        (export "s_drop_r" (func $sdr))
+        (export "sub_drop" (func $sd))
+        (export "ws_new" (func $wsn))
+        (export "ws_wait" (func $wsw))
+        (export "ws_drop" (func $wsd))
+        (export "w_join" (func $wj))
+      )
+      (core instance $ci (instantiate $consumer (with "env" (instance $env)) (with "cm" (instance $cm))))
+      (alias core export $ci "run" (core func $run_core))
+      (func $run_lifted (type $run_ty) (canon lift (core func $run_core) async (memory $mem)))
+      (export "run" (func $run_lifted))
+    )"#;
+
+    let (code, elapsed) = run_component_wat("run", wat);
+    assert_eq!(code, 0);
+    let mib_s = 1.0 / elapsed.as_secs_f64();
+    eprintln!(
+        "concurrent 2x stackful producer -> stackful consumer 1 MiB stream<u8>: {:?} ({mib_s:.1} MiB/s incl. startup)",
+        elapsed
+    );
+}

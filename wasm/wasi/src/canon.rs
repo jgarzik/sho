@@ -543,7 +543,7 @@ pub fn read_cabi_string(
     read_cabi_string_budgeted(mem_id, encoding, ptr, tagged_len, &mut unlimited)
 }
 
-fn read_cabi_string_budgeted(
+pub fn read_cabi_string_budgeted(
     mem_id: u32,
     encoding: StringEncoding,
     ptr: u32,
@@ -1146,6 +1146,97 @@ pub fn lift_lowered_call_args(
         None
     };
     Ok((vals, retptr))
+}
+
+/// Lifts arguments from a `canon lower ... async` call (where any non-empty
+/// result ALWAYS carries a trailing `retptr` because the core return value is
+/// the packed subtask status/handle).
+pub fn lift_async_lowered_call_args(
+    ctx: LiftCtx,
+    sig: &ResolvedFuncType,
+    core_args: &[CoreVal],
+) -> Result<(Vec<CanonVal>, Option<u32>), String> {
+    let flat_params = flatten_params(&sig.params);
+    let mut pos = 0usize;
+    let mut budget = MAX_LIST_BYTES;
+    let vals = if flat_params.len() <= MAX_FLAT_PARAMS {
+        let mut out = Vec::with_capacity(sig.params.len());
+        for pty in &sig.params {
+            out.push(lift_value_flat(
+                ctx,
+                pty,
+                core_args,
+                &mut pos,
+                0,
+                &mut budget,
+            )?);
+        }
+        out
+    } else {
+        let tuple_ptr = core_args
+            .first()
+            .ok_or_else(|| "missing indirect params pointer".to_owned())?
+            .as_i32() as u32;
+        let mut tuple_align = 1u32;
+        for pty in &sig.params {
+            let (_, a) = size_align(pty)?;
+            tuple_align = tuple_align.max(a);
+        }
+        if !tuple_ptr.is_multiple_of(tuple_align) {
+            return Err("misaligned indirect params pointer".to_owned());
+        }
+        pos = 1;
+        lift_fields_from_mem(ctx, &sig.params, tuple_ptr, 0, &mut budget)?
+    };
+    let retptr = if let Some(rty) = sig.result.as_ref() {
+        let rp = core_args
+            .get(pos)
+            .ok_or_else(|| "missing trailing async retptr argument".to_owned())?
+            .as_i32() as u32;
+        let (_, align) = size_align(rty)?;
+        if !rp.is_multiple_of(align) {
+            return Err("misaligned async retptr argument".to_owned());
+        }
+        Some(rp)
+    } else {
+        None
+    };
+    Ok((vals, retptr))
+}
+
+/// Lifts the payload passed to `canon task.return` (which uses flat parameter
+/// ABI up to `MAX_FLAT_PARAMS`, falling back to a single indirect pointer).
+pub fn lift_task_return_value(
+    ctx: LiftCtx,
+    result_ty: Option<&ResolvedType>,
+    core_args: &[CoreVal],
+) -> Result<Option<CanonVal>, String> {
+    let Some(rty) = result_ty else {
+        return Ok(None);
+    };
+    let flat = flatten_type(rty);
+    let mut budget = MAX_LIST_BYTES;
+    if flat.len() <= MAX_FLAT_PARAMS {
+        let mut pos = 0usize;
+        Ok(Some(lift_value_flat(
+            ctx,
+            rty,
+            core_args,
+            &mut pos,
+            0,
+            &mut budget,
+        )?))
+    } else {
+        let ptr = core_args
+            .first()
+            .ok_or_else(|| "missing indirect task.return pointer".to_owned())?
+            .as_i32() as u32;
+        let (_, align) = size_align(rty)?;
+        if !ptr.is_multiple_of(align) {
+            return Err("misaligned indirect task.return pointer".to_owned());
+        }
+        Ok(Some(lift_value_from_mem(ctx, rty, ptr, 0, &mut budget)?))
+    }
 }
 
 /// Lifts a callee's core return values from a `canon lift` export.
