@@ -1,4 +1,19 @@
-use super::*;
+use super::helpers::consume_fuel_units_rt;
+use super::instantiate::default_slot_for_storage;
+use super::{
+    ExnRef, ExternVal, FUEL_ELEMS_PER_UNIT, FiberExecSnapshot, FuncHandle, GlobalHandle,
+    GuestMemoryError, HostCallback, Imports, InstanceId, LinkError, MemoryHandle, MemoryView,
+    RawVal, Store, StoreRuntime, TableHandle, TagHandle, Val, ValSlot, VmCtx,
+};
+use crate::binary::{FuncType, RefType, ValType};
+use crate::compile::CompiledModule;
+use crate::fiber::StackBounds;
+use crate::memory::MemoryError;
+use crate::trap::{Trap, TrapCode};
+use crate::types::{CanonStorageType, CanonValType};
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
 
 /// Safe view handed to registered host functions when invoked by guest WASM.
 ///

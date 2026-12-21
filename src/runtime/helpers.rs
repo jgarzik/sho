@@ -1,4 +1,15 @@
-use super::*;
+use super::abi::{FRAME_OFF_MEM0, FRAME_OFF_VMCTX, FuncKind, LoopFuelReturn};
+use super::store::format_panic_payload;
+use super::{
+    ExnRef, FUEL_BYTES_PER_UNIT, FUEL_ELEMS_PER_UNIT, HostCaller, NULL_REF, RawVal, ResolvedFunc,
+    Store, StoreRuntime, Val, VmCtx,
+};
+use crate::gc::storage_may_hold_gc_ref;
+use crate::trap::{TrapCode, enter_jit_ret_addr, raise_trap, resume_catch};
+use crate::types::{CanonStorageType, CanonicalTypeId};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 // ---------------------------------------------------------------------------
 // Extern "C" runtime helpers invoked directly by JIT-compiled code.

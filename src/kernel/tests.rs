@@ -1,9 +1,19 @@
 use super::*;
+use crate::binary::ValType;
 use crate::binary::{
     BlockType, Export, ExportKind, FuncBody, FuncType, Import, ImportDesc, Instr, Limits, MemArg,
     MemType, Module,
 };
+use crate::compile::{CompileConfig, CompiledModule};
+use crate::ipc::{CapTable, ChannelError, Rights};
+use crate::runtime::{Imports, Instance, InstanceConfig, LinkError, Val};
+use crate::trap::{Trap, TrapCode};
 use crate::validate::validate_module;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn compile(m: Module) -> Arc<CompiledModule> {
     CompiledModule::compile(validate_module(m).unwrap()).unwrap()

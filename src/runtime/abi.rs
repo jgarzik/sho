@@ -1,4 +1,34 @@
-use super::*;
+use super::helpers::{
+    rt_call_host, rt_data_drop, rt_elem_drop, rt_f32_convert_i64_u, rt_f32_max, rt_f32_min,
+    rt_f64_convert_i64_u, rt_f64_max, rt_f64_min, rt_fuel_check, rt_i32_trunc_f32_s,
+    rt_i32_trunc_f32_u, rt_i32_trunc_f64_s, rt_i32_trunc_f64_u, rt_i32_trunc_sat_f32_s,
+    rt_i32_trunc_sat_f32_u, rt_i32_trunc_sat_f64_s, rt_i32_trunc_sat_f64_u, rt_i64_trunc_f32_s,
+    rt_i64_trunc_f32_u, rt_i64_trunc_f64_s, rt_i64_trunc_f64_u, rt_i64_trunc_sat_f32_s,
+    rt_i64_trunc_sat_f32_u, rt_i64_trunc_sat_f64_s, rt_i64_trunc_sat_f64_u, rt_loop_fuel_check,
+    rt_memory_copy, rt_memory_fill, rt_memory_grow, rt_memory_init, rt_memory_size,
+    rt_resolve_indirect, rt_table_copy, rt_table_fill, rt_table_get, rt_table_grow, rt_table_init,
+    rt_table_set, rt_table_size, rt_throw, rt_throw_ref, rt_trap,
+};
+use super::{
+    HostCallback, RawVal, Store, ValSlot, rt_gc_array_copy, rt_gc_array_fill, rt_gc_array_get,
+    rt_gc_array_get_s, rt_gc_array_get_u, rt_gc_array_init_data, rt_gc_array_init_elem,
+    rt_gc_array_len, rt_gc_array_new, rt_gc_array_new_data, rt_gc_array_new_default,
+    rt_gc_array_new_elem, rt_gc_array_new_fixed, rt_gc_array_set, rt_gc_ref_test, rt_gc_struct_get,
+    rt_gc_struct_get_s, rt_gc_struct_get_u, rt_gc_struct_new, rt_gc_struct_new_default,
+    rt_gc_struct_set, rt_resolve_call_ref,
+};
+use crate::binary::{FuncType, GlobalType, RefType, ValType};
+use crate::compile::CompiledModule;
+use crate::cranelift::OsrEntry;
+use crate::memory::{LinearMemory, MemoryError};
+use crate::simd::{rt_simd_binary, rt_simd_shift, rt_simd_unary};
+use crate::trap::TrapFrame;
+use crate::types::{CanonFuncType, CanonRefType, CanonValType, CanonicalTypeId};
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// ABI-stable 32-byte direct dispatch entry stored in a parallel per-table
 /// array ([`TableView::dispatch_ptr`]) for single-hop `call_indirect` dispatch.

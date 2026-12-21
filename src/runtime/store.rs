@@ -1,4 +1,34 @@
-use super::*;
+use super::abi::{
+    DEFAULT_MAX_OSR_CODE_BYTES, ExnTable, FuncEntity, FuncKind, GlobalEntity, InstanceState,
+    MemoryEntity, OSR_CODE_PAGE_BYTES, OsrJobResult, OsrMailbox, OsrSiteState, TagEntity,
+    next_store_id,
+};
+use super::instantiate::{validate_memory_limits, validate_table_limits};
+use super::{
+    ExnRef, ExternVal, FuncHandle, FuncTableEntry, GlobalHandle, HostCallback, HostCaller,
+    HostError, Imports, IndirectDispatchEntry, InstanceConfig, InstanceId, LinkError,
+    MIN_CALL_ARGS_SLOTS, MIN_CALL_RETS_SLOTS, MemoryHandle, MemoryView, NULL_REF, RawVal,
+    ResolvedFunc, StoreRuntime, Table, TableHandle, TagHandle, Val, ValSlot, VmCtx,
+};
+use crate::binary::{ExportKind, FuncType, GlobalType, HeapType, MemType, TableType, ValType};
+use crate::compile::{CompileConfig, CompiledBacking, CompiledModule, debug_tierup};
+use crate::cranelift::{OsrEntry, compile_osr_entry, submit_bg_compile};
+use crate::fiber::{FiberStack, StackBounds, fiber_switch};
+use crate::gc::{GcHeap, GcObjKind, GcRef, decode_i31, storage_may_hold_gc_ref};
+use crate::memory::{LinearMemory, MemoryError};
+use crate::trap::{
+    CodeRange, MemSlab, Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack,
+    enter_jit_fn, enter_jit_ret_addr,
+};
+use crate::types::{
+    CanonFuncType, CanonHeapType, CanonRefType, CanonStorageType, CanonValType, CanonicalTypeId,
+    TypeRegistry,
+};
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// Atomically reserves `bytes` from `counter` without exceeding `limit`.
 #[inline]

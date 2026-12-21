@@ -1,4 +1,32 @@
-use super::*;
+use super::abi::{cap_err_to_status, os_errno_to_cqe};
+use super::io_ctx::{
+    CompletedIo, DomainRingState, IoOpResources, PendingGuestSqe, cancel_worker_io,
+    read_guest_bytes_checked, read_guest_u32s, submit_blocking_fs_io, submit_worker_io,
+};
+use super::ring::validate_guest_range;
+use super::{
+    FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
+    FS_OPEN_NOFOLLOW, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW,
+    FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_UTIME_NOW, FS_UTIME_OMIT, FS_WRITE_APPEND, GuestCqe,
+    GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES,
+    RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM,
+    RING_OK,
+};
+use crate::io::{
+    BlockingReadError, MAX_FS_PATH_BYTES, OpenHow, RESOLVE_NO_MAGICLINKS, dir_resolve_flag_for,
+    encode_statx_record, read_dir_entries, resolve_parent_beneath, validate_guest_rel_path,
+};
+use crate::ipc::{
+    CapHandle, CapTable, CloseFdHandle, CloseFdOutcome, Rights, TrackedFd, lock_unpoisoned,
+};
+use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller};
+use crate::trap::Trap;
+use crate::uring::IORING_FSYNC_DATASYNC;
+use sho_abi::ring::IO_POLL_ALL_FLAGS;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 pub(super) fn handle_guest_io_close(
     caps: &Arc<Mutex<CapTable>>,

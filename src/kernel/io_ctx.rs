@@ -1,4 +1,27 @@
-use super::*;
+use super::abi::{
+    MAX_DOMAIN_BLOCKING_OPS, WORKER_CANCEL_TAG, WORKER_IO_TAG_BASE, WORKER_IO_TAG_MASK,
+    WORKER_TIMER_TAG_BASE, cap_err_to_status, os_errno_to_cqe,
+};
+use super::sched::{ACTIVE_FIBER, DomainSlot, KernelShared};
+use super::{
+    GuestCqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP,
+    MAX_DOMAIN_INFLIGHT_IO_BYTES, MAX_PENDING_GUEST_SQES, MAX_READY_GUEST_CQES, RING_ECANCELED,
+    RING_ECLOSED, RING_ELIMIT, RING_MORE, RING_OK,
+};
+use crate::io::{OpenHow, encode_sockaddr_wire, reap_pidfd_nonblocking};
+use crate::ipc::{
+    CapHandle, CapTable, DomainId, FdQuotaGuard, InProcessChannel, Rights, TrackedFd,
+    lock_unpoisoned,
+};
+use crate::runtime::HostCaller;
+use crate::uring::{IORING_CQE_F_MORE, IoUring, IoUringCqe, KernelTimespec};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Persistent per-domain guest ring state

@@ -1,4 +1,57 @@
-use super::*;
+use super::abi::{DomainDynamicCodeState, LogBuffer, cap_err_to_status, os_errno_to_cqe};
+use super::dynamic::{
+    drain_bg_tierup_with_caller, handle_guest_module_call, handle_guest_module_compile,
+    handle_guest_module_instantiate, handle_guest_module_unload, handle_guest_wasm_ctl,
+};
+use super::fs::{
+    handle_guest_fs_fsync, handle_guest_fs_link, handle_guest_fs_mkdir, handle_guest_fs_openat,
+    handle_guest_fs_read, handle_guest_fs_readdir, handle_guest_fs_readlink,
+    handle_guest_fs_rename, handle_guest_fs_stat, handle_guest_fs_symlink,
+    handle_guest_fs_truncate, handle_guest_fs_unlink, handle_guest_fs_utimens,
+    handle_guest_fs_write, handle_guest_io_close, handle_guest_io_poll,
+};
+use super::io_ctx::{
+    CompletedIo, DomainRingState, PendingGuestSqe, cancel_current_kernel_timer, cancel_worker_io,
+    current_kernel_has_runnable, poll_current_worker_io, try_solo_wait_current_worker_io,
+};
+use super::net::{
+    handle_guest_dns_resolve, handle_guest_net_accept, handle_guest_net_bind,
+    handle_guest_net_connect, handle_guest_net_listen, handle_guest_net_recv,
+    handle_guest_net_send, handle_guest_net_shutdown, handle_guest_net_socket,
+    handle_guest_net_sockopt,
+};
+use super::proc::{
+    handle_guest_proc_info, handle_guest_proc_kill, handle_guest_proc_spawn, handle_guest_proc_wait,
+};
+use super::sched::{BlockPrep, DomainSlot, KernelShared, current_domain_id, prepare_block_waiter};
+use super::{
+    CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, FS_FSYNC_DATA,
+    FS_LINK_FOLLOW, FS_STAT_NOFOLLOW, FS_UNLINK_DIR, FS_WRITE_APPEND, GuestCqe, GuestSqe,
+    IPC_CALL_DRAIN_REPLY, MAX_BATCH_SQES, MAX_PENDING_GUEST_SQES, MAX_RANDOM_BYTES,
+    MAX_READY_GUEST_CQES, MODULE_COMPILE_OPTIMIZE, MODULE_INSTANTIATE_NO_ENV, NET_ACCEPT_MULTISHOT,
+    NET_AF_INET6, NET_MSG_ADDR, NET_RECV_NONBLOCK, NET_SEND_NONBLOCK, NET_SHUT_RDWR,
+    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL, OP_CLOCK_NOW, OP_DNS_RESOLVE, OP_FS_FSYNC,
+    OP_FS_LINK, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_READLINK, OP_FS_RENAME,
+    OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK, OP_FS_UTIMENS, OP_FS_WRITE,
+    OP_IO_CLOSE, OP_IO_POLL, OP_IPC_CALL, OP_IPC_RECV, OP_IPC_SEND, OP_LOG, OP_MODULE_CALL,
+    OP_MODULE_COMPILE, OP_MODULE_INSTANTIATE, OP_MODULE_UNLOAD, OP_NET_ACCEPT, OP_NET_BIND,
+    OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET,
+    OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT, OP_RANDOM_BYTES,
+    OP_TIMEOUT, OP_WASM_CTL, PROC_INFO_ARGV, PROC_INFO_STDIO, RING_EBUFFER_TOO_SMALL,
+    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_EPERM,
+    WASM_CTL_FIBER_DROP, WASM_CTL_MEM_NEW,
+};
+use crate::binary::ValType;
+use crate::ipc::{
+    CapHandle, CapTable, ChannelError, ChannelTransport, DomainId, InProcessChannel, Rights,
+    ServiceEndpoint, WakeFn, lock_unpoisoned,
+};
+use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Val};
+use crate::trap::Trap;
+use sho_abi::ring::{FS_OPEN_ALL_FLAGS, IO_POLL_ALL_FLAGS, PROC_SPAWN_ALL_FLAGS};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
 // Sole persistent guest kernel ABI: `sho.ring_enter`

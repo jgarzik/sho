@@ -1,4 +1,22 @@
-use super::*;
+use super::abi::{FuncKind, GlobalEntity, InstanceState, MemoryEntity, RUNTIME_HELPERS, TagEntity};
+use super::val::ImportEntry;
+use super::{
+    ExternVal, FuncTableEntry, HostCallback, Imports, IndirectDispatchEntry, InstanceId, LinkError,
+    MemoryView, RawVal, ResolvedFunc, Store, Table, TableView, ValSlot, VmCtx,
+};
+use crate::binary::{
+    DataMode, ElemItems, ElemMode, FuncType, GcInstr, GlobalType, ImportDesc, Instr, Limits,
+    MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemType, RefType, SimdInstr, TableType, ValType,
+};
+use crate::compile::{CompiledBacking, CompiledModule};
+use crate::gc::{GcArrayData, GcHeap, encode_i31, storage_may_hold_gc_ref};
+use crate::memory::{LinearMemory, MemoryError};
+use crate::trap::{MemSlab, Trap, install_signal_handler};
+use crate::types::{CanonFuncType, CanonStorageType, CanonValType, CanonicalTypeId, TypeRegistry};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
 
 enum PendingFuncImport {
     Existing(u32),

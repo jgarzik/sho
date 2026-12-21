@@ -4,26 +4,18 @@
 //! code using [`crate::x64::Asm`] and publishes it into an immutable W^X
 //! [`CodeArena`]. There is no bytecode interpreter layer.
 
-use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
 
 use crate::aot::{AOT_ABI_VERSION, StaticModuleData};
 use crate::binary::{
-    BlockType, CatchClause, DecodeConfig, ExportKind, FuncType, GcInstr, Instr, MemArg, RefType,
-    SimdInstr, StorageType, ValType, decode_module_with_config,
+    BlockType, DecodeConfig, ExportKind, FuncType, Instr, ValType, decode_module_with_config,
 };
-use crate::gc::{TAG_I31, storage_may_hold_gc_ref};
 use crate::memory::{CodeArena, CodeOffset, MemoryError};
-use crate::runtime::{
-    FuncTableEntry, IndirectDispatchEntry, MemoryView, NULL_REF, ResolvedFunc, RuntimeHelpers,
-    StoreRuntime, TableView, ValSlot, VmCtx, encode_heap_type_imm,
-};
-use crate::simd::{SimdBinOp, SimdShiftOp, SimdUnOp};
-use crate::trap::{TrapCode, TrapSite};
-use crate::types::CanonStorageType;
+use crate::runtime::{FuncTableEntry, ResolvedFunc, RuntimeHelpers, StoreRuntime, ValSlot, VmCtx};
+use crate::trap::TrapSite;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
-use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
+use crate::x64::{Asm, AsmError, Cc, Label, Reg, Xmm};
 
 pub(crate) use perfmap::debug_tierup;
 use perfmap::emit_perfmap_for_module;

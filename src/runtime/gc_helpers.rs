@@ -1,4 +1,14 @@
-use super::*;
+use super::abi::FuncKind;
+use super::helpers::{consume_fuel_units, run_or_trap, take_bulk_chunk};
+use super::instantiate::default_slot_for_storage;
+use super::{
+    FUEL_BYTES_PER_UNIT, FUEL_ELEMS_PER_UNIT, NULL_REF, RawVal, ResolvedFunc, Store, ValSlot, VmCtx,
+};
+use crate::binary::{HeapType, PackedType};
+use crate::gc::{GcAllocError, GcArrayData, GcHeap, GcObjKind, storage_may_hold_gc_ref};
+use crate::trap::TrapCode;
+use crate::types::{CanonHeapType, CanonStorageType, CanonValType, CanonicalTypeId};
+use std::ptr;
 
 // ---------------------------------------------------------------------------
 // Core 3.0 subtyping, typed-funcref, and WasmGC helpers

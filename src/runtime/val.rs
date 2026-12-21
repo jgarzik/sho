@@ -1,4 +1,13 @@
-use super::*;
+use super::{HostCaller, Store};
+use crate::binary::{DEFAULT_MAX_MEMORIES, FuncType, HeapType, RefType, ValType};
+use crate::fiber::DEFAULT_FIBER_STACK_BYTES;
+use crate::gc::{DEFAULT_MAX_GC_BYTES, DEFAULT_MAX_GC_OBJECTS, GcRef, I31};
+use crate::memory::MemoryError;
+use crate::trap::Trap;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
 
 /// Strongly-typed raw 64-bit WebAssembly ABI slot value used for reference
 /// tables and scalar slots.

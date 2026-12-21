@@ -1,4 +1,26 @@
-use super::*;
+use super::abi::{
+    DomainCompletion, DomainDynamicCodeState, LogBuffer, WORKER_CANCEL_TAG, WORKER_IO_TAG_BASE,
+    WORKER_TIMER_TAG_BASE, WORKER_WAKE_TAG,
+};
+use super::dynamic::drain_bg_tierup_on_store;
+use super::io_ctx::{BlockingPool, DomainRingState, WorkerIoCtx};
+use super::ring::register_kernel_abi;
+use super::subfiber::abort_all_sub_fibers;
+use super::{DomainHandle, DomainOutcome, DomainSpec};
+use crate::fiber::{FiberStack, fiber_switch};
+use crate::ipc::{CapTable, ChannelEndpoint, DomainId, WakeFn, lock_unpoisoned};
+use crate::runtime::{Instance, LinkError, Val, VmCtx};
+use crate::trap::{
+    Trap, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
+};
+use crate::uring::{IoUring, IoUringFd, KernelTimespec, send_msg_ring_wakeup};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Scheduler & worker `io_uring` engine

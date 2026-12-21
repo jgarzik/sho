@@ -1,4 +1,29 @@
-use super::*;
+use super::abi::{cap_err_to_status, os_errno_to_cqe};
+use super::io_ctx::{
+    CompletedIo, DomainRingState, IoOpResources, read_guest_bytes_checked, submit_blocking_dns_io,
+    submit_worker_io,
+};
+use super::ring::validate_guest_range;
+use super::{
+    GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6,
+    NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_BROADCAST, NET_OPT_IP_TTL, NET_OPT_IPV6_UNICAST_HOPS,
+    NET_OPT_IPV6_V6ONLY, NET_OPT_KEEPALIVE, NET_OPT_NODELAY, NET_OPT_RCVBUF, NET_OPT_REUSEADDR,
+    NET_OPT_REUSEPORT, NET_OPT_SNDBUF, NET_OPT_SO_ERROR, NET_OPT_TCP_KEEPCNT, NET_OPT_TCP_KEEPIDLE,
+    NET_OPT_TCP_KEEPINTVL, NET_RECV_NONBLOCK, NET_SEND_NONBLOCK, NET_SHUT_RD, NET_SHUT_RDWR,
+    NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR,
+    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL,
+    RING_ELIMIT, RING_EPERM, RING_OK,
+};
+use crate::io::{
+    BlockingReadError, MAX_SOCKADDR_WIRE_BYTES, decode_sockaddr_wire, encode_sockaddr_wire,
+    resolve_dns_blocking,
+};
+use crate::ipc::{CapHandle, CapTable, Rights, lock_unpoisoned};
+use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller};
+use crate::trap::Trap;
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::{Arc, Mutex};
 
 pub(super) fn handle_guest_net_socket(
     caps: &Arc<Mutex<CapTable>>,

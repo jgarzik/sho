@@ -1,4 +1,21 @@
-use super::*;
+use super::abi::{cap_err_to_status, os_errno_to_cqe};
+use super::io_ctx::{DomainRingState, IoOpResources, read_guest_bytes_checked, submit_worker_io};
+use super::ring::validate_guest_range;
+use super::{
+    GuestCqe, GuestSqe, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
+    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT,
+    RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM, RING_OK,
+};
+use crate::io::{
+    kill_and_reap_pidfd, pidfd_send_signal, reap_pidfd_nonblocking, spawn_child_with_pidfd,
+};
+use crate::ipc::{CapError, CapHandle, CapTable, Rights, lock_unpoisoned};
+use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller};
+use crate::trap::Trap;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 pub(super) fn handle_guest_proc_info(
     caller: &mut HostCaller<'_>,

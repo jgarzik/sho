@@ -1,4 +1,10 @@
-use super::*;
+use super::{CompileError, FuncCompiler, VMCTX, check_compile_budget, emit_call_helper};
+use crate::binary::{GcInstr, StorageType, ValType};
+use crate::gc::TAG_I31;
+use crate::runtime::{NULL_REF, RuntimeHelpers, StoreRuntime, VmCtx, encode_heap_type_imm};
+use crate::trap::TrapCode;
+use crate::x64::{Cc, Reg, Xmm};
+use std::mem::offset_of;
 
 impl<'a> FuncCompiler<'a> {
     pub(super) fn emit_gc(&mut self, gc: GcInstr) -> Result<(), CompileError> {

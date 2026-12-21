@@ -6,8 +6,20 @@
 //! domain's `Store`, fuel budget, and cancellation flag while isolating
 //! `TrapFrame` recovery registers, `StackBounds`, and WasmGC `active_jit_chains`.
 
-use super::*;
+use super::abi::DomainDynamicCodeState;
+use super::dynamic::{decode_wire_val, encode_wire_val};
+use super::io_ctx::read_guest_u32s;
+use super::ring::validate_guest_range;
+use super::{
+    FIBER_STATUS_FINISHED, FIBER_STATUS_YIELDED, GuestCqe, GuestSqe, MAX_MODULE_CALL_ARGS,
+    RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_ETRAP,
+};
+use crate::fiber::{FiberStack, fiber_switch};
+use crate::ipc::lock_unpoisoned;
 use crate::runtime::{FiberExecSnapshot, Store};
+use crate::runtime::{HostCaller, Val};
+use crate::trap::{Trap, TrapCode};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SubFiberState {

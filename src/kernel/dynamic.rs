@@ -1,7 +1,37 @@
-use super::*;
+use super::abi::{
+    BgTierUpOutcome, BgTierUpResult, DYNAMIC_CODE_PAGE_BYTES, DomainDynamicCodeState,
+    DynamicModuleEntry, DynamicOptState,
+};
+use super::io_ctx::read_guest_u32s;
+use super::ring::validate_guest_range;
+use super::subfiber::{
+    handle_wasm_ctl_fiber_drop, handle_wasm_ctl_fiber_resume, handle_wasm_ctl_fiber_spawn,
+    handle_wasm_ctl_fiber_yield,
+};
+use super::{
+    GuestCqe, GuestSqe, MAX_MODULE_CALL_ARGS, MODULE_CALL_TAG_EXTERNREF, MODULE_CALL_TAG_F32,
+    MODULE_CALL_TAG_F64, MODULE_CALL_TAG_FUNCREF, MODULE_CALL_TAG_I32, MODULE_CALL_TAG_I64,
+    MODULE_COMPILE_OPTIMIZE, MODULE_INSTANTIATE_NO_ENV, RING_EBUFFER_TOO_SMALL, RING_EFAULT,
+    RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_ETRAP, RING_OK,
+    WASM_CTL_EXTERNREF_LIVE_IDS, WASM_CTL_FIBER_DROP, WASM_CTL_FIBER_RESUME, WASM_CTL_FIBER_SPAWN,
+    WASM_CTL_FIBER_YIELD, WASM_CTL_FUNC_SIG, WASM_CTL_GLOBAL_GET, WASM_CTL_GLOBAL_NEW,
+    WASM_CTL_GLOBAL_SET, WASM_CTL_INSTANTIATE, WASM_CTL_LOAD_PRECOMPILED, WASM_CTL_MEM_GROW,
+    WASM_CTL_MEM_NEW, WASM_CTL_MEM_READ, WASM_CTL_MEM_SIZE, WASM_CTL_MEM_WRITE,
+    WASM_CTL_OPTIMIZE_MODULE, WASM_CTL_OPTIMIZE_MODULE_ASYNC, WASM_CTL_RES_FREE,
+    WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW, WASM_CTL_TABLE_NEW, WASM_CTL_TABLE_SET,
+    WASM_CTL_TABLE_SIZE,
+};
+use crate::binary::DecodeConfig;
 use crate::compile::debug_tierup;
+use crate::compile::{CompileConfig, CompileError, CompiledModule};
 use crate::cranelift::{can_compile_with_cranelift, run_on_compiler_stack, submit_bg_compile};
+use crate::ipc::{CapTable, lock_unpoisoned};
 use crate::runtime::try_reserve_code_bytes;
+use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, LinkError, Val};
+use crate::trap::{Trap, TrapCode};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub(super) fn handle_guest_module_compile(
     caller: &mut HostCaller<'_>,

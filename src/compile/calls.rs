@@ -1,4 +1,13 @@
-use super::*;
+use super::{
+    ALLOC_REGS, ARG_REGS, FUEL, FuncCompiler, MEM0, VMCTX, VSlot, emit_call_helper, reg_bit,
+};
+use crate::binary::ValType;
+use crate::runtime::{
+    FuncTableEntry, IndirectDispatchEntry, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView,
+    VmCtx,
+};
+use crate::x64::{Cc, Reg, Xmm};
+use std::mem::offset_of;
 
 impl<'a> FuncCompiler<'a> {
     pub(super) fn load_call_args_from(&mut self, base: usize, param_tys: &[ValType]) {

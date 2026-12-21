@@ -1,8 +1,20 @@
+use super::abi::MAX_STORE_EXN_SLOTS;
 use super::*;
 use crate::binary::{
     BlockType, ElemSegment, Export, FuncBody, Import, Limits, MemArg, Module, RefType, TableType,
 };
+use crate::binary::{
+    ElemItems, ElemMode, ExportKind, FuncType, GlobalType, HeapType, ImportDesc, Instr,
+    MAX_MEM32_PAGES, MemType, SimdInstr, ValType,
+};
+use crate::compile::CompiledModule;
+use crate::gc::I31;
+use crate::memory::{LinearMemory, MemoryError};
+use crate::trap::Trap;
+use crate::types::{CanonHeapType, CanonicalTypeId};
 use crate::validate::validate_module;
+use std::ptr;
+use std::sync::Arc;
 
 fn compile(m: Module) -> Arc<CompiledModule> {
     CompiledModule::compile(validate_module(m).unwrap()).unwrap()

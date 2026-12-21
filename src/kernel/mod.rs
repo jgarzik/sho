@@ -8,45 +8,6 @@
 //! preempted by fuel-slice expiry and interacting with the kernel solely through
 //! `sho.ring_enter`.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::ffi::CString;
-use std::fmt;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, Weak};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use crate::binary::{DecodeConfig, ValType};
-use crate::compile::{CompileConfig, CompileError, CompiledModule};
-use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
-use crate::io::{
-    BlockingReadError, FS_STAT_RECORD_BYTES, MAX_FS_PATH_BYTES, MAX_SOCKADDR_WIRE_BYTES, OpenHow,
-    RESOLVE_NO_MAGICLINKS, decode_sockaddr_wire, dir_resolve_flag_for, encode_sockaddr_wire,
-    encode_statx_record, kill_and_reap_pidfd, pidfd_send_signal, read_dir_entries,
-    reap_pidfd_nonblocking, resolve_dns_blocking, resolve_parent_beneath, spawn_child_with_pidfd,
-    validate_guest_rel_path,
-};
-use crate::ipc::{
-    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, CloseFdHandle,
-    CloseFdOutcome, DomainId, FdQuotaGuard, InProcessChannel, Rights, ServiceEndpoint, TrackedFd,
-    WakeFn, alloc_host_waiter_id, lock_unpoisoned,
-};
-use crate::runtime::{
-    FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Instance, InstanceConfig, LinkError, Val,
-    VmCtx,
-};
-use crate::trap::{
-    Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
-};
-use crate::uring::{
-    IORING_CQE_F_MORE, IORING_FSYNC_DATASYNC, IoUring, IoUringCqe, IoUringFd, KernelTimespec,
-    send_msg_ring_wakeup,
-};
-
 mod abi;
 mod dynamic;
 mod fs;
@@ -60,7 +21,6 @@ mod subfiber;
 #[cfg(test)]
 mod tests;
 
-use self::abi::*;
 pub use self::abi::{
     CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES,
     DEFAULT_MAX_DYNAMIC_CODE_BYTES, DEFAULT_MAX_DYNAMIC_INSTANCES,
@@ -100,13 +60,5 @@ pub use self::abi::{
     WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW, WASM_CTL_TABLE_NEW, WASM_CTL_TABLE_SET,
     WASM_CTL_TABLE_SIZE,
 };
-use self::dynamic::*;
-use self::fs::*;
 pub use self::host_ring::{CompletionRing, Cqe, CqeResult, RingError, Sqe};
-use self::io_ctx::*;
-use self::net::*;
-use self::proc::*;
-use self::ring::*;
 pub use self::sched::Kernel;
-use self::sched::*;
-use self::subfiber::*;
