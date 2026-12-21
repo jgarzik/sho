@@ -26,8 +26,8 @@ mod abi {
     use core::cell::RefCell;
 
     use crate::component::{
-        COMPONENT_CB_BASE, ComponentRuntime, DispatchStep, PlanStep, execute_cross_call,
-        execute_start_call, finish_dispatch_step,
+        COMPONENT_CB_BASE, ComponentRuntime, DispatchStep, PlanStep, execute_start_call,
+        finish_dispatch_step,
     };
     use crate::core_scan::scan_core_module;
     use crate::host::{
@@ -143,15 +143,24 @@ mod abi {
             });
             let finished = match step {
                 Ok(DispatchStep::CrossCall(prep)) => {
-                    let res = execute_cross_call(&prep);
-                    ACTIVE.with(|cell| {
-                        if let Ok(mut guard) = cell.try_borrow_mut()
-                            && let ActiveRuntime::Component(rt) = &mut *guard
-                        {
+                    let raw_res = crate::component::call_cross_callee(&prep);
+                    let validated = ACTIVE.with(|cell| {
+                        let Ok(mut guard) = cell.try_borrow_mut() else {
+                            return Err("re-entrant component runtime borrow".to_owned());
+                        };
+                        if let ActiveRuntime::Component(rt) = &mut *guard {
                             rt.release_borrows(&prep.borrowed_handles);
+                            let mut val = raw_res?;
+                            if let (Some(rty), Some(v)) = (prep.sig.result.as_ref(), val.as_mut()) {
+                                crate::canon::validate_return_resource(&mut rt.resources, rty, v)?;
+                            }
+                            Ok(val)
+                        } else {
+                            raw_res
                         }
                     });
-                    res
+                    validated
+                        .and_then(|v| crate::component::finish_cross_call_lower(&prep, v.as_ref()))
                 }
                 Ok(other) => finish_dispatch_step(other),
                 Err(e) => Err(e),
@@ -481,6 +490,7 @@ mod abi {
         }
 
         let mut handled = 0u32;
+        let mut loop_err: Option<String> = None;
         loop {
             if max_requests != 0 && handled >= max_requests {
                 break;
@@ -491,7 +501,7 @@ mod abi {
                 }
                 continue;
             };
-            let (req_h, outparam_h, slot_id) = ACTIVE.with(|c| {
+            let inserted = ACTIVE.with(|c| {
                 let mut g = c.borrow_mut();
                 let ActiveRuntime::Component(rt) = &mut *g else {
                     return Err("component runtime unavailable".to_owned());
@@ -508,11 +518,30 @@ mod abi {
                             trailers: parsed_req.trailers,
                         })?;
                 let slot_id = rt.alloc_http_response_slot();
-                let outparam_h = rt
+                let outparam_h = match rt
                     .resources
-                    .insert(crate::resources::HostResource::HttpResponseOutparam { slot_id })?;
+                    .insert(crate::resources::HostResource::HttpResponseOutparam { slot_id })
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = rt.resources.drop_handle(req_h);
+                        return Err(e);
+                    }
+                };
                 Ok((req_h, outparam_h, slot_id))
-            })?;
+            });
+            let (req_h, outparam_h, slot_id) = match inserted {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = crate::host::ring_submit_one(crate::host::GuestSqe {
+                        opcode: crate::host::OP_IO_CLOSE,
+                        handle: client_cap,
+                        ..crate::host::GuestSqe::default()
+                    });
+                    loop_err = Some(e);
+                    break;
+                }
+            };
 
             let call_res = module_call(
                 handle_slot,
@@ -532,7 +561,7 @@ mod abi {
                 // Clean up unconsumed request/outparam handles if handler didn't drop them.
                 let _ = rt.resources.drop_handle(req_h);
                 let _ = rt.resources.drop_handle(outparam_h);
-                let resp = match rt.pending_http_responses.remove(&slot_id) {
+                match rt.pending_http_responses.remove(&slot_id) {
                     Some(Ok(done)) => {
                         let body = rt
                             .stream_buffers
@@ -545,9 +574,7 @@ mod abi {
                         &[],
                         b"incoming-handler did not set response",
                     ),
-                };
-                rt.stream_buffers.clear();
-                resp
+                }
             });
             crate::http::write_and_close_http_client(client_cap, &wire_resp);
             handled = handled.saturating_add(1);
@@ -559,6 +586,9 @@ mod abi {
             ..crate::host::GuestSqe::default()
         });
         ACTIVE.with(|c| *c.borrow_mut() = ActiveRuntime::None);
+        if let Some(err) = loop_err {
+            return Err(err);
+        }
         Ok(0)
     }
 
@@ -770,6 +800,7 @@ mod tests {
             vec![FlatType::I32, FlatType::I32]
         );
 
+        use crate::canon::{ResourceExpectation, validate_return_resource};
         // Linear move semantics for `Own` and borrow guard for `Borrow`.
         let mut tbl = ResourceTable::default();
         let h = tbl
@@ -783,7 +814,7 @@ mod tests {
         let mut borrowed = Vec::new();
         validate_and_borrow_resources(
             &mut tbl,
-            &[ResolvedType::Own(Some(7))],
+            &[ResolvedType::Own(ResourceExpectation::Runtime(7))],
             &mut vals,
             &mut borrowed,
         )
@@ -795,14 +826,47 @@ mod tests {
         assert!(tbl.get(h).is_none());
         assert!(tbl.get(new_h).is_some());
 
-        // Type mismatch rejected.
+        // Type mismatch rejected (runtime & host resources).
         let mut bad = vec![CanonVal::Borrow(new_h)];
         assert!(
             validate_and_borrow_resources(
                 &mut tbl,
-                &[ResolvedType::Borrow(Some(9))],
+                &[ResolvedType::Borrow(ResourceExpectation::Runtime(9))],
                 &mut bad,
                 &mut borrowed
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_borrow_resources(
+                &mut tbl,
+                &[ResolvedType::Borrow(ResourceExpectation::Host(
+                    crate::plan::HostResourceKind::Descriptor
+                ))],
+                &mut bad,
+                &mut borrowed
+            )
+            .is_err()
+        );
+        // Returned own<T> is moved to a fresh handle; returned borrow<T> is rejected.
+        let mut ret_own = CanonVal::Own(new_h);
+        validate_return_resource(
+            &mut tbl,
+            &ResolvedType::Own(ResourceExpectation::Runtime(7)),
+            &mut ret_own,
+        )
+        .unwrap();
+        let CanonVal::Own(ret_h) = ret_own else {
+            unreachable!();
+        };
+        assert_ne!(ret_h, new_h);
+        assert!(tbl.get(new_h).is_none());
+        let mut ret_borrow = CanonVal::Borrow(ret_h);
+        assert!(
+            validate_return_resource(
+                &mut tbl,
+                &ResolvedType::Borrow(ResourceExpectation::Runtime(7)),
+                &mut ret_borrow,
             )
             .is_err()
         );
@@ -893,6 +957,43 @@ mod tests {
         assert_eq!(s2, 201);
         assert_eq!(b2, b"done");
         assert!(h2.iter().any(|(k, v)| k == "x-ok" && v == b"1"));
+
+        // RFC 9112 smuggling & truncation rejections:
+        // 1. Conflicting duplicate Content-Length
+        assert!(
+            parse_http1_request(
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nhello"
+            )
+            .is_err()
+        );
+        // 2. Simultaneous Content-Length + Transfer-Encoding
+        assert!(
+            parse_http1_request(
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            )
+            .is_err()
+        );
+        // 3. Whitespace before colon
+        assert!(parse_http1_request(b"GET / HTTP/1.1\r\nHost : a\r\n\r\n").is_err());
+        // 4. Extra request-line tokens or invalid HTTP version
+        assert!(parse_http1_request(b"GET / HTTP/1.1 extra\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http1_request(b"GET / HTTP/1.9\r\nHost: a\r\n\r\n").is_err());
+        // 5. Truncated chunked body missing final CRLF
+        assert!(
+            parse_http1_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n"
+            )
+            .is_err()
+        );
+        // 6. Mismatched guest Content-Length header is overridden by exact body.len()
+        let wire_cl = serialize_http1_response(
+            200,
+            &[("content-length".to_owned(), b"999".to_vec())],
+            b"hi",
+        );
+        let (_, h_cl, b_cl, _) = parse_http1_response(&wire_cl).expect("parse sanitized CL");
+        assert_eq!(b_cl, b"hi");
+        assert!(h_cl.iter().any(|(k, v)| k == "content-length" && v == b"2"));
     }
 
     #[test]

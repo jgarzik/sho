@@ -13,7 +13,7 @@ use crate::core_scan::scan_core_module;
 use crate::host::{CoreVal, guest_mem_write, module_call, module_compile, proc_stdio_handles};
 use crate::plan::{
     DecodedPlan, HostResourceKind, PlanAliasTarget, PlanCanon, PlanCompInstance, PlanComponent,
-    PlanCoreInstance, PlanDefinedType, PlanItem, PlanSort, PlanType, StringEncoding,
+    PlanCoreInstance, PlanItem, PlanSort, PlanType, PlanValType, StringEncoding,
 };
 use crate::preview1::PreopenSpec;
 use crate::resources::{HostResource, ResourceTable};
@@ -897,12 +897,21 @@ impl ComponentRuntime {
                 self.scopes[dst_scope].comp_values.push(v);
             }
             PlanSort::Type => {
-                let t = self.scopes[src_scope]
-                    .comp_types
+                let src_types = &self.scopes[src_scope].comp_types;
+                let t = src_types
                     .get(idx as usize)
                     .ok_or_else(|| format!("invalid type idx {idx}"))?
                     .clone();
-                self.scopes[dst_scope].comp_types.push(t);
+                let resolved = match t {
+                    PlanType::Defined(_) => PlanType::ResolvedDefined(
+                        crate::canon::resolve_val_type(PlanValType::Defined(idx), src_types, 0)?,
+                    ),
+                    PlanType::Func(ref ft) => {
+                        PlanType::ResolvedFunc(resolve_func_type(ft, src_types)?)
+                    }
+                    other => other,
+                };
+                self.scopes[dst_scope].comp_types.push(resolved);
             }
             PlanSort::Component => {
                 let c = *self.scopes[src_scope]
@@ -941,19 +950,13 @@ impl ComponentRuntime {
                 let CoreExternVal::FuncSlot(slot) = cf else {
                     return Err("canon lift requires a compiled core function".to_owned());
                 };
-                let ft = match scope.comp_types.get(type_idx as usize) {
-                    Some(PlanType::Func(ft)) => ft,
+                let sig = match scope.comp_types.get(type_idx as usize) {
+                    Some(PlanType::Func(ft)) => resolve_func_type(ft, &scope.comp_types)?,
+                    Some(PlanType::ResolvedFunc(rft)) => rft.clone(),
                     _ => return Err(format!("canon lift type {type_idx} is not a function type")),
                 };
-                let sig = resolve_func_type(ft, &scope.comp_types)?;
-                let returns_result = matches!(
-                    ft.result,
-                    Some(crate::plan::PlanValType::Defined(rt))
-                        if matches!(
-                            scope.comp_types.get(rt as usize),
-                            Some(PlanType::Defined(PlanDefinedType::Result { .. }))
-                        )
-                );
+                let returns_result =
+                    matches!(sig.result, Some(crate::canon::ResolvedType::Result { .. }));
                 let mem_id = opts
                     .memory
                     .and_then(|mi| scope.core_memories.get(mi as usize).copied());
@@ -1480,8 +1483,10 @@ pub fn execute_start_call(prep: &PreparedStartCall) -> Result<Option<CanonVal>, 
     Ok(val)
 }
 
-/// Executes a cross-component Canonical ABI call outside of `ACTIVE`'s `RefCell` borrow.
-pub fn execute_cross_call(prep: &PreparedCrossCall) -> Result<Vec<CoreVal>, String> {
+/// Runs a cross-component callee outside of `ACTIVE`'s `RefCell` borrow and
+/// returns the lifted Canonical ABI result (if any) so the caller can validate
+/// and move returned `own<T>` resources before lowering into the caller.
+pub fn call_cross_callee(prep: &PreparedCrossCall) -> Result<Option<CanonVal>, String> {
     let core_args = lower_lifted_call_params(prep.callee_lower, &prep.sig, &prep.arg_vals)?;
     let core_rets = module_call(prep.callee_slot, &core_args)
         .map_err(|cqe| format!("cross-component callee trapped ({})", cqe.status))?;
@@ -1489,10 +1494,18 @@ pub fn execute_cross_call(prep: &PreparedCrossCall) -> Result<Vec<CoreVal>, Stri
     if let Some(pr) = prep.callee_post_return {
         let _ = module_call(pr, &core_rets);
     }
+    Ok(val)
+}
+
+/// Lowers a validated cross-component return value into the caller's ABI.
+pub fn finish_cross_call_lower(
+    prep: &PreparedCrossCall,
+    val: Option<&CanonVal>,
+) -> Result<Vec<CoreVal>, String> {
     lower_lowered_call_result(
         prep.caller_lower,
         prep.sig.result.as_ref(),
-        val.as_ref(),
+        val,
         prep.caller_retptr,
     )
 }
@@ -1507,7 +1520,9 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
                 .map_err(|cqe| format!("resource destructor trapped ({})", cqe.status))?;
             Ok(Vec::new())
         }
-        DispatchStep::CrossCall(prep) => execute_cross_call(&prep),
+        DispatchStep::CrossCall(_) => {
+            unreachable!("DispatchStep::CrossCall is handled directly by the callback dispatcher")
+        }
         DispatchStep::WriteBytesRetptr {
             mem_id,
             realloc,

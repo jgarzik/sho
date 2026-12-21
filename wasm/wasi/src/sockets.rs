@@ -555,24 +555,52 @@ fn dispatch_tcp(
                 return Ok(DispatchStep::Done(Vec::new()));
             }
             let client_cap = cqe.aux;
-            let sock_h = rt.resources.insert(HostResource::TcpSocket {
+            let close_client = || {
+                let _ = ring_submit_one(GuestSqe {
+                    opcode: OP_IO_CLOSE,
+                    handle: client_cap,
+                    ..GuestSqe::default()
+                });
+            };
+            let sock_h = match rt.resources.insert(HostResource::TcpSocket {
                 cap_handle: client_cap,
                 family,
                 state: TcpState::Connected,
                 backlog: 128,
-            })?;
-            let in_h = rt.resources.insert(HostResource::InputStream {
+            }) {
+                Ok(h) => h,
+                Err(e) => {
+                    close_client();
+                    return Err(e);
+                }
+            };
+            let in_h = match rt.resources.insert(HostResource::InputStream {
                 kind: InputStreamKind::Socket {
                     cap_handle: client_cap,
                 },
                 closed: false,
-            })?;
-            let out_h = rt.resources.insert(HostResource::OutputStream {
+            }) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = rt.resources.drop_handle(sock_h);
+                    close_client();
+                    return Err(e);
+                }
+            };
+            let out_h = match rt.resources.insert(HostResource::OutputStream {
                 kind: OutputStreamKind::Socket {
                     cap_handle: client_cap,
                 },
                 closed: false,
-            })?;
+            }) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = rt.resources.drop_handle(in_h);
+                    let _ = rt.resources.drop_handle(sock_h);
+                    close_client();
+                    return Err(e);
+                }
+            };
             ret[0] = 0;
             ret[4..8].copy_from_slice(&sock_h.to_le_bytes());
             ret[8..12].copy_from_slice(&in_h.to_le_bytes());

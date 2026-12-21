@@ -110,6 +110,10 @@ pub enum HostResourceKind {
 pub enum PlanType {
     Defined(PlanDefinedType),
     Func(PlanFuncType),
+    /// Scope-independent value type resolved when aliased across component scopes.
+    ResolvedDefined(crate::canon::ResolvedType),
+    /// Scope-independent function type resolved when aliased across component scopes.
+    ResolvedFunc(crate::canon::ResolvedFuncType),
     Resource {
         dtor: Option<u32>,
     },

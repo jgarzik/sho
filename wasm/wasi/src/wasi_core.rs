@@ -715,6 +715,20 @@ fn dispatch_io_streams(
             let mut buf = vec![0u8; len.min(MAX_IO_CHUNK_BYTES)];
             let mut offset = 0usize;
             let mut ret = [0u8; 12];
+            if len == 0 {
+                match stream_write_all(rt, h, &[])? {
+                    StreamWriteResult::Ok => {}
+                    StreamWriteResult::Closed => {
+                        ret[0] = 1;
+                        ret[4] = 1;
+                    }
+                    StreamWriteResult::Error(err_h) => {
+                        ret[0] = 1;
+                        ret[4] = 0;
+                        ret[8..12].copy_from_slice(&err_h.to_le_bytes());
+                    }
+                }
+            }
             while offset < len {
                 let chunk_len = (len - offset).min(buf.len());
                 let Some(guest_ptr) = ptr.checked_add(offset as u32) else {
@@ -878,38 +892,43 @@ pub fn fd_poll_ready_now(cap_handle: u32, mask: u16) -> bool {
     ];
     let mut cqes = [GuestCqe::default(); 4];
     let n = ring_enter(&sqes, &mut cqes, 1);
+    if n <= 0 {
+        return false;
+    }
     let mut fd_ready = false;
     let mut got1 = false;
     let mut got2 = false;
-    if n > 0 {
-        for c in &cqes[..n as usize] {
-            if c.user_data == 1 {
-                got1 = true;
-                fd_ready = c.status >= 0;
-            } else if c.user_data == 2 {
-                got2 = true;
-            }
+    for c in &cqes[..n as usize] {
+        if c.user_data == 1 {
+            got1 = true;
+            fd_ready = c.status >= 0;
+        } else if c.user_data == 2 {
+            got2 = true;
         }
     }
     if !got1 {
-        let _ = ring_submit_one(GuestSqe {
+        let cancel = ring_submit_one(GuestSqe {
             opcode: OP_CANCEL,
             arg: 1,
             user_data: 99,
             ..GuestSqe::default()
         });
-        let mut drain = [GuestCqe::default(); 4];
-        let _ = ring_enter(&[], &mut drain, 1);
+        if cancel.status == 0 {
+            let mut drain = [GuestCqe::default(); 4];
+            let _ = ring_enter(&[], &mut drain, 1);
+        }
     }
     if !got2 {
-        let _ = ring_submit_one(GuestSqe {
+        let cancel = ring_submit_one(GuestSqe {
             opcode: OP_CANCEL,
             arg: 2,
             user_data: 98,
             ..GuestSqe::default()
         });
-        let mut drain = [GuestCqe::default(); 4];
-        let _ = ring_enter(&[], &mut drain, 1);
+        if cancel.status == 0 {
+            let mut drain = [GuestCqe::default(); 4];
+            let _ = ring_enter(&[], &mut drain, 1);
+        }
     }
     fd_ready
 }

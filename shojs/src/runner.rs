@@ -846,7 +846,91 @@ pub(crate) fn run_bytes(
     }
 }
 
-pub(crate) fn run_wasi_bytes(
+pub(crate) struct BrokerShutdownGuard(Option<SharedServiceBroker>);
+impl Drop for BrokerShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(b) = self.0.take() {
+            b.shutdown();
+        }
+    }
+}
+
+fn build_wasi_preopens(
+    caps: &mut CapTable,
+    policy: &SandboxPolicy,
+    wasi_dirs: &[WasiDirMap],
+    policy_dirs: Vec<(u32, String, bool)>,
+) -> Result<Vec<(u32, bool, String)>, CliError> {
+    if !wasi_dirs.is_empty() {
+        for (h, _, _) in policy_dirs {
+            let _ = caps.revoke(shoken::CapHandle::from_raw(h));
+        }
+        if policy.deny_fs {
+            return Err(CliError::Config(
+                "--dir denied by --deny-fs/--deny-all (pass --allow-read or --allow-write)"
+                    .to_owned(),
+            ));
+        }
+        let mut mapped = Vec::with_capacity(wasi_dirs.len());
+        for dir_map in wasi_dirs {
+            let canon = fs::canonicalize(&dir_map.host_dir).map_err(|e| {
+                CliError::Config(format!(
+                    "failed to open --dir `{}`: {e}",
+                    dir_map.host_dir.display()
+                ))
+            })?;
+            if !policy.allows_read(&canon) {
+                return Err(CliError::Config(format!(
+                    "--dir `{}` is outside allowed filesystem roots",
+                    dir_map.host_dir.display()
+                )));
+            }
+            let readonly = !policy.allow_read.is_empty()
+                && !policy.allow_write.iter().any(|w| canon.starts_with(w));
+            let rights = if readonly {
+                shoken::Rights::FS_READ_ONLY
+            } else {
+                shoken::Rights::FS_ALL
+            };
+            let h = caps
+                .insert_dir(&canon, rights)
+                .map_err(|e| {
+                    CliError::Config(format!(
+                        "failed to preopen --dir `{}`: {e}",
+                        dir_map.host_dir.display()
+                    ))
+                })?
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            mapped.push((h.raw(), readonly, dir_map.guest_path.clone()));
+        }
+        Ok(mapped)
+    } else {
+        // Give any symlinked alias path its own kernel `CapHandle` so both the
+        // canonical and user-typed paths are exposed as independent preopens
+        // without sharing a single closeable handle.
+        let mut seen_caps = std::collections::HashSet::with_capacity(policy_dirs.len());
+        let mut mapped = Vec::with_capacity(policy_dirs.len());
+        for (h, path, writable) in policy_dirs {
+            let cap = if seen_caps.insert(h) {
+                h
+            } else {
+                let rights = if writable {
+                    shoken::Rights::FS_ALL
+                } else {
+                    shoken::Rights::FS_READ_ONLY
+                };
+                match caps.insert_dir(&path, rights) {
+                    Ok(Ok(dup_h)) => dup_h.raw(),
+                    _ => continue,
+                }
+            };
+            mapped.push((cap, !writable, path));
+        }
+        Ok(mapped)
+    }
+}
+
+fn run_wasi_bytes(
     wasi_mod: Arc<shoken::Module>,
     mode: u8,
     export: &str,
@@ -873,73 +957,7 @@ pub(crate) fn run_wasi_bytes(
         .map_err(CliError::Config)?;
     caps.set_allow_code_load(true);
 
-    let preopens: Vec<(u32, bool, String)> = if !opts.wasi_dirs.is_empty() {
-        for (h, _, _) in policy_dirs {
-            let _ = caps.revoke(shoken::CapHandle::from_raw(h));
-        }
-        if opts.policy.deny_fs {
-            return Err(CliError::Config(
-                "--dir denied by --deny-fs/--deny-all (pass --allow-read or --allow-write)"
-                    .to_owned(),
-            ));
-        }
-        let mut mapped = Vec::with_capacity(opts.wasi_dirs.len());
-        for dir_map in opts.wasi_dirs {
-            let canon = fs::canonicalize(&dir_map.host_dir).map_err(|e| {
-                CliError::Config(format!(
-                    "failed to open --dir `{}`: {e}",
-                    dir_map.host_dir.display()
-                ))
-            })?;
-            if !opts.policy.allows_read(&canon) {
-                return Err(CliError::Config(format!(
-                    "--dir `{}` is outside allowed filesystem roots",
-                    dir_map.host_dir.display()
-                )));
-            }
-            let readonly = !opts.policy.allow_read.is_empty()
-                && !opts.policy.allow_write.iter().any(|w| canon.starts_with(w));
-            let rights = if readonly {
-                shoken::Rights::FS_READ_ONLY
-            } else {
-                shoken::Rights::FS_ALL
-            };
-            let h = caps
-                .insert_dir(&canon, rights)
-                .map_err(|e| {
-                    CliError::Config(format!(
-                        "failed to preopen --dir `{}`: {e}",
-                        dir_map.host_dir.display()
-                    ))
-                })?
-                .map_err(|e| CliError::Runtime(e.to_string()))?;
-            mapped.push((h.raw(), readonly, dir_map.guest_path.clone()));
-        }
-        mapped
-    } else {
-        // Give any symlinked alias path its own kernel `CapHandle` so both the
-        // canonical and user-typed paths are exposed as independent preopens
-        // without sharing a single closeable handle.
-        let mut seen_caps = std::collections::HashSet::with_capacity(policy_dirs.len());
-        let mut mapped = Vec::with_capacity(policy_dirs.len());
-        for (h, path, writable) in policy_dirs {
-            let cap = if seen_caps.insert(h) {
-                h
-            } else {
-                let rights = if writable {
-                    shoken::Rights::FS_ALL
-                } else {
-                    shoken::Rights::FS_READ_ONLY
-                };
-                match caps.insert_dir(&path, rights) {
-                    Ok(Ok(dup_h)) => dup_h.raw(),
-                    _ => continue,
-                }
-            };
-            mapped.push((cap, !writable, path));
-        }
-        mapped
-    };
+    let preopens = build_wasi_preopens(&mut caps, opts.policy, opts.wasi_dirs, policy_dirs)?;
 
     let h_in = caps
         .insert(in_rx)
@@ -953,8 +971,9 @@ pub(crate) fn run_wasi_bytes(
         None,
         None,
     ));
+    let _broker_guard = BrokerShutdownGuard(Some(broker.clone()));
     let h_svc = caps
-        .insert_service(broker.clone(), 16 * 1024 * 1024, 16 * 1024 * 1024)
+        .insert_service(broker, 16 * 1024 * 1024, 16 * 1024 * 1024)
         .map_err(|e| CliError::Runtime(e.to_string()))?;
 
     let mut boot = Vec::with_capacity(72 + payload.len());
@@ -1002,7 +1021,7 @@ pub(crate) fn run_wasi_bytes(
     let reply = out_rx.recv_blocking();
     let outcome = dom.join();
     drop(in_tx);
-    broker.shutdown();
+    drop(_broker_guard);
 
     if let Err(trap) = outcome.result {
         return Err(CliError::Runtime(format!("error: {trap}")));
@@ -1044,10 +1063,21 @@ pub(crate) fn serve_wasi_http(
     let reuse_port = domain_count > 1;
     let kernel = Kernel::new(opts.workers);
 
-    let mut domains = Vec::with_capacity(domain_count);
-    let mut brokers = Vec::with_capacity(domain_count);
+    let mut domains: Vec<shoken::DomainHandle> = Vec::with_capacity(domain_count);
+    let mut brokers: Vec<BrokerShutdownGuard> = Vec::with_capacity(domain_count);
     let mut out_rxs = Vec::with_capacity(domain_count);
     let mut in_txs = Vec::with_capacity(domain_count);
+
+    let cleanup_spawned = |domains: Vec<shoken::DomainHandle>,
+                           brokers: Vec<BrokerShutdownGuard>| {
+        for d in &domains {
+            d.cancel();
+        }
+        for d in domains {
+            let _ = d.join();
+        }
+        drop(brokers);
+    };
 
     for _ in 0..domain_count {
         let (in_tx, in_rx) = kernel.create_channel(4, (plan.len() + 64 * 1024).max(1024 * 1024));
@@ -1059,71 +1089,53 @@ pub(crate) fn serve_wasi_http(
         };
         let mut caps = CapTable::new();
         caps.set_max_open_fds(4_096);
-        let policy_dirs = opts
-            .policy
-            .apply_to_caps(&mut caps, wasi_argv, true)
-            .map_err(CliError::Config)?;
+        let policy_dirs = match opts.policy.apply_to_caps(&mut caps, wasi_argv, true) {
+            Ok(d) => d,
+            Err(e) => {
+                cleanup_spawned(domains, brokers);
+                return Err(CliError::Config(e));
+            }
+        };
         caps.set_allow_code_load(true);
 
-        let preopens: Vec<(u32, bool, String)> = if !opts.wasi_dirs.is_empty() {
-            for (h, _, _) in policy_dirs {
-                let _ = caps.revoke(shoken::CapHandle::from_raw(h));
-            }
-            if opts.policy.deny_fs {
-                return Err(CliError::Config(
-                    "--dir denied by --deny-fs/--deny-all".to_owned(),
-                ));
-            }
-            let mut mapped = Vec::with_capacity(opts.wasi_dirs.len());
-            for dir_map in opts.wasi_dirs {
-                let canon = fs::canonicalize(&dir_map.host_dir).map_err(|e| {
-                    CliError::Config(format!(
-                        "failed to open --dir `{}`: {e}",
-                        dir_map.host_dir.display()
-                    ))
-                })?;
-                if !opts.policy.allows_read(&canon) {
-                    return Err(CliError::Config(format!(
-                        "--dir `{}` is outside allowed filesystem roots",
-                        dir_map.host_dir.display()
-                    )));
+        let preopens =
+            match build_wasi_preopens(&mut caps, opts.policy, opts.wasi_dirs, policy_dirs) {
+                Ok(p) => p,
+                Err(e) => {
+                    cleanup_spawned(domains, brokers);
+                    return Err(e);
                 }
-                let readonly = !opts.policy.allow_read.is_empty()
-                    && !opts.policy.allow_write.iter().any(|w| canon.starts_with(w));
-                let rights = if readonly {
-                    shoken::Rights::FS_READ_ONLY
-                } else {
-                    shoken::Rights::FS_ALL
-                };
-                let h = caps
-                    .insert_dir(&canon, rights)
-                    .map_err(|e| CliError::Config(e.to_string()))?
-                    .map_err(|e| CliError::Runtime(e.to_string()))?;
-                mapped.push((h.raw(), readonly, dir_map.guest_path.clone()));
-            }
-            mapped
-        } else {
-            policy_dirs
-                .into_iter()
-                .map(|(h, path, writable)| (h, !writable, path))
-                .collect()
-        };
+            };
 
-        let h_in = caps
-            .insert(in_rx)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
-        let h_out = caps
-            .insert(out_tx)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
+        let h_in = match caps.insert(in_rx) {
+            Ok(h) => h,
+            Err(e) => {
+                cleanup_spawned(domains, brokers);
+                return Err(CliError::Runtime(e.to_string()));
+            }
+        };
+        let h_out = match caps.insert(out_tx) {
+            Ok(h) => h,
+            Err(e) => {
+                cleanup_spawned(domains, brokers);
+                return Err(CliError::Runtime(e.to_string()));
+            }
+        };
         let broker = SharedServiceBroker::new(HostServiceBroker::new(
             Instant::now(),
             opts.policy.clone(),
             None,
             None,
         ));
-        let h_svc = caps
-            .insert_service(broker.clone(), 16 * 1024 * 1024, 16 * 1024 * 1024)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
+        let broker_guard = BrokerShutdownGuard(Some(broker.clone()));
+        let h_svc = match caps.insert_service(broker, 16 * 1024 * 1024, 16 * 1024 * 1024) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(broker_guard);
+                cleanup_spawned(domains, brokers);
+                return Err(CliError::Runtime(e.to_string()));
+            }
+        };
 
         let mut boot = Vec::with_capacity(80 + plan.len());
         boot.push(2u8); // BOOT_MODE_COMPONENT_SERVE
@@ -1142,9 +1154,13 @@ pub(crate) fn serve_wasi_http(
         boot.push(u8::from(reuse_port));
         boot.extend_from_slice(&0u32.to_le_bytes()); // unlimited requests
 
-        in_tx
-            .send_blocking(boot)
-            .map_err(|e| CliError::Runtime(format!("failed to send WASI serve payload: {e:?}")))?;
+        if let Err(e) = in_tx.send_blocking(boot) {
+            drop(broker_guard);
+            cleanup_spawned(domains, brokers);
+            return Err(CliError::Runtime(format!(
+                "failed to send WASI serve payload: {e:?}"
+            )));
+        }
 
         let mut spec = DomainSpec::new(Arc::clone(&wasi_mod), "wasi_run");
         if let Some(cache) = opts.code_cache.clone() {
@@ -1166,11 +1182,16 @@ pub(crate) fn serve_wasi_http(
             },
             ..InstanceConfig::default()
         };
-        let dom = kernel
-            .spawn(spec)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
+        let dom = match kernel.spawn(spec) {
+            Ok(d) => d,
+            Err(e) => {
+                drop(broker_guard);
+                cleanup_spawned(domains, brokers);
+                return Err(CliError::Runtime(e.to_string()));
+            }
+        };
         domains.push(dom);
-        brokers.push(broker);
+        brokers.push(broker_guard);
         out_rxs.push(out_rx);
         in_txs.push(in_tx);
     }
@@ -1191,29 +1212,13 @@ pub(crate) fn serve_wasi_http(
                 }
             }
             Ok(bytes) if bytes.len() >= 5 && bytes[0] != 0 => {
-                for d in &domains {
-                    d.cancel();
-                }
-                for d in domains {
-                    let _ = d.join();
-                }
-                for b in brokers {
-                    b.shutdown();
-                }
+                cleanup_spawned(domains, brokers);
                 return Err(CliError::Guest(
                     String::from_utf8_lossy(&bytes[5..]).into_owned(),
                 ));
             }
             _ => {
-                for d in &domains {
-                    d.cancel();
-                }
-                for d in domains {
-                    let _ = d.join();
-                }
-                for b in brokers {
-                    b.shutdown();
-                }
+                cleanup_spawned(domains, brokers);
                 return Err(CliError::Runtime(
                     "WASI HTTP server exited before listening".to_owned(),
                 ));
@@ -1232,9 +1237,7 @@ pub(crate) fn serve_wasi_http(
         }
     }
     drop(in_txs);
-    for b in brokers {
-        b.shutdown();
-    }
+    drop(brokers);
     match exit_err {
         Some(e) => Err(e),
         None => Ok(0),

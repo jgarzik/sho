@@ -112,6 +112,8 @@ pub fn validate_component_against_world(
     let mut checked_imports = 0usize;
     let mut checked_exports = 0usize;
 
+    let type_space = build_type_index_space(comp);
+
     // 1. Validate every component import is allowed by the world.
     for imp in &comp.imports {
         let Some(expected) = find_world_extern(&world.imports, &imp.name) else {
@@ -121,7 +123,7 @@ pub fn validate_component_against_world(
             continue;
         };
         checked_imports += 1;
-        check_import_desc(comp, &imp.name, &imp.desc, expected, &mut errors);
+        check_import_desc(&type_space, &imp.name, &imp.desc, expected, &mut errors);
     }
 
     // 2. Validate every required world export is present on the component.
@@ -137,6 +139,7 @@ pub fn validate_component_against_world(
         checked_exports += 1;
         check_export_sort(
             comp,
+            &type_space,
             &exp.name,
             exp.sort,
             exp.idx,
@@ -226,8 +229,40 @@ fn sort_kind_name(sort: Sort) -> &'static str {
     }
 }
 
+/// Builds the component's type index space in declaration order (`Type`,
+/// `Import(Type)`, `Alias(Type)`, `Export(Type)`), mapping each component
+/// type-space index to its resolved `&ComponentType` when locally defined.
+fn build_type_index_space(comp: &Component) -> Vec<Option<&ComponentType>> {
+    let mut out = Vec::new();
+    for item in &comp.items {
+        match *item {
+            crate::component::ComponentItem::Type(i) => {
+                out.push(comp.types.get(i as usize));
+            }
+            crate::component::ComponentItem::Import(i) => {
+                if matches!(comp.imports[i as usize].desc, ExternDesc::Type(_)) {
+                    out.push(None);
+                }
+            }
+            crate::component::ComponentItem::Alias(i) => {
+                if comp.aliases[i as usize].sort == Sort::Type {
+                    out.push(None);
+                }
+            }
+            crate::component::ComponentItem::Export(i)
+                if comp.exports[i as usize].sort == Sort::Type =>
+            {
+                let target = comp.exports[i as usize].idx as usize;
+                out.push(out.get(target).copied().flatten());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn check_import_desc(
-    comp: &Component,
+    type_space: &[Option<&ComponentType>],
     name: &str,
     desc: &ExternDesc,
     expected: &WorldExtern,
@@ -235,7 +270,7 @@ fn check_import_desc(
 ) {
     match (expected, desc) {
         (WorldExtern::Interface { funcs, .. }, ExternDesc::Instance(ty_idx)) => {
-            if let Some(ComponentType::Instance(decls)) = comp.types.get(*ty_idx as usize) {
+            if let Some(Some(ComponentType::Instance(decls))) = type_space.get(*ty_idx as usize) {
                 for decl in decls {
                     if let InstanceDecl::Export {
                         name: member,
@@ -254,7 +289,7 @@ fn check_import_desc(
             }
         }
         (WorldExtern::Func(f), ExternDesc::Func(ty_idx)) => {
-            if let Some(ComponentType::Func(cft)) = comp.types.get(*ty_idx as usize)
+            if let Some(Some(ComponentType::Func(cft))) = type_space.get(*ty_idx as usize)
                 && cft.params.len() != f.params.len()
             {
                 errors.push(ConformanceError::FuncArityMismatch {
@@ -281,77 +316,80 @@ fn check_import_desc(
 }
 
 fn exported_func_type_idx(comp: &Component, func_idx: u32) -> Option<u32> {
-    let mut cur = 0u32;
-    // Count component-func imports + aliases + lifts in index order.
+    let mut func_types: Vec<Option<u32>> = Vec::new();
     for item in &comp.items {
         match *item {
             crate::component::ComponentItem::Import(i) => {
                 if let ExternDesc::Func(ty) = comp.imports[i as usize].desc {
-                    if cur == func_idx {
-                        return Some(ty);
-                    }
-                    cur += 1;
+                    func_types.push(Some(ty));
                 }
             }
             crate::component::ComponentItem::Alias(i) => {
                 if comp.aliases[i as usize].sort == Sort::Func {
-                    if cur == func_idx {
-                        return None;
-                    }
-                    cur += 1;
+                    func_types.push(None);
                 }
             }
             crate::component::ComponentItem::Canon(i) => {
                 if let Canon::Lift { type_idx, .. } = comp.canons[i as usize] {
-                    if cur == func_idx {
-                        return Some(type_idx);
-                    }
-                    cur += 1;
+                    func_types.push(Some(type_idx));
+                }
+            }
+            crate::component::ComponentItem::Export(i) => {
+                let exp = &comp.exports[i as usize];
+                if exp.sort == Sort::Func {
+                    let ty = match exp.desc {
+                        Some(ExternDesc::Func(t)) => Some(t),
+                        _ => func_types.get(exp.idx as usize).copied().flatten(),
+                    };
+                    func_types.push(ty);
                 }
             }
             _ => {}
         }
     }
-    None
+    func_types.get(func_idx as usize).copied().flatten()
 }
 
 fn exported_instance_members(comp: &Component, inst_idx: u32) -> Option<Vec<&str>> {
-    let mut cur = 0u32;
+    let mut inst_members: Vec<Option<Vec<&str>>> = Vec::new();
     for item in &comp.items {
         match *item {
             crate::component::ComponentItem::Import(i) => {
                 if matches!(comp.imports[i as usize].desc, ExternDesc::Instance(_)) {
-                    if cur == inst_idx {
-                        return None;
-                    }
-                    cur += 1;
+                    inst_members.push(None);
                 }
             }
             crate::component::ComponentItem::Instance(i) => {
-                if cur == inst_idx {
-                    if let ComponentInstance::FromExports(exps) = &comp.instances[i as usize] {
-                        return Some(exps.iter().map(|(n, _, _)| n.as_str()).collect());
+                let members = match &comp.instances[i as usize] {
+                    ComponentInstance::FromExports(exps) => {
+                        Some(exps.iter().map(|(n, _, _)| n.as_str()).collect())
                     }
-                    return None;
-                }
-                cur += 1;
+                    ComponentInstance::Instantiate { .. } => None,
+                };
+                inst_members.push(members);
             }
             crate::component::ComponentItem::Alias(i)
                 if comp.aliases[i as usize].sort == Sort::Instance =>
             {
-                if cur == inst_idx {
-                    return None;
-                }
-                cur += 1;
+                inst_members.push(None);
+            }
+            crate::component::ComponentItem::Export(i)
+                if comp.exports[i as usize].sort == Sort::Instance =>
+            {
+                let target = comp.exports[i as usize].idx as usize;
+                let cloned = inst_members.get(target).cloned().flatten();
+                inst_members.push(cloned);
             }
             _ => {}
         }
     }
-    None
+    inst_members.get(inst_idx as usize).cloned().flatten()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_export_sort(
     comp: &Component,
+    type_space: &[Option<&ComponentType>],
     name: &str,
     sort: Sort,
     idx: u32,
@@ -362,7 +400,7 @@ fn check_export_sort(
     match (expected, sort) {
         (WorldExtern::Interface { funcs, .. }, Sort::Instance) => {
             if let Some(ExternDesc::Instance(ty_idx)) = desc
-                && let Some(ComponentType::Instance(decls)) = comp.types.get(*ty_idx as usize)
+                && let Some(Some(ComponentType::Instance(decls))) = type_space.get(*ty_idx as usize)
             {
                 let exported_names: Vec<&str> = decls
                     .iter()
@@ -371,15 +409,13 @@ fn check_export_sort(
                         _ => None,
                     })
                     .collect();
-                if !exported_names.is_empty() {
-                    for fn_name in funcs.keys() {
-                        if !exported_names.contains(&fn_name.as_str()) {
-                            errors.push(ConformanceError::MissingInterfaceMember {
-                                direction: "export",
-                                interface: name.to_owned(),
-                                member: fn_name.clone(),
-                            });
-                        }
+                for fn_name in funcs.keys() {
+                    if !exported_names.contains(&fn_name.as_str()) {
+                        errors.push(ConformanceError::MissingInterfaceMember {
+                            direction: "export",
+                            interface: name.to_owned(),
+                            member: fn_name.clone(),
+                        });
                     }
                 }
             } else if let Some(exported_names) = exported_instance_members(comp, idx) {
@@ -400,7 +436,7 @@ fn check_export_sort(
                 _ => exported_func_type_idx(comp, idx),
             };
             if let Some(ti) = ty_idx
-                && let Some(ComponentType::Func(cft)) = comp.types.get(ti as usize)
+                && let Some(Some(ComponentType::Func(cft))) = type_space.get(ti as usize)
                 && cft.params.len() != f.params.len()
             {
                 errors.push(ConformanceError::FuncArityMismatch {

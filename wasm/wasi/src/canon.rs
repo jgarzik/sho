@@ -7,7 +7,10 @@
 //! caps so untrusted components cannot OOM or stack-overflow the runtime.
 
 use crate::host::{CoreVal, guest_mem_read, guest_mem_write, module_call};
-use crate::plan::{PlanDefinedType, PlanFuncType, PlanPrim, PlanType, PlanValType, StringEncoding};
+use crate::plan::{
+    HostResourceKind, PlanDefinedType, PlanFuncType, PlanPrim, PlanType, PlanValType,
+    StringEncoding,
+};
 use crate::resources::{HostResource, ResourceTable};
 
 pub const MAX_FLAT_PARAMS: usize = 16;
@@ -42,6 +45,18 @@ impl FlatType {
 }
 
 /// Resolved self-contained Canonical ABI type (independent of component scope
+/// Expected resource identity for Canonical ABI `own<T>` / `borrow<T>` checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceExpectation {
+    /// Guest-defined component resource with globally unique runtime type ID.
+    Runtime(u32),
+    /// Host-provided WASI resource kind (strictly checked against `HostResourceKind`).
+    Host(HostResourceKind),
+    /// Opaque abstract resource type (when component binary omitted resource kind).
+    Any,
+}
+
+/// Resolved Canonical ABI type (fully expanded without component-scope type
 /// indices so cross-component calls can inspect both sides safely).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedType {
@@ -57,10 +72,10 @@ pub enum ResolvedType {
         ok: Option<Box<ResolvedType>>,
         err: Option<Box<ResolvedType>>,
     },
-    /// Owned resource with runtime type identity (`None` for opaque/host resource).
-    Own(Option<u32>),
-    /// Borrowed resource with runtime type identity (`None` for opaque/host resource).
-    Borrow(Option<u32>),
+    /// Owned resource with expected runtime or host type identity.
+    Own(ResourceExpectation),
+    /// Borrowed resource with expected runtime or host type identity.
+    Borrow(ResourceExpectation),
 }
 
 /// Resolved Canonical ABI function signature.
@@ -114,6 +129,7 @@ pub fn resolve_val_type(
                 .get(idx as usize)
                 .ok_or_else(|| format!("invalid canonical type index {idx}"))?;
             match ty {
+                PlanType::ResolvedDefined(rt) => Ok(rt.clone()),
                 PlanType::Defined(dt) => match dt {
                     PlanDefinedType::Primitive(p) => Ok(ResolvedType::Prim(*p)),
                     PlanDefinedType::Record(fields) => {
@@ -159,18 +175,24 @@ pub fn resolve_val_type(
                         },
                     }),
                     PlanDefinedType::Own(r_idx) => {
-                        let tid = match types.get(*r_idx as usize) {
-                            Some(PlanType::RuntimeResource { type_id, .. }) => Some(*type_id),
-                            _ => None,
+                        let exp = match types.get(*r_idx as usize) {
+                            Some(PlanType::RuntimeResource { type_id, .. }) => {
+                                ResourceExpectation::Runtime(*type_id)
+                            }
+                            Some(PlanType::HostResource(kind)) => ResourceExpectation::Host(*kind),
+                            _ => ResourceExpectation::Any,
                         };
-                        Ok(ResolvedType::Own(tid))
+                        Ok(ResolvedType::Own(exp))
                     }
                     PlanDefinedType::Borrow(r_idx) => {
-                        let tid = match types.get(*r_idx as usize) {
-                            Some(PlanType::RuntimeResource { type_id, .. }) => Some(*type_id),
-                            _ => None,
+                        let exp = match types.get(*r_idx as usize) {
+                            Some(PlanType::RuntimeResource { type_id, .. }) => {
+                                ResourceExpectation::Runtime(*type_id)
+                            }
+                            Some(PlanType::HostResource(kind)) => ResourceExpectation::Host(*kind),
+                            _ => ResourceExpectation::Any,
                         };
-                        Ok(ResolvedType::Borrow(tid))
+                        Ok(ResolvedType::Borrow(exp))
                     }
                 },
                 _ => Err(format!("type index {idx} is not a value type")),
@@ -527,11 +549,20 @@ impl LiftCtx {
     }
 }
 
+fn charge_lift_budget(budget: &mut usize, bytes: usize) -> Result<(), String> {
+    if bytes > *budget {
+        return Err("canonical ABI cumulative lift byte budget exceeded".to_owned());
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
 pub fn lift_value_from_mem(
     ctx: LiftCtx,
     ty: &ResolvedType,
     ptr: u32,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<CanonVal, String> {
     if depth > MAX_TYPE_DEPTH {
         return Err("canonical ABI lift depth exceeded".to_owned());
@@ -577,7 +608,9 @@ pub fn lift_value_from_mem(
             PlanPrim::String => {
                 let sp = read_u32_mem(m, ptr)?;
                 let sl = read_u32_mem(m, ptr.checked_add(4).ok_or("ptr overflow")?)?;
-                Ok(CanonVal::String(read_cabi_string(m, ctx.encoding, sp, sl)?))
+                let s = read_cabi_string(m, ctx.encoding, sp, sl)?;
+                charge_lift_budget(budget, s.len().max(1))?;
+                Ok(CanonVal::String(s))
             }
         },
         ResolvedType::Own(_) => Ok(CanonVal::Own(read_u32_mem(m, ptr)?)),
@@ -615,17 +648,17 @@ pub fn lift_value_from_mem(
             Ok(CanonVal::Flags(words))
         }
         ResolvedType::Record(fields) => {
-            let vals = lift_fields_from_mem(ctx, fields, ptr, depth + 1)?;
+            let vals = lift_fields_from_mem(ctx, fields, ptr, depth + 1, budget)?;
             Ok(CanonVal::Record(vals))
         }
         ResolvedType::Tuple(elems) => {
-            let vals = lift_fields_from_mem(ctx, elems, ptr, depth + 1)?;
+            let vals = lift_fields_from_mem(ctx, elems, ptr, depth + 1, budget)?;
             Ok(CanonVal::Tuple(vals))
         }
         ResolvedType::List(elem) => {
             let lp = read_u32_mem(m, ptr)?;
             let ll = read_u32_mem(m, ptr.checked_add(4).ok_or("ptr overflow")?)? as usize;
-            lift_list_from_mem(ctx, elem, lp, ll, depth + 1)
+            lift_list_from_mem(ctx, elem, lp, ll, depth + 1, budget)
         }
         ResolvedType::Option(inner) => {
             let disc = read_disc_mem(m, ptr, 2)?;
@@ -638,6 +671,7 @@ pub fn lift_value_from_mem(
                         inner,
                         ptr.checked_add(poff).ok_or("option ptr overflow")?,
                         depth + 1,
+                        budget,
                     )?;
                     Ok(CanonVal::Option(Some(Box::new(v))))
                 }
@@ -652,14 +686,26 @@ pub fn lift_value_from_mem(
                 0 => {
                     let v = match ok {
                         None => None,
-                        Some(t) => Some(Box::new(lift_value_from_mem(ctx, t, paddr, depth + 1)?)),
+                        Some(t) => Some(Box::new(lift_value_from_mem(
+                            ctx,
+                            t,
+                            paddr,
+                            depth + 1,
+                            budget,
+                        )?)),
                     };
                     Ok(CanonVal::Result(Ok(v)))
                 }
                 1 => {
                     let v = match err {
                         None => None,
-                        Some(t) => Some(Box::new(lift_value_from_mem(ctx, t, paddr, depth + 1)?)),
+                        Some(t) => Some(Box::new(lift_value_from_mem(
+                            ctx,
+                            t,
+                            paddr,
+                            depth + 1,
+                            budget,
+                        )?)),
                     };
                     Ok(CanonVal::Result(Err(v)))
                 }
@@ -679,7 +725,13 @@ pub fn lift_value_from_mem(
             let paddr = ptr.checked_add(poff).ok_or("variant ptr overflow")?;
             let payload = match case_ty {
                 None => None,
-                Some(t) => Some(Box::new(lift_value_from_mem(ctx, t, paddr, depth + 1)?)),
+                Some(t) => Some(Box::new(lift_value_from_mem(
+                    ctx,
+                    t,
+                    paddr,
+                    depth + 1,
+                    budget,
+                )?)),
             };
             Ok(CanonVal::Variant(disc, payload))
         }
@@ -691,6 +743,7 @@ fn lift_fields_from_mem(
     fields: &[ResolvedType],
     base_ptr: u32,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<Vec<CanonVal>, String> {
     let mut off = 0u32;
     let mut out = Vec::with_capacity(fields.len());
@@ -698,7 +751,7 @@ fn lift_fields_from_mem(
         let (fs, fa) = size_align(f)?;
         off = align_to(off, fa)?;
         let addr = base_ptr.checked_add(off).ok_or("field ptr overflow")?;
-        out.push(lift_value_from_mem(ctx, f, addr, depth)?);
+        out.push(lift_value_from_mem(ctx, f, addr, depth, budget)?);
         off = off.checked_add(fs).ok_or("field offset overflow")?;
     }
     Ok(out)
@@ -710,15 +763,17 @@ fn lift_list_from_mem(
     ptr: u32,
     len: usize,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<CanonVal, String> {
     if len > MAX_LIST_ELEMS {
         return Err("canonical list element count limit exceeded".to_owned());
     }
     let (es, ea) = size_align(elem)?;
-    let total_bytes = (len as u64).saturating_mul(u64::from(es));
+    let total_bytes = (len as u64).saturating_mul(u64::from(es.max(1)));
     if total_bytes > MAX_LIST_BYTES as u64 {
         return Err("canonical list byte size limit exceeded".to_owned());
     }
+    charge_lift_budget(budget, total_bytes as usize)?;
     if len > 0 && !ptr.is_multiple_of(ea) {
         return Err("misaligned list pointer".to_owned());
     }
@@ -736,7 +791,7 @@ fn lift_list_from_mem(
         let addr = ptr
             .checked_add((i as u32).checked_mul(es).ok_or("list offset overflow")?)
             .ok_or("list ptr overflow")?;
-        out.push(lift_value_from_mem(ctx, elem, addr, depth)?);
+        out.push(lift_value_from_mem(ctx, elem, addr, depth, budget)?);
     }
     Ok(CanonVal::List(out))
 }
@@ -786,6 +841,7 @@ pub fn lift_value_flat(
     flat: &[CoreVal],
     pos: &mut usize,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<CanonVal, String> {
     if depth > MAX_TYPE_DEPTH {
         return Err("canonical ABI flat lift depth exceeded".to_owned());
@@ -829,7 +885,9 @@ pub fn lift_value_flat(
                 let m = ctx.require_mem()?;
                 let sp = next(pos)?.as_i32() as u32;
                 let sl = next(pos)?.as_i32() as u32;
-                Ok(CanonVal::String(read_cabi_string(m, ctx.encoding, sp, sl)?))
+                let s = read_cabi_string(m, ctx.encoding, sp, sl)?;
+                charge_lift_budget(budget, s.len().max(1))?;
+                Ok(CanonVal::String(s))
             }
         },
         ResolvedType::Own(_) => Ok(CanonVal::Own(next(pos)?.as_i32() as u32)),
@@ -852,21 +910,21 @@ pub fn lift_value_flat(
         ResolvedType::Record(fields) => {
             let mut out = Vec::with_capacity(fields.len());
             for f in fields {
-                out.push(lift_value_flat(ctx, f, flat, pos, depth + 1)?);
+                out.push(lift_value_flat(ctx, f, flat, pos, depth + 1, budget)?);
             }
             Ok(CanonVal::Record(out))
         }
         ResolvedType::Tuple(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for e in elems {
-                out.push(lift_value_flat(ctx, e, flat, pos, depth + 1)?);
+                out.push(lift_value_flat(ctx, e, flat, pos, depth + 1, budget)?);
             }
             Ok(CanonVal::Tuple(out))
         }
         ResolvedType::List(elem) => {
             let lp = next(pos)?.as_i32() as u32;
             let ll = next(pos)?.as_i32() as u32 as usize;
-            lift_list_from_mem(ctx, elem, lp, ll, depth + 1)
+            lift_list_from_mem(ctx, elem, lp, ll, depth + 1, budget)
         }
         ResolvedType::Option(inner) => {
             let total_slots = flatten_variant(&[None, Some(inner.as_ref())]).len();
@@ -875,7 +933,7 @@ pub fn lift_value_flat(
             let val = match disc {
                 0 => CanonVal::Option(None),
                 1 => {
-                    let v = lift_value_flat(ctx, inner, flat, pos, depth + 1)?;
+                    let v = lift_value_flat(ctx, inner, flat, pos, depth + 1, budget)?;
                     CanonVal::Option(Some(Box::new(v)))
                 }
                 other => return Err(format!("invalid option discriminant {other}")),
@@ -891,14 +949,28 @@ pub fn lift_value_flat(
                 0 => {
                     let v = match ok {
                         None => None,
-                        Some(t) => Some(Box::new(lift_value_flat(ctx, t, flat, pos, depth + 1)?)),
+                        Some(t) => Some(Box::new(lift_value_flat(
+                            ctx,
+                            t,
+                            flat,
+                            pos,
+                            depth + 1,
+                            budget,
+                        )?)),
                     };
                     CanonVal::Result(Ok(v))
                 }
                 1 => {
                     let v = match err {
                         None => None,
-                        Some(t) => Some(Box::new(lift_value_flat(ctx, t, flat, pos, depth + 1)?)),
+                        Some(t) => Some(Box::new(lift_value_flat(
+                            ctx,
+                            t,
+                            flat,
+                            pos,
+                            depth + 1,
+                            budget,
+                        )?)),
                     };
                     CanonVal::Result(Err(v))
                 }
@@ -920,7 +992,14 @@ pub fn lift_value_flat(
             };
             let payload = match case_ty {
                 None => None,
-                Some(t) => Some(Box::new(lift_value_flat(ctx, t, flat, pos, depth + 1)?)),
+                Some(t) => Some(Box::new(lift_value_flat(
+                    ctx,
+                    t,
+                    flat,
+                    pos,
+                    depth + 1,
+                    budget,
+                )?)),
             };
             *pos = start + total_slots;
             Ok(CanonVal::Variant(disc, payload))
@@ -938,10 +1017,18 @@ pub fn lift_lowered_call_args(
 ) -> Result<(Vec<CanonVal>, Option<u32>), String> {
     let flat_params = flatten_params(&sig.params);
     let mut pos = 0usize;
+    let mut budget = MAX_LIST_BYTES;
     let vals = if flat_params.len() <= MAX_FLAT_PARAMS {
         let mut out = Vec::with_capacity(sig.params.len());
         for pty in &sig.params {
-            out.push(lift_value_flat(ctx, pty, core_args, &mut pos, 0)?);
+            out.push(lift_value_flat(
+                ctx,
+                pty,
+                core_args,
+                &mut pos,
+                0,
+                &mut budget,
+            )?);
         }
         out
     } else {
@@ -950,7 +1037,7 @@ pub fn lift_lowered_call_args(
             .ok_or_else(|| "missing indirect params pointer".to_owned())?
             .as_i32() as u32;
         pos = 1;
-        lift_fields_from_mem(ctx, &sig.params, tuple_ptr, 0)?
+        lift_fields_from_mem(ctx, &sig.params, tuple_ptr, 0, &mut budget)?
     };
     let needs_retptr = sig
         .result
@@ -978,19 +1065,34 @@ pub fn lift_lifted_call_result(
         return Ok(None);
     };
     let flat = flatten_type(rty);
+    let mut budget = MAX_LIST_BYTES;
     if flat.is_empty() {
         let mut pos = 0usize;
-        return Ok(Some(lift_value_flat(ctx, rty, core_rets, &mut pos, 0)?));
+        return Ok(Some(lift_value_flat(
+            ctx,
+            rty,
+            core_rets,
+            &mut pos,
+            0,
+            &mut budget,
+        )?));
     }
     if flat.len() <= MAX_FLAT_RESULTS {
         let mut pos = 0usize;
-        Ok(Some(lift_value_flat(ctx, rty, core_rets, &mut pos, 0)?))
+        Ok(Some(lift_value_flat(
+            ctx,
+            rty,
+            core_rets,
+            &mut pos,
+            0,
+            &mut budget,
+        )?))
     } else {
         let retptr = core_rets
             .first()
             .ok_or_else(|| "missing lifted return pointer".to_owned())?
             .as_i32() as u32;
-        Ok(Some(lift_value_from_mem(ctx, rty, retptr, 0)?))
+        Ok(Some(lift_value_from_mem(ctx, rty, retptr, 0, &mut budget)?))
     }
 }
 
@@ -1415,6 +1517,16 @@ pub fn lower_lowered_call_result(
 // Resource ownership & borrow tracking across component calls
 // ---------------------------------------------------------------------------
 
+/// Validates and moves any `own<T>` resources returned by a cross-component
+/// callee (and rejects any illegal `borrow<T>` return handles).
+pub fn validate_return_resource(
+    resources: &mut ResourceTable,
+    ty: &ResolvedType,
+    val: &mut CanonVal,
+) -> Result<(), String> {
+    validate_one_resource(resources, ty, val, &mut Vec::new(), true, 0)
+}
+
 /// Validates and transfers resource handles inside `vals` before crossing a
 /// component boundary:
 /// - `Own(h)` verifies handle exists (matching `type_id` if specified) and is
@@ -1431,7 +1543,7 @@ pub fn validate_and_borrow_resources(
     borrowed_out: &mut Vec<u32>,
 ) -> Result<(), String> {
     for (ty, val) in types.iter().zip(vals.iter_mut()) {
-        if let Err(e) = validate_one_resource(resources, ty, val, borrowed_out, 0) {
+        if let Err(e) = validate_one_resource(resources, ty, val, borrowed_out, false, 0) {
             for h in borrowed_out.drain(..) {
                 resources.borrow_exit(h);
             }
@@ -1446,21 +1558,25 @@ fn validate_one_resource(
     ty: &ResolvedType,
     val: &mut CanonVal,
     borrowed_out: &mut Vec<u32>,
+    is_return: bool,
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_TYPE_DEPTH {
         return Err("resource validation depth exceeded".to_owned());
     }
     match (ty, val) {
-        (ResolvedType::Own(expected_tid), CanonVal::Own(h)) => {
-            check_resource_type(resources, *h, *expected_tid)?;
+        (ResolvedType::Own(expected), CanonVal::Own(h)) => {
+            check_resource_type(resources, *h, *expected)?;
             let res = resources.drop_handle(*h)?;
             let new_h = resources.insert(res)?;
             *h = new_h;
             Ok(())
         }
-        (ResolvedType::Borrow(expected_tid), CanonVal::Borrow(h)) => {
-            check_resource_type(resources, *h, *expected_tid)?;
+        (ResolvedType::Borrow(expected), CanonVal::Borrow(h)) => {
+            if is_return {
+                return Err("cannot return a borrowed resource handle".to_owned());
+            }
+            check_resource_type(resources, *h, *expected)?;
             resources.borrow_enter(*h)?;
             borrowed_out.push(*h);
             Ok(())
@@ -1468,28 +1584,28 @@ fn validate_one_resource(
         (ResolvedType::Record(fs), CanonVal::Record(vs))
         | (ResolvedType::Tuple(fs), CanonVal::Tuple(vs)) => {
             for (f, v) in fs.iter().zip(vs.iter_mut()) {
-                validate_one_resource(resources, f, v, borrowed_out, depth + 1)?;
+                validate_one_resource(resources, f, v, borrowed_out, is_return, depth + 1)?;
             }
             Ok(())
         }
         (ResolvedType::List(elem), CanonVal::List(items)) => {
             for it in items.iter_mut() {
-                validate_one_resource(resources, elem, it, borrowed_out, depth + 1)?;
+                validate_one_resource(resources, elem, it, borrowed_out, is_return, depth + 1)?;
             }
             Ok(())
         }
         (ResolvedType::Option(inner), CanonVal::Option(Some(v))) => {
-            validate_one_resource(resources, inner, v, borrowed_out, depth + 1)
+            validate_one_resource(resources, inner, v, borrowed_out, is_return, depth + 1)
         }
         (ResolvedType::Result { ok: Some(t), .. }, CanonVal::Result(Ok(Some(v)))) => {
-            validate_one_resource(resources, t, v, borrowed_out, depth + 1)
+            validate_one_resource(resources, t, v, borrowed_out, is_return, depth + 1)
         }
         (ResolvedType::Result { err: Some(t), .. }, CanonVal::Result(Err(Some(v)))) => {
-            validate_one_resource(resources, t, v, borrowed_out, depth + 1)
+            validate_one_resource(resources, t, v, borrowed_out, is_return, depth + 1)
         }
         (ResolvedType::Variant(cases), CanonVal::Variant(d, Some(v))) => {
             if let Some(Some(t)) = cases.get(*d as usize) {
-                validate_one_resource(resources, t, v, borrowed_out, depth + 1)?;
+                validate_one_resource(resources, t, v, borrowed_out, is_return, depth + 1)?;
             }
             Ok(())
         }
@@ -1500,16 +1616,23 @@ fn validate_one_resource(
 fn check_resource_type(
     resources: &ResourceTable,
     handle: u32,
-    expected_tid: Option<u32>,
+    expected: ResourceExpectation,
 ) -> Result<(), String> {
     let Some(res) = resources.get(handle) else {
         return Err(format!("invalid resource handle {handle}"));
     };
-    if let Some(tid) = expected_tid {
-        match res {
-            HostResource::Guest { type_id, .. } if *type_id == tid => {}
-            _ => return Err(format!("resource handle {handle} type mismatch")),
+    match expected {
+        ResourceExpectation::Runtime(tid) => match res {
+            HostResource::Guest { type_id, .. } if *type_id == tid => Ok(()),
+            _ => Err(format!("resource handle {handle} type mismatch")),
+        },
+        ResourceExpectation::Host(kind) => {
+            if res.matches_host_kind(kind) {
+                Ok(())
+            } else {
+                Err(format!("host resource handle {handle} type mismatch"))
+            }
         }
+        ResourceExpectation::Any => Ok(()),
     }
-    Ok(())
 }

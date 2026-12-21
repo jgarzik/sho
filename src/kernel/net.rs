@@ -793,6 +793,9 @@ pub(super) fn handle_guest_net_recv(
                     aux: 0,
                 }));
             }
+            if lock_unpoisoned(ring_state).has_pending_net_recv(handle) {
+                return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EAGAIN)));
+            }
             caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
             let Ok(ptr) = caller.guest_ptr_mut(sqe.ptr, len) else {
                 return Ok(Some(GuestCqe {
@@ -809,7 +812,7 @@ pub(super) fn handle_guest_net_recv(
                 return Ok(Some(GuestCqe::new(sqe.user_data, n as i32, 0)));
             }
             let errno = crate::io::last_errno();
-            let mapped = if errno == libc::EWOULDBLOCK {
+            let mapped = if errno == libc::EWOULDBLOCK || errno == libc::EINTR {
                 libc::EAGAIN
             } else {
                 errno
@@ -885,6 +888,9 @@ pub(super) fn handle_guest_net_recv(
         }));
     }
     if nonblock {
+        if lock_unpoisoned(ring_state).has_pending_net_recv(handle) {
+            return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EAGAIN)));
+        }
         caller.consume_fuel(data_cap.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
         // SAFETY: `sockaddr_storage`, `iovec`, `msghdr` are POD.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -902,7 +908,7 @@ pub(super) fn handle_guest_net_recv(
         let n = unsafe { libc::recvmsg(raw_fd, &raw mut msg, libc::MSG_DONTWAIT) };
         if n < 0 {
             let errno = crate::io::last_errno();
-            let mapped = if errno == libc::EWOULDBLOCK {
+            let mapped = if errno == libc::EWOULDBLOCK || errno == libc::EINTR {
                 libc::EAGAIN
             } else {
                 errno

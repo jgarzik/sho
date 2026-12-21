@@ -337,10 +337,14 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
                         owner_worker,
                         cancelled,
                         is_net_send,
+                        is_net_recv,
                         ..
                     } => {
                         if is_net_send {
                             rs.inflight_net_sends = rs.inflight_net_sends.saturating_sub(1);
+                        }
+                        if is_net_recv {
+                            rs.inflight_net_recvs = rs.inflight_net_recvs.saturating_sub(1);
                         }
                         cancelled.store(true, Ordering::SeqCst);
                         cancel_io = Some((owner_worker, io_id));

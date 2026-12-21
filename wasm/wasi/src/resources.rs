@@ -150,8 +150,6 @@ pub struct PendingHttpRequest {
     pub path_with_query: Option<String>,
     pub headers: Vec<(String, Vec<u8>)>,
     pub body_buf_id: u32,
-    pub connect_timeout_ns: Option<u64>,
-    pub first_byte_timeout_ns: Option<u64>,
 }
 
 /// Completed outgoing HTTP response captured by `response-outparam.set`.
@@ -416,14 +414,15 @@ impl ResourceTable {
             return Err("component resource table limit exceeded".to_owned());
         }
         let mut id = self.next_id.max(1);
-        while self.slots.contains_key(&id) {
-            id = id
-                .checked_add(1)
-                .ok_or_else(|| "component resource handle space exhausted".to_owned())?;
+        for _ in 0..=MAX_RESOURCES {
+            if !self.slots.contains_key(&id) {
+                self.next_id = if id == u32::MAX { 1 } else { id + 1 };
+                self.slots.insert(id, ResourceSlot { res, lend_count: 0 });
+                return Ok(id);
+            }
+            id = if id == u32::MAX { 1 } else { id + 1 };
         }
-        self.next_id = id.saturating_add(1);
-        self.slots.insert(id, ResourceSlot { res, lend_count: 0 });
-        Ok(id)
+        Err("component resource handle space exhausted".to_owned())
     }
 
     pub fn get(&self, id: u32) -> Option<&HostResource> {

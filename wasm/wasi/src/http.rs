@@ -78,8 +78,8 @@ pub fn is_valid_header_value(val: &[u8]) -> bool {
     val.len() <= 16_384 && !val.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0)
 }
 
-fn validate_header_pair(name: &str, val: &[u8]) -> Result<(), u8> {
-    if !is_valid_header_name(name) || !is_valid_header_value(val) {
+fn validate_header_name_mutable(name: &str) -> Result<(), u8> {
+    if !is_valid_header_name(name) {
         return Err(HEADER_ERR_INVALID_SYNTAX);
     }
     if name.eq_ignore_ascii_case("host")
@@ -90,6 +90,14 @@ fn validate_header_pair(name: &str, val: &[u8]) -> Result<(), u8> {
         || name.eq_ignore_ascii_case("upgrade")
     {
         return Err(HEADER_ERR_FORBIDDEN);
+    }
+    Ok(())
+}
+
+fn validate_header_pair(name: &str, val: &[u8]) -> Result<(), u8> {
+    validate_header_name_mutable(name)?;
+    if !is_valid_header_value(val) {
+        return Err(HEADER_ERR_INVALID_SYNTAX);
     }
     Ok(())
 }
@@ -217,7 +225,10 @@ fn dispatch_http_types(
             let list_ptr = arg_u32(args, 3);
             let list_len = arg_u32(args, 4) as usize;
             let retptr = arg_u32(args, 5);
-            if !is_valid_header_name(&key) || list_len > MAX_HTTP_HEADERS {
+            if let Err(e) = validate_header_name_mutable(&key) {
+                return write_res_unit(mem_id, retptr, Err(e));
+            }
+            if list_len > MAX_HTTP_HEADERS {
                 return write_res_unit(mem_id, retptr, Err(HEADER_ERR_INVALID_SYNTAX));
             }
             let mut new_vals = Vec::with_capacity(list_len);
@@ -250,6 +261,13 @@ fn dispatch_http_types(
             if *immutable {
                 return write_res_unit(mem_id, retptr, Err(HEADER_ERR_IMMUTABLE));
             }
+            let retained = entries
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case(&key))
+                .count();
+            if retained.saturating_add(new_vals.len()) > MAX_HTTP_HEADERS {
+                return write_res_unit(mem_id, retptr, Err(HEADER_ERR_INVALID_SYNTAX));
+            }
             entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
             let lower = key.to_ascii_lowercase();
             for v in new_vals {
@@ -262,8 +280,8 @@ fn dispatch_http_types(
             let h = arg_u32(args, 0);
             let key = read_cabi_string(m, encoding, arg_u32(args, 1), arg_u32(args, 2))?;
             let retptr = arg_u32(args, 3);
-            if !is_valid_header_name(&key) {
-                return write_res_unit(mem_id, retptr, Err(HEADER_ERR_INVALID_SYNTAX));
+            if let Err(e) = validate_header_name_mutable(&key) {
+                return write_res_unit(mem_id, retptr, Err(e));
             }
             let Some(HostResource::HttpFields { entries, immutable }) = rt.resources.get_mut(h)
             else {
@@ -522,7 +540,7 @@ fn dispatch_http_types(
             let val = if arg_u32(args, 1) != 0 {
                 let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
                 let s = read_cabi_string(m, encoding, arg_u32(args, 2), arg_u32(args, 3))?;
-                if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+                if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
                     return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
                 }
                 Some(s)
@@ -585,7 +603,7 @@ fn dispatch_http_types(
             let val = if arg_u32(args, 1) != 0 {
                 let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
                 let s = read_cabi_string(m, encoding, arg_u32(args, 2), arg_u32(args, 3))?;
-                if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+                if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
                     return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
                 }
                 Some(s)
@@ -611,9 +629,15 @@ fn dispatch_http_types(
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
-        "[resource-drop]outgoing-request" => drop_res(rt, arg_u32(args, 0), |r| {
-            matches!(r, HostResource::HttpOutgoingRequest { .. })
-        }),
+        "[resource-drop]outgoing-request" => {
+            let dropped = rt.resources.drop_matching(arg_u32(args, 0), |r| {
+                matches!(r, HostResource::HttpOutgoingRequest { .. })
+            })?;
+            if let HostResource::HttpOutgoingRequest { body_buf_id, .. } = dropped {
+                rt.stream_buffers.remove(&body_buf_id);
+            }
+            Ok(DispatchStep::Done(Vec::new()))
+        }
 
         // -- outgoing-body --
         "[method]outgoing-body.write" => {
@@ -866,9 +890,18 @@ fn dispatch_http_types(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[resource-drop]future-incoming-response" => drop_res(rt, arg_u32(args, 0), |r| {
-            matches!(r, HostResource::HttpFutureIncomingResponse { .. })
-        }),
+        "[resource-drop]future-incoming-response" => {
+            let dropped = rt.resources.drop_matching(arg_u32(args, 0), |r| {
+                matches!(r, HostResource::HttpFutureIncomingResponse { .. })
+            })?;
+            if let HostResource::HttpFutureIncomingResponse {
+                pending: Some(req), ..
+            } = dropped
+            {
+                rt.stream_buffers.remove(&req.body_buf_id);
+            }
+            Ok(DispatchStep::Done(Vec::new()))
+        }
 
         // -- incoming-request (server) --
         "[method]incoming-request.method" => {
@@ -1031,9 +1064,15 @@ fn dispatch_http_types(
             })?;
             write_res_ok_u32(mem_id, retptr, bh)
         }
-        "[resource-drop]outgoing-response" => drop_res(rt, arg_u32(args, 0), |r| {
-            matches!(r, HostResource::HttpOutgoingResponse { .. })
-        }),
+        "[resource-drop]outgoing-response" => {
+            let dropped = rt.resources.drop_matching(arg_u32(args, 0), |r| {
+                matches!(r, HostResource::HttpOutgoingResponse { .. })
+            })?;
+            if let HostResource::HttpOutgoingResponse { body_buf_id, .. } = dropped {
+                rt.stream_buffers.remove(&body_buf_id);
+            }
+            Ok(DispatchStep::Done(Vec::new()))
+        }
         "[static]response-outparam.set" => {
             // `param: own<response-outparam>`, `response: result<own<outgoing-response>, error-code>`
             let param_h = arg_u32(args, 0);
@@ -1106,24 +1145,14 @@ fn handle_outgoing_request(
     else {
         unreachable!();
     };
-    let (connect_timeout_ns, first_byte_timeout_ns) = if has_opts {
-        let opts_res = rt.resources.drop_matching(opts_h, |r| {
+    if has_opts {
+        let _ = rt.resources.drop_matching(opts_h, |r| {
             matches!(r, HostResource::HttpRequestOptions { .. })
         })?;
-        let HostResource::HttpRequestOptions {
-            connect_timeout,
-            first_byte_timeout,
-            ..
-        } = opts_res
-        else {
-            unreachable!();
-        };
-        (connect_timeout, first_byte_timeout)
-    } else {
-        (None, None)
-    };
+    }
 
     if authority.as_deref().unwrap_or("").is_empty() {
+        rt.stream_buffers.remove(&body_buf_id);
         let mut ret = [0u8; 40];
         ret[0] = 1;
         ret[8] = HTTP_ERR_HTTP_REQUEST_URI_INVALID;
@@ -1141,8 +1170,6 @@ fn handle_outgoing_request(
                 path_with_query,
                 headers,
                 body_buf_id,
-                connect_timeout_ns,
-                first_byte_timeout_ns,
             }),
             result: None,
             taken: false,
@@ -1250,15 +1277,15 @@ fn execute_http_request(
     let raw_resp = if is_https {
         exchange_https(svc_handle, sock_cap, &host, &wire_req)
     } else {
-        exchange_plain_http(sock_cap, &wire_req)
+        exchange_plain_http(sock_cap, &wire_req).map(|b| (b, true))
     };
     let _ = ring_submit_one(GuestSqe {
         opcode: OP_IO_CLOSE,
         handle: sock_cap,
         ..GuestSqe::default()
     });
-    let raw_bytes = raw_resp?;
-    parse_http1_response(&raw_bytes)
+    let (raw_bytes, eof_authenticated) = raw_resp?;
+    parse_http1_response_checked(&raw_bytes, eof_authenticated)
 }
 
 fn serialize_http1_request(
@@ -1275,22 +1302,26 @@ fn serialize_http1_request(
     out.extend_from_slice(b"Host: ");
     out.extend_from_slice(authority.as_bytes());
     out.extend_from_slice(b"\r\nConnection: close\r\n");
-    let mut has_cl = false;
     for (k, v) in &req.headers {
-        if k.eq_ignore_ascii_case("content-length") {
-            has_cl = true;
+        // Always emit exact Content-Length derived from `body.len()` so a
+        // guest-supplied mismatched Content-Length cannot smuggle requests.
+        if k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
         }
         out.extend_from_slice(k.as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(v);
         out.extend_from_slice(b"\r\n");
     }
-    if !has_cl
-        && (!body.is_empty()
-            || matches!(
-                req.method,
-                HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch
-            ))
+    if !body.is_empty()
+        || matches!(
+            req.method,
+            HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch
+        )
     {
         out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
@@ -1349,7 +1380,7 @@ fn exchange_https(
     sock_cap: u32,
     sni: &str,
     req_bytes: &[u8],
-) -> Result<Vec<u8>, u8> {
+) -> Result<(Vec<u8>, bool), u8> {
     if svc_handle == 0 {
         return Err(HTTP_ERR_TLS_PROTOCOL_ERROR);
     }
@@ -1423,17 +1454,56 @@ fn run_https_session(
     tls_id: u32,
     sock_cap: u32,
     req_bytes: &[u8],
-) -> Result<Vec<u8>, u8> {
+) -> Result<(Vec<u8>, bool), u8> {
+    const TLS_PLAIN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
     let mut resp = Vec::with_capacity(4096);
     let mut recv_buf = [0u8; 16_384];
 
-    // Feed initial request plaintext so rustls emits ClientHello + queues request.
-    let (_, mut peer_eof, p0, c0) = tls_feed(svc_handle, tls_id, req_bytes, &[])?;
+    // 1. Drive TLS handshake to completion before streaming plaintext so
+    //    requests >4 MiB never overflow rustls's pre-handshake buffer limit.
+    let (mut hs_done, mut peer_eof, p0, c0) = tls_feed(svc_handle, tls_id, &[], &[])?;
     resp.extend_from_slice(&p0);
     if !c0.is_empty() {
         tcp_send_all(sock_cap, &c0)?;
     }
+    while !hs_done && !peer_eof {
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_NET_RECV,
+            handle: sock_cap,
+            ptr: recv_buf.as_mut_ptr() as u32,
+            len: recv_buf.len() as u32,
+            ..GuestSqe::default()
+        });
+        if cqe.status <= 0 {
+            return Err(HTTP_ERR_TLS_PROTOCOL_ERROR);
+        }
+        let n = (cqe.status as usize).min(recv_buf.len());
+        let (done, eof, plain, cipher) = tls_feed(svc_handle, tls_id, &[], &recv_buf[..n])?;
+        if !cipher.is_empty() {
+            tcp_send_all(sock_cap, &cipher)?;
+        }
+        resp.extend_from_slice(&plain);
+        hs_done = done;
+        peer_eof = eof;
+    }
 
+    // 2. Stream HTTP request plaintext in bounded <=2 MiB chunks.
+    for chunk in req_bytes.chunks(TLS_PLAIN_CHUNK_BYTES) {
+        let (_, eof, plain, cipher) = tls_feed(svc_handle, tls_id, chunk, &[])?;
+        if !cipher.is_empty() {
+            tcp_send_all(sock_cap, &cipher)?;
+        }
+        if resp.len().saturating_add(plain.len()) > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
+            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+        }
+        resp.extend_from_slice(&plain);
+        if eof {
+            peer_eof = true;
+            break;
+        }
+    }
+
+    // 3. Receive encrypted HTTP response until TLS close_notify (`peer_eof`) or TCP EOF.
     while !peer_eof {
         let cqe = ring_submit_one(GuestSqe {
             opcode: OP_NET_RECV,
@@ -1459,7 +1529,7 @@ fn run_https_session(
         resp.extend_from_slice(&plain);
         peer_eof = eof;
     }
-    Ok(resp)
+    Ok((resp, peer_eof))
 }
 
 // ---------------------------------------------------------------------------
@@ -1467,6 +1537,13 @@ fn run_https_session(
 // ---------------------------------------------------------------------------
 
 pub fn parse_http1_response(raw: &[u8]) -> Result<ParsedHttpResponse, u8> {
+    parse_http1_response_checked(raw, true)
+}
+
+fn parse_http1_response_checked(
+    raw: &[u8],
+    eof_authenticated: bool,
+) -> Result<ParsedHttpResponse, u8> {
     let hdr_end = find_crlf2(raw).ok_or(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE)?;
     if hdr_end > MAX_HTTP_HEADER_BYTES {
         return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
@@ -1476,7 +1553,7 @@ pub fn parse_http1_response(raw: &[u8]) -> Result<ParsedHttpResponse, u8> {
     let status_line = lines.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    if !version.starts_with("HTTP/1.") {
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
     }
     let status: u16 = parts
@@ -1495,6 +1572,11 @@ pub fn parse_http1_response(raw: &[u8]) -> Result<ParsedHttpResponse, u8> {
         }
         (body_raw[..cl].to_vec(), None)
     } else {
+        // An EOF-delimited HTTPS response without TLS `close_notify` is a
+        // potential truncation attack; reject explicitly.
+        if !eof_authenticated {
+            return Err(HTTP_ERR_TLS_PROTOCOL_ERROR);
+        }
         (body_raw.to_vec(), None)
     };
     Ok((status, headers, body, trailers))
@@ -1521,7 +1603,11 @@ pub fn parse_http1_request(raw: &[u8]) -> Result<ParsedHttpRequest, u8> {
     let method_str = parts.next().ok_or(HTTP_ERR_HTTP_REQUEST_METHOD_INVALID)?;
     let path = parts.next().ok_or(HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
     let version = parts.next().ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-    if !version.starts_with("HTTP/1.") || !is_valid_header_name(method_str) {
+    if parts.next().is_some()
+        || path.is_empty()
+        || (version != "HTTP/1.1" && version != "HTTP/1.0")
+        || !is_valid_header_name(method_str)
+    {
         return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
     }
     let (headers, content_len, is_chunked) = parse_header_lines(lines)?;
@@ -1566,19 +1652,41 @@ fn parse_header_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Parsed
             return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
         }
         let (name, val) = line.split_once(':').ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
-        let name_lower = name.trim().to_ascii_lowercase();
+        // RFC 9112 §5.1: no whitespace is allowed between the field name and colon.
+        if !is_valid_header_name(name) {
+            return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+        }
+        let name_lower = name.to_ascii_lowercase();
         let val_trimmed = val.trim();
         if name_lower == "content-length" {
+            if is_chunked {
+                // RFC 9112 §6.3: reject messages containing both TE and CL.
+                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+            }
+            if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+            }
             let parsed: usize = val_trimmed
                 .parse()
                 .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
             if parsed > MAX_HTTP_BODY_BYTES {
                 return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
             }
+            if let Some(prev) = content_len
+                && prev != parsed
+            {
+                // RFC 9112 §6.3: reject conflicting Content-Length headers.
+                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+            }
             content_len = Some(parsed);
-        } else if name_lower == "transfer-encoding"
-            && val_trimmed.to_ascii_lowercase().contains("chunked")
-        {
+        } else if name_lower == "transfer-encoding" {
+            if content_len.is_some() {
+                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+            }
+            if !val_trimmed.eq_ignore_ascii_case("chunked") {
+                // Only plain `chunked` transfer-coding is supported; reject others.
+                return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
+            }
             is_chunked = true;
         }
         headers.push((name_lower, val_trimmed.as_bytes().to_vec()));
@@ -1597,22 +1705,28 @@ fn decode_chunked_body(raw: &[u8]) -> Result<(Vec<u8>, Option<HeaderList>), u8> 
         let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
         pos += crlf + 2;
         if chunk_len == 0 {
-            // Optional trailing headers terminated by `\r\n`.
+            // Optional trailing headers strictly terminated by `\r\n`.
             let mut trailers = Vec::new();
+            let mut saw_end = false;
             while pos < raw.len() {
                 if raw[pos..].starts_with(b"\r\n") {
+                    saw_end = true;
                     break;
                 }
                 let Some(line_end) = find_crlf(&raw[pos..]) else {
-                    break;
+                    return Err(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE);
                 };
-                if let Ok(line) = core::str::from_utf8(&raw[pos..pos + line_end])
-                    && let Some((k, v)) = line.split_once(':')
-                    && trailers.len() < MAX_HTTP_HEADERS
-                {
-                    trailers.push((k.trim().to_ascii_lowercase(), v.trim().as_bytes().to_vec()));
+                let line = core::str::from_utf8(&raw[pos..pos + line_end])
+                    .map_err(|_| HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
+                let (k, v) = line.split_once(':').ok_or(HTTP_ERR_HTTP_PROTOCOL_ERROR)?;
+                if !is_valid_header_name(k) || trailers.len() >= MAX_HTTP_HEADERS {
+                    return Err(HTTP_ERR_HTTP_PROTOCOL_ERROR);
                 }
+                trailers.push((k.to_ascii_lowercase(), v.trim().as_bytes().to_vec()));
                 pos += line_end + 2;
+            }
+            if !saw_end {
+                return Err(HTTP_ERR_HTTP_RESPONSE_INCOMPLETE);
             }
             return Ok((
                 out,
@@ -1662,12 +1776,13 @@ pub fn serialize_http1_response(
     };
     let mut out = Vec::with_capacity(256 + body.len());
     out.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
-    let mut has_cl = false;
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-length") {
-            has_cl = true;
-        }
-        if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("transfer-encoding") {
+        // Always emit exact Content-Length derived from `body.len()` so
+        // mismatched guest Content-Length headers cannot smuggle responses.
+        if k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+        {
             continue;
         }
         out.extend_from_slice(k.as_bytes());
@@ -1675,9 +1790,7 @@ pub fn serialize_http1_response(
         out.extend_from_slice(v);
         out.extend_from_slice(b"\r\n");
     }
-    if !has_cl {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    }
+    out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     out.extend_from_slice(b"Connection: close\r\n\r\n");
     out.extend_from_slice(body);
     out
@@ -1806,17 +1919,27 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
             return Err("incoming HTTP request exceeds size limit".to_owned());
         }
         raw.extend_from_slice(&buf[..n]);
-        if hdr_end.is_none()
-            && let Some(he) = find_crlf2(&raw)
-        {
-            hdr_end = Some(he);
-            if let Ok(head) = core::str::from_utf8(&raw[..he])
-                && let Ok((_, cl, chunked)) = parse_header_lines(head.split("\r\n").skip(1))
-            {
-                is_chunked = chunked;
-                if !chunked {
-                    expected_total = Some(he + 4 + cl.unwrap_or(0));
+        if hdr_end.is_none() {
+            if let Some(he) = find_crlf2(&raw) {
+                if he > MAX_HTTP_HEADER_BYTES {
+                    break;
                 }
+                hdr_end = Some(he);
+                match core::str::from_utf8(&raw[..he])
+                    .ok()
+                    .and_then(|head| parse_header_lines(head.split("\r\n").skip(1)).ok())
+                {
+                    Some((_, cl, chunked)) => {
+                        is_chunked = chunked;
+                        if !chunked {
+                            expected_total = Some(he + 4 + cl.unwrap_or(0));
+                        }
+                    }
+                    // Malformed header block: break immediately to send 400 Bad Request.
+                    None => break,
+                }
+            } else if raw.len() > MAX_HTTP_HEADER_BYTES {
+                break;
             }
         }
         if let Some(total) = expected_total
@@ -1824,11 +1947,11 @@ pub fn accept_http_client(listener_cap: u32) -> Result<(u32, ParsedHttpRequest),
         {
             break;
         }
-        if is_chunked
-            && let Some(he) = hdr_end
-            && decode_chunked_body(&raw[he + 4..]).is_ok()
-        {
-            break;
+        if is_chunked && let Some(he) = hdr_end {
+            match decode_chunked_body(&raw[he + 4..]) {
+                Ok(_) | Err(HTTP_ERR_HTTP_PROTOCOL_ERROR) => break,
+                Err(_) => {}
+            }
         }
     }
     match parse_http1_request(&raw) {

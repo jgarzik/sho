@@ -90,8 +90,7 @@ impl Resolve {
             ))
         })?;
         if meta.is_file() {
-            let src = fs::read_to_string(path)
-                .map_err(|e| WitError::Io(format!("failed to read `{}`: {e}", path.display())))?;
+            let src = read_wit_file_bounded(path, limits)?;
             return Self::parse_str_with_limits(&src, limits);
         }
         if !meta.is_dir() {
@@ -118,8 +117,7 @@ impl Resolve {
             if files_loaded > limits.max_files {
                 return Err(WitError::LimitExceeded("max_files"));
             }
-            let src = fs::read_to_string(f)
-                .map_err(|e| WitError::Io(format!("failed to read `{}`: {e}", f.display())))?;
+            let src = read_wit_file_bounded(f, limits)?;
             let doc = parse_wit_str_with_limits(&src, limits)?;
             if let Some(pkg) = &doc.package {
                 if let Some(existing) = &root_pkg {
@@ -151,9 +149,7 @@ impl Resolve {
                         if files_loaded > limits.max_files {
                             return Err(WitError::LimitExceeded("max_files"));
                         }
-                        let src = fs::read_to_string(&f).map_err(|e| {
-                            WitError::Io(format!("failed to read `{}`: {e}", f.display()))
-                        })?;
+                        let src = read_wit_file_bounded(&f, limits)?;
                         docs.push(parse_wit_str_with_limits(&src, limits)?);
                     }
                 } else if entry.extension().is_some_and(|e| e == "wit") {
@@ -161,9 +157,7 @@ impl Resolve {
                     if files_loaded > limits.max_files {
                         return Err(WitError::LimitExceeded("max_files"));
                     }
-                    let src = fs::read_to_string(&entry).map_err(|e| {
-                        WitError::Io(format!("failed to read `{}`: {e}", entry.display()))
-                    })?;
+                    let src = read_wit_file_bounded(&entry, limits)?;
                     docs.push(parse_wit_str_with_limits(&src, limits)?);
                 }
             }
@@ -505,6 +499,16 @@ impl Resolve {
     }
 }
 
+fn read_wit_file_bounded(path: &Path, limits: WitLimits) -> Result<String, WitError> {
+    let meta = fs::metadata(path)
+        .map_err(|e| WitError::Io(format!("failed to stat `{}`: {e}", path.display())))?;
+    if meta.len() > limits.max_bytes as u64 {
+        return Err(WitError::LimitExceeded("max_bytes"));
+    }
+    fs::read_to_string(path)
+        .map_err(|e| WitError::Io(format!("failed to read `{}`: {e}", path.display())))
+}
+
 fn collect_wit_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, WitError> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| WitError::Io(format!("failed to read directory `{}`: {e}", dir.display())))?
@@ -596,6 +600,10 @@ fn resolve_world_ref(
         UsePath::Local(name) => {
             if packages[cur_pkg].worlds.contains_key(name) {
                 Ok((cur_pkg, name.clone()))
+            } else if let Some((tpkg, tname)) = packages[cur_pkg].top_uses.get(name)
+                && packages[*tpkg].worlds.contains_key(tname)
+            {
+                Ok((*tpkg, tname.clone()))
             } else {
                 Err(WitError::Resolve(format!(
                     "unresolved local world `{name}`"
@@ -839,14 +847,131 @@ fn resolve_world_rec(
     let mut imports = BTreeMap::new();
     let mut exports = BTreeMap::new();
 
+    // Collect world-local types and `use`-imported types for world-level validation.
+    let mut world_types: HashMap<String, bool> = HashMap::new();
     for item in &raw.items {
         match item {
-            WorldItem::Use(_) | WorldItem::Type(_) => {}
+            WorldItem::Type(td) => {
+                world_types.insert(td.name.clone(), matches!(td.kind, TypeDefKind::Resource(_)));
+            }
+            WorldItem::Use(u) => {
+                let (tpkg, tiface) = resolve_interface_ref(packages, pkg_idx, &u.path)?;
+                let ti = &packages[tpkg].interfaces[&tiface];
+                for (orig, alias) in &u.names {
+                    if !ti.types.contains_key(orig) && !ti.imported_types.contains_key(orig) {
+                        return Err(WitError::Resolve(format!(
+                            "unresolved symbol `{orig}` in world `{world_name}`"
+                        )));
+                    }
+                    let is_res = is_resource_type(packages, tpkg, tiface.clone(), orig.clone());
+                    world_types.insert(alias.as_ref().unwrap_or(orig).clone(), is_res);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let validate_world_tr = |tr: &TypeRef| -> Result<(), WitError> {
+        fn walk(tr: &TypeRef, wt: &HashMap<String, bool>, wn: &str) -> Result<(), WitError> {
+            match tr {
+                TypeRef::Primitive(_) => Ok(()),
+                TypeRef::Named(n) => {
+                    if wt.contains_key(n) {
+                        Ok(())
+                    } else {
+                        Err(WitError::Resolve(format!(
+                            "unresolved type `{n}` in world `{wn}`"
+                        )))
+                    }
+                }
+                TypeRef::Own(n) | TypeRef::Borrow(n) => match wt.get(n) {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(WitError::Resolve(format!(
+                        "`{n}` in `own`/`borrow` is not a resource in world `{wn}`"
+                    ))),
+                    None => Err(WitError::Resolve(format!(
+                        "unresolved resource `{n}` in world `{wn}`"
+                    ))),
+                },
+                TypeRef::List(t) | TypeRef::FixedList(t, _) | TypeRef::Option(t) => walk(t, wt, wn),
+                TypeRef::Result { ok, err } => {
+                    if let Some(t) = ok {
+                        walk(t, wt, wn)?;
+                    }
+                    if let Some(t) = err {
+                        walk(t, wt, wn)?;
+                    }
+                    Ok(())
+                }
+                TypeRef::Tuple(es) => {
+                    for e in es {
+                        walk(e, wt, wn)?;
+                    }
+                    Ok(())
+                }
+                TypeRef::Future(t) | TypeRef::Stream(t) => {
+                    if let Some(t) = t {
+                        walk(t, wt, wn)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        walk(tr, &world_types, world_name)
+    };
+
+    for item in &raw.items {
+        match item {
+            WorldItem::Use(_) => {}
+            WorldItem::Type(td) => match &td.kind {
+                TypeDefKind::Alias(t) => validate_world_tr(t)?,
+                TypeDefKind::Record(fs) => {
+                    for (_, t) in fs {
+                        validate_world_tr(t)?;
+                    }
+                }
+                TypeDefKind::Variant(cs) => {
+                    for (_, t) in cs {
+                        if let Some(ty) = t {
+                            validate_world_tr(ty)?;
+                        }
+                    }
+                }
+                TypeDefKind::Enum(_) | TypeDefKind::Flags(_) | TypeDefKind::Resource(_) => {}
+            },
             WorldItem::Import { kind, .. } => {
+                if let WorldExternKind::Func(f) = kind {
+                    for (_, t) in &f.params {
+                        validate_world_tr(t)?;
+                    }
+                    match &f.results {
+                        FuncResults::None => {}
+                        FuncResults::Anon(t) => validate_world_tr(t)?,
+                        FuncResults::Named(l) => {
+                            for (_, t) in l {
+                                validate_world_tr(t)?;
+                            }
+                        }
+                    }
+                }
                 let (name, ext) = build_world_extern(kind, packages, pkg_idx)?;
                 imports.insert(name, ext);
             }
             WorldItem::Export { kind, .. } => {
+                if let WorldExternKind::Func(f) = kind {
+                    for (_, t) in &f.params {
+                        validate_world_tr(t)?;
+                    }
+                    match &f.results {
+                        FuncResults::None => {}
+                        FuncResults::Anon(t) => validate_world_tr(t)?,
+                        FuncResults::Named(l) => {
+                            for (_, t) in l {
+                                validate_world_tr(t)?;
+                            }
+                        }
+                    }
+                }
                 let (name, ext) = build_world_extern(kind, packages, pkg_idx)?;
                 exports.insert(name, ext);
             }
@@ -866,22 +991,34 @@ fn resolve_world_rec(
                     .map(|(a, b)| (a.as_str(), b.as_str()))
                     .collect();
                 for (k, mut v) in included.imports {
-                    let final_name = rename_map
-                        .get(k.as_str())
-                        .map(|&s| s.to_owned())
-                        .unwrap_or(k);
-                    if let WorldExtern::Interface { wire_name, .. } = &mut v {
+                    let renamed = rename_map.get(k.as_str()).copied();
+                    let final_name = renamed.map(str::to_owned).unwrap_or(k);
+                    if let WorldExtern::Interface {
+                        wire_name,
+                        unversioned_name,
+                        ..
+                    } = &mut v
+                    {
                         *wire_name = final_name.clone();
+                        if renamed.is_some() {
+                            *unversioned_name = None;
+                        }
                     }
                     imports.insert(final_name, v);
                 }
                 for (k, mut v) in included.exports {
-                    let final_name = rename_map
-                        .get(k.as_str())
-                        .map(|&s| s.to_owned())
-                        .unwrap_or(k);
-                    if let WorldExtern::Interface { wire_name, .. } = &mut v {
+                    let renamed = rename_map.get(k.as_str()).copied();
+                    let final_name = renamed.map(str::to_owned).unwrap_or(k);
+                    if let WorldExtern::Interface {
+                        wire_name,
+                        unversioned_name,
+                        ..
+                    } = &mut v
+                    {
                         *wire_name = final_name.clone();
+                        if renamed.is_some() {
+                            *unversioned_name = None;
+                        }
                     }
                     exports.insert(final_name, v);
                 }
