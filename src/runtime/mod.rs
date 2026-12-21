@@ -73,8 +73,8 @@ pub(crate) use self::host::DynamicExportItem;
 pub use self::host::HostCaller;
 pub(crate) use self::instantiate::eval_const_expr_slot;
 use self::instantiate::*;
-pub(crate) use self::store::try_reserve_code_bytes;
 use self::store::*;
+pub(crate) use self::store::{FiberExecSnapshot, try_reserve_code_bytes};
 pub use self::store::{Instance, Store};
 use self::val::*;
 pub use self::val::{

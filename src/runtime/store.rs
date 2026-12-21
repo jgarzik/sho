@@ -18,6 +18,19 @@ pub(crate) fn try_reserve_code_bytes(counter: &AtomicUsize, limit: usize, bytes:
     }
 }
 
+/// Snapshot of fiber-local execution state saved across cooperative sub-fiber
+/// switches (`WASM_CTL_FIBER_*`) so traps, guard-page stack bounds, and WasmGC
+/// safepoints remain isolated per fiber while sharing the `Store` and fuel.
+pub(crate) struct FiberExecSnapshot {
+    pub(crate) trap_frame: TrapFrame,
+    pub(crate) stack_limit: u64,
+    pub(crate) gc_safepoint_rbp: u64,
+    pub(crate) gc_safepoint_pc: u64,
+    pub(crate) last_host_error: Option<String>,
+    pub(crate) pending_trap: Option<TrapCode>,
+    pub(crate) pending_exception: Option<ExnRef>,
+}
+
 /// Shared-nothing WebAssembly store owning one or more linked module instances
 /// and their memories, tables, globals, tags, exceptions, functions, and WasmGC
 /// managed heap as a single `Send` unit.
@@ -43,6 +56,9 @@ pub struct Store {
     pub(super) gc: GcHeap,
     /// Saved `(caller_rbp, caller_ret_pc)` anchors across nested WASM -> Host -> WASM calls.
     pub(super) active_jit_chains: Vec<(u64, u64)>,
+    /// Saved `active_jit_chains` for paused cooperative sub-fibers (`0` = main domain fiber,
+    /// `fiber_id >= 1` = sub-fiber) so WasmGC traces every suspended fiber's JIT stack frames.
+    pub(super) suspended_jit_chains: HashMap<u32, Vec<(u64, u64)>>,
     /// Temporary GC roots pinned while inside host callbacks or helper allocations.
     pub(super) active_temp_roots: Vec<RawVal>,
     pub(super) code_ranges: Vec<CodeRange>,
@@ -132,6 +148,7 @@ impl Store {
             types: TypeRegistry::new(),
             gc: GcHeap::new(config.max_gc_objects, config.max_gc_bytes),
             active_jit_chains: Vec::new(),
+            suspended_jit_chains: HashMap::new(),
             active_temp_roots: Vec::new(),
             code_ranges: Vec::new(),
             mem_slabs: Vec::new(),
@@ -319,6 +336,22 @@ impl Store {
                 // SAFETY: `rt_call_host` recorded a valid caller `(rbp, ret_pc)` before invoking
                 // the host callback and pops it on exit.
                 unsafe { self.trace_jit_chain(rbp, ret_pc) };
+            }
+        }
+        // Trace suspended cooperative sub-fiber JIT chains (cloned out first so
+        // `trace_jit_chain(&mut self)` does not conflict with borrowing the map).
+        if !self.suspended_jit_chains.is_empty() {
+            let paused: Vec<(u64, u64)> = self
+                .suspended_jit_chains
+                .values()
+                .flat_map(|v| v.iter().copied())
+                .collect();
+            for (rbp, ret_pc) in paused {
+                if rbp != 0 && ret_pc != 0 {
+                    // SAFETY: Suspended fibers parked inside `sho.ring_enter` hold live
+                    // JIT frames on their pinned `FiberStack`s until resumed or unwound.
+                    unsafe { self.trace_jit_chain(rbp, ret_pc) };
+                }
             }
         }
 
@@ -2158,6 +2191,98 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Snapshots the currently executing fiber's trap recovery context, stack
+    /// guard bounds, GC safepoint, and pending errors for cooperative switching.
+    pub(crate) fn snapshot_fiber_ctx(&mut self) -> FiberExecSnapshot {
+        FiberExecSnapshot {
+            trap_frame: *self.trap_frame,
+            stack_limit: self.store_rt.stack_limit,
+            gc_safepoint_rbp: self.store_rt.gc_safepoint_rbp,
+            gc_safepoint_pc: self.store_rt.gc_safepoint_pc,
+            last_host_error: self.last_host_error.take(),
+            pending_trap: self.pending_trap.take(),
+            pending_exception: self.pending_exception.take(),
+        }
+    }
+
+    /// Restores a previously snapshotted fiber context while keeping newly
+    /// registered `code_ranges` and `mem_slabs` intact.
+    pub(crate) fn restore_fiber_ctx(&mut self, snap: FiberExecSnapshot) {
+        self.trap_frame.active = snap.trap_frame.active;
+        self.trap_frame.recover_rip = snap.trap_frame.recover_rip;
+        self.trap_frame.saved_rsp = snap.trap_frame.saved_rsp;
+        self.trap_frame.saved_rbp = snap.trap_frame.saved_rbp;
+        self.trap_frame.saved_rbx = snap.trap_frame.saved_rbx;
+        self.trap_frame.saved_r12 = snap.trap_frame.saved_r12;
+        self.trap_frame.saved_r13 = snap.trap_frame.saved_r13;
+        self.trap_frame.saved_r14 = snap.trap_frame.saved_r14;
+        self.trap_frame.saved_r15 = snap.trap_frame.saved_r15;
+        self.trap_frame.stack_guard_start = snap.trap_frame.stack_guard_start;
+        self.trap_frame.stack_guard_end = snap.trap_frame.stack_guard_end;
+        self.store_rt.stack_limit = snap.stack_limit;
+        self.store_rt.gc_safepoint_rbp = snap.gc_safepoint_rbp;
+        self.store_rt.gc_safepoint_pc = snap.gc_safepoint_pc;
+        self.last_host_error = snap.last_host_error;
+        self.pending_trap = snap.pending_trap;
+        self.pending_exception = snap.pending_exception;
+        self.sync_runtime_pointers();
+    }
+
+    /// Initializes `Store` trap/stack state before entering a newly spawned
+    /// cooperative sub-fiber on `bounds`.
+    pub(crate) fn enter_fresh_sub_fiber_ctx(&mut self, bounds: StackBounds) {
+        self.trap_frame.active = 0;
+        self.apply_stack_bounds(bounds);
+        self.store_rt.gc_safepoint_rbp = 0;
+        self.store_rt.gc_safepoint_pc = 0;
+        self.last_host_error = None;
+        self.pending_trap = None;
+        self.pending_exception = None;
+        self.sync_runtime_pointers();
+    }
+
+    /// Moves the current fiber's `active_jit_chains` into `suspended_jit_chains`
+    /// under `key` so WasmGC continues tracing it while another fiber runs.
+    pub(crate) fn suspend_active_jit_chain(&mut self, key: u32) {
+        let chain = std::mem::take(&mut self.active_jit_chains);
+        if !chain.is_empty() {
+            self.suspended_jit_chains.insert(key, chain);
+        }
+    }
+
+    /// Restores `key`'s paused `active_jit_chains` back onto the running fiber.
+    pub(crate) fn resume_active_jit_chain(&mut self, key: u32) {
+        self.active_jit_chains = self.suspended_jit_chains.remove(&key).unwrap_or_default();
+    }
+
+    /// Drops any suspended JIT chain metadata for a retired sub-fiber `key`.
+    pub(crate) fn drop_suspended_jit_chain(&mut self, key: u32) {
+        self.suspended_jit_chains.remove(&key);
+    }
+
+    /// Validates `args` against `func_addr`'s canonical signature, returning the
+    /// expected result count.
+    pub(crate) fn validate_func_args_for_fiber(
+        &self,
+        func_addr: u32,
+        args: &[Val],
+    ) -> Result<usize, LinkError> {
+        self.validate_func_call_args(func_addr, args)
+    }
+
+    /// Executes a previously validated `func_addr` on the current guarded fiber
+    /// stack and returns its result values.
+    pub(crate) fn exec_sub_fiber_func(
+        &mut self,
+        func_addr: u32,
+        args: &[Val],
+        ret_count: usize,
+    ) -> Result<Vec<Val>, Trap> {
+        let mut results = vec![Val::I32(0); ret_count];
+        self.exec_func_addr_unchecked(func_addr, args, &mut results)?;
+        Ok(results)
+    }
 }
 
 /// Live standalone WebAssembly module instance (ergonomic single-instance
@@ -2267,6 +2392,11 @@ impl Instance {
     /// Returns a raw pointer to this instance's [`TrapFrame`].
     pub(crate) fn trap_frame_ptr(&mut self) -> *mut TrapFrame {
         &raw mut *self.store.trap_frame
+    }
+
+    /// Mutable access to the underlying [`Store`] (used for cooperative sub-fiber teardown).
+    pub(crate) fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
     }
 
     /// Returns remaining total fuel (current slice + banked budget).

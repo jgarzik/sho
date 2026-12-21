@@ -554,6 +554,10 @@ pub(super) fn handle_guest_wasm_ctl(
         WASM_CTL_LOAD_PRECOMPILED => {
             handle_guest_wasm_ctl_load_precompiled(caller, dynamic_code, sqe)
         }
+        WASM_CTL_FIBER_SPAWN => handle_wasm_ctl_fiber_spawn(caller, dynamic_code, sqe),
+        WASM_CTL_FIBER_RESUME => handle_wasm_ctl_fiber_resume(caller, dynamic_code, sqe),
+        WASM_CTL_FIBER_YIELD => handle_wasm_ctl_fiber_yield(caller, dynamic_code, sqe),
+        WASM_CTL_FIBER_DROP => handle_wasm_ctl_fiber_drop(caller, dynamic_code, sqe),
         _ => Ok(GuestCqe::err(sqe.user_data, RING_EINVAL)),
     }
 }
