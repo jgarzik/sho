@@ -1617,8 +1617,24 @@ mod tests {
         };
         assert!(sqe_flags_valid(&mk(OP_LOG, 0)));
         assert!(!sqe_flags_valid(&mk(OP_LOG, 1)));
+        // Opcodes requiring a non-zero sub-op or poll mask reject `flags == 0` upfront.
         assert!(!sqe_flags_valid(&mk(OP_IO_POLL, 0)));
         assert!(sqe_flags_valid(&mk(OP_IO_POLL, IO_POLL_IN)));
+        assert!(!sqe_flags_valid(&mk(OP_WASM_CTL, 0)));
+        assert!(sqe_flags_valid(&mk(OP_WASM_CTL, WASM_CTL_MEM_NEW)));
+        assert!(sqe_flags_valid(&mk(OP_WASM_CTL, WASM_CTL_FIBER_DROP)));
+        assert!(!sqe_flags_valid(&mk(OP_WASM_CTL, WASM_CTL_FIBER_DROP + 1)));
+        assert!(!sqe_flags_valid(&mk(OP_PROC_INFO, 0)));
+        assert!(sqe_flags_valid(&mk(OP_PROC_INFO, PROC_INFO_ARGV)));
+        assert!(sqe_flags_valid(&mk(OP_PROC_INFO, PROC_INFO_STDIO)));
+        assert!(!sqe_flags_valid(&mk(OP_PROC_INFO, PROC_INFO_STDIO + 1)));
+        assert!(!sqe_flags_valid(&mk(OP_NET_SOCKOPT, 0)));
+        assert!(sqe_flags_valid(&mk(OP_NET_SOCKOPT, NET_SOCKOPT_SET)));
+        assert!(sqe_flags_valid(&mk(OP_NET_SOCKOPT, NET_SOCKOPT_PEER_ADDR)));
+        assert!(!sqe_flags_valid(&mk(
+            OP_NET_SOCKOPT,
+            NET_SOCKOPT_PEER_ADDR + 1
+        )));
         assert!(sqe_flags_valid(&mk(OP_NET_SEND, 0)));
         assert!(sqe_flags_valid(&mk(OP_NET_SEND, NET_MSG_ADDR)));
         assert!(sqe_flags_valid(&mk(OP_NET_SEND, NET_SEND_NONBLOCK)));

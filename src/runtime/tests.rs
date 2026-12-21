@@ -12,12 +12,15 @@ use crate::gc::I31;
 use crate::memory::{LinearMemory, MemoryError};
 use crate::trap::Trap;
 use crate::types::{CanonHeapType, CanonicalTypeId};
-use crate::validate::validate_module;
+use crate::validate::validate_module_with_config;
 use std::ptr;
 use std::sync::Arc;
 
 fn compile(m: Module) -> Arc<CompiledModule> {
-    CompiledModule::compile(validate_module(m).unwrap()).unwrap()
+    CompiledModule::compile(
+        validate_module_with_config(m, crate::binary::DecodeConfig::default()).unwrap(),
+    )
+    .unwrap()
 }
 
 fn wat_bytes(src: &str) -> Vec<u8> {
@@ -1060,7 +1063,10 @@ fn table_initializer_expression_fills_and_calls_indirect() {
         },
         init: Some(vec![Instr::GlobalGet(0), Instr::End]),
     });
-    assert!(crate::validate::validate_module(bad).is_err());
+    assert!(
+        crate::validate::validate_module_with_config(bad, crate::binary::DecodeConfig::default())
+            .is_err()
+    );
 }
 
 #[test]

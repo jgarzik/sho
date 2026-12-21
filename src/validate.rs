@@ -199,9 +199,9 @@ impl std::error::Error for ValidateError {}
 /// before compilation:
 ///
 /// ```compile_fail
-/// use shoken::binary::Module;
-/// use shoken::validate::validate_module;
-/// let mut vm = validate_module(Module::default()).unwrap();
+/// use shoken::binary::{DecodeConfig, Module};
+/// use shoken::validate::validate_module_with_config;
+/// let mut vm = validate_module_with_config(Module::default(), DecodeConfig::default()).unwrap();
 /// vm.func_layouts[0].max_stack = 0;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,13 +242,13 @@ impl FuncLayout {
 
 /// Complete type index spaces and validated layouts for a module.
 ///
-/// All fields are private so [`validate_module`] is the sole constructor and
+/// All fields are private so [`validate_module_with_config`] is the sole constructor and
 /// safe callers cannot break compiler invariants:
 ///
 /// ```compile_fail
-/// use shoken::binary::Module;
-/// use shoken::validate::validate_module;
-/// let mut vm = validate_module(Module::default()).unwrap();
+/// use shoken::binary::{DecodeConfig, Module};
+/// use shoken::validate::validate_module_with_config;
+/// let mut vm = validate_module_with_config(Module::default(), DecodeConfig::default()).unwrap();
 /// vm.module.functions.push(0);
 /// ```
 #[derive(Clone, Debug, PartialEq)]
@@ -403,12 +403,6 @@ impl ValidatedModule {
     pub fn export(&self, name: &str) -> Option<(ExportKind, u32)> {
         self.exports.get(name).copied()
     }
-}
-
-/// Validates a decoded [`Module`] using [`DecodeConfig::default`] resource bounds.
-#[cfg(test)]
-pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError> {
-    validate_module_with_config(module, DecodeConfig::default())
 }
 
 /// Validates a decoded [`Module`] under explicit resource `config` bounds and
@@ -3261,6 +3255,10 @@ impl<'a> FuncValidator<'a> {
 mod tests {
     use super::*;
     use crate::binary::{FuncBody, GlobalDef, SubType, decode_module};
+
+    fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError> {
+        validate_module_with_config(module, DecodeConfig::default())
+    }
 
     fn simple_module(sig: FuncType, body: Vec<Instr>) -> Module {
         Module {

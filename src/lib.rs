@@ -136,15 +136,6 @@ impl Engine {
         Module::from_bytes_optimized_with_cache(wasm, self.config, self.code_cache.as_deref())
     }
 
-    /// JIT-compiles a pre-validated WebAssembly module (crate unit-test helper).
-    #[cfg(test)]
-    pub(crate) fn compile_validated(
-        &self,
-        module: validate::ValidatedModule,
-    ) -> Result<Arc<Module>, CompileError> {
-        Module::compile_with_config(module, self.config)
-    }
-
     /// Loads an AOT-compiled static module emitted by [`aot::emit_builtin`].
     ///
     /// # Safety

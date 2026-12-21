@@ -683,7 +683,11 @@ mod tests {
     use crate::binary::decode_module;
     use crate::runtime::{ExternVal, Imports, Instance, InstanceConfig, LinkError, Store, Val};
     use crate::trap::Trap;
-    use crate::validate::validate_module;
+    use crate::validate::{ValidateError, ValidatedModule, validate_module_with_config};
+
+    fn validate_module(m: crate::binary::Module) -> Result<ValidatedModule, ValidateError> {
+        validate_module_with_config(m, crate::binary::DecodeConfig::default())
+    }
 
     fn compile_both(wat: &str) -> (Arc<CompiledModule>, Arc<CompiledModule>) {
         let wasm = wat_bytes(wat);

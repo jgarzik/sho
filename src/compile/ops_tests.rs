@@ -3,19 +3,21 @@
 //! flow on the x86-64-v3 JIT engine.
 
 use crate::binary::{
-    BlockType, ElemItems, ElemMode, ElemSegment, Export, ExportKind, FuncBody, FuncType, GlobalDef,
-    GlobalType, Instr, Limits, MemArg, MemType, Module as AstModule, RefType, TableType, ValType,
+    BlockType, DecodeConfig, ElemItems, ElemMode, ElemSegment, Export, ExportKind, FuncBody,
+    FuncType, GlobalDef, GlobalType, Instr, Limits, MemArg, MemType, Module as AstModule, RefType,
+    TableType, ValType,
 };
-use crate::validate::validate_module;
-use crate::{DomainSpec, Engine, Imports, Instance, InstanceConfig, Kernel, LinkError, Trap, Val};
+use crate::compile::CompiledModule;
+use crate::validate::validate_module_with_config;
+use crate::{DomainSpec, Imports, Instance, InstanceConfig, Kernel, LinkError, Trap, Val};
 
 fn instantiate(module: AstModule) -> Box<Instance> {
     instantiate_with_cfg(module, InstanceConfig::default())
 }
 
 fn instantiate_with_cfg(module: AstModule, cfg: InstanceConfig) -> Box<Instance> {
-    let vm = validate_module(module).expect("valid module");
-    let compiled = Engine::new().compile_validated(vm).expect("compile module");
+    let vm = validate_module_with_config(module, DecodeConfig::default()).expect("valid module");
+    let compiled = CompiledModule::compile(vm).expect("compile module");
     Instance::instantiate(compiled, &Imports::new(), cfg).expect("instantiate module")
 }
 
@@ -1947,9 +1949,9 @@ fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe()
             Instr::End,
         ],
     });
-    let compiled = Engine::new()
-        .compile_validated(validate_module(big).unwrap())
-        .unwrap();
+    let compiled =
+        CompiledModule::compile(validate_module_with_config(big, DecodeConfig::default()).unwrap())
+            .unwrap();
     let kernel = Kernel::new(1);
     let mut spec = DomainSpec::new(compiled, "deep");
     spec.args = vec![Val::I32(0)];

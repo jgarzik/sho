@@ -8,7 +8,7 @@ use crate::compile::{CompileConfig, CompiledModule};
 use crate::ipc::{CapTable, ChannelError, Rights};
 use crate::runtime::{Imports, Instance, InstanceConfig, LinkError, Val};
 use crate::trap::{Trap, TrapCode};
-use crate::validate::validate_module;
+use crate::validate::validate_module_with_config;
 use sho_abi::ring::RING_EIO;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +17,10 @@ use std::thread::{self};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn compile(m: Module) -> Arc<CompiledModule> {
-    CompiledModule::compile(validate_module(m).unwrap()).unwrap()
+    CompiledModule::compile(
+        validate_module_with_config(m, crate::binary::DecodeConfig::default()).unwrap(),
+    )
+    .unwrap()
 }
 
 fn ma(offset: u64) -> MemArg {
@@ -5370,7 +5373,6 @@ fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
         Export, ExportKind, FuncBody, FuncType, Import, ImportDesc, Instr, Limits, MemArg, MemType,
         Module as AstModule, SubType,
     };
-    use crate::validate::validate_module;
 
     let mut m = AstModule::default();
     m.types.push(SubType::func(FuncType {
@@ -5494,9 +5496,7 @@ fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
         locals: vec![ValType::I32],
         body,
     });
-    let compiled = crate::Engine::new()
-        .compile_validated(validate_module(m).unwrap())
-        .unwrap();
+    let compiled = compile(m);
 
     let kernel = Kernel::new(4);
     let mut handles = Vec::new();
