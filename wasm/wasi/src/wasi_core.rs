@@ -10,6 +10,7 @@ use crate::host::{
     PROC_INFO_CWD, PROC_INFO_ENV, RING_EIO, clock_read_u64, guest_mem_read, guest_mem_write,
     proc_info_bytes, ring_enter, ring_submit_one,
 };
+use crate::host_abi::{HostInterface, req_u32, req_u64};
 use crate::plan::StringEncoding;
 use crate::resources::{HostResource, InputStreamKind, OutputStreamKind, PollableKind};
 
@@ -27,32 +28,29 @@ pub fn write_retptr(mem_id: Option<u32>, retptr: u32, bytes: &[u8]) -> Result<()
 
 pub fn dispatch_wasi_core(
     rt: &mut ComponentRuntime,
-    iface: &str,
+    iface: HostInterface,
     name: &str,
     mem_id: Option<u32>,
     realloc: Option<u32>,
     encoding: StringEncoding,
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
-    let a32 = |i: usize| args.get(i).map_or(0u32, |v| v.as_i32() as u32);
-    let a64 = |i: usize| args.get(i).map_or(0u64, |v| v.as_i64() as u64);
-
     match (iface, name) {
         // -- wasi:cli/exit --
-        ("wasi:cli/exit", "exit") => {
-            let status = a32(0);
+        (HostInterface::CliExit, "exit") => {
+            let status = req_u32(args, 0)?;
             rt.exit_code = Some(if status == 0 { 0 } else { 1 });
             Err("wasi:cli/exit".to_owned())
         }
-        ("wasi:cli/exit", "exit-with-code") => {
-            rt.exit_code = Some(i32::from(a32(0) as u8));
+        (HostInterface::CliExit, "exit-with-code") => {
+            rt.exit_code = Some(i32::from(req_u32(args, 0)? as u8));
             Err("wasi:cli/exit-with-code".to_owned())
         }
 
         // -- wasi:cli/environment --
-        ("wasi:cli/environment", "get-arguments") => {
+        (HostInterface::CliEnvironment, "get-arguments") => {
             let m = mem_id.ok_or_else(|| "missing memory for get-arguments".to_owned())?;
-            let retptr = a32(0);
+            let retptr = req_u32(args, 0)?;
             let raw = proc_info_bytes(PROC_INFO_ARGV)
                 .map(|(b, _)| b)
                 .unwrap_or_default();
@@ -70,9 +68,9 @@ pub fn dispatch_wasi_core(
                 crate::canon::CanonVal::List(vals),
             ))
         }
-        ("wasi:cli/environment", "get-environment") => {
+        (HostInterface::CliEnvironment, "get-environment") => {
             let m = mem_id.ok_or_else(|| "missing memory for get-environment".to_owned())?;
-            let retptr = a32(0);
+            let retptr = req_u32(args, 0)?;
             let raw = proc_info_bytes(PROC_INFO_ENV)
                 .map(|(b, _)| b)
                 .unwrap_or_default();
@@ -105,9 +103,9 @@ pub fn dispatch_wasi_core(
                 crate::canon::CanonVal::List(vals),
             ))
         }
-        ("wasi:cli/environment", "initial-cwd") => {
+        (HostInterface::CliEnvironment, "initial-cwd") => {
             let m = mem_id.ok_or_else(|| "missing memory for initial-cwd".to_owned())?;
-            let retptr = a32(0);
+            let retptr = req_u32(args, 0)?;
             let text = proc_info_bytes(PROC_INFO_CWD)
                 .ok()
                 .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
@@ -126,7 +124,7 @@ pub fn dispatch_wasi_core(
         }
 
         // -- wasi:cli/stdin, stdout, stderr --
-        ("wasi:cli/stdin", "get-stdin") => {
+        (HostInterface::CliStdin, "get-stdin") => {
             let h = rt.resources.insert(HostResource::InputStream {
                 kind: InputStreamKind::Fd {
                     cap_handle: rt.stdio_caps[0],
@@ -136,7 +134,7 @@ pub fn dispatch_wasi_core(
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
-        ("wasi:cli/stdout", "get-stdout") => {
+        (HostInterface::CliStdout, "get-stdout") => {
             let h = rt.resources.insert(HostResource::OutputStream {
                 kind: OutputStreamKind::Fd {
                     cap_handle: rt.stdio_caps[1],
@@ -147,7 +145,7 @@ pub fn dispatch_wasi_core(
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
-        ("wasi:cli/stderr", "get-stderr") => {
+        (HostInterface::CliStderr, "get-stderr") => {
             let h = rt.resources.insert(HostResource::OutputStream {
                 kind: OutputStreamKind::Fd {
                     cap_handle: rt.stdio_caps[2],
@@ -160,17 +158,17 @@ pub fn dispatch_wasi_core(
         }
 
         // -- wasi:clocks/monotonic-clock --
-        ("wasi:clocks/monotonic-clock", "now") => {
+        (HostInterface::ClocksMonotonicClock, "now") => {
             let ns = clock_read_u64(CLOCK_MONOTONIC_NS)
                 .map_err(|_| "monotonic clock read failed".to_owned())?;
             Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
         }
-        ("wasi:clocks/monotonic-clock", "resolution") => {
+        (HostInterface::ClocksMonotonicClock, "resolution") => {
             let ns = clock_read_u64(CLOCK_MONOTONIC_RES).unwrap_or(1);
             Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
         }
-        ("wasi:clocks/monotonic-clock", "subscribe-instant") => {
-            let when = a64(0);
+        (HostInterface::ClocksMonotonicClock, "subscribe-instant") => {
+            let when = req_u64(args, 0)?;
             let h =
                 rt.resources
                     .insert(HostResource::Pollable(PollableKind::MonotonicDeadline(
@@ -178,8 +176,8 @@ pub fn dispatch_wasi_core(
                     )))?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
-        ("wasi:clocks/monotonic-clock", "subscribe-duration") => {
-            let dur = a64(0);
+        (HostInterface::ClocksMonotonicClock, "subscribe-duration") => {
+            let dur = req_u64(args, 0)?;
             let now = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
             let h =
                 rt.resources
@@ -190,8 +188,8 @@ pub fn dispatch_wasi_core(
         }
 
         // -- wasi:clocks/wall-clock --
-        ("wasi:clocks/wall-clock", "now") => {
-            let retptr = a32(0);
+        (HostInterface::ClocksWallClock, "now") => {
+            let retptr = req_u32(args, 0)?;
             let ns = clock_read_u64(CLOCK_REALTIME_NS)
                 .map_err(|_| "wall clock read failed".to_owned())?;
             let secs = ns / 1_000_000_000;
@@ -202,8 +200,8 @@ pub fn dispatch_wasi_core(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        ("wasi:clocks/wall-clock", "resolution") => {
-            let retptr = a32(0);
+        (HostInterface::ClocksWallClock, "resolution") => {
+            let retptr = req_u32(args, 0)?;
             let ns = clock_read_u64(CLOCK_REALTIME_RES).unwrap_or(1);
             let secs = ns / 1_000_000_000;
             let nsecs = (ns % 1_000_000_000) as u32;
@@ -215,8 +213,8 @@ pub fn dispatch_wasi_core(
         }
 
         // -- wasi:random/random, insecure, insecure-seed --
-        ("wasi:random/random", "get-random-u64")
-        | ("wasi:random/insecure", "get-insecure-random-u64") => {
+        (HostInterface::RandomRandom, "get-random-u64")
+        | (HostInterface::RandomInsecure, "get-insecure-random-u64") => {
             let mut buf = [0u8; 8];
             let cqe = ring_submit_one(GuestSqe {
                 opcode: OP_RANDOM_BYTES,
@@ -231,17 +229,17 @@ pub fn dispatch_wasi_core(
                 u64::from_le_bytes(buf) as i64,
             )]))
         }
-        ("wasi:random/random", "get-random-bytes")
-        | ("wasi:random/insecure", "get-insecure-random-bytes") => {
+        (HostInterface::RandomRandom, "get-random-bytes")
+        | (HostInterface::RandomInsecure, "get-insecure-random-bytes") => {
             let m = mem_id.ok_or_else(|| "missing memory for get-random-bytes".to_owned())?;
-            let req_len = a64(0);
+            let req_len = req_u64(args, 0)?;
             if req_len > 16 * 1024 * 1024 {
                 return Err(format!(
                     "get-random-bytes length {req_len} exceeds 16 MiB limit"
                 ));
             }
             let len = req_len as usize;
-            let retptr = a32(1);
+            let retptr = req_u32(args, 1)?;
             let mut out = vec![0u8; len];
             let mut done = 0usize;
             while done < len {
@@ -266,8 +264,8 @@ pub fn dispatch_wasi_core(
                 crate::canon::CanonVal::Bytes(out),
             ))
         }
-        ("wasi:random/insecure-seed", "insecure-seed") => {
-            let retptr = a32(0);
+        (HostInterface::RandomInsecureSeed, "insecure-seed") => {
+            let retptr = req_u32(args, 0)?;
             let mut buf = [0u8; 16];
             let cqe = ring_submit_one(GuestSqe {
                 opcode: OP_RANDOM_BYTES,
@@ -283,23 +281,23 @@ pub fn dispatch_wasi_core(
         }
 
         // -- wasi:cli/terminal-* --
-        ("wasi:cli/terminal-stdin", "get-terminal-stdin")
-        | ("wasi:cli/terminal-stdout", "get-terminal-stdout")
-        | ("wasi:cli/terminal-stderr", "get-terminal-stderr") => {
-            let retptr = a32(0);
+        (HostInterface::CliTerminalStdin, "get-terminal-stdin")
+        | (HostInterface::CliTerminalStdout, "get-terminal-stdout")
+        | (HostInterface::CliTerminalStderr, "get-terminal-stderr") => {
+            let retptr = req_u32(args, 0)?;
             write_retptr(mem_id, retptr, &[0u8; 8])?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        ("wasi:cli/terminal-input", "[resource-drop]terminal-input")
-        | ("wasi:cli/terminal-output", "[resource-drop]terminal-output") => {
+        (HostInterface::CliTerminalInput, "[resource-drop]terminal-input")
+        | (HostInterface::CliTerminalOutput, "[resource-drop]terminal-output") => {
             Ok(DispatchStep::Done(Vec::new()))
         }
 
         // -- wasi:io/error --
-        ("wasi:io/error", "[method]error.to-debug-string") => {
+        (HostInterface::IoError, "[method]error.to-debug-string") => {
             let m = mem_id.ok_or_else(|| "missing memory for to-debug-string".to_owned())?;
-            let h = a32(0);
-            let retptr = a32(1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let msg = match rt.resources.get(h) {
                 Some(HostResource::IoError { msg, .. }) => msg.clone(),
                 _ => return Err(format!("invalid error handle {h}")),
@@ -313,29 +311,29 @@ pub fn dispatch_wasi_core(
                 crate::canon::CanonVal::String(msg),
             ))
         }
-        ("wasi:io/error", "[resource-drop]error") => {
-            let h = a32(0);
+        (HostInterface::IoError, "[resource-drop]error") => {
+            let h = req_u32(args, 0)?;
             let _ = rt
                 .resources
                 .drop_resource_matching(h, |r| matches!(r, HostResource::IoError { .. }))?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        ("wasi:io/poll", "[resource-drop]pollable") => {
-            let h = a32(0);
+        (HostInterface::IoPoll, "[resource-drop]pollable") => {
+            let h = req_u32(args, 0)?;
             let _ = rt
                 .resources
                 .drop_resource_matching(h, |r| matches!(r, HostResource::Pollable(_)))?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        ("wasi:io/streams", "[resource-drop]input-stream") => {
-            let h = a32(0);
+        (HostInterface::IoStreams, "[resource-drop]input-stream") => {
+            let h = req_u32(args, 0)?;
             let _ = rt
                 .resources
                 .drop_resource_matching(h, |r| matches!(r, HostResource::InputStream { .. }))?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        ("wasi:io/streams", "[resource-drop]output-stream") => {
-            let h = a32(0);
+        (HostInterface::IoStreams, "[resource-drop]output-stream") => {
+            let h = req_u32(args, 0)?;
             let _ = rt
                 .resources
                 .drop_resource_matching(h, |r| matches!(r, HostResource::OutputStream { .. }))?;
@@ -343,21 +341,21 @@ pub fn dispatch_wasi_core(
         }
 
         // -- wasi:io/poll --
-        ("wasi:io/poll", "[method]pollable.ready") => {
-            let h = a32(0);
+        (HostInterface::IoPoll, "[method]pollable.ready") => {
+            let h = req_u32(args, 0)?;
             let ready = pollable_is_ready(rt, h)?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(ready))]))
         }
-        ("wasi:io/poll", "[method]pollable.block") => {
-            let h = a32(0);
+        (HostInterface::IoPoll, "[method]pollable.block") => {
+            let h = req_u32(args, 0)?;
             let _ = poll_handles(rt, &[h])?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        ("wasi:io/poll", "poll") => {
+        (HostInterface::IoPoll, "poll") => {
             let m = mem_id.ok_or_else(|| "missing memory for poll".to_owned())?;
-            let list_ptr = a32(0);
-            let list_len = a32(1) as usize;
-            let retptr = a32(2);
+            let list_ptr = req_u32(args, 0)?;
+            let list_len = req_u32(args, 1)? as usize;
+            let retptr = req_u32(args, 2)?;
             if list_len == 0 || list_len > MAX_POLL_HANDLES {
                 return Err("invalid pollable list length".to_owned());
             }
@@ -384,10 +382,10 @@ pub fn dispatch_wasi_core(
         }
 
         // -- wasi:io/streams --
-        ("wasi:io/streams", _) => dispatch_io_streams(rt, name, mem_id, realloc, args),
+        (HostInterface::IoStreams, _) => dispatch_io_streams(rt, name, mem_id, realloc, args),
 
         _ => Err(format!(
-            "unsupported WASI Component interface `{iface}::{name}`"
+            "unsupported WASI Component interface `{iface:?}::{name}`"
         )),
     }
 }
@@ -672,15 +670,12 @@ fn dispatch_io_streams(
     realloc: Option<u32>,
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
-    let a32 = |i: usize| args.get(i).map_or(0u32, |v| v.as_i32() as u32);
-    let a64 = |i: usize| args.get(i).map_or(0u64, |v| v.as_i64() as u64);
-
     match name {
         "[method]input-stream.read" | "[method]input-stream.blocking-read" => {
             let m = mem_id.ok_or_else(|| "missing memory for input-stream.read".to_owned())?;
-            let h = a32(0);
-            let max_len = a64(1).min(MAX_IO_CHUNK_BYTES as u64) as usize;
-            let retptr = a32(2);
+            let h = req_u32(args, 0)?;
+            let max_len = req_u64(args, 1)?.min(MAX_IO_CHUNK_BYTES as u64) as usize;
+            let retptr = req_u32(args, 2)?;
             let blocking = name == "[method]input-stream.blocking-read";
             match stream_read_chunk(rt, h, max_len, blocking)? {
                 StreamReadResult::Data(bytes) => {
@@ -721,9 +716,9 @@ fn dispatch_io_streams(
             }
         }
         "[method]input-stream.skip" | "[method]input-stream.blocking-skip" => {
-            let h = a32(0);
-            let max_len = a64(1).min(MAX_IO_CHUNK_BYTES as u64) as usize;
-            let retptr = a32(2);
+            let h = req_u32(args, 0)?;
+            let max_len = req_u64(args, 1)?.min(MAX_IO_CHUNK_BYTES as u64) as usize;
+            let retptr = req_u32(args, 2)?;
             let blocking = name == "[method]input-stream.blocking-skip";
             let mut ret = [0u8; 16];
             match stream_read_chunk(rt, h, max_len, blocking)? {
@@ -745,7 +740,7 @@ fn dispatch_io_streams(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]input-stream.subscribe" => {
-            let h = a32(0);
+            let h = req_u32(args, 0)?;
             let kind = match rt.resources.get(h) {
                 Some(HostResource::InputStream { closed: true, .. })
                 | Some(HostResource::InputStream {
@@ -774,8 +769,8 @@ fn dispatch_io_streams(
             Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
         }
         "[method]output-stream.check-write" => {
-            let h = a32(0);
-            let retptr = a32(1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let closed = match rt.resources.get(h) {
                 Some(HostResource::OutputStream { closed, .. }) => *closed,
                 _ => return Err(format!("invalid output-stream handle {h}")),
@@ -793,10 +788,10 @@ fn dispatch_io_streams(
         }
         "[method]output-stream.write" | "[method]output-stream.blocking-write-and-flush" => {
             let m = mem_id.ok_or_else(|| "missing memory for output-stream.write".to_owned())?;
-            let h = a32(0);
-            let ptr = a32(1);
-            let len = a32(2) as usize;
-            let retptr = a32(3);
+            let h = req_u32(args, 0)?;
+            let ptr = req_u32(args, 1)?;
+            let len = req_u32(args, 2)? as usize;
+            let retptr = req_u32(args, 3)?;
             let mut buf = vec![0u8; len.min(MAX_IO_CHUNK_BYTES)];
             let mut offset = 0usize;
             let mut ret = [0u8; 12];
@@ -843,9 +838,9 @@ fn dispatch_io_streams(
         }
         "[method]output-stream.write-zeroes"
         | "[method]output-stream.blocking-write-zeroes-and-flush" => {
-            let h = a32(0);
-            let mut rem = a64(1);
-            let retptr = a32(2);
+            let h = req_u32(args, 0)?;
+            let mut rem = req_u64(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             let zeros = vec![0u8; 4096];
             let mut ret = [0u8; 12];
             if rem == 0 {
@@ -883,10 +878,10 @@ fn dispatch_io_streams(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]output-stream.splice" | "[method]output-stream.blocking-splice" => {
-            let out_h = a32(0);
-            let in_h = a32(1);
-            let max_len = a64(2).min(MAX_IO_CHUNK_BYTES as u64) as usize;
-            let retptr = a32(3);
+            let out_h = req_u32(args, 0)?;
+            let in_h = req_u32(args, 1)?;
+            let max_len = req_u64(args, 2)?.min(MAX_IO_CHUNK_BYTES as u64) as usize;
+            let retptr = req_u32(args, 3)?;
             let blocking = name == "[method]output-stream.blocking-splice";
             let mut ret = [0u8; 16];
             match stream_read_chunk(rt, in_h, max_len, blocking)? {
@@ -919,8 +914,8 @@ fn dispatch_io_streams(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]output-stream.flush" | "[method]output-stream.blocking-flush" => {
-            let h = a32(0);
-            let retptr = a32(1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let closed = match rt.resources.get(h) {
                 Some(HostResource::OutputStream { closed, .. }) => *closed,
                 _ => return Err(format!("invalid output-stream handle {h}")),
@@ -934,7 +929,7 @@ fn dispatch_io_streams(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]output-stream.subscribe" => {
-            let h = a32(0);
+            let h = req_u32(args, 0)?;
             let kind = match rt.resources.get(h) {
                 Some(HostResource::OutputStream { closed: true, .. })
                 | Some(HostResource::OutputStream {

@@ -13,6 +13,7 @@ use crate::host::{
     OP_NET_RECV, OP_NET_SEND, OP_NET_SOCKET, OP_NET_SOCKOPT, OP_TIMEOUT, RING_EIO, RING_EPERM,
     clock_read_u64, guest_mem_read, ipc_call, ring_enter, ring_submit_one,
 };
+use crate::host_abi::{HostInterface, req_u32, req_u64};
 use crate::plan::StringEncoding;
 use crate::resources::{
     CompletedServerResponse, HostResource, HttpMethod, HttpScheme, InputStreamKind,
@@ -92,7 +93,7 @@ fn validate_header_pair(name: &str, val: &[u8]) -> Result<(), u8> {
 
 pub fn dispatch_wasi_http(
     rt: &mut ComponentRuntime,
-    iface: &str,
+    iface: HostInterface,
     name: &str,
     mem_id: Option<u32>,
     realloc: Option<u32>,
@@ -100,9 +101,13 @@ pub fn dispatch_wasi_http(
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
     match (iface, name) {
-        ("wasi:http/outgoing-handler", "handle") => handle_outgoing_request(rt, mem_id, args),
-        ("wasi:http/types", _) => dispatch_http_types(rt, name, mem_id, realloc, encoding, args),
-        _ => Err(format!("unsupported WASI HTTP interface `{iface}::{name}`")),
+        (HostInterface::HttpOutgoingHandler, "handle") => handle_outgoing_request(rt, mem_id, args),
+        (HostInterface::HttpTypes, _) => {
+            dispatch_http_types(rt, name, mem_id, realloc, encoding, args)
+        }
+        _ => Err(format!(
+            "unsupported WASI HTTP interface `{iface:?}::{name}`"
+        )),
     }
 }
 
@@ -116,7 +121,7 @@ fn dispatch_http_types(
 ) -> Result<DispatchStep, String> {
     match name {
         "http-error-code" => {
-            let retptr = arg_u32(args, 1);
+            let retptr = req_u32(args, 1)?;
             // Option<error-code> (40 bytes: [0, ...] = None)
             write_retptr(mem_id, retptr, &[0u8; 40])?;
             Ok(DispatchStep::Done(Vec::new()))
@@ -132,9 +137,9 @@ fn dispatch_http_types(
         }
         "[static]fields.from-list" => {
             let m = mem_id.ok_or_else(|| "missing memory for fields.from-list".to_owned())?;
-            let list_ptr = arg_u32(args, 0);
-            let list_len = arg_u32(args, 1) as usize;
-            let retptr = arg_u32(args, 2);
+            let list_ptr = req_u32(args, 0)?;
+            let list_len = req_u32(args, 1)? as usize;
+            let retptr = req_u32(args, 2)?;
             if list_len > MAX_HTTP_HEADERS {
                 return write_res_err_u32(mem_id, retptr, HEADER_ERR_INVALID_SYNTAX);
             }
@@ -172,10 +177,10 @@ fn dispatch_http_types(
         }
         "[method]fields.get" => {
             let m = mem_id.ok_or_else(|| "missing memory for fields.get".to_owned())?;
-            let h = arg_u32(args, 0);
-            let kp = arg_u32(args, 1);
-            let kl = arg_u32(args, 2);
-            let retptr = arg_u32(args, 3);
+            let h = req_u32(args, 0)?;
+            let kp = req_u32(args, 1)?;
+            let kl = req_u32(args, 2)?;
+            let retptr = req_u32(args, 3)?;
             let key = read_cabi_string(m, encoding, kp, kl)?;
             let Some(HostResource::HttpFields { entries, .. }) = rt.resources.get(h) else {
                 return Err(format!("invalid fields handle {h}"));
@@ -200,8 +205,8 @@ fn dispatch_http_types(
         }
         "[method]fields.has" => {
             let m = mem_id.ok_or_else(|| "missing memory for fields.has".to_owned())?;
-            let h = arg_u32(args, 0);
-            let key = read_cabi_string(m, encoding, arg_u32(args, 1), arg_u32(args, 2))?;
+            let h = req_u32(args, 0)?;
+            let key = read_cabi_string(m, encoding, req_u32(args, 1)?, req_u32(args, 2)?)?;
             let Some(HostResource::HttpFields { entries, .. }) = rt.resources.get(h) else {
                 return Err(format!("invalid fields handle {h}"));
             };
@@ -210,11 +215,11 @@ fn dispatch_http_types(
         }
         "[method]fields.set" => {
             let m = mem_id.ok_or_else(|| "missing memory for fields.set".to_owned())?;
-            let h = arg_u32(args, 0);
-            let key = read_cabi_string(m, encoding, arg_u32(args, 1), arg_u32(args, 2))?;
-            let list_ptr = arg_u32(args, 3);
-            let list_len = arg_u32(args, 4) as usize;
-            let retptr = arg_u32(args, 5);
+            let h = req_u32(args, 0)?;
+            let key = read_cabi_string(m, encoding, req_u32(args, 1)?, req_u32(args, 2)?)?;
+            let list_ptr = req_u32(args, 3)?;
+            let list_len = req_u32(args, 4)? as usize;
+            let retptr = req_u32(args, 5)?;
             if let Err(e) = validate_header_name_mutable(&key) {
                 return write_res_unit(mem_id, retptr, Err(e));
             }
@@ -267,9 +272,9 @@ fn dispatch_http_types(
         }
         "[method]fields.delete" => {
             let m = mem_id.ok_or_else(|| "missing memory for fields.delete".to_owned())?;
-            let h = arg_u32(args, 0);
-            let key = read_cabi_string(m, encoding, arg_u32(args, 1), arg_u32(args, 2))?;
-            let retptr = arg_u32(args, 3);
+            let h = req_u32(args, 0)?;
+            let key = read_cabi_string(m, encoding, req_u32(args, 1)?, req_u32(args, 2)?)?;
+            let retptr = req_u32(args, 3)?;
             if let Err(e) = validate_header_name_mutable(&key) {
                 return write_res_unit(mem_id, retptr, Err(e));
             }
@@ -285,11 +290,11 @@ fn dispatch_http_types(
         }
         "[method]fields.append" => {
             let m = mem_id.ok_or_else(|| "missing memory for fields.append".to_owned())?;
-            let h = arg_u32(args, 0);
-            let key = read_cabi_string(m, encoding, arg_u32(args, 1), arg_u32(args, 2))?;
-            let vp = arg_u32(args, 3);
-            let vl = arg_u32(args, 4) as usize;
-            let retptr = arg_u32(args, 5);
+            let h = req_u32(args, 0)?;
+            let key = read_cabi_string(m, encoding, req_u32(args, 1)?, req_u32(args, 2)?)?;
+            let vp = req_u32(args, 3)?;
+            let vl = req_u32(args, 4)? as usize;
+            let retptr = req_u32(args, 5)?;
             if vl > 16_384 {
                 return write_res_unit(mem_id, retptr, Err(HEADER_ERR_INVALID_SYNTAX));
             }
@@ -315,8 +320,8 @@ fn dispatch_http_types(
         }
         "[method]fields.entries" => {
             let m = mem_id.ok_or_else(|| "missing memory for fields.entries".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpFields { entries, .. }) = rt.resources.get(h) else {
                 return Err(format!("invalid fields handle {h}"));
             };
@@ -343,7 +348,7 @@ fn dispatch_http_types(
             ))
         }
         "[method]fields.clone" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpFields { entries, .. }) => entries.clone(),
                 _ => return Err(format!("invalid fields handle {h}")),
@@ -354,7 +359,7 @@ fn dispatch_http_types(
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(new_h as i32)]))
         }
-        "[resource-drop]fields" => drop_res(rt, arg_u32(args, 0), |r| {
+        "[resource-drop]fields" => drop_res(rt, req_u32(args, 0)?, |r| {
             matches!(r, HostResource::HttpFields { .. })
         }),
 
@@ -368,8 +373,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
         "[method]request-options.connect-timeout" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpRequestOptions {
                 connect_timeout, ..
             }) = rt.resources.get(h)
@@ -379,9 +384,9 @@ fn dispatch_http_types(
             write_opt_u64(mem_id, retptr, *connect_timeout)
         }
         "[method]request-options.set-connect-timeout" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) != 0 {
-                Some(arg_u64(args, 2))
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? != 0 {
+                Some(req_u64(args, 2)?)
             } else {
                 None
             };
@@ -395,8 +400,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(0)]))
         }
         "[method]request-options.first-byte-timeout" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpRequestOptions {
                 first_byte_timeout, ..
             }) = rt.resources.get(h)
@@ -406,9 +411,9 @@ fn dispatch_http_types(
             write_opt_u64(mem_id, retptr, *first_byte_timeout)
         }
         "[method]request-options.set-first-byte-timeout" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) != 0 {
-                Some(arg_u64(args, 2))
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? != 0 {
+                Some(req_u64(args, 2)?)
             } else {
                 None
             };
@@ -422,8 +427,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(0)]))
         }
         "[method]request-options.between-bytes-timeout" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpRequestOptions {
                 between_bytes_timeout,
                 ..
@@ -434,9 +439,9 @@ fn dispatch_http_types(
             write_opt_u64(mem_id, retptr, *between_bytes_timeout)
         }
         "[method]request-options.set-between-bytes-timeout" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) != 0 {
-                Some(arg_u64(args, 2))
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? != 0 {
+                Some(req_u64(args, 2)?)
             } else {
                 None
             };
@@ -450,13 +455,13 @@ fn dispatch_http_types(
             *between_bytes_timeout = val;
             Ok(DispatchStep::Done(vec![CoreVal::I32(0)]))
         }
-        "[resource-drop]request-options" => drop_res(rt, arg_u32(args, 0), |r| {
+        "[resource-drop]request-options" => drop_res(rt, req_u32(args, 0)?, |r| {
             matches!(r, HostResource::HttpRequestOptions { .. })
         }),
 
         // -- outgoing-request --
         "[constructor]outgoing-request" => {
-            let hdr_h = arg_u32(args, 0);
+            let hdr_h = req_u32(args, 0)?;
             let dropped = rt
                 .resources
                 .drop_matching(hdr_h, |r| matches!(r, HostResource::HttpFields { .. }))?;
@@ -482,8 +487,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
         "[method]outgoing-request.body" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let buf_id = match rt.resources.get_mut(h) {
                 Some(HostResource::HttpOutgoingRequest {
                     body_buf_id,
@@ -506,15 +511,15 @@ fn dispatch_http_types(
         }
         "[method]outgoing-request.method" => {
             let m = mem_id.ok_or_else(|| "missing memory for method".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpOutgoingRequest { method, .. }) = rt.resources.get(h) else {
                 return Err(format!("invalid outgoing-request handle {h}"));
             };
             write_method_step(m, realloc, retptr, encoding, method)
         }
         "[method]outgoing-request.set-method" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let method = match decode_method_args(mem_id, encoding, args, 1) {
                 Ok(m) => m,
                 Err(_) => return Ok(DispatchStep::Done(vec![CoreVal::I32(1)])),
@@ -529,8 +534,8 @@ fn dispatch_http_types(
         }
         "[method]outgoing-request.path-with-query" => {
             let m = mem_id.ok_or_else(|| "missing memory for path-with-query".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpOutgoingRequest {
                 path_with_query, ..
             }) = rt.resources.get(h)
@@ -551,10 +556,10 @@ fn dispatch_http_types(
             ))
         }
         "[method]outgoing-request.set-path-with-query" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) != 0 {
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? != 0 {
                 let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
-                let s = read_cabi_string(m, encoding, arg_u32(args, 2), arg_u32(args, 3))?;
+                let s = read_cabi_string(m, encoding, req_u32(args, 2)?, req_u32(args, 3)?)?;
                 if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
                     return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
                 }
@@ -573,16 +578,16 @@ fn dispatch_http_types(
         }
         "[method]outgoing-request.scheme" => {
             let m = mem_id.ok_or_else(|| "missing memory for scheme".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpOutgoingRequest { scheme, .. }) = rt.resources.get(h) else {
                 return Err(format!("invalid outgoing-request handle {h}"));
             };
             write_opt_scheme_step(m, realloc, retptr, encoding, scheme.as_ref())
         }
         "[method]outgoing-request.set-scheme" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) != 0 {
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? != 0 {
                 match decode_scheme_args(mem_id, encoding, args, 2) {
                     Ok(s) => Some(s),
                     Err(_) => return Ok(DispatchStep::Done(vec![CoreVal::I32(1)])),
@@ -599,8 +604,8 @@ fn dispatch_http_types(
         }
         "[method]outgoing-request.authority" => {
             let m = mem_id.ok_or_else(|| "missing memory for authority".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpOutgoingRequest { authority, .. }) = rt.resources.get(h)
             else {
                 return Err(format!("invalid outgoing-request handle {h}"));
@@ -619,10 +624,10 @@ fn dispatch_http_types(
             ))
         }
         "[method]outgoing-request.set-authority" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) != 0 {
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? != 0 {
                 let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
-                let s = read_cabi_string(m, encoding, arg_u32(args, 2), arg_u32(args, 3))?;
+                let s = read_cabi_string(m, encoding, req_u32(args, 2)?, req_u32(args, 3)?)?;
                 if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
                     return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
                 }
@@ -638,7 +643,7 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(0)]))
         }
         "[method]outgoing-request.headers" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpOutgoingRequest { headers, .. }) => headers.clone(),
                 _ => return Err(format!("invalid outgoing-request handle {h}")),
@@ -650,9 +655,12 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
         "[resource-drop]outgoing-request" => {
-            if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
-                matches!(r, HostResource::HttpOutgoingRequest { .. })
-            })? {
+            if let Some(dropped) = rt
+                .resources
+                .drop_resource_matching(req_u32(args, 0)?, |r| {
+                    matches!(r, HostResource::HttpOutgoingRequest { .. })
+                })?
+            {
                 reclaim_dropped_http_resource(
                     &mut rt.stream_buffers,
                     &mut rt.stream_trailers,
@@ -664,8 +672,8 @@ fn dispatch_http_types(
 
         // -- outgoing-body --
         "[method]outgoing-body.write" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let buf_id = match rt.resources.get_mut(h) {
                 Some(HostResource::HttpOutgoingBody {
                     buf_id,
@@ -686,10 +694,10 @@ fn dispatch_http_types(
             write_res_ok_u32(mem_id, retptr, sh)
         }
         "[static]outgoing-body.finish" => {
-            let h = arg_u32(args, 0);
-            let has_trailers = arg_u32(args, 1) != 0;
-            let trailers_h = arg_u32(args, 2);
-            let retptr = arg_u32(args, 3);
+            let h = req_u32(args, 0)?;
+            let has_trailers = req_u32(args, 1)? != 0;
+            let trailers_h = req_u32(args, 2)?;
+            let retptr = req_u32(args, 3)?;
             let body_res = rt
                 .resources
                 .drop_matching(h, |r| matches!(r, HostResource::HttpOutgoingBody { .. }))?;
@@ -717,13 +725,13 @@ fn dispatch_http_types(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[resource-drop]outgoing-body" => drop_res(rt, arg_u32(args, 0), |r| {
+        "[resource-drop]outgoing-body" => drop_res(rt, req_u32(args, 0)?, |r| {
             matches!(r, HostResource::HttpOutgoingBody { .. })
         }),
 
         // -- incoming-response --
         "[method]incoming-response.status" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let Some(HostResource::HttpIncomingResponse { status, .. }) = rt.resources.get(h)
             else {
                 return Err(format!("invalid incoming-response handle {h}"));
@@ -731,7 +739,7 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(*status))]))
         }
         "[method]incoming-response.headers" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpIncomingResponse { headers, .. }) => headers.clone(),
                 _ => return Err(format!("invalid incoming-response handle {h}")),
@@ -743,8 +751,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
         "[method]incoming-response.consume" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (body, trailers) = match rt.resources.get_mut(h) {
                 Some(HostResource::HttpIncomingResponse { body, trailers, .. }) => {
                     let Some(data) = body.take() else {
@@ -760,14 +768,14 @@ fn dispatch_http_types(
             })?;
             write_res_ok_u32(mem_id, retptr, bh)
         }
-        "[resource-drop]incoming-response" => drop_res(rt, arg_u32(args, 0), |r| {
+        "[resource-drop]incoming-response" => drop_res(rt, req_u32(args, 0)?, |r| {
             matches!(r, HostResource::HttpIncomingResponse { .. })
         }),
 
         // -- incoming-body & future-trailers --
         "[method]incoming-body.stream" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let data = match rt.resources.get_mut(h) {
                 Some(HostResource::HttpIncomingBody { data, .. }) => match data.take() {
                     Some(d) => d,
@@ -782,7 +790,7 @@ fn dispatch_http_types(
             write_res_ok_u32(mem_id, retptr, sh)
         }
         "[static]incoming-body.finish" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let dropped = rt
                 .resources
                 .drop_matching(h, |r| matches!(r, HostResource::HttpIncomingBody { .. }))?;
@@ -795,11 +803,11 @@ fn dispatch_http_types(
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
-        "[resource-drop]incoming-body" => drop_res(rt, arg_u32(args, 0), |r| {
+        "[resource-drop]incoming-body" => drop_res(rt, req_u32(args, 0)?, |r| {
             matches!(r, HostResource::HttpIncomingBody { .. })
         }),
         "[method]future-trailers.subscribe" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             if !matches!(
                 rt.resources.get(h),
                 Some(HostResource::HttpFutureTrailers { .. })
@@ -812,8 +820,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
         }
         "[method]future-trailers.get" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let mut ret = [0u8; 56];
             let res = match rt.resources.get_mut(h) {
                 Some(HostResource::HttpFutureTrailers { trailers, taken }) => {
@@ -850,13 +858,13 @@ fn dispatch_http_types(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[resource-drop]future-trailers" => drop_res(rt, arg_u32(args, 0), |r| {
+        "[resource-drop]future-trailers" => drop_res(rt, req_u32(args, 0)?, |r| {
             matches!(r, HostResource::HttpFutureTrailers { .. })
         }),
 
         // -- future-incoming-response --
         "[method]future-incoming-response.subscribe" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             if !matches!(
                 rt.resources.get(h),
                 Some(HostResource::HttpFutureIncomingResponse { .. })
@@ -869,8 +877,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
         }
         "[method]future-incoming-response.get" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let pending_req = match rt.resources.get_mut(h) {
                 Some(HostResource::HttpFutureIncomingResponse { pending, .. }) => pending.take(),
                 _ => return Err(format!("invalid future-incoming-response handle {h}")),
@@ -933,9 +941,12 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]future-incoming-response" => {
-            if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
-                matches!(r, HostResource::HttpFutureIncomingResponse { .. })
-            })? {
+            if let Some(dropped) = rt
+                .resources
+                .drop_resource_matching(req_u32(args, 0)?, |r| {
+                    matches!(r, HostResource::HttpFutureIncomingResponse { .. })
+                })?
+            {
                 reclaim_dropped_http_resource(
                     &mut rt.stream_buffers,
                     &mut rt.stream_trailers,
@@ -948,8 +959,8 @@ fn dispatch_http_types(
         // -- incoming-request (server) --
         "[method]incoming-request.method" => {
             let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpIncomingRequest { method, .. }) = rt.resources.get(h) else {
                 return Err(format!("invalid incoming-request handle {h}"));
             };
@@ -957,8 +968,8 @@ fn dispatch_http_types(
         }
         "[method]incoming-request.path-with-query" => {
             let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpIncomingRequest {
                 path_with_query, ..
             }) = rt.resources.get(h)
@@ -980,8 +991,8 @@ fn dispatch_http_types(
         }
         "[method]incoming-request.scheme" => {
             let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpIncomingRequest { scheme, .. }) = rt.resources.get(h) else {
                 return Err(format!("invalid incoming-request handle {h}"));
             };
@@ -989,8 +1000,8 @@ fn dispatch_http_types(
         }
         "[method]incoming-request.authority" => {
             let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let Some(HostResource::HttpIncomingRequest { authority, .. }) = rt.resources.get(h)
             else {
                 return Err(format!("invalid incoming-request handle {h}"));
@@ -1009,7 +1020,7 @@ fn dispatch_http_types(
             ))
         }
         "[method]incoming-request.headers" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpIncomingRequest { headers, .. }) => headers.clone(),
                 _ => return Err(format!("invalid incoming-request handle {h}")),
@@ -1021,8 +1032,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
         "[method]incoming-request.consume" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (body, trailers) = match rt.resources.get_mut(h) {
                 Some(HostResource::HttpIncomingRequest { body, trailers, .. }) => {
                     let Some(data) = body.take() else {
@@ -1038,13 +1049,13 @@ fn dispatch_http_types(
             })?;
             write_res_ok_u32(mem_id, retptr, bh)
         }
-        "[resource-drop]incoming-request" => drop_res(rt, arg_u32(args, 0), |r| {
+        "[resource-drop]incoming-request" => drop_res(rt, req_u32(args, 0)?, |r| {
             matches!(r, HostResource::HttpIncomingRequest { .. })
         }),
 
         // -- outgoing-response & response-outparam (server) --
         "[constructor]outgoing-response" => {
-            let hdr_h = arg_u32(args, 0);
+            let hdr_h = req_u32(args, 0)?;
             let dropped = rt
                 .resources
                 .drop_matching(hdr_h, |r| matches!(r, HostResource::HttpFields { .. }))?;
@@ -1067,7 +1078,7 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
         "[method]outgoing-response.status-code" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let Some(HostResource::HttpOutgoingResponse { status, .. }) = rt.resources.get(h)
             else {
                 return Err(format!("invalid outgoing-response handle {h}"));
@@ -1075,8 +1086,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(*status))]))
         }
         "[method]outgoing-response.set-status-code" => {
-            let h = arg_u32(args, 0);
-            let code = arg_u32(args, 1) as u16;
+            let h = req_u32(args, 0)?;
+            let code = req_u32(args, 1)? as u16;
             if !(100..=599).contains(&code) {
                 return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
             }
@@ -1088,7 +1099,7 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(0)]))
         }
         "[method]outgoing-response.headers" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpOutgoingResponse { headers, .. }) => headers.clone(),
                 _ => return Err(format!("invalid outgoing-response handle {h}")),
@@ -1100,8 +1111,8 @@ fn dispatch_http_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
         "[method]outgoing-response.body" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let buf_id = match rt.resources.get_mut(h) {
                 Some(HostResource::HttpOutgoingResponse {
                     body_buf_id,
@@ -1123,9 +1134,12 @@ fn dispatch_http_types(
             write_res_ok_u32(mem_id, retptr, bh)
         }
         "[resource-drop]outgoing-response" => {
-            if let Some(dropped) = rt.resources.drop_resource_matching(arg_u32(args, 0), |r| {
-                matches!(r, HostResource::HttpOutgoingResponse { .. })
-            })? {
+            if let Some(dropped) = rt
+                .resources
+                .drop_resource_matching(req_u32(args, 0)?, |r| {
+                    matches!(r, HostResource::HttpOutgoingResponse { .. })
+                })?
+            {
                 reclaim_dropped_http_resource(
                     &mut rt.stream_buffers,
                     &mut rt.stream_trailers,
@@ -1136,9 +1150,9 @@ fn dispatch_http_types(
         }
         "[static]response-outparam.set" => {
             // `param: own<response-outparam>`, `response: result<own<outgoing-response>, error-code>`
-            let param_h = arg_u32(args, 0);
-            let disc = arg_u32(args, 1);
-            let payload_u32 = arg_u32(args, 2);
+            let param_h = req_u32(args, 0)?;
+            let disc = req_u32(args, 1)?;
+            let payload_u32 = req_u32(args, 2)?;
             let dropped = rt.resources.drop_matching(param_h, |r| {
                 matches!(r, HostResource::HttpResponseOutparam { .. })
             })?;
@@ -1172,7 +1186,7 @@ fn dispatch_http_types(
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[resource-drop]response-outparam" => drop_res(rt, arg_u32(args, 0), |r| {
+        "[resource-drop]response-outparam" => drop_res(rt, req_u32(args, 0)?, |r| {
             matches!(r, HostResource::HttpResponseOutparam { .. })
         }),
         _ => Err(format!(
@@ -1186,10 +1200,10 @@ fn handle_outgoing_request(
     mem_id: Option<u32>,
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
-    let req_h = arg_u32(args, 0);
-    let has_opts = arg_u32(args, 1) != 0;
-    let opts_h = arg_u32(args, 2);
-    let retptr = arg_u32(args, 3);
+    let req_h = req_u32(args, 0)?;
+    let has_opts = req_u32(args, 1)? != 0;
+    let opts_h = req_u32(args, 2)?;
+    let retptr = req_u32(args, 3)?;
 
     let req_res = rt.resources.drop_matching(req_h, |r| {
         matches!(r, HostResource::HttpOutgoingRequest { .. })
@@ -2340,14 +2354,6 @@ pub fn parse_ip_literal_wire(host: &str, port: u16) -> Option<Vec<u8>> {
     None
 }
 
-fn arg_u32(args: &[CoreVal], idx: usize) -> u32 {
-    args.get(idx).map_or(0u32, |v| v.as_i32() as u32)
-}
-
-fn arg_u64(args: &[CoreVal], idx: usize) -> u64 {
-    args.get(idx).map_or(0u64, |v| v.as_i64() as u64)
-}
-
 /// Reclaims any `stream_buffers` and `stream_trailers` entries owned by a dropped HTTP resource.
 pub fn reclaim_dropped_http_resource(
     stream_buffers: &mut std::collections::BTreeMap<u32, Vec<u8>>,
@@ -2434,7 +2440,7 @@ pub(crate) fn decode_method_args(
     args: &[CoreVal],
     base: usize,
 ) -> Result<HttpMethod, ()> {
-    match arg_u32(args, base) {
+    match req_u32(args, base).map_err(|_| ())? {
         0 => Ok(HttpMethod::Get),
         1 => Ok(HttpMethod::Head),
         2 => Ok(HttpMethod::Post),
@@ -2449,8 +2455,8 @@ pub(crate) fn decode_method_args(
             let s = read_cabi_string(
                 m,
                 encoding,
-                arg_u32(args, base + 1),
-                arg_u32(args, base + 2),
+                req_u32(args, base + 1).map_err(|_| ())?,
+                req_u32(args, base + 2).map_err(|_| ())?,
             )
             .map_err(|_| ())?;
             if !is_valid_header_name(&s) {
@@ -2468,7 +2474,7 @@ pub(crate) fn decode_scheme_args(
     args: &[CoreVal],
     base: usize,
 ) -> Result<HttpScheme, ()> {
-    match arg_u32(args, base) {
+    match req_u32(args, base).map_err(|_| ())? {
         0 => Ok(HttpScheme::Http),
         1 => Ok(HttpScheme::Https),
         2 => {
@@ -2476,8 +2482,8 @@ pub(crate) fn decode_scheme_args(
             let s = read_cabi_string(
                 m,
                 encoding,
-                arg_u32(args, base + 1),
-                arg_u32(args, base + 2),
+                req_u32(args, base + 1).map_err(|_| ())?,
+                req_u32(args, base + 2).map_err(|_| ())?,
             )
             .map_err(|_| ())?;
             if s.is_empty() {

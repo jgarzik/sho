@@ -403,103 +403,133 @@ impl WasiPreview1Ctx {
     /// Returns `Some(errno)` for normal calls, or `None` when `proc_exit`
     /// requests immediate clean termination of the guest module.
     pub fn dispatch(&mut self, func: Preview1Fn, args: &[CoreVal]) -> Option<u16> {
-        let a32 = |i: usize| args.get(i).map_or(0u32, |v| v.as_i32() as u32);
-        let a64 = |i: usize| args.get(i).map_or(0u64, |v| v.as_i64() as u64);
+        let a32 = |i: usize| -> Result<u32, u16> {
+            args.get(i).map(|v| v.as_i32() as u32).ok_or(ERRNO_INVAL)
+        };
+        let a64 = |i: usize| -> Result<u64, u16> {
+            args.get(i).map(|v| v.as_i64() as u64).ok_or(ERRNO_INVAL)
+        };
 
         if func == Preview1Fn::ProcExit {
-            self.exit_code = Some(a32(0) as i32);
+            self.exit_code = Some(a32(0).unwrap_or(1) as i32);
             return None;
         }
 
-        let res: Result<(), u16> = match func {
-            Preview1Fn::ArgsSizesGet => self.op_args_sizes_get(a32(0), a32(1)),
-            Preview1Fn::ArgsGet => self.op_args_get(a32(0), a32(1)),
-            Preview1Fn::EnvironSizesGet => self.op_environ_sizes_get(a32(0), a32(1)),
-            Preview1Fn::EnvironGet => self.op_environ_get(a32(0), a32(1)),
-            Preview1Fn::ClockResGet => self.op_clock_res_get(a32(0), a32(1)),
-            Preview1Fn::ClockTimeGet => self.op_clock_time_get(a32(0), a64(1), a32(2)),
-            Preview1Fn::FdAdvise => self.op_fd_advise(a32(0), a64(1), a64(2), a32(3)),
-            Preview1Fn::FdAllocate => self.op_fd_allocate(a32(0), a64(1), a64(2)),
-            Preview1Fn::FdClose => self.op_fd_close(a32(0)),
-            Preview1Fn::FdDatasync => self.op_fd_sync(a32(0), true),
-            Preview1Fn::FdSync => self.op_fd_sync(a32(0), false),
-            Preview1Fn::FdFdstatGet => self.op_fd_fdstat_get(a32(0), a32(1)),
-            Preview1Fn::FdFdstatSetFlags => self.op_fd_fdstat_set_flags(a32(0), a32(1) as u16),
-            Preview1Fn::FdFdstatSetRights => self.op_fd_fdstat_set_rights(a32(0), a64(1), a64(2)),
-            Preview1Fn::FdFilestatGet => self.op_fd_filestat_get(a32(0), a32(1)),
-            Preview1Fn::FdFilestatSetSize => self.op_fd_filestat_set_size(a32(0), a64(1)),
-            Preview1Fn::FdFilestatSetTimes => {
-                self.op_fd_filestat_set_times(a32(0), a64(1), a64(2), a32(3) as u16)
+        let res: Result<(), u16> = (|| -> Result<(), u16> {
+            match func {
+                Preview1Fn::ArgsSizesGet => self.op_args_sizes_get(a32(0)?, a32(1)?),
+                Preview1Fn::ArgsGet => self.op_args_get(a32(0)?, a32(1)?),
+                Preview1Fn::EnvironSizesGet => self.op_environ_sizes_get(a32(0)?, a32(1)?),
+                Preview1Fn::EnvironGet => self.op_environ_get(a32(0)?, a32(1)?),
+                Preview1Fn::ClockResGet => self.op_clock_res_get(a32(0)?, a32(1)?),
+                Preview1Fn::ClockTimeGet => self.op_clock_time_get(a32(0)?, a64(1)?, a32(2)?),
+                Preview1Fn::FdAdvise => self.op_fd_advise(a32(0)?, a64(1)?, a64(2)?, a32(3)?),
+                Preview1Fn::FdAllocate => self.op_fd_allocate(a32(0)?, a64(1)?, a64(2)?),
+                Preview1Fn::FdClose => self.op_fd_close(a32(0)?),
+                Preview1Fn::FdDatasync => self.op_fd_sync(a32(0)?, true),
+                Preview1Fn::FdSync => self.op_fd_sync(a32(0)?, false),
+                Preview1Fn::FdFdstatGet => self.op_fd_fdstat_get(a32(0)?, a32(1)?),
+                Preview1Fn::FdFdstatSetFlags => {
+                    self.op_fd_fdstat_set_flags(a32(0)?, a32(1)? as u16)
+                }
+                Preview1Fn::FdFdstatSetRights => {
+                    self.op_fd_fdstat_set_rights(a32(0)?, a64(1)?, a64(2)?)
+                }
+                Preview1Fn::FdFilestatGet => self.op_fd_filestat_get(a32(0)?, a32(1)?),
+                Preview1Fn::FdFilestatSetSize => self.op_fd_filestat_set_size(a32(0)?, a64(1)?),
+                Preview1Fn::FdFilestatSetTimes => {
+                    self.op_fd_filestat_set_times(a32(0)?, a64(1)?, a64(2)?, a32(3)? as u16)
+                }
+                Preview1Fn::FdPread => {
+                    self.op_fd_read(a32(0)?, a32(1)?, a32(2)?, Some(a64(3)?), a32(4)?)
+                }
+                Preview1Fn::FdRead => self.op_fd_read(a32(0)?, a32(1)?, a32(2)?, None, a32(3)?),
+                Preview1Fn::FdPwrite => {
+                    self.op_fd_write(a32(0)?, a32(1)?, a32(2)?, Some(a64(3)?), a32(4)?)
+                }
+                Preview1Fn::FdWrite => self.op_fd_write(a32(0)?, a32(1)?, a32(2)?, None, a32(3)?),
+                Preview1Fn::FdPrestatGet => self.op_fd_prestat_get(a32(0)?, a32(1)?),
+                Preview1Fn::FdPrestatDirName => {
+                    self.op_fd_prestat_dir_name(a32(0)?, a32(1)?, a32(2)?)
+                }
+                Preview1Fn::FdReaddir => {
+                    self.op_fd_readdir(a32(0)?, a32(1)?, a32(2)?, a64(3)?, a32(4)?)
+                }
+                Preview1Fn::FdRenumber => self.op_fd_renumber(a32(0)?, a32(1)?),
+                Preview1Fn::FdSeek => {
+                    self.op_fd_seek(a32(0)?, a64(1)? as i64, a32(2)? as u8, a32(3)?)
+                }
+                Preview1Fn::FdTell => self.op_fd_tell(a32(0)?, a32(1)?),
+                Preview1Fn::PathCreateDirectory => {
+                    self.op_path_create_directory(a32(0)?, a32(1)?, a32(2)?)
+                }
+                Preview1Fn::PathFilestatGet => {
+                    self.op_path_filestat_get(a32(0)?, a32(1)?, a32(2)?, a32(3)?, a32(4)?)
+                }
+                Preview1Fn::PathFilestatSetTimes => self.op_path_filestat_set_times(
+                    a32(0)?,
+                    a32(1)?,
+                    a32(2)?,
+                    a32(3)?,
+                    a64(4)?,
+                    a64(5)?,
+                    a32(6)? as u16,
+                ),
+                Preview1Fn::PathLink => self.op_path_link(
+                    a32(0)?,
+                    a32(1)?,
+                    a32(2)?,
+                    a32(3)?,
+                    a32(4)?,
+                    a32(5)?,
+                    a32(6)?,
+                ),
+                Preview1Fn::PathOpen => self.op_path_open(
+                    a32(0)?,
+                    a32(1)?,
+                    a32(2)?,
+                    a32(3)?,
+                    a32(4)? as u16,
+                    a64(5)?,
+                    a64(6)?,
+                    a32(7)? as u16,
+                    a32(8)?,
+                ),
+                Preview1Fn::PathReadlink => {
+                    self.op_path_readlink(a32(0)?, a32(1)?, a32(2)?, a32(3)?, a32(4)?, a32(5)?)
+                }
+                Preview1Fn::PathRemoveDirectory => {
+                    self.op_path_unlink(a32(0)?, a32(1)?, a32(2)?, true)
+                }
+                Preview1Fn::PathUnlinkFile => self.op_path_unlink(a32(0)?, a32(1)?, a32(2)?, false),
+                Preview1Fn::PathRename => {
+                    self.op_path_rename(a32(0)?, a32(1)?, a32(2)?, a32(3)?, a32(4)?, a32(5)?)
+                }
+                Preview1Fn::PathSymlink => {
+                    self.op_path_symlink(a32(0)?, a32(1)?, a32(2)?, a32(3)?, a32(4)?)
+                }
+                Preview1Fn::PollOneoff => self.op_poll_oneoff(a32(0)?, a32(1)?, a32(2)?, a32(3)?),
+                Preview1Fn::ProcRaise => Err(ERRNO_NOSYS),
+                Preview1Fn::SchedYield => {
+                    let _ = ring_submit_one(GuestSqe {
+                        opcode: OP_TIMEOUT,
+                        arg: 0,
+                        ..GuestSqe::default()
+                    });
+                    Ok(())
+                }
+                Preview1Fn::RandomGet => self.op_random_get(a32(0)?, a32(1)?),
+                Preview1Fn::SockAccept => self.op_sock_accept(a32(0)?, a32(1)? as u16, a32(2)?),
+                Preview1Fn::SockRecv => {
+                    self.op_sock_recv(a32(0)?, a32(1)?, a32(2)?, a32(3)? as u16, a32(4)?, a32(5)?)
+                }
+                Preview1Fn::SockSend => {
+                    self.op_sock_send(a32(0)?, a32(1)?, a32(2)?, a32(3)? as u16, a32(4)?)
+                }
+                Preview1Fn::SockShutdown => self.op_sock_shutdown(a32(0)?, a32(1)? as u8),
+                Preview1Fn::ProcExit => unreachable!(),
             }
-            Preview1Fn::FdPread => self.op_fd_read(a32(0), a32(1), a32(2), Some(a64(3)), a32(4)),
-            Preview1Fn::FdRead => self.op_fd_read(a32(0), a32(1), a32(2), None, a32(3)),
-            Preview1Fn::FdPwrite => self.op_fd_write(a32(0), a32(1), a32(2), Some(a64(3)), a32(4)),
-            Preview1Fn::FdWrite => self.op_fd_write(a32(0), a32(1), a32(2), None, a32(3)),
-            Preview1Fn::FdPrestatGet => self.op_fd_prestat_get(a32(0), a32(1)),
-            Preview1Fn::FdPrestatDirName => self.op_fd_prestat_dir_name(a32(0), a32(1), a32(2)),
-            Preview1Fn::FdReaddir => self.op_fd_readdir(a32(0), a32(1), a32(2), a64(3), a32(4)),
-            Preview1Fn::FdRenumber => self.op_fd_renumber(a32(0), a32(1)),
-            Preview1Fn::FdSeek => self.op_fd_seek(a32(0), a64(1) as i64, a32(2) as u8, a32(3)),
-            Preview1Fn::FdTell => self.op_fd_tell(a32(0), a32(1)),
-            Preview1Fn::PathCreateDirectory => {
-                self.op_path_create_directory(a32(0), a32(1), a32(2))
-            }
-            Preview1Fn::PathFilestatGet => {
-                self.op_path_filestat_get(a32(0), a32(1), a32(2), a32(3), a32(4))
-            }
-            Preview1Fn::PathFilestatSetTimes => self.op_path_filestat_set_times(
-                a32(0),
-                a32(1),
-                a32(2),
-                a32(3),
-                a64(4),
-                a64(5),
-                a32(6) as u16,
-            ),
-            Preview1Fn::PathLink => {
-                self.op_path_link(a32(0), a32(1), a32(2), a32(3), a32(4), a32(5), a32(6))
-            }
-            Preview1Fn::PathOpen => self.op_path_open(
-                a32(0),
-                a32(1),
-                a32(2),
-                a32(3),
-                a32(4) as u16,
-                a64(5),
-                a64(6),
-                a32(7) as u16,
-                a32(8),
-            ),
-            Preview1Fn::PathReadlink => {
-                self.op_path_readlink(a32(0), a32(1), a32(2), a32(3), a32(4), a32(5))
-            }
-            Preview1Fn::PathRemoveDirectory => self.op_path_unlink(a32(0), a32(1), a32(2), true),
-            Preview1Fn::PathUnlinkFile => self.op_path_unlink(a32(0), a32(1), a32(2), false),
-            Preview1Fn::PathRename => {
-                self.op_path_rename(a32(0), a32(1), a32(2), a32(3), a32(4), a32(5))
-            }
-            Preview1Fn::PathSymlink => self.op_path_symlink(a32(0), a32(1), a32(2), a32(3), a32(4)),
-            Preview1Fn::PollOneoff => self.op_poll_oneoff(a32(0), a32(1), a32(2), a32(3)),
-            Preview1Fn::ProcRaise => Err(ERRNO_NOSYS),
-            Preview1Fn::SchedYield => {
-                let _ = ring_submit_one(GuestSqe {
-                    opcode: OP_TIMEOUT,
-                    arg: 0,
-                    ..GuestSqe::default()
-                });
-                Ok(())
-            }
-            Preview1Fn::RandomGet => self.op_random_get(a32(0), a32(1)),
-            Preview1Fn::SockAccept => self.op_sock_accept(a32(0), a32(1) as u16, a32(2)),
-            Preview1Fn::SockRecv => {
-                self.op_sock_recv(a32(0), a32(1), a32(2), a32(3) as u16, a32(4), a32(5))
-            }
-            Preview1Fn::SockSend => {
-                self.op_sock_send(a32(0), a32(1), a32(2), a32(3) as u16, a32(4))
-            }
-            Preview1Fn::SockShutdown => self.op_sock_shutdown(a32(0), a32(1) as u8),
-            Preview1Fn::ProcExit => unreachable!(),
-        };
+        })();
         Some(res.err().unwrap_or(ERRNO_SUCCESS))
     }
 

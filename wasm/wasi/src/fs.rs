@@ -14,6 +14,7 @@ use crate::host::{
     RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT,
     RING_EPERM, guest_mem_read, ring_submit_one,
 };
+use crate::host_abi::{HostInterface, req_u32, req_u64};
 use crate::plan::StringEncoding;
 use crate::resources::{HostResource, InputStreamKind, OutputStreamKind};
 use crate::wasi_core::write_retptr;
@@ -181,7 +182,7 @@ pub fn close_dropped_descriptor(res: &HostResource) {
 
 pub fn dispatch_wasi_filesystem(
     rt: &mut ComponentRuntime,
-    iface: &str,
+    iface: HostInterface,
     name: &str,
     mem_id: Option<u32>,
     realloc: Option<u32>,
@@ -189,9 +190,9 @@ pub fn dispatch_wasi_filesystem(
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
     match (iface, name) {
-        ("wasi:filesystem/preopens", "get-directories") => {
+        (HostInterface::FilesystemPreopens, "get-directories") => {
             let m = mem_id.ok_or_else(|| "missing memory for get-directories".to_owned())?;
-            let retptr = arg_u32(args, 0);
+            let retptr = req_u32(args, 0)?;
             let mut items = Vec::with_capacity(rt.preopens.len());
             let specs = rt.preopens.clone();
             for spec in specs {
@@ -230,11 +231,11 @@ pub fn dispatch_wasi_filesystem(
                 crate::canon::CanonVal::List(vals),
             ))
         }
-        ("wasi:filesystem/types", _) => {
+        (HostInterface::FilesystemTypes, _) => {
             dispatch_fs_types(rt, name, mem_id, realloc, encoding, args)
         }
         _ => Err(format!(
-            "unsupported WASI filesystem interface `{iface}::{name}`"
+            "unsupported WASI filesystem interface `{iface:?}::{name}`"
         )),
     }
 }
@@ -249,8 +250,8 @@ fn dispatch_fs_types(
 ) -> Result<DispatchStep, String> {
     match name {
         "filesystem-error-code" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let code = match rt.resources.get(h) {
                 Some(HostResource::IoError { fs_errno, .. }) => *fs_errno,
                 _ => return Err(format!("invalid io-error handle {h}")),
@@ -263,7 +264,7 @@ fn dispatch_fs_types(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]descriptor" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             if let Some(res) = rt
                 .resources
                 .drop_resource_matching(h, |r| matches!(r, HostResource::Descriptor { .. }))?
@@ -273,16 +274,16 @@ fn dispatch_fs_types(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]directory-entry-stream" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::DirectoryEntryStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]descriptor.read-via-stream" => {
-            let h = arg_u32(args, 0);
-            let offset = arg_u64(args, 1);
-            let retptr = arg_u32(args, 2);
+            let h = req_u32(args, 0)?;
+            let offset = req_u64(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if is_dir || (flags & DFLAG_READ) == 0 {
                 return write_res_err_u32(
@@ -308,9 +309,9 @@ fn dispatch_fs_types(
             write_res_ok_u32(mem_id, retptr, sh)
         }
         "[method]descriptor.write-via-stream" => {
-            let h = arg_u32(args, 0);
-            let offset = arg_u64(args, 1);
-            let retptr = arg_u32(args, 2);
+            let h = req_u32(args, 0)?;
+            let offset = req_u64(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if is_dir || (flags & DFLAG_WRITE) == 0 {
                 return write_res_err_u32(
@@ -337,8 +338,8 @@ fn dispatch_fs_types(
             write_res_ok_u32(mem_id, retptr, sh)
         }
         "[method]descriptor.append-via-stream" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if is_dir || (flags & DFLAG_WRITE) == 0 {
                 return write_res_err_u32(
@@ -362,14 +363,14 @@ fn dispatch_fs_types(
             write_res_ok_u32(mem_id, retptr, sh)
         }
         "[method]descriptor.advise" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 4);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 4)?;
             let _ = get_descriptor(rt, h)?;
             write_res_unit(mem_id, retptr, Ok(()))
         }
         "[method]descriptor.sync-data" | "[method]descriptor.sync" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
             let cqe = ring_submit_one(GuestSqe {
                 opcode: OP_FS_FSYNC,
@@ -389,15 +390,15 @@ fn dispatch_fs_types(
             write_res_unit(mem_id, retptr, res)
         }
         "[method]descriptor.get-flags" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (_, flags, _) = get_descriptor(rt, h)?;
             write_retptr(mem_id, retptr, &[0u8, flags])?;
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]descriptor.get-type" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
             match stat_cap_raw(cap_handle, None, false) {
                 Ok(raw) => {
@@ -409,9 +410,9 @@ fn dispatch_fs_types(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]descriptor.set-size" => {
-            let h = arg_u32(args, 0);
-            let size = arg_u64(args, 1);
-            let retptr = arg_u32(args, 2);
+            let h = req_u32(args, 0)?;
+            let size = req_u64(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             let (cap_handle, flags, _) = get_descriptor(rt, h)?;
             if (flags & DFLAG_WRITE) == 0 {
                 return write_res_unit(mem_id, retptr, Err(FS_ERR_BAD_DESCRIPTOR));
@@ -430,8 +431,8 @@ fn dispatch_fs_types(
             write_res_unit(mem_id, retptr, res)
         }
         "[method]descriptor.set-times" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 7);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 7)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
             let times = match encode_new_timestamps(args, 1, 4) {
                 Ok(t) => t,
@@ -453,10 +454,10 @@ fn dispatch_fs_types(
         }
         "[method]descriptor.read" => {
             let m = mem_id.ok_or_else(|| "missing memory for descriptor.read".to_owned())?;
-            let h = arg_u32(args, 0);
-            let len = arg_u64(args, 1).min(MAX_IO_CHUNK_BYTES as u64) as usize;
-            let offset = arg_u64(args, 2);
-            let retptr = arg_u32(args, 3);
+            let h = req_u32(args, 0)?;
+            let len = req_u64(args, 1)?.min(MAX_IO_CHUNK_BYTES as u64) as usize;
+            let offset = req_u64(args, 2)?;
+            let retptr = req_u32(args, 3)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if is_dir || (flags & DFLAG_READ) == 0 || offset > i64::MAX as u64 {
                 let mut ret = [0u8; 16];
@@ -515,11 +516,11 @@ fn dispatch_fs_types(
         }
         "[method]descriptor.write" => {
             let m = mem_id.ok_or_else(|| "missing memory for descriptor.write".to_owned())?;
-            let h = arg_u32(args, 0);
-            let ptr = arg_u32(args, 1);
-            let len = arg_u32(args, 2) as usize;
-            let offset = arg_u64(args, 3);
-            let retptr = arg_u32(args, 4);
+            let h = req_u32(args, 0)?;
+            let ptr = req_u32(args, 1)?;
+            let len = req_u32(args, 2)? as usize;
+            let offset = req_u64(args, 3)?;
+            let retptr = req_u32(args, 4)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             let mut ret = [0u8; 16];
             if is_dir || (flags & DFLAG_WRITE) == 0 || offset > i64::MAX as u64 {
@@ -558,8 +559,8 @@ fn dispatch_fs_types(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]descriptor.read-directory" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, _, is_dir) = get_descriptor(rt, h)?;
             if !is_dir {
                 return write_res_err_u32(mem_id, retptr, FS_ERR_NOT_DIRECTORY);
@@ -580,8 +581,8 @@ fn dispatch_fs_types(
         }
         "[method]directory-entry-stream.read-directory-entry" => {
             let m = mem_id.ok_or_else(|| "missing memory for read-directory-entry".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let next: Result<Option<(u8, String)>, u8> = match rt.resources.get_mut(h) {
                 Some(HostResource::DirectoryEntryStream {
                     cap_handle,
@@ -639,10 +640,10 @@ fn dispatch_fs_types(
             }
         }
         "[method]descriptor.create-directory-at" => {
-            let h = arg_u32(args, 0);
-            let path_ptr = arg_u32(args, 1);
-            let path_len = arg_u32(args, 2);
-            let retptr = arg_u32(args, 3);
+            let h = req_u32(args, 0)?;
+            let path_ptr = req_u32(args, 1)?;
+            let path_len = req_u32(args, 2)?;
+            let retptr = req_u32(args, 3)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if !is_dir || (flags & DFLAG_MUTATE_DIRECTORY) == 0 {
                 return write_res_unit(
@@ -675,17 +676,17 @@ fn dispatch_fs_types(
             )
         }
         "[method]descriptor.stat" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
             write_descriptor_stat_result(mem_id, retptr, stat_cap_raw(cap_handle, None, false))
         }
         "[method]descriptor.stat-at" => {
-            let h = arg_u32(args, 0);
-            let path_flags = arg_u32(args, 1) as u8;
-            let path_ptr = arg_u32(args, 2);
-            let path_len = arg_u32(args, 3);
-            let retptr = arg_u32(args, 4);
+            let h = req_u32(args, 0)?;
+            let path_flags = req_u32(args, 1)? as u8;
+            let path_ptr = req_u32(args, 2)?;
+            let path_len = req_u32(args, 3)?;
+            let retptr = req_u32(args, 4)?;
             let (cap_handle, _, is_dir) = get_descriptor(rt, h)?;
             if !is_dir {
                 return write_descriptor_stat_result(mem_id, retptr, Err(FS_ERR_NOT_DIRECTORY));
@@ -702,11 +703,11 @@ fn dispatch_fs_types(
             )
         }
         "[method]descriptor.set-times-at" => {
-            let h = arg_u32(args, 0);
-            let path_flags = arg_u32(args, 1) as u8;
-            let path_ptr = arg_u32(args, 2);
-            let path_len = arg_u32(args, 3);
-            let retptr = arg_u32(args, 10);
+            let h = req_u32(args, 0)?;
+            let path_flags = req_u32(args, 1)? as u8;
+            let path_ptr = req_u32(args, 2)?;
+            let path_len = req_u32(args, 3)?;
+            let retptr = req_u32(args, 10)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if !is_dir || (flags & DFLAG_MUTATE_DIRECTORY) == 0 {
                 return write_res_unit(
@@ -750,14 +751,14 @@ fn dispatch_fs_types(
             )
         }
         "[method]descriptor.link-at" => {
-            let h = arg_u32(args, 0);
-            let old_pflags = arg_u32(args, 1) as u8;
-            let old_ptr = arg_u32(args, 2);
-            let old_len = arg_u32(args, 3);
-            let new_h = arg_u32(args, 4);
-            let new_ptr = arg_u32(args, 5);
-            let new_len = arg_u32(args, 6);
-            let retptr = arg_u32(args, 7);
+            let h = req_u32(args, 0)?;
+            let old_pflags = req_u32(args, 1)? as u8;
+            let old_ptr = req_u32(args, 2)?;
+            let old_len = req_u32(args, 3)?;
+            let new_h = req_u32(args, 4)?;
+            let new_ptr = req_u32(args, 5)?;
+            let new_len = req_u32(args, 6)?;
+            let retptr = req_u32(args, 7)?;
             let (old_cap, _, old_is_dir) = get_descriptor(rt, h)?;
             let (new_cap, new_flags, new_is_dir) = get_descriptor(rt, new_h)?;
             if !old_is_dir || !new_is_dir {
@@ -794,13 +795,13 @@ fn dispatch_fs_types(
             )
         }
         "[method]descriptor.open-at" => {
-            let h = arg_u32(args, 0);
-            let path_flags = arg_u32(args, 1) as u8;
-            let path_ptr = arg_u32(args, 2);
-            let path_len = arg_u32(args, 3);
-            let open_flags = arg_u32(args, 4) as u8;
-            let desc_flags = arg_u32(args, 5) as u8;
-            let retptr = arg_u32(args, 6);
+            let h = req_u32(args, 0)?;
+            let path_flags = req_u32(args, 1)? as u8;
+            let path_ptr = req_u32(args, 2)?;
+            let path_len = req_u32(args, 3)?;
+            let open_flags = req_u32(args, 4)? as u8;
+            let desc_flags = req_u32(args, 5)? as u8;
+            let retptr = req_u32(args, 6)?;
             let (dir_cap, dir_flags, dir_is_dir) = get_descriptor(rt, h)?;
             if !dir_is_dir {
                 return write_res_err_u32(mem_id, retptr, FS_ERR_NOT_DIRECTORY);
@@ -917,10 +918,10 @@ fn dispatch_fs_types(
         }
         "[method]descriptor.readlink-at" => {
             let m = mem_id.ok_or_else(|| "missing memory for readlink-at".to_owned())?;
-            let h = arg_u32(args, 0);
-            let path_ptr = arg_u32(args, 1);
-            let path_len = arg_u32(args, 2);
-            let retptr = arg_u32(args, 3);
+            let h = req_u32(args, 0)?;
+            let path_ptr = req_u32(args, 1)?;
+            let path_len = req_u32(args, 2)?;
+            let retptr = req_u32(args, 3)?;
             let (cap_handle, _, is_dir) = get_descriptor(rt, h)?;
             if !is_dir {
                 let mut ret = [0u8; 12];
@@ -970,10 +971,10 @@ fn dispatch_fs_types(
             ))
         }
         "[method]descriptor.remove-directory-at" | "[method]descriptor.unlink-file-at" => {
-            let h = arg_u32(args, 0);
-            let path_ptr = arg_u32(args, 1);
-            let path_len = arg_u32(args, 2);
-            let retptr = arg_u32(args, 3);
+            let h = req_u32(args, 0)?;
+            let path_ptr = req_u32(args, 1)?;
+            let path_len = req_u32(args, 2)?;
+            let retptr = req_u32(args, 3)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if !is_dir || (flags & DFLAG_MUTATE_DIRECTORY) == 0 {
                 return write_res_unit(
@@ -1007,13 +1008,13 @@ fn dispatch_fs_types(
             )
         }
         "[method]descriptor.rename-at" => {
-            let h = arg_u32(args, 0);
-            let old_ptr = arg_u32(args, 1);
-            let old_len = arg_u32(args, 2);
-            let new_h = arg_u32(args, 3);
-            let new_ptr = arg_u32(args, 4);
-            let new_len = arg_u32(args, 5);
-            let retptr = arg_u32(args, 6);
+            let h = req_u32(args, 0)?;
+            let old_ptr = req_u32(args, 1)?;
+            let old_len = req_u32(args, 2)?;
+            let new_h = req_u32(args, 3)?;
+            let new_ptr = req_u32(args, 4)?;
+            let new_len = req_u32(args, 5)?;
+            let retptr = req_u32(args, 6)?;
             let (old_cap, old_flags, old_is_dir) = get_descriptor(rt, h)?;
             let (new_cap, new_flags, new_is_dir) = get_descriptor(rt, new_h)?;
             if !old_is_dir || !new_is_dir {
@@ -1050,12 +1051,12 @@ fn dispatch_fs_types(
             )
         }
         "[method]descriptor.symlink-at" => {
-            let h = arg_u32(args, 0);
-            let old_ptr = arg_u32(args, 1);
-            let old_len = arg_u32(args, 2);
-            let new_ptr = arg_u32(args, 3);
-            let new_len = arg_u32(args, 4);
-            let retptr = arg_u32(args, 5);
+            let h = req_u32(args, 0)?;
+            let old_ptr = req_u32(args, 1)?;
+            let old_len = req_u32(args, 2)?;
+            let new_ptr = req_u32(args, 3)?;
+            let new_len = req_u32(args, 4)?;
+            let retptr = req_u32(args, 5)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if !is_dir || (flags & DFLAG_MUTATE_DIRECTORY) == 0 {
                 return write_res_unit(
@@ -1096,8 +1097,8 @@ fn dispatch_fs_types(
             )
         }
         "[method]descriptor.is-same-object" => {
-            let h1 = arg_u32(args, 0);
-            let h2 = arg_u32(args, 1);
+            let h1 = req_u32(args, 0)?;
+            let h2 = req_u32(args, 1)?;
             let (c1, _, _) = get_descriptor(rt, h1)?;
             let (c2, _, _) = get_descriptor(rt, h2)?;
             let same = match (stat_cap_raw(c1, None, false), stat_cap_raw(c2, None, false)) {
@@ -1107,17 +1108,17 @@ fn dispatch_fs_types(
             Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(same))]))
         }
         "[method]descriptor.metadata-hash" => {
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
             write_metadata_hash_result(mem_id, retptr, stat_cap_raw(cap_handle, None, false))
         }
         "[method]descriptor.metadata-hash-at" => {
-            let h = arg_u32(args, 0);
-            let path_flags = arg_u32(args, 1) as u8;
-            let path_ptr = arg_u32(args, 2);
-            let path_len = arg_u32(args, 3);
-            let retptr = arg_u32(args, 4);
+            let h = req_u32(args, 0)?;
+            let path_flags = req_u32(args, 1)? as u8;
+            let path_ptr = req_u32(args, 2)?;
+            let path_len = req_u32(args, 3)?;
+            let retptr = req_u32(args, 4)?;
             let (cap_handle, _, is_dir) = get_descriptor(rt, h)?;
             if !is_dir {
                 return write_metadata_hash_result(mem_id, retptr, Err(FS_ERR_NOT_DIRECTORY));
@@ -1137,14 +1138,6 @@ fn dispatch_fs_types(
             "unsupported WASI filesystem interface `wasi:filesystem/types::{name}`"
         )),
     }
-}
-
-fn arg_u32(args: &[CoreVal], idx: usize) -> u32 {
-    args.get(idx).map_or(0u32, |v| v.as_i32() as u32)
-}
-
-fn arg_u64(args: &[CoreVal], idx: usize) -> u64 {
-    args.get(idx).map_or(0u64, |v| v.as_i64() as u64)
 }
 
 pub(crate) fn get_descriptor(rt: &ComponentRuntime, h: u32) -> Result<(u32, u8, bool), String> {
@@ -1296,12 +1289,12 @@ fn write_metadata_hash_result(
 
 fn encode_new_timestamps(args: &[CoreVal], a_idx: usize, m_idx: usize) -> Result<[u8; 32], u8> {
     let decode_one = |base: usize| -> Result<(i64, i64), u8> {
-        match arg_u32(args, base) {
+        match req_u32(args, base).map_err(|_| FS_ERR_INVALID)? {
             0 => Ok((0, FS_UTIME_OMIT)),
             1 => Ok((0, FS_UTIME_NOW)),
             2 => {
-                let secs = arg_u64(args, base + 1);
-                let nsecs = arg_u32(args, base + 2);
+                let secs = req_u64(args, base + 1).map_err(|_| FS_ERR_INVALID)?;
+                let nsecs = req_u32(args, base + 2).map_err(|_| FS_ERR_INVALID)?;
                 if nsecs >= 1_000_000_000 {
                     return Err(FS_ERR_INVALID);
                 }

@@ -8,6 +8,7 @@ pub mod component;
 pub mod core_scan;
 pub mod fs;
 pub mod host;
+pub mod host_abi;
 pub mod http;
 pub mod http03;
 pub mod plan;
@@ -2227,8 +2228,8 @@ mod tests {
     use crate::canon::{
         CanonVal, FlatType, ResolvedType, flatten_type, size_align, validate_and_borrow_resources,
     };
-    use crate::component::strip_interface_version;
     use crate::core_scan::scan_core_module;
+    use crate::host_abi::strip_interface_version;
     use crate::plan::PlanPrim;
     use crate::preview1::Preview1Fn;
     use crate::resources::{HostResource, ResourceTable};

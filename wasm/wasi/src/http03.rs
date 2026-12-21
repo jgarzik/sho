@@ -5,6 +5,7 @@
 use crate::canon::{CanonVal, ResolvedType, read_cabi_string};
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::CoreVal;
+use crate::host_abi::{HostInterface, req_u32};
 use crate::http::{
     decode_method_args, decode_scheme_args, dispatch_wasi_http, execute_http_request,
     write_method_step, write_opt_scheme_step,
@@ -12,11 +13,6 @@ use crate::http::{
 use crate::plan::{HostResourceKind, StringEncoding};
 use crate::resources::{HostResource, HttpMethod, PendingHttpRequest};
 use crate::wasi_core::write_retptr;
-
-#[inline]
-fn arg_u32(args: &[CoreVal], idx: usize) -> u32 {
-    args.get(idx).map_or(0u32, |v| v.as_i32() as u32)
-}
 
 fn finish_async_or_sync(_is_async: bool, step: DispatchStep) -> DispatchStep {
     step
@@ -63,7 +59,7 @@ fn write_http_err_variant(mem_id: Option<u32>, retptr: u32, code: u8) -> Result<
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_wasi_http_03(
     rt: &mut ComponentRuntime,
-    clean_iface: &str,
+    iface: HostInterface,
     name: &str,
     mem_id: Option<u32>,
     realloc: Option<u32>,
@@ -71,11 +67,13 @@ pub fn dispatch_wasi_http_03(
     is_async: bool,
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
-    match clean_iface {
-        "wasi:http/client" => dispatch_http_client_03(rt, name, mem_id, is_async, args),
-        "wasi:http/types" => dispatch_http_types_03(rt, name, mem_id, realloc, encoding, args),
+    match iface {
+        HostInterface::HttpClient => dispatch_http_client_03(rt, name, mem_id, is_async, args),
+        HostInterface::HttpTypes => {
+            dispatch_http_types_03(rt, name, mem_id, realloc, encoding, args)
+        }
         other => Err(format!(
-            "unsupported WASI 0.3 HTTP interface `{other}::{name}`"
+            "unsupported WASI 0.3 HTTP interface `{other:?}::{name}`"
         )),
     }
 }
@@ -89,19 +87,25 @@ fn dispatch_http_types_03(
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
     match name {
-        // Reuse all `fields` and `request-options` operations directly from WASI 0.2.
-        n if n.contains("fields") || n.contains("request-options") => {
-            dispatch_wasi_http(rt, "wasi:http/types", n, mem_id, realloc, encoding, args)
-        }
+        // Reuse the exact `fields` and `request-options` operations shared with WASI 0.2.
+        n if crate::host_abi::is_shared_http_fields_or_options(n) => dispatch_wasi_http(
+            rt,
+            HostInterface::HttpTypes,
+            n,
+            mem_id,
+            realloc,
+            encoding,
+            args,
+        ),
         // `[static]request.new(headers, contents: option<stream<u8>>, trailers: future<...>, options: option<request-options>) -> (request, future<result<_, error-code>>)`
         "[static]request.new" => {
-            let headers_h = arg_u32(args, 0);
-            let has_contents = arg_u32(args, 1) != 0;
-            let contents_h = arg_u32(args, 2);
-            let trailers_fut = arg_u32(args, 3);
-            let has_opts = arg_u32(args, 4) != 0;
-            let opts_h = arg_u32(args, 5);
-            let retptr = arg_u32(args, 6);
+            let headers_h = req_u32(args, 0)?;
+            let has_contents = req_u32(args, 1)? != 0;
+            let contents_h = req_u32(args, 2)?;
+            let trailers_fut = req_u32(args, 3)?;
+            let has_opts = req_u32(args, 4)? != 0;
+            let opts_h = req_u32(args, 5)?;
+            let retptr = req_u32(args, 6)?;
 
             let entries = match rt.resources.drop_resource_matching(headers_h, |r| {
                 matches!(r, HostResource::HttpFields { .. })
@@ -150,8 +154,8 @@ fn dispatch_http_types_03(
         }
         "[method]request.get-method" => {
             let m = mem_id.ok_or_else(|| "missing memory for request.get-method".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let method = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest { method, .. }) => method.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
@@ -159,7 +163,7 @@ fn dispatch_http_types_03(
             write_method_step(m, realloc, retptr, encoding, &method)
         }
         "[method]request.set-method" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let Ok(method) = decode_method_args(mem_id, encoding, args, 1) else {
                 return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
             };
@@ -174,8 +178,8 @@ fn dispatch_http_types_03(
         "[method]request.get-path-with-query" => {
             let m = mem_id
                 .ok_or_else(|| "missing memory for request.get-path-with-query".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let text = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest {
                     path_with_query, ..
@@ -194,8 +198,8 @@ fn dispatch_http_types_03(
             ))
         }
         "[method]request.set-path-with-query" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) == 0 {
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? == 0 {
                 None
             } else {
                 let m =
@@ -203,8 +207,8 @@ fn dispatch_http_types_03(
                 Some(read_cabi_string(
                     m,
                     encoding,
-                    arg_u32(args, 2),
-                    arg_u32(args, 3),
+                    req_u32(args, 2)?,
+                    req_u32(args, 3)?,
                 )?)
             };
             match rt.resources.get_mut(h) {
@@ -219,8 +223,8 @@ fn dispatch_http_types_03(
         }
         "[method]request.get-scheme" => {
             let m = mem_id.ok_or_else(|| "missing memory for request.get-scheme".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let scheme = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest { scheme, .. }) => scheme.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
@@ -228,8 +232,8 @@ fn dispatch_http_types_03(
             write_opt_scheme_step(m, realloc, retptr, encoding, scheme.as_ref())
         }
         "[method]request.set-scheme" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) == 0 {
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? == 0 {
                 None
             } else {
                 let Ok(s) = decode_scheme_args(mem_id, encoding, args, 2) else {
@@ -247,8 +251,8 @@ fn dispatch_http_types_03(
         }
         "[method]request.get-authority" => {
             let m = mem_id.ok_or_else(|| "missing memory for request.get-authority".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let text = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest { authority, .. }) => authority.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
@@ -265,16 +269,16 @@ fn dispatch_http_types_03(
             ))
         }
         "[method]request.set-authority" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) == 0 {
+            let h = req_u32(args, 0)?;
+            let val = if req_u32(args, 1)? == 0 {
                 None
             } else {
                 let m = mem_id.ok_or_else(|| "missing memory for set-authority".to_owned())?;
                 Some(read_cabi_string(
                     m,
                     encoding,
-                    arg_u32(args, 2),
-                    arg_u32(args, 3),
+                    req_u32(args, 2)?,
+                    req_u32(args, 3)?,
                 )?)
             };
             match rt.resources.get_mut(h) {
@@ -286,7 +290,7 @@ fn dispatch_http_types_03(
             }
         }
         "[method]request.get-headers" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest { headers, .. }) => headers.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
@@ -298,9 +302,9 @@ fn dispatch_http_types_03(
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
         "[static]request.consume-body" => {
-            let req_h = arg_u32(args, 0);
-            let res_fut = arg_u32(args, 1);
-            let retptr = arg_u32(args, 2);
+            let req_h = req_u32(args, 0)?;
+            let res_fut = req_u32(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             if res_fut != 0 {
                 let _ = rt.async_state.future_drop_readable(res_fut);
             }
@@ -347,7 +351,7 @@ fn dispatch_http_types_03(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]request" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             if let Some(HostResource::HttpRequest {
                 body_stream,
                 trailers_future,
@@ -367,11 +371,11 @@ fn dispatch_http_types_03(
         }
         // `[static]response.new(headers, contents: option<stream<u8>>, trailers: future<...>) -> (response, future<result<_, error-code>>)`
         "[static]response.new" => {
-            let headers_h = arg_u32(args, 0);
-            let has_contents = arg_u32(args, 1) != 0;
-            let contents_h = arg_u32(args, 2);
-            let trailers_fut = arg_u32(args, 3);
-            let retptr = arg_u32(args, 4);
+            let headers_h = req_u32(args, 0)?;
+            let has_contents = req_u32(args, 1)? != 0;
+            let contents_h = req_u32(args, 2)?;
+            let trailers_fut = req_u32(args, 3)?;
+            let retptr = req_u32(args, 4)?;
 
             let entries = match rt.resources.drop_resource_matching(headers_h, |r| {
                 matches!(r, HostResource::HttpFields { .. })
@@ -398,7 +402,7 @@ fn dispatch_http_types_03(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]response.get-status-code" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             match rt.resources.get(h) {
                 Some(HostResource::HttpResponse { status_code, .. }) => Ok(DispatchStep::Done(
                     vec![CoreVal::I32(i32::from(*status_code))],
@@ -407,8 +411,8 @@ fn dispatch_http_types_03(
             }
         }
         "[method]response.set-status-code" => {
-            let h = arg_u32(args, 0);
-            let code = arg_u32(args, 1) as u16;
+            let h = req_u32(args, 0)?;
+            let code = req_u32(args, 1)? as u16;
             if !(100..=599).contains(&code) {
                 return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
             }
@@ -421,7 +425,7 @@ fn dispatch_http_types_03(
             }
         }
         "[method]response.get-headers" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpResponse { headers, .. }) => headers.clone(),
                 _ => return Err(format!("invalid http response handle {h}")),
@@ -433,9 +437,9 @@ fn dispatch_http_types_03(
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
         "[static]response.consume-body" => {
-            let resp_h = arg_u32(args, 0);
-            let res_fut = arg_u32(args, 1);
-            let retptr = arg_u32(args, 2);
+            let resp_h = req_u32(args, 0)?;
+            let res_fut = req_u32(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             if res_fut != 0 {
                 let _ = rt.async_state.future_drop_readable(res_fut);
             }
@@ -482,7 +486,7 @@ fn dispatch_http_types_03(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[resource-drop]response" => {
-            let h = arg_u32(args, 0);
+            let h = req_u32(args, 0)?;
             if let Some(HostResource::HttpResponse {
                 body_stream,
                 trailers_future,
@@ -514,8 +518,8 @@ fn dispatch_http_client_03(
     if name != "send" {
         return Err(format!("unsupported wasi:http/client@0.3::{name}"));
     }
-    let req_h = arg_u32(args, 0);
-    let retptr = arg_u32(args, 1);
+    let req_h = req_u32(args, 0)?;
+    let retptr = req_u32(args, 1)?;
     let Some(HostResource::HttpRequest {
         method,
         scheme,

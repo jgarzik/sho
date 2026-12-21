@@ -15,6 +15,7 @@ use crate::host::{
     NET_SOCKOPT_PEER_ADDR, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND,
     OP_TIMEOUT, RING_EIO, clock_read_u64, guest_mem_read, ring_submit_one,
 };
+use crate::host_abi::{HostInterface, req_u32, req_u64};
 use crate::plan::{PlanPrim, StringEncoding};
 use crate::resources::{HostResource, TcpState, UdpState};
 use crate::sockets::{
@@ -23,23 +24,6 @@ use crate::sockets::{
     get_udp, resolve_host_to_wasi_ips, set_sockopt_i32, wire_to_wasi_sockaddr,
 };
 use crate::wasi_core::{dispatch_wasi_core, write_retptr};
-
-/// Returns `true` when a WIT interface name carries a WASI 0.3 version suffix.
-pub fn is_wasi_03_interface(full_iface: &str) -> bool {
-    full_iface
-        .split_once('@')
-        .is_some_and(|(_, ver)| ver.starts_with("0.3"))
-}
-
-#[inline]
-fn arg_u32(args: &[CoreVal], idx: usize) -> u32 {
-    args.get(idx).map_or(0u32, |v| v.as_i32() as u32)
-}
-
-#[inline]
-fn arg_u64(args: &[CoreVal], idx: usize) -> u64 {
-    args.get(idx).map_or(0u64, |v| v.as_i64() as u64)
-}
 
 fn finish_async_or_sync(_is_async: bool, step: DispatchStep) -> DispatchStep {
     // Async-lowered result wrapping (writing flat values to retptr and returning
@@ -97,7 +81,7 @@ fn finish_subtask_for_sync_or_async(
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_wasi_03(
     rt: &mut ComponentRuntime,
-    clean_iface: &str,
+    iface: HostInterface,
     name: &str,
     mem_id: Option<u32>,
     realloc: Option<u32>,
@@ -105,46 +89,52 @@ pub fn dispatch_wasi_03(
     is_async: bool,
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
-    match clean_iface {
-        "wasi:clocks/monotonic-clock" => dispatch_monotonic_clock_03(rt, name, is_async, args),
-        "wasi:clocks/system-clock" | "wasi:clocks/wall-clock" => {
+    match iface {
+        HostInterface::ClocksMonotonicClock => {
+            dispatch_monotonic_clock_03(rt, name, is_async, args)
+        }
+        HostInterface::ClocksSystemClock | HostInterface::ClocksWallClock => {
             dispatch_system_clock_03(name, mem_id, args)
         }
-        "wasi:random/random" | "wasi:random/insecure" | "wasi:random/insecure-seed" => {
-            dispatch_wasi_core(rt, clean_iface, name, mem_id, realloc, encoding, args)
+        HostInterface::RandomRandom
+        | HostInterface::RandomInsecure
+        | HostInterface::RandomInsecureSeed => {
+            dispatch_wasi_core(rt, iface, name, mem_id, realloc, encoding, args)
         }
-        "wasi:cli/environment" => {
+        HostInterface::CliEnvironment => {
             let mapped = if name == "get-initial-cwd" {
                 "initial-cwd"
             } else {
                 name
             };
-            dispatch_wasi_core(rt, clean_iface, mapped, mem_id, realloc, encoding, args)
+            dispatch_wasi_core(rt, iface, mapped, mem_id, realloc, encoding, args)
         }
-        "wasi:cli/exit"
-        | "wasi:cli/terminal-input"
-        | "wasi:cli/terminal-output"
-        | "wasi:cli/terminal-stdin"
-        | "wasi:cli/terminal-stdout"
-        | "wasi:cli/terminal-stderr" => {
-            dispatch_wasi_core(rt, clean_iface, name, mem_id, realloc, encoding, args)
+        HostInterface::CliExit
+        | HostInterface::CliTerminalInput
+        | HostInterface::CliTerminalOutput
+        | HostInterface::CliTerminalStdin
+        | HostInterface::CliTerminalStdout
+        | HostInterface::CliTerminalStderr => {
+            dispatch_wasi_core(rt, iface, name, mem_id, realloc, encoding, args)
         }
-        "wasi:cli/stdin" => dispatch_cli_stdin_03(rt, name, mem_id, args),
-        "wasi:cli/stdout" => dispatch_cli_out_03(rt, 1, name, mem_id, is_async, args),
-        "wasi:cli/stderr" => dispatch_cli_out_03(rt, 2, name, mem_id, is_async, args),
-        "wasi:filesystem/preopens" => {
-            dispatch_wasi_filesystem(rt, clean_iface, name, mem_id, realloc, encoding, args)
+        HostInterface::CliStdin => dispatch_cli_stdin_03(rt, name, mem_id, args),
+        HostInterface::CliStdout => dispatch_cli_out_03(rt, 1, name, mem_id, is_async, args),
+        HostInterface::CliStderr => dispatch_cli_out_03(rt, 2, name, mem_id, is_async, args),
+        HostInterface::FilesystemPreopens => {
+            dispatch_wasi_filesystem(rt, iface, name, mem_id, realloc, encoding, args)
         }
-        "wasi:filesystem/types" => {
+        HostInterface::FilesystemTypes => {
             dispatch_fs_types_03(rt, name, mem_id, realloc, encoding, is_async, args)
         }
-        "wasi:sockets/types" => {
+        HostInterface::SocketsTypes => {
             dispatch_sockets_types_03(rt, name, mem_id, realloc, encoding, is_async, args)
         }
-        "wasi:sockets/ip-name-lookup" => {
+        HostInterface::SocketsIpNameLookup => {
             dispatch_dns_03(rt, name, mem_id, realloc, encoding, is_async, args)
         }
-        other => Err(format!("unsupported WASI 0.3 interface `{other}::{name}`")),
+        other => Err(format!(
+            "unsupported WASI 0.3 interface `{other:?}::{name}`"
+        )),
     }
 }
 
@@ -168,7 +158,7 @@ fn dispatch_monotonic_clock_03(
             Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
         }
         "wait-for" => {
-            let dur_ns = arg_u64(args, 0);
+            let dur_ns = req_u64(args, 0)?;
             if is_async {
                 if dur_ns == 0 {
                     return Ok(DispatchStep::AsyncSubtaskStatus(SUBTASK_RETURNED));
@@ -209,7 +199,7 @@ fn dispatch_monotonic_clock_03(
             }
         }
         "wait-until" => {
-            let when = arg_u64(args, 0);
+            let when = req_u64(args, 0)?;
             let now = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
             let dur_ns = when.saturating_sub(now);
             if is_async {
@@ -270,7 +260,7 @@ fn dispatch_system_clock_03(
             let mut out = [0u8; 16];
             out[0..8].copy_from_slice(&secs.to_le_bytes());
             out[8..12].copy_from_slice(&nsecs.to_le_bytes());
-            write_retptr(mem_id, arg_u32(args, 0), &out)?;
+            write_retptr(mem_id, req_u32(args, 0)?, &out)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
         "get-resolution" | "resolution" => {
@@ -294,7 +284,7 @@ fn dispatch_cli_stdin_03(
     if name != "read-via-stream" {
         return Err(format!("unsupported wasi:cli/stdin@0.3::{name}"));
     }
-    let retptr = arg_u32(args, 0);
+    let retptr = req_u32(args, 0)?;
     let fut_ty = result_unit_enum_type(4);
     let cap = rt.stdio_caps[0];
     let (stream_h, future_h) = if cap == 0 {
@@ -330,8 +320,8 @@ fn dispatch_cli_out_03(
     if name != "write-via-stream" {
         return Err(format!("unsupported wasi:cli/stdout|stderr@0.3::{name}"));
     }
-    let stream_h = arg_u32(args, 0);
-    let retptr = arg_u32(args, 1);
+    let stream_h = req_u32(args, 0)?;
+    let retptr = req_u32(args, 1)?;
     let cap = rt.stdio_caps[stdio_idx];
     let sink = CallerResultSink {
         mem_id,
@@ -381,9 +371,9 @@ fn dispatch_fs_types_03(
 ) -> Result<DispatchStep, String> {
     match name {
         "[method]descriptor.read-via-stream" => {
-            let desc_h = arg_u32(args, 0);
-            let offset = arg_u64(args, 1);
-            let retptr = arg_u32(args, 2);
+            let desc_h = req_u32(args, 0)?;
+            let offset = req_u64(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             let (fd_cap, flags, _) = get_descriptor(rt, desc_h)?;
             let fut_ty = result_unit_enum_type(37);
             let (stream_h, future_h) = if (flags & crate::fs::DFLAG_READ) == 0 {
@@ -411,10 +401,10 @@ fn dispatch_fs_types_03(
             write_stream_future_pair(mem_id, retptr, stream_h, future_h)
         }
         "[method]descriptor.write-via-stream" => {
-            let desc_h = arg_u32(args, 0);
-            let data_h = arg_u32(args, 1);
-            let offset = arg_u64(args, 2);
-            let retptr = arg_u32(args, 3);
+            let desc_h = req_u32(args, 0)?;
+            let data_h = req_u32(args, 1)?;
+            let offset = req_u64(args, 2)?;
+            let retptr = req_u32(args, 3)?;
             let (fd_cap, flags, _) = get_descriptor(rt, desc_h)?;
             if (flags & crate::fs::DFLAG_WRITE) == 0 {
                 let _ = rt.async_state.stream_drop_readable(data_h);
@@ -449,9 +439,9 @@ fn dispatch_fs_types_03(
             }
         }
         "[method]descriptor.append-via-stream" => {
-            let desc_h = arg_u32(args, 0);
-            let data_h = arg_u32(args, 1);
-            let retptr = arg_u32(args, 2);
+            let desc_h = req_u32(args, 0)?;
+            let data_h = req_u32(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             let (fd_cap, flags, _) = get_descriptor(rt, desc_h)?;
             if (flags & crate::fs::DFLAG_WRITE) == 0 {
                 let _ = rt.async_state.stream_drop_readable(data_h);
@@ -486,8 +476,8 @@ fn dispatch_fs_types_03(
             }
         }
         "[method]descriptor.read-directory" => {
-            let desc_h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let desc_h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (fd_cap, _, is_dir) = get_descriptor(rt, desc_h)?;
             let entry_ty = ResolvedType::Record(vec![
                 ResolvedType::Enum(8),
@@ -516,7 +506,7 @@ fn dispatch_fs_types_03(
         _ => {
             let step = dispatch_wasi_filesystem(
                 rt,
-                "wasi:filesystem/types",
+                HostInterface::FilesystemTypes,
                 name,
                 mem_id,
                 realloc,
@@ -544,14 +534,18 @@ fn dispatch_sockets_types_03(
 ) -> Result<DispatchStep, String> {
     match name {
         "[static]tcp-socket.create" => {
-            create_socket(rt, true, arg_u32(args, 0) as u8, mem_id, arg_u32(args, 1))
+            create_socket(rt, true, req_u32(args, 0)? as u8, mem_id, req_u32(args, 1)?)
         }
-        "[static]udp-socket.create" => {
-            create_socket(rt, false, arg_u32(args, 0) as u8, mem_id, arg_u32(args, 1))
-        }
+        "[static]udp-socket.create" => create_socket(
+            rt,
+            false,
+            req_u32(args, 0)? as u8,
+            mem_id,
+            req_u32(args, 1)?,
+        ),
         "[method]tcp-socket.bind" => {
-            let sock_h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 13);
+            let sock_h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 13)?;
             let (cap_handle, family, state) = get_tcp(rt, sock_h)?;
             if state != TcpState::Unbound {
                 write_retptr(mem_id, retptr, &[1, SOCK_ERR_INVALID_STATE])?;
@@ -583,8 +577,8 @@ fn dispatch_sockets_types_03(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]tcp-socket.connect" => {
-            let sock_h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 13);
+            let sock_h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 13)?;
             let (cap_handle, family, state) = get_tcp(rt, sock_h)?;
             if !matches!(state, TcpState::Unbound | TcpState::Bound) {
                 write_retptr(mem_id, retptr, &[1, SOCK_ERR_INVALID_STATE])?;
@@ -689,8 +683,8 @@ fn dispatch_sockets_types_03(
             ))
         }
         "[method]tcp-socket.listen" => {
-            let sock_h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let sock_h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, family, state) = get_tcp(rt, sock_h)?;
             if !matches!(state, TcpState::Unbound | TcpState::Bound) {
                 write_retptr(
@@ -728,9 +722,9 @@ fn dispatch_sockets_types_03(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]tcp-socket.send" => {
-            let sock_h = arg_u32(args, 0);
-            let data_h = arg_u32(args, 1);
-            let retptr = arg_u32(args, 2);
+            let sock_h = req_u32(args, 0)?;
+            let data_h = req_u32(args, 1)?;
+            let retptr = req_u32(args, 2)?;
             let (cap_handle, _, state) = get_tcp(rt, sock_h)?;
             if state != TcpState::Connected {
                 let _ = rt.async_state.stream_drop_readable(data_h);
@@ -765,8 +759,8 @@ fn dispatch_sockets_types_03(
             }
         }
         "[method]tcp-socket.receive" => {
-            let sock_h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let sock_h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, _, state) = get_tcp(rt, sock_h)?;
             let fut_ty = result_unit_enum_type(21);
             let (stream_h, future_h) = if state != TcpState::Connected {
@@ -794,24 +788,24 @@ fn dispatch_sockets_types_03(
             write_stream_future_pair(mem_id, retptr, stream_h, future_h)
         }
         "[method]tcp-socket.get-local-address" => {
-            let (cap_handle, _, _) = get_tcp(rt, arg_u32(args, 0))?;
+            let (cap_handle, _, _) = get_tcp(rt, req_u32(args, 0)?)?;
             write_sockaddr_result_03(
                 mem_id,
-                arg_u32(args, 1),
+                req_u32(args, 1)?,
                 get_sockaddr_wasi(cap_handle, NET_SOCKOPT_LOCAL_ADDR),
             )
         }
         "[method]tcp-socket.get-remote-address" => {
-            let (cap_handle, _, _) = get_tcp(rt, arg_u32(args, 0))?;
+            let (cap_handle, _, _) = get_tcp(rt, req_u32(args, 0)?)?;
             write_sockaddr_result_03(
                 mem_id,
-                arg_u32(args, 1),
+                req_u32(args, 1)?,
                 get_sockaddr_wasi(cap_handle, NET_SOCKOPT_PEER_ADDR),
             )
         }
         "[method]udp-socket.bind" => {
-            let sock_h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 13);
+            let sock_h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 13)?;
             let (cap_handle, family, state) = get_udp(rt, sock_h)?;
             if state != UdpState::Unbound {
                 write_retptr(mem_id, retptr, &[1, SOCK_ERR_INVALID_STATE])?;
@@ -842,11 +836,11 @@ fn dispatch_sockets_types_03(
             Ok(DispatchStep::Done(Vec::new()))
         }
         "[method]udp-socket.send" => {
-            let sock_h = arg_u32(args, 0);
-            let data_ptr = arg_u32(args, 1);
-            let data_len = arg_u32(args, 2) as usize;
-            let has_addr = arg_u32(args, 3) != 0;
-            let retptr = arg_u32(args, 16);
+            let sock_h = req_u32(args, 0)?;
+            let data_ptr = req_u32(args, 1)?;
+            let data_len = req_u32(args, 2)? as usize;
+            let has_addr = req_u32(args, 3)? != 0;
+            let retptr = req_u32(args, 16)?;
             let (cap_handle, family, _) = get_udp(rt, sock_h)?;
             let m = mem_id.ok_or_else(|| "missing memory for udp.send".to_owned())?;
             if data_len > 65_507 {
@@ -904,8 +898,8 @@ fn dispatch_sockets_types_03(
             ))
         }
         "[method]udp-socket.receive" => {
-            let sock_h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+            let sock_h = req_u32(args, 0)?;
+            let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_udp(rt, sock_h)?;
             let m = mem_id.ok_or_else(|| "missing memory for udp.receive".to_owned())?;
             let mut raw = vec![0u8; 65_600];
@@ -960,24 +954,24 @@ fn dispatch_sockets_types_03(
             Ok(finish_async_or_sync(is_async, step))
         }
         "[method]udp-socket.get-local-address" => {
-            let (cap_handle, _, _) = get_udp(rt, arg_u32(args, 0))?;
+            let (cap_handle, _, _) = get_udp(rt, req_u32(args, 0)?)?;
             write_sockaddr_result_03(
                 mem_id,
-                arg_u32(args, 1),
+                req_u32(args, 1)?,
                 get_sockaddr_wasi(cap_handle, NET_SOCKOPT_LOCAL_ADDR),
             )
         }
         "[method]udp-socket.get-remote-address" => {
-            let (cap_handle, _, _) = get_udp(rt, arg_u32(args, 0))?;
+            let (cap_handle, _, _) = get_udp(rt, req_u32(args, 0)?)?;
             write_sockaddr_result_03(
                 mem_id,
-                arg_u32(args, 1),
+                req_u32(args, 1)?,
                 get_sockaddr_wasi(cap_handle, NET_SOCKOPT_PEER_ADDR),
             )
         }
         "[resource-drop]tcp-socket" => dispatch_wasi_sockets(
             rt,
-            "wasi:sockets/tcp",
+            HostInterface::SocketsTcp,
             "[resource-drop]tcp-socket",
             mem_id,
             realloc,
@@ -986,7 +980,7 @@ fn dispatch_sockets_types_03(
         ),
         "[resource-drop]udp-socket" => dispatch_wasi_sockets(
             rt,
-            "wasi:sockets/udp",
+            HostInterface::SocketsUdp,
             "[resource-drop]udp-socket",
             mem_id,
             realloc,
@@ -996,7 +990,7 @@ fn dispatch_sockets_types_03(
         other if other.starts_with("[method]tcp-socket.") => {
             let step = dispatch_wasi_sockets(
                 rt,
-                "wasi:sockets/tcp",
+                HostInterface::SocketsTcp,
                 other,
                 mem_id,
                 realloc,
@@ -1008,7 +1002,7 @@ fn dispatch_sockets_types_03(
         other if other.starts_with("[method]udp-socket.") => {
             let step = dispatch_wasi_sockets(
                 rt,
-                "wasi:sockets/udp",
+                HostInterface::SocketsUdp,
                 other,
                 mem_id,
                 realloc,
@@ -1056,9 +1050,9 @@ fn dispatch_dns_03(
         ));
     }
     let m = mem_id.ok_or_else(|| "missing memory for resolve-addresses".to_owned())?;
-    let host_ptr = arg_u32(args, 0);
-    let host_len = arg_u32(args, 1);
-    let retptr = arg_u32(args, 2);
+    let host_ptr = req_u32(args, 0)?;
+    let host_len = req_u32(args, 1)?;
+    let retptr = req_u32(args, 2)?;
     let host = read_cabi_string(m, encoding, host_ptr, host_len)?;
     let (ips, err_opt) = resolve_host_to_wasi_ips(&host);
     if let Some(err) = err_opt {
