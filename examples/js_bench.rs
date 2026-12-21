@@ -727,15 +727,11 @@ fn run_sho_warm(
             .unwrap();
         let reply = out_rx.recv_blocking().unwrap();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let reply_s = String::from_utf8(reply).unwrap();
-        assert!(
-            !reply_s.starts_with("Error: "),
-            "warm benchmark `{}` error: {reply_s}",
-            case.name
-        );
+        let reply_s = decode_bench_reply(&reply)
+            .unwrap_or_else(|e| panic!("warm benchmark `{}` error: {e}", case.name));
         if case.is_async {
             in_tx.send_blocking(b"globalThis.__p_out".to_vec()).unwrap();
-            let out = String::from_utf8(out_rx.recv_blocking().unwrap()).unwrap();
+            let out = decode_bench_reply(&out_rx.recv_blocking().unwrap()).unwrap();
             last_reply = out;
         } else {
             last_reply = reply_s;
@@ -754,6 +750,15 @@ fn run_sho_warm(
         samples_ms,
         result: last_reply,
         stats: outcome.stats,
+    }
+}
+
+fn decode_bench_reply(raw: &[u8]) -> Result<String, String> {
+    match shoken::abi::session::decode_reply(raw) {
+        Some(shoken::abi::session::SessionReply::Value(s)) => Ok(s.to_owned()),
+        Some(shoken::abi::session::SessionReply::Error(e)) => Err(e.to_owned()),
+        Some(shoken::abi::session::SessionReply::Exit { body, .. }) => Ok(body.to_owned()),
+        None => Err(format!("malformed reply ({} bytes)", raw.len())),
     }
 }
 
@@ -801,12 +806,8 @@ fn run_sho_steady(
         )
     };
     in_tx.send_blocking(setup_with_driver.into_bytes()).unwrap();
-    let setup_reply = String::from_utf8(out_rx.recv_blocking().unwrap()).unwrap();
-    assert!(
-        !setup_reply.starts_with("Error: "),
-        "steady setup `{}` failed: {setup_reply}",
-        case.name
-    );
+    decode_bench_reply(&out_rx.recv_blocking().unwrap())
+        .unwrap_or_else(|e| panic!("steady setup `{}` failed: {e}", case.name));
 
     // 2. Warmup calls.
     if warmup > 0 {
@@ -835,18 +836,14 @@ fn run_sho_steady(
             }
             let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0) / (iters as f64);
             in_tx.send_blocking(b"globalThis.__p_out".to_vec()).unwrap();
-            last_reply = String::from_utf8(out_rx.recv_blocking().unwrap()).unwrap();
+            last_reply = decode_bench_reply(&out_rx.recv_blocking().unwrap()).unwrap();
             assert_eq!(last_reply, case.expected, "steady async oracle mismatch");
             samples_ms.push(elapsed_ms);
         } else {
             in_tx.send_blocking(call_cmd.as_bytes().to_vec()).unwrap();
-            let reply = String::from_utf8(out_rx.recv_blocking().unwrap()).unwrap();
+            let reply = decode_bench_reply(&out_rx.recv_blocking().unwrap())
+                .unwrap_or_else(|e| panic!("steady `{}` failed: {e}", case.name));
             let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0) / (iters as f64);
-            assert!(
-                !reply.starts_with("Error: "),
-                "steady `{}` failed: {reply}",
-                case.name
-            );
             assert_eq!(
                 reply, case.expected,
                 "steady oracle mismatch for `{}`",

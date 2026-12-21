@@ -460,7 +460,7 @@ impl WorkerDomain {
             .out_rx
             .recv_blocking()
             .map_err(|e| format!("ipc recv: {e:?}"))?;
-        Ok(String::from_utf8_lossy(&reply).into_owned())
+        Ok(common::decode_session_reply_text(&reply))
     }
 
     fn shutdown(self) -> Result<(), String> {
@@ -555,16 +555,18 @@ fn execute_test_messages(
 ) -> Result<(), String> {
     if do_reset {
         let cmd = if t.needs_262 {
-            b"\0RESET_TEST262\n".as_slice()
+            shoken::abi::session::frame_header(shoken::abi::session::REQ_RESET_TEST262)
         } else {
-            b"\0RESET\n".as_slice()
+            shoken::abi::session::frame_header(shoken::abi::session::REQ_RESET)
         };
-        let r = dom.round_trip(cmd)?;
+        let r = dom.round_trip(&cmd)?;
         if r != "ok" {
             return Err(format!("reset failed: {r}"));
         }
     } else if t.needs_262 {
-        let r = dom.round_trip(b"\0TEST262_HOST\n")?;
+        let r = dom.round_trip(&shoken::abi::session::frame_header(
+            shoken::abi::session::REQ_TEST262_HOST,
+        ))?;
         if r != "ok" {
             return Err(format!("$262 install failed: {r}"));
         }
@@ -605,15 +607,15 @@ fn execute_test_messages(
     }
 
     for (spec, src) in &t.module_fixtures {
-        let msg = format!("\0MOD\n{spec}\n{src}");
-        let reply = dom.round_trip(msg.as_bytes())?;
+        let msg = common::encode_register_module(spec, src);
+        let reply = dom.round_trip(&msg)?;
         if reply != "ok" {
             return Err(format!("module fixture register failed ({spec}): {reply}"));
         }
     }
     if !is_module && !t.module_fixtures.is_empty() {
-        let base_msg = format!("\0BASE\n/{}\n", t.rel);
-        let reply = dom.round_trip(base_msg.as_bytes())?;
+        let base_msg = common::encode_set_base(&format!("/{}", t.rel));
+        let reply = dom.round_trip(&base_msg)?;
         if reply != "ok" {
             return Err(format!("script base register failed: {reply}"));
         }
@@ -621,13 +623,13 @@ fn execute_test_messages(
 
     let test_reply = if is_module {
         let entry_spec = format!("/{}", t.rel);
-        let reg = format!("\0MOD\n{entry_spec}\n{}", t.src);
-        let r = dom.round_trip(reg.as_bytes())?;
+        let reg = common::encode_register_module(&entry_spec, &t.src);
+        let r = dom.round_trip(&reg)?;
         if r != "ok" {
             return Err(format!("module entry register failed: {r}"));
         }
-        let run = format!("\0RUN_MOD\n{entry_spec}");
-        dom.round_trip(run.as_bytes())?
+        let run = common::encode_run_module(&entry_spec);
+        dom.round_trip(&run)?
     } else {
         let test_code = if t.fm.flags.iter().any(|f| f == "onlyStrict") {
             format!("\"use strict\";\n{}", t.src)

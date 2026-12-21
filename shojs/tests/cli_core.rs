@@ -265,3 +265,20 @@ fn es_module_mjs_files_and_input_type_module() {
         "expected timer error on stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn framed_session_reply_distinguishes_value_starting_with_error_prefix() {
+    // A legitimate JS return value beginning with `"Error: "` must exit 0 and
+    // print on stdout rather than being misclassified as a guest exception.
+    let out = run_shojs(&["-p", "'Error: not actually an exception'"], None);
+    assert!(
+        out.status.success(),
+        "expected exit 0, got status={:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "Error: not actually an exception\n"
+    );
+}

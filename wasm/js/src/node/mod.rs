@@ -52,12 +52,11 @@ pub struct NodeBootConfig {
 }
 
 impl NodeBootConfig {
-    pub fn parse(body: &str) -> Self {
+    /// Parses a length-prefixed `(key, value)` payload from
+    /// [`sho_abi::session::SessionReq::NodeHost`].
+    pub fn parse_framed(payload: &[u8]) -> Self {
         let mut cfg = Self::default();
-        for line in body.lines() {
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
+        for (k, v) in sho_abi::session::KvIter::new(payload) {
             match k {
                 "svc_call" => cfg.svc_call = v.parse().unwrap_or(0),
                 "evt_rx" => cfg.evt_rx = v.parse().unwrap_or(0),

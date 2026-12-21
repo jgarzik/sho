@@ -28,6 +28,7 @@ pub mod wit;
 pub mod abi {
     pub use crate::kernel::MAX_DOMAIN_INFLIGHT_IO_BYTES;
     pub use sho_abi::ring::*;
+    pub use sho_abi::session;
 }
 
 pub(crate) mod compile;

@@ -12,7 +12,8 @@ use shoken::Kernel;
 use crate::cli::{CliError, JsModules, build_node_argv};
 use crate::runner::{
     BootOutcome, GuestReply, NodeDomain, NodeDomainConfig, RunOptions, decode_guest_reply,
-    default_log_sink, parse_guest_reply, validate_module_spec,
+    default_log_sink, encode_register_module_frame, encode_run_module_frame, parse_guest_reply,
+    validate_module_spec,
 };
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 
@@ -395,8 +396,8 @@ pub(crate) fn run_js_module(
     }
 
     for (mod_spec, mod_src) in &bundle {
-        let msg = format!("\0MOD\n{mod_spec}\n{mod_src}");
-        if domain.send(msg.into_bytes()).is_err() {
+        let msg = encode_register_module_frame(mod_spec, mod_src);
+        if domain.send(msg).is_err() {
             return domain.finish_with_trap_check(Err(CliError::Runtime(
                 "guest domain closed while registering ES module".to_owned(),
             )));
@@ -418,7 +419,7 @@ pub(crate) fn run_js_module(
             }
         }
     }
-    domain.send(format!("\0RUN_MOD\n{entry_spec}").into_bytes())?;
+    domain.send(encode_run_module_frame(&entry_spec))?;
 
     let (outcome, out_rx) = domain.finish();
     match outcome.result {

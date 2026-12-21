@@ -66,19 +66,38 @@ pub(super) enum GuestReply {
 }
 
 pub(super) fn parse_guest_reply(reply: &[u8]) -> GuestReply {
-    let s = String::from_utf8_lossy(reply);
-    if let Some(rest) = s.strip_prefix("\0EXIT") {
-        let (code_str, body) = rest.split_once('\n').unwrap_or((rest, ""));
-        let code = code_str.trim().parse::<i32>().unwrap_or(0);
-        GuestReply::Exit {
+    match sho_abi::session::decode_reply(reply) {
+        Some(sho_abi::session::SessionReply::Exit { code, body }) => GuestReply::Exit {
             code,
             body: body.to_owned(),
-        }
-    } else if s.starts_with("Error: ") {
-        GuestReply::Error(s.into_owned())
-    } else {
-        GuestReply::Value(s.into_owned())
+        },
+        Some(sho_abi::session::SessionReply::Error(err)) => GuestReply::Error(err.to_owned()),
+        Some(sho_abi::session::SessionReply::Value(val)) => GuestReply::Value(val.to_owned()),
+        None => GuestReply::Error(format!(
+            "Error: malformed guest session reply ({} bytes)",
+            reply.len()
+        )),
     }
+}
+
+pub(super) fn encode_register_module_frame(spec: &str, source: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + spec.len() + source.len());
+    out.extend_from_slice(&sho_abi::session::frame_header(
+        sho_abi::session::REQ_REGISTER_MODULE,
+    ));
+    out.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+    out.extend_from_slice(spec.as_bytes());
+    out.extend_from_slice(source.as_bytes());
+    out
+}
+
+pub(super) fn encode_run_module_frame(spec: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + spec.len());
+    out.extend_from_slice(&sho_abi::session::frame_header(
+        sho_abi::session::REQ_RUN_MODULE,
+    ));
+    out.extend_from_slice(spec.as_bytes());
+    out
 }
 
 pub(super) fn decode_guest_reply(reply: &[u8], print_result: bool) -> Result<u8, CliError> {
@@ -390,8 +409,11 @@ impl Drop for NodeDomain {
     }
 }
 
-fn sanitize_boot_line_value(raw: &str) -> String {
-    raw.replace('\r', "\\u000d").replace('\n', "\\u000a")
+fn push_boot_kv(out: &mut Vec<u8>, key: &str, val: &str) {
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+    out.extend_from_slice(val.as_bytes());
 }
 
 fn format_node_boot_envelope(
@@ -402,38 +424,40 @@ fn format_node_boot_envelope(
     dirs: &[(u32, String, bool)],
     params: &BootParams<'_>,
 ) -> Vec<u8> {
-    let mut s = String::from("\0NODE_HOST\n");
-    s.push_str(&format!("svc_call={svc_call}\n"));
-    s.push_str(&format!("evt_rx={evt_rx}\n"));
-    s.push_str(&format!("parent_rx={parent_rx}\n"));
-    s.push_str(&format!("parent_tx={parent_tx}\n"));
-    s.push_str(&format!("worker_id={}\n", params.worker_id));
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&sho_abi::session::frame_header(
+        sho_abi::session::REQ_NODE_HOST,
+    ));
+    push_boot_kv(&mut out, "svc_call", &svc_call.to_string());
+    push_boot_kv(&mut out, "evt_rx", &evt_rx.to_string());
+    push_boot_kv(&mut out, "parent_rx", &parent_rx.to_string());
+    push_boot_kv(&mut out, "parent_tx", &parent_tx.to_string());
+    push_boot_kv(&mut out, "worker_id", &params.worker_id.to_string());
     if let Some(wd) = params.worker_data {
-        let safe = sanitize_boot_line_value(wd);
-        s.push_str(&format!("worker_data={safe}\n"));
+        push_boot_kv(&mut out, "worker_data", wd);
     }
     for (h, path, writable) in dirs {
-        let safe = sanitize_boot_line_value(path);
-        s.push_str(&format!("dir={h}:{safe}\n"));
+        push_boot_kv(&mut out, "dir", &format!("{h}:{path}"));
         if !writable {
-            s.push_str(&format!("ro_dir={h}\n"));
+            push_boot_kv(&mut out, "ro_dir", &h.to_string());
         }
     }
     for c in params.conditions {
-        let safe = sanitize_boot_line_value(c);
-        s.push_str(&format!("cond={safe}\n"));
+        push_boot_kv(&mut out, "cond", c);
     }
     for r in params.preloads {
-        let safe = sanitize_boot_line_value(r);
-        s.push_str(&format!("require={safe}\n"));
+        push_boot_kv(&mut out, "require", r);
     }
     if let Some(ep) = params.entry_path {
-        let safe = sanitize_boot_line_value(ep);
-        s.push_str(&format!("entry={safe}\n"));
+        push_boot_kv(&mut out, "entry", ep);
     }
-    s.push_str(&format!("mode={}\n", params.mode));
-    s.push_str(&format!("print={}\n", u8::from(params.print_result)));
-    s.into_bytes()
+    push_boot_kv(&mut out, "mode", params.mode);
+    push_boot_kv(
+        &mut out,
+        "print",
+        if params.print_result { "1" } else { "0" },
+    );
+    out
 }
 
 pub(crate) fn run_bytes(

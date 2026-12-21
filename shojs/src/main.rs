@@ -396,7 +396,10 @@ mod tests {
         );
         assert_eq!(outcome.logs, vec!["ok".to_owned()]);
         let reply = out_rx.recv_host().expect("js reply");
-        assert_eq!(String::from_utf8(reply).unwrap(), "43");
+        assert_eq!(
+            sho_abi::session::decode_reply(&reply),
+            Some(sho_abi::session::SessionReply::Value("43"))
+        );
     }
 
     #[test]

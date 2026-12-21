@@ -344,7 +344,7 @@ fn es_recursion_limit_and_default_deny_code_load() {
 
     let outcome = handle.join();
     assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
-    let reply = String::from_utf8(out_rx.recv_host().unwrap()).unwrap();
+    let reply = common::decode_session_reply_text(&out_rx.recv_host().unwrap());
     assert!(
         reply.starts_with("Error: RangeError:"),
         "expected capability denial error, got: {reply}"
@@ -2729,64 +2729,83 @@ fn host_timers_and_event_loop_over_op_timeout() {
 
 #[test]
 fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
-    let replies = eval_batch(&[
-        // Register virtual module graph over IPC control envelope:
-        "\0MOD\n/counter.mjs\nexport let count = 1;\nexport function inc() { count += 10; return count; }\nexport default 99;\n",
-        "\0MOD\n/barrel.mjs\nexport { count as total, inc } from './counter.mjs';\nexport * from './counter.mjs';\nexport * as counterNs from './counter.mjs';\n",
+    let replies = common::eval_js_frames(&[
+        // Register virtual module graph over framed session protocol:
+        common::encode_register_module(
+            "/counter.mjs",
+            "export let count = 1;\nexport function inc() { count += 10; return count; }\nexport default 99;\n",
+        ),
+        common::encode_register_module(
+            "/barrel.mjs",
+            "export { count as total, inc } from './counter.mjs';\nexport * from './counter.mjs';\nexport * as counterNs from './counter.mjs';\n",
+        ),
         // Mutual recursion across cyclic modules (a.mjs <-> b.mjs):
-        "\0MOD\n/cyc_a.mjs\nimport { isOdd } from './cyc_b.mjs';\nexport function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\nexport const tagA = 'A:' + isOdd(3);\n",
-        "\0MOD\n/cyc_b.mjs\nimport { isEven } from './cyc_a.mjs';\nexport function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\nexport const tagB = 'B:' + isEven(4);\n",
-        "\0MOD\n/bad_link.mjs\nimport { nope } from './counter.mjs';\nexport const x = nope;\n",
-        "\0MOD\n/app/leaf.mjs\nexport const leafVal = 777;\n",
-        "\0MOD\n/app/caller.mjs\n\
-        export function loadLeafLater() {\n\
-            return new Promise((resolve) => {\n\
-                setTimeout(() => import('./leaf.mjs').then(ns => resolve(ns.leafVal)), 1);\n\
-            });\n\
-        }\n\
-        export async function loadLeafAsync() {\n\
-            await 0;\n\
-            const ns = await import('./leaf.mjs');\n\
-            return ns.leafVal;\n\
-        }\n",
+        common::encode_register_module(
+            "/cyc_a.mjs",
+            "import { isOdd } from './cyc_b.mjs';\nexport function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\nexport const tagA = 'A:' + isOdd(3);\n",
+        ),
+        common::encode_register_module(
+            "/cyc_b.mjs",
+            "import { isEven } from './cyc_a.mjs';\nexport function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\nexport const tagB = 'B:' + isEven(4);\n",
+        ),
+        common::encode_register_module(
+            "/bad_link.mjs",
+            "import { nope } from './counter.mjs';\nexport const x = nope;\n",
+        ),
+        common::encode_register_module("/app/leaf.mjs", "export const leafVal = 777;\n"),
+        common::encode_register_module(
+            "/app/caller.mjs",
+            "export function loadLeafLater() {\n\
+                return new Promise((resolve) => {\n\
+                    setTimeout(() => import('./leaf.mjs').then(ns => resolve(ns.leafVal)), 1);\n\
+                });\n\
+            }\n\
+            export async function loadLeafAsync() {\n\
+                await 0;\n\
+                const ns = await import('./leaf.mjs');\n\
+                return ns.leafVal;\n\
+            }\n",
+        ),
         // Entry module testing live bindings, frozen namespace, immutable import error, import.meta, cycles, direct eval, failed-link retry, and async/timer dynamic import():
-        "\0MOD\n/main.mjs\n\
-        import defVal, { count, inc } from './counter.mjs';\n\
-        import * as barrel from './barrel.mjs';\n\
-        import { tagA, isEven } from './cyc_a.mjs';\n\
-        import { tagB } from './cyc_b.mjs';\n\
-        import { loadLeafLater, loadLeafAsync } from './app/caller.mjs';\n\
-        const modLocal = 5;\n\
-        const before = [defVal, count, barrel.total, barrel.counterNs.count];\n\
-        inc();\n\
-        const after = [count, barrel.total, barrel.counterNs.count];\n\
-        let mutImportErr = false;\n\
-        try { count = 0; } catch (e) { mutImportErr = e instanceof TypeError; }\n\
-        const nsOk =\n\
-            Object.getPrototypeOf(barrel) === null &&\n\
-            barrel[Symbol.toStringTag] === 'Module' &&\n\
-            Object.isFrozen(barrel) &&\n\
-            !('default' in barrel);\n\
-        const metaOk = import.meta.url === '/main.mjs';\n\
-        const cycOk = tagA === 'A:true' && tagB === 'B:true' && isEven(10) === true;\n\
-        const evalOk = eval('modLocal + count + barrel.total') === 27;\n\
-        globalThis.__modOut = { before, after, mutImportErr, nsOk, metaOk, cycOk, evalOk };\n\
-        import('./counter.mjs').then(ns => {\n\
-            globalThis.__modOut.dynOk = ns.default === 99 && ns.count === 11 && ns[Symbol.toStringTag] === 'Module';\n\
-        });\n\
-        import('./does_not_exist.mjs').catch(e => {\n\
-            globalThis.__modOut.dynErr = e instanceof SyntaxError;\n\
-        });\n\
-        import('./bad_link.mjs').catch(e1 => {\n\
-            return import('./bad_link.mjs').catch(e2 => {\n\
-                globalThis.__modOut.badLinkRetryOk = (e1 instanceof SyntaxError) && (e2 instanceof SyntaxError);\n\
+        common::encode_register_module(
+            "/main.mjs",
+            "import defVal, { count, inc } from './counter.mjs';\n\
+            import * as barrel from './barrel.mjs';\n\
+            import { tagA, isEven } from './cyc_a.mjs';\n\
+            import { tagB } from './cyc_b.mjs';\n\
+            import { loadLeafLater, loadLeafAsync } from './app/caller.mjs';\n\
+            const modLocal = 5;\n\
+            const before = [defVal, count, barrel.total, barrel.counterNs.count];\n\
+            inc();\n\
+            const after = [count, barrel.total, barrel.counterNs.count];\n\
+            let mutImportErr = false;\n\
+            try { count = 0; } catch (e) { mutImportErr = e instanceof TypeError; }\n\
+            const nsOk =\n\
+                Object.getPrototypeOf(barrel) === null &&\n\
+                barrel[Symbol.toStringTag] === 'Module' &&\n\
+                Object.isFrozen(barrel) &&\n\
+                !('default' in barrel);\n\
+            const metaOk = import.meta.url === '/main.mjs';\n\
+            const cycOk = tagA === 'A:true' && tagB === 'B:true' && isEven(10) === true;\n\
+            const evalOk = eval('modLocal + count + barrel.total') === 27;\n\
+            globalThis.__modOut = { before, after, mutImportErr, nsOk, metaOk, cycOk, evalOk };\n\
+            import('./counter.mjs').then(ns => {\n\
+                globalThis.__modOut.dynOk = ns.default === 99 && ns.count === 11 && ns[Symbol.toStringTag] === 'Module';\n\
             });\n\
-        });\n\
-        Promise.all([loadLeafLater(), loadLeafAsync()]).then(([v1, v2]) => {\n\
-            globalThis.__modOut.lexDynOk = (v1 === 777 && v2 === 777);\n\
-        });\n",
-        "\0RUN_MOD\n/main.mjs",
-        "JSON.stringify(globalThis.__modOut)",
+            import('./does_not_exist.mjs').catch(e => {\n\
+                globalThis.__modOut.dynErr = e instanceof SyntaxError;\n\
+            });\n\
+            import('./bad_link.mjs').catch(e1 => {\n\
+                return import('./bad_link.mjs').catch(e2 => {\n\
+                    globalThis.__modOut.badLinkRetryOk = (e1 instanceof SyntaxError) && (e2 instanceof SyntaxError);\n\
+                });\n\
+            });\n\
+            Promise.all([loadLeafLater(), loadLeafAsync()]).then(([v1, v2]) => {\n\
+                globalThis.__modOut.lexDynOk = (v1 === 777 && v2 === 777);\n\
+            });\n",
+        ),
+        common::encode_run_module("/main.mjs"),
+        b"JSON.stringify(globalThis.__modOut)".to_vec(),
     ]);
     assert_eq!(replies[8], "undefined");
     assert_eq!(
@@ -2797,9 +2816,12 @@ fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
 
 #[test]
 fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
-    let replies = eval_batch(&[
-        "\0MOD\n/secret.mjs\nlet secret = 100;\nexport function addSecret(x) { secret += x; return secret; }\nexport const label = 'realm-mod';\nexport const obj = { leak: true };\n",
-        r#"
+    let replies = common::eval_js_frames(&[
+        common::encode_register_module(
+            "/secret.mjs",
+            "let secret = 100;\nexport function addSecret(x) { secret += x; return secret; }\nexport const label = 'realm-mod';\nexport const obj = { leak: true };\n",
+        ),
+        br#"
         // 1. Isolation: separate globalThis and distinct intrinsics
         globalThis.outerVar = "parent";
         const r = new ShadowRealm();
@@ -2863,8 +2885,8 @@ fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
         ]).then(([v1, v2, v3, v4]) => {
             globalThis.__srRes.impOk = v1 === 123 && v2 === "realm-mod" && v3 === true && v4 === true;
         });
-        "#,
-        "JSON.stringify(globalThis.__srRes)",
+        "#.to_vec(),
+        b"JSON.stringify(globalThis.__srRes)".to_vec(),
     ]);
     assert_eq!(
         replies[2],

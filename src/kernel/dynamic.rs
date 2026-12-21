@@ -29,6 +29,7 @@ use crate::ipc::{CapTable, lock_unpoisoned};
 use crate::runtime::try_reserve_code_bytes;
 use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, LinkError, Val};
 use crate::trap::{Trap, TrapCode};
+use sho_abi::session::{GUEST_EXPORT_ALLOC, GUEST_EXPORT_FREE, GUEST_EXPORT_IMPORT_CALLBACK};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -1122,9 +1123,9 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
     let Some(js_inst_id) = caller.caller_instance() else {
         return err(RING_EINVAL, 0);
     };
-    let alloc_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_alloc");
-    let import_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_js_import");
-    let free_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_free");
+    let alloc_fn = caller.resolve_instance_export_func(js_inst_id, GUEST_EXPORT_ALLOC);
+    let import_fn = caller.resolve_instance_export_func(js_inst_id, GUEST_EXPORT_IMPORT_CALLBACK);
+    let free_fn = caller.resolve_instance_export_func(js_inst_id, GUEST_EXPORT_FREE);
 
     let declared_imports_len = compiled.validated().map_or(0, |v| v.module().imports.len());
     if num_imports != declared_imports_len {

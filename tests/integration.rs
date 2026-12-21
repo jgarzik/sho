@@ -46,7 +46,7 @@ fn eval_js_scripts(
     let outcome = handle.join();
     let mut replies = Vec::new();
     while let Ok(msg) = out_rx.recv_host() {
-        replies.push(String::from_utf8(msg).unwrap());
+        replies.push(common::decode_session_reply_text(&msg));
     }
     (outcome, replies)
 }
@@ -155,7 +155,10 @@ fn malicious_infinite_loop_js_is_preempted_and_terminated_without_starving_peers
 
     let ok_out = ok_handle.join();
     assert_eq!(ok_out.result, Ok(vec![Val::I32(0)]));
-    assert_eq!(ok_out_rx.recv_host().unwrap(), b"55");
+    assert_eq!(
+        common::decode_session_reply_text(&ok_out_rx.recv_host().unwrap()),
+        "55"
+    );
 
     let bad_out = bad_handle.join();
     assert_eq!(bad_out.result, Err(Trap::OutOfFuel));
@@ -226,8 +229,14 @@ fn two_isolated_js_domains_communicate_over_kernel_capability_ipc() {
 
     assert_eq!(dom_a.join().result, Ok(vec![Val::I32(0)]));
     assert_eq!(dom_b.join().result, Ok(vec![Val::I32(0)]));
-    assert_eq!(a_out_rx.recv_host().unwrap(), b"got:42");
-    assert_eq!(b_out_rx.recv_host().unwrap(), b"served");
+    assert_eq!(
+        common::decode_session_reply_text(&a_out_rx.recv_host().unwrap()),
+        "got:42"
+    );
+    assert_eq!(
+        common::decode_session_reply_text(&b_out_rx.recv_host().unwrap()),
+        "served"
+    );
 }
 
 #[test]
@@ -262,7 +271,7 @@ fn smp_parallel_js_domains_spawn_and_teardown_cleanly() {
     for (i, rx) in receivers {
         let expected = format!("{}", i * i + 1);
         assert_eq!(
-            String::from_utf8(rx.recv_host().unwrap()).unwrap(),
+            common::decode_session_reply_text(&rx.recv_host().unwrap()),
             expected
         );
     }
@@ -557,7 +566,10 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
                 }
             }
         }
-        assert_eq!(got_msg, Some(b"42".to_vec()));
+        assert_eq!(
+            got_msg.as_deref().map(common::decode_session_reply_text),
+            Some("42".to_owned())
+        );
     }
 
     // 2. Drive 16 concurrent JS domains + timers + cancellation through one `CompletionRing`.
@@ -615,7 +627,7 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
                     let CqeResult::Received(Ok(bytes)) = cqe.result else {
                         panic!("expected Received(Ok), got {:?}", cqe.result);
                     };
-                    replies[idx] = Some(String::from_utf8(bytes).unwrap());
+                    replies[idx] = Some(common::decode_session_reply_text(&bytes));
                     expected_replies += 1;
                 }
                 300..=315 => {

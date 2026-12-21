@@ -4,17 +4,19 @@
 //! - [`broker`]: `HostServiceBroker` `OP_IPC_CALL` service opcodes and event tags.
 //! - [`shcp`]: `SHCP` v3 Component Model execution-plan binary tags.
 //! - [`dom`]: shared `shomado-dom` handle, error, kind, namespace, and key enums.
+//! - [`session`]: framed `eval_ipc` session protocol and guest hook export names.
 
 #![no_std]
 
 pub mod broker;
 pub mod dom;
 pub mod ring;
+pub mod session;
 pub mod shcp;
 
 #[cfg(test)]
 mod tests {
-    use super::{broker, dom, ring, shcp};
+    use super::{broker, dom, ring, session, shcp};
 
     fn assert_unique<T: Copy + Eq + core::fmt::Debug>(label: &str, items: &[T]) {
         for i in 0..items.len() {
@@ -220,5 +222,46 @@ mod tests {
         for raw in [-1i64, -2, -3, -4, -5] {
             assert_eq!(dom::DomError::from_i64(raw) as i64, raw);
         }
+        assert_unique(
+            "session req tag",
+            &[
+                session::REQ_LAZY_FORCE,
+                session::REQ_LAZY_DISABLE,
+                session::REQ_RESET,
+                session::REQ_RESET_TEST262,
+                session::REQ_TEST262_HOST,
+                session::REQ_NODE_HOST,
+                session::REQ_SET_BASE,
+                session::REQ_REGISTER_MODULE,
+                session::REQ_RUN_MODULE,
+            ],
+        );
+        assert_unique(
+            "session reply tag",
+            &[
+                session::REPLY_VALUE,
+                session::REPLY_ERROR,
+                session::REPLY_EXIT,
+            ],
+        );
+        // Framed value starting with `"Error: "` decodes unambiguously as `Value`.
+        let mut raw = [0u8; 16];
+        raw[..2].copy_from_slice(&session::frame_header(session::REPLY_VALUE));
+        raw[2..14].copy_from_slice(b"Error: hello");
+        assert_eq!(
+            session::decode_reply(&raw[..14]),
+            Some(session::SessionReply::Value("Error: hello"))
+        );
+        // Framed exit preserves negative/positive exit codes and body.
+        let mut exit_raw = [0u8; 10];
+        exit_raw[..6].copy_from_slice(&session::exit_reply_header(42));
+        exit_raw[6..10].copy_from_slice(b"done");
+        assert_eq!(
+            session::decode_reply(&exit_raw),
+            Some(session::SessionReply::Exit {
+                code: 42,
+                body: "done",
+            })
+        );
     }
 }

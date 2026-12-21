@@ -617,11 +617,11 @@ fn nested_then_and_map_set_compile_linearly() {
 
 #[test]
 fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
-    let replies = eval_batch(&[
-        "\0LAZY_FORCE\n",
+    let replies = common::eval_js_frames(&[
+        shoken::abi::session::frame_header(shoken::abi::session::REQ_LAZY_FORCE).to_vec(),
         // 1. Closures, sibling reuse, mutation, nested 3-deep lazy functions,
         //    named function expression recursion, arrow lexical `this`/`arguments`.
-        r#"(() => {
+        br#"(() => {
             let shared = 10;
             function makeAdder(base) {
                 const delta = base + shared;
@@ -657,10 +657,11 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
                 arrowRes: obj.getThisAndArgs(3, 4),
                 getterRes: obj.doubled,
             });
-        })()"#,
+        })()"#
+            .to_vec(),
         // 2. Constructors, `new.target`, class methods, `super`, `#private`,
         //    direct `eval`, generators, dense `Array.prototype.map`, and early syntax errors.
-        r#"(() => {
+        br#"(() => {
             function Box(x) {
                 this.x = x;
                 this.nt = new.target === Box;
@@ -710,9 +711,10 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
                 mapped,
                 threwSyntax,
             });
-        })()"#,
+        })()"#
+            .to_vec(),
         // 3. Async lazy function + microtask drain.
-        r#"(() => {
+        br#"(() => {
             async function asyncAdd(a, b) {
                 const x = await Promise.resolve(a + 10);
                 return x + b;
@@ -720,15 +722,22 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
             globalThis.__lazy_async = 0;
             asyncAdd(5, 7).then((v) => { globalThis.__lazy_async = v; });
             return "scheduled";
-        })()"#,
-        "String(globalThis.__lazy_async)",
+        })()"#
+            .to_vec(),
+        b"String(globalThis.__lazy_async)".to_vec(),
         // 4. ES module with lazy exported function reading live binding + `import.meta`.
-        "\0MOD\n/lazy_dep.mjs\nexport let counter = 1;\nexport function bump(n) { counter += n; return counter; }\n",
-        "\0MOD\n/lazy_main.mjs\nimport { counter, bump } from '/lazy_dep.mjs';\nexport function readState(k) {\n  const after = bump(k);\n  return after * 10 + counter + (import.meta.url.endsWith('lazy_main.mjs') ? 1 : 0);\n}\nglobalThis.__lazy_mod = readState(4);\n",
-        "\0RUN_MOD\n/lazy_main.mjs",
-        "String(globalThis.__lazy_mod)",
+        common::encode_register_module(
+            "/lazy_dep.mjs",
+            "export let counter = 1;\nexport function bump(n) { counter += n; return counter; }\n",
+        ),
+        common::encode_register_module(
+            "/lazy_main.mjs",
+            "import { counter, bump } from '/lazy_dep.mjs';\nexport function readState(k) {\n  const after = bump(k);\n  return after * 10 + counter + (import.meta.url.endsWith('lazy_main.mjs') ? 1 : 0);\n}\nglobalThis.__lazy_mod = readState(4);\n",
+        ),
+        common::encode_run_module("/lazy_main.mjs"),
+        b"String(globalThis.__lazy_mod)".to_vec(),
         // 5. Repeated calls across heavy GC churn keep nested lazy children alive.
-        r#"(() => {
+        br#"(() => {
             function outer(x) {
                 function inner(y) { return y * 3 + x; }
                 return inner(x + 1);
@@ -739,7 +748,8 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
                 sum += outer(junk.a & 7);
             }
             return String(sum);
-        })()"#,
+        })()"#
+            .to_vec(),
     ]);
     assert_eq!(replies[0], "ok");
     assert_eq!(

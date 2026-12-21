@@ -98,12 +98,54 @@ pub fn js_domain_spec(compiled: Arc<Module>) -> DomainSpec {
         .with_linked_module("regexp", regexp_module())
 }
 
-/// Evaluates a sequential batch of JS scripts in a fresh `shomado_js` domain
-/// with logging and dynamic code loading enabled, returning all UTF-8 replies.
-pub fn eval_js_batch(scripts: &[&str]) -> Vec<String> {
+/// Encodes a framed `REQ_REGISTER_MODULE` request for `eval_ipc`.
+pub fn encode_register_module(spec: &str, source: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + spec.len() + source.len());
+    out.extend_from_slice(&shoken::abi::session::frame_header(
+        shoken::abi::session::REQ_REGISTER_MODULE,
+    ));
+    out.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+    out.extend_from_slice(spec.as_bytes());
+    out.extend_from_slice(source.as_bytes());
+    out
+}
+
+/// Encodes a framed `REQ_RUN_MODULE` request for `eval_ipc`.
+pub fn encode_run_module(spec: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + spec.len());
+    out.extend_from_slice(&shoken::abi::session::frame_header(
+        shoken::abi::session::REQ_RUN_MODULE,
+    ));
+    out.extend_from_slice(spec.as_bytes());
+    out
+}
+
+/// Encodes a framed `REQ_SET_BASE` request for `eval_ipc`.
+pub fn encode_set_base(spec: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + spec.len());
+    out.extend_from_slice(&shoken::abi::session::frame_header(
+        shoken::abi::session::REQ_SET_BASE,
+    ));
+    out.extend_from_slice(spec.as_bytes());
+    out
+}
+
+/// Decodes a framed `eval_ipc` reply payload into its display string.
+pub fn decode_session_reply_text(raw: &[u8]) -> String {
+    match shoken::abi::session::decode_reply(raw) {
+        Some(shoken::abi::session::SessionReply::Value(s))
+        | Some(shoken::abi::session::SessionReply::Error(s)) => s.to_owned(),
+        Some(shoken::abi::session::SessionReply::Exit { body, .. }) => body.to_owned(),
+        None => String::from_utf8_lossy(raw).into_owned(),
+    }
+}
+
+/// Evaluates raw framed or script messages in a fresh `shomado_js` domain and
+/// returns all decoded reply strings.
+pub fn eval_js_frames(frames: &[Vec<u8>]) -> Vec<String> {
     let kernel = Kernel::new(1);
-    let (in_tx, in_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
+    let (in_tx, in_rx) = kernel.create_channel(frames.len().max(1) + 2, 256 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(frames.len().max(1) + 2, 256 * 1024);
 
     let mut caps = CapTable::new();
     caps.set_allow_log(true);
@@ -120,8 +162,8 @@ pub fn eval_js_batch(scripts: &[&str]) -> Vec<String> {
     };
 
     let handle = kernel.spawn(spec).unwrap();
-    for s in scripts {
-        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
+    for f in frames {
+        in_tx.send_host(f.clone()).unwrap();
     }
     drop(in_tx);
 
@@ -134,9 +176,16 @@ pub fn eval_js_batch(scripts: &[&str]) -> Vec<String> {
     );
     let mut replies = Vec::new();
     while let Ok(msg) = out_rx.recv_host() {
-        replies.push(String::from_utf8(msg).unwrap());
+        replies.push(decode_session_reply_text(&msg));
     }
     replies
+}
+
+/// Evaluates a sequential batch of JS scripts in a fresh `shomado_js` domain
+/// with logging and dynamic code loading enabled, returning all decoded replies.
+pub fn eval_js_batch(scripts: &[&str]) -> Vec<String> {
+    let frames: Vec<Vec<u8>> = scripts.iter().map(|s| s.as_bytes().to_vec()).collect();
+    eval_js_frames(&frames)
 }
 
 /// Evaluates a single JS script in a fresh `shomado_js` domain and returns its reply.
