@@ -30,6 +30,12 @@ pub enum ConformanceError {
         expected_params: usize,
         actual_params: usize,
     },
+    FuncAsyncMismatch {
+        direction: &'static str,
+        name: String,
+        expected_async: bool,
+        actual_async: bool,
+    },
     MissingInterfaceMember {
         direction: &'static str,
         interface: String,
@@ -67,6 +73,15 @@ impl fmt::Display for ConformanceError {
             } => write!(
                 f,
                 "{direction} function `{name}` parameter count mismatch: WIT world expects {expected_params}, component has {actual_params}"
+            ),
+            Self::FuncAsyncMismatch {
+                direction,
+                name,
+                expected_async,
+                actual_async,
+            } => write!(
+                f,
+                "{direction} function `{name}` async modifier mismatch: WIT world expects async={expected_async}, component has async={actual_async}"
             ),
             Self::MissingInterfaceMember {
                 direction,
@@ -290,15 +305,23 @@ fn check_import_desc(
             }
         }
         (WorldExtern::Func(f), ExternDesc::Func(ty_idx)) => {
-            if let Some(Some(ComponentType::Func(cft))) = type_space.get(*ty_idx as usize)
-                && cft.params.len() != f.params.len()
-            {
-                errors.push(ConformanceError::FuncArityMismatch {
-                    direction: "import",
-                    name: name.to_owned(),
-                    expected_params: f.params.len(),
-                    actual_params: cft.params.len(),
-                });
+            if let Some(Some(ComponentType::Func(cft))) = type_space.get(*ty_idx as usize) {
+                if cft.params.len() != f.params.len() {
+                    errors.push(ConformanceError::FuncArityMismatch {
+                        direction: "import",
+                        name: name.to_owned(),
+                        expected_params: f.params.len(),
+                        actual_params: cft.params.len(),
+                    });
+                }
+                if cft.is_async != f.is_async {
+                    errors.push(ConformanceError::FuncAsyncMismatch {
+                        direction: "import",
+                        name: name.to_owned(),
+                        expected_async: f.is_async,
+                        actual_async: cft.is_async,
+                    });
+                }
             }
         }
         (WorldExtern::Interface { .. }, other) => errors.push(ConformanceError::SortMismatch {
@@ -465,14 +488,23 @@ fn check_export_sort(
             };
             if let Some(ti) = ty_idx
                 && let Some(Some(ComponentType::Func(cft))) = type_space.get(ti as usize)
-                && cft.params.len() != f.params.len()
             {
-                errors.push(ConformanceError::FuncArityMismatch {
-                    direction: "export",
-                    name: name.to_owned(),
-                    expected_params: f.params.len(),
-                    actual_params: cft.params.len(),
-                });
+                if cft.params.len() != f.params.len() {
+                    errors.push(ConformanceError::FuncArityMismatch {
+                        direction: "export",
+                        name: name.to_owned(),
+                        expected_params: f.params.len(),
+                        actual_params: cft.params.len(),
+                    });
+                }
+                if cft.is_async != f.is_async {
+                    errors.push(ConformanceError::FuncAsyncMismatch {
+                        direction: "export",
+                        name: name.to_owned(),
+                        expected_async: f.is_async,
+                        actual_async: cft.is_async,
+                    });
+                }
             }
         }
         (WorldExtern::Interface { .. }, other) => errors.push(ConformanceError::SortMismatch {

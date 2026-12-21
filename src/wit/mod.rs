@@ -163,6 +163,7 @@ pub enum PrimitiveType {
     F64,
     Char,
     String,
+    ErrorContext,
 }
 
 /// Type expression inside a WIT declaration or function signature.

@@ -128,6 +128,7 @@ impl<'a> Parser<'a> {
             TokenKind::Borrow => "borrow".to_owned(),
             TokenKind::Future => "future".to_owned(),
             TokenKind::Stream => "stream".to_owned(),
+            TokenKind::ErrorContext => "error-context".to_owned(),
             TokenKind::Flags => "flags".to_owned(),
             TokenKind::Enum => "enum".to_owned(),
             TokenKind::Record => "record".to_owned(),
@@ -905,6 +906,10 @@ impl<'a> Parser<'a> {
             TokenKind::StringKw => {
                 self.advance();
                 Ok(TypeRef::Primitive(PrimitiveType::String))
+            }
+            TokenKind::ErrorContext => {
+                self.advance();
+                Ok(TypeRef::Primitive(PrimitiveType::ErrorContext))
             }
             TokenKind::List => {
                 self.advance();

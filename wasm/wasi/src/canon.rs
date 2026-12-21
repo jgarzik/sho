@@ -88,11 +88,16 @@ pub enum ResolvedType {
     Own(ResourceExpectation),
     /// Borrowed resource with expected runtime or host type identity.
     Borrow(ResourceExpectation),
+    /// Async future handle (`future<T?>`).
+    Future(Option<Box<ResolvedType>>),
+    /// Async stream handle (`stream<T?>`).
+    Stream(Option<Box<ResolvedType>>),
 }
 
 /// Resolved Canonical ABI function signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedFuncType {
+    pub is_async: bool,
     pub params: Vec<ResolvedType>,
     pub result: Option<ResolvedType>,
 }
@@ -113,6 +118,7 @@ pub enum CanonVal {
     F64(f64),
     Char(char),
     String(String),
+    ErrorContext(u32),
     Record(Vec<CanonVal>),
     Variant(u32, Option<Box<CanonVal>>),
     List(Vec<CanonVal>),
@@ -123,6 +129,8 @@ pub enum CanonVal {
     Result(Result<Option<Box<CanonVal>>, Option<Box<CanonVal>>>),
     Own(u32),
     Borrow(u32),
+    Future(u32),
+    Stream(u32),
 }
 
 /// Resolves a scope-local [`PlanValType`] into a self-contained [`ResolvedType`].
@@ -224,6 +232,14 @@ pub fn resolve_val_type(
                         };
                         Ok(ResolvedType::Borrow(exp))
                     }
+                    PlanDefinedType::Future(inner) => Ok(ResolvedType::Future(match inner {
+                        None => None,
+                        Some(t) => Some(Box::new(resolve_val_type(*t, types, depth + 1)?)),
+                    })),
+                    PlanDefinedType::Stream(inner) => Ok(ResolvedType::Stream(match inner {
+                        None => None,
+                        Some(t) => Some(Box::new(resolve_val_type(*t, types, depth + 1)?)),
+                    })),
                 },
                 _ => Err(format!("type index {idx} is not a value type")),
             }
@@ -243,7 +259,11 @@ pub fn resolve_func_type(
         None => None,
         Some(vt) => Some(resolve_val_type(vt, types, 0)?),
     };
-    Ok(ResolvedFuncType { params, result })
+    Ok(ResolvedFuncType {
+        is_async: ft.is_async,
+        params,
+        result,
+    })
 }
 
 #[inline]
@@ -281,12 +301,19 @@ pub fn size_align(ty: &ResolvedType) -> Result<(u32, u32), String> {
         ResolvedType::Prim(p) => Ok(match p {
             PlanPrim::Bool | PlanPrim::S8 | PlanPrim::U8 => (1, 1),
             PlanPrim::S16 | PlanPrim::U16 => (2, 2),
-            PlanPrim::S32 | PlanPrim::U32 | PlanPrim::F32 | PlanPrim::Char => (4, 4),
+            PlanPrim::S32
+            | PlanPrim::U32
+            | PlanPrim::F32
+            | PlanPrim::Char
+            | PlanPrim::ErrorContext => (4, 4),
             PlanPrim::S64 | PlanPrim::U64 | PlanPrim::F64 => (8, 8),
             PlanPrim::String => (8, 4),
         }),
         ResolvedType::List(_) => Ok((8, 4)),
-        ResolvedType::Own(_) | ResolvedType::Borrow(_) => Ok((4, 4)),
+        ResolvedType::Own(_)
+        | ResolvedType::Borrow(_)
+        | ResolvedType::Future(_)
+        | ResolvedType::Stream(_) => Ok((4, 4)),
         ResolvedType::Enum(n) => {
             let s = discriminant_size(*n);
             Ok((s, s))
@@ -361,14 +388,19 @@ pub fn flatten_type(ty: &ResolvedType) -> Vec<FlatType> {
             | PlanPrim::U16
             | PlanPrim::S32
             | PlanPrim::U32
-            | PlanPrim::Char => vec![FlatType::I32],
+            | PlanPrim::Char
+            | PlanPrim::ErrorContext => vec![FlatType::I32],
             PlanPrim::S64 | PlanPrim::U64 => vec![FlatType::I64],
             PlanPrim::F32 => vec![FlatType::F32],
             PlanPrim::F64 => vec![FlatType::F64],
             PlanPrim::String => vec![FlatType::I32, FlatType::I32],
         },
         ResolvedType::List(_) => vec![FlatType::I32, FlatType::I32],
-        ResolvedType::Own(_) | ResolvedType::Borrow(_) | ResolvedType::Enum(_) => {
+        ResolvedType::Own(_)
+        | ResolvedType::Borrow(_)
+        | ResolvedType::Future(_)
+        | ResolvedType::Stream(_)
+        | ResolvedType::Enum(_) => {
             vec![FlatType::I32]
         }
         ResolvedType::Flags(n) => vec![FlatType::I32; flags_word_count(*n)],
@@ -660,9 +692,12 @@ pub fn lift_value_from_mem(
                 let s = read_cabi_string_budgeted(m, ctx.encoding, sp, sl, budget)?;
                 Ok(CanonVal::String(s))
             }
+            PlanPrim::ErrorContext => Ok(CanonVal::ErrorContext(read_u32_mem(m, ptr)?)),
         },
         ResolvedType::Own(_) => Ok(CanonVal::Own(read_u32_mem(m, ptr)?)),
         ResolvedType::Borrow(_) => Ok(CanonVal::Borrow(read_u32_mem(m, ptr)?)),
+        ResolvedType::Future(_) => Ok(CanonVal::Future(read_u32_mem(m, ptr)?)),
+        ResolvedType::Stream(_) => Ok(CanonVal::Stream(read_u32_mem(m, ptr)?)),
         ResolvedType::Enum(n) => {
             let d = read_disc_mem(m, ptr, *n)?;
             if (d as usize) >= *n {
@@ -936,9 +971,12 @@ pub fn lift_value_flat(
                 let s = read_cabi_string_budgeted(m, ctx.encoding, sp, sl, budget)?;
                 Ok(CanonVal::String(s))
             }
+            PlanPrim::ErrorContext => Ok(CanonVal::ErrorContext(next(pos)?.as_i32() as u32)),
         },
         ResolvedType::Own(_) => Ok(CanonVal::Own(next(pos)?.as_i32() as u32)),
         ResolvedType::Borrow(_) => Ok(CanonVal::Borrow(next(pos)?.as_i32() as u32)),
+        ResolvedType::Future(_) => Ok(CanonVal::Future(next(pos)?.as_i32() as u32)),
+        ResolvedType::Stream(_) => Ok(CanonVal::Stream(next(pos)?.as_i32() as u32)),
         ResolvedType::Enum(n) => {
             let d = next(pos)?.as_i32() as u32;
             if (d as usize) >= *n {
@@ -1226,8 +1264,11 @@ pub fn lower_value_to_mem(
             pair[4..8].copy_from_slice(&sl.to_le_bytes());
             write_mem_checked(m, ptr, &pair)
         }
-        (ResolvedType::Own(_), CanonVal::Own(h))
-        | (ResolvedType::Borrow(_), CanonVal::Borrow(h)) => {
+        (ResolvedType::Prim(PlanPrim::ErrorContext), CanonVal::ErrorContext(h))
+        | (ResolvedType::Own(_), CanonVal::Own(h))
+        | (ResolvedType::Borrow(_), CanonVal::Borrow(h))
+        | (ResolvedType::Future(_), CanonVal::Future(h))
+        | (ResolvedType::Stream(_), CanonVal::Stream(h)) => {
             write_mem_checked(m, ptr, &h.to_le_bytes())
         }
         (ResolvedType::Enum(n), CanonVal::Enum(d)) => write_disc_mem(m, ptr, *n, *d),
@@ -1420,8 +1461,11 @@ pub fn lower_value_flat(
             out.push(CoreVal::I32(sp as i32));
             out.push(CoreVal::I32(sl as i32));
         }
-        (ResolvedType::Own(_), CanonVal::Own(h))
-        | (ResolvedType::Borrow(_), CanonVal::Borrow(h)) => {
+        (ResolvedType::Prim(PlanPrim::ErrorContext), CanonVal::ErrorContext(h))
+        | (ResolvedType::Own(_), CanonVal::Own(h))
+        | (ResolvedType::Borrow(_), CanonVal::Borrow(h))
+        | (ResolvedType::Future(_), CanonVal::Future(h))
+        | (ResolvedType::Stream(_), CanonVal::Stream(h)) => {
             out.push(CoreVal::I32(*h as i32));
         }
         (ResolvedType::Enum(_), CanonVal::Enum(d)) => out.push(CoreVal::I32(*d as i32)),

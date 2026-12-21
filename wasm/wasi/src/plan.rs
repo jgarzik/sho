@@ -1,11 +1,12 @@
-//! `SHCP` v2 binary execution-plan IR and panic-free decoder.
+//! `SHCP` v3 binary execution-plan IR and panic-free decoder.
 //!
 //! Decodes compact validated plans produced by `shoken::component::Component::encode_plan`,
 //! including recursive nested components, `ComponentInstance::Instantiate`,
-//! `AliasTarget::Outer`, `ComponentStart`, and full Canonical ABI type definitions.
+//! `AliasTarget::Outer`, `ComponentStart`, full Canonical ABI type definitions,
+//! and Component Model Async types and canonical builtins.
 
 pub const PLAN_MAGIC: [u8; 4] = *b"SHCP";
-pub const PLAN_VERSION: u32 = 2;
+pub const PLAN_VERSION: u32 = 3;
 
 const MAX_NESTING_DEPTH: usize = 32;
 const MAX_ITEMS_PER_COMPONENT: usize = 32_768;
@@ -26,6 +27,7 @@ pub enum PlanPrim {
     F64,
     Char,
     String,
+    ErrorContext,
 }
 
 impl PlanPrim {
@@ -44,6 +46,7 @@ impl PlanPrim {
             0x75 => Ok(Self::F64),
             0x74 => Ok(Self::Char),
             0x73 => Ok(Self::String),
+            0x64 => Ok(Self::ErrorContext),
             other => Err(format!("invalid SHCP primitive valtype 0x{other:02x}")),
         }
     }
@@ -71,10 +74,13 @@ pub enum PlanDefinedType {
     },
     Own(u32),
     Borrow(u32),
+    Future(Option<PlanValType>),
+    Stream(Option<PlanValType>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanFuncType {
+    pub is_async: bool,
     pub params: Vec<(String, PlanValType)>,
     pub result: Option<PlanValType>,
 }
@@ -178,6 +184,8 @@ pub struct CanonOpts {
     pub realloc: Option<u32>,
     pub post_return: Option<u32>,
     pub encoding: StringEncoding,
+    pub is_async: bool,
+    pub callback: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +208,92 @@ pub enum PlanCanon {
     ResourceRep {
         type_idx: u32,
     },
+    TaskCancel,
+    SubtaskCancel {
+        async_: bool,
+    },
+    TaskReturn {
+        result: Option<PlanValType>,
+        opts: CanonOpts,
+    },
+    ContextGet {
+        ty: u8,
+        slot: u32,
+    },
+    ContextSet {
+        ty: u8,
+        slot: u32,
+    },
+    ThreadYield,
+    SubtaskDrop,
+    StreamNew {
+        type_idx: u32,
+    },
+    StreamRead {
+        type_idx: u32,
+        opts: CanonOpts,
+    },
+    StreamWrite {
+        type_idx: u32,
+        opts: CanonOpts,
+    },
+    StreamCancelRead {
+        type_idx: u32,
+        async_: bool,
+    },
+    StreamCancelWrite {
+        type_idx: u32,
+        async_: bool,
+    },
+    StreamDropReadable {
+        type_idx: u32,
+    },
+    StreamDropWritable {
+        type_idx: u32,
+    },
+    FutureNew {
+        type_idx: u32,
+    },
+    FutureRead {
+        type_idx: u32,
+        opts: CanonOpts,
+    },
+    FutureWrite {
+        type_idx: u32,
+        opts: CanonOpts,
+    },
+    FutureCancelRead {
+        type_idx: u32,
+        async_: bool,
+    },
+    FutureCancelWrite {
+        type_idx: u32,
+        async_: bool,
+    },
+    FutureDropReadable {
+        type_idx: u32,
+    },
+    FutureDropWritable {
+        type_idx: u32,
+    },
+    ErrorContextNew {
+        opts: CanonOpts,
+    },
+    ErrorContextDebugMessage {
+        opts: CanonOpts,
+    },
+    ErrorContextDrop,
+    WaitableSetNew,
+    WaitableSetWait {
+        memory: u32,
+    },
+    WaitableSetPoll {
+        memory: u32,
+    },
+    WaitableSetDrop,
+    WaitableJoin,
+    BackpressureInc,
+    BackpressureDec,
 }
 
 #[derive(Clone, Debug)]
@@ -365,6 +459,8 @@ impl<'a> PlanReader<'a> {
                 3 => opts.memory = Some(self.read_u32()?),
                 4 => opts.realloc = Some(self.read_u32()?),
                 5 => opts.post_return = Some(self.read_u32()?),
+                6 => opts.is_async = true,
+                7 => opts.callback = Some(self.read_u32()?),
                 other => return Err(format!("invalid SHCP canon opt {other}")),
             }
         }
@@ -455,11 +551,32 @@ impl<'a> PlanReader<'a> {
                     }
                     9 => PlanDefinedType::Own(self.read_u32()?),
                     10 => PlanDefinedType::Borrow(self.read_u32()?),
+                    11 => {
+                        let inner = match self.read_u8()? {
+                            0 => None,
+                            1 => Some(self.read_valtype()?),
+                            other => return Err(format!("invalid SHCP future tag {other}")),
+                        };
+                        PlanDefinedType::Future(inner)
+                    }
+                    12 => {
+                        let inner = match self.read_u8()? {
+                            0 => None,
+                            1 => Some(self.read_valtype()?),
+                            other => return Err(format!("invalid SHCP stream tag {other}")),
+                        };
+                        PlanDefinedType::Stream(inner)
+                    }
                     other => return Err(format!("invalid SHCP defined type {other}")),
                 };
                 Ok(PlanType::Defined(dt))
             }
             1 => {
+                let is_async = match self.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(format!("invalid SHCP func async tag {other}")),
+                };
                 let np = self.read_u32()? as usize;
                 if np > MAX_TYPES_FIELDS {
                     return Err("SHCP func param limit exceeded".to_owned());
@@ -473,7 +590,11 @@ impl<'a> PlanReader<'a> {
                     1 => Some(self.read_valtype()?),
                     other => return Err(format!("invalid SHCP func result tag {other}")),
                 };
-                Ok(PlanType::Func(PlanFuncType { params, result }))
+                Ok(PlanType::Func(PlanFuncType {
+                    is_async,
+                    params,
+                    result,
+                }))
             }
             2 => {
                 let _rep = self.read_u8()?;
@@ -644,6 +765,99 @@ impl<'a> PlanReader<'a> {
                         4 => PlanCanon::ResourceRep {
                             type_idx: self.read_u32()?,
                         },
+                        5 => PlanCanon::TaskCancel,
+                        6 => PlanCanon::SubtaskCancel {
+                            async_: self.read_u8()? != 0,
+                        },
+                        7 => {
+                            let result = match self.read_u8()? {
+                                0 => None,
+                                1 => Some(self.read_valtype()?),
+                                other => {
+                                    return Err(format!("invalid SHCP task.return tag {other}"));
+                                }
+                            };
+                            let opts = self.read_canon_opts()?;
+                            PlanCanon::TaskReturn { result, opts }
+                        }
+                        8 => PlanCanon::ContextGet {
+                            ty: self.read_u8()?,
+                            slot: self.read_u32()?,
+                        },
+                        9 => PlanCanon::ContextSet {
+                            ty: self.read_u8()?,
+                            slot: self.read_u32()?,
+                        },
+                        10 => PlanCanon::ThreadYield,
+                        11 => PlanCanon::SubtaskDrop,
+                        12 => PlanCanon::StreamNew {
+                            type_idx: self.read_u32()?,
+                        },
+                        13 => PlanCanon::StreamRead {
+                            type_idx: self.read_u32()?,
+                            opts: self.read_canon_opts()?,
+                        },
+                        14 => PlanCanon::StreamWrite {
+                            type_idx: self.read_u32()?,
+                            opts: self.read_canon_opts()?,
+                        },
+                        15 => PlanCanon::StreamCancelRead {
+                            type_idx: self.read_u32()?,
+                            async_: self.read_u8()? != 0,
+                        },
+                        16 => PlanCanon::StreamCancelWrite {
+                            type_idx: self.read_u32()?,
+                            async_: self.read_u8()? != 0,
+                        },
+                        17 => PlanCanon::StreamDropReadable {
+                            type_idx: self.read_u32()?,
+                        },
+                        18 => PlanCanon::StreamDropWritable {
+                            type_idx: self.read_u32()?,
+                        },
+                        19 => PlanCanon::FutureNew {
+                            type_idx: self.read_u32()?,
+                        },
+                        20 => PlanCanon::FutureRead {
+                            type_idx: self.read_u32()?,
+                            opts: self.read_canon_opts()?,
+                        },
+                        21 => PlanCanon::FutureWrite {
+                            type_idx: self.read_u32()?,
+                            opts: self.read_canon_opts()?,
+                        },
+                        22 => PlanCanon::FutureCancelRead {
+                            type_idx: self.read_u32()?,
+                            async_: self.read_u8()? != 0,
+                        },
+                        23 => PlanCanon::FutureCancelWrite {
+                            type_idx: self.read_u32()?,
+                            async_: self.read_u8()? != 0,
+                        },
+                        24 => PlanCanon::FutureDropReadable {
+                            type_idx: self.read_u32()?,
+                        },
+                        25 => PlanCanon::FutureDropWritable {
+                            type_idx: self.read_u32()?,
+                        },
+                        26 => PlanCanon::ErrorContextNew {
+                            opts: self.read_canon_opts()?,
+                        },
+                        27 => PlanCanon::ErrorContextDebugMessage {
+                            opts: self.read_canon_opts()?,
+                        },
+                        28 => PlanCanon::ErrorContextDrop,
+                        29 => PlanCanon::WaitableSetNew,
+                        30 => PlanCanon::WaitableSetWait {
+                            memory: self.read_u32()?,
+                        },
+                        31 => PlanCanon::WaitableSetPoll {
+                            memory: self.read_u32()?,
+                        },
+                        32 => PlanCanon::WaitableSetDrop,
+                        33 => PlanCanon::WaitableJoin,
+                        34 => PlanCanon::BackpressureInc,
+                        35 => PlanCanon::BackpressureDec,
                         other => return Err(format!("invalid SHCP canon tag {other}")),
                     };
                     PlanItem::Canon(c)

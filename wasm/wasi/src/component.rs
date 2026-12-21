@@ -1077,6 +1077,11 @@ impl ComponentRuntime {
                     .core_funcs
                     .push(CoreExternVal::HostCb(cb_id));
             }
+            other => {
+                return Err(format!(
+                    "Component Model Async canonical builtin {other:?} is not yet wired"
+                ));
+            }
         }
         Ok(())
     }
