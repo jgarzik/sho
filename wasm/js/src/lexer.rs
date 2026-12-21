@@ -1218,6 +1218,8 @@ fn is_ident_start_char(ch: char) -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // SAFETY: `u_is_id_start` is a pure scalar `shomado-unicode` WASM import;
+        // every Rust `char` fits in `0..=0x10_FFFF`, well within positive `i32`.
         unsafe { u_is_id_start(ch as u32 as i32) != 0 }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1256,6 +1258,8 @@ fn is_ident_continue_char(ch: char) -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // SAFETY: `u_is_id_continue` is a pure scalar `shomado-unicode` WASM import;
+        // every Rust `char` fits in `0..=0x10_FFFF`, well within positive `i32`.
         unsafe { u_is_id_continue(ch as u32 as i32) != 0 }
     }
     #[cfg(not(target_arch = "wasm32"))]

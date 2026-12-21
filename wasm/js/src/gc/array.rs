@@ -12,6 +12,8 @@ pub struct JsSlotVec {
 
 // SAFETY: `JsSlotVec` owns its heap allocation exclusively, identical to `Vec<JsValue>`.
 unsafe impl Send for JsSlotVec {}
+// SAFETY: `JsSlotVec` owns its backing allocation exclusively and contains only
+// plain `JsValue` bits with no interior mutability.
 unsafe impl Sync for JsSlotVec {}
 
 struct JsSlotVecMutGuard<'a> {
@@ -166,6 +168,8 @@ pub struct JsArray {
 
 // SAFETY: `JsArray` owns its heap allocation exclusively, identical to `Vec<T>`.
 unsafe impl Send for JsArray {}
+// SAFETY: `JsArray` owns its typed backing buffer exclusively and mutates only
+// through `&mut self`.
 unsafe impl Sync for JsArray {}
 
 struct TypedVecGuard<'a, T> {
@@ -254,6 +258,7 @@ impl JsArray {
     #[inline]
     fn with_i32_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<i32>) -> R) -> R {
         debug_assert_eq!(self.elem_kind, ARRAY_ELEM_I32);
+        // SAFETY: `elem_kind == ARRAY_ELEM_I32` guarantees `(ptr, len, cap)` came from `Vec<i32>`.
         let vec = unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
         self.ptr = std::ptr::NonNull::<i32>::dangling().as_ptr().cast::<u8>();
         self.len = 0;
@@ -268,6 +273,7 @@ impl JsArray {
     #[inline]
     fn with_f64_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<f64>) -> R) -> R {
         debug_assert_eq!(self.elem_kind, ARRAY_ELEM_F64);
+        // SAFETY: `elem_kind == ARRAY_ELEM_F64` guarantees `(ptr, len, cap)` came from `Vec<f64>`.
         let vec = unsafe { Vec::from_raw_parts(self.ptr.cast::<f64>(), self.len, self.cap) };
         self.ptr = std::ptr::NonNull::<f64>::dangling().as_ptr().cast::<u8>();
         self.len = 0;
@@ -282,6 +288,7 @@ impl JsArray {
     #[inline]
     fn with_boxed_raw_mut<R>(&mut self, f: impl FnOnce(&mut Vec<JsValue>) -> R) -> R {
         debug_assert_eq!(self.elem_kind, ARRAY_ELEM_BOXED);
+        // SAFETY: `elem_kind == ARRAY_ELEM_BOXED` guarantees `(ptr, len, cap)` came from `Vec<JsValue>`.
         let vec = unsafe { Vec::from_raw_parts(self.ptr.cast::<JsValue>(), self.len, self.cap) };
         self.ptr = std::ptr::NonNull::<JsValue>::dangling()
             .as_ptr()
@@ -299,6 +306,7 @@ impl JsArray {
     #[cold]
     fn transition_i32_to_f64(&mut self) {
         debug_assert_eq!(self.elem_kind, ARRAY_ELEM_I32);
+        // SAFETY: `elem_kind == ARRAY_ELEM_I32` guarantees `(ptr, len, cap)` came from `Vec<i32>`.
         let old = unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
         // Clear fields immediately so `JsArray::drop` cannot double-free `old` if
         // `Vec::with_capacity` unwinds (keep properly aligned dangling ptr for `i32`).
@@ -323,6 +331,7 @@ impl JsArray {
         match self.elem_kind {
             ARRAY_ELEM_BOXED => {}
             ARRAY_ELEM_I32 => {
+                // SAFETY: `elem_kind == ARRAY_ELEM_I32` guarantees `(ptr, len, cap)` came from `Vec<i32>`.
                 let old =
                     unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
                 self.ptr = std::ptr::NonNull::<i32>::dangling().as_ptr().cast::<u8>();
@@ -339,6 +348,7 @@ impl JsArray {
                 self.elem_kind = ARRAY_ELEM_BOXED;
             }
             ARRAY_ELEM_F64 => {
+                // SAFETY: `elem_kind == ARRAY_ELEM_F64` guarantees `(ptr, len, cap)` came from `Vec<f64>`.
                 let old =
                     unsafe { Vec::from_raw_parts(self.ptr.cast::<f64>(), self.len, self.cap) };
                 self.ptr = std::ptr::NonNull::<f64>::dangling().as_ptr().cast::<u8>();
@@ -363,6 +373,7 @@ impl JsArray {
     #[inline]
     pub fn as_boxed_slice(&self) -> Option<&[JsValue]> {
         if self.elem_kind == ARRAY_ELEM_BOXED {
+            // SAFETY: `elem_kind == ARRAY_ELEM_BOXED` guarantees `ptr` points to `len` initialized `JsValue`s.
             Some(unsafe { std::slice::from_raw_parts(self.ptr.cast::<JsValue>(), self.len) })
         } else {
             None
@@ -372,6 +383,7 @@ impl JsArray {
     #[inline]
     pub fn as_i32_slice(&self) -> Option<&[i32]> {
         if self.elem_kind == ARRAY_ELEM_I32 {
+            // SAFETY: `elem_kind == ARRAY_ELEM_I32` guarantees `ptr` points to `len` initialized `i32`s.
             Some(unsafe { std::slice::from_raw_parts(self.ptr.cast::<i32>(), self.len) })
         } else {
             None
@@ -381,6 +393,7 @@ impl JsArray {
     #[inline]
     pub fn as_f64_slice(&self) -> Option<&[f64]> {
         if self.elem_kind == ARRAY_ELEM_F64 {
+            // SAFETY: `elem_kind == ARRAY_ELEM_F64` guarantees `ptr` points to `len` initialized `f64`s.
             Some(unsafe { std::slice::from_raw_parts(self.ptr.cast::<f64>(), self.len) })
         } else {
             None
@@ -390,6 +403,7 @@ impl JsArray {
     #[inline]
     pub fn ensure_boxed_slice_mut(&mut self) -> &mut [JsValue] {
         self.ensure_boxed_mode();
+        // SAFETY: `ensure_boxed_mode` establishes `ARRAY_ELEM_BOXED` with `len` initialized `JsValue`s.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<JsValue>(), self.len) }
     }
 
@@ -406,13 +420,16 @@ impl JsArray {
         }
         match self.elem_kind {
             ARRAY_ELEM_I32 => {
+                // SAFETY: `idx < self.len` was checked above and `elem_kind == ARRAY_ELEM_I32`.
                 let v = unsafe { *self.ptr.cast::<i32>().add(idx) };
                 Some(JsValue::from_i32(v))
             }
             ARRAY_ELEM_F64 => {
+                // SAFETY: `idx < self.len` was checked above and `elem_kind == ARRAY_ELEM_F64`.
                 let v = unsafe { *self.ptr.cast::<f64>().add(idx) };
                 Some(JsValue::from_bits(v.to_bits()))
             }
+            // SAFETY: `idx < self.len` was checked above and `elem_kind == ARRAY_ELEM_BOXED`.
             ARRAY_ELEM_BOXED => Some(unsafe { *self.ptr.cast::<JsValue>().add(idx) }),
             _ => unreachable!(),
         }
@@ -424,24 +441,30 @@ impl JsArray {
         match self.elem_kind {
             ARRAY_ELEM_I32 => {
                 if let Some(n) = val.as_i32_exact() {
+                    // SAFETY: `idx < self.len` asserted above and `elem_kind == ARRAY_ELEM_I32`.
                     unsafe { self.ptr.cast::<i32>().add(idx).write(n) };
                 } else if let Some(f) = val.as_number() {
                     self.transition_i32_to_f64();
+                    // SAFETY: `idx < self.len` asserted above and storage is now `ARRAY_ELEM_F64`.
                     unsafe { self.ptr.cast::<f64>().add(idx).write(canonical_f64(f)) };
                 } else {
                     self.ensure_boxed_mode();
+                    // SAFETY: `idx < self.len` asserted above and storage is now `ARRAY_ELEM_BOXED`.
                     unsafe { self.ptr.cast::<JsValue>().add(idx).write(val) };
                 }
             }
             ARRAY_ELEM_F64 => {
                 if let Some(f) = val.as_number() {
+                    // SAFETY: `idx < self.len` asserted above and `elem_kind == ARRAY_ELEM_F64`.
                     unsafe { self.ptr.cast::<f64>().add(idx).write(canonical_f64(f)) };
                 } else {
                     self.ensure_boxed_mode();
+                    // SAFETY: `idx < self.len` asserted above and storage is now `ARRAY_ELEM_BOXED`.
                     unsafe { self.ptr.cast::<JsValue>().add(idx).write(val) };
                 }
             }
             ARRAY_ELEM_BOXED => {
+                // SAFETY: `idx < self.len` asserted above and `elem_kind == ARRAY_ELEM_BOXED`.
                 unsafe { self.ptr.cast::<JsValue>().add(idx).write(val) };
             }
             _ => unreachable!(),
@@ -454,6 +477,7 @@ impl JsArray {
             ARRAY_ELEM_I32 => {
                 if let Some(n) = val.as_i32_exact() {
                     if self.len < self.cap {
+                        // SAFETY: `self.len < self.cap` guarantees the spare `i32` slot is in bounds.
                         unsafe { self.ptr.cast::<i32>().add(self.len).write(n) };
                         self.len += 1;
                     } else {
@@ -471,6 +495,7 @@ impl JsArray {
                 if let Some(f) = val.as_number() {
                     let cf = canonical_f64(f);
                     if self.len < self.cap {
+                        // SAFETY: `self.len < self.cap` guarantees the spare `f64` slot is in bounds.
                         unsafe { self.ptr.cast::<f64>().add(self.len).write(cf) };
                         self.len += 1;
                     } else {
@@ -483,6 +508,7 @@ impl JsArray {
             }
             ARRAY_ELEM_BOXED => {
                 if self.len < self.cap {
+                    // SAFETY: `self.len < self.cap` guarantees the spare `JsValue` slot is in bounds.
                     unsafe { self.ptr.cast::<JsValue>().add(self.len).write(val) };
                     self.len += 1;
                 } else {
@@ -561,12 +587,15 @@ impl JsArray {
     #[inline]
     pub fn reverse(&mut self) {
         match self.elem_kind {
+            // SAFETY: `elem_kind == ARRAY_ELEM_I32` guarantees `ptr` points to `len` initialized `i32`s.
             ARRAY_ELEM_I32 => unsafe {
                 std::slice::from_raw_parts_mut(self.ptr.cast::<i32>(), self.len).reverse();
             },
+            // SAFETY: `elem_kind == ARRAY_ELEM_F64` guarantees `ptr` points to `len` initialized `f64`s.
             ARRAY_ELEM_F64 => unsafe {
                 std::slice::from_raw_parts_mut(self.ptr.cast::<f64>(), self.len).reverse();
             },
+            // SAFETY: `elem_kind == ARRAY_ELEM_BOXED` guarantees `ptr` points to `len` initialized `JsValue`s.
             ARRAY_ELEM_BOXED => unsafe {
                 std::slice::from_raw_parts_mut(self.ptr.cast::<JsValue>(), self.len).reverse();
             },
@@ -761,6 +790,8 @@ impl std::fmt::Debug for JsArray {
 impl Drop for JsArray {
     #[inline]
     fn drop(&mut self) {
+        // SAFETY: `(ptr, len, cap)` always matches the owning `Vec<T>` for `self.elem_kind`
+        // (or a dangling 0-cap pointer when empty/already taken).
         unsafe {
             match self.elem_kind {
                 ARRAY_ELEM_I32 => {

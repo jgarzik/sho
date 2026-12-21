@@ -15,6 +15,9 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "wasm32")]
 pub fn ring_enter(sqes: &[GuestSqe], cqes: &mut [GuestCqe], min_complete: u32) -> i32 {
+    // SAFETY: `sqes` and `cqes` are valid slices in guest linear memory for the
+    // duration of the `sho.ring_enter` host import, which reads `sqes.len()`
+    // SQEs and writes at most `cqes.len()` CQEs.
     unsafe {
         sho_ring_enter(
             sqes.as_ptr() as u32,

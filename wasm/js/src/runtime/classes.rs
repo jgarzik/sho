@@ -650,6 +650,8 @@ impl Runtime {
                     self.shadow.set(arg0_slot, item);
                 }
                 let rt_ptr = (self as *mut Runtime) as usize as u32;
+                // SAFETY: `fast_table_slot` is a live compiled fast-ABI slot with
+                // arity `fast_arity`, and `rt_ptr` points to this live `Runtime`.
                 let raw = unsafe {
                     crate::host::call_compiled_fast(
                         fast_table_slot,

@@ -1251,6 +1251,8 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
     let Some((cb_fn, sig)) = rt.wasm_import_callbacks.get(&cb_id).cloned() else {
         return -1;
     };
+    // SAFETY: `shoken` invoked this JS import trampoline with `buf_ptr` and
+    // `buf_len` pointing to an initialized buffer in guest linear memory.
     let wire_in: Vec<u8> = unsafe {
         std::slice::from_raw_parts(buf_ptr as usize as *const u8, buf_len as usize).to_vec()
     };

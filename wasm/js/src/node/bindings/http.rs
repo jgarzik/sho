@@ -570,6 +570,7 @@ pub(super) fn b_http_parse_head(
                     }
                     let b = slice_span(parsed.raw_pairs[raw_idx].1);
                     if b.is_ascii() {
+                        // SAFETY: `b.is_ascii()` guarantees every byte is valid UTF-8.
                         joined.push_str(unsafe { std::str::from_utf8_unchecked(b) });
                     } else {
                         for &c in b {

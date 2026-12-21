@@ -45,6 +45,9 @@ pub fn host_ring_enter(sqes: &[GuestSqe], cqes: &mut [GuestCqe], min_complete: u
     } else {
         cqes.as_mut_ptr() as i32
     };
+    // SAFETY: `sqes` and `cqes` are valid slices in guest linear memory for the
+    // duration of `sho.ring_enter`, which reads `sq_len` SQEs and writes at
+    // most `cq_cap` CQEs.
     unsafe {
         ring_enter(
             sq_ptr,
@@ -1440,6 +1443,8 @@ pub unsafe fn call_compiled_fast(
 ) -> u64 {
     match arity {
         0 => {
+            // SAFETY: Caller guarantees `fast_table_slot` is a live `CompiledJsFast0`
+            // entry in `__indirect_function_table` (or 0, yielding `None`).
             let Some(f): Option<CompiledJsFast0> =
                 (unsafe { std::mem::transmute(fast_table_slot as usize) })
             else {
@@ -1448,6 +1453,8 @@ pub unsafe fn call_compiled_fast(
             f(rt_ptr, env_ref, this_bits)
         }
         1 => {
+            // SAFETY: Caller guarantees `fast_table_slot` is a live `CompiledJsFast1`
+            // entry in `__indirect_function_table` (or 0, yielding `None`).
             let Some(f): Option<CompiledJsFast1> =
                 (unsafe { std::mem::transmute(fast_table_slot as usize) })
             else {
@@ -1456,6 +1463,8 @@ pub unsafe fn call_compiled_fast(
             f(rt_ptr, env_ref, this_bits, a0)
         }
         2 => {
+            // SAFETY: Caller guarantees `fast_table_slot` is a live `CompiledJsFast2`
+            // entry in `__indirect_function_table` (or 0, yielding `None`).
             let Some(f): Option<CompiledJsFast2> =
                 (unsafe { std::mem::transmute(fast_table_slot as usize) })
             else {
@@ -1464,6 +1473,8 @@ pub unsafe fn call_compiled_fast(
             f(rt_ptr, env_ref, this_bits, a0, a1)
         }
         3 => {
+            // SAFETY: Caller guarantees `fast_table_slot` is a live `CompiledJsFast3`
+            // entry in `__indirect_function_table` (or 0, yielding `None`).
             let Some(f): Option<CompiledJsFast3> =
                 (unsafe { std::mem::transmute(fast_table_slot as usize) })
             else {
