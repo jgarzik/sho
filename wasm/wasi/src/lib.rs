@@ -2,11 +2,15 @@
 //! Canonical ABI (`wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random`) guest
 //! runtime component for `shoken` / `shomado`.
 
+pub mod canon;
 pub mod component;
 pub mod core_scan;
 pub mod host;
+pub mod plan;
 pub mod preview1;
+pub mod resources;
 pub mod types;
+pub mod wasi_core;
 
 /// Boot payload mode constants sent over `in_handle` to `wasi_run`.
 pub const BOOT_MODE_PREVIEW1: u8 = 0;
@@ -18,13 +22,15 @@ mod abi {
     use core::cell::RefCell;
 
     use crate::component::{
-        COMPONENT_CB_BASE, ComponentRuntime, PlanStep, decode_plan, finish_dispatch_step,
+        COMPONENT_CB_BASE, ComponentRuntime, DispatchStep, PlanStep, execute_cross_call,
+        execute_start_call, finish_dispatch_step,
     };
     use crate::core_scan::scan_core_module;
     use crate::host::{
         CoreVal, ipc_recv_all, ipc_send, module_call, module_compile, module_unload,
         wasm_ctl_instantiate,
     };
+    use crate::plan::decode_plan;
     use crate::preview1::{
         PreopenSpec, Preview1Fn, WasiPreview1Ctx, build_preview1_instantiate_req, read_boot_bytes,
         read_boot_str, read_boot_u32,
@@ -131,7 +137,21 @@ mod abi {
                     _ => Err("component runtime unavailable".to_owned()),
                 }
             });
-            let finished = step.and_then(finish_dispatch_step);
+            let finished = match step {
+                Ok(DispatchStep::CrossCall(prep)) => {
+                    let res = execute_cross_call(&prep);
+                    ACTIVE.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let ActiveRuntime::Component(rt) = &mut *guard
+                        {
+                            rt.release_borrows(&prep.borrowed_handles);
+                        }
+                    });
+                    res
+                }
+                Ok(other) => finish_dispatch_step(other),
+                Err(e) => Err(e),
+            };
             match finished {
                 Ok(mut rets) => {
                     while rets.len() < retc {
@@ -271,26 +291,29 @@ mod abi {
         }
     }
 
-    fn run_component_plan(export_name: &str, plan_bytes: &[u8]) -> Result<i32, String> {
+    fn run_component_plan(
+        export_name: &str,
+        preopens: Vec<PreopenSpec>,
+        plan_bytes: &[u8],
+    ) -> Result<i32, String> {
         let plan = decode_plan(plan_bytes)?;
-        let item_count = plan.item_count();
         // Install the runtime in `ACTIVE` BEFORE instantiating core modules so
-        // any Core `start` function invoking lowered imports finds an active,
+        // any Core `start` or Component `start` function finds an active,
         // unborrowed runtime.
         ACTIVE.with(|c| {
-            *c.borrow_mut() = ActiveRuntime::Component(ComponentRuntime::new(plan.clone()))
+            *c.borrow_mut() = ActiveRuntime::Component(ComponentRuntime::new(plan, preopens))
         });
 
-        for idx in 0..item_count {
+        loop {
             let step = ACTIVE.with(|c| {
                 let mut g = c.borrow_mut();
                 match &mut *g {
-                    ActiveRuntime::Component(rt) => rt.step_plan_item(&plan, idx),
+                    ActiveRuntime::Component(rt) => rt.advance_plan(),
                     _ => Err("component runtime unavailable".to_owned()),
                 }
             });
             match step {
-                Ok(PlanStep::Done) => {}
+                Ok(PlanStep::Finished) => break,
                 Ok(PlanStep::InstantiateCore(prep)) => {
                     let raw_exports = match wasm_ctl_instantiate(prep.mod_id, &prep.req) {
                         Ok(exps) => exps,
@@ -320,7 +343,38 @@ mod abi {
                     };
                     ACTIVE.with(|c| {
                         if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
-                            rt.finish_core_instantiate(&prep.export_names, &raw_exports);
+                            rt.finish_core_instantiate(
+                                prep.scope_idx,
+                                &prep.export_names,
+                                &raw_exports,
+                            );
+                        }
+                    });
+                }
+                Ok(PlanStep::InvokeStart(prep)) => {
+                    let val = match execute_start_call(&prep) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let (exit_code, trap_err) = ACTIVE.with(|c| {
+                                let mut g = c.borrow_mut();
+                                let out = match &*g {
+                                    ActiveRuntime::Component(rt) => {
+                                        (rt.exit_code, rt.trap_error.clone())
+                                    }
+                                    _ => (None, None),
+                                };
+                                *g = ActiveRuntime::None;
+                                out
+                            });
+                            if let Some(code) = exit_code {
+                                return Ok(code);
+                            }
+                            return Err(trap_err.unwrap_or(err));
+                        }
+                    };
+                    ACTIVE.with(|c| {
+                        if let ActiveRuntime::Component(rt) = &mut *c.borrow_mut() {
+                            rt.finish_start_call(prep.scope_idx, val, prep.expected_results);
                         }
                     });
                 }
@@ -448,7 +502,7 @@ mod abi {
 
         let result = match mode {
             BOOT_MODE_PREVIEW1 => run_preview1(&export_name, &preopens, payload),
-            BOOT_MODE_COMPONENT_PLAN => run_component_plan(&export_name, payload),
+            BOOT_MODE_COMPONENT_PLAN => run_component_plan(&export_name, preopens, payload),
             other => Err(format!("unknown WASI boot mode {other}")),
         };
         match result {
@@ -466,9 +520,14 @@ mod abi {
 
 #[cfg(test)]
 mod tests {
-    use crate::component::{HostResource, ResourceTable, strip_interface_version};
+    use crate::canon::{
+        CanonVal, FlatType, ResolvedType, flatten_type, size_align, validate_and_borrow_resources,
+    };
+    use crate::component::strip_interface_version;
     use crate::core_scan::scan_core_module;
+    use crate::plan::PlanPrim;
     use crate::preview1::Preview1Fn;
+    use crate::resources::{HostResource, ResourceTable};
     use crate::types::{
         ERRNO_BADF, ERRNO_NOENT, ERRNO_NOTCAPABLE, FILETYPE_REGULAR_FILE, linux_errno_to_wasi,
         stat88_to_wasi_filestat,
@@ -529,15 +588,81 @@ mod tests {
     #[test]
     fn resource_table_tracks_borrows_and_prevents_drop_while_borrowed() {
         let mut tbl = ResourceTable::default();
-        let h = tbl
-            .insert(HostResource::IoError("boom".to_owned()))
-            .expect("insert");
+        let h = tbl.insert(HostResource::io_error("boom")).expect("insert");
         assert!(h >= 1);
         tbl.borrow_enter(h).unwrap();
         assert!(tbl.drop_handle(h).is_err());
         tbl.borrow_exit(h);
         assert!(tbl.drop_handle(h).is_ok());
         assert!(tbl.drop_handle(h).is_err());
+    }
+
+    #[test]
+    fn canonical_abi_layout_flattening_and_own_move_semantics() {
+        // Record { a: u8, b: u64, c: string } -> align 8, offsets 0, 8, 16 -> size 24.
+        let rec = ResolvedType::Record(vec![
+            ResolvedType::Prim(PlanPrim::U8),
+            ResolvedType::Prim(PlanPrim::U64),
+            ResolvedType::Prim(PlanPrim::String),
+        ]);
+        assert_eq!(size_align(&rec).unwrap(), (24, 8));
+        assert_eq!(
+            flatten_type(&rec),
+            vec![FlatType::I32, FlatType::I64, FlatType::I32, FlatType::I32]
+        );
+
+        // Variant [none, f32, i64] -> disc 1, align 8, payload_off 8, size 16, flat [I32, I64].
+        let var = ResolvedType::Variant(vec![
+            None,
+            Some(ResolvedType::Prim(PlanPrim::F32)),
+            Some(ResolvedType::Prim(PlanPrim::S64)),
+        ]);
+        assert_eq!(size_align(&var).unwrap(), (16, 8));
+        assert_eq!(flatten_type(&var), vec![FlatType::I32, FlatType::I64]);
+
+        // Flags(40) -> 2 words (8 bytes, align 4).
+        assert_eq!(size_align(&ResolvedType::Flags(40)).unwrap(), (8, 4));
+        assert_eq!(
+            flatten_type(&ResolvedType::Flags(40)),
+            vec![FlatType::I32, FlatType::I32]
+        );
+
+        // Linear move semantics for `Own` and borrow guard for `Borrow`.
+        let mut tbl = ResourceTable::default();
+        let h = tbl
+            .insert(HostResource::Guest {
+                type_id: 7,
+                rep: 42,
+                dtor_slot: None,
+            })
+            .unwrap();
+        let mut vals = vec![CanonVal::Own(h)];
+        let mut borrowed = Vec::new();
+        validate_and_borrow_resources(
+            &mut tbl,
+            &[ResolvedType::Own(Some(7))],
+            &mut vals,
+            &mut borrowed,
+        )
+        .unwrap();
+        let CanonVal::Own(new_h) = vals[0] else {
+            unreachable!();
+        };
+        assert_ne!(new_h, h);
+        assert!(tbl.get(h).is_none());
+        assert!(tbl.get(new_h).is_some());
+
+        // Type mismatch rejected.
+        let mut bad = vec![CanonVal::Borrow(new_h)];
+        assert!(
+            validate_and_borrow_resources(
+                &mut tbl,
+                &[ResolvedType::Borrow(Some(9))],
+                &mut bad,
+                &mut borrowed
+            )
+            .is_err()
+        );
     }
 
     #[test]

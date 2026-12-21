@@ -16,8 +16,9 @@ pub const COMPONENT_PREAMBLE: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x0
 
 /// Magic prefix for the compact validated execution plan passed to `shomado-wasi`.
 pub const PLAN_MAGIC: [u8; 4] = *b"SHCP";
-/// Plan binary format version.
-pub const PLAN_VERSION: u32 = 1;
+/// Plan binary format version (`SHCP` v2: supports nested components,
+/// `AliasTarget::Outer`, `ComponentStart`, and full compound Canonical ABI types).
+pub const PLAN_VERSION: u32 = 2;
 
 /// Returns `true` when `bytes` begins with the WebAssembly Component Model preamble.
 #[inline]
@@ -1631,56 +1632,75 @@ impl<'a> Reader<'a> {
 // ---------------------------------------------------------------------------
 
 impl Component {
-    /// Serializes a validated top-level [`Component`] into the compact binary
-    /// plan format (`SHCP` v1) consumed by `shomado-wasi`.
+    /// Serializes a validated [`Component`] (including nested components and
+    /// optional `start` section) into the compact binary plan format (`SHCP` v2)
+    /// consumed by `shomado-wasi`.
     pub fn encode_plan(&self) -> Result<Vec<u8>, ComponentError> {
-        if !self.components.is_empty() {
-            return Err(ComponentError::UnsupportedFeature(
-                "nested component instantiation in execution plan".to_owned(),
-            ));
-        }
-        if self.start.is_some() {
-            return Err(ComponentError::UnsupportedFeature(
-                "component start function in execution plan".to_owned(),
-            ));
-        }
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&PLAN_MAGIC);
         push_u32(&mut out, PLAN_VERSION);
+        self.encode_plan_body(&mut out, 0)?;
+        Ok(out)
+    }
 
-        // 1. Core modules (each prefixed by byte length).
-        push_u32(&mut out, self.core_modules.len() as u32);
-        for m in &self.core_modules {
-            push_bytes(&mut out, m);
+    fn encode_plan_body(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), ComponentError> {
+        if depth > 32 {
+            return Err(ComponentError::LimitExceeded("component nesting depth"));
         }
 
-        // 2. Ordered execution items.
-        push_u32(&mut out, self.items.len() as u32);
+        // 1. Core modules (each prefixed by byte length).
+        push_u32(out, self.core_modules.len() as u32);
+        for m in &self.core_modules {
+            push_bytes(out, m);
+        }
+
+        // 2. Nested components (encoded recursively in declaration order).
+        push_u32(out, self.components.len() as u32);
+        for nested in &self.components {
+            nested.encode_plan_body(out, depth + 1)?;
+        }
+
+        // 3. Optional component start section.
+        match &self.start {
+            None => out.push(0),
+            Some(st) => {
+                out.push(1);
+                push_u32(out, st.func_idx);
+                push_u32(out, st.args.len() as u32);
+                for &a in &st.args {
+                    push_u32(out, a);
+                }
+                push_u32(out, st.results);
+            }
+        }
+
+        // 4. Ordered execution items.
+        push_u32(out, self.items.len() as u32);
         for item in &self.items {
             match *item {
                 ComponentItem::CoreModule(idx) => {
                     out.push(1);
-                    push_u32(&mut out, idx);
+                    push_u32(out, idx);
                 }
                 ComponentItem::CoreInstance(idx) => {
                     out.push(2);
                     match &self.core_instances[idx as usize] {
                         CoreInstance::Instantiate { module_idx, args } => {
                             out.push(0);
-                            push_u32(&mut out, *module_idx);
-                            push_u32(&mut out, args.len() as u32);
+                            push_u32(out, *module_idx);
+                            push_u32(out, args.len() as u32);
                             for (name, inst_idx) in args {
-                                push_str(&mut out, name);
-                                push_u32(&mut out, *inst_idx);
+                                push_str(out, name);
+                                push_u32(out, *inst_idx);
                             }
                         }
                         CoreInstance::FromExports(exps) => {
                             out.push(1);
-                            push_u32(&mut out, exps.len() as u32);
+                            push_u32(out, exps.len() as u32);
                             for (name, csort, item_idx) in exps {
-                                push_str(&mut out, name);
+                                push_str(out, name);
                                 out.push(*csort as u8);
-                                push_u32(&mut out, *item_idx);
+                                push_u32(out, *item_idx);
                             }
                         }
                     }
@@ -1688,26 +1708,33 @@ impl Component {
                 ComponentItem::CoreType(_) => {
                     out.push(3);
                 }
-                ComponentItem::NestedComponent(_) => {
-                    return Err(ComponentError::UnsupportedFeature(
-                        "nested component in execution plan".to_owned(),
-                    ));
+                ComponentItem::NestedComponent(idx) => {
+                    out.push(4);
+                    push_u32(out, idx);
                 }
                 ComponentItem::Instance(idx) => {
                     out.push(5);
                     match &self.instances[idx as usize] {
-                        ComponentInstance::Instantiate { .. } => {
-                            return Err(ComponentError::UnsupportedFeature(
-                                "nested component instance in execution plan".to_owned(),
-                            ));
+                        ComponentInstance::Instantiate {
+                            component_idx,
+                            args,
+                        } => {
+                            out.push(0);
+                            push_u32(out, *component_idx);
+                            push_u32(out, args.len() as u32);
+                            for (name, sort, item_idx) in args {
+                                push_str(out, name);
+                                push_sort(out, *sort);
+                                push_u32(out, *item_idx);
+                            }
                         }
                         ComponentInstance::FromExports(exps) => {
                             out.push(1);
-                            push_u32(&mut out, exps.len() as u32);
+                            push_u32(out, exps.len() as u32);
                             for (name, sort, item_idx) in exps {
-                                push_str(&mut out, name);
-                                push_sort(&mut out, *sort);
-                                push_u32(&mut out, *item_idx);
+                                push_str(out, name);
+                                push_sort(out, *sort);
+                                push_u32(out, *item_idx);
                             }
                         }
                     }
@@ -1715,28 +1742,28 @@ impl Component {
                 ComponentItem::Alias(idx) => {
                     out.push(6);
                     let a = &self.aliases[idx as usize];
-                    push_sort(&mut out, a.sort);
+                    push_sort(out, a.sort);
                     match &a.target {
                         AliasTarget::Export { instance_idx, name } => {
                             out.push(0);
-                            push_u32(&mut out, *instance_idx);
-                            push_str(&mut out, name);
+                            push_u32(out, *instance_idx);
+                            push_str(out, name);
                         }
                         AliasTarget::CoreExport { instance_idx, name } => {
                             out.push(1);
-                            push_u32(&mut out, *instance_idx);
-                            push_str(&mut out, name);
+                            push_u32(out, *instance_idx);
+                            push_str(out, name);
                         }
                         AliasTarget::Outer { count, index } => {
                             out.push(2);
-                            push_u32(&mut out, *count);
-                            push_u32(&mut out, *index);
+                            push_u32(out, *count);
+                            push_u32(out, *index);
                         }
                     }
                 }
                 ComponentItem::Type(idx) => {
                     out.push(7);
-                    encode_component_type(&mut out, &self.types[idx as usize]);
+                    encode_component_type(out, &self.types[idx as usize]);
                 }
                 ComponentItem::Canon(idx) => {
                     out.push(8);
@@ -1747,50 +1774,48 @@ impl Component {
                             type_idx,
                         } => {
                             out.push(0);
-                            push_u32(&mut out, *core_func_idx);
-                            push_u32(&mut out, *type_idx);
-                            encode_canon_opts(&mut out, opts);
+                            push_u32(out, *core_func_idx);
+                            push_u32(out, *type_idx);
+                            encode_canon_opts(out, opts);
                         }
                         Canon::Lower { func_idx, opts } => {
                             out.push(1);
-                            push_u32(&mut out, *func_idx);
-                            encode_canon_opts(&mut out, opts);
+                            push_u32(out, *func_idx);
+                            encode_canon_opts(out, opts);
                         }
                         Canon::ResourceNew { type_idx } => {
                             out.push(2);
-                            push_u32(&mut out, *type_idx);
+                            push_u32(out, *type_idx);
                         }
                         Canon::ResourceDrop { type_idx } => {
                             out.push(3);
-                            push_u32(&mut out, *type_idx);
+                            push_u32(out, *type_idx);
                         }
                         Canon::ResourceRep { type_idx } => {
                             out.push(4);
-                            push_u32(&mut out, *type_idx);
+                            push_u32(out, *type_idx);
                         }
                     }
                 }
                 ComponentItem::Start => {
-                    return Err(ComponentError::UnsupportedFeature(
-                        "start section in execution plan".to_owned(),
-                    ));
+                    out.push(9);
                 }
                 ComponentItem::Import(idx) => {
                     out.push(10);
                     let imp = &self.imports[idx as usize];
-                    push_str(&mut out, &imp.name);
-                    encode_extern_desc(&mut out, &imp.desc);
+                    push_str(out, &imp.name);
+                    encode_extern_desc(out, &imp.desc);
                 }
                 ComponentItem::Export(idx) => {
                     out.push(11);
                     let exp = &self.exports[idx as usize];
-                    push_str(&mut out, &exp.name);
-                    push_sort(&mut out, exp.sort);
-                    push_u32(&mut out, exp.idx);
+                    push_str(out, &exp.name);
+                    push_sort(out, exp.sort);
+                    push_u32(out, exp.idx);
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -2250,13 +2275,51 @@ mod tests {
             })
         );
 
-        // 3. ValueBound::Type in ExternDesc::Value decodes and encodes into SHCP v1.
+        // 3. ValueBound::Type in ExternDesc::Value decodes and encodes into SHCP v2.
         let mut val_imp = COMPONENT_PREAMBLE.to_vec();
         let mut imps = vec![1, 0x00];
         push_name_leb(&mut imps, "v");
         imps.extend_from_slice(&[0x02, 0x01, 0x79]); // ExternDesc::Value(Type(U32))
         push_section(&mut val_imp, 10, &imps);
         let decoded = decode_component(&val_imp).expect("valid value import");
-        assert!(decoded.encode_plan().is_ok());
+        let plan = decoded.encode_plan().expect("encode SHCP v2");
+        assert_eq!(&plan[..4], &PLAN_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(plan[4..8].try_into().unwrap()),
+            PLAN_VERSION
+        );
+
+        // 4. Nested component + ComponentInstance::Instantiate + AliasTarget::Outer + Start encode into SHCP v2.
+        let inner_core = minimal_core_module();
+        let mut inner = COMPONENT_PREAMBLE.to_vec();
+        push_section(&mut inner, 1, &inner_core); // core mod 0
+        push_section(&mut inner, 2, &[1, 0x00, 0, 0]); // core inst 0
+        let mut ia = vec![1, 0x00, 0x00, 0x01, 0];
+        push_name_leb(&mut ia, "run");
+        push_section(&mut inner, 6, &ia); // core func 0 = "run"
+        // Alias outer type (count=1, idx=0) -> comp type 0 (func () -> u32)
+        push_section(&mut inner, 6, &[1, 0x03, 0x02, 1, 0]);
+        // Canon lift core func 0 as type 0 -> comp func 0
+        push_section(&mut inner, 8, &[1, 0x00, 0x00, 0, 0, 0]);
+        // Start: call comp func 0 with 0 args, 1 result
+        push_section(&mut inner, 9, &[0, 0, 1]);
+        // Export "f" = comp func 0
+        let mut ie = vec![1, 0x00];
+        push_name_leb(&mut ie, "f");
+        ie.extend_from_slice(&[0x01, 0, 0x00]);
+        push_section(&mut inner, 11, &ie);
+
+        let mut outer = COMPONENT_PREAMBLE.to_vec();
+        // Type 0: func () -> u32
+        push_section(&mut outer, 7, &[1, 0x40, 0x00, 0x00, 0x79]);
+        // Nested component 0
+        push_section(&mut outer, 4, &inner);
+        // Component instance 0 = instantiate component 0 with 0 args
+        push_section(&mut outer, 5, &[1, 0x00, 0, 0]);
+        let decoded_outer = decode_component(&outer).expect("decode nested component");
+        assert_eq!(decoded_outer.components.len(), 1);
+        assert!(decoded_outer.components[0].start.is_some());
+        let nested_plan = decoded_outer.encode_plan().expect("encode nested SHCP v2");
+        assert_eq!(&nested_plan[..4], &PLAN_MAGIC);
     }
 }

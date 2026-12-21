@@ -1332,3 +1332,293 @@ fn component_model_external_review_regressions() {
     });
     assert!(bad.is_err(), "expected missing export error, got {bad:?}");
 }
+
+#[test]
+fn component_model_nested_composition_and_cross_component_canonical_abi() {
+    // Nested Component B ("provider"):
+    // - Uses UTF-8 canonical encoding
+    // - Exports:
+    //   * `init() -> ()` (invoked via Component `start` section!)
+    //   * `greet(s: string) -> string`: prepends "hi:" to input string in B's memory
+    //   * `sum_rec(r: record { a: u32, b: u64 }) -> u64`: returns (a as u64) + b + init_flag + post_ret_count
+    //   * `post_greet(ptr: i32)`: increments post_ret_count when called as post-return
+    let provider_core = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x2000))
+          (global $init_flag (mut i32) (i32.const 0))
+          (global $post_ret_calls (mut i32) (i32.const 0))
+          (data (i32.const 0x0100) "hi:")
+
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local $align i32)
+            (local.set $align (local.get 2))
+            (if (i32.le_u (local.get $align) (i32.const 1)) (then (local.set $align (i32.const 1))))
+            (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p)
+          )
+
+          (func (export "init")
+            (global.set $init_flag (i32.const 1))
+          )
+
+          (func (export "greet") (param $ptr i32) (param $len i32) (result i32)
+            ;; Build "hi:" + input at 0x0400, store (ptr, len) pair at 0x0300 and return 0x0300.
+            (memory.copy (i32.const 0x0400) (i32.const 0x0100) (i32.const 3))
+            (memory.copy (i32.const 0x0403) (local.get $ptr) (local.get $len))
+            (i32.store (i32.const 0x0300) (i32.const 0x0400))
+            (i32.store (i32.const 0x0304) (i32.add (local.get $len) (i32.const 3)))
+            (i32.const 0x0300)
+          )
+
+          (func (export "post_greet") (param i32)
+            (global.set $post_ret_calls (i32.add (global.get $post_ret_calls) (i32.const 1)))
+          )
+
+          (func (export "sum_rec") (param $a i32) (param $b i64) (result i64)
+            (i64.add
+              (i64.add (i64.extend_i32_u (local.get $a)) (local.get $b))
+              (i64.extend_i32_u (i32.add (global.get $init_flag) (global.get $post_ret_calls)))
+            )
+          )
+        )"#,
+    );
+
+    let mut comp_b = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp_b, 1, &provider_core); // core mod 0
+    push_sec(&mut comp_b, 2, &[1, 0x00, 0, 0]); // core inst 0
+
+    // Core aliases from core inst 0:
+    //   mem 0 = "memory"
+    //   cf 0 = "cabi_realloc", cf 1 = "init", cf 2 = "greet", cf 3 = "post_greet", cf 4 = "sum_rec"
+    let mut b_ca = vec![6];
+    b_ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut b_ca, "memory");
+    for name in ["cabi_realloc", "init", "greet", "post_greet", "sum_rec"] {
+        b_ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+        push_str_leb(&mut b_ca, name);
+    }
+    push_sec(&mut comp_b, 6, &b_ca);
+
+    // Alias outer record type (count=1, idx=0) -> comp type 0!
+    push_sec(&mut comp_b, 6, &[1, 0x03, 0x02, 1, 0]);
+
+    // Comp types:
+    //   type 1: func () -> ()
+    //   type 2: func (s: string) -> string
+    //   type 3: func (r: type 0) -> u64
+    let mut b_tys = vec![3];
+    // type 1: func () -> none
+    b_tys.extend_from_slice(&[0x40, 0x00, 0x01, 0x00]);
+    // type 2: func (s: string) -> string
+    b_tys.extend_from_slice(&[0x40, 0x01]);
+    push_str_leb(&mut b_tys, "s");
+    b_tys.extend_from_slice(&[0x73, 0x00, 0x73]);
+    // type 3: func (r: type 0) -> u64
+    b_tys.extend_from_slice(&[0x40, 0x01]);
+    push_str_leb(&mut b_tys, "r");
+    b_tys.extend_from_slice(&[0x00, 0x00, 0x77]);
+    push_sec(&mut comp_b, 7, &b_tys);
+
+    // Canons:
+    //   comp func 0: lift cf 1 (init) as type 1
+    //   comp func 1: lift cf 2 (greet) with [utf8, mem 0, realloc cf 0, post-return cf 3] as type 2
+    //   comp func 2: lift cf 4 (sum_rec) as type 3
+    push_sec(
+        &mut comp_b,
+        8,
+        &[
+            3, 0x00, 0x00, 1, 0, 1, 0x00, 0x00, 2, 4, 0x00, 0x03, 0, 0x04, 0, 0x05, 3, 2, 0x00,
+            0x00, 4, 0, 3,
+        ],
+    );
+
+    // Component `start` section: invoke comp func 0 (`init`), 0 args, 0 results.
+    push_sec(&mut comp_b, 9, &[0, 0, 0]);
+
+    // Exports: "greet" = func 1, "sum-rec" = func 2
+    let mut b_exps = vec![2, 0x00];
+    push_str_leb(&mut b_exps, "greet");
+    b_exps.extend_from_slice(&[0x01, 1, 0x00, 0x00]);
+    push_str_leb(&mut b_exps, "sum-rec");
+    b_exps.extend_from_slice(&[0x01, 2, 0x00]);
+    push_sec(&mut comp_b, 11, &b_exps);
+
+    // Nested Component A ("consumer"):
+    // - Imports "provider" instance with `greet` and `sum-rec`
+    // - Uses UTF-16 canonical encoding when lowering `greet` (proving UTF-16 <-> UTF-8 transcoding!)
+    // - Calls `greet("sho")` -> expects UTF-16 "hi:sho" (6 code units = 12 bytes)
+    // - Calls `sum-rec({ a: 100, b: 200 })` -> expects 100 + 200 + 1 (init) + 1 (post_return) = 302!
+    let mem_shim = wat_bytes(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 0x4000))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local $align i32)
+            (local.set $align (local.get 2))
+            (if (i32.le_u (local.get $align) (i32.const 1)) (then (local.set $align (i32.const 1))))
+            (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p)
+          )
+        )"#,
+    );
+
+    let consumer_core = wat_bytes(
+        r#"(module
+          (import "mem" "memory" (memory 1))
+          (import "prov" "greet" (func $greet (param i32 i32 i32)))
+          (import "prov" "sum-rec" (func $sum_rec (param i32 i64) (result i64)))
+          ;; UTF-16LE "sho" at 0x0100
+          (data (i32.const 0x0100) "\73\00\68\00\6f\00")
+          (func (export "run") (result i32)
+            (local $p i32)
+            (local $l i32)
+            (call $greet (i32.const 0x0100) (i32.const 3) (i32.const 0x0200))
+            (local.set $p (i32.load (i32.const 0x0200)))
+            (local.set $l (i32.load (i32.const 0x0204)))
+            (if (i32.ne (local.get $l) (i32.const 6)) (then (return (i32.const 1))))
+            (if (i32.ne (i32.load16_u (local.get $p)) (i32.const 104)) (then (return (i32.const 2))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 2))) (i32.const 105)) (then (return (i32.const 3))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 4))) (i32.const 58)) (then (return (i32.const 4))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 6))) (i32.const 115)) (then (return (i32.const 5))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 8))) (i32.const 104)) (then (return (i32.const 6))))
+            (if (i32.ne (i32.load16_u (i32.add (local.get $p) (i32.const 10))) (i32.const 111)) (then (return (i32.const 7))))
+            (if (i64.ne (call $sum_rec (i32.const 100) (i64.const 200)) (i64.const 302))
+              (then (return (i32.const 8))))
+            (i32.const 0)
+          )
+        )"#,
+    );
+
+    let mut comp_a = COMPONENT_PREAMBLE.to_vec();
+    push_sec(&mut comp_a, 1, &mem_shim); // core mod 0
+    push_sec(&mut comp_a, 1, &consumer_core); // core mod 1
+    push_sec(&mut comp_a, 2, &[1, 0x00, 0, 0]); // core inst 0 (mem_shim)
+
+    // Core aliases from core inst 0: mem 0 = "memory", cf 0 = "cabi_realloc"
+    let mut a_ca = vec![2];
+    a_ca.extend_from_slice(&[0x00, 0x02, 0x01, 0]);
+    push_str_leb(&mut a_ca, "memory");
+    a_ca.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_str_leb(&mut a_ca, "cabi_realloc");
+    push_sec(&mut comp_a, 6, &a_ca);
+
+    // Types in A: type 0 = instance{}, type 1 = result<_, _>, type 2 = func() -> type 1
+    push_sec(
+        &mut comp_a,
+        7,
+        &[3, 0x42, 0, 0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01],
+    );
+
+    // Import "provider" (instance, type 0) -> comp inst 0
+    let mut a_imp = vec![1, 0x00];
+    push_str_leb(&mut a_imp, "provider");
+    a_imp.extend_from_slice(&[0x05, 0]);
+    push_sec(&mut comp_a, 10, &a_imp);
+
+    // Aliases from comp inst 0: func 0 = "greet", func 1 = "sum-rec"
+    let mut a_al = vec![2];
+    a_al.extend_from_slice(&[0x01, 0x00, 0]);
+    push_str_leb(&mut a_al, "greet");
+    a_al.extend_from_slice(&[0x01, 0x00, 0]);
+    push_str_leb(&mut a_al, "sum-rec");
+    push_sec(&mut comp_a, 6, &a_al);
+
+    // Lower comp func 0 (greet) with [utf16 (0x01), mem 0, realloc cf 0] -> cf 1
+    // Lower comp func 1 (sum-rec) with [] -> cf 2
+    push_sec(
+        &mut comp_a,
+        8,
+        &[
+            2, 0x01, 0x00, 0, 3, 0x01, 0x03, 0, 0x04, 0, 0x01, 0x00, 1, 0,
+        ],
+    );
+
+    // Core inst 1 = { "greet" => cf 1, "sum-rec" => cf 2 }
+    // Core inst 2 = instantiate core mod 1 with { "mem" => ci 0, "prov" => ci 1 }
+    let mut a_ci = vec![2, 0x01, 2];
+    push_str_leb(&mut a_ci, "greet");
+    a_ci.extend_from_slice(&[0x00, 1]);
+    push_str_leb(&mut a_ci, "sum-rec");
+    a_ci.extend_from_slice(&[0x00, 2]);
+    a_ci.extend_from_slice(&[0x00, 1, 2]);
+    push_str_leb(&mut a_ci, "mem");
+    a_ci.extend_from_slice(&[0x12, 0]);
+    push_str_leb(&mut a_ci, "prov");
+    a_ci.extend_from_slice(&[0x12, 1]);
+    push_sec(&mut comp_a, 2, &a_ci);
+
+    // Alias cf 3 = core inst 2 :: "run"
+    let mut a_r = vec![1, 0x00, 0x00, 0x01, 2];
+    push_str_leb(&mut a_r, "run");
+    push_sec(&mut comp_a, 6, &a_r);
+
+    // Lift cf 3 as type 2 -> comp func 2
+    push_sec(&mut comp_a, 8, &[1, 0x00, 0x00, 3, 0, 2]);
+
+    // Export "run" = comp func 2
+    let mut a_ex = vec![1, 0x00];
+    push_str_leb(&mut a_ex, "run");
+    a_ex.extend_from_slice(&[0x01, 2, 0x00]);
+    push_sec(&mut comp_a, 11, &a_ex);
+
+    // Root Component:
+    // - Type 0: record { a: u32, b: u64 } (aliased via Outer by comp_b!)
+    // - Nested Component 0 = comp_b
+    // - Nested Component 1 = comp_a
+    // - Instance 0 = instantiate comp 0 with {}
+    // - Instance 1 = instantiate comp 1 with { "provider" => instance 0 }
+    // - Alias comp func 0 = instance 1 :: "run"
+    // - Export "run" = comp func 0
+    let mut root = COMPONENT_PREAMBLE.to_vec();
+    let mut r_ty = vec![1, 0x72, 2]; // record with 2 fields
+    push_str_leb(&mut r_ty, "a");
+    r_ty.push(0x79); // u32
+    push_str_leb(&mut r_ty, "b");
+    r_ty.push(0x77); // u64
+    push_sec(&mut root, 7, &r_ty);
+    push_sec(&mut root, 4, &comp_b);
+    push_sec(&mut root, 4, &comp_a);
+
+    let mut r_inst = vec![2];
+    // inst 0: instantiate comp 0 with 0 args
+    r_inst.extend_from_slice(&[0x00, 0, 0]);
+    // inst 1: instantiate comp 1 with 1 arg ("provider", sort=instance(0x05), idx=0)
+    r_inst.extend_from_slice(&[0x00, 1, 1]);
+    push_str_leb(&mut r_inst, "provider");
+    r_inst.extend_from_slice(&[0x05, 0]);
+    push_sec(&mut root, 5, &r_inst);
+
+    // Alias comp func 0 = inst 1 :: "run"
+    let mut r_al = vec![1, 0x01, 0x00, 1];
+    push_str_leb(&mut r_al, "run");
+    push_sec(&mut root, 6, &r_al);
+
+    // Export "run" = comp func 0
+    let mut r_ex = vec![1, 0x00];
+    push_str_leb(&mut r_ex, "run");
+    r_ex.extend_from_slice(&[0x01, 0, 0x00]);
+    push_sec(&mut root, 11, &r_ex);
+
+    let plan = decode_component(&root)
+        .expect("decode composed root component")
+        .encode_plan()
+        .expect("encode SHCP v2 plan");
+
+    let (res, _) = run_wasi_domain(WasiRunCfg {
+        mode: 1,
+        export_name: "",
+        payload: &plan,
+        argv: vec![],
+        env: vec![],
+        cwd: None,
+        preopen_dirs: &[],
+        allow_random: false,
+        fuel_budget: None,
+    });
+    assert_eq!(res, Ok(0), "nested cross-component call failed: {res:?}");
+}

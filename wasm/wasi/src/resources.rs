@@ -1,0 +1,134 @@
+//! Canonical ABI bounded resource handle table (`own<T>` / `borrow<T>`).
+
+use std::collections::BTreeMap;
+
+use crate::plan::HostResourceKind;
+
+const MAX_RESOURCES: usize = 8_192;
+
+/// Runtime representation of a resource owned in a component's handle table.
+#[derive(Clone, Debug)]
+pub enum HostResource {
+    /// Guest-defined component resource (`type_id` is globally unique across nested scopes).
+    Guest {
+        type_id: u32,
+        rep: u32,
+        dtor_slot: Option<u32>,
+    },
+    /// `wasi:io/error@0.2.x` error resource.
+    IoError { msg: String, fs_errno: Option<u8> },
+    /// `wasi:io/streams@0.2.x` input-stream backed by a `shoken` cap handle or memory buffer.
+    InputStream { cap_handle: u32, closed: bool },
+    /// `wasi:io/streams@0.2.x` output-stream backed by a `shoken` cap handle.
+    OutputStream { cap_handle: u32, closed: bool },
+    /// `wasi:io/poll@0.2.x` pollable backed by monotonic deadline or fd readiness.
+    Pollable(PollableKind),
+}
+
+impl HostResource {
+    pub fn io_error(msg: impl Into<String>) -> Self {
+        Self::IoError {
+            msg: msg.into(),
+            fs_errno: None,
+        }
+    }
+
+    pub fn matches_host_kind(&self, kind: HostResourceKind) -> bool {
+        matches!(
+            (kind, self),
+            (HostResourceKind::IoError, HostResource::IoError { .. })
+                | (HostResourceKind::Pollable, HostResource::Pollable(_))
+                | (
+                    HostResourceKind::InputStream,
+                    HostResource::InputStream { .. }
+                )
+                | (
+                    HostResourceKind::OutputStream,
+                    HostResource::OutputStream { .. }
+                )
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PollableKind {
+    MonotonicDeadline(u64),
+    FdReady { cap_handle: u32, mask: u16 },
+    AlwaysReady,
+}
+
+#[derive(Clone, Debug)]
+struct ResourceSlot {
+    res: HostResource,
+    lend_count: u32,
+}
+
+/// Bounded Canonical ABI handle table (`handle >= 1`, `0` reserved/invalid).
+#[derive(Default)]
+pub struct ResourceTable {
+    slots: BTreeMap<u32, ResourceSlot>,
+    next_id: u32,
+}
+
+impl ResourceTable {
+    pub fn insert(&mut self, res: HostResource) -> Result<u32, String> {
+        if self.slots.len() >= MAX_RESOURCES {
+            return Err("component resource table limit exceeded".to_owned());
+        }
+        let mut id = self.next_id.max(1);
+        while self.slots.contains_key(&id) {
+            id = id
+                .checked_add(1)
+                .ok_or_else(|| "component resource handle space exhausted".to_owned())?;
+        }
+        self.next_id = id.saturating_add(1);
+        self.slots.insert(id, ResourceSlot { res, lend_count: 0 });
+        Ok(id)
+    }
+
+    pub fn get(&self, id: u32) -> Option<&HostResource> {
+        self.slots.get(&id).map(|s| &s.res)
+    }
+
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut HostResource> {
+        self.slots.get_mut(&id).map(|s| &mut s.res)
+    }
+
+    pub fn borrow_enter(&mut self, id: u32) -> Result<(), String> {
+        let slot = self
+            .slots
+            .get_mut(&id)
+            .ok_or_else(|| format!("invalid resource handle {id}"))?;
+        slot.lend_count = slot
+            .lend_count
+            .checked_add(1)
+            .ok_or_else(|| "resource borrow count overflow".to_owned())?;
+        Ok(())
+    }
+
+    pub fn borrow_exit(&mut self, id: u32) {
+        if let Some(slot) = self.slots.get_mut(&id) {
+            slot.lend_count = slot.lend_count.saturating_sub(1);
+        }
+    }
+
+    pub fn drop_handle(&mut self, id: u32) -> Result<HostResource, String> {
+        self.drop_matching(id, |_| true)
+    }
+
+    pub fn drop_matching<F>(&mut self, id: u32, pred: F) -> Result<HostResource, String>
+    where
+        F: FnOnce(&HostResource) -> bool,
+    {
+        let Some(slot) = self.slots.get(&id) else {
+            return Err(format!("invalid resource handle {id} on drop"));
+        };
+        if !pred(&slot.res) {
+            return Err(format!("resource handle {id} type mismatch on drop"));
+        }
+        if slot.lend_count != 0 {
+            return Err(format!("cannot drop borrowed resource handle {id}"));
+        }
+        Ok(self.slots.remove(&id).unwrap().res)
+    }
+}
