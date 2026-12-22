@@ -1,13 +1,11 @@
 use super::sched::{DomainSlot, KernelShared};
-use super::subfiber::RawSubFiberExec;
 use crate::compile::CompiledModule;
 use crate::fiber::DEFAULT_FIBER_STACK_BYTES;
 use crate::io::FS_STAT_RECORD_BYTES;
 use crate::ipc::{CapError, CapTable, DomainId, lock_unpoisoned};
-use crate::runtime::{Imports, InstanceConfig, TierStats, Val};
+use crate::runtime::{Imports, InstanceConfig, Val};
 use crate::trap::Trap;
 use crate::uring::IoUringFd;
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -314,119 +312,6 @@ impl DomainSpec {
         self.precompiled_modules
             .push((bundle_id, PrecompiledModule::Lazy(loader), metadata));
         self
-    }
-}
-
-pub(super) struct DynamicModuleEntry {
-    pub(super) allocated_slots: Vec<(u32, u32)>,
-}
-
-/// Per-domain bounded dynamic WASM loader state.
-///
-/// Tracks active dynamic module handle IDs, table slots registered for each
-/// module, recycled table slots on unload, and cumulative instantiation counts
-/// and heap footprints. Compiled code artifacts, live instances, Tier-2/OSR
-/// optimization state, and the cumulative W^X code-byte budget live in
-/// `Store`'s [`crate::runtime::tier::TierManager`].
-pub(super) struct DomainDynamicCodeState {
-    pub(super) next_id: u32,
-    pub(super) next_res_id: u32,
-    pub(super) next_fiber_id: u32,
-    pub(super) modules: HashMap<u32, DynamicModuleEntry>,
-    pub(super) precompiled: HashMap<u32, (PrecompiledModule, &'static [u8])>,
-    pub(super) memories: HashMap<u32, crate::runtime::MemoryHandle>,
-    pub(super) tables: HashMap<u32, crate::runtime::TableHandle>,
-    pub(super) globals: HashMap<u32, crate::runtime::GlobalHandle>,
-    pub(super) sub_fibers: HashMap<u32, RawSubFiberExec>,
-    pub(super) active_sub_fibers: Vec<u32>,
-    pub(super) free_table_slots: Vec<(u32, u32)>,
-    pub(super) funcref_slot_cache: HashMap<(u32, u32), u32>,
-    pub(super) slot_owner: HashMap<(u32, u32), u32>,
-    /// Monotonically incremented whenever table slots are cleared/recycled so
-    /// re-entrant unloads during dynamic `start` invalidate any in-flight
-    /// taken `funcref_slot_cache` snapshot.
-    pub(super) unload_epoch: u64,
-    pub(super) total_instances: usize,
-    pub(super) total_instance_bytes: usize,
-    pub(super) max_modules: usize,
-    pub(super) max_module_bytes: usize,
-    pub(super) max_instances: usize,
-    pub(super) max_instance_bytes: usize,
-    pub(super) max_sub_fibers: usize,
-    pub(super) sub_fiber_stack_bytes: usize,
-    pub(super) compile_count: u64,
-    pub(super) instantiate_count: u64,
-    pub(super) unload_count: u64,
-    pub(super) total_wasm_bytes: u64,
-    pub(super) total_x64_bytes: u64,
-    pub(super) compile_ns: u64,
-    pub(super) instantiate_ns: u64,
-    pub(super) unload_ns: u64,
-}
-
-impl DomainDynamicCodeState {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        max_modules: usize,
-        max_module_bytes: usize,
-        max_instances: usize,
-        max_instance_bytes: usize,
-        max_sub_fibers: usize,
-        sub_fiber_stack_bytes: usize,
-        precompiled_modules: Vec<(u32, PrecompiledModule, &'static [u8])>,
-    ) -> Self {
-        let mut precompiled = HashMap::with_capacity(precompiled_modules.len());
-        for (id, m, meta) in precompiled_modules {
-            precompiled.insert(id, (m, meta));
-        }
-        Self {
-            next_id: 1,
-            next_res_id: 1,
-            next_fiber_id: 1,
-            modules: HashMap::new(),
-            precompiled,
-            memories: HashMap::new(),
-            tables: HashMap::new(),
-            globals: HashMap::new(),
-            sub_fibers: HashMap::new(),
-            active_sub_fibers: Vec::new(),
-            free_table_slots: Vec::new(),
-            funcref_slot_cache: HashMap::new(),
-            slot_owner: HashMap::new(),
-            unload_epoch: 0,
-            total_instances: 0,
-            total_instance_bytes: 0,
-            max_modules,
-            max_module_bytes,
-            max_instances,
-            max_instance_bytes,
-            max_sub_fibers,
-            sub_fiber_stack_bytes,
-            compile_count: 0,
-            instantiate_count: 0,
-            unload_count: 0,
-            total_wasm_bytes: 0,
-            total_x64_bytes: 0,
-            compile_ns: 0,
-            instantiate_ns: 0,
-            unload_ns: 0,
-        }
-    }
-
-    pub(super) fn snapshot_stats(&self, fuel_consumed: u64, tier: TierStats) -> DomainStats {
-        DomainStats {
-            fuel_consumed,
-            dynamic_compiles: self.compile_count,
-            dynamic_instantiates: self.instantiate_count,
-            dynamic_unloads: self.unload_count,
-            dynamic_wasm_bytes: self.total_wasm_bytes,
-            dynamic_x64_bytes: self.total_x64_bytes.saturating_add(tier.tier2_x64_bytes),
-            dynamic_compile_ns: self.compile_ns.saturating_add(tier.tier2_compile_ns),
-            dynamic_instantiate_ns: self.instantiate_ns,
-            dynamic_unload_ns: self.unload_ns,
-            dynamic_bg_compiles: tier.bg_compiles,
-            osr_entries: tier.osr_entries,
-        }
     }
 }
 

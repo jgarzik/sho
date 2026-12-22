@@ -1,7 +1,7 @@
-use super::abi::{DomainDynamicCodeState, LogBuffer, cap_err_to_status, os_errno_to_cqe};
+use super::abi::{LogBuffer, cap_err_to_status, os_errno_to_cqe};
 use super::dynamic::{
-    handle_guest_module_call, handle_guest_module_compile, handle_guest_module_instantiate,
-    handle_guest_module_unload, handle_guest_wasm_ctl,
+    DomainDynamicCodeState, handle_guest_module_call, handle_guest_module_compile,
+    handle_guest_module_instantiate, handle_guest_module_unload, handle_guest_wasm_ctl,
 };
 use super::fs::{
     handle_guest_fs_fsync, handle_guest_fs_link, handle_guest_fs_mkdir, handle_guest_fs_openat,

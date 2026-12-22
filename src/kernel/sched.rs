@@ -1,7 +1,8 @@
 use super::abi::{
-    DomainCompletion, DomainDynamicCodeState, LogBuffer, WORKER_CANCEL_TAG, WORKER_IO_TAG_BASE,
-    WORKER_TIMER_TAG_BASE, WORKER_WAKE_TAG,
+    DomainCompletion, LogBuffer, WORKER_CANCEL_TAG, WORKER_IO_TAG_BASE, WORKER_TIMER_TAG_BASE,
+    WORKER_WAKE_TAG,
 };
+use super::dynamic::DomainDynamicCodeState;
 use super::io_ctx::{BlockingPool, DomainRingState, WorkerIoCtx};
 use super::ring::register_kernel_abi;
 use super::subfiber::abort_all_sub_fibers;
