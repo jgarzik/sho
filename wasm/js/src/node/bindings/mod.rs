@@ -18,13 +18,14 @@ use encoding::{
     b_random_bytes, b_random_fill,
 };
 use fs::{
-    b_fs_close_sync, b_fs_fstat_sync, b_fs_fsync_sync, b_fs_link_at_sync, b_fs_mkdir_at_sync,
-    b_fs_mkdir_sync, b_fs_open_at_sync, b_fs_open_dir_sync, b_fs_open_sync, b_fs_read_async,
-    b_fs_read_file_async, b_fs_read_file_sync, b_fs_read_sync, b_fs_readdir_fd_sync,
-    b_fs_readdir_sync, b_fs_readlink_at_sync, b_fs_rename_at_sync, b_fs_rename_sync,
-    b_fs_stat_async, b_fs_stat_at_sync, b_fs_stat_sync, b_fs_symlink_at_sync,
-    b_fs_truncate_fd_sync, b_fs_unlink_at_sync, b_fs_unlink_sync, b_fs_utimens_sync,
-    b_fs_write_async, b_fs_write_file_sync, b_fs_write_sync,
+    b_fs_chmod_sync, b_fs_close_sync, b_fs_fchmod_sync, b_fs_fstat_sync, b_fs_fsync_sync,
+    b_fs_link_at_sync, b_fs_link_sync, b_fs_mkdir_at_sync, b_fs_mkdir_sync, b_fs_open_at_sync,
+    b_fs_open_dir_sync, b_fs_open_sync, b_fs_read_async, b_fs_read_file_async, b_fs_read_file_sync,
+    b_fs_read_sync, b_fs_readdir_fd_sync, b_fs_readdir_sync, b_fs_readlink_at_sync,
+    b_fs_readlink_sync, b_fs_rename_at_sync, b_fs_rename_sync, b_fs_stat_async, b_fs_stat_at_sync,
+    b_fs_stat_sync, b_fs_symlink_at_sync, b_fs_symlink_sync, b_fs_truncate_fd_sync,
+    b_fs_unlink_at_sync, b_fs_unlink_sync, b_fs_utimens_sync, b_fs_utimes_sync, b_fs_write_async,
+    b_fs_write_file_sync, b_fs_write_sync,
 };
 use http::{
     b_http_collect_headers, b_http_format_head, b_http_frame_chunk, b_http_parse_chunked,
@@ -1567,6 +1568,12 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "fsUnlinkSync", b_fs_unlink_sync, 2);
     register_binding_fn(rt, r, "fsRenameSync", b_fs_rename_sync, 2);
     register_binding_fn(rt, r, "fsFsyncSync", b_fs_fsync_sync, 2);
+    register_binding_fn(rt, r, "fsSymlinkSync", b_fs_symlink_sync, 2);
+    register_binding_fn(rt, r, "fsReadlinkSync", b_fs_readlink_sync, 1);
+    register_binding_fn(rt, r, "fsLinkSync", b_fs_link_sync, 2);
+    register_binding_fn(rt, r, "fsUtimesSync", b_fs_utimes_sync, 6);
+    register_binding_fn(rt, r, "fsChmodSync", b_fs_chmod_sync, 2);
+    register_binding_fn(rt, r, "fsFchmodSync", b_fs_fchmod_sync, 2);
     register_binding_fn(rt, r, "fsOpenDirSync", b_fs_open_dir_sync, 1);
     register_binding_fn(rt, r, "fsOpenAtSync", b_fs_open_at_sync, 4);
     register_binding_fn(rt, r, "fsStatAtSync", b_fs_stat_at_sync, 3);

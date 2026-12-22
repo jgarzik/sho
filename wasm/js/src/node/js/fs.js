@@ -323,6 +323,91 @@
   function realpathSync(p) {
     return b.fsRealpathSync(toPathStr(p));
   }
+  function parseModeArg(mode) {
+    let m;
+    if (typeof mode === 'number') {
+      m = mode;
+    } else if (typeof mode === 'string') {
+      if (!/^[0-7]+$/.test(mode)) {
+        const err = new TypeError(`The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received '${mode}'`);
+        err.code = 'ERR_INVALID_ARG_VALUE';
+        throw err;
+      }
+      m = parseInt(mode, 8);
+    } else {
+      const err = new TypeError('The "mode" argument must be of type integer or string');
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    if (!Number.isInteger(m) || m < 0 || m > 0xffffffff) {
+      const err = new RangeError(`The value of "mode" is out of range. Received ${mode}`);
+      err.code = 'ERR_OUT_OF_RANGE';
+      throw err;
+    }
+    return m & 0o777;
+  }
+  function toUnixTimespec(v, name) {
+    let secs;
+    if (v instanceof Date) {
+      secs = v.getTime() / 1000;
+    } else if (typeof v === 'number') {
+      secs = v;
+    } else if (typeof v === 'string' && v.trim() !== '') {
+      secs = Number(v);
+    } else {
+      const err = new TypeError(`The "${name}" argument must be of type number, string, or an instance of Date`);
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    if (!Number.isFinite(secs)) {
+      const err = new TypeError(`The "${name}" argument must be a finite number`);
+      err.code = 'ERR_INVALID_ARG_VALUE';
+      throw err;
+    }
+    let sec = Math.floor(secs);
+    let nsec = Math.round((secs - sec) * 1e9);
+    if (nsec >= 1e9) {
+      sec += 1;
+      nsec -= 1e9;
+    } else if (nsec < 0) {
+      sec -= 1;
+      nsec += 1e9;
+    }
+    return [sec, nsec];
+  }
+  function symlinkSync(target, path, _type) {
+    b.fsSymlinkSync(toPathStr(target), toPathStr(path));
+  }
+  function readlinkSync(p, opts) {
+    const raw = b.fsReadlinkSync(toPathStr(p));
+    const enc = typeof opts === 'string' ? opts : (opts && opts.encoding) || 'utf8';
+    if (enc === 'buffer') return raw;
+    return raw.toString(enc);
+  }
+  function linkSync(existingPath, newPath) {
+    b.fsLinkSync(toPathStr(existingPath), toPathStr(newPath));
+  }
+  function utimesSync(p, atime, mtime) {
+    const [aSec, aNs] = toUnixTimespec(atime, 'atime');
+    const [mSec, mNs] = toUnixTimespec(mtime, 'mtime');
+    b.fsUtimesSync(toPathStr(p), aSec, aNs, mSec, mNs, false);
+  }
+  function lutimesSync(p, atime, mtime) {
+    const [aSec, aNs] = toUnixTimespec(atime, 'atime');
+    const [mSec, mNs] = toUnixTimespec(mtime, 'mtime');
+    b.fsUtimesSync(toPathStr(p), aSec, aNs, mSec, mNs, true);
+  }
+  function futimesSync(fd, atime, mtime) {
+    const [aSec, aNs] = toUnixTimespec(atime, 'atime');
+    const [mSec, mNs] = toUnixTimespec(mtime, 'mtime');
+    b.fsUtimensSync(fd, null, aSec, aNs, mSec, mNs, false);
+  }
+  function chmodSync(p, mode) {
+    b.fsChmodSync(toPathStr(p), parseModeArg(mode));
+  }
+  function fchmodSync(fd, mode) {
+    b.fsFchmodSync(fd, parseModeArg(mode));
+  }
   function openSync(p, flags = 'r', mode = 0o666) { return b.fsOpenSync(toPathStr(p), flags, mode); }
   function closeSync(fd) { b.fsCloseSync(fd); }
   function readSync(fd, buf, offset = 0, len = buf.length, pos = null) { return b.fsReadSync(fd, buf, offset, len, pos); }
@@ -506,6 +591,8 @@
       b.fsWriteSync(this.fd, bytes, 0, bytes.length, 0);
     }
     async stat() { return fstatSync(this.fd); }
+    async chmod(mode) { fchmodSync(this.fd, mode); }
+    async utimes(atime, mtime) { futimesSync(this.fd, atime, mtime); }
     async sync() { fsyncSync(this.fd); }
     async datasync() { fdatasyncSync(this.fd); }
     async close() {
@@ -568,6 +655,12 @@
     cp: async (s, d, o) => cpSync(s, d, o),
     truncate: async (p, l) => truncateSync(p, l),
     realpath: async (p) => realpathSync(p),
+    symlink: async (target, p, type) => { symlinkSync(target, p, type); },
+    readlink: async (p, opts) => readlinkSync(p, opts),
+    link: async (existingPath, newPath) => { linkSync(existingPath, newPath); },
+    utimes: async (p, atime, mtime) => { utimesSync(p, atime, mtime); },
+    lutimes: async (p, atime, mtime) => { lutimesSync(p, atime, mtime); },
+    chmod: async (p, mode) => { chmodSync(p, mode); },
     mkdtemp: async (pre) => mkdtempSync(pre),
     open: async (p, flags = 'r', mode = 0o666) => new FileHandle(openSync(p, flags, mode)),
     opendir: async (p) => {
@@ -601,6 +694,7 @@
     statSync, lstatSync, fstatSync, existsSync, accessSync,
     readdirSync, mkdirSync, rmdirSync, rmSync, unlinkSync,
     renameSync, copyFileSync, cpSync, truncateSync, realpathSync, mkdtempSync,
+    symlinkSync, readlinkSync, linkSync, utimesSync, lutimesSync, futimesSync, chmodSync, fchmodSync,
     openSync, closeSync, readSync, writeSync, fsyncSync, fdatasyncSync,
     createReadStream, createWriteStream,
     readFile: wrapCb(fsPromises.readFile),
@@ -619,6 +713,18 @@
     cp: wrapCb(fsPromises.cp),
     truncate: wrapCb(fsPromises.truncate),
     realpath: wrapCb(fsPromises.realpath),
+    symlink: wrapCb(fsPromises.symlink),
+    readlink: wrapCb(fsPromises.readlink),
+    link: wrapCb(fsPromises.link),
+    utimes: wrapCb(fsPromises.utimes),
+    lutimes: wrapCb(fsPromises.lutimes),
+    futimes: (fd, atime, mtime, cb) => g.process.nextTick(() => {
+      try { futimesSync(fd, atime, mtime); cb(null); } catch (e) { cb(e); }
+    }),
+    chmod: wrapCb(fsPromises.chmod),
+    fchmod: (fd, mode, cb) => g.process.nextTick(() => {
+      try { fchmodSync(fd, mode); cb(null); } catch (e) { cb(e); }
+    }),
     mkdtemp: wrapCb(fsPromises.mkdtemp),
     open: (p, flags, mode, cb) => {
       if (typeof flags === 'function') { cb = flags; flags = 'r'; mode = 0o666; }

@@ -1178,3 +1178,133 @@ main().catch((err) => { console.error(err); process.exit(1); });
         "ERR_NOT_IMPLEMENTED"
     );
 }
+
+#[test]
+fn ab_fs_links_utimes_and_chmod() {
+    let tmp = TempDir::new("fs_links_chmod");
+    let script = tmp.path().join("fs_ops.mjs");
+    fs::write(
+        &script,
+        r#"
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+
+async function main() {
+  const dir = process.argv[2];
+  const orig = path.join(dir, 'orig.txt');
+  const hard = path.join(dir, 'hard.txt');
+  const sym = path.join(dir, 'sym.txt');
+  const sym2 = path.join(dir, 'sym2.txt');
+
+  fs.writeFileSync(orig, 'hello-fs');
+
+  // Hard link shares inode & content
+  fs.linkSync(orig, hard);
+  const stOrig = fs.statSync(orig);
+  const stHard = fs.statSync(hard);
+  const sameIno = stOrig.ino === stHard.ino && stOrig.nlink >= 2;
+  const hardContent = fs.readFileSync(hard, 'utf8');
+
+  // Symlink + readlink (utf8 and buffer) + lstat vs stat
+  fs.symlinkSync('orig.txt', sym);
+  const linkTarget = fs.readlinkSync(sym);
+  const linkBuf = fs.readlinkSync(sym, 'buffer');
+  const isSym = fs.lstatSync(sym).isSymbolicLink();
+  const symContent = fs.readFileSync(sym, 'utf8');
+
+  // Async promises symlink/readlink/link
+  await fsp.symlink('orig.txt', sym2);
+  const linkTarget2 = await fsp.readlink(sym2);
+
+  // utimesSync + lutimesSync + futimesSync
+  const t1 = 1_700_000_123;
+  fs.utimesSync(orig, t1, t1 + 10);
+  const mtime1 = Math.floor(fs.statSync(orig).mtimeMs / 1000);
+
+  const t2 = new Date(1_700_000_500_000);
+  await fsp.lutimes(sym, t2, t2);
+  const symMtime = Math.floor(fs.lstatSync(sym).mtimeMs / 1000);
+  const origMtimeUnchanged = Math.floor(fs.statSync(orig).mtimeMs / 1000) === t1 + 10;
+
+  // chmodSync (numeric & octal string) + fchmodSync + FileHandle.{chmod, utimes}
+  fs.chmodSync(orig, 0o750);
+  const mode1 = fs.statSync(orig).mode & 0o777;
+  await fsp.chmod(orig, '640');
+  const mode2 = fs.statSync(orig).mode & 0o777;
+
+  const fh = await fsp.open(orig, 'r+');
+  await fh.chmod(0o600);
+  await fh.utimes(t1 + 20, t1 + 30);
+  const fhStat = await fh.stat();
+  await fh.close();
+  const mode3 = fhStat.mode & 0o777;
+  const mtime3 = Math.floor(fhStat.mtimeMs / 1000);
+
+  // Callback fs.chmod + fs.readlink
+  const cbRes = await new Promise((resolve, reject) => {
+    fs.chmod(orig, 0o644, (err) => {
+      if (err) return reject(err);
+      fs.readlink(sym, (e2, target) => {
+        if (e2) return reject(e2);
+        resolve({ mode: fs.statSync(orig).mode & 0o777, target });
+      });
+    });
+  });
+
+  console.log(JSON.stringify({
+    sameIno,
+    hardContent,
+    linkTarget,
+    linkBufIsBuf: Buffer.isBuffer(linkBuf),
+    linkBufStr: linkBuf.toString('utf8'),
+    isSym,
+    symContent,
+    linkTarget2,
+    mtime1,
+    symMtime,
+    origMtimeUnchanged,
+    mode1,
+    mode2,
+    mode3,
+    mtime3,
+    cbRes,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    let work_sho = tmp.path().join("sho_work");
+    let work_node = tmp.path().join("node_work");
+    fs::create_dir_all(&work_sho).unwrap();
+    fs::create_dir_all(&work_node).unwrap();
+
+    let sho_out = run_bin(
+        shojs_bin(),
+        &[script.to_str().unwrap(), work_sho.to_str().unwrap()],
+        None,
+    );
+    let node_out = run_bin(
+        "node",
+        &[script.to_str().unwrap(), work_node.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        sho_out.status.code(),
+        Some(0),
+        "shojs stderr: {}",
+        String::from_utf8_lossy(&sho_out.stderr)
+    );
+    assert_eq!(
+        node_out.status.code(),
+        Some(0),
+        "node stderr: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sho_out.stdout),
+        String::from_utf8_lossy(&node_out.stdout),
+        "A/B mismatch for fs links/utimes/chmod"
+    );
+}
