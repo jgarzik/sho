@@ -765,3 +765,170 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
     assert_eq!(replies[8], "56");
     assert_eq!(replies[9], "68000");
 }
+
+#[test]
+fn unified_ir_repr_parity_fallbacks_and_suspendable_expressions() {
+    let replies = eval_batch(&[
+        // 1. Mutated Math.* fallback across Float64, JsVal, Slot, and Discard reprs
+        //    (exercises emit_ir_math_unary cold path without self-recursion).
+        r#"(() => {
+            const origSqrt = Math.sqrt;
+            let calls = 0;
+            Math.sqrt = function(x) { calls++; return x * 10; };
+            try {
+                let acc = 0.5;
+                acc += Math.sqrt(9);            // Float64 repr (unboxed f64 local)
+                const arr = [Math.sqrt(3)];     // Slot repr (array elem)
+                const v = Math.sqrt(2);         // JsVal repr
+                Math.sqrt(1);                   // Discard repr
+                const cond = Math.sqrt(0) ? 1 : 0; // BoolI32 repr
+                return JSON.stringify([acc, arr[0], v, cond, calls]);
+            } finally {
+                Math.sqrt = origSqrt;
+            }
+        })()"#,
+        // 2. Direct fast-reg call fallback under `fast_call_disabled != 0` (via eval)
+        //    across Slot, JsVal, BoolI32, and Discard reprs (zero self-recursion).
+        r#"eval(`(() => {
+            let log = 0;
+            function bump(a, b) { log += a; return a + b; }
+            const slotVal = [bump(1, 2)][0];
+            const jsVal = bump(3, 4);
+            const condVal = bump(0, 0) ? "t" : "f";
+            bump(5, 6);
+            return JSON.stringify([slotVal, jsVal, condVal, log]);
+        })()`)"#,
+        // 3. `typeof` undeclared vs declared TDZ, `delete`, ES6 NamedEvaluation,
+        //    logical assignment short-circuit on `const`, optional chaining `this`,
+        //    and `super()` + fields + `super.m()` + tagged template on `super`.
+        r#"(() => {
+            // typeof undeclared across Slot, JsVal, BoolI32, Discard
+            const tSlot = [typeof __never_declared_ir_sym][0];
+            const tVal = typeof __never_declared_ir_sym;
+            const tCond = (typeof __never_declared_ir_sym) ? true : false;
+            typeof __never_declared_ir_sym;
+            let tdzThrew = false;
+            try {
+                (() => {
+                    const _ = typeof tdzLocal;
+                    let tdzLocal = 1;
+                    return _;
+                })();
+            } catch (e) {
+                tdzThrew = e instanceof ReferenceError;
+            }
+
+            // delete across member, computed, non-member expr, and ident
+            const delObj = { a: 1, b: 2 };
+            let sideDel = 0;
+            const d1 = delete delObj.a;
+            const d2 = [delete delObj["b"]][0];
+            const d3 = delete (sideDel++, 123);
+            const d4 = delete delObj ? true : false;
+
+            // ES6 NamedEvaluation in discarded statement and value-producing positions
+            let fnStmt, fnExpr, clsStmt;
+            fnStmt = () => 1;
+            const fnExprRes = (fnExpr = function() { return 2; });
+            clsStmt = class {};
+
+            // Logical assignment short-circuit on `const` must not eval RHS or throw
+            let logSide = 0;
+            const c1 = 1;
+            const c0 = 0;
+            c1 ||= (logSide++, 9);
+            c1 ??= (logSide++, 9);
+            c0 &&= (logSide++, 9);
+
+            // Optional chaining `this` binding and short-circuiting
+            let optSide = 0;
+            const nil = null;
+            const opt1 = nil?.[optSide++];
+            const opt2 = nil?.m(optSide++);
+            const rec = { v: 41, inc(d) { return this.v + d; } };
+            const opt3 = rec?.inc(1);
+            const opt4 = rec.inc?.(2);
+
+            // super() + derived fields + super.m() + tagged template on super
+            class Base {
+                constructor(x) { this.base = x; }
+                fmt(v) { return "B:" + this.base + ":" + v; }
+                tag(s, v) { return s[0] + this.base + "/" + v + s[1]; }
+            }
+            class Sub extends Base {
+                #p = 7;
+                inst = 10;
+                constructor(x) {
+                    super(x);
+                    this.after = this.inst + this.#p;
+                }
+                run() {
+                    return super.fmt(this.after) + "|" + super.tag`[${this.#p}]`;
+                }
+            }
+            const subOut = new Sub(5).run();
+
+            return JSON.stringify({
+                typeofRes: [tSlot, tVal, tCond, tdzThrew],
+                delRes: [d1, d2, d3, d4, sideDel, "a" in delObj, "b" in delObj],
+                names: [fnStmt.name, fnExpr.name, fnExprRes.name, clsStmt.name],
+                constLog: [c1, c0, logSide],
+                opt: [opt1 === undefined, opt2 === undefined, optSide, opt3, opt4],
+                subOut,
+            });
+        })()"#,
+        // 4. Suspendable generator `yield` inside binary, logical, conditional,
+        //    optional member/call, sequence, computed member, and logical assign.
+        r#"(() => {
+            function* gen() {
+                const a = (yield "b1") + (yield "b2");
+                const b = (yield "l1") && (yield "l2");
+                const c = (yield "n1") ?? (yield "n2");
+                const d = (yield "t1") ? (yield "c1") : (yield "a1");
+                const obj = { k: 10, m(v) { return this.k + v; } };
+                const e = obj[(yield "k1")] + (yield "o1")?.m(yield "o2");
+                let x = null;
+                x ??= (yield "la1");
+                const seq = ((yield "s1"), (yield "s2"));
+                return [a, b, c, d, e, x, seq];
+            }
+            const it = gen();
+            const feed = [undefined, 10, 20, true, 7, null, 99, false, "alt", "k", { k: 3, m(v) { return this.k + v; } }, 4, 55, "ignored", "last"];
+            let step = it.next();
+            const yielded = [];
+            let i = 1;
+            while (!step.done) {
+                yielded.push(step.value);
+                step = it.next(feed[i++]);
+            }
+            return JSON.stringify({ yielded, ret: step.value });
+        })()"#,
+        // 5. Async `await` inside binary, nullish, conditional, and optional chaining.
+        r#"(() => {
+            globalThis.__ir_async_out = null;
+            async function run() {
+                const sum = (await Promise.resolve(12)) + (await Promise.resolve(30));
+                const nul = (await Promise.resolve(null)) ?? (await Promise.resolve("ok"));
+                const cond = (await Promise.resolve(true)) ? (await Promise.resolve(9)) : 0;
+                const opt = (await Promise.resolve(undefined))?.foo;
+                globalThis.__ir_async_out = JSON.stringify([sum, nul, cond, opt === undefined]);
+            }
+            run();
+            return "started";
+        })()"#,
+        "String(globalThis.__ir_async_out)",
+    ]);
+
+    assert_eq!(replies[0], "[90.5,30,20,0,5]");
+    assert_eq!(replies[1], r#"[3,7,"f",9]"#);
+    assert_eq!(
+        replies[2],
+        r#"{"typeofRes":["undefined","undefined",true,true],"delRes":[true,true,true,false,1,false,false],"names":["fnStmt","fnExpr","fnExpr","clsStmt"],"constLog":[1,0,0],"opt":[true,true,0,42,43],"subOut":"B:5:17|[5/7]"}"#
+    );
+    assert_eq!(
+        replies[3],
+        r#"{"yielded":["b1","b2","l1","l2","n1","n2","t1","a1","k1","o1","o2","la1","s1","s2"],"ret":[30,7,99,"alt",17,55,"last"]}"#
+    );
+    assert_eq!(replies[4], "started");
+    assert_eq!(replies[5], r#"[42,"ok",9,true]"#);
+}
