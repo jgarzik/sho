@@ -55,7 +55,9 @@ pub(super) unsafe fn refill_fuel_slice_rt(
     rt: *mut StoreRuntime,
     hook_ctx: *mut VmCtx,
 ) -> Result<u64, TrapCode> {
-    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
+    // SAFETY: Caller guarantees `rt` points to the live `StoreRuntime` on this
+    // worker thread and `hook_ctx` (when non-null) is its active `*mut VmCtx`
+    // with no overlapping `&mut StoreRuntime` references across `hook`.
     unsafe {
         (*rt).fuel_remaining = 0;
         if (*rt).is_cancelled() {
@@ -104,7 +106,8 @@ pub(super) unsafe fn consume_fuel_units_rt(
     hook_ctx: *mut VmCtx,
     mut units: u64,
 ) -> Result<(), TrapCode> {
-    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
+    // SAFETY: Caller guarantees `rt` points to the live `StoreRuntime` on this
+    // worker thread and `hook_ctx` (when non-null) is its active `*mut VmCtx`.
     unsafe {
         while units > 0 {
             if (*rt).fuel_remaining == 0 {

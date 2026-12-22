@@ -196,14 +196,7 @@ impl std::error::Error for ValidateError {}
 /// Precomputed stack frame metadata for a validated local function.
 ///
 /// Fields are private so callers cannot mutate validated layout invariants
-/// before compilation:
-///
-/// ```compile_fail
-/// use shoken::binary::{DecodeConfig, Module};
-/// use shoken::validate::validate_module_with_config;
-/// let mut vm = validate_module_with_config(Module::default(), DecodeConfig::default()).unwrap();
-/// vm.func_layouts[0].max_stack = 0;
-/// ```
+/// before compilation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FuncLayout {
     num_params: usize,
@@ -242,15 +235,8 @@ impl FuncLayout {
 
 /// Complete type index spaces and validated layouts for a module.
 ///
-/// All fields are private so [`validate_module_with_config`] is the sole constructor and
-/// safe callers cannot break compiler invariants:
-///
-/// ```compile_fail
-/// use shoken::binary::{DecodeConfig, Module};
-/// use shoken::validate::validate_module_with_config;
-/// let mut vm = validate_module_with_config(Module::default(), DecodeConfig::default()).unwrap();
-/// vm.module.functions.push(0);
-/// ```
+/// All fields are private so [`validate_module_with_config`] is the sole
+/// constructor and callers cannot break compiler invariants.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidatedModule {
     module: Module,

@@ -687,16 +687,36 @@ const GUEST_OP_SPECS: &[GuestOpSpec] = &[
     },
 ];
 
+const MAX_GUEST_OPCODE: usize = OP_FS_READLINK as usize;
+const UNMAPPED_OP_INDEX: u8 = u8::MAX;
+
+/// Compile-time O(1) dispatch index mapping opcode `u16` -> `GUEST_OP_SPECS` slot.
+const GUEST_OP_INDEX: [u8; MAX_GUEST_OPCODE + 1] = {
+    let mut tbl = [UNMAPPED_OP_INDEX; MAX_GUEST_OPCODE + 1];
+    let mut i = 0;
+    while i < GUEST_OP_SPECS.len() {
+        let op = GUEST_OP_SPECS[i].opcode as usize;
+        assert!(op <= MAX_GUEST_OPCODE);
+        assert!(tbl[op] == UNMAPPED_OP_INDEX);
+        tbl[op] = i as u8;
+        i += 1;
+    }
+    tbl
+};
+
+#[inline]
 fn lookup_op_spec(opcode: u16) -> Option<&'static GuestOpSpec> {
-    GUEST_OP_SPECS.iter().find(|spec| spec.opcode == opcode)
+    let idx = *GUEST_OP_INDEX.get(opcode as usize)?;
+    if idx == UNMAPPED_OP_INDEX {
+        None
+    } else {
+        Some(&GUEST_OP_SPECS[idx as usize])
+    }
 }
 
 #[cfg(test)]
 fn sqe_flags_valid(sqe: &GuestSqe) -> bool {
-    match lookup_op_spec(sqe.opcode) {
-        Some(spec) => spec.flags.accepts(sqe.flags),
-        None => sqe.flags == 0,
-    }
+    lookup_op_spec(sqe.opcode).is_some_and(|spec| spec.flags.accepts(sqe.flags))
 }
 
 fn lookup_channel(
@@ -1861,5 +1881,7 @@ mod tests {
             OP_NET_SEND,
             NET_MSG_ADDR | NET_SEND_NONBLOCK
         )));
+        assert!(!sqe_flags_valid(&mk(0, 0)));
+        assert!(!sqe_flags_valid(&mk(999, 0)));
     }
 }

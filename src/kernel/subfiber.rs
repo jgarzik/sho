@@ -296,7 +296,8 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
             Ok(w) => w,
             Err(st) => return err(st, 0),
         };
-        // SAFETY: `sf_raw` is locked in `sub_fibers` and currently Suspended (no concurrent access).
+        // SAFETY: `sf_raw` is pinned in `dc.fibers.fibers`, verified `Ready` or `Suspended`
+        // above, and the domain executes single-threaded with no concurrent sub-fiber access.
         unsafe {
             (*sf_raw).state = SubFiberState::Running;
             (*sf_raw).resume_payload = resume_payload;

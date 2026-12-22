@@ -386,8 +386,7 @@ fn list_shocache_entries(dir_fd: RawFd) -> Option<Vec<(CString, u64, i64, i64)>>
         if !cname.to_bytes().ends_with(b".shocache") {
             continue;
         }
-        // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstatat`.
-        // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
+        // SAFETY: `libc::stat` is a plain C POD struct valid when zero-initialized before `fstatat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `dir_fd` and `cname` are valid; `AT_SYMLINK_NOFOLLOW` avoids symlinks.
         let rc = unsafe {

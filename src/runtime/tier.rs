@@ -53,9 +53,19 @@ pub(super) enum OsrSiteState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TierOptState {
     Unoptimized,
+    /// Explicit module-level async Tier-2 compile is in flight.
     Optimizing,
+    /// OSR-triggered compile is in flight and may abort before upgrading the module.
+    OsrOptimizing,
     Optimized,
     Ineligible,
+}
+
+impl TierOptState {
+    #[inline]
+    const fn is_in_flight(self) -> bool {
+        matches!(self, Self::Optimizing | Self::OsrOptimizing)
+    }
 }
 
 /// Cumulative Tier-2 and OSR telemetry owned by [`TierManager`].
@@ -102,6 +112,7 @@ pub(crate) enum TierPrepare {
     Ineligible,
     AlreadyOptimized,
     AlreadyOptimizing,
+    Busy,
     QuotaExceeded,
     Ready(Box<TierCompilePlan>),
 }
@@ -461,7 +472,7 @@ impl Store {
                     if finished_job {
                         if let Some(mod_id) = aborted_mod_id
                             && let Some(rec) = self.tier.modules.get_mut(&mod_id)
-                            && rec.opt_state == TierOptState::Optimizing
+                            && rec.opt_state == TierOptState::OsrOptimizing
                         {
                             rec.opt_state = TierOptState::Unoptimized;
                         }
@@ -518,7 +529,7 @@ impl Store {
                         TierCompileOutcome::Ineligible => {
                             if let TierTarget::Module(mod_id) = target
                                 && let Some(rec) = self.tier.modules.get_mut(&mod_id)
-                                && rec.opt_state == TierOptState::Optimizing
+                                && rec.opt_state.is_in_flight()
                             {
                                 rec.opt_state = TierOptState::Ineligible;
                             }
@@ -526,7 +537,7 @@ impl Store {
                         TierCompileOutcome::Failed => {
                             if let TierTarget::Module(mod_id) = target
                                 && let Some(rec) = self.tier.modules.get_mut(&mod_id)
-                                && rec.opt_state == TierOptState::Optimizing
+                                && rec.opt_state.is_in_flight()
                             {
                                 rec.opt_state = TierOptState::Unoptimized;
                             }
@@ -554,13 +565,13 @@ impl Store {
                 if rec.opt_state == TierOptState::Optimized {
                     return TierInstallResult::AlreadyOptimized;
                 }
-                if is_bg && rec.opt_state != TierOptState::Optimizing {
+                if is_bg && !rec.opt_state.is_in_flight() {
                     return TierInstallResult::NotFound;
                 }
                 if !self.tier.can_fit_code_bytes(artifact.mapped_bytes) {
                     if is_bg
                         && let Some(rec) = self.tier.modules.get_mut(&mod_id)
-                        && rec.opt_state == TierOptState::Optimizing
+                        && rec.opt_state.is_in_flight()
                     {
                         rec.opt_state = TierOptState::Unoptimized;
                     }
@@ -593,7 +604,7 @@ impl Store {
                 if is_bg
                     && let TierTarget::Module(mod_id) = target
                     && let Some(rec) = self.tier.modules.get_mut(&mod_id)
-                    && rec.opt_state == TierOptState::Optimizing
+                    && rec.opt_state.is_in_flight()
                 {
                     rec.opt_state = TierOptState::Unoptimized;
                 }
@@ -605,7 +616,7 @@ impl Store {
             if is_bg
                 && let TierTarget::Module(mod_id) = target
                 && let Some(rec) = self.tier.modules.get_mut(&mod_id)
-                && rec.opt_state == TierOptState::Optimizing
+                && rec.opt_state.is_in_flight()
             {
                 rec.opt_state = TierOptState::Unoptimized;
             }
@@ -666,9 +677,10 @@ impl Store {
                 TierOptState::Optimized => return TierPrepare::AlreadyOptimized,
                 TierOptState::Ineligible => return TierPrepare::Ineligible,
                 TierOptState::Optimizing if !sync => return TierPrepare::AlreadyOptimizing,
-                TierOptState::Unoptimized | TierOptState::Optimizing => {
-                    (Arc::clone(&rec.compiled), rec.wasm_hash)
-                }
+                TierOptState::OsrOptimizing if !sync => return TierPrepare::Busy,
+                TierOptState::Unoptimized
+                | TierOptState::Optimizing
+                | TierOptState::OsrOptimizing => (Arc::clone(&rec.compiled), rec.wasm_hash),
             }
         };
 
@@ -777,6 +789,10 @@ impl Store {
                 TierOptState::Optimizing => {
                     mailbox.cancel_slot();
                     return TierAsyncOutcome::QueuedOrOptimizing;
+                }
+                TierOptState::OsrOptimizing => {
+                    mailbox.cancel_slot();
+                    return TierAsyncOutcome::Busy;
                 }
                 TierOptState::Ineligible => {
                     mailbox.cancel_slot();
@@ -942,7 +958,7 @@ impl Store {
                 if let Some(rec) = self.tier.modules.get_mut(&mod_id)
                     && rec.opt_state == TierOptState::Unoptimized
                 {
-                    rec.opt_state = TierOptState::Optimizing;
+                    rec.opt_state = TierOptState::OsrOptimizing;
                     (
                         Some(TierTarget::Module(mod_id)),
                         Some(mod_id),
@@ -1038,7 +1054,7 @@ impl Store {
             self.tier.mailbox.cancel_slot();
             if let Some(mod_id) = aborted_mod_id
                 && let Some(rec) = self.tier.modules.get_mut(&mod_id)
-                && rec.opt_state == TierOptState::Optimizing
+                && rec.opt_state == TierOptState::OsrOptimizing
             {
                 rec.opt_state = TierOptState::Unoptimized;
             }
@@ -1055,5 +1071,132 @@ impl Store {
             );
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::decode_module;
+    use crate::runtime::{Imports, InstanceConfig, Store};
+    use crate::validate::validate_module_with_config;
+
+    /// Minimal valid WASM module: `(module (func (export "f") (param i32) (result i32) local.get 0))`.
+    const SIMPLE_WASM: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f, // type: (i32) -> i32
+        0x03, 0x02, 0x01, 0x00, // func 0 -> type 0
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00, // export "f"
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b, // code: local.get 0
+    ];
+
+    fn store_with_t1_mod(mod_id: u32) -> Store {
+        let mut store = Store::new(InstanceConfig::default());
+        let decoded = decode_module(SIMPLE_WASM).expect("decode");
+        let validated =
+            validate_module_with_config(decoded, DecodeConfig::default()).expect("validate");
+        let compiled = CompiledModule::compile(validated).expect("compile T1");
+        let inst = store
+            .instantiate(Arc::clone(&compiled), &Imports::new())
+            .expect("instantiate");
+        store.tier_register_module(mod_id, compiled, None, false);
+        store.tier_attach_instance(mod_id, inst);
+        store
+    }
+
+    #[test]
+    fn osr_optimizing_returns_busy_and_rolls_back_on_abort() {
+        let mut store = store_with_t1_mod(7);
+        assert!(matches!(
+            store.prepare_module_tier2(7, false),
+            TierPrepare::Ready(_)
+        ));
+
+        // Simulate an in-flight OSR compile holding module 7.
+        store.tier.modules.get_mut(&7).unwrap().opt_state = TierOptState::OsrOptimizing;
+        assert!(matches!(
+            store.prepare_module_tier2(7, false),
+            TierPrepare::Busy
+        ));
+
+        // Simulate the OSR compile failing before chained module upgrade runs.
+        assert!(store.tier.mailbox.try_reserve_slot());
+        store.tier.mailbox.push_result(
+            TierJobResult::OsrEntry {
+                inst_idx: 0,
+                func_idx: 0,
+                loop_pc: 0,
+                entry: None,
+                elapsed_ns: 0,
+                mapped_bytes: 0,
+                finished_job: true,
+                aborted_mod_id: Some(7),
+            },
+            true,
+        );
+        // Next prepare drains the mailbox, rolls back OsrOptimizing -> Unoptimized,
+        // and returns Ready so an explicit async optimize is never dropped.
+        assert!(matches!(
+            store.prepare_module_tier2(7, false),
+            TierPrepare::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn explicit_optimizing_and_failed_compile_transitions() {
+        let mut store = store_with_t1_mod(9);
+        store.tier.modules.get_mut(&9).unwrap().opt_state = TierOptState::Optimizing;
+        assert!(matches!(
+            store.prepare_module_tier2(9, false),
+            TierPrepare::AlreadyOptimizing
+        ));
+        // An unrelated aborted OSR entry must not clear explicit Optimizing.
+        assert!(store.tier.mailbox.try_reserve_slot());
+        store.tier.mailbox.push_result(
+            TierJobResult::OsrEntry {
+                inst_idx: 0,
+                func_idx: 0,
+                loop_pc: 0,
+                entry: None,
+                elapsed_ns: 0,
+                mapped_bytes: 0,
+                finished_job: true,
+                aborted_mod_id: Some(9),
+            },
+            true,
+        );
+        assert!(matches!(
+            store.prepare_module_tier2(9, false),
+            TierPrepare::AlreadyOptimizing
+        ));
+
+        // A failed ModuleCompiled rolls back Optimizing -> Unoptimized.
+        assert!(store.tier.mailbox.try_reserve_slot());
+        store.tier.mailbox.push_result(
+            TierJobResult::ModuleCompiled {
+                target: TierTarget::Module(9),
+                origin_inst: None,
+                count_bg_stat: true,
+                outcome: TierCompileOutcome::Failed,
+            },
+            true,
+        );
+        assert!(matches!(
+            store.prepare_module_tier2(9, false),
+            TierPrepare::Ready(_)
+        ));
+
+        // Sync optimize upgrades the module and marks it Optimized.
+        let TierPrepare::Ready(plan) = store.prepare_module_tier2(9, true) else {
+            panic!("expected Ready plan");
+        };
+        assert_eq!(
+            store.tier_optimize_module_sync_with_plan(*plan),
+            TierSyncOutcome::Optimized
+        );
+        assert!(matches!(
+            store.prepare_module_tier2(9, false),
+            TierPrepare::AlreadyOptimized
+        ));
     }
 }

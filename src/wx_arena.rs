@@ -135,11 +135,12 @@ pub(crate) struct WxSlab {
     page_size: usize,
 }
 
-// SAFETY: Concurrent access to disjoint page ranges inside `region` is
-// serialized by the `WxPageState` state machine (`Writable` / `Reclaiming`
-// exclusive leases; `Executable` immutable reads).
+// SAFETY: Disjoint page leases inside `region` are exclusively owned by at
+// most one `WxSlabSlice` while writable/reclaiming (`WxPageState`) and shared
+// only as immutable executable code once published W^X.
 unsafe impl Send for WxSlab {}
-// SAFETY: `WxSlab` pages are only modified under `WxArenaPool`'s mutex and published as W^X.
+// SAFETY: Page transitions (`Writable` -> `Executable` -> `Reclaiming`) are
+// serialized by `WxArenaPool`'s mutex; executable pages are read-only once published.
 unsafe impl Sync for WxSlab {}
 
 impl WxSlab {

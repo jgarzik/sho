@@ -1175,7 +1175,9 @@ impl<'a> HostCaller<'a> {
             TierPrepare::NotFound => return Ok(TierSyncOutcome::NotFound),
             TierPrepare::Ineligible => return Ok(TierSyncOutcome::Ineligible),
             TierPrepare::AlreadyOptimized => return Ok(TierSyncOutcome::Optimized),
-            TierPrepare::AlreadyOptimizing => unreachable!("sync prepare never returns Optimizing"),
+            TierPrepare::AlreadyOptimizing | TierPrepare::Busy => {
+                unreachable!("sync prepare never returns Optimizing or Busy")
+            }
             TierPrepare::QuotaExceeded => return Ok(TierSyncOutcome::QuotaExceeded),
             TierPrepare::Ready(plan) => plan,
         };
@@ -1192,6 +1194,7 @@ impl<'a> HostCaller<'a> {
             TierPrepare::Ineligible => return Ok(TierAsyncOutcome::Ineligible),
             TierPrepare::AlreadyOptimized => return Ok(TierAsyncOutcome::Optimized),
             TierPrepare::AlreadyOptimizing => return Ok(TierAsyncOutcome::QueuedOrOptimizing),
+            TierPrepare::Busy => return Ok(TierAsyncOutcome::Busy),
             TierPrepare::QuotaExceeded => return Ok(TierAsyncOutcome::QuotaExceeded),
             TierPrepare::Ready(plan) => plan,
         };

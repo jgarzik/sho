@@ -813,7 +813,8 @@ unsafe extern "C" fn segv_handler(
                 } else if !mem_slabs.is_null() {
                     let mut in_mem_slab = false;
                     for i in 0..mem_slab_count {
-                        // SAFETY: `mem_slabs` points to `mem_slab_count` initialized `MemSlabRange` entries.
+                        // SAFETY: `frame_ptr` is the active `TrapFrame` on this thread, whose
+                        // `mem_slabs` array stays live for `mem_slab_count` entries for the call.
                         let s = unsafe { *mem_slabs.add(i) };
                         if s.start != 0 && fault_addr >= s.start && fault_addr < s.end {
                             in_mem_slab = true;

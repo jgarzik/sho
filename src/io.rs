@@ -41,8 +41,7 @@ pub(crate) fn last_errno() -> i32 {
 pub(crate) fn is_host_root_fd(dir_fd: RawFd) -> bool {
     static ROOT_ID: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     let &(root_dev, root_ino) = ROOT_ID.get_or_init(|| {
-        // SAFETY: `libc::stat` is POD.
-        // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
+        // SAFETY: `libc::stat` is a plain C POD struct valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: Valid NUL-terminated path and writable `stat` buffer.
         if unsafe { libc::stat(c"/".as_ptr(), &raw mut st) } == 0 {
@@ -51,8 +50,7 @@ pub(crate) fn is_host_root_fd(dir_fd: RawFd) -> bool {
             (u64::MAX, u64::MAX)
         }
     });
-    // SAFETY: `libc::stat` is POD.
-    // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
+    // SAFETY: `libc::stat` is a plain C POD struct valid when zero-initialized.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir_fd` is a live directory descriptor.
     unsafe {
@@ -521,10 +519,9 @@ pub(crate) fn resolve_unix_path_beneath(
     let parent_fd = parent_opt.unwrap_or(prefix_fd);
 
     // Reject a symlink leaf so `bind`/`connect` can never follow a symlink outside `prefix`.
-    // SAFETY: `stat` is POD; `parent_fd` and `leaf` are valid.
-    // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized before `fstat`.
+    // SAFETY: `libc::stat` is a plain C POD struct valid when zero-initialized.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `parent_fd`, `cname`, and `st` are valid for `fstatat`.
+    // SAFETY: `parent_fd`, `leaf` (NUL-terminated `CString`), and `st` are valid for `fstatat`.
     let rc = unsafe {
         libc::fstatat(
             parent_fd.as_raw_fd(),
