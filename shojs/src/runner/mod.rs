@@ -318,16 +318,46 @@ impl NodeDomain {
     }
 
     pub(super) fn boot_envelope(&self, params: &BootParams<'_>) -> Vec<u8> {
-        format_node_boot_envelope(
-            self.h_svc,
-            self.h_evt_rx,
-            self.h_parent_rx,
-            self.h_parent_tx,
-            &self.dirs,
-            self.no_strip_types,
-            self.test_name_pattern.as_deref(),
-            params,
-        )
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&sho_abi::session::frame_header(
+            sho_abi::session::REQ_NODE_HOST,
+        ));
+        push_boot_kv(&mut out, "svc_call", &self.h_svc.to_string());
+        push_boot_kv(&mut out, "evt_rx", &self.h_evt_rx.to_string());
+        push_boot_kv(&mut out, "parent_rx", &self.h_parent_rx.to_string());
+        push_boot_kv(&mut out, "parent_tx", &self.h_parent_tx.to_string());
+        push_boot_kv(&mut out, "worker_id", &params.worker_id.to_string());
+        if let Some(wd) = params.worker_data {
+            push_boot_kv(&mut out, "worker_data", wd);
+        }
+        for (h, path, writable) in &self.dirs {
+            push_boot_kv(&mut out, "dir", &format!("{h}:{path}"));
+            if !writable {
+                push_boot_kv(&mut out, "ro_dir", &h.to_string());
+            }
+        }
+        for c in params.conditions {
+            push_boot_kv(&mut out, "cond", c);
+        }
+        for r in params.preloads {
+            push_boot_kv(&mut out, "require", r);
+        }
+        if let Some(ep) = params.entry_path {
+            push_boot_kv(&mut out, "entry", ep);
+        }
+        push_boot_kv(&mut out, "mode", params.mode);
+        push_boot_kv(
+            &mut out,
+            "print",
+            if params.print_result { "1" } else { "0" },
+        );
+        if self.no_strip_types {
+            push_boot_kv(&mut out, "strip_types", "0");
+        }
+        if let Some(pat) = self.test_name_pattern.as_deref() {
+            push_boot_kv(&mut out, "test_name_pattern", pat);
+        }
+        out
     }
 
     pub(super) fn send(&self, msg: Vec<u8>) -> Result<(), CliError> {
@@ -442,58 +472,6 @@ fn push_boot_kv(out: &mut Vec<u8>, key: &str, val: &str) {
     out.extend_from_slice(key.as_bytes());
     out.extend_from_slice(&(val.len() as u32).to_le_bytes());
     out.extend_from_slice(val.as_bytes());
-}
-
-fn format_node_boot_envelope(
-    svc_call: u32,
-    evt_rx: u32,
-    parent_rx: u32,
-    parent_tx: u32,
-    dirs: &[(u32, String, bool)],
-    no_strip_types: bool,
-    test_name_pattern: Option<&str>,
-    params: &BootParams<'_>,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&sho_abi::session::frame_header(
-        sho_abi::session::REQ_NODE_HOST,
-    ));
-    push_boot_kv(&mut out, "svc_call", &svc_call.to_string());
-    push_boot_kv(&mut out, "evt_rx", &evt_rx.to_string());
-    push_boot_kv(&mut out, "parent_rx", &parent_rx.to_string());
-    push_boot_kv(&mut out, "parent_tx", &parent_tx.to_string());
-    push_boot_kv(&mut out, "worker_id", &params.worker_id.to_string());
-    if let Some(wd) = params.worker_data {
-        push_boot_kv(&mut out, "worker_data", wd);
-    }
-    for (h, path, writable) in dirs {
-        push_boot_kv(&mut out, "dir", &format!("{h}:{path}"));
-        if !writable {
-            push_boot_kv(&mut out, "ro_dir", &h.to_string());
-        }
-    }
-    for c in params.conditions {
-        push_boot_kv(&mut out, "cond", c);
-    }
-    for r in params.preloads {
-        push_boot_kv(&mut out, "require", r);
-    }
-    if let Some(ep) = params.entry_path {
-        push_boot_kv(&mut out, "entry", ep);
-    }
-    push_boot_kv(&mut out, "mode", params.mode);
-    push_boot_kv(
-        &mut out,
-        "print",
-        if params.print_result { "1" } else { "0" },
-    );
-    if no_strip_types {
-        push_boot_kv(&mut out, "strip_types", "0");
-    }
-    if let Some(pat) = test_name_pattern {
-        push_boot_kv(&mut out, "test_name_pattern", pat);
-    }
-    out
 }
 
 pub(crate) fn run_bytes(

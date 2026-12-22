@@ -436,14 +436,13 @@ pub(crate) fn run_test_suite(
         .map_or(1, usize::from)
         .min(files.len())
         .max(1);
+    let fallback_conc = if opts.workers > 1 {
+        opts.workers
+    } else {
+        default_conc
+    };
     let concurrency = concurrency_override
-        .unwrap_or_else(|| {
-            if opts.workers > 1 {
-                opts.workers
-            } else {
-                default_conc
-            }
-        })
+        .unwrap_or(fallback_conc)
         .min(files.len())
         .max(1);
     let kernel = Arc::new(Kernel::new(concurrency));

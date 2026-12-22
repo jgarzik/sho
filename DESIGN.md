@@ -362,14 +362,20 @@ sharing wire contracts from a single source of truth:
   - Compiles `wasm/{unicode,regexp,wasi,js}` and 14 lazy Node/Web JS runtime
     bundles into Cranelift AOT ELF sections at build time.
   - Parses CLI execution modes upfront into a typed `RunMode` enum (`main.rs`)
-    and splits execution into `runner/{mod,workers,wasi,esm_repl}.rs`,
+    and splits execution into `runner/{mod,workers,wasi,esm_repl,test_runner}.rs`,
     `sandbox.rs`, `code_cache.rs` (HMAC-SHA256 disk cache), `tls_provider.rs`,
     and inline `service/` (`HostServiceBroker` over `OP_IPC_CALL`).
-  - Auto-detects Component Model, Core WASI 0.1, and plain Core `.wasm`
-    binaries; serves WASI 0.2/0.3 HTTP components via `--serve <ADDR>` with
-    `SO_REUSEPORT`; validates WIT packages via `--wit`; supports CJS, ESM,
-    HTTP/HTTPS keep-alive pooling, `node:worker_threads`, and an interactive
-    REPL.
+  - Auto-detects Component Model, Core WASI 0.1, plain Core `.wasm`, CJS, ESM
+    (including Node 23+ automatic top-level ESM syntax detection for `.js`/`.ts`),
+    and erasable TypeScript (`.ts`/`.mts`/`.cts`, opt-out via `--no-strip-types`);
+    supports `-c`/`--check` parse-only validation, `--test` isolated
+    domain-per-file test execution on a shared SMP `Kernel` with per-domain
+    stdio pipe capture, synchronous `require(esm)`, `import.meta.resolve`,
+    HTTP/HTTPS keep-alive pooling and `upgrade`, RFC 6455 `WebSocket`,
+    `DOMException`, `Blob`/`File`/`FormData`, `CompressionStream`/
+    `DecompressionStream`, global `MessageChannel`/`MessagePort`,
+    `node:worker_threads`, WASI 0.2/0.3 HTTP serving (`--serve`), WIT
+    validation (`--wit`), and an interactive REPL.
 - **`wasm/wasi`:** Standalone `wasm32-unknown-unknown` WASI 0.1 (46 calls),
   WASI 0.2, and WASI 0.3 Component Model runtime layered over `sho.ring_enter`
   and `OP_WASM_CTL`.

@@ -41,6 +41,7 @@ pub fn is_typescript_path(path: &str) -> bool {
 mod lexer;
 
 use lexer::{Tok, TokKind, tokenize};
+pub use lexer::{has_top_level_await, has_top_level_esm_syntax};
 
 struct Stripper<'a> {
     src: &'a str,
@@ -410,19 +411,20 @@ impl<'a> Stripper<'a> {
         }
 
         // `import("mod").Type`
-        if self.is_ident(i, "import") && self.is_punct(i + 1, "(") {
-            if let Some(close) = self.find_matching(i + 1) {
-                i = close + 1;
-                while self.is_punct(i, ".") && i + 1 < self.toks.len() {
-                    i += 2;
-                }
-                if self.is_punct(i, "<")
-                    && let Some(ac) = self.find_matching_angle(i)
-                {
-                    i = ac + 1;
-                }
-                return i;
+        if self.is_ident(i, "import")
+            && self.is_punct(i + 1, "(")
+            && let Some(close) = self.find_matching(i + 1)
+        {
+            i = close + 1;
+            while self.is_punct(i, ".") && i + 1 < self.toks.len() {
+                i += 2;
             }
+            if self.is_punct(i, "<")
+                && let Some(ac) = self.find_matching_angle(i)
+            {
+                i = ac + 1;
+            }
+            return i;
         }
 
         // Literal or qualified type reference `Foo.Bar<A, B>`
@@ -458,7 +460,8 @@ impl<'a> Stripper<'a> {
         let mut first_param = true;
         while i < close_paren {
             // Parameter property modifiers (`constructor(public x: number)`).
-            if self.is_any_ident(i)
+            if reject_param_props
+                && self.is_any_ident(i)
                 && matches!(
                     self.text(i),
                     "public" | "private" | "protected" | "readonly" | "override"
@@ -467,12 +470,10 @@ impl<'a> Stripper<'a> {
                     || self.is_punct(i + 1, "{")
                     || self.is_punct(i + 1, "["))
             {
-                if reject_param_props {
-                    return Err(self.unsupported(
-                        i,
-                        "TypeScript parameter properties are not supported in strip-only mode",
-                    ));
-                }
+                return Err(self.unsupported(
+                    i,
+                    "TypeScript parameter properties are not supported in strip-only mode",
+                ));
             }
 
             // Fake `this: Type` first parameter
@@ -575,12 +576,13 @@ impl<'a> Stripper<'a> {
                 continue;
             }
             // Static initialization block `static { ... }`
-            if self.is_ident(i, "static") && self.is_punct(i + 1, "{") {
-                if let Some(bclose) = self.find_matching(i + 1) {
-                    self.strip_range(i + 2, bclose, true)?;
-                    i = bclose + 1;
-                    continue;
-                }
+            if self.is_ident(i, "static")
+                && self.is_punct(i + 1, "{")
+                && let Some(bclose) = self.find_matching(i + 1)
+            {
+                self.strip_range(i + 2, bclose, true)?;
+                i = bclose + 1;
+                continue;
             }
 
             let member_start = i;
@@ -1027,11 +1029,13 @@ impl<'a> Stripper<'a> {
         }
 
         // `export interface ...`
-        if !is_import && self.is_ident(i, "interface") && self.same_line(i) {
-            if let Some(after) = self.try_skip_interface(i, end_limit) {
-                self.blank_toks(start, after);
-                return Ok(after);
-            }
+        if !is_import
+            && self.is_ident(i, "interface")
+            && self.same_line(i)
+            && let Some(after) = self.try_skip_interface(i, end_limit)
+        {
+            self.blank_toks(start, after);
+            return Ok(after);
         }
 
         // `export declare ...`
@@ -1718,12 +1722,9 @@ impl<'a> Stripper<'a> {
                 let p = self.text(i);
                 stmt_start = matches!(p, ";" | "{" | "}" | "=>")
                     || (p == ")" && self.closes_control_header(i, start));
-            } else if self.toks[i].kind == TokKind::Ident
-                && matches!(self.text(i), "else" | "do" | "try" | "finally")
-            {
-                stmt_start = true;
             } else {
-                stmt_start = false;
+                stmt_start = self.toks[i].kind == TokKind::Ident
+                    && matches!(self.text(i), "else" | "do" | "try" | "finally");
             }
             i += 1;
         }
@@ -1771,176 +1772,6 @@ impl<'a> Stripper<'a> {
 /// column numbers by replacing removed spans with spaces.
 pub fn strip_typescript_types(source: &str) -> Result<String, TsStripError> {
     Stripper::new(source).finish()
-}
-
-/// Returns `true` if `source` contains top-level ES module syntax (`import`
-/// declaration or `export` declaration at depth 0, excluding dynamic
-/// `import(...)`, `import.meta`, and `import x =`).
-///
-/// Mirrors Node.js 23+ automatic ESM syntax detection for ambiguous `.js`/`.ts`
-/// files outside `"type": "module"` packages.
-pub fn has_top_level_esm_syntax(source: &str) -> bool {
-    let toks = tokenize(source);
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < toks.len() {
-        let t = toks[i];
-        if t.kind == TokKind::Punct {
-            match t.text(source) {
-                "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            i += 1;
-            continue;
-        }
-        if depth == 0 && t.kind == TokKind::Ident {
-            let preceded_by_dot = i > 0
-                && toks[i - 1].kind == TokKind::Punct
-                && matches!(toks[i - 1].text(source), "." | "?.");
-            if !preceded_by_dot {
-                let text = t.text(source);
-                if text == "import"
-                    && let Some(next) = toks.get(i + 1)
-                {
-                    let is_expr =
-                        next.kind == TokKind::Punct && matches!(next.text(source), "(" | ".");
-                    let is_ts_eq = next.kind == TokKind::Ident
-                        && toks
-                            .get(i + 2)
-                            .is_some_and(|t2| t2.kind == TokKind::Punct && t2.text(source) == "=");
-                    if !is_expr && !is_ts_eq {
-                        return true;
-                    }
-                } else if text == "export"
-                    && let Some(next) = toks.get(i + 1)
-                {
-                    let is_not_decl = next.kind == TokKind::Punct
-                        && matches!(next.text(source), "=" | ":" | "." | "(" | "[" | ";");
-                    if !is_not_decl {
-                        return true;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Returns `true` if `source` contains a top-level `await` expression or
-/// `for await` loop outside any function, arrow, or class body.
-pub fn has_top_level_await(source: &str) -> bool {
-    let toks = tokenize(source);
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut fn_skip_depth: Option<usize> = None;
-
-    while i < toks.len() {
-        let t = toks[i];
-        if let Some(target_depth) = fn_skip_depth {
-            if t.kind == TokKind::Punct {
-                match t.text(source) {
-                    "{" => depth += 1,
-                    "}" => {
-                        depth = depth.saturating_sub(1);
-                        if depth <= target_depth {
-                            fn_skip_depth = None;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            i += 1;
-            continue;
-        }
-
-        if t.kind == TokKind::Punct {
-            let p = t.text(source);
-            if p == "=>" {
-                // Skip arrow body (`=> { ... }` or single expression up to `;`/`,`/`)`/`}`/newline).
-                if let Some(next) = toks.get(i + 1)
-                    && next.kind == TokKind::Punct
-                    && next.text(source) == "{"
-                {
-                    fn_skip_depth = Some(depth);
-                    depth += 1;
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                let mut expr_depth = 0usize;
-                while i < toks.len() {
-                    let et = toks[i];
-                    if expr_depth == 0
-                        && et.kind == TokKind::Punct
-                        && matches!(et.text(source), ";" | "," | ")" | "]" | "}")
-                    {
-                        break;
-                    }
-                    if et.kind == TokKind::Punct {
-                        match et.text(source) {
-                            "(" | "[" | "{" => expr_depth += 1,
-                            ")" | "]" | "}" => expr_depth = expr_depth.saturating_sub(1),
-                            _ => {}
-                        }
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            match p {
-                "{" => depth += 1,
-                "}" => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            i += 1;
-            continue;
-        }
-
-        if t.kind == TokKind::Ident {
-            let preceded_by_dot = i > 0
-                && toks[i - 1].kind == TokKind::Punct
-                && matches!(toks[i - 1].text(source), "." | "?.");
-            if !preceded_by_dot {
-                let text = t.text(source);
-                if text == "function" || text == "class" {
-                    // Advance to opening `{` of function/class body and skip it.
-                    let mut j = i + 1;
-                    let mut pdepth = 0usize;
-                    while j < toks.len() {
-                        if toks[j].kind == TokKind::Punct {
-                            match toks[j].text(source) {
-                                "(" => pdepth += 1,
-                                ")" => pdepth = pdepth.saturating_sub(1),
-                                "{" if pdepth == 0 => {
-                                    fn_skip_depth = Some(depth);
-                                    depth += 1;
-                                    i = j + 1;
-                                    break;
-                                }
-                                ";" if pdepth == 0 => {
-                                    i = j + 1;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        j += 1;
-                    }
-                    if j >= toks.len() {
-                        break;
-                    }
-                    continue;
-                }
-                if text == "await" {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
 }
 
 #[cfg(test)]

@@ -77,10 +77,8 @@ impl NodeBootConfig {
                 "mode" => cfg.mode = v.to_owned(),
                 "print" => cfg.print_result = v == "1",
                 "strip_types" => cfg.no_strip_types = v == "0",
-                "test_name_pattern" => {
-                    if !v.is_empty() {
-                        cfg.test_name_pattern = Some(v.to_owned());
-                    }
+                "test_name_pattern" if !v.is_empty() => {
+                    cfg.test_name_pattern = Some(v.to_owned());
                 }
                 _ => {}
             }

@@ -401,8 +401,15 @@
 
   function makeCompressionTransform(format, compress) {
     const mode = resolveCompressionMode(format, compress);
-    let sessId = b.zlibOpen(mode, 6);
+    let sessId = 0;
+    let closed = false;
+    const ensureOpen = () => {
+      if (closed) throw new TypeError('Compression stream is closed');
+      if (sessId === 0) sessId = b.zlibOpen(mode, 6);
+      return sessId;
+    };
     const closeSess = () => {
+      closed = true;
       if (sessId !== 0) {
         const id = sessId;
         sessId = 0;
@@ -413,13 +420,13 @@
     return new TransformStream({
       transform(chunk, controller) {
         try {
-          if (sessId === 0) throw new TypeError('Compression stream is closed');
+          const id = ensureOpen();
           const input = chunkToBufferSource(chunk);
           for (let off = 0; off < input.byteLength; off += SLICE) {
             const part = off === 0 && input.byteLength <= SLICE
               ? input
               : input.subarray(off, off + SLICE);
-            const out = b.zlibFeed(sessId, false, part);
+            const out = b.zlibFeed(id, false, part);
             if (out && out.length > 0) controller.enqueue(new Uint8Array(out));
           }
         } catch (err) {
@@ -429,8 +436,9 @@
       },
       flush(controller) {
         try {
-          if (sessId === 0) return;
-          const id = sessId;
+          if (closed) return;
+          const id = ensureOpen();
+          closed = true;
           sessId = 0;
           const out = b.zlibFeed(id, true, null);
           if (out && out.length > 0) controller.enqueue(new Uint8Array(out));

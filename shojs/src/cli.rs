@@ -163,7 +163,7 @@ pub(crate) struct Cli {
     pub(crate) print: Option<String>,
 
     /// Syntax check the entry script/module without executing it
-    #[arg(short = 'c', long = "check", conflicts_with_all = ["eval", "print", "test"])]
+    #[arg(short = 'c', long = "check", conflicts_with_all = ["eval", "print", "test", "serve", "wit"])]
     pub(crate) check: bool,
 
     /// Discover and run test files in isolated per-file shoken domains
