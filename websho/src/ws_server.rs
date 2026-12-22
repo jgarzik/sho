@@ -10,11 +10,14 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
 use prost::Message;
 use sha1::{Digest, Sha1};
-use sho_http::{HeadParseOpts, MAX_HTTP_HEADER_BYTES, MAX_SAFE_INT_U64, parse_head};
+use sho_http::{
+    HeadParseOpts, MAX_HTTP_HEADER_BYTES, MAX_SAFE_INT_U64, has_conn_token, parse_head,
+};
 
 use crate::page::{BrowserConfig, BrowserPage};
 use crate::protocol::{
@@ -140,8 +143,13 @@ pub fn write_ws_frame(
 }
 
 /// Reads one complete RFC 6455 WebSocket message (reassembling fragments),
-/// returning `(opcode, payload)`. Returns `Ok(None)` on clean EOF.
-pub fn read_ws_message(stream: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, String> {
+/// returning `(opcode, payload)`. When `require_masked` is `true` (server
+/// reading client frames per RFC 6455 §5.1), unmasked frames are rejected.
+/// Returns `Ok(None)` on clean EOF.
+pub fn read_ws_message(
+    stream: &mut impl Read,
+    require_masked: bool,
+) -> Result<Option<(u8, Vec<u8>)>, String> {
     let mut message_op: Option<u8> = None;
     let mut message_buf = Vec::new();
     loop {
@@ -152,6 +160,9 @@ pub fn read_ws_message(stream: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, 
         let fin = (hdr[0] & 0x80) != 0;
         let opcode = hdr[0] & 0x0F;
         let masked = (hdr[1] & 0x80) != 0;
+        if require_masked && !masked {
+            return Err("RFC 6455 violation: unmasked client WebSocket frame".to_owned());
+        }
         let len_code = hdr[1] & 0x7F;
         let payload_len: usize = match len_code {
             0..=125 => usize::from(len_code),
@@ -222,6 +233,9 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool, Str
 }
 
 fn server_ws_handshake(stream: &mut TcpStream) -> Result<(), String> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let opts = HeadParseOpts {
@@ -247,15 +261,37 @@ fn server_ws_handshake(stream: &mut TcpStream) -> Result<(), String> {
         }
     };
 
+    let method = head
+        .method
+        .and_then(|(s, e)| std::str::from_utf8(&buf[s as usize..e as usize]).ok())
+        .unwrap_or("");
     let mut ws_key = None;
+    let mut has_upgrade = false;
+    let mut has_connection = false;
+    let mut version_ok = false;
     for &(ks, vs) in &head.headers {
         let k = std::str::from_utf8(&buf[ks.0 as usize..ks.1 as usize]).unwrap_or("");
+        let v_bytes = &buf[vs.0 as usize..vs.1 as usize];
+        let v = std::str::from_utf8(v_bytes).unwrap_or("").trim();
         if k.eq_ignore_ascii_case("sec-websocket-key") {
-            let v = std::str::from_utf8(&buf[vs.0 as usize..vs.1 as usize]).unwrap_or("");
-            ws_key = Some(v.trim().to_owned());
+            ws_key = Some(v.to_owned());
+        } else if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
+            has_upgrade = true;
+        } else if k.eq_ignore_ascii_case("connection") && has_conn_token(v_bytes, b"upgrade") {
+            has_connection = true;
+        } else if k.eq_ignore_ascii_case("sec-websocket-version") && v == "13" {
+            version_ok = true;
         }
     }
-    let key = ws_key.ok_or_else(|| "missing Sec-WebSocket-Key header".to_owned())?;
+    let Some(key) = ws_key.filter(|k| {
+        !k.is_empty() && method == "GET" && has_upgrade && has_connection && version_ok
+    }) else {
+        let _ = stream.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        return Err("invalid RFC 6455 WebSocket upgrade request".to_owned());
+    };
     let accept = compute_ws_accept(&key);
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
@@ -268,7 +304,9 @@ fn server_ws_handshake(stream: &mut TcpStream) -> Result<(), String> {
         .map_err(|e| format!("ws handshake write: {e}"))?;
     stream
         .flush()
-        .map_err(|e| format!("ws handshake flush: {e}"))
+        .map_err(|e| format!("ws handshake flush: {e}"))?;
+    let _ = stream.set_read_timeout(None);
+    Ok(())
 }
 
 fn handle_client(mut stream: TcpStream, config: BrowserConfig) -> Result<(), String> {
@@ -299,7 +337,7 @@ fn handle_client(mut stream: TcpStream, config: BrowserConfig) -> Result<(), Str
         }
     })));
 
-    while let Some((opcode, payload)) = read_ws_message(&mut stream)? {
+    while let Some((opcode, payload)) = read_ws_message(&mut stream, true)? {
         match opcode {
             WS_OP_PING => {
                 let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());

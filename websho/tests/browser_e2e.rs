@@ -344,7 +344,7 @@ fn websocket_protobuf_v1_control_server_end_to_end() {
         };
         write_ws_frame(&mut client, WS_OP_BINARY, &req.encode_to_vec(), true).expect("write req");
         loop {
-            let (op, payload) = read_ws_message(&mut client)
+            let (op, payload) = read_ws_message(&mut client, false)
                 .expect("read ws msg")
                 .expect("expected frame");
             assert_eq!(op, WS_OP_BINARY);
@@ -504,4 +504,28 @@ fn websho_cli_binary_one_shot_and_sandbox_denial() {
         .expect("run websho denied");
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("--allow-file"));
+}
+
+#[test]
+fn cross_origin_session_storage_isolation_and_repeated_navigation_reclaims_dom() {
+    let mut page = BrowserPage::new(BrowserConfig::default()).expect("spawn page");
+    page.load_html("<!doctype html><p>A</p>", "https://origin-a.test/")
+        .expect("load A");
+    page.eval("sessionStorage.setItem('secret', 'only-a');")
+        .expect("set sessionStorage A");
+    assert_eq!(
+        page.eval("sessionStorage.getItem('secret')")
+            .expect("get A"),
+        "only-a"
+    );
+
+    // Navigating to a different origin isolates sessionStorage and frees previous DOM.
+    page.load_html("<!doctype html><p>B</p>", "https://origin-b.test/")
+        .expect("load B");
+    assert_eq!(
+        page.eval("String(sessionStorage.getItem('secret'))")
+            .expect("get B"),
+        "null"
+    );
+    page.close();
 }

@@ -1831,7 +1831,13 @@
   class Storage {
     constructor(persistent) {
       this._persistent = persistent;
-      this._map = new Map();
+      this._origins = new Map();
+    }
+    _currentMap() {
+      const origin = currentUrl.origin;
+      let m = this._origins.get(origin);
+      if (!m) { m = new Map(); this._origins.set(origin, m); }
+      return m;
     }
     _syncFromHost() {
       if (!this._persistent || !BOOT.hasHost) return;
@@ -1839,39 +1845,41 @@
       if (raw !== null) {
         try {
           const obj = JSON.parse(raw);
-          this._map.clear();
-          for (const k of Object.keys(obj)) this._map.set(k, String(obj[k]));
+          const m = this._currentMap();
+          m.clear();
+          for (const k of Object.keys(obj)) m.set(k, String(obj[k]));
         } catch (_) {}
       }
     }
-    get length() { this._syncFromHost(); return this._map.size; }
+    get length() { this._syncFromHost(); return this._currentMap().size; }
     key(n) {
       this._syncFromHost();
-      const keys = Array.from(this._map.keys());
+      const keys = Array.from(this._currentMap().keys());
       return n >= 0 && n < keys.length ? keys[n] : null;
     }
     getItem(k) {
       this._syncFromHost();
+      const m = this._currentMap();
       const key = String(k);
-      return this._map.has(key) ? this._map.get(key) : null;
+      return m.has(key) ? m.get(key) : null;
     }
     setItem(k, v) {
       const key = String(k);
       const val = String(v);
-      this._map.set(key, val);
+      this._currentMap().set(key, val);
       if (this._persistent && BOOT.hasHost) {
         B.hostStorage(JSON.stringify({ op: "set", origin: currentUrl.origin, key, value: val }));
       }
     }
     removeItem(k) {
       const key = String(k);
-      this._map.delete(key);
+      this._currentMap().delete(key);
       if (this._persistent && BOOT.hasHost) {
         B.hostStorage(JSON.stringify({ op: "remove", origin: currentUrl.origin, key }));
       }
     }
     clear() {
-      this._map.clear();
+      this._currentMap().clear();
       if (this._persistent && BOOT.hasHost) {
         B.hostStorage(JSON.stringify({ op: "clear", origin: currentUrl.origin }));
       }
@@ -1879,7 +1887,7 @@
     _snapshot() {
       this._syncFromHost();
       const out = {};
-      for (const [k, v] of this._map.entries()) out[k] = v;
+      for (const [k, v] of this._currentMap().entries()) out[k] = v;
       return out;
     }
   }
@@ -2132,13 +2140,22 @@
       currentUrl = new URL(String(urlStr), currentUrl.href);
       historyStack[historyIndex] = { state: null, url: currentUrl.href };
     }
-    // Reset prior parser/wrappers cleanly.
+    // Reset prior parser, observers, stylesheets, wrappers, and DOM tree cleanly.
     if (activeParserDoc > 0) {
       try { B.htmlFree(activeParserDoc); } catch (_) {}
       activeParserDoc = 0;
     }
+    for (const obs of Array.from(activeObservers)) {
+      obs.disconnect();
+    }
+    activeObservers.clear();
+    watchedNodeCounts.clear();
     clearAuthorSheets();
     B.wrapClear();
+    if (currentDocument && currentDocument._id > 0) {
+      try { B.domFree(currentDocument._id); } catch (_) {}
+      currentDocument = null;
+    }
 
     const docId = B.htmlBegin("", HTML_FLAG_SCRIPTING);
     const doc = wrapNode(docId);

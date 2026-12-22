@@ -53,31 +53,16 @@ impl BrowserBootConfig {
     }
 }
 
-/// Active timer entry registered via browser `setTimeout` / `setInterval`.
-#[derive(Clone, Debug)]
-pub struct BrowserTimer {
-    pub id: u32,
-    pub callback: JsValue,
-    pub due_ms: f64,
-    pub interval_ms: Option<f64>,
-    pub cancelled: bool,
-}
-
 /// Per-`Runtime` browser state implementing [`HostState`] so DOM wrapper
-/// caches, named JS roots, and timer callbacks are traced across every GC.
+/// caches and named JS roots are traced across every GC.
 pub struct BrowserState {
     pub boot: BrowserBootConfig,
     pub doc_engine: DocEngine,
     /// Cached `NodeId -> JS wrapper object` preserving `el === el` identity.
     pub wrappers: FxHashMap<i64, JsValue>,
-    /// Named JS roots (`__websho`, `document`, `MutationObserver` queue, etc.).
+    /// Named JS roots (`controller`, `document`, `flushMutations`, etc.).
     pub roots: FxHashMap<String, JsValue>,
-    /// Pending browser timers (`setTimeout` / `setInterval`).
-    pub timers: Vec<BrowserTimer>,
-    pub next_timer_id: u32,
     pub boot_ms: f64,
-    pub document_id: i64,
-    pub master_sheet: i64,
     pub console_logs: Vec<(String, String)>,
 }
 
@@ -89,11 +74,7 @@ impl BrowserState {
             doc_engine: DocEngine::new(),
             wrappers: FxHashMap::default(),
             roots: FxHashMap::default(),
-            timers: Vec::new(),
-            next_timer_id: 1,
             boot_ms: host_clock_now_ms() as f64,
-            document_id: 0,
-            master_sheet: 0,
             console_logs: Vec::new(),
         }
     }
@@ -166,11 +147,6 @@ impl HostState for BrowserState {
         }
         for &v in self.wrappers.values() {
             tracer.mark_value(v);
-        }
-        for timer in &self.timers {
-            if !timer.cancelled {
-                tracer.mark_value(timer.callback);
-            }
         }
     }
 }

@@ -193,7 +193,8 @@ impl HttpClient {
         }
 
         let raw_resp = if url.https {
-            let server_name = ServerName::try_from(url.host.clone())
+            let sni_host = url.host.trim_start_matches('[').trim_end_matches(']');
+            let server_name = ServerName::try_from(sni_host.to_owned())
                 .map_err(|_| format!("invalid TLS server name: {}", url.host))?;
             let conn = ClientConnection::new(Arc::clone(&self.tls_config), server_name)
                 .map_err(|e| format!("TLS init error: {e}"))?;
@@ -357,6 +358,11 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
     if host.is_empty() {
         return Err(format!("missing host in URL: {raw}"));
     }
+    if host.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || target.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err("URL contains forbidden control or whitespace characters".to_owned());
+    }
     let normalized_target = if target.starts_with('?') {
         format!("/{target}")
     } else {
@@ -373,8 +379,22 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
 
 fn resolve_redirect(base: &ParsedHttpUrl, location: &str) -> Result<String, String> {
     let loc = location.trim();
+    if loc.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("redirect Location header contains forbidden characters".to_owned());
+    }
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return Ok(loc.to_owned());
+    }
+    if let Some((prefix, _)) = loc.split_once(':')
+        && !prefix.contains('/')
+        && !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Err(format!(
+            "redirect to unsupported scheme rejected: {prefix}:"
+        ));
     }
     let scheme = if base.https { "https" } else { "http" };
     if loc.starts_with("//") {
@@ -524,5 +544,14 @@ mod tests {
             })
             .expect("base64 data url");
         assert_eq!(data_b64.body, "<b>OK</b>");
+
+        // CRLF / whitespace injection in URL must be rejected before connecting.
+        let crlf_err = client.fetch(&FetchRequest {
+            method: "GET".to_owned(),
+            url: "http://127.0.0.1:80/ok\r\nX-Injected: 1".to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+        });
+        assert!(crlf_err.is_err());
     }
 }
