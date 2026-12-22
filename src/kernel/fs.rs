@@ -7,7 +7,8 @@ use super::ring::validate_guest_range;
 use super::{
     FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
     FS_OPEN_NOFOLLOW, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW,
-    FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_UTIME_NOW, FS_UTIME_OMIT, FS_WRITE_APPEND, GuestCqe,
+    FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_UTIME_NOW, FS_UTIME_OMIT, FS_WRITE_ALL_FLAGS,
+    FS_WRITE_APPEND, FS_WRITE_NONBLOCK, GuestCqe,
     GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES,
     RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM,
     RING_OK,
@@ -451,11 +452,15 @@ pub(super) fn handle_guest_fs_write(
     sync_direct: bool,
 ) -> Result<Option<GuestCqe>, Trap> {
     let handle = CapHandle::from_raw(sqe.handle);
-    if (sqe.flags & !FS_WRITE_APPEND) != 0 {
+    if (sqe.flags & !FS_WRITE_ALL_FLAGS) != 0 {
         return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
     }
     let append = (sqe.flags & FS_WRITE_APPEND) != 0;
-    if append && sqe.arg != u64::MAX {
+    let nonblock = (sqe.flags & FS_WRITE_NONBLOCK) != 0;
+    if (append || nonblock) && sqe.arg != u64::MAX {
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
+    }
+    if append && nonblock {
         return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
     }
     let (fd, is_regular_file) = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_WRITE)
@@ -477,6 +482,25 @@ pub(super) fn handle_guest_fs_write(
         return Ok(Some(GuestCqe::new(sqe.user_data, 0, 0)));
     }
     let raw_fd = fd.as_raw_fd();
+    if nonblock {
+        // Non-blocking write fast path for stream sockets (e.g. AF_UNIX IPC
+        // channels): returns bytes written immediately or `EAGAIN` without
+        // blocking or allocating `io_uring` state.
+        // SAFETY: `mem_pin` pins `[guest_ptr, guest_ptr + len)` in committed guest memory.
+        let rc = unsafe {
+            libc::send(
+                raw_fd,
+                guest_ptr.cast::<libc::c_void>(),
+                len,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        drop(mem_pin);
+        if rc >= 0 {
+            return Ok(Some(GuestCqe::new(sqe.user_data, rc as i32, rc as u32)));
+        }
+        return Ok(Some(os_errno_to_cqe(sqe.user_data, crate::io::last_errno())));
+    }
     let offset = sqe.arg;
     if sync_direct && is_regular_file {
         if offset != u64::MAX && offset > i64::MAX as u64 {

@@ -16,8 +16,8 @@ use std::time::Duration;
 use shoken::abi::{
     FS_FSYNC_DATA, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_READ, FS_OPEN_TRUNC,
     FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_WRITE_APPEND,
-    MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6,
-    NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_IP_ADD_MEMBERSHIP, NET_OPT_IP_DROP_MEMBERSHIP,
+    FS_WRITE_NONBLOCK, MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET,
+    NET_AF_INET6, NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_IP_ADD_MEMBERSHIP, NET_OPT_IP_DROP_MEMBERSHIP,
     NET_OPT_IP_MULTICAST_LOOP, NET_OPT_IP_MULTICAST_TTL, NET_OPT_NODELAY, NET_OPT_REUSEADDR,
     NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR,
     NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL, OP_DNS_RESOLVE, OP_FS_CHMOD, OP_FS_FSYNC,
@@ -25,8 +25,9 @@ use shoken::abi::{
     OP_FS_WRITE, OP_IO_CLOSE, OP_IPC_SEND, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT,
     OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT,
     OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT, OP_RANDOM_BYTES, OP_TIMEOUT,
-    PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO, PROC_SPAWN_IPC_CHANNEL,
-    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, RING_EBUFFER_TOO_SMALL, RING_ECANCELED,
+    PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO, PROC_SPAWN_INHERIT_STDIN,
+    PROC_SPAWN_INHERIT_STDOUT, PROC_SPAWN_IPC_CHANNEL, PROC_SPAWN_PIPE_STDIN,
+    PROC_SPAWN_PIPE_STDOUT, RING_EBUFFER_TOO_SMALL, RING_ECANCELED,
     RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK,
 };
 use shoken::{CapTable, DomainSpec, Engine, Kernel, NetPolicy, ProcPolicy, Rights, Val};
@@ -2743,8 +2744,8 @@ fn proc_spawn_ipc_channel_socketpair_roundtrip() {
             (local.set $ipc_h (i32.load (i32.const 0x2014)))
             (if (i32.eqz (local.get $ipc_h)) (then (return (i32.const -3))))
 
-            ;; Write "ping\n" to child over IPC socketpair.
-            (if (i32.ne (call $do1 (i32.const {OP_FS_WRITE}) (i32.const 0) (local.get $ipc_h)
+            ;; Write "ping\n" to child over IPC socketpair using FS_WRITE_NONBLOCK.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_WRITE}) (i32.const {FS_WRITE_NONBLOCK}) (local.get $ipc_h)
                 (i32.const 0x1300) (i32.const 5) (i64.const -1)) (i32.const 5))
               (then (return (i32.const -4))))
 
@@ -2787,4 +2788,98 @@ fn proc_spawn_ipc_channel_socketpair_roundtrip() {
         .join_timeout(Duration::from_secs(5))
         .expect("proc_spawn ipc channel finished");
     assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+}
+
+#[test]
+fn proc_spawn_inherit_stdio_passes_capability_fds_and_rejects_conflicting_flags() {
+    let prog = "/bin/cat";
+    let inherit_flags = PROC_SPAWN_INHERIT_STDIN | PROC_SPAWN_INHERIT_STDOUT;
+    let conflict_flags = PROC_SPAWN_PIPE_STDIN | PROC_SPAWN_INHERIT_STDIN;
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x1000) "{prog}")
+
+          (func $do1 (param $op i32) (param $flags i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+            (i32.store16 (i32.const 0) (local.get $op))
+            (i32.store16 (i32.const 2) (local.get $flags))
+            (i32.store   (i32.const 4) (local.get $h))
+            (i32.store   (i32.const 8) (local.get $ptr))
+            (i32.store   (i32.const 12) (local.get $len))
+            (i64.store   (i32.const 16) (local.get $arg))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x108))
+          )
+
+          (func (export "run") (result i32)
+            (local $proc_h i32)
+            (i32.store (i32.const 0x200) (i32.const 0x1000))
+            (i32.store (i32.const 0x204) (i32.const {prog_len}))
+            (i32.store (i32.const 0x208) (i32.const 0))
+            (i32.store (i32.const 0x20c) (i32.const 0))
+            (i32.store (i32.const 0x210) (i32.const 0))
+            (i32.store (i32.const 0x214) (i32.const 0))
+            (i32.store (i32.const 0x218) (i32.const 0))
+            (i32.store (i32.const 0x21c) (i32.const 0))
+            (i32.store (i32.const 0x220) (i32.const 0x2000))
+            (i32.store (i32.const 0x224) (i32.const 20))
+
+            ;; Conflicting PIPE + INHERIT on stdin MUST fail with RING_EINVAL.
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const {conflict_flags}) (i32.const 0)
+                (i32.const 0x200) (i32.const 40) (i64.const 0)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -1))))
+
+            ;; Inheriting domain's capability stdin + stdout passes data directly through `/bin/cat`.
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const {inherit_flags}) (i32.const 0)
+                (i32.const 0x200) (i32.const 40) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -2))))
+            (local.set $proc_h (i32.load (i32.const 0x2000)))
+            ;; Returned stdin/stdout pipe handles must be 0 when inherited.
+            (if (i32.ne (i32.load (i32.const 0x2008)) (i32.const 0)) (then (return (i32.const -3))))
+            (if (i32.ne (i32.load (i32.const 0x200c)) (i32.const 0)) (then (return (i32.const -4))))
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_WAIT}) (i32.const 0) (local.get $proc_h)
+                (i32.const 0) (i32.const 0) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -5))))
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $proc_h) (i32.const 0) (i32.const 0) (i64.const 0)))
+            (i32.const 1)
+          )
+        )
+        "#,
+        prog_len = prog.len(),
+    );
+
+    let (in_rx, mut in_tx) = std::io::pipe().unwrap();
+    let (mut out_rx, out_tx) = std::io::pipe().unwrap();
+    in_tx.write_all(b"inherited-hello").unwrap();
+    drop(in_tx);
+
+    let kernel = Kernel::new(1);
+    let mut caps = CapTable::new();
+    caps.set_stdin_fd(in_rx.as_raw_fd()).unwrap().unwrap();
+    caps.set_stdout_fd(out_tx.as_raw_fd()).unwrap().unwrap();
+    caps.set_proc_policy(ProcPolicy {
+        allow_spawn: true,
+        allowed_programs: vec![PathBuf::from("/bin/cat")],
+        max_children: 4,
+        ..ProcPolicy::default()
+    });
+    // Close our original ends so EOF propagates cleanly once domain & child finish.
+    drop(in_rx);
+    drop(out_tx);
+
+    let mut spec = DomainSpec::new(compile_wat(&wat), "run");
+    spec.caps = caps;
+    let out = kernel
+        .spawn(spec)
+        .unwrap()
+        .join_timeout(Duration::from_secs(5))
+        .expect("proc_spawn inherit stdio finished");
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+
+    let mut captured = String::new();
+    out_rx.read_to_string(&mut captured).unwrap();
+    assert_eq!(captured, "inherited-hello");
 }

@@ -26,7 +26,7 @@ use super::proc::{
 use super::sched::{BlockPrep, DomainSlot, KernelShared, current_domain_id, prepare_block_waiter};
 use super::{
     CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, FS_FSYNC_DATA,
-    FS_LINK_FOLLOW, FS_STAT_NOFOLLOW, FS_UNLINK_DIR, FS_WRITE_APPEND, GuestCqe, GuestSqe,
+    FS_LINK_FOLLOW, FS_STAT_NOFOLLOW, FS_UNLINK_DIR, FS_WRITE_ALL_FLAGS, GuestCqe, GuestSqe,
     IPC_CALL_DRAIN_REPLY, MAX_BATCH_SQES, MAX_PENDING_GUEST_SQES, MAX_RANDOM_BYTES,
     MAX_READY_GUEST_CQES, MODULE_COMPILE_OPTIMIZE, MODULE_INSTANTIATE_NO_ENV, NET_ACCEPT_MULTISHOT,
     NET_AF_INET6, NET_MSG_ADDR, NET_RECV_NONBLOCK, NET_SEND_NONBLOCK, NET_SHUT_RDWR,
@@ -373,7 +373,7 @@ const GUEST_OP_SPECS: &[GuestOpSpec] = &[
     },
     GuestOpSpec {
         opcode: OP_FS_WRITE,
-        flags: FlagRule::Bitmask(FS_WRITE_APPEND),
+        flags: FlagRule::Bitmask(FS_WRITE_ALL_FLAGS),
         handler: |ctx| {
             Ok(OpOutcome::from_opt_uring(handle_guest_fs_write(
                 ctx.caller,
@@ -1896,6 +1896,9 @@ mod tests {
         )));
         assert!(sqe_flags_valid(&mk(OP_FS_CHMOD, 0)));
         assert!(!sqe_flags_valid(&mk(OP_FS_CHMOD, 1)));
+        assert!(sqe_flags_valid(&mk(OP_FS_WRITE, super::super::FS_WRITE_APPEND)));
+        assert!(sqe_flags_valid(&mk(OP_FS_WRITE, super::super::FS_WRITE_NONBLOCK)));
+        assert!(!sqe_flags_valid(&mk(OP_FS_WRITE, FS_WRITE_ALL_FLAGS + 1)));
         assert!(sqe_flags_valid(&mk(OP_PROC_SPAWN, PROC_SPAWN_ALL_FLAGS)));
         assert!(!sqe_flags_valid(&mk(
             OP_PROC_SPAWN,

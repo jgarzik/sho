@@ -3,12 +3,14 @@ use super::io_ctx::{DomainRingState, IoOpResources, read_guest_bytes_checked, su
 use super::ring::validate_guest_range;
 use super::{
     GuestCqe, GuestSqe, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
-    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_IPC_CHANNEL, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN,
-    PROC_SPAWN_PIPE_STDOUT, RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT,
-    RING_EPERM,
+    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_INHERIT_STDERR, PROC_SPAWN_INHERIT_STDIN,
+    PROC_SPAWN_INHERIT_STDOUT, PROC_SPAWN_IPC_CHANNEL, PROC_SPAWN_PIPE_STDERR,
+    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, RING_EBUFFER_TOO_SMALL, RING_EFAULT,
+    RING_EINVAL, RING_ELIMIT, RING_EPERM,
 };
 use crate::io::{
-    kill_and_reap_pidfd, pidfd_send_signal, reap_pidfd_nonblocking, spawn_child_with_pidfd,
+    StdioMode, kill_and_reap_pidfd, pidfd_send_signal, reap_pidfd_nonblocking,
+    spawn_child_with_pidfd,
 };
 use crate::ipc::{CapError, CapHandle, CapTable, Rights, lock_unpoisoned};
 use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller};
@@ -174,6 +176,15 @@ pub(super) fn handle_guest_proc_spawn(
     let pipe_stdin = (sqe.flags & PROC_SPAWN_PIPE_STDIN) != 0;
     let pipe_stdout = (sqe.flags & PROC_SPAWN_PIPE_STDOUT) != 0;
     let pipe_stderr = (sqe.flags & PROC_SPAWN_PIPE_STDERR) != 0;
+    let inherit_stdin = (sqe.flags & PROC_SPAWN_INHERIT_STDIN) != 0;
+    let inherit_stdout = (sqe.flags & PROC_SPAWN_INHERIT_STDOUT) != 0;
+    let inherit_stderr = (sqe.flags & PROC_SPAWN_INHERIT_STDERR) != 0;
+    if (pipe_stdin && inherit_stdin)
+        || (pipe_stdout && inherit_stdout)
+        || (pipe_stderr && inherit_stderr)
+    {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
+    }
     let inherit_env = (sqe.flags & PROC_SPAWN_INHERIT_ENV) != 0;
     let ipc_channel = (sqe.flags & PROC_SPAWN_IPC_CHANNEL) != 0;
     let required_out = if ipc_channel { 24 } else { 20 };
@@ -209,7 +220,7 @@ pub(super) fn handle_guest_proc_spawn(
         + usize::from(pipe_stderr)
         + usize::from(ipc_channel);
 
-    let (cwd_fd, domain_env) = {
+    let (cwd_fd, domain_env, inh_stdin_fd, inh_stdout_fd, inh_stderr_fd) = {
         let table = lock_unpoisoned(caps);
         if !table
             .proc_policy()
@@ -235,7 +246,31 @@ pub(super) fn handle_guest_proc_spawn(
         } else {
             None
         };
-        (cwd_fd, dom_env)
+        let inh_in = if inherit_stdin {
+            table
+                .stdin_handle()
+                .and_then(|h| table.get_stream_fd(h, Rights::FS_READ).ok())
+                .map(|(fd, _)| fd)
+        } else {
+            None
+        };
+        let inh_out = if inherit_stdout {
+            table
+                .stdout_handle()
+                .and_then(|h| table.get_stream_fd(h, Rights::FS_WRITE).ok())
+                .map(|(fd, _)| fd)
+        } else {
+            None
+        };
+        let inh_err = if inherit_stderr {
+            table
+                .stderr_handle()
+                .and_then(|h| table.get_stream_fd(h, Rights::FS_WRITE).ok())
+                .map(|(fd, _)| fd)
+        } else {
+            None
+        };
+        (cwd_fd, dom_env, inh_in, inh_out, inh_err)
     };
 
     let args = if argv_len > 0 {
@@ -304,14 +339,36 @@ pub(super) fn handle_guest_proc_spawn(
         env.push(CString::new("NODE_CHANNEL_FD=3").expect("valid CString"));
     }
 
+    let stdin_mode = if pipe_stdin {
+        StdioMode::Pipe
+    } else if let Some(ref fd) = inh_stdin_fd {
+        StdioMode::Inherit(fd.as_raw_fd())
+    } else {
+        StdioMode::Null
+    };
+    let stdout_mode = if pipe_stdout {
+        StdioMode::Pipe
+    } else if let Some(ref fd) = inh_stdout_fd {
+        StdioMode::Inherit(fd.as_raw_fd())
+    } else {
+        StdioMode::Null
+    };
+    let stderr_mode = if pipe_stderr {
+        StdioMode::Pipe
+    } else if let Some(ref fd) = inh_stderr_fd {
+        StdioMode::Inherit(fd.as_raw_fd())
+    } else {
+        StdioMode::Null
+    };
+
     let spawned = match spawn_child_with_pidfd(
         &prog_cstr,
         &args,
         &env,
         cwd_fd.as_ref().map(|f| f.as_raw_fd()),
-        pipe_stdin,
-        pipe_stdout,
-        pipe_stderr,
+        stdin_mode,
+        stdout_mode,
+        stderr_mode,
         ipc_channel,
     ) {
         Ok(s) => s,
