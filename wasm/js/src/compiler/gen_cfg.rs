@@ -1021,7 +1021,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(self.l_faddr);
                 self.body.i64_load(3, test_slot * 8);
                 self.body.local_set(l_test);
-                self.emit_cmp_i32_val(BinOp::StrictEq, l_disc, l_test);
+                self.emit_cmp_i32_val_with_slots(
+                    BinOp::StrictEq,
+                    l_disc,
+                    l_test,
+                    Some((disc_slot, test_slot, test_slot)),
+                );
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.emit_gen_goto(case_bbs[i]);

@@ -440,7 +440,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(self.l_faddr);
             self.body.i64_load(3, rhs * 8);
             self.body.local_set(r_val);
-            self.emit_binop_val(op, l_val, r_val, res_val);
+            self.emit_binop_val_with_slots(op, l_val, r_val, res_val, Some((lhs, rhs, dst)));
             self.body.local_get(self.l_faddr);
             self.body.local_get(res_val);
             self.body.i64_store(3, dst * 8);
@@ -707,7 +707,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                     return Ok(());
                 }
-                VarStorage::Env { env_idx, slot, .. } if self.env_hops(env_idx) == 0 => {
+                VarStorage::Env { env_idx, slot, .. }
+                    if self.env_hops(env_idx) == 0 && !self.is_suspendable() =>
+                {
                     let res_loc = self.alloc_i64_temp();
                     self.emit_env_get_hop0_val(slot, res_loc);
                     self.emit_deliver_local(res_loc, want);
@@ -718,7 +720,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     sym,
                     cell_idx: Some(idx),
                     ..
-                } => {
+                } if !self.is_suspendable() => {
                     let res_loc = self.alloc_i64_temp();
                     self.emit_global_lex_get_val(sym, idx, res_loc);
                     self.emit_deliver_local(res_loc, want);
@@ -727,7 +729,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 _ => {}
             }
-        } else if !self.has_direct_eval
+        } else if !self.is_suspendable()
+            && !self.has_direct_eval
             && !self.is_direct_eval
             && let Some((lex_sym, idx)) = self.mc.lookup_global_lex_cell(name)
         {
@@ -825,6 +828,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             UnaryOp::Pos if want == ValRepr::Float64 => self.emit_ir(arena, arg, ValRepr::Float64),
             UnaryOp::Neg => {
+                if self.is_suspendable() {
+                    return self.with_dst_slot(want, |this, dst_slot| {
+                        this.emit_ir(arena, arg, ValRepr::Slot(dst_slot))?;
+                        let f = this.mc.import_rt(crate::rt_abi::RtFn::Unary);
+                        this.body.local_get(P_RT);
+                        this.body.i32_const(UNOP_NEG as i32);
+                        this.emit_abs_slot(dst_slot);
+                        this.emit_abs_slot(dst_slot);
+                        this.body.call(f);
+                        this.emit_check_throw();
+                        Ok(())
+                    });
+                }
                 let arg_node = arena.get(arg);
                 if want == ValRepr::Float64 && arg_node.flags.is_definitely_number() {
                     self.emit_ir(arena, arg, ValRepr::Float64)?;
@@ -1813,5 +1829,124 @@ mod tests {
                 "{label} nested calls blew up WASM size to {len} bytes"
             );
         }
+    }
+
+    /// Reads `num_slots` from the `i32.const <num_slots>; local.set 16`
+    /// prologue of the first suspendable function in `wasm`.
+    fn first_gen_num_slots(wasm: &[u8]) -> u32 {
+        // Scan code section (id = 10) function bodies for `0x41 <sleb128> 0x21 0x10`.
+        let mut i = 8usize;
+        while i < wasm.len() {
+            let sec_id = wasm[i];
+            i += 1;
+            let (sec_len, shift) = read_uleb(&wasm[i..]);
+            i += shift;
+            let sec_end = i + sec_len as usize;
+            if sec_id == 10 {
+                let (fn_cnt, s) = read_uleb(&wasm[i..sec_end]);
+                let mut p = i + s;
+                for _ in 0..fn_cnt {
+                    let (body_len, bs) = read_uleb(&wasm[p..sec_end]);
+                    p += bs;
+                    let body_end = p + body_len as usize;
+                    // Skip local declarations.
+                    let (decl_cnt, ds) = read_uleb(&wasm[p..body_end]);
+                    let mut q = p + ds;
+                    for _ in 0..decl_cnt {
+                        let (_, cs) = read_uleb(&wasm[q..body_end]);
+                        q += cs + 1; // count + valtype
+                    }
+                    if q < body_end && wasm[q] == 0x41 {
+                        let (val, vs) = read_sleb(&wasm[q + 1..body_end]);
+                        let after = q + 1 + vs;
+                        if after + 1 < body_end && wasm[after] == 0x21 && wasm[after + 1] == 0x10 {
+                            return val as u32;
+                        }
+                    }
+                    p = body_end;
+                }
+            }
+            i = sec_end;
+        }
+        panic!("no suspendable function prologue found in WASM module");
+    }
+
+    fn read_uleb(bytes: &[u8]) -> (u64, usize) {
+        let mut res = 0u64;
+        let mut shift = 0u32;
+        for (idx, &b) in bytes.iter().enumerate() {
+            res |= u64::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return (res, idx + 1);
+            }
+            shift += 7;
+        }
+        panic!("truncated uleb128");
+    }
+
+    fn read_sleb(bytes: &[u8]) -> (i64, usize) {
+        let mut res = 0i64;
+        let mut shift = 0u32;
+        for (idx, &b) in bytes.iter().enumerate() {
+            res |= i64::from(b & 0x7F) << shift;
+            shift += 7;
+            if (b & 0x80) == 0 {
+                if shift < 64 && (b & 0x40) != 0 {
+                    res |= !0i64 << shift;
+                }
+                return (res, idx + 1);
+            }
+        }
+        panic!("truncated sleb128");
+    }
+
+    #[test]
+    fn suspendable_frame_compact() {
+        // 1. Async function with 60 `s = s + c * 2 - c;` statements (captured `c`).
+        let mut body = String::from("let s = 0;");
+        for _ in 0..60 {
+            body.push_str("s = s + c * 2 - c;");
+        }
+        body.push_str("return n > 0 ? await f(n - 1) : s;");
+        let src_async =
+            format!("(function(){{ let c = 3; async function f(n){{ {body} }} return f; }})();");
+        let prog = parse_program(&src_async, false).expect("parse async");
+        let slots_async =
+            first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile").wasm);
+        assert!(
+            slots_async <= 460,
+            "async frame bloated to {slots_async} slots (expected <= 460)"
+        );
+
+        // 2. Generator with a 30-case switch (cold cmp must reuse existing slots;
+        //    each `yield k` stmt uses 2 slots -> ~69 total vs ~159 with 3 leaked cmp slots/case).
+        let mut cases = String::new();
+        for k in 0..30 {
+            cases.push_str(&format!("case {k}: yield {k}; break;"));
+        }
+        let src_switch = format!("function* g(x){{ switch(x){{ {cases} }} }}");
+        let prog = parse_program(&src_switch, false).expect("parse switch");
+        let slots_switch =
+            first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile").wasm);
+        assert!(
+            slots_switch <= 75,
+            "generator switch frame bloated to {slots_switch} slots (expected <= 75)"
+        );
+
+        // 3. Generator with 40 unary negations of captured variable.
+        let mut negs = String::from("let s = 0;");
+        for _ in 0..40 {
+            negs.push_str("s = -c;");
+        }
+        negs.push_str("yield s;");
+        let src_neg =
+            format!("(function(){{ let c = 5; function* g(){{ {negs} }} return g; }})();");
+        let prog = parse_program(&src_neg, false).expect("parse neg");
+        let slots_neg =
+            first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile").wasm);
+        assert!(
+            slots_neg <= 60,
+            "generator unary neg frame bloated to {slots_neg} slots (expected <= 60)"
+        );
     }
 }

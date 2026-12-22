@@ -1505,7 +1505,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(rhs_f);
         self.body.i64_reinterpret_f64();
         self.body.local_set(r_boxed);
-        self.emit_binop_cold_call(binop_code(op), l_val, r_boxed, res_loc);
+        self.emit_binop_cold_call(binop_code(op), l_val, r_boxed, Some(res_loc), None);
         self.free_i64_temp(r_boxed);
         self.body.end();
         self.wasm_depth -= 1;
@@ -1924,7 +1924,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// Evaluates a fast binary operation directly on WASM `i64` locals `l_val`
     /// and `r_val`, storing the NaN-boxed result into `res_loc`. Includes a
     /// dedicated branch-free `both_f64` fast path ahead of mixed `Int50`/`f64`.
+    #[inline]
     pub(super) fn emit_binop_val(&mut self, op: BinOp, l_val: u32, r_val: u32, res_loc: u32) {
+        self.emit_binop_val_with_slots(op, l_val, r_val, res_loc, None);
+    }
+
+    /// Same as [`Self::emit_binop_val`], reusing `cold_slots = Some((l, r, dst))`
+    /// on the cold fallback so suspendable functions allocate zero extra slots.
+    pub(super) fn emit_binop_val_with_slots(
+        &mut self,
+        op: BinOp,
+        l_val: u32,
+        r_val: u32,
+        res_loc: u32,
+        cold_slots: Option<(u32, u32, u32)>,
+    ) {
         let code = binop_code(op);
         let fast_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
         let fast_cmp = is_fast_cmp(op);
@@ -2204,32 +2218,48 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_set(res_loc);
 
             self.body.else_op();
-            self.emit_binop_cold_call(code, l_val, r_val, res_loc);
+            self.emit_binop_cold_call(code, l_val, r_val, Some(res_loc), cold_slots);
             self.body.end();
             self.wasm_depth -= 1;
 
             self.body.end();
             self.wasm_depth -= 1;
         } else {
-            self.emit_binop_cold_call(code, l_val, r_val, res_loc);
+            self.emit_binop_cold_call(code, l_val, r_val, Some(res_loc), cold_slots);
         }
 
         self.body.end();
         self.wasm_depth -= 1;
     }
 
-    fn emit_binop_cold_call(&mut self, code: u32, l_val: u32, r_val: u32, res_loc: u32) {
-        let mark = self.save_temps();
-        let l_slot = self.alloc_slot();
-        let r_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(l_val);
-        self.body.i64_store(3, l_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(r_val);
-        self.body.i64_store(3, r_slot * 8);
+    /// Emits a cold `RtFn::Binop` fallback. Reuses `cold_slots` when provided
+    /// (avoiding permanent slot growth in suspendable functions); otherwise
+    /// allocates temporary `ShadowStack` slots. Stores the result into
+    /// `res_loc` when `Some`, or leaves the NaN-boxed `i64` on the WASM stack.
+    fn emit_binop_cold_call(
+        &mut self,
+        code: u32,
+        l_val: u32,
+        r_val: u32,
+        res_loc: Option<u32>,
+        cold_slots: Option<(u32, u32, u32)>,
+    ) {
         let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
+        let mark = self.save_temps();
+        let (l_slot, r_slot, d_slot) = if let Some(slots) = cold_slots {
+            slots
+        } else {
+            let l_slot = self.alloc_slot();
+            let r_slot = self.alloc_slot();
+            let d_slot = self.alloc_slot();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(l_val);
+            self.body.i64_store(3, l_slot * 8);
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(r_val);
+            self.body.i64_store(3, r_slot * 8);
+            (l_slot, r_slot, d_slot)
+        };
         self.body.local_get(P_RT);
         self.body.i32_const(code as i32);
         self.emit_abs_slot(l_slot);
@@ -2239,12 +2269,29 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_check_throw();
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, d_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark);
+        if let Some(loc) = res_loc {
+            self.body.local_set(loc);
+        }
+        if cold_slots.is_none() {
+            self.restore_temps(mark);
+        }
     }
 
     /// Compares two WASM `i64` NaN-boxed operands directly and pushes `i32` (`0` or `1`).
+    #[inline]
     pub(super) fn emit_cmp_i32_val(&mut self, op: BinOp, l_val: u32, r_val: u32) {
+        self.emit_cmp_i32_val_with_slots(op, l_val, r_val, None);
+    }
+
+    /// Same as [`Self::emit_cmp_i32_val`], reusing `cold_slots` on the cold
+    /// fallback so suspendable `switch` cases allocate zero extra slots.
+    pub(super) fn emit_cmp_i32_val_with_slots(
+        &mut self,
+        op: BinOp,
+        l_val: u32,
+        r_val: u32,
+        cold_slots: Option<(u32, u32, u32)>,
+    ) {
         let code = binop_code(op);
 
         // Fast path 1: both Int50: `(l & r) >=u V_INT_LO`
@@ -2298,29 +2345,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.else_op();
 
         // Cold fallback: call `js_rt_binop` and test `== V_BOOL_TRUE`.
-        let mark = self.save_temps();
-        let l_slot = self.alloc_slot();
-        let r_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(l_val);
-        self.body.i64_store(3, l_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(r_val);
-        self.body.i64_store(3, r_slot * 8);
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
-        self.body.local_get(P_RT);
-        self.body.i32_const(code as i32);
-        self.emit_abs_slot(l_slot);
-        self.emit_abs_slot(r_slot);
-        self.emit_abs_slot(d_slot);
-        self.body.call(f);
-        self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
+        self.emit_binop_cold_call(code, l_val, r_val, None, cold_slots);
         self.body.i64_const(V_BOOL_TRUE as i64);
         self.body.i64_eq();
-        self.restore_temps(mark);
 
         self.body.end();
         self.wasm_depth -= 1;
