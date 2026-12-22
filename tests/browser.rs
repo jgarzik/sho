@@ -203,3 +203,142 @@ fn browser_mutation_observer_dom_parser_storage_history_and_url() {
         r#"[{"type":"attributes","attr":"data-v","old":"2","added":0}]"#
     );
 }
+
+#[test]
+fn browser_live_script_document_write_lifecycle_and_error_resilience() {
+    let replies = common::eval_browser_batch(
+        &[("url", "https://example.test/live")],
+        &[r##"
+            const events = [];
+            window.addEventListener("DOMContentLoaded", () => events.push("dcl:" + document.readyState));
+            window.addEventListener("load", () => events.push("load:" + document.readyState));
+            window.addEventListener("error", (e) => events.push("err:" + e.message));
+
+            __websho.loadHtml(`<!doctype html>
+                <html>
+                <head><title>Initial</title></head>
+                <body>
+                    <div id="a">A</div>
+                    <script>
+                        events.push("s1:" + (document.currentScript && document.currentScript.tagName));
+                        document.write('<p id="gen">Written</p>');
+                        document.writeln('<span id="gen2">Line</span>');
+                    </script>
+                    <script type="application/json">{"ignored": true}</script>
+                    <script>
+                        throw new Error("boom");
+                    </script>
+                    <script>
+                        events.push("s2:" + document.getElementById("gen").textContent + ":" + document.getElementById("gen2").textContent);
+                        document.title = "Updated";
+                    </script>
+                    <div id="after">After</div>
+                </body>
+                </html>`, "https://example.test/live");
+
+            JSON.stringify({
+                events,
+                title: document.title,
+                readyState: document.readyState,
+                after: document.getElementById("after").textContent,
+                gen: document.getElementById("gen").textContent,
+                gen2: document.getElementById("gen2").textContent,
+                currentScriptAfter: document.currentScript,
+            });
+        "##],
+    );
+    assert_eq!(
+        replies[0],
+        r#"{"events":["s1:SCRIPT","err:boom","s2:Written:Line","dcl:interactive","load:complete"],"title":"Updated","readyState":"complete","after":"After","gen":"Written","gen2":"Line","currentScriptAfter":null}"#
+    );
+}
+
+#[test]
+fn html5lib_scripted_tree_construction_fixtures_pass() {
+    use std::process::Command;
+
+    let script = common::repo_root().join("tests/document/cases.py");
+    let out = Command::new("python3")
+        .arg(&script)
+        .arg("scripted")
+        .output()
+        .expect("run tests/document/cases.py scripted");
+    assert!(
+        out.status.success(),
+        "cases.py scripted failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Parse framed 4-tuples: (name, meta, input_html, expected_tree)
+    let raw = out.stdout;
+    let mut off = 0usize;
+    let mut read_str = || -> Option<String> {
+        let hdr = raw.get(off..off + 4)?;
+        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        off += 4;
+        let bytes = raw.get(off..off + len)?;
+        off += len;
+        Some(String::from_utf8(bytes.to_vec()).expect("utf8"))
+    };
+
+    let mut cases = Vec::new();
+    while let (Some(name), Some(meta), Some(input), Some(expected)) =
+        (read_str(), read_str(), read_str(), read_str())
+    {
+        cases.push((name, meta, input, expected));
+    }
+    assert!(
+        cases.len() >= 6,
+        "expected at least 6 upstream scripted_*.dat cases, got {}",
+        cases.len()
+    );
+
+    let mut scripts = Vec::with_capacity(cases.len());
+    for (_name, _meta, input, _expected) in &cases {
+        let escaped = serde_json_escape(input);
+        scripts.push(format!(
+            "__websho.loadHtml({escaped}, 'https://html5lib.test/'); __websho.getTestTree();"
+        ));
+    }
+    let script_refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
+    let replies = common::eval_browser_batch(&[("url", "https://html5lib.test/")], &script_refs);
+
+    let mut failures = Vec::new();
+    for ((name, _meta, _input, expected), got) in cases.iter().zip(replies.iter()) {
+        let got_trimmed = got.trim_end_matches('\n');
+        let exp_trimmed = expected.trim_end_matches('\n');
+        if got_trimmed != exp_trimmed {
+            failures.push(format!(
+                "=== {name} ===\nEXPECTED:\n{exp_trimmed}\nGOT:\n{got_trimmed}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "html5lib scripted_*.dat failures ({}/{}):\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n\n")
+    );
+}
+
+fn serde_json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

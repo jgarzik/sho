@@ -135,6 +135,7 @@ struct StackEntry {
     name: String,
     ns: Namespace,
     content: NodeId,
+    attrs: Attrs,
 }
 
 impl StackEntry {
@@ -281,7 +282,7 @@ impl Parser {
                 handle: doc,
                 name: name.to_owned(),
                 ns,
-                content: 0,
+                ..StackEntry::default()
             }],
             active: Vec::new(),
             mode,
@@ -374,7 +375,7 @@ impl Parser {
                 return Ok((entry.target(), 0));
             }
             let parent = dom.get_scalar(entry.handle, GetKey::Parent)?;
-            if parent != 0 {
+            if parent != 0 && dom.get_scalar(parent, GetKey::Kind)? != NodeKind::Document as i64 {
                 return Ok((parent, entry.handle));
             }
             return Ok((self.open[idx - 1].target(), 0));
@@ -398,6 +399,22 @@ impl Parser {
         Ok(handle)
     }
 
+    fn create_element_node(
+        dom: &mut impl DomMut,
+        name: &str,
+        ns: Namespace,
+        attrs: &Attrs,
+    ) -> PeerResult<NodeId> {
+        let handle = dom.create_node(NodeKind::Element, ns, name)?;
+        for (k, v) in attrs {
+            if let Err(err) = dom.init_attr(handle, &adjust_foreign_name(k, ns), v) {
+                let _ = dom.free_node(handle);
+                return Err(err);
+            }
+        }
+        Ok(handle)
+    }
+
     fn insert_element(
         &mut self,
         dom: &mut impl DomMut,
@@ -411,13 +428,7 @@ impl Parser {
         }
         let (parent, before) = self.placement(dom, foster)?;
         let adjusted = adjust_foreign_name(name, ns);
-        let handle = dom.create_node(NodeKind::Element, ns, &adjusted)?;
-        for (k, v) in attrs {
-            if let Err(err) = dom.init_attr(handle, &adjust_foreign_name(k, ns), v) {
-                let _ = dom.free_node(handle);
-                return Err(err);
-            }
-        }
+        let handle = Self::create_element_node(dom, &adjusted, ns, attrs)?;
         let content = if ns == Namespace::Html && adjusted == "template" {
             match dom.attach(handle, AttachMode::TemplateContent) {
                 Ok(c) => c,
@@ -433,11 +444,17 @@ impl Parser {
         if self.pause_elements {
             self.pause = handle;
         }
+        let saved_attrs = if is_formatting_tag(name) {
+            attrs.clone()
+        } else {
+            Vec::new()
+        };
         self.open.push(StackEntry {
             handle,
             name: adjusted,
             ns,
             content,
+            attrs: saved_attrs,
         });
         Ok(handle)
     }
@@ -467,7 +484,8 @@ impl Parser {
             .map_or(0, |i| i + 1);
         for i in start..self.active.len() {
             let (parent, before) = self.placement(dom, foster)?;
-            let cloned = dom.clone_node(self.active[i].handle, false)?;
+            let e = &self.active[i];
+            let cloned = Self::create_element_node(dom, &e.name, e.ns, &e.attrs)?;
             insert_or_free(dom, parent, cloned, before)?;
             self.active[i].handle = cloned;
             self.open.push(self.active[i].clone());
@@ -660,7 +678,7 @@ impl Parser {
                     handle: self.head,
                     name: "head".to_owned(),
                     ns: Namespace::Html,
-                    content: 0,
+                    ..StackEntry::default()
                 });
                 let cloned = token.clone();
                 let res = self.process(dom, cloned);
@@ -1102,7 +1120,7 @@ impl Parser {
                     handle: shadow,
                     name,
                     ns: Namespace::Html,
-                    content: 0,
+                    ..StackEntry::default()
                 });
             } else {
                 self.insert_element(dom, &name, Namespace::Html, &attrs, false)?;
@@ -1292,7 +1310,7 @@ impl Parser {
             }
         }
         if is_formatting_tag(&name) {
-            self.push_active_formatting(dom, &name, &attrs)?;
+            self.push_active_formatting(&name, &attrs);
         }
         if matches!(
             name.as_str(),
@@ -1309,40 +1327,19 @@ impl Parser {
         Ok(())
     }
 
-    fn push_active_formatting(
-        &mut self,
-        dom: &impl DomMut,
-        name: &str,
-        attrs: &Attrs,
-    ) -> PeerResult<()> {
-        let mut duplicates = Vec::new();
-        for (i, entry) in self.active.iter().enumerate().rev() {
-            if entry.handle == 0 {
-                break;
-            }
-            if entry.name == name
-                && dom.get_scalar(entry.handle, GetKey::AttrCount)? == attrs.len() as i64
-            {
-                let mut equal = true;
-                for (k, v) in attrs {
-                    if dom.read_attr(entry.handle, k)?.as_ref() != Some(v) {
-                        equal = false;
-                        break;
-                    }
-                }
-                if equal {
-                    duplicates.push(i);
-                    if duplicates.len() == 3 {
-                        break;
-                    }
-                }
-            }
-        }
-        if duplicates.len() == 3 {
-            self.active.remove(duplicates[2]);
+    fn push_active_formatting(&mut self, name: &str, attrs: &Attrs) {
+        let mut dups = self
+            .active
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, e)| e.handle != 0)
+            .filter(|(_, e)| e.name == name && e.attrs == *attrs)
+            .map(|(i, _)| i);
+        if let Some(third) = dups.nth(2) {
+            self.active.remove(third);
         }
         self.active.push(self.top().clone());
-        Ok(())
     }
 
     fn handle_end_tag(
@@ -1606,7 +1603,8 @@ impl Parser {
                     self.open.remove(k);
                     continue;
                 }
-                let cloned = dom.clone_node(id, false)?;
+                let e = &self.active[pos];
+                let cloned = Self::create_element_node(dom, &e.name, e.ns, &e.attrs)?;
                 if let Err(err) = dom.insert(cloned, last, 0) {
                     let _ = dom.free_node(cloned);
                     return Err(err);
@@ -1627,7 +1625,8 @@ impl Parser {
             };
             dom.insert(parent, last, before)?;
 
-            let cloned = dom.clone_node(formatting, false)?;
+            let e = &self.active[active_idx];
+            let cloned = Self::create_element_node(dom, &e.name, e.ns, &e.attrs)?;
             loop {
                 let child = dom.get_scalar(block, GetKey::FirstChild)?;
                 if child == 0 {
