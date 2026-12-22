@@ -35,6 +35,7 @@ use net::{
     b_dgram_bind, b_dgram_connect, b_dgram_recv, b_dgram_send, b_dgram_socket, b_dgram_sockopt,
     b_dns_resolve, b_io_cancel, b_io_set_ref, b_net_accept_start, b_net_addr, b_net_connect,
     b_net_listen, b_net_recv, b_net_send, b_net_set_opt, b_net_shutdown, decode_sockaddr_wire_one,
+    format_decoded_addr,
 };
 use proc::{b_proc_kill, b_proc_run_sync, b_proc_spawn, b_proc_wait_async, b_proc_wait_sync};
 use svc::{
@@ -780,7 +781,8 @@ pub(super) fn on_async_dns_cb(
     let mut items = Vec::new();
     let saved = rt.shadow.sp();
     while pos < total {
-        let Some((addr, _port, fam, step)) = decode_sockaddr_wire_one(&op.buf[pos..total]) else {
+        let Some((addr, _port, fam, scope_id, step)) = decode_sockaddr_wire_one(&op.buf[pos..total])
+        else {
             break;
         };
         pos += step;
@@ -789,7 +791,8 @@ pub(super) fn on_async_dns_cb(
         if rt.try_root_push(rec).is_none() {
             break;
         }
-        let s = rt.alloc_string(addr);
+        let formatted_addr = format_decoded_addr(rt, addr, fam, scope_id);
+        let s = rt.alloc_string(formatted_addr);
         set_prop(rt, rec_ref, "address", s);
         set_prop(
             rt,

@@ -643,19 +643,26 @@
         opts.recvBufferSize || 0,
         opts.sendBufferSize || 0,
       );
-      this._bound = false;
+      this._bindState = 0; // 0 = unbound, 1 = binding (DNS lookup pending), 2 = bound
+      this._pendingAfterBind = [];
       this._connected = false;
       this._closed = false;
       this._refed = true;
       this._recvUd = 0;
       this._sendQueueSize = 0;
       this._sendQueueCount = 0;
+      this._signal = null;
+      this._onAbort = null;
       if (typeof listener === 'function') this.on('message', listener);
       if (opts.signal) {
+        this._signal = opts.signal;
+        this._onAbort = () => {
+          if (!this._closed) this.close();
+        };
         if (opts.signal.aborted) {
-          g.process.nextTick(() => this.close());
+          g.process.nextTick(this._onAbort);
         } else {
-          opts.signal.addEventListener('abort', () => this.close(), { once: true });
+          opts.signal.addEventListener('abort', this._onAbort, { once: true });
         }
       }
     }
@@ -692,6 +699,8 @@
           if (status < 0) {
             if (status === -7) return; // canceled
             this.emit('error', makeRingError(status, 'recvmsg', osErrno));
+            // Keep receiving after transient errors (e.g. ECONNREFUSED on connected UDP).
+            if (!this._closed && this._fd && status !== -2) pump();
             return;
           }
           this.emit('message', msg, rinfo);
@@ -701,9 +710,25 @@
       pump();
     }
 
+    _flushPendingAfterBind(err) {
+      if (this._pendingAfterBind.length === 0) return;
+      const queued = this._pendingAfterBind.splice(0);
+      for (const fn of queued) fn(err);
+    }
+
+    _bindImplicit() {
+      if (this._bindState !== 0) return;
+      b.dgramBind(this._fd, this._family, this._family === 2 ? '::' : '0.0.0.0', 0);
+      this._bindState = 2;
+      this._startRecv();
+      g.process.nextTick(() => {
+        if (!this._closed) this.emit('listening');
+      });
+    }
+
     bind(port, address, cb) {
       this._ensureOpen();
-      if (this._bound) {
+      if (this._bindState !== 0) {
         throw makeDgramErr('ERR_SOCKET_ALREADY_BOUND', 'Socket is already bound');
       }
       let bindPort = 0;
@@ -723,16 +748,24 @@
         }
       }
       if (typeof cb === 'function') this.once('listening', cb);
+      this._bindState = 1;
       const doBind = (resolvedAddr) => {
-        if (this._closed || !this._fd) return;
+        if (this._closed || !this._fd) {
+          this._bindState = 0;
+          this._flushPendingAfterBind(makeDgramErr('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running'));
+          return;
+        }
         try {
           b.dgramBind(this._fd, this._family, resolvedAddr, bindPort);
-          this._bound = true;
+          this._bindState = 2;
           this._startRecv();
+          this._flushPendingAfterBind(null);
           g.process.nextTick(() => {
             if (!this._closed) this.emit('listening');
           });
         } catch (err) {
+          this._bindState = 0;
+          this._flushPendingAfterBind(err);
           g.process.nextTick(() => {
             if (!this._closed) this.emit('error', err);
           });
@@ -743,6 +776,8 @@
       } else {
         this._resolveHost(bindAddr, (err, addr) => {
           if (err) {
+            this._bindState = 0;
+            this._flushPendingAfterBind(err);
             g.process.nextTick(() => { if (!this._closed) this.emit('error', err); });
           } else {
             doBind(addr);
@@ -763,25 +798,32 @@
       if (!Number.isInteger(p) || p <= 0 || p > 65535) {
         throw makeDgramErr('ERR_SOCKET_BAD_PORT', `Port should be > 0 and < 65536. Received ${port}.`);
       }
-      this._resolveHost(address, (err, resolvedAddr) => {
+      const startConnect = (bindErr) => {
         if (this._closed || !this._fd) return;
-        if (err) {
-          g.process.nextTick(() => this.emit('error', err));
-          return;
-        }
-        try {
-          if (!this._bound) {
-            b.dgramBind(this._fd, this._family, this._family === 2 ? '::' : '0.0.0.0', 0);
-            this._bound = true;
-            this._startRecv();
+        if (bindErr) return;
+        this._resolveHost(address, (err, resolvedAddr) => {
+          if (this._closed || !this._fd) return;
+          if (err) {
+            g.process.nextTick(() => this.emit('error', err));
+            return;
           }
-          b.dgramConnect(this._fd, this._family, resolvedAddr, p);
-          this._connected = true;
-          g.process.nextTick(() => { if (!this._closed) this.emit('connect'); });
-        } catch (e) {
-          g.process.nextTick(() => { if (!this._closed) this.emit('error', e); });
-        }
-      });
+          try {
+            if (this._bindState === 0) {
+              this._bindImplicit();
+            }
+            b.dgramConnect(this._fd, this._family, resolvedAddr, p);
+            this._connected = true;
+            g.process.nextTick(() => { if (!this._closed) this.emit('connect'); });
+          } catch (e) {
+            g.process.nextTick(() => { if (!this._closed) this.emit('error', e); });
+          }
+        });
+      };
+      if (this._bindState === 1) {
+        this._pendingAfterBind.push(startConnect);
+      } else {
+        startConnect(null);
+      }
       return this;
     }
 
@@ -809,7 +851,8 @@
         } else {
           throw makeDgramErr('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
         }
-      } else if (typeof offset === 'number' && typeof length === 'number' && typeof port === 'number') {
+      } else if (typeof length === 'number') {
+        // send(msg, offset, length, port[, address][, callback]) — port may be number or numeric string
         payload = toDgramBytes(msg, offset, length);
         dstPort = port;
         if (typeof address === 'function') {
@@ -836,12 +879,6 @@
           throw makeDgramErr('ERR_SOCKET_BAD_PORT', `Port should be > 0 and < 65536. Received ${dstPort}.`);
         }
         dstPort = p;
-      }
-
-      if (!this._bound) {
-        b.dgramBind(this._fd, this._family, this._family === 2 ? '::' : '0.0.0.0', 0);
-        this._bound = true;
-        this._startRecv();
       }
 
       const dispatchSend = (resolvedAddr) => {
@@ -873,17 +910,38 @@
         );
       };
 
-      if (this._connected) {
-        dispatchSend('');
+      const startSend = (bindErr) => {
+        if (bindErr) {
+          if (callback) callback(bindErr);
+          return;
+        }
+        if (this._closed || !this._fd) {
+          const e = makeDgramErr('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+          if (callback) callback(e);
+          else this.emit('error', e);
+          return;
+        }
+        if (this._bindState === 0) {
+          this._bindImplicit();
+        }
+        if (this._connected) {
+          dispatchSend('');
+        } else {
+          this._resolveHost(dstAddr, (err, addr) => {
+            if (err) {
+              if (callback) callback(err);
+              else if (!this._closed) this.emit('error', err);
+            } else {
+              dispatchSend(addr);
+            }
+          });
+        }
+      };
+
+      if (this._bindState === 1) {
+        this._pendingAfterBind.push(startSend);
       } else {
-        this._resolveHost(dstAddr, (err, addr) => {
-          if (err) {
-            if (callback) callback(err);
-            else if (!this._closed) this.emit('error', err);
-          } else {
-            dispatchSend(addr);
-          }
-        });
+        startSend(null);
       }
     }
 
@@ -988,8 +1046,14 @@
         throw makeDgramErr('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
       }
       this._closed = true;
-      this._bound = false;
+      this._bindState = 0;
       this._connected = false;
+      if (this._signal && this._onAbort) {
+        this._signal.removeEventListener('abort', this._onAbort);
+        this._signal = null;
+        this._onAbort = null;
+      }
+      this._flushPendingAfterBind(makeDgramErr('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running'));
       if (this._recvUd) {
         const ud = this._recvUd;
         this._recvUd = 0;

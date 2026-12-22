@@ -14,7 +14,9 @@ use crate::host::{
     OP_DNS_RESOLVE, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV,
     OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT, RING_OK, host_ring_submit_one,
 };
-use crate::node::{PendingAsyncOp, RingFd, queue_fire_and_forget_sqe, submit_async_op};
+use crate::node::{
+    PendingAsyncOp, RingFd, SVC_NET_IF_RESOLVE, queue_fire_and_forget_sqe, submit_async_op,
+};
 use crate::runtime::Runtime;
 use crate::value::{JsResult, JsThrow, JsValue};
 
@@ -28,7 +30,68 @@ use super::{
 // Sockaddr wire helpers matching `src/io.rs`
 // ---------------------------------------------------------------------------
 
-fn encode_sockaddr_wire(kind: u8, host: &str, port: u16) -> Result<Vec<u8>, String> {
+fn resolve_ipv6_scope_to_index(rt: &Runtime, scope: &str) -> Result<u32, String> {
+    if scope.is_empty() {
+        return Err("empty IPv6 scope identifier".to_owned());
+    }
+    if let Ok(idx) = scope.parse::<u32>() {
+        return Ok(idx);
+    }
+    let mut body = Vec::with_capacity(1 + scope.len());
+    body.push(0u8);
+    body.extend_from_slice(scope.as_bytes());
+    let bytes = crate::node::node_state(rt)
+        .ok_or_else(|| format!("invalid IPv6 interface scope: {scope}"))?
+        .service_call(SVC_NET_IF_RESOLVE, &body)
+        .map_err(|_| format!("invalid IPv6 interface scope: {scope}"))?;
+    if bytes.len() < 4 {
+        return Err(format!("invalid IPv6 interface scope: {scope}"));
+    }
+    let idx = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if idx == 0 {
+        return Err(format!("unknown IPv6 interface scope: {scope}"));
+    }
+    Ok(idx)
+}
+
+fn resolve_ipv6_index_to_scope(rt: &Runtime, scope_id: u32) -> String {
+    let mut body = [0u8; 5];
+    body[0] = 1u8;
+    body[1..5].copy_from_slice(&scope_id.to_le_bytes());
+    if let Some(bytes) = crate::node::node_state(rt)
+        .and_then(|n| n.service_call(SVC_NET_IF_RESOLVE, &body).ok())
+        && !bytes.is_empty()
+    {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    scope_id.to_string()
+}
+
+pub(super) fn format_decoded_addr(rt: &Runtime, addr: String, fam: &str, scope_id: u32) -> String {
+    if fam == "IPv6" && scope_id != 0 {
+        format!("{addr}%{}", resolve_ipv6_index_to_scope(rt, scope_id))
+    } else {
+        addr
+    }
+}
+
+fn parse_ipv6_multicast_ifindex(rt: &Runtime, iface: &str) -> Result<u32, String> {
+    if iface.is_empty() || iface == "::" {
+        return Ok(0);
+    }
+    if let Some((ip_part, scope)) = iface.split_once('%') {
+        if !ip_part.is_empty() && ip_part.parse::<Ipv6Addr>().is_err() {
+            return Err(format!("invalid IPv6 multicast interface: {iface}"));
+        }
+        return resolve_ipv6_scope_to_index(rt, scope);
+    }
+    if let Ok(idx) = iface.parse::<u32>() {
+        return Ok(idx);
+    }
+    resolve_ipv6_scope_to_index(rt, iface)
+}
+
+fn encode_sockaddr_wire(rt: &Runtime, kind: u8, host: &str, port: u16) -> Result<Vec<u8>, String> {
     match kind {
         1 => {
             let ip: Ipv4Addr = if host.is_empty() || host == "0.0.0.0" {
@@ -47,19 +110,32 @@ fn encode_sockaddr_wire(kind: u8, host: &str, port: u16) -> Result<Vec<u8>, Stri
             Ok(out)
         }
         2 => {
-            let ip: Ipv6Addr = if host.is_empty() || host == "::" {
+            let (addr_part, scope_opt) = match host.split_once('%') {
+                Some((a, s)) => (a, Some(s)),
+                None => (host, None),
+            };
+            let ip: Ipv6Addr = if addr_part.is_empty() || addr_part == "::" {
                 Ipv6Addr::UNSPECIFIED
-            } else if host == "localhost" {
+            } else if addr_part == "localhost" {
                 Ipv6Addr::LOCALHOST
             } else {
-                host.parse::<Ipv6Addr>()
+                addr_part
+                    .parse::<Ipv6Addr>()
                     .map_err(|_| format!("invalid IPv6 address: {host}"))?
             };
-            let mut out = Vec::with_capacity(20);
+            let scope_id = match scope_opt {
+                Some(scope) => resolve_ipv6_scope_to_index(rt, scope)?,
+                None => 0,
+            };
+            let mut out = Vec::with_capacity(if scope_id != 0 { 28 } else { 20 });
             out.push(2);
             out.push(0);
             out.extend_from_slice(&port.to_le_bytes());
             out.extend_from_slice(&ip.octets());
+            if scope_id != 0 {
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&scope_id.to_le_bytes());
+            }
             Ok(out)
         }
         3 => {
@@ -78,7 +154,9 @@ fn encode_sockaddr_wire(kind: u8, host: &str, port: u16) -> Result<Vec<u8>, Stri
     }
 }
 
-pub(super) fn decode_sockaddr_wire_one(buf: &[u8]) -> Option<(String, u16, &'static str, usize)> {
+pub(super) fn decode_sockaddr_wire_one(
+    buf: &[u8],
+) -> Option<(String, u16, &'static str, u32, usize)> {
     if buf.len() < 4 {
         return None;
     }
@@ -86,14 +164,18 @@ pub(super) fn decode_sockaddr_wire_one(buf: &[u8]) -> Option<(String, u16, &'sta
         1 if buf.len() >= 8 => {
             let port = u16::from_le_bytes([buf[2], buf[3]]);
             let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
-            Some((ip.to_string(), port, "IPv4", 8))
+            Some((ip.to_string(), port, "IPv4", 0, 8))
         }
         2 if buf.len() >= 20 => {
             let port = u16::from_le_bytes([buf[2], buf[3]]);
             let octets: [u8; 16] = buf[4..20].try_into().ok()?;
             let ip = Ipv6Addr::from(octets);
-            let step = if buf.len() >= 28 { 28 } else { 20 };
-            Some((ip.to_string(), port, "IPv6", step))
+            let (scope_id, step) = if buf.len() >= 28 {
+                (u32::from_le_bytes(buf[24..28].try_into().ok()?), 28)
+            } else {
+                (0, 20)
+            };
+            Some((ip.to_string(), port, "IPv6", scope_id, step))
         }
         3 => {
             let plen = u16::from_le_bytes([buf[2], buf[3]]) as usize;
@@ -101,7 +183,7 @@ pub(super) fn decode_sockaddr_wire_one(buf: &[u8]) -> Option<(String, u16, &'sta
                 return None;
             }
             let s = String::from_utf8_lossy(&buf[4..4 + plen]).into_owned();
-            Some((s, 0, "Unix", 4 + plen))
+            Some((s, 0, "Unix", 0, 4 + plen))
         }
         _ => None,
     }
@@ -153,8 +235,8 @@ pub(super) fn b_net_listen(
     let backlog = u64::from(arg_u32(rt, args, 3, 511)?);
 
     // Encode address BEFORE creating the socket fd so invalid addresses cannot leak an fd.
-    let addr_wire =
-        encode_sockaddr_wire(family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
+    let addr_wire = encode_sockaddr_wire(rt, family as u8, &host, port)
+        .map_err(|e| throw_msg_error(rt, &e))?;
 
     let sock_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_SOCKET,
@@ -228,15 +310,16 @@ pub(super) fn b_net_addr(
         return Ok(JsValue::NULL);
     }
     let n = (cqe.aux as usize).min(buf.len());
-    let Some((addr, port, fam, _)) = decode_sockaddr_wire_one(&buf[..n]) else {
+    let Some((addr, port, fam, scope_id, _)) = decode_sockaddr_wire_one(&buf[..n]) else {
         return Ok(JsValue::NULL);
     };
+    let formatted_addr = format_decoded_addr(rt, addr, fam, scope_id);
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
     if rt.try_root_push(obj).is_none() {
         return Ok(JsValue::NULL);
     }
-    let s_addr = rt.alloc_string(addr);
+    let s_addr = rt.alloc_string(formatted_addr);
     set_prop(rt, r, "address", s_addr);
     let s_fam = rt.alloc_string(fam.to_owned());
     set_prop(rt, r, "family", s_fam);
@@ -296,8 +379,8 @@ pub(super) fn b_net_connect(
     let cb = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
 
     // Encode address BEFORE creating the socket fd so invalid addresses cannot leak an fd.
-    let addr_wire =
-        encode_sockaddr_wire(family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
+    let addr_wire = encode_sockaddr_wire(rt, family as u8, &host, port)
+        .map_err(|e| throw_msg_error(rt, &e))?;
 
     let sock_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_SOCKET,
@@ -608,8 +691,9 @@ fn on_async_dgram_recv_cb(
     let rinfo = rt.alloc_ordinary_object();
     rt.root(rinfo)?;
     let r = rinfo.as_object_ref().unwrap();
-    if let Some((addr, port, fam, _)) = decoded {
-        let s_addr = rt.alloc_string(addr);
+    if let Some((addr, port, fam, scope_id, _)) = decoded {
+        let formatted_addr = format_decoded_addr(&rt, addr, fam, scope_id);
+        let s_addr = rt.alloc_string(formatted_addr);
         set_prop(&mut rt, r, "address", s_addr);
         let s_fam = rt.alloc_string(fam.to_owned());
         set_prop(&mut rt, r, "family", s_fam);
@@ -688,7 +772,7 @@ pub(super) fn b_dgram_bind(
     let host = arg_str(rt, args, 2)?;
     let port = arg_port(rt, args, 3)?;
     let addr_wire =
-        encode_sockaddr_wire(family, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
+        encode_sockaddr_wire(rt, family, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_BIND,
         handle: fd,
@@ -727,7 +811,7 @@ pub(super) fn b_dgram_connect(
     let host = arg_str(rt, args, 2)?;
     let port = arg_port(rt, args, 3)?;
     let addr_wire =
-        encode_sockaddr_wire(family, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
+        encode_sockaddr_wire(rt, family, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_CONNECT,
         handle: fd,
@@ -789,7 +873,7 @@ pub(super) fn b_dgram_send(
 
     let host = arg_str(rt, args, 3)?;
     let port = arg_port(rt, args, 4)?;
-    let addr_box = encode_sockaddr_wire(family, &host, port)
+    let addr_box = encode_sockaddr_wire(rt, family, &host, port)
         .map_err(|e| throw_msg_error(rt, &e))?
         .into_boxed_slice();
     let mut desc = vec![0u8; 16].into_boxed_slice();
@@ -951,7 +1035,8 @@ pub(super) fn b_dgram_sockopt(
         "multicastIf" => {
             let iface = arg_str(rt, args, 3)?;
             if is_v6 {
-                let idx = iface.parse::<u32>().unwrap_or(0);
+                let idx = parse_ipv6_multicast_ifindex(rt, &iface)
+                    .map_err(|e| throw_msg_error(rt, &e))?;
                 let cqe = submit_set(NET_OPT_IPV6_MULTICAST_IF, &idx.to_le_bytes());
                 if cqe.status != RING_OK {
                     return Err(throw_sys_error(
@@ -995,7 +1080,8 @@ pub(super) fn b_dgram_sockopt(
                 let mcast: Ipv6Addr = mcast_str.parse().map_err(|_| {
                     throw_msg_error(rt, &format!("invalid IPv6 multicast address: {mcast_str}"))
                 })?;
-                let ifindex = iface_str.parse::<u32>().unwrap_or(0);
+                let ifindex = parse_ipv6_multicast_ifindex(rt, &iface_str)
+                    .map_err(|e| throw_msg_error(rt, &e))?;
                 let mut payload = [0u8; 20];
                 payload[0..16].copy_from_slice(&mcast.octets());
                 payload[16..20].copy_from_slice(&ifindex.to_le_bytes());
@@ -1072,5 +1158,26 @@ pub(super) fn b_dgram_sockopt(
             rt,
             &format!("unknown dgram option: {op_name}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_sockaddr_wire_one, encode_sockaddr_wire, format_decoded_addr};
+    use crate::runtime::Runtime;
+
+    #[test]
+    fn ipv6_scoped_sockaddr_wire_roundtrips_scope_id() {
+        let rt = Runtime::new();
+        let wire = encode_sockaddr_wire(&rt, 2, "fe80::1%7", 5353).expect("encode scoped ipv6");
+        assert_eq!(wire.len(), 28);
+        let (addr, port, fam, scope_id, step) =
+            decode_sockaddr_wire_one(&wire).expect("decode scoped ipv6");
+        assert_eq!(addr, "fe80::1");
+        assert_eq!(port, 5353);
+        assert_eq!(fam, "IPv6");
+        assert_eq!(scope_id, 7);
+        assert_eq!(step, 28);
+        assert_eq!(format_decoded_addr(&rt, addr, fam, scope_id), "fe80::1%7");
     }
 }

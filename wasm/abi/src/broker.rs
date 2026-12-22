@@ -29,6 +29,7 @@ pub const SVC_CHDIR: u16 = 41;
 pub const SVC_REALPATH: u16 = 42;
 pub const SVC_TTY_INFO: u16 = 43;
 pub const SVC_TTY_SET_RAW: u16 = 44;
+pub const SVC_NET_IF_RESOLVE: u16 = 45;
 
 // Async event tags emitted on the parent domain's `evt_tx` channel.
 pub const EVT_WORKER_MSG: u8 = 1;

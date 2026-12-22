@@ -1424,16 +1424,85 @@ async function main() {
     new Promise((res) => server.close(res)),
   ]);
 
-  // 4. IPv6 loopback UDP roundtrip
+  // 4. IPv6 loopback UDP roundtrip + IPv6 multicast interface scope ('::%lo') + scoped send ('::1%lo')
   const srv6 = dgram.createSocket('udp6');
   const cli6 = dgram.createSocket('udp6');
   await new Promise((res) => srv6.bind(0, '::1', res));
+  srv6.setMulticastInterface('::%lo');
   const got6 = new Promise((res) => srv6.once('message', (m, r) => res({ text: m.toString(), fam: r.family })));
-  cli6.send('v6-ok', srv6.address().port, '::1');
+  cli6.send('v6-ok', srv6.address().port, '::1%lo');
   const v6Res = await got6;
   await Promise.all([
     new Promise((res) => cli6.close(res)),
     new Promise((res) => srv6.close(res)),
+  ]);
+
+  // 5. Implicit 'listening' on send() & connect(), string port in 5-arg send(),
+  //    bind(port, 'localhost') followed immediately by send(), double-bind error,
+  //    aborting signal after close(), and recv recovery after ECONNREFUSED.
+  const srv5 = dgram.createSocket('udp4');
+  await new Promise((res) => srv5.bind(0, '127.0.0.1', res));
+  const srv5Port = srv5.address().port;
+  const got5 = [];
+  srv5.on('message', (m, r) => {
+    got5.push(m.toString());
+    srv5.send(Buffer.from('ok:' + m.toString()), r.port, r.address);
+  });
+
+  // 5a. Implicit 'listening' + string port in 5-arg send(buf, off, len, 'port', host)
+  const implSend = dgram.createSocket('udp4');
+  let implSendListening = false;
+  implSend.on('listening', () => { implSendListening = true; });
+  const implSendReply = new Promise((res) => implSend.once('message', (m) => res(m.toString())));
+  implSend.send(Buffer.from('__strport__'), 2, 7, String(srv5Port), '127.0.0.1');
+  const strPortReply = await implSendReply;
+  await new Promise((res) => implSend.close(res));
+
+  // 5b. Implicit 'listening' on connect()
+  const implConn = dgram.createSocket('udp4');
+  let implConnListening = false;
+  implConn.on('listening', () => { implConnListening = true; });
+  await new Promise((res) => implConn.connect(srv5Port, '127.0.0.1', res));
+  await new Promise((res) => implConn.close(res));
+
+  // 5c. bind(0, 'localhost') immediately followed by send() + double-bind error
+  const hostBind = dgram.createSocket('udp4');
+  let doubleBindErr = null;
+  hostBind.bind(0, 'localhost');
+  try { hostBind.bind(0, '127.0.0.1'); } catch (e) { doubleBindErr = e.code; }
+  const hostBindReply = new Promise((res) => hostBind.once('message', (m) => res(m.toString())));
+  hostBind.send('after-host-bind', srv5Port, '127.0.0.1');
+  const afterHostBind = await hostBindReply;
+  const hostBindAddr = hostBind.address().address;
+  await new Promise((res) => hostBind.close(res));
+
+  // 5d. Aborting signal after close() must not throw and must allow subsequent listeners
+  const ac = new AbortController();
+  let afterSignalRan = false;
+  const sigSock = dgram.createSocket({ type: 'udp4', signal: ac.signal });
+  ac.signal.addEventListener('abort', () => { afterSignalRan = true; });
+  await new Promise((res) => sigSock.close(res));
+  ac.abort();
+
+  // 5e. Connected UDP recv recovers after ECONNREFUSED from a closed port
+  const tmpSrv = dgram.createSocket('udp4');
+  await new Promise((res) => tmpSrv.bind(0, '127.0.0.1', res));
+  const deadPort = tmpSrv.address().port;
+  await new Promise((res) => tmpSrv.close(res));
+
+  const recClient = dgram.createSocket('udp4');
+  let sawConnRefused = false;
+  recClient.on('error', (e) => { if (e.code === 'ECONNREFUSED') sawConnRefused = true; });
+  await new Promise((res) => recClient.connect(deadPort, '127.0.0.1', res));
+  recClient.send('ping-dead');
+  await new Promise((res) => setTimeout(res, 40));
+  recClient.disconnect();
+  const recoveredReply = new Promise((res) => recClient.once('message', (m) => res(m.toString())));
+  recClient.send('ping-live', srv5Port, '127.0.0.1');
+  const recMsg = await recoveredReply;
+  await Promise.all([
+    new Promise((res) => recClient.close(res)),
+    new Promise((res) => srv5.close(res)),
   ]);
 
   console.log(JSON.stringify({
@@ -1448,6 +1517,15 @@ async function main() {
     mloop,
     bufsPositive: rcvSize > 0 && sndSize > 0,
     v6Res,
+    implSendListening,
+    strPortReply,
+    implConnListening,
+    doubleBindErr,
+    afterHostBind,
+    hostBindAddr,
+    afterSignalRan,
+    sawConnRefused,
+    recMsg,
   }));
 }
 main().catch((err) => { console.error(err); process.exit(1); });
@@ -1455,6 +1533,18 @@ main().catch((err) => { console.error(err); process.exit(1); });
     )
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
+
+    // Explicit failure check: unknown IPv6 multicast interface scope must error instead of falling back to 0.
+    let bad_if = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            "const dgram = require('node:dgram'); const s = dgram.createSocket('udp6'); s.bind(0, '::', () => { let bad1 = false, bad2 = false; try { s.setMulticastInterface('::%no_such_iface_99'); } catch (_) { bad1 = true; } try { s.addMembership('ff02::fb', '::%no_such_iface_99'); } catch (_) { bad2 = true; } console.log(bad1, bad2); s.close(); });",
+        ],
+        None,
+    );
+    assert_eq!(bad_if.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&bad_if.stdout).trim(), "true true");
 }
 
 #[test]

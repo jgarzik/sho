@@ -208,6 +208,65 @@ impl HostServiceBroker {
             let _ = unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &raw const orig) };
         }
     }
+
+    /// Resolves network interface names <-> numeric `ifindex` for IPv6 scope
+    /// IDs and multicast interface selectors, respecting `--deny-net`.
+    pub(super) fn handle_net_if_resolve(
+        &self,
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        if self.policy.deny_net {
+            return Err(ServiceError::new(
+                "EPERM: network interface resolution denied by sandbox policy",
+            ));
+        }
+        let (&dir, payload) = body
+            .split_first()
+            .ok_or_else(|| ServiceError::new("EINVAL: net_if_resolve requires direction byte"))?;
+        match dir {
+            0 => {
+                // name -> u32 ifindex
+                if payload.is_empty() || payload.len() >= libc::IF_NAMESIZE {
+                    return Err(ServiceError::new("EINVAL: invalid network interface name"));
+                }
+                let cname = std::ffi::CString::new(payload)
+                    .map_err(|_| ServiceError::new("EINVAL: NUL in interface name"))?;
+                // SAFETY: Valid NUL-terminated C string passed to POSIX `if_nametoindex`.
+                let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+                if idx == 0 {
+                    return Err(ServiceError::new("ENODEV: unknown network interface"));
+                }
+                out.extend_from_slice(&idx.to_le_bytes());
+                Ok(())
+            }
+            1 => {
+                // u32 ifindex -> name
+                if payload.len() < 4 {
+                    return Err(ServiceError::new(
+                        "EINVAL: net_if_resolve index requires 4 bytes",
+                    ));
+                }
+                let idx = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                if idx == 0 {
+                    return Err(ServiceError::new("EINVAL: interface index 0 has no name"));
+                }
+                let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+                // SAFETY: `buf` has size `IF_NAMESIZE` as required by POSIX `if_indextoname`.
+                let ptr = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr()) };
+                if ptr.is_null() {
+                    return Err(ServiceError::new("ENODEV: unknown network interface index"));
+                }
+                // SAFETY: `if_indextoname` wrote a NUL-terminated ASCII name into `buf`.
+                let cname = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+                out.extend_from_slice(cname.to_bytes());
+                Ok(())
+            }
+            _ => Err(ServiceError::new(
+                "EINVAL: unknown net_if_resolve direction",
+            )),
+        }
+    }
 }
 
 fn json_escape_str(s: &str) -> String {

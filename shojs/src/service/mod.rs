@@ -392,6 +392,7 @@ impl HostServiceBroker {
             SVC_REALPATH => self.handle_realpath(body, out),
             SVC_TTY_INFO => self.handle_tty_info(body, out),
             SVC_TTY_SET_RAW => self.handle_tty_set_raw(body, out),
+            SVC_NET_IF_RESOLVE => self.handle_net_if_resolve(body, out),
             _ => Err(ServiceError::new(format!(
                 "unknown host service opcode {op}"
             ))),
