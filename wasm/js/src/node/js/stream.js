@@ -573,6 +573,8 @@
     ReadableStream: g.ReadableStream,
     WritableStream: g.WritableStream,
     TransformStream: g.TransformStream,
+    CompressionStream: g.CompressionStream,
+    DecompressionStream: g.DecompressionStream,
     ByteLengthQueuingStrategy: g.ByteLengthQueuingStrategy,
     CountQueuingStrategy: g.CountQueuingStrategy,
   }));

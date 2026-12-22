@@ -235,6 +235,7 @@ mod tests {
                 session::REQ_REGISTER_MODULE,
                 session::REQ_RUN_MODULE,
                 session::REQ_EVAL_SCRIPT,
+                session::REQ_CHECK_SYNTAX,
             ],
         );
         assert_unique(
@@ -252,6 +253,20 @@ mod tests {
         assert_eq!(
             session::decode_req(&eval_raw),
             Ok(session::SessionReq::EvalScript("\0\x01junk"))
+        );
+        // Framed CheckSyntax roundtrips module flag, path, and source.
+        let mut chk = [0u8; 31];
+        chk[..2].copy_from_slice(&session::frame_header(session::REQ_CHECK_SYNTAX));
+        chk[2] = 1;
+        chk[3..7].copy_from_slice(&(4u32).to_le_bytes());
+        chk[7..31].copy_from_slice(b"a.tsconst x: number = 1;");
+        assert_eq!(
+            session::decode_req(&chk),
+            Ok(session::SessionReq::CheckSyntax {
+                is_module: true,
+                path: "a.ts",
+                source: "const x: number = 1;",
+            })
         );
         // Framed value starting with `"Error: "` decodes unambiguously as `Value`.
         let mut raw = [0u8; 16];

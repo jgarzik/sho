@@ -148,6 +148,7 @@ pub const MODULE_BUNDLE_MAP: &[(&str, u32)] = &[
 
 /// Lazy Web globals installed on first access by `BUNDLE_WEB_CORE`.
 pub const WEB_CORE_GLOBALS: &[&str] = &[
+    "DOMException",
     "btoa",
     "atob",
     "TextEncoder",
@@ -157,9 +158,16 @@ pub const WEB_CORE_GLOBALS: &[&str] = &[
     "structuredClone",
     "Event",
     "CustomEvent",
+    "MessageEvent",
+    "CloseEvent",
     "EventTarget",
     "AbortSignal",
     "AbortController",
+    "MessagePort",
+    "MessageChannel",
+    "Blob",
+    "File",
+    "FormData",
     "performance",
 ];
 
@@ -170,12 +178,15 @@ pub const WEB_EXTRA_GLOBALS: &[&str] = &[
     "ReadableStream",
     "WritableStream",
     "TransformStream",
+    "CompressionStream",
+    "DecompressionStream",
     "CountQueuingStrategy",
     "ByteLengthQueuingStrategy",
     "Headers",
     "Request",
     "Response",
     "fetch",
+    "WebSocket",
 ];
 
 /// Single source of truth mapping negative `sho.ring_enter` status codes and

@@ -2,10 +2,12 @@
 //! execution dispatch for `shojs`.
 
 mod esm_repl;
+mod test_runner;
 mod wasi;
 mod workers;
 
 use std::io::{self, Write};
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -19,11 +21,11 @@ use crate::cli::{BuiltinRegistry, CliError, InputType, JsModules, WasiDirMap, de
 use crate::sandbox::SandboxPolicy;
 use crate::service::{HostServiceBroker, SharedServiceBroker, WorkerSpawnCtx};
 
+pub(crate) use self::esm_repl::collect_relative_esm_graph;
 #[cfg(test)]
-pub(crate) use self::esm_repl::{
-    collect_relative_esm_graph, extract_relative_esm_specifiers, run_repl_io,
-};
+pub(crate) use self::esm_repl::{extract_relative_esm_specifiers, run_repl_io};
 pub(crate) use self::esm_repl::{run_js_module, run_repl};
+pub(crate) use self::test_runner::{check_js_syntax, run_test_suite};
 pub(crate) use self::wasi::serve_wasi_http;
 pub(crate) use self::workers::{WorkerSpawnRequest, spawn_worker_domain};
 
@@ -39,6 +41,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) preloads: &'a [String],
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
     pub(crate) no_osr: bool,
+    pub(crate) no_strip_types: bool,
+    pub(crate) test_name_pattern: Option<&'a str>,
     pub(crate) wasi_dirs: &'a [WasiDirMap],
 }
 
@@ -145,6 +149,7 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) argv: Vec<String>,
     pub(super) cwd_override: Option<String>,
     pub(super) attach_stdio: bool,
+    pub(super) stdio_override: Option<(RawFd, RawFd)>,
     pub(super) in_slots: usize,
     pub(super) in_max_msg: usize,
     pub(super) out_slots: usize,
@@ -155,6 +160,8 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) worker_parent_channels: Option<(ChannelEndpoint, ChannelEndpoint)>,
     pub(super) code_cache: Option<Arc<dyn shoken::CodeCache>>,
     pub(super) no_osr: bool,
+    pub(super) no_strip_types: bool,
+    pub(super) test_name_pattern: Option<String>,
 }
 
 pub(super) enum BootOutcome {
@@ -180,6 +187,8 @@ pub(super) struct NodeDomain {
     h_parent_rx: u32,
     h_parent_tx: u32,
     dirs: Vec<(u32, String, bool)>,
+    no_strip_types: bool,
+    test_name_pattern: Option<String>,
 }
 
 pub(super) struct BootParams<'a> {
@@ -200,10 +209,15 @@ impl NodeDomain {
 
         let mut caps = CapTable::new();
         caps.set_max_open_fds(4_096);
+        let attach_host_stdio = cfg.attach_stdio && cfg.stdio_override.is_none();
         let dirs = cfg
             .policy
-            .apply_to_caps(&mut caps, cfg.argv, cfg.attach_stdio)
+            .apply_to_caps(&mut caps, cfg.argv, attach_host_stdio)
             .map_err(CliError::Config)?;
+        if let Some((out_fd, err_fd)) = cfg.stdio_override {
+            let _ = caps.set_stdout_fd(out_fd);
+            let _ = caps.set_stderr_fd(err_fd);
+        }
         if let Some(cwd) = cfg.cwd_override {
             caps.set_cwd(cwd);
         }
@@ -240,6 +254,7 @@ impl NodeDomain {
             active_workers: cfg.active_workers,
             code_cache: cfg.code_cache.clone(),
             no_osr: cfg.no_osr,
+            no_strip_types: cfg.no_strip_types,
         };
         let broker = SharedServiceBroker::new(HostServiceBroker::new(
             Instant::now(),
@@ -297,18 +312,52 @@ impl NodeDomain {
             h_parent_rx,
             h_parent_tx,
             dirs,
+            no_strip_types: cfg.no_strip_types,
+            test_name_pattern: cfg.test_name_pattern,
         })
     }
 
     pub(super) fn boot_envelope(&self, params: &BootParams<'_>) -> Vec<u8> {
-        format_node_boot_envelope(
-            self.h_svc,
-            self.h_evt_rx,
-            self.h_parent_rx,
-            self.h_parent_tx,
-            &self.dirs,
-            params,
-        )
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&sho_abi::session::frame_header(
+            sho_abi::session::REQ_NODE_HOST,
+        ));
+        push_boot_kv(&mut out, "svc_call", &self.h_svc.to_string());
+        push_boot_kv(&mut out, "evt_rx", &self.h_evt_rx.to_string());
+        push_boot_kv(&mut out, "parent_rx", &self.h_parent_rx.to_string());
+        push_boot_kv(&mut out, "parent_tx", &self.h_parent_tx.to_string());
+        push_boot_kv(&mut out, "worker_id", &params.worker_id.to_string());
+        if let Some(wd) = params.worker_data {
+            push_boot_kv(&mut out, "worker_data", wd);
+        }
+        for (h, path, writable) in &self.dirs {
+            push_boot_kv(&mut out, "dir", &format!("{h}:{path}"));
+            if !writable {
+                push_boot_kv(&mut out, "ro_dir", &h.to_string());
+            }
+        }
+        for c in params.conditions {
+            push_boot_kv(&mut out, "cond", c);
+        }
+        for r in params.preloads {
+            push_boot_kv(&mut out, "require", r);
+        }
+        if let Some(ep) = params.entry_path {
+            push_boot_kv(&mut out, "entry", ep);
+        }
+        push_boot_kv(&mut out, "mode", params.mode);
+        push_boot_kv(
+            &mut out,
+            "print",
+            if params.print_result { "1" } else { "0" },
+        );
+        if self.no_strip_types {
+            push_boot_kv(&mut out, "strip_types", "0");
+        }
+        if let Some(pat) = self.test_name_pattern.as_deref() {
+            push_boot_kv(&mut out, "test_name_pattern", pat);
+        }
+        out
     }
 
     pub(super) fn send(&self, msg: Vec<u8>) -> Result<(), CliError> {
@@ -425,50 +474,6 @@ fn push_boot_kv(out: &mut Vec<u8>, key: &str, val: &str) {
     out.extend_from_slice(val.as_bytes());
 }
 
-fn format_node_boot_envelope(
-    svc_call: u32,
-    evt_rx: u32,
-    parent_rx: u32,
-    parent_tx: u32,
-    dirs: &[(u32, String, bool)],
-    params: &BootParams<'_>,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&sho_abi::session::frame_header(
-        sho_abi::session::REQ_NODE_HOST,
-    ));
-    push_boot_kv(&mut out, "svc_call", &svc_call.to_string());
-    push_boot_kv(&mut out, "evt_rx", &evt_rx.to_string());
-    push_boot_kv(&mut out, "parent_rx", &parent_rx.to_string());
-    push_boot_kv(&mut out, "parent_tx", &parent_tx.to_string());
-    push_boot_kv(&mut out, "worker_id", &params.worker_id.to_string());
-    if let Some(wd) = params.worker_data {
-        push_boot_kv(&mut out, "worker_data", wd);
-    }
-    for (h, path, writable) in dirs {
-        push_boot_kv(&mut out, "dir", &format!("{h}:{path}"));
-        if !writable {
-            push_boot_kv(&mut out, "ro_dir", &h.to_string());
-        }
-    }
-    for c in params.conditions {
-        push_boot_kv(&mut out, "cond", c);
-    }
-    for r in params.preloads {
-        push_boot_kv(&mut out, "require", r);
-    }
-    if let Some(ep) = params.entry_path {
-        push_boot_kv(&mut out, "entry", ep);
-    }
-    push_boot_kv(&mut out, "mode", params.mode);
-    push_boot_kv(
-        &mut out,
-        "print",
-        if params.print_result { "1" } else { "0" },
-    );
-    out
-}
-
 pub(crate) fn run_bytes(
     builtins: &BuiltinRegistry,
     explicit_type: Option<InputType>,
@@ -555,6 +560,7 @@ pub(crate) fn run_js_script(
         argv: opts.argv,
         cwd_override: None,
         attach_stdio: true,
+        stdio_override: None,
         in_slots: 8,
         in_max_msg: script_frame.len().max(128 * 1024),
         out_slots: 8,
@@ -565,6 +571,8 @@ pub(crate) fn run_js_script(
         worker_parent_channels: None,
         code_cache: opts.code_cache,
         no_osr: opts.no_osr,
+        no_strip_types: opts.no_strip_types,
+        test_name_pattern: opts.test_name_pattern.map(str::to_owned),
     })?;
 
     let entry_str = entry_path.map(|p| p.to_string_lossy().into_owned());

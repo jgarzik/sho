@@ -1250,6 +1250,12 @@
     fn.call(mod.exports, mod.exports, req, mod, filename, mod.path);
   };
   CjsModule._extensions['.cjs'] = CjsModule._extensions['.js'];
+  CjsModule._extensions['.ts'] = CjsModule._extensions['.js'];
+  CjsModule._extensions['.cts'] = CjsModule._extensions['.js'];
+  CjsModule._extensions['.mjs'] = function loadEsm(mod, filename) {
+    mod.exports = b.requireEsmSync(filename);
+  };
+  CjsModule._extensions['.mts'] = CjsModule._extensions['.mjs'];
   CjsModule._extensions['.json'] = function loadJson(mod, filename) {
     const bytes = b.fsReadFileSync(filename);
     mod.exports = JSON.parse(b.decodeBytes(bytes, 0, bytes.length, 'utf8'));
@@ -1268,6 +1274,18 @@
     }
     if (Object.prototype.hasOwnProperty.call(CjsModule._cache, resolved)) {
       return CjsModule._cache[resolved].exports;
+    }
+    if (b.isFileEsm(resolved)) {
+      const mod = new CjsModule(resolved, parent);
+      if (isMain) {
+        mod.id = '.';
+        CjsModule._main = mod;
+      }
+      if (parent && parent.children) parent.children.push(mod);
+      mod.exports = b.requireEsmSync(resolved);
+      mod.loaded = true;
+      CjsModule._cache[resolved] = mod;
+      return mod.exports;
     }
     const mod = new CjsModule(resolved, parent);
     if (isMain) {
@@ -1298,6 +1316,8 @@
   internal.registerBuiltin('buffer', () => ({
     Buffer,
     SlowBuffer: Buffer,
+    get Blob() { return g.Blob; },
+    get File() { return g.File; },
     kMaxLength: 2147483647,
     constants: { MAX_LENGTH: 2147483647, MAX_STRING_LENGTH: 536870888 },
   }));

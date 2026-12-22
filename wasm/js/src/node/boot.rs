@@ -11,7 +11,10 @@ use crate::node::event_loop::{
 };
 use crate::node::globals::{ensure_node_globals_loaded, install_lazy_globals};
 use crate::node::io::{normalize_posix_path, strip_shebang};
-use crate::node::loader::{load_node_esm_or_synthetic, resolve_node_esm_specifier};
+use crate::node::loader::{
+    import_meta_resolve_node, load_node_esm_or_synthetic, preprocess_ts_source,
+    read_node_esm_source_readonly, resolve_node_esm_specifier,
+};
 use crate::node::manifest::NODE_BUNDLE_SOURCES;
 use crate::node::state::{NodeBootConfig, NodeState, node_state, node_state_mut};
 use crate::runtime::Runtime;
@@ -20,6 +23,52 @@ use crate::value::{JsResult, JsValue};
 /// Parses a framed `NodeHost` boot payload and installs the Node.js host on `rt`.
 pub fn boot_node_host(rt: &mut Runtime, payload: &[u8]) -> JsResult<()> {
     install_node_host(rt, NodeBootConfig::parse_framed(payload))
+}
+
+/// Validates that wrapping CommonJS source inside `(function(...) {\n...\n})`
+/// produces exactly one function expression (preventing unmatched `}` / `)` from
+/// closing the CJS wrapper early).
+pub(crate) fn verify_cjs_wrapper_containment(wrapped: &str) -> Result<(), String> {
+    let prog = crate::parser::parse_program(wrapped, false).map_err(|e| e.to_string())?;
+    if prog.body.len() == 1
+        && matches!(
+            &prog.body[0],
+            crate::ast::Stmt::Expr(crate::ast::Expr::Function(_))
+        )
+    {
+        Ok(())
+    } else {
+        Err("SyntaxError: Unexpected token '}'".to_owned())
+    }
+}
+
+/// Validates syntax for `shojs -c` / `--check` (including erasable TypeScript
+/// stripping for `.ts`/`.mts`/`.cts`) without compiling or executing code.
+pub fn check_syntax_request(
+    rt: &mut Runtime,
+    is_module: bool,
+    path: &str,
+    source: &str,
+) -> Result<(), String> {
+    let clean = strip_shebang(source);
+    let stripped = match preprocess_ts_source(rt, path, clean) {
+        Ok(s) => s,
+        Err(_) => {
+            let exc = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            return Err(rt.format_display(exc));
+        }
+    };
+    if is_module {
+        crate::parser::parse_module(&stripped)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        let wrapped = format!(
+            "(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})"
+        );
+        verify_cjs_wrapper_containment(&wrapped)
+    }
 }
 
 /// Installs the opt-in Node.js runtime state, native fast `console`, and lazy
@@ -38,7 +87,10 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     rt.host_hooks.on_resolve_module = Some(resolve_node_esm_specifier);
     rt.host_hooks.on_load_module = Some(load_node_esm_or_synthetic);
     rt.host_hooks.import_meta_file_urls = true;
+    rt.host_hooks.on_import_meta_resolve = Some(import_meta_resolve_node);
     rt.host_hooks.on_preprocess_source = Some(strip_shebang);
+    rt.host_hooks.on_transform_module_source = Some(preprocess_ts_source);
+    rt.host_hooks.on_read_esm_source = Some(read_node_esm_source_readonly);
     rt.host_hooks.on_run_script_entry = Some(try_run_cjs_entry);
 
     let global_obj = rt.global_obj;
@@ -219,8 +271,13 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
     }
 
     let clean = strip_shebang(src);
+    let stripped = preprocess_ts_source(&mut rt, &entry_path, clean)?;
     let wrapped =
-        format!("(function(exports, require, module, __filename, __dirname) {{\n{clean}\n}})");
+        format!("(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})");
+    if let Err(msg) = verify_cjs_wrapper_containment(&wrapped) {
+        rt.throw_syntax_error(&msg);
+        return Err(crate::value::JsThrow);
+    }
     let fn_val = eval_script_source(&mut rt, &wrapped, false)?;
     rt.root(fn_val)?;
     rt.call_value(

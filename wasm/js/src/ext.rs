@@ -129,6 +129,16 @@ pub type HostResolveModuleHook = fn(&mut Runtime, Option<&str>, &str) -> String;
 /// Host script-entry interceptor hook: `(rt, source) -> Ok(Some(val)) | Ok(None)`.
 pub type HostRunScriptEntryHook = fn(&mut Runtime, &str) -> JsResult<Option<JsValue>>;
 
+/// Host hook implementing `import.meta.resolve(specifier, parentUrl)`.
+pub type HostImportMetaResolveHook = fn(&mut Runtime, &str, &str) -> JsResult<String>;
+
+/// Host hook transforming raw ES module source before parsing (e.g. TypeScript stripping).
+pub type HostTransformModuleSourceHook = fn(&mut Runtime, &str, &str) -> JsResult<String>;
+
+/// Read-only host hook that returns raw ES module source text without executing
+/// CommonJS or side-effecting loaders (used for pre-evaluation top-level `await` checks).
+pub type HostReadEsmSourceHook = fn(&mut Runtime, &str) -> Option<String>;
+
 /// Runtime-wide external GC, event-loop, and module-loader hooks installed via
 /// [`Runtime::set_host_hooks`].
 ///
@@ -160,9 +170,18 @@ pub struct HostRuntimeHooks {
     /// Exposes `file://` URLs plus `filename`/`dirname` on `import.meta` for
     /// absolute host module paths.
     pub import_meta_file_urls: bool,
+    /// Implements `import.meta.resolve(specifier, parentUrl)` returning a
+    /// resolved URL or `node:` specifier string.
+    pub on_import_meta_resolve: Option<HostImportMetaResolveHook>,
     /// Preprocesses raw script/module source before parsing or registration
     /// (e.g. stripping Unix `#!` shebang lines in Node mode).
     pub on_preprocess_source: Option<fn(&str) -> &str>,
+    /// Optional module source transformer invoked before parsing an ES module
+    /// (e.g. erasable TypeScript type-stripping for `.ts`/`.mts` in Node mode).
+    pub on_transform_module_source: Option<HostTransformModuleSourceHook>,
+    /// Read-only ES module source reader that skips CommonJS execution (used
+    /// for side-effect-free top-level `await` detection in `require(esm)`).
+    pub on_read_esm_source: Option<HostReadEsmSourceHook>,
     /// Optional host script-entry interceptor (e.g. Node CommonJS entry wrapper).
     /// Returning `Ok(Some(val))` reports the entry result; `Ok(None)` falls
     /// through to standard script evaluation.

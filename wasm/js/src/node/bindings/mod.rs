@@ -28,7 +28,7 @@ use fs::{
 };
 use http::{
     b_http_collect_headers, b_http_format_head, b_http_frame_chunk, b_http_parse_chunked,
-    b_http_parse_head, b_http_validate_header,
+    b_http_parse_head, b_http_validate_header, b_ws_decode_frame, b_ws_encode_frame,
 };
 use net::{
     b_dns_resolve, b_io_cancel, b_io_set_ref, b_net_accept_start, b_net_addr, b_net_connect,
@@ -43,8 +43,9 @@ use svc::{
     b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op, b_zlib_open,
 };
 use vm::{
-    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_node_manifest,
-    b_resolve_module, b_set_node_hooks, b_vm_run_in_context, b_vm_run_in_this_context,
+    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_is_file_esm,
+    b_node_manifest, b_require_esm_sync, b_resolve_module, b_set_node_hooks, b_vm_run_in_context,
+    b_vm_run_in_this_context,
 };
 
 use crate::ext::{HostClassOps, HostPropDescriptor, HostPropResult};
@@ -939,6 +940,11 @@ fn b_boot_config(
         None => JsValue::NULL,
     };
     set_prop(rt, r, "entryPath", entry_v);
+    let pat_v = match boot.test_name_pattern {
+        Some(p) => rt.alloc_string(p),
+        None => JsValue::NULL,
+    };
+    set_prop(rt, r, "testNamePattern", pat_v);
     set_prop(
         rt,
         r,
@@ -1526,13 +1532,15 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "ioSetRef", b_io_set_ref, 2);
     register_binding_fn(rt, r, "dnsResolve", b_dns_resolve, 3);
 
-    // HTTP/1.1 native parser & wire framing
+    // HTTP/1.1 native parser & wire framing + RFC 6455 WebSocket frames
     register_binding_fn(rt, r, "httpValidateHeader", b_http_validate_header, 2);
     register_binding_fn(rt, r, "httpCollectHeaders", b_http_collect_headers, 1);
     register_binding_fn(rt, r, "httpParseHead", b_http_parse_head, 3);
     register_binding_fn(rt, r, "httpParseChunked", b_http_parse_chunked, 2);
     register_binding_fn(rt, r, "httpFormatHead", b_http_format_head, 5);
     register_binding_fn(rt, r, "httpFrameChunk", b_http_frame_chunk, 3);
+    register_binding_fn(rt, r, "wsEncodeFrame", b_ws_encode_frame, 4);
+    register_binding_fn(rt, r, "wsDecodeFrame", b_ws_decode_frame, 3);
 
     // Subprocess
     register_binding_fn(rt, r, "procSpawn", b_proc_spawn, 7);
@@ -1572,6 +1580,8 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "resolveModule", b_resolve_module, 3);
     register_binding_fn(rt, r, "builtinModules", b_builtin_modules, 0);
     register_binding_fn(rt, r, "compileCjsWrapper", b_compile_cjs_wrapper, 2);
+    register_binding_fn(rt, r, "isFileEsm", b_is_file_esm, 1);
+    register_binding_fn(rt, r, "requireEsmSync", b_require_esm_sync, 1);
     register_binding_fn(rt, r, "setNodeHook", b_set_node_hooks, 2);
     register_binding_fn(rt, r, "vmRunInThisContext", b_vm_run_in_this_context, 2);
     register_binding_fn(rt, r, "vmRunInContext", b_vm_run_in_context, 3);

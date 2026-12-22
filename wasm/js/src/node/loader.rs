@@ -87,15 +87,80 @@ pub struct ResolveError {
     pub message: String,
 }
 
+fn strip_types_enabled(rt: &Runtime) -> bool {
+    crate::node::node_state(rt).is_none_or(|n| n.boot().strip_types())
+}
+
+/// Throws an Error with a Node-standard `.code` property attached.
+fn throw_coded_error(
+    rt: &mut Runtime,
+    proto: crate::value::GcRef,
+    name: &str,
+    code: &str,
+    msg: &str,
+) -> JsThrow {
+    rt.throw_error(proto, name, msg);
+    let exc = rt.pending_exception;
+    if let Some(exc_ref) = exc.as_object_ref() {
+        let mut rt = rt.shadow_scope();
+        if rt.root(exc).is_ok() {
+            let code_v = rt.alloc_string(code.to_owned());
+            let sym_code = rt.interner.intern("code");
+            rt.define_own_data_property(exc_ref, sym_code, code_v, PropertyAttrs::DATA_DEFAULT);
+        }
+    }
+    JsThrow
+}
+
+/// Preprocesses source text when `path` is a TypeScript file (`.ts`, `.mts`, `.cts`).
+///
+/// Honors `--no-strip-types` by throwing `ERR_UNKNOWN_FILE_EXTENSION` and
+/// forwards non-erasable TypeScript syntax errors as `SyntaxError` with
+/// `code = "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"`.
+pub fn preprocess_ts_source(rt: &mut Runtime, path: &str, src: &str) -> JsResult<String> {
+    if !crate::ts_strip::is_typescript_path(path) {
+        return Ok(src.to_owned());
+    }
+    if !strip_types_enabled(rt) {
+        let proto = rt.intrinsics.type_error_proto;
+        return Err(throw_coded_error(
+            rt,
+            proto,
+            "TypeError",
+            "ERR_UNKNOWN_FILE_EXTENSION",
+            &format!("Unknown file extension for '{path}' (TypeScript stripping disabled)"),
+        ));
+    }
+    match crate::ts_strip::strip_typescript_types(src) {
+        Ok(stripped) => Ok(stripped),
+        Err(err) => {
+            let proto = rt.intrinsics.syntax_error_proto;
+            Err(throw_coded_error(
+                rt,
+                proto,
+                "SyntaxError",
+                err.code,
+                &format!("{} (line {}, col {})", err.message, err.line, err.col),
+            ))
+        }
+    }
+}
+
 fn try_file(rt: &Runtime, base: &str, is_esm: bool) -> Option<String> {
     let norm = normalize_posix_path(base);
     if path_is_file(rt, &norm) {
         return Some(canonicalize_resolved(rt, norm));
     }
-    let exts: &[&str] = if is_esm {
-        &[".mjs", ".js", ".cjs", ".json", ".wasm"]
-    } else {
-        &[".js", ".cjs", ".json", ".wasm", ".mjs"]
+    let ts = strip_types_enabled(rt);
+    let exts: &[&str] = match (is_esm, ts) {
+        (true, true) => &[
+            ".mjs", ".js", ".mts", ".ts", ".cjs", ".cts", ".json", ".wasm",
+        ],
+        (true, false) => &[".mjs", ".js", ".cjs", ".json", ".wasm"],
+        (false, true) => &[
+            ".js", ".cjs", ".ts", ".cts", ".json", ".wasm", ".mjs", ".mts",
+        ],
+        (false, false) => &[".js", ".cjs", ".json", ".wasm", ".mjs"],
     };
     for ext in exts {
         let cand = format!("{norm}{ext}");
@@ -107,10 +172,27 @@ fn try_file(rt: &Runtime, base: &str, is_esm: bool) -> Option<String> {
 }
 
 fn try_directory_index(rt: &mut Runtime, norm_dir: &str, is_esm: bool) -> Option<String> {
-    let indices: &[&str] = if is_esm {
-        &["index.mjs", "index.js", "index.cjs", "index.json"]
-    } else {
-        &["index.js", "index.cjs", "index.json", "index.wasm"]
+    let ts = strip_types_enabled(rt);
+    let indices: &[&str] = match (is_esm, ts) {
+        (true, true) => &[
+            "index.mjs",
+            "index.js",
+            "index.mts",
+            "index.ts",
+            "index.cjs",
+            "index.cts",
+            "index.json",
+        ],
+        (true, false) => &["index.mjs", "index.js", "index.cjs", "index.json"],
+        (false, true) => &[
+            "index.js",
+            "index.cjs",
+            "index.ts",
+            "index.cts",
+            "index.json",
+            "index.wasm",
+        ],
+        (false, false) => &["index.js", "index.cjs", "index.json", "index.wasm"],
     };
     for idx in indices {
         let cand = if norm_dir == "/" {
@@ -766,7 +848,7 @@ pub fn resolve_node_esm_specifier(
         if rt.module_sources.contains_key(&joined) || rt.module_records.contains_key(&joined) {
             return joined;
         }
-        for ext in [".mjs", ".js"] {
+        for ext in [".mjs", ".js", ".mts", ".ts"] {
             let cand = format!("{joined}{ext}");
             if rt.module_sources.contains_key(&cand) || rt.module_records.contains_key(&cand) {
                 return cand;
@@ -834,6 +916,9 @@ pub fn synthesize_evaluated_module_record(
     let url_sym = rt.interner.intern("url");
     let url_val = rt.alloc_string(url_str);
     rt.define_own_data_property(meta_ref, url_sym, url_val, PropertyAttrs::DATA_DEFAULT);
+    if rt.host_hooks.on_import_meta_resolve.is_some() {
+        crate::modules::install_import_meta_resolve(&mut rt, meta_ref, url_val)?;
+    }
 
     rt.module_records.insert(
         spec.to_owned(),
@@ -927,9 +1012,20 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
         return Ok(true);
     }
 
-    // 4. CommonJS interop (`.cjs`, or `.js` without `"type": "module"`)
-    let is_cjs =
-        spec.ends_with(".cjs") || (spec.ends_with(".js") && !nearest_package_is_esm(rt, spec));
+    // 4. CommonJS interop (`.cjs`, `.cts`, or `.js`/`.ts` without `"type": "module"`
+    //    and without top-level ESM syntax)
+    let is_ambig = spec.ends_with(".js") || spec.ends_with(".ts");
+    let ambig_text = if is_ambig && !nearest_package_is_esm(rt, spec) {
+        read_text_file(rt, spec)
+    } else {
+        None
+    };
+    let ambig_is_esm = ambig_text
+        .as_deref()
+        .is_some_and(crate::ts_strip::has_top_level_esm_syntax);
+    let is_cjs = spec.ends_with(".cjs")
+        || spec.ends_with(".cts")
+        || (is_ambig && !nearest_package_is_esm(rt, spec) && !ambig_is_esm);
     if is_cjs {
         crate::node::ensure_node_globals_loaded(rt)?;
         let req_fn = crate::node::node_state(rt)
@@ -947,11 +1043,149 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
     }
 
     // 5. ES Module source from host filesystem
-    let Some(text) = read_text_file(rt, spec) else {
+    let Some(text) = ambig_text.or_else(|| read_text_file(rt, spec)) else {
         rt.throw_syntax_error(&format!("Cannot find module '{spec}'"));
         return Err(JsThrow);
     };
     let clean = strip_shebang(&text).to_owned();
     rt.module_sources.insert(spec.to_owned(), clean);
     Ok(false)
+}
+
+/// Returns `true` if `abs_path` should be loaded as an ES module (explicit
+/// `.mjs`/`.mts`, nearest `package.json` `"type": "module"`, or Node 23+
+/// automatic top-level ESM syntax detection for `.js`/`.ts`).
+pub fn is_file_esm(rt: &Runtime, abs_path: &str) -> bool {
+    if abs_path.ends_with(".mjs") || abs_path.ends_with(".mts") {
+        return true;
+    }
+    if abs_path.ends_with(".cjs")
+        || abs_path.ends_with(".cts")
+        || abs_path.ends_with(".json")
+        || abs_path.ends_with(".wasm")
+    {
+        return false;
+    }
+    if nearest_package_is_esm(rt, abs_path) {
+        return true;
+    }
+    read_text_file(rt, abs_path).is_some_and(|text| {
+        let clean = strip_shebang(&text);
+        crate::ts_strip::has_top_level_esm_syntax(clean)
+            || crate::ts_strip::has_top_level_await(clean)
+    })
+}
+
+/// Read-only ES module source reader used by `check_graph_top_level_await` so
+/// checking for top-level `await` never executes CommonJS modules or mutates
+/// runtime state prematurely.
+pub fn read_node_esm_source_readonly(rt: &mut Runtime, spec: &str) -> Option<String> {
+    if spec.starts_with("node:")
+        || spec.ends_with(".cjs")
+        || spec.ends_with(".cts")
+        || spec.ends_with(".json")
+        || spec.ends_with(".wasm")
+    {
+        return None;
+    }
+    let text = read_text_file(rt, spec)?;
+    let clean = strip_shebang(&text);
+    if spec.ends_with(".mjs") || spec.ends_with(".mts") || nearest_package_is_esm(rt, spec) {
+        return Some(clean.to_owned());
+    }
+    if crate::ts_strip::has_top_level_esm_syntax(clean)
+        || crate::ts_strip::has_top_level_await(clean)
+    {
+        return Some(clean.to_owned());
+    }
+    None
+}
+
+fn split_url_suffix(spec: &str) -> (&str, &str) {
+    match spec.find(['?', '#']) {
+        Some(idx) => (&spec[..idx], &spec[idx..]),
+        None => (spec, ""),
+    }
+}
+
+/// Implements `import.meta.resolve(specifier, parentUrl)` in Node mode.
+///
+/// Matches WHATWG / Node 20+ semantics: relative and `file://` URL specifiers
+/// resolve lexically against `parent_url` (preserving `?query` and `#hash`
+/// suffixes without checking disk existence), while bare package specifiers
+/// and `#imports` resolve via `resolve_module` and throw `ERR_MODULE_NOT_FOUND`
+/// when unresolvable.
+pub fn import_meta_resolve_node(
+    rt: &mut Runtime,
+    specifier: &str,
+    parent_url: &str,
+) -> JsResult<String> {
+    if specifier.starts_with("node:") {
+        return Ok(specifier.to_owned());
+    }
+    if is_builtin_module(specifier) {
+        return Ok(format!("node:{specifier}"));
+    }
+    if specifier.starts_with("http://")
+        || specifier.starts_with("https://")
+        || specifier.starts_with("data:")
+    {
+        return Ok(specifier.to_owned());
+    }
+    let (parent_base, _) = split_url_suffix(parent_url);
+    let parent_path = strip_file_url(parent_base);
+    let parent_dir = if parent_path.starts_with('/') {
+        dirname_posix(&parent_path).to_owned()
+    } else {
+        crate::node::node_state(rt)
+            .map(|n| n.cwd().to_owned())
+            .unwrap_or_else(|| "/".to_owned())
+    };
+    let (spec_path, suffix) = split_url_suffix(specifier);
+    if spec_path.starts_with("file://") {
+        let norm = normalize_posix_path(&strip_file_url(spec_path));
+        return Ok(format!(
+            "{}{suffix}",
+            crate::modules::path_to_file_url_string(&norm)
+        ));
+    }
+    if spec_path == "."
+        || spec_path == ".."
+        || spec_path.starts_with('/')
+        || spec_path.starts_with("./")
+        || spec_path.starts_with("../")
+    {
+        let joined = if spec_path.starts_with('/') {
+            normalize_posix_path(spec_path)
+        } else if parent_dir == "/" {
+            normalize_posix_path(&format!("/{spec_path}"))
+        } else {
+            normalize_posix_path(&format!("{parent_dir}/{spec_path}"))
+        };
+        return Ok(format!(
+            "{}{suffix}",
+            crate::modules::path_to_file_url_string(&joined)
+        ));
+    }
+    match resolve_module(rt, spec_path, &parent_dir, true) {
+        Ok(resolved) => {
+            if resolved.starts_with("node:") {
+                Ok(resolved)
+            } else {
+                Ok(format!(
+                    "{}{suffix}",
+                    crate::modules::path_to_file_url_string(&resolved)
+                ))
+            }
+        }
+        Err(err) => {
+            let code = if err.code == "MODULE_NOT_FOUND" {
+                "ERR_MODULE_NOT_FOUND"
+            } else {
+                err.code
+            };
+            let proto = rt.intrinsics.error_proto;
+            Err(throw_coded_error(rt, proto, "Error", code, &err.message))
+        }
+    }
 }

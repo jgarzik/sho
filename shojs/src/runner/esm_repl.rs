@@ -256,6 +256,9 @@ fn is_allowed_esm_bundle_extension(path: &Path) -> bool {
             ext.eq_ignore_ascii_case("mjs")
                 || ext.eq_ignore_ascii_case("js")
                 || ext.eq_ignore_ascii_case("cjs")
+                || ext.eq_ignore_ascii_case("mts")
+                || ext.eq_ignore_ascii_case("ts")
+                || ext.eq_ignore_ascii_case("cts")
         })
 }
 
@@ -302,6 +305,8 @@ pub(crate) fn collect_relative_esm_graph(
                 raw_target.clone(),
                 PathBuf::from(format!("{}.mjs", raw_target.display())),
                 PathBuf::from(format!("{}.js", raw_target.display())),
+                PathBuf::from(format!("{}.mts", raw_target.display())),
+                PathBuf::from(format!("{}.ts", raw_target.display())),
             ];
             let Some(found) = candidates
                 .into_iter()
@@ -367,6 +372,7 @@ pub(crate) fn run_js_module(
         argv: opts.argv,
         cwd_override: None,
         attach_stdio: true,
+        stdio_override: None,
         in_slots: bundle.len() + 8,
         in_max_msg: max_msg,
         out_slots: bundle.len() + 8,
@@ -377,6 +383,8 @@ pub(crate) fn run_js_module(
         worker_parent_channels: None,
         code_cache: opts.code_cache,
         no_osr: opts.no_osr,
+        no_strip_types: opts.no_strip_types,
+        test_name_pattern: opts.test_name_pattern.map(str::to_owned),
     })?;
 
     match domain.boot(
@@ -466,6 +474,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         argv: build_node_argv("", &[]),
         cwd_override: None,
         attach_stdio: false,
+        stdio_override: None,
         in_slots: 8,
         in_max_msg: 256 * 1024,
         out_slots: 8,
@@ -476,6 +485,8 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         worker_parent_channels: None,
         code_cache: opts.code_cache,
         no_osr: opts.no_osr,
+        no_strip_types: opts.no_strip_types,
+        test_name_pattern: opts.test_name_pattern.map(str::to_owned),
     })?;
 
     match domain.boot(opts.conditions, opts.preloads, None, "repl", false)? {

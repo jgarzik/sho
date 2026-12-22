@@ -428,3 +428,573 @@ main().catch((e) => { console.error(e); process.exit(1); });
     .unwrap();
     assert_ab_file(&exit_script, &[], 5, Some("exiting\n"));
 }
+
+#[test]
+fn ab_dom_exception_blob_file_formdata_and_message_channel() {
+    let tmp = TempDir::new("web_primitives");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import http from 'node:http';
+import { Blob as BufBlob, File as BufFile } from 'node:buffer';
+import { MessageChannel as WtMC, MessagePort as WtMP } from 'node:worker_threads';
+
+async function main() {
+  const domErr = new DOMException('aborted', 'AbortError');
+  const sig = AbortSignal.abort();
+  let atobErrName = null;
+  let atobIsDom = false;
+  try { atob('!!!'); } catch (e) { atobErrName = e.name; atobIsDom = e instanceof DOMException; }
+  let cloneErrName = null;
+  let cloneIsDom = false;
+  try { structuredClone(() => {}); } catch (e) { cloneErrName = e.name; cloneIsDom = e instanceof DOMException; }
+
+  const blob = new Blob(['Hello, ', new Uint8Array([119, 111, 114, 108, 100])], { type: 'Text/Plain' });
+  const sliced = blob.slice(7, 12, 'application/octet-stream');
+  const clonedBlob = structuredClone(blob);
+  const file = new File([blob, '!'], 'greet.txt', { type: 'text/plain', lastModified: 1700000000000 });
+
+  const fd = new FormData();
+  fd.append('k', 'v1');
+  fd.append('k', 'v2');
+  fd.set('single', 'first');
+  fd.append('single', 'dup');
+  fd.set('single', 'replaced');
+  fd.append('upload', file);
+
+  // Roundtrip multipart/form-data over HTTP + fetch
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': req.headers['content-type'] });
+      res.end(Buffer.concat(chunks));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const resp = await fetch(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: fd });
+  const parsedFd = await resp.formData();
+  const uploaded = parsedFd.get('upload');
+  const uploadedText = await uploaded.text();
+  await new Promise((r) => srv.close(r));
+
+  // URL-encoded FormData via Response.formData()
+  const urlResp = new Response(new URLSearchParams({ a: '1', b: 'two words' }));
+  const urlFd = await urlResp.formData();
+
+  // Blob via Response.blob() + Fetch bodyUsed single-consumption enforcement
+  const blobResp = new Response(new Blob(['abc'], { type: 'text/plain' }));
+  const gotBlob = await blobResp.blob();
+  let respDoubleErr = null;
+  try { await blobResp.text(); } catch (e) { respDoubleErr = e.name; }
+  let respCloneUsedErr = null;
+  try { blobResp.clone(); } catch (e) { respCloneUsedErr = e.name; }
+  const reqOnce = new Request('http://example.com', { method: 'POST', body: 'hi' });
+  await reqOnce.text();
+  let reqDoubleErr = null;
+  try { await reqOnce.text(); } catch (e) { reqDoubleErr = e.name; }
+
+  // Global MessageChannel / MessagePort (EventTarget + Node EventEmitter compat)
+  const mc = new MessageChannel();
+  const mcGot = await new Promise((resolve) => {
+    const seen = [];
+    mc.port2.addEventListener('message', (ev) => {
+      seen.push(['ev', ev instanceof MessageEvent, ev.data.n]);
+      if (seen.length === 2) resolve(seen);
+    });
+    mc.port2.on('message', (val) => {
+      seen.push(['on', val.n]);
+      if (seen.length === 2) resolve(seen);
+    });
+    mc.port1.postMessage({ n: 42 });
+  });
+  mc.port1.close();
+  mc.port2.close();
+
+  console.log(JSON.stringify({
+    domErr: [domErr instanceof Error, domErr.name, domErr.message, domErr.code, DOMException.ABORT_ERR],
+    sigAbort: [sig.reason instanceof DOMException, sig.reason.name],
+    atobErr: [atobErrName, atobIsDom],
+    cloneErr: [cloneErrName, cloneIsDom],
+    blobEq: Blob === BufBlob && File === BufFile,
+    blobInfo: [blob.size, blob.type, await blob.text(), await sliced.text(), sliced.type],
+    fileInfo: [file instanceof Blob, file.name, file.size, file.lastModified, await file.text()],
+    clonedBlob: [clonedBlob instanceof Blob, clonedBlob.size, clonedBlob.type, await clonedBlob.text()],
+    fdAllK: parsedFd.getAll('k'),
+    fdSingle: parsedFd.get('single'),
+    uploaded: [uploaded instanceof File, uploaded.name, uploaded.type, uploadedText],
+    urlFd: [urlFd.get('a'), urlFd.get('b')],
+    gotBlob: [gotBlob.type, await gotBlob.text()],
+    bodyUsedErrs: [respDoubleErr, respCloneUsedErr, reqDoubleErr],
+    mcSame: MessageChannel === WtMC && MessagePort === WtMP,
+    mcGot,
+  }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+
+    // `CloseEvent` was exposed globally in Node 23+ and `structuredClone(File)`
+    // preserved `File` metadata starting in Node 24+; verify both directly on
+    // `shojs` so A/B runs stay portable across Node 22 CI runners.
+    let extra_out = run_bin(
+        shojs_bin(),
+        &[
+            "-p",
+            "(() => { const e = new CloseEvent('close', { code: 1000, reason: 'bye', wasClean: true }); const f = structuredClone(new File(['hi'], 'a.txt', { type: 'text/plain', lastModified: 1234 })); return JSON.stringify([e instanceof Event, e.code, e.reason, e.wasClean, f instanceof File, f.name, f.lastModified]); })()",
+        ],
+        None,
+    );
+    assert!(extra_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&extra_out.stdout).trim(),
+        "[true,1000,\"bye\",true,true,\"a.txt\",1234]"
+    );
+}
+
+#[test]
+fn ab_compression_and_decompression_streams() {
+    let tmp = TempDir::new("compression_streams");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import { CompressionStream as WebCS, DecompressionStream as WebDS } from 'node:stream/web';
+
+async function roundtrip(fmt, chunks) {
+  const input = new ReadableStream({
+    start(c) {
+      for (const s of chunks) c.enqueue(new TextEncoder().encode(s));
+      c.close();
+    },
+  });
+  const compressed = input.pipeThrough(new CompressionStream(fmt));
+  const decompressed = compressed.pipeThrough(new DecompressionStream(fmt));
+  const out = [];
+  for await (const chunk of decompressed) out.push(Buffer.from(chunk));
+  return Buffer.concat(out).toString('utf8');
+}
+
+async function main() {
+  const parts = ['hello ', 'streaming '.repeat(64), 'world!'];
+  const expected = parts.join('');
+  const gzip = await roundtrip('gzip', parts);
+  const deflate = await roundtrip('deflate', parts);
+  const deflateRaw = await roundtrip('deflate-raw', parts);
+
+  // Pipe Response.body through CompressionStream -> DecompressionStream -> Response.text()
+  const resp = new Response(expected);
+  const piped = new Response(
+    resp.body.pipeThrough(new CompressionStream('gzip')).pipeThrough(new DecompressionStream('gzip'))
+  );
+  const pipedChunks = [];
+  for await (const c of piped.body) pipedChunks.push(Buffer.from(c));
+
+  let invalidFmt = false;
+  try { new CompressionStream('unknown-codec'); } catch (e) { invalidFmt = e instanceof TypeError; }
+
+  let corruptRejected = false;
+  try {
+    const bad = new ReadableStream({
+      start(c) { c.enqueue(new Uint8Array([0xff, 0x00, 0x13, 0x37])); c.close(); },
+    });
+    for await (const _ of bad.pipeThrough(new DecompressionStream('gzip'))) {}
+  } catch (_) {
+    corruptRejected = true;
+  }
+
+  console.log(JSON.stringify({
+    sameExports: CompressionStream === WebCS && DecompressionStream === WebDS,
+    gzipOk: gzip === expected,
+    deflateOk: deflate === expected,
+    deflateRawOk: deflateRaw === expected,
+    pipedOk: Buffer.concat(pipedChunks).toString('utf8') === expected,
+    invalidFmt,
+    corruptRejected,
+  }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_http_upgrade_and_websocket() {
+    let tmp = TempDir::new("ws_upgrade");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import http from 'node:http';
+import crypto from 'node:crypto';
+
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function encodeServerFrame(opcode, payload, fin = true) {
+  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  const b0 = (fin ? 0x80 : 0) | (opcode & 0x0f);
+  if (buf.length < 126) {
+    return Buffer.concat([Buffer.from([b0, buf.length]), buf]);
+  }
+  const hdr = Buffer.alloc(4);
+  hdr[0] = b0;
+  hdr[1] = 126;
+  hdr.writeUInt16BE(buf.length, 2);
+  return Buffer.concat([hdr, buf]);
+}
+
+function decodeClientFrame(buf) {
+  if (buf.length < 2) return null;
+  const opcode = buf[0] & 0x0f;
+  const masked = (buf[1] & 0x80) !== 0;
+  let len = buf[1] & 0x7f;
+  let off = 2;
+  if (len === 126) {
+    if (buf.length < 4) return null;
+    len = buf.readUInt16BE(2);
+    off = 4;
+  }
+  const need = off + (masked ? 4 : 0) + len;
+  if (buf.length < need) return null;
+  const out = Buffer.alloc(len);
+  if (masked) {
+    const mask = buf.subarray(off, off + 4);
+    off += 4;
+    for (let i = 0; i < len; i++) out[i] = buf[off + i] ^ mask[i & 3];
+  } else {
+    buf.copy(out, 0, off, off + len);
+  }
+  return { opcode, payload: out, consumed: need };
+}
+
+async function main() {
+  let sawPingPong = false;
+  const server = http.createServer();
+  server.on('upgrade', (req, socket, head) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+    const proto = (req.headers['sec-websocket-protocol'] || '').split(',')[0].trim();
+    const hdrs = [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+    ];
+    if (proto) hdrs.push(`Sec-WebSocket-Protocol: ${proto}`);
+    hdrs.push('', '');
+    socket.write(hdrs.join('\r\n'));
+
+    let rx = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+    // Send a ping immediately after upgrade to exercise client auto-pong
+    socket.write(encodeServerFrame(9, 'ping-check', true));
+
+    const handle = () => {
+      while (true) {
+        const f = decodeClientFrame(rx);
+        if (!f) break;
+        rx = rx.subarray(f.consumed);
+        if (f.opcode === 10) {
+          sawPingPong = f.payload.toString('utf8') === 'ping-check';
+        } else if (f.opcode === 1) {
+          // Reply with fragmented 2-frame text message
+          const txt = 'echo:' + f.payload.toString('utf8');
+          const mid = Math.floor(txt.length / 2);
+          socket.write(encodeServerFrame(1, txt.slice(0, mid), false));
+          socket.write(encodeServerFrame(0, txt.slice(mid), true));
+        } else if (f.opcode === 2) {
+          socket.write(encodeServerFrame(2, f.payload, true));
+        } else if (f.opcode === 8) {
+          socket.write(encodeServerFrame(8, f.payload, true));
+          socket.end();
+        }
+      }
+    };
+    socket.on('data', (c) => { rx = Buffer.concat([rx, c]); handle(); });
+    if (rx.length > 0) handle();
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+
+  const result = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/chat`, ['chat.v1', 'fallback']);
+    ws.binaryType = 'arraybuffer';
+    const received = [];
+    ws.addEventListener('open', () => {
+      ws.send('hello-ws');
+      ws.send(new Uint8Array([1, 2, 3, 4]));
+      ws.send(new Blob([new Uint8Array([9, 8, 7])]));
+    });
+    ws.addEventListener('message', (ev) => {
+      if (typeof ev.data === 'string') {
+        received.push(['text', ev.data]);
+      } else {
+        received.push(['bin', Array.from(new Uint8Array(ev.data))]);
+      }
+      if (received.length === 3) {
+        ws.close(1000, 'done');
+      }
+    });
+    ws.addEventListener('close', (ev) => {
+      resolve({
+        protocol: ws.protocol,
+        received,
+        closeCode: ev.code,
+        closeReason: ev.reason,
+        wasClean: ev.wasClean,
+        readyState: ws.readyState,
+      });
+    });
+    ws.addEventListener('error', (e) => reject(new Error('ws error: ' + e.type)));
+  });
+
+  await new Promise((r) => server.close(r));
+  console.log(JSON.stringify({ sawPingPong, result }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_erasable_typescript_execution_and_rejection() {
+    let tmp = TempDir::new("ts_strip");
+    fs::write(
+        tmp.path().join("types.ts"),
+        r#"
+export interface Point { x: number; y: number; }
+export type Labelled<T> = { label: string; value: T };
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("helper.mts"),
+        r#"
+import type { Point, Labelled } from './types.ts';
+
+export function norm(p: Point): number {
+  return p.x * p.x + p.y * p.y;
+}
+
+export const wrap = <T,>(label: string, value: T): Labelled<T> => ({ label, value });
+export default function<T>(x: T): T { return x; }
+type TrailingAlias = Map<string, Array<Record<string, number>>>;
+export const checkTrailing = (m: TrailingAlias): number => m.size;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("cjs_util.cts"),
+        r#"
+interface Config { factor: number; }
+function scale(n: number, cfg: Config): number {
+  return n * cfg.factor;
+}
+module.exports = { scale };
+"#,
+    )
+    .unwrap();
+
+    let entry_mts = tmp.path().join("app.mts");
+    fs::write(
+        &entry_mts,
+        r#"
+import type { Point } from './types.ts';
+import { norm, wrap } from './helper.mts';
+import cjsUtil from './cjs_util.cts';
+
+abstract class Shape {
+  abstract area(): number;
+  tag: string;
+}
+
+class Rect extends Shape {
+  private readonly w: number;
+  private readonly h: number;
+  constructor(w: number, h: number) {
+    super();
+    this.w = w;
+    this.h = h;
+    this.tag = 'rect';
+  }
+  public override area(this: Rect): number {
+    return (this.w * this.h) as number satisfies number;
+  }
+}
+
+const p: Point = { x: 3, y: 4 };
+const r = new Rect(6, 7);
+const m = new Map<string, number>([['k', 5]]);
+const wrapped = wrap<number>('sq', norm(p));
+console.log(JSON.stringify({
+  norm: norm(p),
+  wrapped,
+  scaled: cjsUtil.scale(4, { factor: 3 }),
+  area: r.area(),
+  hasTag: 'tag' in r,
+  mapVal: m.get('k')!,
+}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&entry_mts, &[], 0, None);
+
+    // Non-erasable TypeScript syntax (`enum`, parameter properties, `namespace`) must fail.
+    for (name, src) in [
+        ("bad_enum.ts", "enum E { A = 1 }\nconsole.log(E.A);\n"),
+        (
+            "bad_param.ts",
+            "class C { constructor(public x: number) {} }\nconsole.log(new C(1).x);\n",
+        ),
+        (
+            "bad_ns.ts",
+            "namespace N { export const x = 1; }\nconsole.log(N.x);\n",
+        ),
+    ] {
+        let p = tmp.path().join(name);
+        fs::write(&p, src).unwrap();
+        let out = run_bin(shojs_bin(), &[p.to_str().unwrap()], Some(tmp.path()));
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "expected non-erasable TS {name} to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not supported in") || stderr.contains("SyntaxError"),
+            "expected explicit TS error for {name}, got: {stderr}"
+        );
+    }
+
+    // `--no-strip-types` must reject `.mts` execution.
+    let disabled = run_bin(
+        shojs_bin(),
+        &["--no-strip-types", entry_mts.to_str().unwrap()],
+        Some(tmp.path()),
+    );
+    assert_ne!(disabled.status.code(), Some(0));
+}
+
+#[test]
+fn ab_require_esm_import_meta_resolve_and_esm_syntax_detection() {
+    let tmp = TempDir::new("require_esm");
+    fs::write(
+        tmp.path().join("sync_mod.mjs"),
+        "export const answer = 42;\nexport default 'hello-esm';\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("ts_esm.mts"),
+        "export const doubled = (n: number): number => n * 2;\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("tla.mjs"),
+        "await Promise.resolve();\nexport const asyncVal = 1;\n",
+    )
+    .unwrap();
+    // Side-effecting CJS dependency paired with a TLA sibling must NOT run when require(esm) rejects TLA.
+    fs::write(
+        tmp.path().join("side_tla.cjs"),
+        "globalThis.__TLA_SIDE__ = true; module.exports = { s: 1 };\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("mix_tla.mjs"),
+        "import s from './side_tla.cjs';\nimport { asyncVal } from './tla.mjs';\nexport const z = s.s + asyncVal;\n",
+    )
+    .unwrap();
+    // Live CJS -> ESM -> CJS cycle must throw ERR_REQUIRE_CYCLE_MODULE.
+    fs::write(
+        tmp.path().join("cyc_esm.mjs"),
+        "import b from './cyc_cjs.cjs';\nexport const v = b.v;\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("cyc_cjs.cjs"),
+        "const a = require('./cyc_esm.mjs');\nmodule.exports = { v: a.v };\n",
+    )
+    .unwrap();
+    // Ambiguous `.js` without `"type": "module"` using ESM syntax
+    fs::write(
+        tmp.path().join("ambig.js"),
+        "import { answer } from './sync_mod.mjs';\nexport const plusOne = answer + 1;\n",
+    )
+    .unwrap();
+
+    // 1. CJS `require(esm)` + `ERR_REQUIRE_ASYNC_MODULE` + ambiguous `.js` ESM detection
+    let cjs_entry = tmp.path().join("req_esm.cjs");
+    fs::write(
+        &cjs_entry,
+        r#"
+const syncMod = require('./sync_mod.mjs');
+const tsEsm = require('./ts_esm.mts');
+const ambig = require('./ambig.js');
+let tlaCode = null;
+try {
+  require('./mix_tla.mjs');
+} catch (e) {
+  tlaCode = e.code;
+}
+let cycCode = null;
+try {
+  require('./cyc_esm.mjs');
+} catch (e) {
+  cycCode = e.code;
+}
+console.log(JSON.stringify({
+  answer: syncMod.answer,
+  def: syncMod.default,
+  tag: syncMod[Symbol.toStringTag],
+  doubled: tsEsm.doubled(21),
+  plusOne: ambig.plusOne,
+  tlaCode,
+  tlaSideRan: Boolean(globalThis.__TLA_SIDE__),
+  cycCode,
+}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&cjs_entry, &[], 0, None);
+
+    // 2. Direct execution of ambiguous `.js` file (auto-detected as ESM) + `import.meta.resolve`
+    let ambig_entry = tmp.path().join("auto_esm.js");
+    fs::write(
+        &ambig_entry,
+        r#"
+import { plusOne } from './ambig.js';
+const detachedResolve = import.meta.resolve;
+const resolvedRel = detachedResolve('./sync_mod.mjs');
+const resolvedQueryHash = import.meta.resolve('./sync_mod.mjs?v=1#top');
+const resolvedMissingRel = import.meta.resolve('./does-not-exist-xyz.mjs');
+const resolvedFs = import.meta.resolve('node:fs');
+const resolvedPath = import.meta.resolve('path');
+let missingBareCode = null;
+try {
+  import.meta.resolve('does-not-exist-bare-pkg-xyz');
+} catch (e) {
+  missingBareCode = e.code;
+}
+console.log(JSON.stringify({
+  plusOne,
+  relEnds: resolvedRel.endsWith('/sync_mod.mjs'),
+  relFile: resolvedRel.startsWith('file://'),
+  queryHashEnds: resolvedQueryHash.endsWith('/sync_mod.mjs?v=1#top'),
+  missingRelEnds: resolvedMissingRel.endsWith('/does-not-exist-xyz.mjs'),
+  resolvedFs,
+  resolvedPath,
+  missingBareCode,
+}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&ambig_entry, &[], 0, None);
+}

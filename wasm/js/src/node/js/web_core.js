@@ -4,6 +4,81 @@
   const Buffer = g.Buffer;
 
   // -------------------------------------------------------------------------
+  // DOMException
+  // -------------------------------------------------------------------------
+  const DOM_EXCEPTION_CODES = {
+    IndexSizeError: 1,
+    DOMStringSizeError: 2,
+    HierarchyRequestError: 3,
+    WrongDocumentError: 4,
+    InvalidCharacterError: 5,
+    NoDataAllowedError: 6,
+    NoModificationAllowedError: 7,
+    NotFoundError: 8,
+    NotSupportedError: 9,
+    InUseAttributeError: 10,
+    InvalidStateError: 11,
+    SyntaxError: 12,
+    InvalidModificationError: 13,
+    NamespaceError: 14,
+    InvalidAccessError: 15,
+    ValidationError: 16,
+    TypeMismatchError: 17,
+    SecurityError: 18,
+    NetworkError: 19,
+    AbortError: 20,
+    URLMismatchError: 21,
+    QuotaExceededError: 22,
+    TimeoutError: 23,
+    InvalidNodeTypeError: 24,
+    DataCloneError: 25,
+  };
+  const DOM_EXCEPTION_CONSTANTS = {
+    INDEX_SIZE_ERR: 1,
+    DOMSTRING_SIZE_ERR: 2,
+    HIERARCHY_REQUEST_ERR: 3,
+    WRONG_DOCUMENT_ERR: 4,
+    INVALID_CHARACTER_ERR: 5,
+    NO_DATA_ALLOWED_ERR: 6,
+    NO_MODIFICATION_ALLOWED_ERR: 7,
+    NOT_FOUND_ERR: 8,
+    NOT_SUPPORTED_ERR: 9,
+    INUSE_ATTRIBUTE_ERR: 10,
+    INVALID_STATE_ERR: 11,
+    SYNTAX_ERR: 12,
+    INVALID_MODIFICATION_ERR: 13,
+    NAMESPACE_ERR: 14,
+    INVALID_ACCESS_ERR: 15,
+    VALIDATION_ERR: 16,
+    TYPE_MISMATCH_ERR: 17,
+    SECURITY_ERR: 18,
+    NETWORK_ERR: 19,
+    ABORT_ERR: 20,
+    URL_MISMATCH_ERR: 21,
+    QUOTA_EXCEEDED_ERR: 22,
+    TIMEOUT_ERR: 23,
+    INVALID_NODE_TYPE_ERR: 24,
+    DATA_CLONE_ERR: 25,
+  };
+
+  class DOMException extends Error {
+    constructor(message = '', name = 'Error') {
+      const msg = message === undefined ? '' : String(message);
+      const errName = name === undefined ? 'Error' : String(name);
+      super(msg);
+      this.name = errName;
+      this.code = Object.prototype.hasOwnProperty.call(DOM_EXCEPTION_CODES, errName)
+        ? DOM_EXCEPTION_CODES[errName]
+        : 0;
+    }
+  }
+  for (const [k, v] of Object.entries(DOM_EXCEPTION_CONSTANTS)) {
+    DOMException[k] = v;
+    DOMException.prototype[k] = v;
+  }
+  internal.installLazyGlobal('DOMException', DOMException);
+
+  // -------------------------------------------------------------------------
   // atob / btoa / TextEncoder / TextDecoder
   // -------------------------------------------------------------------------
   function btoa(str) {
@@ -11,7 +86,12 @@
     const bytes = new Uint8Array(s.length);
     for (let i = 0; i < s.length; i++) {
       const c = s.charCodeAt(i);
-      if (c > 0xff) throw new Error('InvalidCharacterError: The string to be encoded contains characters outside of the Latin1 range.');
+      if (c > 0xff) {
+        throw new DOMException(
+          'The string to be encoded contains characters outside of the Latin1 range.',
+          'InvalidCharacterError'
+        );
+      }
       bytes[i] = c;
     }
     return b.decodeBytes(bytes, 0, bytes.length, 'base64');
@@ -19,7 +99,7 @@
   function atob(str) {
     const cleaned = String(str).replace(/[\t\n\f\r ]+/g, '');
     if (cleaned.length % 4 === 1 || /[^A-Za-z0-9+/=]/.test(cleaned)) {
-      throw new Error('InvalidCharacterError: Invalid base64 string');
+      throw new DOMException('Invalid base64 string', 'InvalidCharacterError');
     }
     const bytes = b.encodeString(cleaned, 'base64');
     return b.decodeBytes(bytes, 0, bytes.length, 'latin1');
@@ -494,6 +574,190 @@
   internal.installLazyGlobal('URLSearchParams', URLSearchParams);
 
   // -------------------------------------------------------------------------
+  // Blob / File / FormData
+  // -------------------------------------------------------------------------
+  function normalizeMimeType(raw) {
+    if (raw === undefined || raw === null) return '';
+    const s = String(raw);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c < 0x20 || c > 0x7e) return '';
+    }
+    return s.toLowerCase();
+  }
+
+  function flattenBlobParts(parts) {
+    if (parts === undefined) return new Uint8Array(0);
+    const chunks = [];
+    let total = 0;
+    for (const part of parts) {
+      let bytes;
+      if (part instanceof Blob) {
+        bytes = part._bytes;
+      } else if (part instanceof ArrayBuffer) {
+        bytes = new Uint8Array(part);
+      } else if (ArrayBuffer.isView(part)) {
+        bytes = new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
+      } else {
+        bytes = b.encodeString(String(part), 'utf8');
+      }
+      if (bytes.byteLength > 0) {
+        chunks.push(bytes);
+        total += bytes.byteLength;
+      }
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.byteLength;
+    }
+    return out;
+  }
+
+  class Blob {
+    constructor(sources = [], options = {}) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeError('Failed to construct Blob: options must be an object');
+      }
+      const endings = options && options.endings !== undefined ? String(options.endings) : 'transparent';
+      if (endings !== 'transparent' && endings !== 'native') {
+        throw new TypeError(`Invalid endings value: ${endings}`);
+      }
+      this._bytes = flattenBlobParts(sources);
+      this._type = normalizeMimeType(options && options.type);
+    }
+    get size() { return this._bytes.byteLength; }
+    get type() { return this._type; }
+    async arrayBuffer() {
+      return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength);
+    }
+    async bytes() {
+      return new Uint8Array(this._bytes);
+    }
+    async text() {
+      return b.decodeBytes(this._bytes, 0, this._bytes.byteLength, 'utf8');
+    }
+    stream() {
+      const data = new Uint8Array(this._bytes);
+      return new g.ReadableStream({
+        start(controller) {
+          if (data.byteLength > 0) controller.enqueue(data);
+          controller.close();
+        },
+      });
+    }
+    slice(start = 0, end = this.size, contentType = '') {
+      const size = this.size;
+      let s = Number(start);
+      if (Number.isNaN(s)) s = 0;
+      else if (s < 0) s = Math.max(size + s, 0);
+      else s = Math.min(s, size);
+      let e = end === undefined ? size : Number(end);
+      if (Number.isNaN(e)) e = 0;
+      else if (e < 0) e = Math.max(size + e, 0);
+      else e = Math.min(e, size);
+      const sub = e > s ? this._bytes.subarray(s, e) : new Uint8Array(0);
+      return new Blob([sub], { type: contentType });
+    }
+    get [Symbol.toStringTag]() { return 'Blob'; }
+  }
+
+  class File extends Blob {
+    constructor(fileBits, fileName, options = {}) {
+      if (arguments.length < 2) {
+        throw new TypeError('Failed to construct File: 2 arguments required');
+      }
+      super(fileBits, options);
+      this._name = String(fileName);
+      this._lastModified = options && options.lastModified !== undefined
+        ? Math.trunc(Number(options.lastModified))
+        : Date.now();
+    }
+    get name() { return this._name; }
+    get lastModified() { return this._lastModified; }
+    get [Symbol.toStringTag]() { return 'File'; }
+  }
+
+  function normalizeFormEntryValue(value, filename) {
+    if (value instanceof File) {
+      if (filename !== undefined) {
+        return new File([value], String(filename), {
+          type: value.type,
+          lastModified: value.lastModified,
+        });
+      }
+      return value;
+    }
+    if (value instanceof Blob) {
+      return new File([value], filename !== undefined ? String(filename) : 'blob', {
+        type: value.type,
+      });
+    }
+    if (filename !== undefined) {
+      throw new TypeError('FormData: filename can only be specified for Blob values');
+    }
+    return String(value);
+  }
+
+  class FormData {
+    constructor() {
+      this._entries = [];
+    }
+    append(name, value, filename) {
+      this._entries.push([String(name), normalizeFormEntryValue(value, filename)]);
+    }
+    set(name, value, filename) {
+      const k = String(name);
+      const val = normalizeFormEntryValue(value, filename);
+      let replaced = false;
+      const next = [];
+      for (const entry of this._entries) {
+        if (entry[0] === k) {
+          if (!replaced) {
+            next.push([k, val]);
+            replaced = true;
+          }
+        } else {
+          next.push(entry);
+        }
+      }
+      if (!replaced) next.push([k, val]);
+      this._entries = next;
+    }
+    delete(name) {
+      const k = String(name);
+      this._entries = this._entries.filter((e) => e[0] !== k);
+    }
+    get(name) {
+      const k = String(name);
+      for (const e of this._entries) if (e[0] === k) return e[1];
+      return null;
+    }
+    getAll(name) {
+      const k = String(name);
+      const out = [];
+      for (const e of this._entries) if (e[0] === k) out.push(e[1]);
+      return out;
+    }
+    has(name) {
+      const k = String(name);
+      return this._entries.some((e) => e[0] === k);
+    }
+    *entries() { for (const [k, v] of this._entries) yield [k, v]; }
+    *keys() { for (const [k] of this._entries) yield k; }
+    *values() { for (const [, v] of this._entries) yield v; }
+    [Symbol.iterator]() { return this.entries(); }
+    forEach(cb, thisArg) {
+      for (const [k, v] of this._entries) cb.call(thisArg, v, k, this);
+    }
+    get [Symbol.toStringTag]() { return 'FormData'; }
+  }
+  internal.installLazyGlobal('Blob', Blob);
+  internal.installLazyGlobal('File', File);
+  internal.installLazyGlobal('FormData', FormData);
+
+  // -------------------------------------------------------------------------
   // structuredClone
   // -------------------------------------------------------------------------
   function structuredClone(value) {
@@ -501,13 +765,24 @@
     function clone(v) {
       if (v === null || typeof v !== 'object') {
         if (typeof v === 'function' || typeof v === 'symbol') {
-          throw new Error('DataCloneError: Value could not be cloned');
+          throw new DOMException('Value could not be cloned', 'DataCloneError');
         }
         return v;
       }
       if (seen.has(v)) return seen.get(v);
       if (v instanceof Date) return new Date(v.getTime());
       if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+      if (v instanceof File) {
+        return new File([v._bytes], v.name, { type: v.type, lastModified: v.lastModified });
+      }
+      if (v instanceof Blob) {
+        return new Blob([v._bytes], { type: v.type });
+      }
+      if (v instanceof DOMException) {
+        const e = new DOMException(v.message, v.name);
+        if (v.stack) e.stack = v.stack;
+        return e;
+      }
       if (v instanceof ArrayBuffer) return v.slice(0);
       if (Buffer.isBuffer(v)) return Buffer.from(v);
       if (ArrayBuffer.isView(v)) {
@@ -546,7 +821,7 @@
   };
 
   // -------------------------------------------------------------------------
-  // Event / CustomEvent / EventTarget / AbortController / AbortSignal
+  // Event / CustomEvent / MessageEvent / CloseEvent / EventTarget / Abort*
   // -------------------------------------------------------------------------
   class Event {
     constructor(type, init = {}) {
@@ -568,6 +843,24 @@
     constructor(type, init = {}) {
       super(type, init);
       this.detail = init && 'detail' in init ? init.detail : null;
+    }
+  }
+  class MessageEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.data = init && 'data' in init ? init.data : null;
+      this.origin = init && init.origin !== undefined ? String(init.origin) : '';
+      this.lastEventId = init && init.lastEventId !== undefined ? String(init.lastEventId) : '';
+      this.source = init && 'source' in init ? init.source : null;
+      this.ports = init && Array.isArray(init.ports) ? init.ports.slice() : [];
+    }
+  }
+  class CloseEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.wasClean = Boolean(init && init.wasClean);
+      this.code = init && init.code !== undefined ? Number(init.code) : 0;
+      this.reason = init && init.reason !== undefined ? String(init.reason) : '';
     }
   }
   class EventTarget {
@@ -620,9 +913,7 @@
       if (reason !== undefined) {
         this.reason = reason;
       } else {
-        const err = new Error('This operation was aborted');
-        err.name = 'AbortError';
-        this.reason = err;
+        this.reason = new DOMException('This operation was aborted', 'AbortError');
       }
       const ev = new Event('abort');
       if (typeof this.onabort === 'function') this.onabort.call(this, ev);
@@ -639,9 +930,7 @@
     static timeout(ms) {
       const s = new AbortSignal();
       const t = g.setTimeout(() => {
-        const err = new Error('The operation was aborted due to timeout');
-        err.name = 'TimeoutError';
-        s._triggerAbort(err);
+        s._triggerAbort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
       }, ms);
       t.unref();
       return s;
@@ -660,12 +949,135 @@
     constructor() { this.signal = new AbortSignal(); }
     abort(reason) { this.signal._triggerAbort(reason); }
   }
+
+  // -------------------------------------------------------------------------
+  // MessagePort / MessageChannel (WHATWG EventTarget + Node EventEmitter compat)
+  // -------------------------------------------------------------------------
+  class MessagePort extends EventTarget {
+    constructor() {
+      super();
+      this._peer = null;
+      this._started = false;
+      this._closed = false;
+      this._queue = [];
+      this._onmessage = null;
+      this._onmessageerror = null;
+      this._nodeListeners = new Map();
+    }
+    get onmessage() { return this._onmessage; }
+    set onmessage(fn) {
+      this._onmessage = typeof fn === 'function' ? fn : null;
+      if (this._onmessage) this.start();
+    }
+    get onmessageerror() { return this._onmessageerror; }
+    set onmessageerror(fn) {
+      this._onmessageerror = typeof fn === 'function' ? fn : null;
+    }
+    _deliver(data) {
+      if (this._closed) return;
+      const ev = new MessageEvent('message', { data });
+      if (typeof this._onmessage === 'function') this._onmessage.call(this, ev);
+      this.dispatchEvent(ev);
+      const nodeList = this._nodeListeners.get('message');
+      if (nodeList && nodeList.length > 0) {
+        for (const entry of nodeList.slice()) {
+          if (entry.once) this.off('message', entry.fn);
+          entry.fn.call(this, data);
+        }
+      }
+    }
+    _enqueue(data) {
+      if (this._closed) return;
+      if (!this._started) {
+        this._queue.push(data);
+        return;
+      }
+      g.process.nextTick(() => this._deliver(data));
+    }
+    start() {
+      if (this._started || this._closed) return;
+      this._started = true;
+      const pending = this._queue;
+      this._queue = [];
+      for (const data of pending) {
+        g.process.nextTick(() => this._deliver(data));
+      }
+    }
+    postMessage(val) {
+      if (this._closed || !this._peer || this._peer._closed) return;
+      const cloned = structuredClone(val);
+      this._peer._enqueue(cloned);
+    }
+    close() {
+      if (this._closed) return;
+      this._closed = true;
+      this._queue.length = 0;
+      const peer = this._peer;
+      this._peer = null;
+      if (peer && peer._peer === this) peer._peer = null;
+      const ev = new Event('close');
+      this.dispatchEvent(ev);
+      const nodeList = this._nodeListeners.get('close');
+      if (nodeList && nodeList.length > 0) {
+        for (const entry of nodeList.slice()) {
+          if (entry.once) this.off('close', entry.fn);
+          entry.fn.call(this);
+        }
+      }
+    }
+    on(type, fn) {
+      if (typeof fn !== 'function') return this;
+      let list = this._nodeListeners.get(type);
+      if (!list) { list = []; this._nodeListeners.set(type, list); }
+      list.push({ fn, once: false });
+      if (type === 'message') this.start();
+      return this;
+    }
+    addListener(type, fn) { return this.on(type, fn); }
+    once(type, fn) {
+      if (typeof fn !== 'function') return this;
+      let list = this._nodeListeners.get(type);
+      if (!list) { list = []; this._nodeListeners.set(type, list); }
+      list.push({ fn, once: true });
+      if (type === 'message') this.start();
+      return this;
+    }
+    off(type, fn) {
+      const list = this._nodeListeners.get(type);
+      if (!list) return this;
+      const idx = list.findIndex((e) => e.fn === fn);
+      if (idx !== -1) list.splice(idx, 1);
+      return this;
+    }
+    removeListener(type, fn) { return this.off(type, fn); }
+    removeAllListeners(type) {
+      if (type === undefined) this._nodeListeners.clear();
+      else this._nodeListeners.delete(type);
+      return this;
+    }
+    ref() {}
+    unref() {}
+  }
+
+  class MessageChannel {
+    constructor() {
+      this.port1 = new MessagePort();
+      this.port2 = new MessagePort();
+      this.port1._peer = this.port2;
+      this.port2._peer = this.port1;
+    }
+  }
+
   internal.installLazyGlobal('structuredClone', structuredClone);
   internal.installLazyGlobal('Event', Event);
   internal.installLazyGlobal('CustomEvent', CustomEvent);
+  internal.installLazyGlobal('MessageEvent', MessageEvent);
+  internal.installLazyGlobal('CloseEvent', CloseEvent);
   internal.installLazyGlobal('EventTarget', EventTarget);
   internal.installLazyGlobal('AbortSignal', AbortSignal);
   internal.installLazyGlobal('AbortController', AbortController);
+  internal.installLazyGlobal('MessagePort', MessagePort);
+  internal.installLazyGlobal('MessageChannel', MessageChannel);
 
   // -------------------------------------------------------------------------
   // performance global

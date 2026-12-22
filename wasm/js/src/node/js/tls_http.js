@@ -620,6 +620,22 @@
           }
           bufOff = parsedHead.headEnd;
           const req = new IncomingMessage(socket, parsedHead, false);
+          if (req.headers.upgrade !== undefined) {
+            req.upgrade = true;
+            const head = bufOff < buffer.length
+              ? Buffer.from(buffer.subarray(bufOff))
+              : Buffer.alloc(0);
+            buffer = EMPTY_BUF;
+            bufOff = 0;
+            socket.removeListener('data', onSocketData);
+            if (server._conns) server._conns.delete(socket);
+            if (server.listenerCount('upgrade') > 0) {
+              server.emit('upgrade', req, socket, head);
+            } else {
+              socket.destroy();
+            }
+            return;
+          }
           const keepAlive = !socket._closeAfterRes && parsedHead.keepAlive;
           socket._httpActiveCount++;
           const res = new ServerResponse(socket, keepAlive);
@@ -680,7 +696,7 @@
       resetOrCompact();
     };
 
-    socket.on('data', (chunk) => {
+    const onSocketData = (chunk) => {
       if (bufOff >= buffer.length) {
         buffer = chunk;
         bufOff = 0;
@@ -690,7 +706,8 @@
         bufOff = 0;
       }
       processBuf();
-    });
+    };
+    socket.on('data', onSocketData);
     socket.on('error', () => {});
   }
 
@@ -737,24 +754,46 @@
     sock._httpDispatched = true;
     sock._httpActive = null;
     sock._httpPoolKey = null;
-    sock.on('data', (chunk) => {
+    const onData = (chunk) => {
       const h = sock._httpActive;
       if (h) h.onData(chunk);
       else { evictPooledSocket(sock); sock.destroy(); }
-    });
-    sock.on('end', () => {
+    };
+    const onEnd = () => {
       const h = sock._httpActive;
       if (h) h.onEnd();
       else { evictPooledSocket(sock); sock.destroy(); }
-    });
-    sock.on('error', (err) => {
+    };
+    const onError = (err) => {
       const h = sock._httpActive;
       if (h) h.onError(err);
       else { evictPooledSocket(sock); sock.destroy(); }
-    });
-    sock.on('close', () => {
+    };
+    const onClose = () => {
       evictPooledSocket(sock);
-    });
+    };
+    sock._httpOnData = onData;
+    sock._httpOnEnd = onEnd;
+    sock._httpOnError = onError;
+    sock._httpOnClose = onClose;
+    sock.on('data', onData);
+    sock.on('end', onEnd);
+    sock.on('error', onError);
+    sock.on('close', onClose);
+  }
+  function detachHttpClientDispatcher(sock) {
+    if (!sock || !sock._httpDispatched) return;
+    sock._httpDispatched = false;
+    sock._httpActive = null;
+    evictPooledSocket(sock);
+    if (sock._httpOnData) sock.removeListener('data', sock._httpOnData);
+    if (sock._httpOnEnd) sock.removeListener('end', sock._httpOnEnd);
+    if (sock._httpOnError) sock.removeListener('error', sock._httpOnError);
+    if (sock._httpOnClose) sock.removeListener('close', sock._httpOnClose);
+    sock._httpOnData = null;
+    sock._httpOnEnd = null;
+    sock._httpOnError = null;
+    sock._httpOnClose = null;
   }
   let nextAgentId = 1;
   function isPoolableSocket(sock) {
@@ -1077,7 +1116,26 @@
           if (!parsed) return;
           this._exBufOff = parsed.headEnd;
           const code = parsed.statusCode;
-          if (code >= 100 && code < 200 && code !== 101) {
+          if (code === 101) {
+            const res = new IncomingMessage(this.socket, parsed, true);
+            res.upgrade = true;
+            const head = this._exBufOff < this._exBuf.length
+              ? Buffer.from(this._exBuf.subarray(this._exBufOff))
+              : Buffer.alloc(0);
+            this._exBuf = EMPTY_BUF;
+            this._exBufOff = 0;
+            this._exRes = res;
+            this._exSettled = true;
+            const sock = this.socket;
+            detachHttpClientDispatcher(sock);
+            if (this.listenerCount('upgrade') > 0) {
+              this.emit('upgrade', res, sock, head);
+            } else {
+              sock.destroy();
+            }
+            return;
+          }
+          if (code >= 100 && code < 200) {
             continue;
           }
           const res = new IncomingMessage(this.socket, parsed, true);
@@ -1209,7 +1267,19 @@
         : this.host;
       const agentOpts = (this._agent && typeof this._agent === 'object' && this._agent.options) || null;
       const agentId = (this._agent && typeof this._agent === 'object' && this._agent._id) ? this._agent._id : 0;
+      let hasUpgrade = false;
+      if (this._hdrs !== null) {
+        hasUpgrade = this._hdrs.upgrade !== undefined;
+      } else if (this._fastPairs !== null) {
+        for (let i = 0; i < this._fastPairs.length; i += 2) {
+          if (String(this._fastPairs[i]).toLowerCase() === 'upgrade') {
+            hasUpgrade = true;
+            break;
+          }
+        }
+      }
       const canPool = !connClose
+        && !hasUpgrade
         && this._agent !== false
         && !(agentOpts && agentOpts.keepAlive === false)
         && !this._lookup
