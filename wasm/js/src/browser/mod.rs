@@ -5,23 +5,33 @@
 //! of `"dom"`/`"html"`/`"css"` WASM imports while enabling O(1) direct WASM
 //! linking inside `websho` and in-process native testing.
 
+pub mod bindings;
 pub mod bridge;
 pub mod state;
 
+use crate::browser::bindings::{browser_checkpoint_hook, create_browser_binding_object};
 use crate::browser::state::{BrowserBootConfig, BrowserState, browser_state_mut};
+use crate::compiler::eval_script_source;
 use crate::gc::PropertyAttrs;
 use crate::runtime::Runtime;
 use crate::value::{JsResult, JsValue};
+
+/// Embedded Browser Web Platform bootstrap script (`DOM`, `Events`, `CSS`,
+/// `MutationObserver`, `DOMParser`, `URL`, `fetch`, `Storage`, `Location`,
+/// `History`, `Navigator`, `console`, and live `<script>` / `document.write()`).
+pub const BROWSER_PLATFORM_JS: &str = include_str!("browser.js");
 
 /// Parses a framed `BrowserHost` boot payload and installs the browser host on `rt`.
 pub fn boot_browser_host(rt: &mut Runtime, payload: &[u8]) -> JsResult<()> {
     install_browser_host(rt, BrowserBootConfig::parse_framed(payload))
 }
 
-/// Installs [`BrowserState`] and core browser globals on `rt`.
+/// Installs [`BrowserState`], native DOM/HTML/CSS bindings, microtask
+/// checkpoint hook, and Browser Web Platform globals on `rt`.
 pub fn install_browser_host(rt: &mut Runtime, boot: BrowserBootConfig) -> JsResult<()> {
     let state = BrowserState::from_boot(boot);
     rt.set_host_state(Box::new(state));
+    rt.host_hooks.on_checkpoint = Some(browser_checkpoint_hook);
 
     let global_obj = rt.global_obj;
     let global_val = JsValue::from_object(global_obj);
@@ -30,21 +40,45 @@ pub fn install_browser_host(rt: &mut Runtime, boot: BrowserBootConfig) -> JsResu
         rt.define_own_data_property(global_obj, sym, global_val, PropertyAttrs::DATA_DEFAULT);
     }
 
+    let binding = create_browser_binding_object(rt)?;
     if let Some(st) = browser_state_mut(rt) {
         st.set_root("window", global_val);
+        st.set_root("binding", binding);
     }
+
+    let mut rt = rt.shadow_scope();
+    rt.root(binding)?;
+    let init_fn = eval_script_source(&mut rt, BROWSER_PLATFORM_JS, false)?;
+    rt.root(init_fn)?;
+    rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::browser::BROWSER_PLATFORM_JS;
+    use crate::browser::bindings::{create_browser_binding_object, test_dom_create_and_wrap};
     use crate::browser::bridge::{
         DocEngine, GetKey, Namespace, NodeKind, ReadKey, css_origin, html_feed_flags,
         html_feed_status, html_parser_flags,
     };
-    use crate::browser::install_browser_host;
-    use crate::browser::state::{BrowserBootConfig, browser_state, browser_state_mut};
+    use crate::browser::state::{
+        BrowserBootConfig, BrowserState, browser_state, browser_state_mut,
+    };
+    use crate::compiler::compile_program_to_wasm;
+    use crate::parser::parse_program;
     use crate::runtime::Runtime;
+
+    #[test]
+    fn browser_platform_js_parses_and_compiles_to_valid_wasm() {
+        let mut rt = Runtime::new();
+        let prog = parse_program(BROWSER_PLATFORM_JS, false)
+            .unwrap_or_else(|e| panic!("browser.js parse failed: {e}"));
+        let compiled = compile_program_to_wasm(&mut rt, 0, &prog)
+            .unwrap_or_else(|e| panic!("browser.js compile failed: {e}"));
+        assert!(compiled.wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+        assert!(compiled.wasm.len() > 256);
+    }
 
     #[test]
     fn doc_engine_dom_html_script_pause_and_css_round_trip() {
@@ -65,7 +99,6 @@ mod tests {
             Ok("script")
         );
 
-        // Re-entrant document.write inserts markup ahead of pending input.
         let status2 = eng
             .html_feed(
                 doc,
@@ -80,7 +113,6 @@ mod tests {
         assert!(serialized.contains("<p id=\"gen\" class=\"hi\">hello</p>"));
         assert!(serialized.contains("<div id=\"after\">ok</div>"));
 
-        // Walk to <p id="gen"> and verify CSS selector matching + computed style.
         let html_el = eng.get(doc, GetKey::LastChild).expect("html el");
         let body_el = eng.get(html_el, GetKey::LastChild).expect("body el");
         let mut cur = eng.get(body_el, GetKey::FirstChild).expect("body first");
@@ -109,7 +141,6 @@ mod tests {
         let color = eng.css_get(master, gen_p, "color").expect("css_get");
         assert_eq!(color, "rgb(255, 0, 0)");
 
-        // Mutation observer records + event path work over DocEngine.
         eng.watch(body_el, true).expect("watch");
         let span = eng
             .create(NodeKind::Element, Namespace::Html, "span")
@@ -126,14 +157,21 @@ mod tests {
     }
 
     #[test]
-    fn browser_state_preserves_dom_wrappers_across_gc() {
+    fn browser_state_and_bindings_survive_gc_stress() {
         let mut rt = Runtime::new();
         let cfg = BrowserBootConfig {
             url: "https://example.test/app".to_owned(),
             origin: "https://example.test".to_owned(),
             ..BrowserBootConfig::default()
         };
-        install_browser_host(&mut rt, cfg).expect("install browser host");
+        rt.set_host_state(Box::new(BrowserState::from_boot(cfg)));
+        let binding = create_browser_binding_object(&mut rt).expect("binding object");
+        browser_state_mut(&mut rt)
+            .expect("browser state")
+            .set_root("binding", binding);
+
+        let node_id = test_dom_create_and_wrap(&mut rt, "section").expect("domCreate");
+        assert!(node_id > 0);
 
         let obj_val = rt.alloc_ordinary_object();
         let saved_sp = rt.shadow.sp();
@@ -147,20 +185,18 @@ mod tests {
             val_str,
             crate::gc::PropertyAttrs::DATA_DEFAULT,
         );
-
         browser_state_mut(&mut rt)
             .expect("browser state")
-            .set_wrapper(42, obj_val);
+            .set_wrapper(node_id, obj_val);
         rt.shadow.pop_to(saved_sp);
 
-        // Trigger explicit GC cycles; wrapper must stay live via HostState::trace_roots.
         rt.gc_collect();
         rt.gc_collect();
 
         let wrapped = browser_state(&rt)
             .expect("browser state")
-            .wrapper(42)
-            .expect("wrapper 42");
+            .wrapper(node_id)
+            .expect("wrapper preserved");
         assert_eq!(wrapped.0, obj_val.0);
         let read_back = rt.get_property_sym(wrapped, sym).expect("get tag");
         assert_eq!(rt.format_display(read_back), "preserved");
