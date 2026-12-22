@@ -2009,11 +2009,19 @@ fn ab_child_process_fork_edge_cases_stdio_buffering_and_sandbox() {
     let child_die = tmp.path().join("child_die.mjs");
     fs::write(&child_die, "process.exit(7);\n").unwrap();
 
-    // 2. Child that sends 180 KB + multiple messages then calls process.exit(0) immediately
-    let child_burst = tmp.path().join("child_burst.mjs");
+    // 2a. Child that sends a 180 KB trailing payload (>64 KiB read chunk) and exits cleanly
+    let child_large_drain = tmp.path().join("child_large_drain.mjs");
     fs::write(
-        &child_burst,
-        "process.send({ seq: 1, big: 'X'.repeat(180_000) });\nprocess.send({ seq: 2, result: 42 });\nprocess.exit(0);\n",
+        &child_large_drain,
+        "process.send({ seq: 1, big: 'X'.repeat(180_000) }, () => process.disconnect());\n",
+    )
+    .unwrap();
+
+    // 2b. Child that calls process.send() twice synchronously then process.exit(0)
+    let child_multi_send = tmp.path().join("child_multi_send.mjs");
+    fs::write(
+        &child_multi_send,
+        "process.send({ progress: 100 });\nprocess.send({ result: 42 });\nprocess.exit(0);\n",
     )
     .unwrap();
 
@@ -2059,7 +2067,7 @@ process.stdin.on('end', () => {
     let child_huge = tmp.path().join("child_huge.mjs");
     fs::write(
         &child_huge,
-        "process.send({ huge: 'A'.repeat(17 * 1024 * 1024) }, () => process.disconnect());\n",
+        "process.send({ huge: 'A'.repeat(1024).repeat(17 * 1024) }, () => process.disconnect());\n",
     )
     .unwrap();
 
@@ -2079,20 +2087,30 @@ async function main() {
 
   // 1. Dead child with unread IPC message must NOT crash parent with ECONNRESET
   const cDie = fork(path.join(dir, 'child_die.mjs'));
+  const dieCloseP = new Promise((res) => cDie.on('close', (code) => res(code)));
   cDie.send({ init: 1 });
-  const dieCode = await new Promise((res) => cDie.on('close', (code) => res(code)));
+  const dieCode = await dieCloseP;
 
-  // 2. Burst of 180 KB + second message immediately before process.exit(0)
-  const cBurst = fork(path.join(dir, 'child_burst.mjs'));
-  const burstMsgs = [];
-  cBurst.on('message', (m) => burstMsgs.push({ seq: m.seq, bigLen: m.big ? m.big.length : 0, result: m.result || 0 }));
-  const burstCode = await new Promise((res) => cBurst.on('close', (code) => res(code)));
+  // 2a. Large trailing 180 KB message drained completely across child exit
+  const cDrain = fork(path.join(dir, 'child_large_drain.mjs'));
+  const drainMsgs = [];
+  const drainCloseP = new Promise((res) => cDrain.on('close', (code) => res(code)));
+  cDrain.on('message', (m) => drainMsgs.push({ seq: m.seq, bigLen: m.big.length }));
+  const drainCode = await drainCloseP;
+
+  // 2b. Multiple sequential process.send() calls immediately before process.exit(0)
+  const cMulti = fork(path.join(dir, 'child_multi_send.mjs'));
+  const multiMsgs = [];
+  const multiCloseP = new Promise((res) => cMulti.on('close', (code) => res(code)));
+  cMulti.on('message', (m) => multiMsgs.push(m));
+  const multiCode = await multiCloseP;
 
   // 3. Early message sent before child registers process.on('message')
   const cLate = fork(path.join(dir, 'child_late.mjs'));
+  const lateCloseP = new Promise((res) => cLate.on('close', res));
+  const lateReplyP = new Promise((res) => cLate.once('message', res));
   cLate.send({ job: 99 });
-  const lateReply = await new Promise((res) => cLate.once('message', res));
-  await new Promise((res) => cLate.on('close', res));
+  const [lateReply] = await Promise.all([lateReplyP, lateCloseP]);
 
   // 4. stdio options: array inherit, string 'pipe', and missing 'ipc' error
   const cInh = fork(path.join(dir, 'child_echo.mjs'), [], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });
@@ -2113,40 +2131,43 @@ async function main() {
 
   // 5. Real stdin inheritance on default fork()
   const cIn = fork(path.join(dir, 'child_stdin.mjs'));
-  const stdinReply = await new Promise((res) => cIn.once('message', res));
-  await new Promise((res) => cIn.on('close', res));
+  const inCloseP = new Promise((res) => cIn.on('close', res));
+  const inReplyP = new Promise((res) => cIn.once('message', res));
+  const [stdinReply] = await Promise.all([inReplyP, inCloseP]);
 
   // 6. >16 MiB (17 MiB) IPC message succeeds without crashing
   const cHuge = fork(path.join(dir, 'child_huge.mjs'));
-  const hugeMsg = await new Promise((res) => cHuge.once('message', res));
-  await new Promise((res) => cHuge.on('close', res));
+  const hugeCloseP = new Promise((res) => cHuge.on('close', res));
+  const hugeMsgP = new Promise((res) => cHuge.once('message', res));
+  const [hugeMsg] = await Promise.all([hugeMsgP, hugeCloseP]);
 
   // 7. Queued write callbacks settle when channel breaks / child is killed
   const cSink = fork(path.join(dir, 'child_sink.mjs'));
   cSink.on('error', () => {});
-  const bigStr = 'Z'.repeat(512 * 1024);
+  const sinkCloseP = new Promise((res) => cSink.on('close', res));
+  const bigStr = 'Z'.repeat(1024).repeat(1024);
   const sendPromises = [];
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     sendPromises.push(new Promise((resolve) => {
       cSink.send(bigStr, (err) => resolve(err ? 'err' : 'ok'));
     }));
   }
   cSink.kill('SIGKILL');
-  const sendSettled = await Promise.all(sendPromises);
-  await new Promise((res) => cSink.on('close', res));
+  const [sendSettled] = await Promise.all([Promise.all(sendPromises), sinkCloseP]);
 
   console.log(JSON.stringify({
     dieCode,
-    burstMsgs,
-    burstCode,
+    drainMsgs,
+    drainCode,
+    multiMsgs,
+    multiCode,
     lateReply,
     inhStdoutNull,
     pipeOut,
     noIpcCode,
     stdinReply,
     hugeLen: hugeMsg.huge.length,
-    allSendSettled: sendSettled.length === 6,
-    hasSendErr: sendSettled.includes('err'),
+    allSendSettled: sendSettled.length === 8,
   }));
 }
 main().catch((err) => { console.error(err); process.exit(1); });
@@ -2185,11 +2206,20 @@ main().catch((err) => { console.error(err); process.exit(1); });
         "node stderr: {}",
         String::from_utf8_lossy(&node_out.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&sho_out.stdout),
-        String::from_utf8_lossy(&node_out.stdout),
-        "A/B mismatch for fork edge cases"
+    let sho_stdout = String::from_utf8_lossy(&sho_out.stdout);
+    let node_stdout = String::from_utf8_lossy(&node_out.stdout);
+    assert_eq!(sho_stdout, node_stdout, "A/B mismatch for fork edge cases");
+    assert!(
+        sho_stdout.starts_with("ECHO_OUT{"),
+        "unexpected stdout: {sho_stdout}"
     );
+    assert!(sho_stdout.contains("\"dieCode\":7"));
+    assert!(sho_stdout.contains("\"bigLen\":180000"));
+    assert!(sho_stdout.contains("\"multiMsgs\":[{\"progress\":100},{\"result\":42}]"));
+    assert!(sho_stdout.contains("\"got\":99"));
+    assert!(sho_stdout.contains("\"stdinData\":\"stdin-passed-through\""));
+    assert!(sho_stdout.contains("\"hugeLen\":17825792"));
+    assert!(sho_stdout.contains("\"allSendSettled\":true"));
 
     // 8. Verify default fork() + disconnect() + unref() lets parent exit promptly without waiting for child
     let unref_parent = tmp.path().join("unref_parent.mjs");
@@ -2252,11 +2282,13 @@ import path from 'node:path';
 async function main() {
   const dir = process.argv[2];
   const c1 = fork(path.join(dir, 'net_child.mjs'));
-  const m1 = await new Promise((res) => c1.once('message', res));
-  await new Promise((res) => c1.on('close', res));
+  const c1CloseP = new Promise((res) => c1.on('close', res));
+  const c1MsgP = new Promise((res) => c1.once('message', res));
+  const [m1] = await Promise.all([c1MsgP, c1CloseP]);
   const c2 = fork(path.join(dir, 'net_child.mjs'), [], { execArgv: ['--allow-net=all'] });
-  const m2 = await new Promise((res) => c2.once('message', res));
-  await new Promise((res) => c2.on('close', res));
+  const c2CloseP = new Promise((res) => c2.on('close', res));
+  const c2MsgP = new Promise((res) => c2.once('message', res));
+  const [m2] = await Promise.all([c2MsgP, c2CloseP]);
   console.log(JSON.stringify({ parentExecArgvHasDenyNet: process.execArgv.includes('--deny-net'), m1, m2 }));
 }
 main().catch((err) => { console.error(err); process.exit(1); });

@@ -378,6 +378,10 @@ impl NodeDomain {
         spec.config = InstanceConfig {
             fuel_budget: cfg.fuel,
             background_osr: !cfg.no_osr,
+            // Node.js apps routinely allocate multi-tens-of-MiB buffers/JSON
+            // payloads (e.g. >16 MiB IPC messages) that exceed the 64 MiB
+            // micro-domain default; pages are demand-allocated on Linux.
+            max_memory_pages: 8192,
             ..spec.config
         };
 
