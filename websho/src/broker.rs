@@ -1,41 +1,130 @@
 //! Host-side `shoken::ServiceHandler` broker for `websho` browser domains.
 //!
 //! Mediates all guest-initiated network (`SVC_BROWSER_FETCH`), cookie
-//! (`SVC_BROWSER_COOKIE`), origin storage (`SVC_BROWSER_STORAGE`), and console
-//! (`SVC_BROWSER_CONSOLE`) requests so the WASM domain itself needs zero
-//! ambient filesystem, process, environment, or raw-socket capabilities.
+//! (`SVC_BROWSER_COOKIE`), origin storage (`SVC_BROWSER_STORAGE`), console
+//! (`SVC_BROWSER_CONSOLE`), and navigation requests using host-authoritative
+//! document URL/origin state so compromised page scripts can never spoof
+//! another origin's cookies/storage or read local files from remote pages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use base64ct::{Base64, Encoding};
 use sho_abi::broker::{
     SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_STORAGE,
 };
 use shoken::ServiceHandler;
 
-use crate::http_client::{FetchRequest, HttpClient};
+use crate::http_client::{FetchRequest, HttpClient, derive_origin};
 use crate::json::{self, JsonVal};
 use crate::storage::OriginStorage;
 
+/// Maximum byte length retained for a single console message (16 KiB).
+const MAX_CONSOLE_ENTRY_BYTES: usize = 16 * 1024;
+/// Maximum cumulative bytes retained across all console entries (1 MiB).
+const MAX_CONSOLE_TOTAL_BYTES: usize = 1024 * 1024;
+/// Maximum retained console entries.
+const MAX_CONSOLE_ENTRIES: usize = 4_096;
+
 /// Optional streaming callback invoked for every guest `console.*` call.
 pub type ConsoleSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+#[derive(Default)]
+struct ConsoleBuffer {
+    entries: VecDeque<(String, String)>,
+    total_bytes: usize,
+}
+
+impl ConsoleBuffer {
+    fn push(&mut self, level: String, mut message: String) {
+        if message.len() > MAX_CONSOLE_ENTRY_BYTES {
+            let mut cut = MAX_CONSOLE_ENTRY_BYTES;
+            while !message.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            message.truncate(cut);
+        }
+        let added = level.len() + message.len();
+        while self.entries.len() >= MAX_CONSOLE_ENTRIES
+            || self.total_bytes.saturating_add(added) > MAX_CONSOLE_TOTAL_BYTES
+        {
+            let Some((old_lvl, old_msg)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_lvl.len() + old_msg.len());
+        }
+        self.total_bytes += added;
+        self.entries.push_back((level, message));
+    }
+
+    fn snapshot(&self) -> Vec<(String, String)> {
+        self.entries.iter().cloned().collect()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
 
 /// Shared state backing a [`BrowserServiceBroker`].
 pub struct BrowserBrokerState {
     pub http: HttpClient,
     pub storage: Mutex<OriginStorage>,
-    pub console_logs: Mutex<Vec<(String, String)>>,
+    /// Host-authoritative active document URL (never trusted from guest JSON).
+    active_url: Mutex<String>,
+    /// Optional pending navigation requested by guest (`location.href = ...`).
+    pending_navigation: Mutex<Option<String>>,
+    console_buf: Mutex<ConsoleBuffer>,
     pub console_sink: Mutex<Option<ConsoleSink>>,
 }
 
 impl BrowserBrokerState {
-    pub fn new(http: HttpClient) -> Arc<Self> {
+    pub fn new(http: HttpClient, initial_url: String) -> Arc<Self> {
         Arc::new(Self {
             http,
             storage: Mutex::new(OriginStorage::default()),
-            console_logs: Mutex::new(Vec::new()),
+            active_url: Mutex::new(initial_url),
+            pending_navigation: Mutex::new(None),
+            console_buf: Mutex::new(ConsoleBuffer::default()),
             console_sink: Mutex::new(None),
         })
+    }
+
+    /// Updates the host-authoritative active URL for cookie/storage/file checks.
+    pub fn set_active_url(&self, url: String) {
+        *self.active_url.lock().unwrap_or_else(|p| p.into_inner()) = url;
+    }
+
+    /// Returns the host-authoritative active document URL.
+    pub fn active_url(&self) -> String {
+        self.active_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Returns the host-authoritative origin derived from [`Self::active_url`].
+    pub fn active_origin(&self) -> String {
+        derive_origin(&self.active_url())
+    }
+
+    /// Records a guest-requested top-level navigation target.
+    pub fn set_pending_navigation(&self, url: String) {
+        *self
+            .pending_navigation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(url);
+    }
+
+    /// Takes any pending guest-requested navigation target.
+    pub fn take_pending_navigation(&self) -> Option<String> {
+        self.pending_navigation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     pub fn set_console_sink(&self, sink: Option<ConsoleSink>) {
@@ -43,14 +132,14 @@ impl BrowserBrokerState {
     }
 
     pub fn console_logs(&self) -> Vec<(String, String)> {
-        self.console_logs
+        self.console_buf
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .snapshot()
     }
 
     pub fn clear_console_logs(&self) {
-        self.console_logs
+        self.console_buf
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
@@ -94,13 +183,24 @@ impl BrowserServiceBroker {
             }
         }
         let req_body = val.get_str("body").map(str::to_owned);
-        let resp = match self.state.http.fetch(&FetchRequest {
-            method,
-            url,
-            headers,
-            body: req_body,
-        }) {
+
+        // Allow `file://` subresources ONLY when `--allow-file` is enabled AND
+        // the current top-level document itself was loaded from `file://`.
+        let allow_file_subresource =
+            self.state.http.allow_file && self.state.active_origin() == "file://";
+
+        let resp = match self.state.http.fetch_with_file_policy(
+            &FetchRequest {
+                method,
+                url,
+                headers,
+                body: req_body,
+            },
+            allow_file_subresource,
+        ) {
             Ok(r) => {
+                let body_text = r.body_text();
+                let body_b64 = Base64::encode_string(&r.body_bytes);
                 let mut out = String::from("{\"status\":");
                 out.push_str(&r.status.to_string());
                 out.push_str(",\"statusText\":");
@@ -110,7 +210,9 @@ impl BrowserServiceBroker {
                 out.push_str(",\"headers\":");
                 out.push_str(&json::encode_string_map(&r.headers));
                 out.push_str(",\"body\":");
-                json::push_escaped(&mut out, &r.body);
+                json::push_escaped(&mut out, &body_text);
+                out.push_str(",\"bodyBase64\":");
+                json::push_escaped(&mut out, &body_b64);
                 out.push('}');
                 out
             }
@@ -128,7 +230,8 @@ impl BrowserServiceBroker {
         let text = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 cookie request")?;
         let val = json::parse(text)?;
         let op = val.get_str("op").unwrap_or("");
-        let url = val.get_str("url").unwrap_or("");
+        // Always scope cookies to the host-authoritative document URL.
+        let url = self.state.active_url();
         let mut jar = self
             .state
             .http
@@ -136,10 +239,10 @@ impl BrowserServiceBroker {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         match op {
-            "get" => Ok(jar.header_for(url, false).into_bytes()),
+            "get" => Ok(jar.header_for(&url, false).into_bytes()),
             "set" => {
                 if let Some(raw) = val.get_str("value") {
-                    jar.store(url, raw, false);
+                    jar.store(&url, raw, false);
                 }
                 Ok(b"ok".to_vec())
             }
@@ -151,24 +254,25 @@ impl BrowserServiceBroker {
         let text = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 storage request")?;
         let val = json::parse(text)?;
         let op = val.get_str("op").unwrap_or("");
-        let origin = val.get_str("origin").unwrap_or("null");
+        // Always scope localStorage to the host-authoritative origin.
+        let origin = self.state.active_origin();
         let mut storage = self.state.storage.lock().unwrap_or_else(|p| p.into_inner());
         match op {
-            "dump" => Ok(json::encode_string_map(&storage.dump(origin)).into_bytes()),
+            "dump" => Ok(json::encode_string_map(&storage.dump(&origin)).into_bytes()),
             "set" => {
                 if let (Some(k), Some(v)) = (val.get_str("key"), val.get_str("value")) {
-                    storage.set(origin, k.to_owned(), v.to_owned());
+                    storage.set(&origin, k.to_owned(), v.to_owned())?;
                 }
                 Ok(b"ok".to_vec())
             }
             "remove" => {
                 if let Some(k) = val.get_str("key") {
-                    storage.remove(origin, k);
+                    storage.remove(&origin, k);
                 }
                 Ok(b"ok".to_vec())
             }
             "clear" => {
-                storage.clear(origin);
+                storage.clear(&origin);
                 Ok(b"ok".to_vec())
             }
             _ => Err(format!("unknown storage op: {op}")),
@@ -178,17 +282,11 @@ impl BrowserServiceBroker {
     fn handle_console(&self, body: &[u8]) -> Result<Vec<u8>, String> {
         let text = String::from_utf8_lossy(body);
         let (level, msg) = text.split_once('\n').unwrap_or(("log", text.as_ref()));
-        {
-            let mut logs = self
-                .state
-                .console_logs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if logs.len() >= 4_096 {
-                logs.remove(0);
-            }
-            logs.push((level.to_owned(), msg.to_owned()));
-        }
+        self.state
+            .console_buf
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(level.to_owned(), msg.to_owned());
         if let Some(sink) = self
             .state
             .console_sink

@@ -73,7 +73,7 @@ impl BrowserPage {
             timeout,
             config.user_agent.clone(),
         );
-        let broker_state = BrowserBrokerState::new(http);
+        let broker_state = BrowserBrokerState::new(http, config.initial_url.clone());
 
         let kernel = Kernel::new(config.workers.max(1));
         let (in_tx, in_rx) = kernel.create_channel(64, 16 * 1024 * 1024);
@@ -168,13 +168,15 @@ impl BrowserPage {
             headers: Default::default(),
             body: None,
         })?;
-        let mut res = self.load_html(&resp.body, &resp.url)?;
+        self.broker_state.set_active_url(resp.url.clone());
+        let mut res = self.load_html(&resp.body_text(), &resp.url)?;
         res.status = resp.status;
         Ok(res)
     }
 
     /// Loads raw HTML directly at `url` inside the browser page.
     pub fn load_html(&mut self, html: &str, url: &str) -> Result<NavigateResult, String> {
+        self.broker_state.set_active_url(url.to_owned());
         let script = format!(
             "__websho.loadHtml({}, {});",
             json::escape_string(html),
