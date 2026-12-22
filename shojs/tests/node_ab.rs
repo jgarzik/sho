@@ -2000,3 +2000,288 @@ main().catch((err) => { console.error(err); process.exit(1); });
     .unwrap();
     assert_ab_file(&parent, &[tmp.path().to_str().unwrap()], 0, None);
 }
+
+#[test]
+fn ab_child_process_fork_edge_cases_stdio_buffering_and_sandbox() {
+    let tmp = TempDir::new("fork_edge");
+
+    // 1. Child that dies immediately before reading IPC (triggers ECONNRESET on Linux AF_UNIX)
+    let child_die = tmp.path().join("child_die.mjs");
+    fs::write(&child_die, "process.exit(7);\n").unwrap();
+
+    // 2. Child that sends 180 KB + multiple messages then calls process.exit(0) immediately
+    let child_burst = tmp.path().join("child_burst.mjs");
+    fs::write(
+        &child_burst,
+        "process.send({ seq: 1, big: 'X'.repeat(180_000) });\nprocess.send({ seq: 2, result: 42 });\nprocess.exit(0);\n",
+    )
+    .unwrap();
+
+    // 3. Child that delays before registering process.on('message') (early message buffering)
+    let child_late = tmp.path().join("child_late.mjs");
+    fs::write(
+        &child_late,
+        r#"
+setTimeout(() => {
+  process.on('message', (msg) => {
+    process.send({ got: msg.job }, () => process.disconnect());
+  });
+}, 35);
+"#,
+    )
+    .unwrap();
+
+    // 4. Child for stdio array/string tests
+    let child_echo = tmp.path().join("child_echo.mjs");
+    fs::write(&child_echo, "process.stdout.write('ECHO_OUT');\n").unwrap();
+
+    // 5. Child that reads inherited stdin and sends it back over IPC
+    let child_stdin = tmp.path().join("child_stdin.mjs");
+    fs::write(
+        &child_stdin,
+        r#"
+let data = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => { data += c; });
+process.stdin.on('end', () => {
+  process.send({ stdinData: data });
+  process.exit(0);
+});
+"#,
+    )
+    .unwrap();
+
+    // 6. Child that sleeps for unref() test
+    let child_sleep = tmp.path().join("child_sleep.mjs");
+    fs::write(&child_sleep, "setTimeout(() => {}, 1500);\n").unwrap();
+
+    // 7. Child that sends a >16 MiB (17 MiB) IPC message
+    let child_huge = tmp.path().join("child_huge.mjs");
+    fs::write(
+        &child_huge,
+        "process.send({ huge: 'A'.repeat(17 * 1024 * 1024) }, () => process.disconnect());\n",
+    )
+    .unwrap();
+
+    // 8. Child that never reads IPC and gets killed while queued writes are pending
+    let child_sink = tmp.path().join("child_sink.mjs");
+    fs::write(&child_sink, "setTimeout(() => {}, 5000);\n").unwrap();
+
+    let parent = tmp.path().join("parent_edge.mjs");
+    fs::write(
+        &parent,
+        r#"
+import { fork } from 'node:child_process';
+import path from 'node:path';
+
+async function main() {
+  const dir = process.argv[2];
+
+  // 1. Dead child with unread IPC message must NOT crash parent with ECONNRESET
+  const cDie = fork(path.join(dir, 'child_die.mjs'));
+  cDie.send({ init: 1 });
+  const dieCode = await new Promise((res) => cDie.on('close', (code) => res(code)));
+
+  // 2. Burst of 180 KB + second message immediately before process.exit(0)
+  const cBurst = fork(path.join(dir, 'child_burst.mjs'));
+  const burstMsgs = [];
+  cBurst.on('message', (m) => burstMsgs.push({ seq: m.seq, bigLen: m.big ? m.big.length : 0, result: m.result || 0 }));
+  const burstCode = await new Promise((res) => cBurst.on('close', (code) => res(code)));
+
+  // 3. Early message sent before child registers process.on('message')
+  const cLate = fork(path.join(dir, 'child_late.mjs'));
+  cLate.send({ job: 99 });
+  const lateReply = await new Promise((res) => cLate.once('message', res));
+  await new Promise((res) => cLate.on('close', res));
+
+  // 4. stdio options: array inherit, string 'pipe', and missing 'ipc' error
+  const cInh = fork(path.join(dir, 'child_echo.mjs'), [], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });
+  const inhStdoutNull = cInh.stdout === null;
+  await new Promise((res) => cInh.on('close', res));
+
+  const cPipe = fork(path.join(dir, 'child_echo.mjs'), [], { stdio: 'pipe' });
+  let pipeOut = '';
+  cPipe.stdout.on('data', (d) => { pipeOut += d.toString(); });
+  await new Promise((res) => cPipe.on('close', res));
+
+  let noIpcCode = null;
+  try {
+    fork(path.join(dir, 'child_echo.mjs'), [], { stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (e) {
+    noIpcCode = e.code;
+  }
+
+  // 5. Real stdin inheritance on default fork()
+  const cIn = fork(path.join(dir, 'child_stdin.mjs'));
+  const stdinReply = await new Promise((res) => cIn.once('message', res));
+  await new Promise((res) => cIn.on('close', res));
+
+  // 6. >16 MiB (17 MiB) IPC message succeeds without crashing
+  const cHuge = fork(path.join(dir, 'child_huge.mjs'));
+  const hugeMsg = await new Promise((res) => cHuge.once('message', res));
+  await new Promise((res) => cHuge.on('close', res));
+
+  // 7. Queued write callbacks settle when channel breaks / child is killed
+  const cSink = fork(path.join(dir, 'child_sink.mjs'));
+  cSink.on('error', () => {});
+  const bigStr = 'Z'.repeat(512 * 1024);
+  const sendPromises = [];
+  for (let i = 0; i < 6; i++) {
+    sendPromises.push(new Promise((resolve) => {
+      cSink.send(bigStr, (err) => resolve(err ? 'err' : 'ok'));
+    }));
+  }
+  cSink.kill('SIGKILL');
+  const sendSettled = await Promise.all(sendPromises);
+  await new Promise((res) => cSink.on('close', res));
+
+  console.log(JSON.stringify({
+    dieCode,
+    burstMsgs,
+    burstCode,
+    lateReply,
+    inhStdoutNull,
+    pipeOut,
+    noIpcCode,
+    stdinReply,
+    hugeLen: hugeMsg.huge.length,
+    allSendSettled: sendSettled.length === 6,
+    hasSendErr: sendSettled.includes('err'),
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    let run_with_stdin = |bin: &str| {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(bin)
+            .args([parent.to_str().unwrap(), tmp.path().to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn parent_edge");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"stdin-passed-through")
+            .unwrap();
+        child.wait_with_output().expect("wait parent_edge")
+    };
+    let sho_out = run_with_stdin(shojs_bin());
+    let node_out = run_with_stdin("node");
+    assert_eq!(
+        sho_out.status.code(),
+        Some(0),
+        "shojs stderr: {}",
+        String::from_utf8_lossy(&sho_out.stderr)
+    );
+    assert_eq!(
+        node_out.status.code(),
+        Some(0),
+        "node stderr: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sho_out.stdout),
+        String::from_utf8_lossy(&node_out.stdout),
+        "A/B mismatch for fork edge cases"
+    );
+
+    // 8. Verify default fork() + disconnect() + unref() lets parent exit promptly without waiting for child
+    let unref_parent = tmp.path().join("unref_parent.mjs");
+    fs::write(
+        &unref_parent,
+        r#"
+import { fork } from 'node:child_process';
+import path from 'node:path';
+const c = fork(path.join(process.argv[2], 'child_sleep.mjs'));
+c.disconnect();
+c.unref();
+"#,
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    let unref_out = run_bin(
+        shojs_bin(),
+        &[unref_parent.to_str().unwrap(), tmp.path().to_str().unwrap()],
+        None,
+    );
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        unref_out.status.code(),
+        Some(0),
+        "unref parent failed: {}",
+        String::from_utf8_lossy(&unref_out.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(800),
+        "unref'd forked child kept parent alive ({elapsed:?})"
+    );
+
+    // 9. Verify process.execArgv and sandbox propagation (`--deny-net`, `-r`) into forked children,
+    //    even when caller overrides `execArgv: []`!
+    let preload = tmp.path().join("preload.cjs");
+    fs::write(&preload, "globalThis.__PRELOADED = 'yes';\n").unwrap();
+    let net_child = tmp.path().join("net_child.mjs");
+    fs::write(
+        &net_child,
+        r#"
+import dgram from 'node:dgram';
+let netDenied = false;
+try {
+  const s = dgram.createSocket('udp4');
+  s.close();
+} catch (e) {
+  netDenied = e.code === 'EACCES' || e.code === 'EPERM';
+}
+process.send({ preloaded: globalThis.__PRELOADED || null, netDenied, hasDenyNet: process.execArgv.includes('--deny-net') });
+process.exit(0);
+"#,
+    )
+    .unwrap();
+    let sandbox_parent = tmp.path().join("sandbox_parent.mjs");
+    fs::write(
+        &sandbox_parent,
+        r#"
+import { fork } from 'node:child_process';
+import path from 'node:path';
+async function main() {
+  const dir = process.argv[2];
+  const c1 = fork(path.join(dir, 'net_child.mjs'));
+  const m1 = await new Promise((res) => c1.once('message', res));
+  await new Promise((res) => c1.on('close', res));
+  const c2 = fork(path.join(dir, 'net_child.mjs'), [], { execArgv: [] });
+  const m2 = await new Promise((res) => c2.once('message', res));
+  await new Promise((res) => c2.on('close', res));
+  console.log(JSON.stringify({ parentExecArgvHasDenyNet: process.execArgv.includes('--deny-net'), m1, m2 }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    let sb_out = run_bin(
+        shojs_bin(),
+        &[
+            "--deny-net",
+            "-r",
+            preload.to_str().unwrap(),
+            sandbox_parent.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        sb_out.status.code(),
+        Some(0),
+        "sandbox fork stderr: {}",
+        String::from_utf8_lossy(&sb_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sb_out.stdout).trim(),
+        r#"{"parentExecArgvHasDenyNet":true,"m1":{"preloaded":"yes","netDenied":true,"hasDenyNet":true},"m2":{"preloaded":null,"netDenied":true,"hasDenyNet":true}}"#
+    );
+}

@@ -960,7 +960,8 @@
   proc.argv = argvList;
   proc.argv0 = argvList[0] || 'shojs';
   proc.execPath = argvList[0] || 'shojs';
-  proc.execArgv = [];
+  proc.execArgv = Array.isArray(boot.execArgv) ? boot.execArgv.slice() : [];
+  internal.sandboxArgv = Array.isArray(boot.sandboxArgv) ? boot.sandboxArgv.slice() : [];
   proc.env = b.createEnvProxy();
   proc.platform = 'linux';
   proc.arch = 'x64';
@@ -1022,17 +1023,46 @@
   // Shared newline-delimited JSON / structured-clone IPC channel over an
   // `AF_UNIX` `SOCK_STREAM` socketpair fd (used by `child_process.fork()` and
   // forked child `process.{send,disconnect,connected,channel}`).
-  internal.attachIpcChannel = function attachIpcChannel(fd, emitter, serialization, initialRefed) {
-    const MAX_IPC_LINE_BYTES = 16 * 1024 * 1024;
+  internal.attachIpcChannel = function attachIpcChannel(fd, emitter, serialization, initialRefed, opts) {
+    const autoRef = Boolean(opts && opts.autoRefOnListener);
+    const onChannelClose = opts && typeof opts.onClose === 'function' ? opts.onClose : null;
     const isAdv = serialization === 'advanced';
     let connected = true;
     let closing = false;
     let fdClosed = false;
+    let disconnectEmitted = false;
     let refed = Boolean(initialRefed);
     let readUd = 0;
-    let recvBuf = Buffer.alloc(0);
+    const recvChunks = [];
+    const pendingMessages = [];
+    let flushScheduled = false;
     const writeQueue = [];
     let writing = false;
+
+    const makeClosedErr = () => {
+      const err = new Error('Channel closed');
+      err.code = 'ERR_IPC_CHANNEL_CLOSED';
+      return err;
+    };
+
+    const failPendingWrites = () => {
+      while (writeQueue.length > 0) {
+        const queued = writeQueue.shift();
+        if (queued.cb) {
+          const err = makeClosedErr();
+          g.process.nextTick(() => queued.cb(err));
+        }
+      }
+    };
+
+    const emitDisconnectOnce = () => {
+      if (disconnectEmitted) return;
+      disconnectEmitted = true;
+      g.process.nextTick(() => {
+        emitter.emit('disconnect');
+        if (onChannelClose) onChannelClose();
+      });
+    };
 
     const closeFdNow = () => {
       if (fdClosed) return;
@@ -1051,7 +1081,23 @@
       closing = true;
       emitter.connected = false;
       closeFdNow();
-      g.process.nextTick(() => emitter.emit('disconnect'));
+      failPendingWrites();
+      emitDisconnectOnce();
+    };
+
+    const flushPendingMessages = () => {
+      flushScheduled = false;
+      while (pendingMessages.length > 0 && emitter.listenerCount('message') > 0) {
+        const msg = pendingMessages.shift();
+        emitter.emit('message', msg, undefined);
+      }
+    };
+
+    const schedulePendingFlush = () => {
+      if (pendingMessages.length > 0 && !flushScheduled) {
+        flushScheduled = true;
+        g.process.nextTick(flushPendingMessages);
+      }
     };
 
     const encodeMsg = (msg) => {
@@ -1075,7 +1121,7 @@
       if (writeQueue.length === 0) {
         if (closing && !fdClosed) {
           closeFdNow();
-          g.process.nextTick(() => emitter.emit('disconnect'));
+          emitDisconnectOnce();
         }
         return;
       }
@@ -1086,10 +1132,9 @@
       const step = () => {
         if (fdClosed) {
           writing = false;
-          const err = new Error('Channel closed');
-          err.code = 'ERR_IPC_CHANNEL_CLOSED';
+          const err = makeClosedErr();
           if (item.cb) item.cb(err);
-          pumpWrite();
+          failPendingWrites();
           return;
         }
         if (off >= buf.length) {
@@ -1102,7 +1147,7 @@
         b.fsWriteAsync(fd, slice, null, (st, osErrno) => {
           if (st <= 0) {
             writing = false;
-            const err = st < 0 ? internal.makeRingError(st, 'write', osErrno) : new Error('Channel closed');
+            const err = st < 0 ? internal.makeRingError(st, 'write', osErrno) : makeClosedErr();
             if (st === 0) err.code = 'ERR_IPC_CHANNEL_CLOSED';
             if (item.cb) item.cb(err);
             else emitter.emit('error', err);
@@ -1123,6 +1168,12 @@
         if (!connected || closing || fdClosed) return;
         if (status < 0) {
           if (status === -7) return; // canceled
+          // Linux AF_UNIX stream sockets return ECONNRESET (104) when peer closes
+          // with unread data; treat peer-closed errors as clean disconnect (matching Node).
+          if (status === -2 || osErrno === 104 || osErrno === 32 || osErrno === 107 || osErrno === 108) {
+            finishDisconnect();
+            return;
+          }
           emitter.emit('error', internal.makeRingError(status, 'read', osErrno));
           finishDisconnect();
           return;
@@ -1132,18 +1183,17 @@
           return;
         }
         const chunk = internal.wrapBuf(data);
-        recvBuf = recvBuf.length === 0 ? chunk : Buffer.concat([recvBuf, chunk]);
-        if (recvBuf.length > MAX_IPC_LINE_BYTES) {
-          const err = new Error('IPC message exceeds 16 MiB limit');
-          err.code = 'ERR_IPC_SYNC';
-          emitter.emit('error', err);
-          finishDisconnect();
+        if (chunk.indexOf(0x0a) === -1) {
+          recvChunks.push(chunk);
+          pumpRead();
           return;
         }
+        const full = recvChunks.length === 0 ? chunk : Buffer.concat([...recvChunks, chunk]);
+        recvChunks.length = 0;
         let nl;
         let offset = 0;
-        while ((nl = recvBuf.indexOf(0x0a, offset)) !== -1) {
-          const line = recvBuf.subarray(offset, nl).toString('utf8');
+        while ((nl = full.indexOf(0x0a, offset)) !== -1) {
+          const line = full.subarray(offset, nl).toString('utf8');
           offset = nl + 1;
           if (!line) continue;
           let msg;
@@ -1153,11 +1203,15 @@
             emitter.emit('error', e);
             continue;
           }
-          emitter.emit('message', msg, undefined);
-          if (!connected || closing || fdClosed) return;
+          if (emitter.listenerCount('message') > 0 && pendingMessages.length === 0) {
+            emitter.emit('message', msg, undefined);
+            if (!connected || closing || fdClosed) return;
+          } else {
+            pendingMessages.push(msg);
+          }
         }
-        if (offset > 0) {
-          recvBuf = offset >= recvBuf.length ? Buffer.alloc(0) : Buffer.from(recvBuf.subarray(offset));
+        if (offset < full.length) {
+          recvChunks.push(Buffer.from(full.subarray(offset)));
         }
         pumpRead();
       }, refed);
@@ -1180,6 +1234,42 @@
       },
     };
 
+    const syncListenerState = (ev) => {
+      if (ev !== undefined && ev !== 'message') return;
+      if (emitter.listenerCount('message') > 0) {
+        if (autoRef && connected) channel.ref();
+        schedulePendingFlush();
+      } else if (autoRef && connected) {
+        channel.unref();
+      }
+    };
+    const origAdd = emitter.addListener.bind(emitter);
+    const origPrepend = emitter.prependListener.bind(emitter);
+    const origRemove = emitter.removeListener.bind(emitter);
+    const origRemoveAll = emitter.removeAllListeners.bind(emitter);
+    emitter.addListener = function addListener(ev, fn) {
+      origAdd(ev, fn);
+      syncListenerState(ev);
+      return emitter;
+    };
+    emitter.on = emitter.addListener;
+    emitter.prependListener = function prependListener(ev, fn) {
+      origPrepend(ev, fn);
+      syncListenerState(ev);
+      return emitter;
+    };
+    emitter.removeListener = function removeListener(ev, fn) {
+      origRemove(ev, fn);
+      syncListenerState(ev);
+      return emitter;
+    };
+    emitter.off = emitter.removeListener;
+    emitter.removeAllListeners = function removeAllListeners(ev) {
+      origRemoveAll(ev);
+      syncListenerState(ev);
+      return emitter;
+    };
+
     emitter.connected = true;
     emitter.channel = channel;
     emitter.send = function send(message, sendHandle, options, callback) {
@@ -1191,8 +1281,7 @@
         throw err;
       }
       if (!connected || closing || fdClosed) {
-        const err = new Error('Channel closed');
-        err.code = 'ERR_IPC_CHANNEL_CLOSED';
+        const err = makeClosedErr();
         if (typeof callback === 'function') {
           g.process.nextTick(() => callback(err));
           return false;
@@ -1202,7 +1291,31 @@
       }
       const line = encodeMsg(message);
       const buf = Buffer.from(line, 'utf8');
-      writeQueue.push({ buf, cb: typeof callback === 'function' ? callback : null });
+      const cb = typeof callback === 'function' ? callback : null;
+      // Attempt synchronous non-blocking write when the queue is empty (matching
+      // libuv `uv_try_write`) so sequential `process.send(...)` calls before
+      // `process.exit()` are already flushed into the kernel socket buffer.
+      let off = 0;
+      if (!writing && writeQueue.length === 0) {
+        try {
+          while (off < buf.length) {
+            const slice = off === 0 ? buf : buf.subarray(off);
+            const n = b.fsWriteNonblock(fd, slice);
+            if (n <= 0) break;
+            off += n;
+          }
+        } catch (err) {
+          if (cb) g.process.nextTick(() => cb(err));
+          else g.process.nextTick(() => emitter.emit('error', err));
+          finishDisconnect();
+          return false;
+        }
+        if (off >= buf.length) {
+          if (cb) g.process.nextTick(() => cb(null));
+          return true;
+        }
+      }
+      writeQueue.push({ buf: off === 0 ? buf : buf.subarray(off), cb });
       pumpWrite();
       return true;
     };
@@ -1218,7 +1331,7 @@
       }
       if (!writing && writeQueue.length === 0) {
         closeFdNow();
-        g.process.nextTick(() => emitter.emit('disconnect'));
+        emitDisconnectOnce();
       }
     };
 
@@ -1227,38 +1340,9 @@
   };
 
   if (boot.ipcFd > 0) {
-    const ch = internal.attachIpcChannel(boot.ipcFd, proc, boot.ipcSerialization || 'json', false);
-    const syncRef = () => {
-      if (!proc.connected) return;
-      if (proc.listenerCount('message') > 0) ch.ref();
-      else ch.unref();
-    };
-    const origAdd = proc.addListener.bind(proc);
-    const origPrepend = proc.prependListener.bind(proc);
-    const origRemove = proc.removeListener.bind(proc);
-    const origRemoveAll = proc.removeAllListeners.bind(proc);
-    proc.addListener = function addListener(ev, fn) {
-      origAdd(ev, fn);
-      if (ev === 'message') syncRef();
-      return proc;
-    };
-    proc.on = proc.addListener;
-    proc.prependListener = function prependListener(ev, fn) {
-      origPrepend(ev, fn);
-      if (ev === 'message') syncRef();
-      return proc;
-    };
-    proc.removeListener = function removeListener(ev, fn) {
-      origRemove(ev, fn);
-      if (ev === 'message') syncRef();
-      return proc;
-    };
-    proc.off = proc.removeListener;
-    proc.removeAllListeners = function removeAllListeners(ev) {
-      origRemoveAll(ev);
-      if (ev === undefined || ev === 'message') syncRef();
-      return proc;
-    };
+    internal.attachIpcChannel(boot.ipcFd, proc, boot.ipcSerialization || 'json', false, {
+      autoRefOnListener: true,
+    });
   }
 
   g.process = proc;

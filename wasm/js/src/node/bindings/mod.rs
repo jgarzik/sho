@@ -25,7 +25,7 @@ use fs::{
     b_fs_readlink_sync, b_fs_rename_at_sync, b_fs_rename_sync, b_fs_stat_async, b_fs_stat_at_sync,
     b_fs_stat_sync, b_fs_symlink_at_sync, b_fs_symlink_sync, b_fs_truncate_fd_sync,
     b_fs_unlink_at_sync, b_fs_unlink_sync, b_fs_utimens_sync, b_fs_utimes_sync, b_fs_write_async,
-    b_fs_write_file_sync, b_fs_write_sync,
+    b_fs_write_file_sync, b_fs_write_nonblock, b_fs_write_sync,
 };
 use http::{
     b_http_collect_headers, b_http_format_head, b_http_frame_chunk, b_http_parse_chunked,
@@ -1012,6 +1012,24 @@ fn b_boot_config(
     let preloads = rt.alloc_array(preload_vals);
     set_prop(rt, r, "preloads", preloads);
 
+    let mut exec_vals = Vec::with_capacity(boot.exec_argv.len());
+    for a in &boot.exec_argv {
+        let s = rt.alloc_string(a.clone());
+        rt.root_push(s)?;
+        exec_vals.push(s);
+    }
+    let exec_argv = rt.alloc_array(exec_vals);
+    set_prop(rt, r, "execArgv", exec_argv);
+
+    let mut sandbox_vals = Vec::with_capacity(boot.sandbox_argv.len());
+    for a in &boot.sandbox_argv {
+        let s = rt.alloc_string(a.clone());
+        rt.root_push(s)?;
+        sandbox_vals.push(s);
+    }
+    let sandbox_argv = rt.alloc_array(sandbox_vals);
+    set_prop(rt, r, "sandboxArgv", sandbox_argv);
+
     Ok(obj)
 }
 
@@ -1581,6 +1599,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "fsCloseSync", b_fs_close_sync, 1);
     register_binding_fn(rt, r, "fsReadSync", b_fs_read_sync, 5);
     register_binding_fn(rt, r, "fsWriteSync", b_fs_write_sync, 5);
+    register_binding_fn(rt, r, "fsWriteNonblock", b_fs_write_nonblock, 2);
     register_binding_fn(rt, r, "fsReadFileSync", b_fs_read_file_sync, 1);
     register_binding_fn(rt, r, "fsWriteFileSync", b_fs_write_file_sync, 4);
     register_binding_fn(rt, r, "fsStatSync", b_fs_stat_sync, 2);

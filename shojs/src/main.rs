@@ -242,11 +242,13 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     let code_cache =
         DiskCodeCache::from_cli(cli.no_code_cache, &policy, cli.code_cache_dir.as_deref());
     let fuel = cli.fuel.unwrap_or(u64::MAX);
+    let exec_argv = cli.exec_argv(&policy);
     let make_opts = |argv: Vec<String>| RunOptions {
         fuel,
         workers: cli.workers,
         policy: &policy,
         argv,
+        exec_argv: &exec_argv,
         conditions: &cli.conditions,
         preloads: &cli.require,
         code_cache,
@@ -748,6 +750,7 @@ mod tests {
                 workers: 1,
                 policy: &policy,
                 argv: vec!["shojs".into()],
+                exec_argv: &[],
                 conditions: &[],
                 preloads: &[],
                 code_cache: None,
@@ -787,6 +790,7 @@ mod tests {
                 workers: 2,
                 policy: &policy,
                 argv: vec!["shojs".into()],
+                exec_argv: &[],
                 conditions: &[],
                 preloads: &[],
                 code_cache: None,
@@ -835,6 +839,7 @@ mod tests {
                 workers: 1,
                 policy: &policy,
                 argv: vec!["shojs".into()],
+                exec_argv: &[],
                 conditions: &[],
                 preloads: &[],
                 code_cache: None,

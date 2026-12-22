@@ -31,6 +31,8 @@ pub struct NodeBootConfig {
     pub ro_dirs: Vec<u32>,
     pub conditions: Vec<String>,
     pub preloads: Vec<String>,
+    pub exec_argv: Vec<String>,
+    pub sandbox_argv: Vec<String>,
     pub entry_path: Option<String>,
     pub mode: String,
     pub print_result: bool,
@@ -73,6 +75,8 @@ impl NodeBootConfig {
                 }
                 "cond" => cfg.conditions.push(v.to_owned()),
                 "require" => cfg.preloads.push(v.to_owned()),
+                "exec_arg" => cfg.exec_argv.push(v.to_owned()),
+                "sandbox_arg" => cfg.sandbox_argv.push(v.to_owned()),
                 "entry" => {
                     if !v.is_empty() {
                         cfg.entry_path = Some(v.to_owned());

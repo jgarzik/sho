@@ -84,6 +84,45 @@ impl SandboxPolicy {
             || !self.allow_env.is_empty()
     }
 
+    /// Reconstructs canonical CLI flags representing this sandbox policy so
+    /// forked `shojs` children inherit the exact same capability restrictions.
+    pub(crate) fn to_cli_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.deny_fs {
+            args.push("--deny-fs".to_owned());
+        }
+        if self.deny_net {
+            args.push("--deny-net".to_owned());
+        }
+        if self.deny_run {
+            args.push("--deny-run".to_owned());
+        }
+        if self.deny_env {
+            args.push("--deny-env".to_owned());
+        }
+        for dir in &self.allow_write {
+            args.push(format!("--allow-write={}", dir.to_string_lossy()));
+        }
+        for dir in &self.allow_read {
+            if !self.allow_write.contains(dir) {
+                args.push(format!("--allow-read={}", dir.to_string_lossy()));
+            }
+        }
+        for rule in &self.allow_net {
+            args.push(format!("--allow-net={rule}"));
+        }
+        for prog in &self.allow_run {
+            args.push(format!("--allow-run={}", prog.to_string_lossy()));
+        }
+        for key in &self.allow_env {
+            args.push(format!("--allow-env={key}"));
+        }
+        for env_file in &self.env_files {
+            args.push(format!("--env-file={}", env_file.to_string_lossy()));
+        }
+        args
+    }
+
     /// Returns `true` if guest filesystem capabilities overlap `dir` (either an
     /// allowed root contains `dir`, `dir` contains an allowed root, or `/` is
     /// preopened unrestricted).

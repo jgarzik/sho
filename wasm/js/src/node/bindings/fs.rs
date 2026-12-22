@@ -4,7 +4,7 @@ use crate::gc::ObjectKind;
 use crate::host::{
     FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
     FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE,
-    FS_UNLINK_DIR, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_CHMOD, OP_FS_FSYNC, OP_FS_LINK,
+    FS_UNLINK_DIR, FS_WRITE_NONBLOCK, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_CHMOD, OP_FS_FSYNC, OP_FS_LINK,
     OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_READLINK, OP_FS_RENAME, OP_FS_STAT,
     OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK, OP_FS_UTIMENS, OP_FS_WRITE, OP_IO_CLOSE,
     RING_EBUFFER_TOO_SMALL, RING_EIO, RING_EPERM, RING_OK, host_ring_submit_one,
@@ -215,6 +215,47 @@ pub(super) fn b_fs_write_sync(
         Ok(total) => Ok(JsValue::from_number(total as f64)),
         Err(cqe) => Err(throw_sys_error(rt, cqe_err(cqe), "write", None)),
     }
+}
+
+/// Non-blocking stream write (`OP_FS_WRITE` with `FS_WRITE_NONBLOCK`).
+/// Returns bytes written (`>= 0`), `-1` on `EAGAIN`/`EINTR`, or throws on
+/// fatal errors (`EPIPE`, `ECONNRESET`, `EBADF`, etc.).
+pub(super) fn b_fs_write_nonblock(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let buf_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let owned: Vec<u8>;
+    let slice: &[u8] = if let Some((bref, base, base_end)) = borrow_js_bytes(rt, buf_val) {
+        js_buf_slice(rt, bref, base, base_end)
+    } else {
+        owned = extract_bytes(rt, buf_val)?;
+        &owned
+    };
+    if slice.is_empty() {
+        return Ok(JsValue::from_i32(0));
+    }
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_WRITE,
+        flags: FS_WRITE_NONBLOCK,
+        handle: fd,
+        ptr: slice.as_ptr() as u32,
+        len: slice.len().min(MAX_IO_CHUNK_BYTES) as u32,
+        arg: u64::MAX,
+        ..GuestSqe::default()
+    });
+    if cqe.status < 0 {
+        let err = cqe_err(cqe);
+        if err == 11 || err == 4 {
+            // Linux EAGAIN (11) / EINTR (4): caller should enqueue async write.
+            return Ok(JsValue::from_i32(-1));
+        }
+        return Err(throw_sys_error(rt, err, "write", None));
+    }
+    Ok(JsValue::from_i32(cqe.status))
 }
 
 pub(super) fn b_fs_read_file_sync(

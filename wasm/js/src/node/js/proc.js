@@ -58,13 +58,72 @@
     return out;
   }
 
+  function parseStdioEntry(val, defaultMode) {
+    if (val === undefined || val === null) return defaultMode;
+    if (val === 'ignore') return 0;
+    if (val === 'pipe') return 1;
+    if (val === 'inherit') return 2;
+    const err = new TypeError(`Invalid stdio option: ${String(val)}`);
+    err.code = 'ERR_INVALID_ARG_VALUE';
+    throw err;
+  }
+
+  function normalizeStdio(stdioOpt, isFork, silent) {
+    if (stdioOpt === undefined || stdioOpt === null) {
+      if (isFork) return silent ? [1, 1, 1] : [2, 2, 2];
+      return [1, 1, 1];
+    }
+    if (typeof stdioOpt === 'string') {
+      const m = parseStdioEntry(stdioOpt, 1);
+      return [m, m, m];
+    }
+    if (Array.isArray(stdioOpt)) {
+      if (isFork && !stdioOpt.includes('ipc')) {
+        const err = new Error('Forked processes must have an IPC channel');
+        err.code = 'ERR_CHILD_PROCESS_IPC_REQUIRED';
+        throw err;
+      }
+      const def = isFork ? 1 : 1;
+      const modes = [
+        parseStdioEntry(stdioOpt[0], def),
+        parseStdioEntry(stdioOpt[1], def),
+        parseStdioEntry(stdioOpt[2], def),
+      ];
+      for (let i = 3; i < stdioOpt.length; i++) {
+        const v = stdioOpt[i];
+        if (v !== 'ipc' && v !== 'ignore' && v !== null && v !== undefined) {
+          const err = new TypeError(`Unsupported extra stdio descriptor at index ${i}: ${String(v)}`);
+          err.code = 'ERR_INVALID_ARG_VALUE';
+          throw err;
+        }
+      }
+      return modes;
+    }
+    const err = new TypeError('The "options.stdio" property must be a string or an Array');
+    err.code = 'ERR_INVALID_ARG_TYPE';
+    throw err;
+  }
+
+  function enforceSandboxArgv(execArgv) {
+    const sb = internal.sandboxArgv;
+    if (!Array.isArray(sb) || sb.length === 0) return execArgv;
+    const prefix = [];
+    for (const flag of sb) {
+      if (!execArgv.includes(flag)) prefix.push(flag);
+    }
+    return prefix.length > 0 ? prefix.concat(execArgv) : execArgv;
+  }
+
   function makePipeReadable(fd, onEof) {
     const { Readable } = internal.loadBuiltin('stream');
     const r = new Readable();
     let active = true;
+    let refed = true;
+    let readUd = 0;
     const pump = () => {
       if (!active || !fd) return;
-      b.fsReadAsync(fd, 65536, null, (status, data) => {
+      readUd = b.fsReadAsync(fd, 65536, null, (status, data) => {
+        readUd = 0;
         if (status <= 0) {
           active = false;
           try { b.fsCloseSync(fd); } catch (_) {}
@@ -74,7 +133,11 @@
         }
         r.push(wrapBuf(data));
         if (active) pump();
-      }, true);
+      }, refed);
+    };
+    r._setRef = (flag) => {
+      refed = Boolean(flag);
+      if (readUd) b.ioSetRef(readUd, refed);
     };
     pump();
     return r;
@@ -129,10 +192,11 @@
       argv = args.map(String);
     }
 
+    const stdioModes = normalizeStdio(opts.stdio, false, false);
     let info;
     try {
       const envArr = encodeEnvArray(opts.env !== undefined ? opts.env : g.process.env);
-      info = b.procSpawn(prog, argv, envArr, opts.cwd || null, true, true, true);
+      info = b.procSpawn(prog, argv, envArr, opts.cwd || null, stdioModes[0], stdioModes[1], stdioModes[2], false);
     } catch (err) {
       g.process.nextTick(() => child.emit('error', err));
       return child;
@@ -177,8 +241,18 @@
       child.killed = true;
       return b.procKill(child._handle, sigNum);
     };
-    child.ref = () => { if (child._waitUd) b.ioSetRef(child._waitUd, true); return child; };
-    child.unref = () => { if (child._waitUd) b.ioSetRef(child._waitUd, false); return child; };
+    child.ref = () => {
+      if (child._waitUd) b.ioSetRef(child._waitUd, true);
+      if (child.stdout && child.stdout._setRef) child.stdout._setRef(true);
+      if (child.stderr && child.stderr._setRef) child.stderr._setRef(true);
+      return child;
+    };
+    child.unref = () => {
+      if (child._waitUd) b.ioSetRef(child._waitUd, false);
+      if (child.stdout && child.stdout._setRef) child.stdout._setRef(false);
+      if (child.stderr && child.stderr._setRef) child.stderr._setRef(false);
+      return child;
+    };
     g.process.nextTick(() => child.emit('spawn'));
     return child;
   }
@@ -310,9 +384,10 @@
     child.channel = null;
 
     const execPath = opts.execPath ? String(opts.execPath) : g.process.execPath;
-    const execArgv = Array.isArray(opts.execArgv) ? opts.execArgv.map(String) : g.process.execArgv.slice();
+    const rawExecArgv = Array.isArray(opts.execArgv) ? opts.execArgv.map(String) : g.process.execArgv.slice();
+    const execArgv = enforceSandboxArgv(rawExecArgv);
     const argv = [...execArgv, modulePath, ...args.map(String)];
-    const silent = Boolean(opts.silent) || Array.isArray(opts.stdio);
+    const stdioModes = normalizeStdio(opts.stdio, true, Boolean(opts.silent));
     const baseEnv = opts.env !== undefined ? Object.assign({}, opts.env) : Object.assign({}, g.process.env);
     if (serialization === 'advanced') {
       baseEnv.NODE_CHANNEL_SERIALIZATION_MODE = 'advanced';
@@ -323,14 +398,23 @@
     let info;
     try {
       const envArr = encodeEnvArray(baseEnv);
-      info = b.procSpawn(execPath, argv, envArr, opts.cwd || null, silent, true, true, true);
+      info = b.procSpawn(
+        execPath,
+        argv,
+        envArr,
+        opts.cwd || null,
+        stdioModes[0],
+        stdioModes[1],
+        stdioModes[2],
+        true,
+      );
     } catch (err) {
       g.process.nextTick(() => child.emit('error', err));
       return child;
     }
 
     let exited = false;
-    let openStreams = (info.stdoutFd ? 1 : 0) + (info.stderrFd ? 1 : 0);
+    let openStreams = (info.stdoutFd ? 1 : 0) + (info.stderrFd ? 1 : 0) + (info.ipcFd ? 1 : 0);
     const maybeClose = () => {
       if (exited && openStreams <= 0) {
         child.emit('close', child.exitCode, child.signalCode);
@@ -347,25 +431,18 @@
 
     child._handle = info.handle;
     child.pid = info.pid;
-    if (silent) {
-      child.stdin = info.stdinFd ? makePipeWritable(info.stdinFd) : null;
-      child.stdout = info.stdoutFd ? makePipeReadable(info.stdoutFd, onPipeEof) : null;
-      child.stderr = info.stderrFd ? makePipeReadable(info.stderrFd, onPipeEof) : null;
-    } else {
-      // Match Node.js default (`silent: false`): inherit/forward child stdout &
-      // stderr to parent's stdio while leaving `child.stdout`/`stderr === null`.
-      if (info.stdoutFd) {
-        const r = makePipeReadable(info.stdoutFd, onPipeEof);
-        r.on('data', (chunk) => g.process.stdout.write(chunk));
-      }
-      if (info.stderrFd) {
-        const r = makePipeReadable(info.stderrFd, onPipeEof);
-        r.on('data', (chunk) => g.process.stderr.write(chunk));
-      }
-    }
+    child.stdin = info.stdinFd ? makePipeWritable(info.stdinFd) : null;
+    child.stdout = info.stdoutFd ? makePipeReadable(info.stdoutFd, onPipeEof) : null;
+    child.stderr = info.stderrFd ? makePipeReadable(info.stderrFd, onPipeEof) : null;
 
     if (info.ipcFd) {
-      internal.attachIpcChannel(info.ipcFd, child, serialization, true);
+      internal.attachIpcChannel(info.ipcFd, child, serialization, true, {
+        autoRefOnListener: false,
+        onClose: () => {
+          openStreams--;
+          maybeClose();
+        },
+      });
     }
 
     child._waitUd = b.procWaitAsync(info.handle, (status, waitStatus) => {
@@ -375,9 +452,11 @@
       child.signalCode = dec.signal;
       exited = true;
       if (child.stdin && child.stdin._closeFd) child.stdin._closeFd();
-      if (child.connected && typeof child.disconnect === 'function') child.disconnect();
       try { b.fsCloseSync(child._handle); } catch (_) {}
       child.emit('exit', child.exitCode, child.signalCode);
+      // Do NOT call `child.disconnect()` here: allow `pumpRead` to drain any
+      // buffered trailing IPC messages from the exited child until EOF before
+      // emitting 'disconnect' and 'close'.
       maybeClose();
     }, true);
 
@@ -389,11 +468,15 @@
     child.ref = () => {
       if (child._waitUd) b.ioSetRef(child._waitUd, true);
       if (child.channel) child.channel.ref();
+      if (child.stdout && child.stdout._setRef) child.stdout._setRef(true);
+      if (child.stderr && child.stderr._setRef) child.stderr._setRef(true);
       return child;
     };
     child.unref = () => {
       if (child._waitUd) b.ioSetRef(child._waitUd, false);
       if (child.channel) child.channel.unref();
+      if (child.stdout && child.stdout._setRef) child.stdout._setRef(false);
+      if (child.stderr && child.stderr._setRef) child.stderr._setRef(false);
       return child;
     };
     if (opts.signal) {

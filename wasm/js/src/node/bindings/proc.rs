@@ -4,9 +4,10 @@ use crate::gc::ObjectKind;
 use crate::host::{
     FS_OPEN_DIRECTORY, FS_OPEN_READ, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_OPENAT,
     OP_FS_READ, OP_FS_WRITE, OP_IO_CLOSE, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT,
-    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_IPC_CHANNEL, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN,
-    PROC_SPAWN_PIPE_STDOUT, RING_OK, host_next_sync_ud, host_ring_enter, host_ring_submit_one,
-    host_stash_cqes,
+    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_INHERIT_STDERR, PROC_SPAWN_INHERIT_STDIN,
+    PROC_SPAWN_INHERIT_STDOUT, PROC_SPAWN_IPC_CHANNEL, PROC_SPAWN_PIPE_STDERR,
+    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, RING_OK, host_next_sync_ud, host_ring_enter,
+    host_ring_submit_one, host_stash_cqes,
 };
 use crate::node::{PendingAsyncOp, RingFd, submit_async_op};
 use crate::runtime::Runtime;
@@ -95,19 +96,37 @@ pub(super) fn b_proc_spawn(
         && crate::node::node_state(rt)
             .is_none_or(|n| !n.boot().dirs.iter().any(|(h, _)| *h == cwd_handle));
 
-    let pipe_in = arg_bool(rt, args, 4);
-    let pipe_out = arg_bool(rt, args, 5);
-    let pipe_err = arg_bool(rt, args, 6);
+    let parse_stdio = |rt: &mut Runtime, idx: usize| -> JsResult<u8> {
+        let Some(&v) = args.get(idx) else {
+            return Ok(0);
+        };
+        if v.is_undefined() || v.is_null() {
+            return Ok(0);
+        }
+        if v.is_bool() {
+            return Ok(u8::from(rt.to_boolean(v)));
+        }
+        Ok(rt.to_number(v)?.clamp(0.0, 2.0) as u8)
+    };
+    let stdio_in = parse_stdio(rt, 4)?;
+    let stdio_out = parse_stdio(rt, 5)?;
+    let stdio_err = parse_stdio(rt, 6)?;
     let ipc_channel = arg_bool(rt, args, 7);
     let mut flags: u16 = 0;
-    if pipe_in {
+    if stdio_in == 1 {
         flags |= PROC_SPAWN_PIPE_STDIN;
+    } else if stdio_in == 2 {
+        flags |= PROC_SPAWN_INHERIT_STDIN;
     }
-    if pipe_out {
+    if stdio_out == 1 {
         flags |= PROC_SPAWN_PIPE_STDOUT;
+    } else if stdio_out == 2 {
+        flags |= PROC_SPAWN_INHERIT_STDOUT;
     }
-    if pipe_err {
+    if stdio_err == 1 {
         flags |= PROC_SPAWN_PIPE_STDERR;
+    } else if stdio_err == 2 {
+        flags |= PROC_SPAWN_INHERIT_STDERR;
     }
     if inherit_env {
         flags |= PROC_SPAWN_INHERIT_ENV;

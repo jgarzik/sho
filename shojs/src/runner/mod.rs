@@ -38,6 +38,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) workers: usize,
     pub(crate) policy: &'a SandboxPolicy,
     pub(crate) argv: Vec<String>,
+    pub(crate) exec_argv: &'a [String],
     pub(crate) conditions: &'a [String],
     pub(crate) preloads: &'a [String],
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
@@ -148,6 +149,7 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) policy: &'a SandboxPolicy,
     pub(super) fuel: u64,
     pub(super) argv: Vec<String>,
+    pub(super) exec_argv: Vec<String>,
     pub(super) cwd_override: Option<String>,
     pub(super) attach_stdio: bool,
     pub(super) stdio_override: Option<(RawFd, RawFd)>,
@@ -251,6 +253,8 @@ pub(super) struct NodeDomain {
     h_parent_tx: u32,
     h_ipc_fd: u32,
     ipc_serialization: String,
+    exec_argv: Vec<String>,
+    sandbox_argv: Vec<String>,
     dirs: Vec<(u32, String, bool)>,
     no_strip_types: bool,
     test_name_pattern: Option<String>,
@@ -329,6 +333,7 @@ impl NodeDomain {
             modules: cfg.modules.clone(),
             policy: cfg.policy.clone(),
             fuel: cfg.fuel,
+            exec_argv: cfg.exec_argv.clone(),
             conditions: cfg.conditions,
             active_workers: cfg.active_workers,
             code_cache: cfg.code_cache.clone(),
@@ -395,6 +400,8 @@ impl NodeDomain {
             h_parent_tx,
             h_ipc_fd,
             ipc_serialization,
+            exec_argv: cfg.exec_argv,
+            sandbox_argv: cfg.policy.to_cli_args(),
             dirs,
             no_strip_types: cfg.no_strip_types,
             test_name_pattern: cfg.test_name_pattern,
@@ -429,6 +436,12 @@ impl NodeDomain {
         }
         for r in params.preloads {
             push_boot_kv(&mut out, "require", r);
+        }
+        for ea in &self.exec_argv {
+            push_boot_kv(&mut out, "exec_arg", ea);
+        }
+        for sa in &self.sandbox_argv {
+            push_boot_kv(&mut out, "sandbox_arg", sa);
         }
         if let Some(ep) = params.entry_path {
             push_boot_kv(&mut out, "entry", ep);
@@ -646,6 +659,7 @@ pub(crate) fn run_js_script(
         policy: opts.policy,
         fuel: opts.fuel,
         argv: opts.argv,
+        exec_argv: opts.exec_argv.to_vec(),
         cwd_override: None,
         attach_stdio: true,
         stdio_override: None,
