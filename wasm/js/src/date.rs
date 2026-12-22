@@ -1,8 +1,10 @@
 //! ECMAScript `Date` built-in object (ECMA-262 21.4) backed by `OP_CLOCK_NOW`
 //! (`host_clock_now_ms()`) with deterministic UTC timezone offset `0`.
 
-use crate::builtins::{define_data, define_method, link_ctor_proto};
-use crate::gc::{JsObject, NativeFn, ObjectKind, PropertyAttrs};
+use crate::builtins::{
+    install_global_ctor, install_method_alias, install_methods, install_sym_method,
+};
+use crate::gc::{DateFn, JsObject, ObjectKind, PropertyAttrs};
 use crate::host::host_clock_now_ms;
 use crate::intern::{SYM_TO_STRING, SYM_VALUE_OF, SYM_WK_TO_PRIMITIVE};
 use crate::runtime::Runtime;
@@ -434,76 +436,67 @@ fn parse_rfc2822_like(s: &str) -> Option<f64> {
 
 pub fn install_date_builtins(rt: &mut Runtime, global: GcRef) {
     let date_proto = rt.intrinsics.date_proto;
-    let date_ctor = rt.alloc_native_fn("Date", NativeFn::DateCtor, 7, true);
-    link_ctor_proto(rt, date_ctor, date_proto);
-    define_method(rt, date_ctor, "now", NativeFn::DateNow, 0);
-    define_method(rt, date_ctor, "parse", NativeFn::DateParse, 1);
-    define_method(rt, date_ctor, "UTC", NativeFn::DateUTC, 7);
+    let date_ctor = install_global_ctor(rt, global, DateFn::Ctor, date_proto);
+    install_methods(rt, date_ctor, &[DateFn::Now, DateFn::Parse, DateFn::Utc]);
 
-    for (name, func, arity) in [
-        ("getTime", NativeFn::DateProtoGetTime, 0),
-        ("valueOf", NativeFn::DateProtoGetTime, 0),
-        ("getTimezoneOffset", NativeFn::DateProtoGetTimezoneOffset, 0),
-        ("getFullYear", NativeFn::DateProtoGetFullYear, 0),
-        ("getUTCFullYear", NativeFn::DateProtoGetFullYear, 0),
-        ("getYear", NativeFn::DateProtoGetYear, 0),
-        ("getMonth", NativeFn::DateProtoGetMonth, 0),
-        ("getUTCMonth", NativeFn::DateProtoGetMonth, 0),
-        ("getDate", NativeFn::DateProtoGetDate, 0),
-        ("getUTCDate", NativeFn::DateProtoGetDate, 0),
-        ("getDay", NativeFn::DateProtoGetDay, 0),
-        ("getUTCDay", NativeFn::DateProtoGetDay, 0),
-        ("getHours", NativeFn::DateProtoGetHours, 0),
-        ("getUTCHours", NativeFn::DateProtoGetHours, 0),
-        ("getMinutes", NativeFn::DateProtoGetMinutes, 0),
-        ("getUTCMinutes", NativeFn::DateProtoGetMinutes, 0),
-        ("getSeconds", NativeFn::DateProtoGetSeconds, 0),
-        ("getUTCSeconds", NativeFn::DateProtoGetSeconds, 0),
-        ("getMilliseconds", NativeFn::DateProtoGetMilliseconds, 0),
-        ("getUTCMilliseconds", NativeFn::DateProtoGetMilliseconds, 0),
-        ("setTime", NativeFn::DateProtoSetTime, 1),
-        ("setFullYear", NativeFn::DateProtoSetFullYear, 3),
-        ("setUTCFullYear", NativeFn::DateProtoSetFullYear, 3),
-        ("setMonth", NativeFn::DateProtoSetMonth, 2),
-        ("setUTCMonth", NativeFn::DateProtoSetMonth, 2),
-        ("setDate", NativeFn::DateProtoSetDate, 1),
-        ("setUTCDate", NativeFn::DateProtoSetDate, 1),
-        ("setHours", NativeFn::DateProtoSetHours, 4),
-        ("setUTCHours", NativeFn::DateProtoSetHours, 4),
-        ("setMinutes", NativeFn::DateProtoSetMinutes, 3),
-        ("setUTCMinutes", NativeFn::DateProtoSetMinutes, 3),
-        ("setSeconds", NativeFn::DateProtoSetSeconds, 2),
-        ("setUTCSeconds", NativeFn::DateProtoSetSeconds, 2),
-        ("setMilliseconds", NativeFn::DateProtoSetMilliseconds, 1),
-        ("setUTCMilliseconds", NativeFn::DateProtoSetMilliseconds, 1),
-        ("toISOString", NativeFn::DateProtoToISOString, 0),
-        ("toUTCString", NativeFn::DateProtoToUTCString, 0),
-        ("toGMTString", NativeFn::DateProtoToUTCString, 0),
-        ("toString", NativeFn::DateProtoToString, 0),
-        ("toDateString", NativeFn::DateProtoToDateString, 0),
-        ("toTimeString", NativeFn::DateProtoToTimeString, 0),
-        ("toJSON", NativeFn::DateProtoToJSON, 1),
-    ] {
-        define_method(rt, date_proto, name, func, arity);
-    }
-    let to_prim_fn = rt.alloc_native_fn(
-        "[Symbol.toPrimitive]",
-        NativeFn::DateProtoToPrimitive,
-        1,
-        false,
+    install_methods(
+        rt,
+        date_proto,
+        &[
+            DateFn::ProtoGetTime,
+            DateFn::ProtoGetTimezoneOffset,
+            DateFn::ProtoGetFullYear,
+            DateFn::ProtoGetYear,
+            DateFn::ProtoGetMonth,
+            DateFn::ProtoGetDate,
+            DateFn::ProtoGetDay,
+            DateFn::ProtoGetHours,
+            DateFn::ProtoGetMinutes,
+            DateFn::ProtoGetSeconds,
+            DateFn::ProtoGetMilliseconds,
+            DateFn::ProtoSetTime,
+            DateFn::ProtoSetFullYear,
+            DateFn::ProtoSetMonth,
+            DateFn::ProtoSetDate,
+            DateFn::ProtoSetHours,
+            DateFn::ProtoSetMinutes,
+            DateFn::ProtoSetSeconds,
+            DateFn::ProtoSetMilliseconds,
+            DateFn::ProtoToISOString,
+            DateFn::ProtoToUTCString,
+            DateFn::ProtoToString,
+            DateFn::ProtoToDateString,
+            DateFn::ProtoToTimeString,
+            DateFn::ProtoToJSON,
+        ],
     );
-    rt.define_own_data_property(
+    for (alias, func, arity) in [
+        ("valueOf", DateFn::ProtoGetTime, 0),
+        ("getUTCFullYear", DateFn::ProtoGetFullYear, 0),
+        ("getUTCMonth", DateFn::ProtoGetMonth, 0),
+        ("getUTCDate", DateFn::ProtoGetDate, 0),
+        ("getUTCDay", DateFn::ProtoGetDay, 0),
+        ("getUTCHours", DateFn::ProtoGetHours, 0),
+        ("getUTCMinutes", DateFn::ProtoGetMinutes, 0),
+        ("getUTCSeconds", DateFn::ProtoGetSeconds, 0),
+        ("getUTCMilliseconds", DateFn::ProtoGetMilliseconds, 0),
+        ("setUTCFullYear", DateFn::ProtoSetFullYear, 3),
+        ("setUTCMonth", DateFn::ProtoSetMonth, 2),
+        ("setUTCDate", DateFn::ProtoSetDate, 1),
+        ("setUTCHours", DateFn::ProtoSetHours, 4),
+        ("setUTCMinutes", DateFn::ProtoSetMinutes, 3),
+        ("setUTCSeconds", DateFn::ProtoSetSeconds, 2),
+        ("setUTCMilliseconds", DateFn::ProtoSetMilliseconds, 1),
+        ("toGMTString", DateFn::ProtoToUTCString, 0),
+    ] {
+        install_method_alias(rt, date_proto, alias, func, arity);
+    }
+    install_sym_method(
+        rt,
         date_proto,
         SYM_WK_TO_PRIMITIVE,
-        JsValue::from_object(to_prim_fn),
+        DateFn::ProtoToPrimitive,
         PropertyAttrs::new(false, false, true),
-    );
-    define_data(
-        rt,
-        global,
-        "Date",
-        JsValue::from_object(date_ctor),
-        PropertyAttrs::METHOD_DEFAULT,
     );
 }
 
@@ -575,14 +568,14 @@ fn compute_date_from_fields(rt: &mut Runtime, args: &[JsValue]) -> JsResult<f64>
 
 pub fn call_date_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: DateFn,
     this_arg: JsValue,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::DateCtor => {
+        DateFn::Ctor => {
             if !is_construct {
                 let now = host_clock_now_ms() as f64;
                 return Ok(rt.alloc_string(format_to_string(now)));
@@ -611,22 +604,22 @@ pub fn call_date_native(
             obj.kind = ObjectKind::Date(dv);
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
-        NativeFn::DateNow => Ok(JsValue::from_number(host_clock_now_ms() as f64)),
-        NativeFn::DateParse => {
+        DateFn::Now => Ok(JsValue::from_number(host_clock_now_ms() as f64)),
+        DateFn::Parse => {
             let s = rt.to_string_rust(arg(0))?;
             Ok(JsValue::from_number(parse_date_string(&s)))
         }
-        NativeFn::DateUTC => {
+        DateFn::Utc => {
             if args.is_empty() {
                 return Ok(JsValue::from_number(f64::NAN));
             }
             Ok(JsValue::from_number(compute_date_from_fields(rt, args)?))
         }
-        NativeFn::DateProtoGetTime => {
+        DateFn::ProtoGetTime => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(t))
         }
-        NativeFn::DateProtoGetTimezoneOffset => {
+        DateFn::ProtoGetTimezoneOffset => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -634,7 +627,7 @@ pub fn call_date_native(
                 0.0
             }))
         }
-        NativeFn::DateProtoGetFullYear => {
+        DateFn::ProtoGetFullYear => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -642,7 +635,7 @@ pub fn call_date_native(
                 decompose(t).0 as f64
             }))
         }
-        NativeFn::DateProtoGetYear => {
+        DateFn::ProtoGetYear => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -650,7 +643,7 @@ pub fn call_date_native(
                 (decompose(t).0 - 1900) as f64
             }))
         }
-        NativeFn::DateProtoGetMonth => {
+        DateFn::ProtoGetMonth => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -658,7 +651,7 @@ pub fn call_date_native(
                 decompose(t).1 as f64
             }))
         }
-        NativeFn::DateProtoGetDate => {
+        DateFn::ProtoGetDate => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -666,7 +659,7 @@ pub fn call_date_native(
                 decompose(t).2 as f64
             }))
         }
-        NativeFn::DateProtoGetDay => {
+        DateFn::ProtoGetDay => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -674,7 +667,7 @@ pub fn call_date_native(
                 decompose(t).3 as f64
             }))
         }
-        NativeFn::DateProtoGetHours => {
+        DateFn::ProtoGetHours => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -682,7 +675,7 @@ pub fn call_date_native(
                 decompose(t).4 as f64
             }))
         }
-        NativeFn::DateProtoGetMinutes => {
+        DateFn::ProtoGetMinutes => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -690,7 +683,7 @@ pub fn call_date_native(
                 decompose(t).5 as f64
             }))
         }
-        NativeFn::DateProtoGetSeconds => {
+        DateFn::ProtoGetSeconds => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -698,7 +691,7 @@ pub fn call_date_native(
                 decompose(t).6 as f64
             }))
         }
-        NativeFn::DateProtoGetMilliseconds => {
+        DateFn::ProtoGetMilliseconds => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(JsValue::from_number(if t.is_nan() {
                 f64::NAN
@@ -706,12 +699,12 @@ pub fn call_date_native(
                 decompose(t).7 as f64
             }))
         }
-        NativeFn::DateProtoSetTime => {
+        DateFn::ProtoSetTime => {
             let (r, _) = require_date(rt, this_arg)?;
             let v = rt.to_number(arg(0))?;
             Ok(set_date_value(rt, r, v))
         }
-        NativeFn::DateProtoSetFullYear => {
+        DateFn::ProtoSetFullYear => {
             let (r, old_t) = require_date(rt, this_arg)?;
             let t = if old_t.is_nan() { 0.0 } else { old_t };
             let (_, old_m, old_d, _, _, _, _, _) = decompose(t);
@@ -729,7 +722,7 @@ pub fn call_date_native(
             let new_t = make_date(make_day(y, m, dt), time_within_day(t) as f64);
             Ok(set_date_value(rt, r, new_t))
         }
-        NativeFn::DateProtoSetMonth => {
+        DateFn::ProtoSetMonth => {
             let (r, t) = require_date(rt, this_arg)?;
             let m = rt.to_number(arg(0))?;
             let has_dt = args.len() >= 2;
@@ -742,7 +735,7 @@ pub fn call_date_native(
             let new_t = make_date(make_day(y as f64, m, dt), time_within_day(t) as f64);
             Ok(set_date_value(rt, r, new_t))
         }
-        NativeFn::DateProtoSetDate => {
+        DateFn::ProtoSetDate => {
             let (r, t) = require_date(rt, this_arg)?;
             let dt = rt.to_number(arg(0))?;
             if t.is_nan() {
@@ -752,7 +745,7 @@ pub fn call_date_native(
             let new_t = make_date(make_day(y as f64, m as f64, dt), time_within_day(t) as f64);
             Ok(set_date_value(rt, r, new_t))
         }
-        NativeFn::DateProtoSetHours => {
+        DateFn::ProtoSetHours => {
             let (r, t) = require_date(rt, this_arg)?;
             let h = rt.to_number(arg(0))?;
             let has_min = args.len() >= 2;
@@ -776,7 +769,7 @@ pub fn call_date_native(
             );
             Ok(set_date_value(rt, r, new_t))
         }
-        NativeFn::DateProtoSetMinutes => {
+        DateFn::ProtoSetMinutes => {
             let (r, t) = require_date(rt, this_arg)?;
             let min = rt.to_number(arg(0))?;
             let has_s = args.len() >= 2;
@@ -798,7 +791,7 @@ pub fn call_date_native(
             );
             Ok(set_date_value(rt, r, new_t))
         }
-        NativeFn::DateProtoSetSeconds => {
+        DateFn::ProtoSetSeconds => {
             let (r, t) = require_date(rt, this_arg)?;
             let s = rt.to_number(arg(0))?;
             let has_ms = args.len() >= 2;
@@ -818,7 +811,7 @@ pub fn call_date_native(
             );
             Ok(set_date_value(rt, r, new_t))
         }
-        NativeFn::DateProtoSetMilliseconds => {
+        DateFn::ProtoSetMilliseconds => {
             let (r, t) = require_date(rt, this_arg)?;
             let ms = rt.to_number(arg(0))?;
             if t.is_nan() {
@@ -828,7 +821,7 @@ pub fn call_date_native(
             let new_t = make_date(day(t) as f64, make_time(h as f64, min as f64, s as f64, ms));
             Ok(set_date_value(rt, r, new_t))
         }
-        NativeFn::DateProtoToISOString => {
+        DateFn::ProtoToISOString => {
             let (_, t) = require_date(rt, this_arg)?;
             let Some(s) = format_iso_string(t) else {
                 rt.throw_range_error("Invalid time value");
@@ -836,23 +829,23 @@ pub fn call_date_native(
             };
             Ok(rt.alloc_string(s))
         }
-        NativeFn::DateProtoToUTCString => {
+        DateFn::ProtoToUTCString => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(rt.alloc_string(format_utc_string(t)))
         }
-        NativeFn::DateProtoToString => {
+        DateFn::ProtoToString => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(rt.alloc_string(format_to_string(t)))
         }
-        NativeFn::DateProtoToDateString => {
+        DateFn::ProtoToDateString => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(rt.alloc_string(format_date_string(t)))
         }
-        NativeFn::DateProtoToTimeString => {
+        DateFn::ProtoToTimeString => {
             let (_, t) = require_date(rt, this_arg)?;
             Ok(rt.alloc_string(format_time_string(t)))
         }
-        NativeFn::DateProtoToJSON => {
+        DateFn::ProtoToJSON => {
             if !this_arg.is_object() {
                 rt.throw_type_error("Date.prototype.toJSON called on non-object");
                 return Err(JsThrow);
@@ -867,7 +860,7 @@ pub fn call_date_native(
             let method = rt.get_property_sym(this_arg, sym)?;
             rt.call_value(method, this_arg, &[])
         }
-        NativeFn::DateProtoToPrimitive => {
+        DateFn::ProtoToPrimitive => {
             if !this_arg.is_object() {
                 rt.throw_type_error("Date.prototype[Symbol.toPrimitive] called on non-object");
                 return Err(JsThrow);
@@ -898,6 +891,5 @@ pub fn call_date_native(
             rt.throw_type_error("Cannot convert Date object to primitive value");
             Err(JsThrow)
         }
-        _ => unreachable!("unexpected NativeFn in call_date_native"),
     }
 }

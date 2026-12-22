@@ -9,9 +9,10 @@
 use crate::fxhash::FxHashSet as HashSet;
 
 use crate::builtins::{
-    alloc_rooted_empty_array, define_data, define_method, define_to_string_tag, push_array_elem,
+    alloc_rooted_empty_array, define_data, define_to_string_tag, install_method, install_methods,
+    push_array_elem,
 };
-use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs, ProxyData};
+use crate::gc::{JsFunction, JsObject, ObjectKind, PropertyAttrs, ProxyData, ProxyReflectFn};
 use crate::intern::{
     SYM_CONFIGURABLE, SYM_ENUMERABLE, SYM_GET, SYM_LENGTH, SYM_SET, SYM_VALUE, SYM_WRITABLE,
 };
@@ -23,8 +24,8 @@ pub fn install_proxy_and_reflect(rt: &mut Runtime, global: GcRef) {
     let obj_proto = rt.intrinsics.object_proto;
 
     // `Proxy` constructor (no `.prototype` property per ECMA-262 28.2.2)
-    let proxy_ctor = rt.alloc_native_fn("Proxy", NativeFn::ProxyCtor, 2, true);
-    define_method(rt, proxy_ctor, "revocable", NativeFn::ProxyRevocable, 2);
+    let proxy_ctor = rt.alloc_native_builtin(ProxyReflectFn::ProxyCtor);
+    install_method(rt, proxy_ctor, ProxyReflectFn::ProxyRevocable);
     define_data(
         rt,
         global,
@@ -35,27 +36,25 @@ pub fn install_proxy_and_reflect(rt: &mut Runtime, global: GcRef) {
 
     // `Reflect` namespace object
     let reflect = rt.alloc_object_with_proto(Some(obj_proto));
-    for (name, func, arity) in [
-        ("apply", NativeFn::ReflectApply, 3),
-        ("construct", NativeFn::ReflectConstruct, 2),
-        ("defineProperty", NativeFn::ReflectDefineProperty, 3),
-        ("deleteProperty", NativeFn::ReflectDeleteProperty, 2),
-        ("get", NativeFn::ReflectGet, 2),
-        (
-            "getOwnPropertyDescriptor",
-            NativeFn::ReflectGetOwnPropertyDescriptor,
-            2,
-        ),
-        ("getPrototypeOf", NativeFn::ReflectGetPrototypeOf, 1),
-        ("has", NativeFn::ReflectHas, 2),
-        ("isExtensible", NativeFn::ReflectIsExtensible, 1),
-        ("ownKeys", NativeFn::ReflectOwnKeys, 1),
-        ("preventExtensions", NativeFn::ReflectPreventExtensions, 1),
-        ("set", NativeFn::ReflectSet, 3),
-        ("setPrototypeOf", NativeFn::ReflectSetPrototypeOf, 2),
-    ] {
-        define_method(rt, reflect, name, func, arity);
-    }
+    install_methods(
+        rt,
+        reflect,
+        &[
+            ProxyReflectFn::ReflectApply,
+            ProxyReflectFn::ReflectConstruct,
+            ProxyReflectFn::ReflectDefineProperty,
+            ProxyReflectFn::ReflectDeleteProperty,
+            ProxyReflectFn::ReflectGet,
+            ProxyReflectFn::ReflectGetOwnPropertyDescriptor,
+            ProxyReflectFn::ReflectGetPrototypeOf,
+            ProxyReflectFn::ReflectHas,
+            ProxyReflectFn::ReflectIsExtensible,
+            ProxyReflectFn::ReflectOwnKeys,
+            ProxyReflectFn::ReflectPreventExtensions,
+            ProxyReflectFn::ReflectSet,
+            ProxyReflectFn::ReflectSetPrototypeOf,
+        ],
+    );
     define_to_string_tag(rt, reflect, "Reflect");
     define_data(
         rt,
@@ -1002,13 +1001,13 @@ pub fn proxy_construct(
 
 pub fn call_proxy_or_reflect(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: ProxyReflectFn,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::ProxyCtor => {
+        ProxyReflectFn::ProxyCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Proxy requires 'new'");
                 return Err(JsThrow);
@@ -1016,7 +1015,7 @@ pub fn call_proxy_or_reflect(
             let p = proxy_create(rt, arg(0), arg(1))?;
             Ok(JsValue::from_object(p))
         }
-        NativeFn::ProxyRevocable => {
+        ProxyReflectFn::ProxyRevocable => {
             let p = proxy_create(rt, arg(0), arg(1))?;
             let p_val = JsValue::from_object(p);
             rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
@@ -1049,7 +1048,7 @@ pub fn call_proxy_or_reflect(
         }
 
         // ---- Reflect.* ----
-        NativeFn::ReflectApply => {
+        ProxyReflectFn::ReflectApply => {
             let target = arg(0);
             if !rt.is_callable(target) {
                 rt.throw_type_error("Reflect.apply called on non-callable target");
@@ -1058,7 +1057,7 @@ pub fn call_proxy_or_reflect(
             let arg_list = create_list_from_array_like(rt, arg(2))?;
             rt.call_value(target, arg(1), &arg_list)
         }
-        NativeFn::ReflectConstruct => {
+        ProxyReflectFn::ReflectConstruct => {
             let target = arg(0);
             if !rt.is_constructor(target) {
                 rt.throw_type_error("Reflect.construct target is not a constructor");
@@ -1072,7 +1071,7 @@ pub fn call_proxy_or_reflect(
             let arg_list = create_list_from_array_like(rt, arg(1))?;
             rt.construct_value_with_new_target(target, &arg_list, new_target)
         }
-        NativeFn::ReflectDefineProperty => {
+        ProxyReflectFn::ReflectDefineProperty => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.defineProperty called on non-object");
                 return Err(JsThrow);
@@ -1081,7 +1080,7 @@ pub fn call_proxy_or_reflect(
             let ok = mop_define_own_property(rt, target_ref, key, arg(2))?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectDeleteProperty => {
+        ProxyReflectFn::ReflectDeleteProperty => {
             if !arg(0).is_object() {
                 rt.throw_type_error("Reflect.deleteProperty called on non-object");
                 return Err(JsThrow);
@@ -1090,7 +1089,7 @@ pub fn call_proxy_or_reflect(
             let ok = rt.delete_property_sym(arg(0), key, false)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectGet => {
+        ProxyReflectFn::ReflectGet => {
             if !arg(0).is_object() {
                 rt.throw_type_error("Reflect.get called on non-object");
                 return Err(JsThrow);
@@ -1099,7 +1098,7 @@ pub fn call_proxy_or_reflect(
             let receiver = if args.len() >= 3 { arg(2) } else { arg(0) };
             rt.get_property_sym_with_receiver(arg(0), key, receiver)
         }
-        NativeFn::ReflectGetOwnPropertyDescriptor => {
+        ProxyReflectFn::ReflectGetOwnPropertyDescriptor => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.getOwnPropertyDescriptor called on non-object");
                 return Err(JsThrow);
@@ -1107,7 +1106,7 @@ pub fn call_proxy_or_reflect(
             let key = rt.to_property_key(arg(1))?;
             mop_get_own_property_descriptor(rt, target_ref, key)
         }
-        NativeFn::ReflectGetPrototypeOf => {
+        ProxyReflectFn::ReflectGetPrototypeOf => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.getPrototypeOf called on non-object");
                 return Err(JsThrow);
@@ -1115,7 +1114,7 @@ pub fn call_proxy_or_reflect(
             let proto = mop_get_prototype_of(rt, target_ref)?;
             Ok(proto.map_or(JsValue::NULL, JsValue::from_object))
         }
-        NativeFn::ReflectHas => {
+        ProxyReflectFn::ReflectHas => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.has called on non-object");
                 return Err(JsThrow);
@@ -1124,7 +1123,7 @@ pub fn call_proxy_or_reflect(
             let ok = mop_has_property(rt, target_ref, key)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectIsExtensible => {
+        ProxyReflectFn::ReflectIsExtensible => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.isExtensible called on non-object");
                 return Err(JsThrow);
@@ -1132,7 +1131,7 @@ pub fn call_proxy_or_reflect(
             let ok = mop_is_extensible(rt, target_ref)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectOwnKeys => {
+        ProxyReflectFn::ReflectOwnKeys => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.ownKeys called on non-object");
                 return Err(JsThrow);
@@ -1145,7 +1144,7 @@ pub fn call_proxy_or_reflect(
             }
             Ok(out_val)
         }
-        NativeFn::ReflectPreventExtensions => {
+        ProxyReflectFn::ReflectPreventExtensions => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.preventExtensions called on non-object");
                 return Err(JsThrow);
@@ -1153,7 +1152,7 @@ pub fn call_proxy_or_reflect(
             let ok = mop_prevent_extensions(rt, target_ref)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectSet => {
+        ProxyReflectFn::ReflectSet => {
             if !arg(0).is_object() {
                 rt.throw_type_error("Reflect.set called on non-object");
                 return Err(JsThrow);
@@ -1163,7 +1162,7 @@ pub fn call_proxy_or_reflect(
             let ok = rt.set_property_sym_with_receiver(arg(0), key, arg(2), receiver, false)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectSetPrototypeOf => {
+        ProxyReflectFn::ReflectSetPrototypeOf => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.setPrototypeOf called on non-object");
                 return Err(JsThrow);
@@ -1179,6 +1178,5 @@ pub fn call_proxy_or_reflect(
             let ok = mop_set_prototype_of(rt, target_ref, proto)?;
             Ok(JsValue::from_bool(ok))
         }
-        _ => unreachable!("unexpected NativeFn in call_proxy_or_reflect"),
     }
 }

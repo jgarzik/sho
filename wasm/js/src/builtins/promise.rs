@@ -1,20 +1,55 @@
 //! `Promise` constructor, prototype, and combinator built-in dispatch.
 
-use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PromiseCombinatorMode, PropertyAttrs};
-use crate::intern::SYM_THEN;
+use crate::gc::{
+    JsFunction, JsObject, ObjectKind, PromiseCombinatorMode, PromiseFn, PropertyAttrs,
+};
+use crate::intern::{SYM_THEN, SYM_WK_SPECIES};
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
-use crate::value::{JsResult, JsThrow, JsValue};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue};
+
+use super::{define_to_string_tag, install_global_ctor, install_methods, install_sym_getter};
+
+pub(super) fn install_promise_builtins(rt: &mut Runtime, global: GcRef) {
+    let prom_proto = rt.intrinsics.promise_proto;
+    let prom_ctor = install_global_ctor(rt, global, PromiseFn::Ctor, prom_proto);
+    rt.intrinsics.promise_ctor = prom_ctor;
+    install_methods(
+        rt,
+        prom_ctor,
+        &[
+            PromiseFn::Resolve,
+            PromiseFn::Reject,
+            PromiseFn::All,
+            PromiseFn::AllSettled,
+            PromiseFn::Any,
+            PromiseFn::Race,
+            PromiseFn::WithResolvers,
+            PromiseFn::Try,
+        ],
+    );
+    install_sym_getter(rt, prom_ctor, SYM_WK_SPECIES, PromiseFn::Species);
+    install_methods(
+        rt,
+        prom_proto,
+        &[
+            PromiseFn::ProtoThen,
+            PromiseFn::ProtoCatch,
+            PromiseFn::ProtoFinally,
+        ],
+    );
+    define_to_string_tag(rt, prom_proto, "Promise");
+}
 
 pub(super) fn call_promise_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: PromiseFn,
     this_arg: JsValue,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::PromiseCtor => {
+        PromiseFn::Ctor => {
             if !is_construct {
                 rt.throw_type_error("Promise constructor cannot be invoked without 'new'");
                 return Err(JsThrow);
@@ -42,23 +77,23 @@ pub(super) fn call_promise_native(
             }
             Ok(p_val)
         }
-        NativeFn::PromiseResolve => rt.promise_resolve_ctor(this_arg, arg(0)),
-        NativeFn::PromiseReject => {
+        PromiseFn::Resolve => rt.promise_resolve_ctor(this_arg, arg(0)),
+        PromiseFn::Reject => {
             let (promise, _resolve, reject) = rt.new_promise_capability(this_arg)?;
             rt.root_push_all(&[promise, reject])?;
             rt.call_value(reject, JsValue::UNDEFINED, &[arg(0)])?;
             Ok(promise)
         }
-        NativeFn::PromiseSpecies => Ok(this_arg),
-        NativeFn::PromiseAll => promise_all(rt, this_arg, arg(0)),
-        NativeFn::PromiseAllSettled => {
+        PromiseFn::Species => Ok(this_arg),
+        PromiseFn::All => promise_all(rt, this_arg, arg(0)),
+        PromiseFn::AllSettled => {
             promise_combinator(rt, this_arg, arg(0), CombinatorKind::AllSettled)
         }
-        NativeFn::PromiseAny => promise_combinator(rt, this_arg, arg(0), CombinatorKind::Any),
-        NativeFn::PromiseRace => promise_race(rt, this_arg, arg(0)),
-        NativeFn::PromiseWithResolvers => promise_with_resolvers(rt, this_arg),
-        NativeFn::PromiseTry => promise_try(rt, this_arg, args),
-        NativeFn::PromiseProtoThen => {
+        PromiseFn::Any => promise_combinator(rt, this_arg, arg(0), CombinatorKind::Any),
+        PromiseFn::Race => promise_race(rt, this_arg, arg(0)),
+        PromiseFn::WithResolvers => promise_with_resolvers(rt, this_arg),
+        PromiseFn::Try => promise_try(rt, this_arg, args),
+        PromiseFn::ProtoThen => {
             let Some(p_ref) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Promise.prototype.then requires a Promise");
                 return Err(JsThrow);
@@ -100,11 +135,11 @@ pub(super) fn call_promise_native(
             rt.perform_promise_then(p_ref, arg(0), arg(1), resolve, reject);
             Ok(child_val)
         }
-        NativeFn::PromiseProtoCatch => {
+        PromiseFn::ProtoCatch => {
             let then_fn = rt.get_property_sym(this_arg, SYM_THEN)?;
             rt.call_value(then_fn, this_arg, &[JsValue::UNDEFINED, arg(0)])
         }
-        NativeFn::PromiseProtoFinally => {
+        PromiseFn::ProtoFinally => {
             if !this_arg.is_object() {
                 rt.throw_type_error("Promise.prototype.finally called on non-object");
                 return Err(JsThrow);
@@ -126,8 +161,6 @@ pub(super) fn call_promise_native(
             let then_fn = rt.get_property_sym(this_arg, SYM_THEN)?;
             rt.call_value(then_fn, this_arg, &[then_fin, catch_fin])
         }
-
-        _ => unreachable!("unexpected NativeFn in promise"),
     }
 }
 

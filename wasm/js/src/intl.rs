@@ -18,7 +18,7 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_integer_or_infinity};
 // Public NativeFn & ObjectKind Payloads
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntlFn {
     GetCanonicalLocales,
     SupportedValuesOf,

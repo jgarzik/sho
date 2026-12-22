@@ -23,7 +23,7 @@ const MAX_EPOCH_NS: i128 = 8_640_000_000_000_000_000_000; // ±8.64e21 ns
 // Public NativeFn & ObjectKind Payloads
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TemporalFn {
     NowTimeZoneId,
     NowInstant,

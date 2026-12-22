@@ -2,55 +2,166 @@
 //! iterator wrappers, and `%AsyncIteratorPrototype%` built-in dispatch.
 
 use crate::gc::{
-    IteratorHelperData, IteratorHelperKind, IteratorHelperState, JsObject, NativeFn, ObjectKind,
+    ArrayFn, CollectionFn, IteratorFn, IteratorHelperData, IteratorHelperKind, IteratorHelperState,
+    JsObject, ObjectKind, PropertyAttrs, StringFn,
 };
-use crate::intern::{SYM_CONSTRUCTOR, SYM_NEXT, SYM_WK_ITERATOR, SYM_WK_TO_STRING_TAG};
+use crate::intern::{
+    SYM_CONSTRUCTOR, SYM_NEXT, SYM_PROTOTYPE, SYM_WK_ASYNC_ITERATOR, SYM_WK_ITERATOR,
+    SYM_WK_TO_STRING_TAG,
+};
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_integer_or_infinity};
 
+use super::{
+    define_data, define_to_string_tag, install_accessor, install_method, install_methods,
+    install_sym_method,
+};
+
+pub(super) fn install_iterator_builtins(rt: &mut Runtime, global: GcRef) {
+    let iter_proto = rt.intrinsics.iterator_proto;
+    let iter_ctor = rt.alloc_native_builtin(IteratorFn::Ctor);
+    rt.intrinsics.iterator_ctor = iter_ctor;
+    rt.define_own_data_property(
+        iter_ctor,
+        SYM_PROTOTYPE,
+        JsValue::from_object(iter_proto),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    install_method(rt, iter_ctor, IteratorFn::From);
+    define_data(
+        rt,
+        global,
+        "Iterator",
+        JsValue::from_object(iter_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    install_accessor(
+        rt,
+        iter_proto,
+        SYM_CONSTRUCTOR,
+        IteratorFn::ProtoConstructorGet,
+        IteratorFn::ProtoConstructorSet,
+        PropertyAttrs::accessor(false, true),
+    );
+    install_accessor(
+        rt,
+        iter_proto,
+        SYM_WK_TO_STRING_TAG,
+        IteratorFn::ProtoToStringTagGet,
+        IteratorFn::ProtoToStringTagSet,
+        PropertyAttrs::accessor(false, true),
+    );
+    install_sym_method(
+        rt,
+        iter_proto,
+        SYM_WK_ITERATOR,
+        IteratorFn::ProtoIterator,
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    install_methods(
+        rt,
+        iter_proto,
+        &[
+            IteratorFn::ProtoMap,
+            IteratorFn::ProtoFilter,
+            IteratorFn::ProtoTake,
+            IteratorFn::ProtoDrop,
+            IteratorFn::ProtoFlatMap,
+            IteratorFn::ProtoReduce,
+            IteratorFn::ProtoToArray,
+            IteratorFn::ProtoForEach,
+            IteratorFn::ProtoSome,
+            IteratorFn::ProtoEvery,
+            IteratorFn::ProtoFind,
+        ],
+    );
+    let iter_helper_proto = rt.intrinsics.iterator_helper_proto;
+    install_methods(
+        rt,
+        iter_helper_proto,
+        &[IteratorFn::HelperProtoNext, IteratorFn::HelperProtoReturn],
+    );
+    define_to_string_tag(rt, iter_helper_proto, "Iterator Helper");
+
+    let wrap_iter_proto = rt.intrinsics.wrap_for_valid_iterator_proto;
+    install_methods(
+        rt,
+        wrap_iter_proto,
+        &[
+            IteratorFn::WrapForValidIterProtoNext,
+            IteratorFn::WrapForValidIterProtoReturn,
+        ],
+    );
+
+    install_method(
+        rt,
+        rt.intrinsics.array_iterator_proto,
+        ArrayFn::IterProtoNext,
+    );
+    define_to_string_tag(rt, rt.intrinsics.array_iterator_proto, "Array Iterator");
+    install_method(
+        rt,
+        rt.intrinsics.string_iterator_proto,
+        StringFn::IterProtoNext,
+    );
+    define_to_string_tag(rt, rt.intrinsics.string_iterator_proto, "String Iterator");
+    install_method(
+        rt,
+        rt.intrinsics.map_iterator_proto,
+        CollectionFn::MapIterProtoNext,
+    );
+    define_to_string_tag(rt, rt.intrinsics.map_iterator_proto, "Map Iterator");
+    install_method(
+        rt,
+        rt.intrinsics.set_iterator_proto,
+        CollectionFn::SetIterProtoNext,
+    );
+    define_to_string_tag(rt, rt.intrinsics.set_iterator_proto, "Set Iterator");
+
+    // `%AsyncIteratorPrototype%` (ECMA-262 27.1.3)
+    install_sym_method(
+        rt,
+        rt.intrinsics.async_iterator_proto,
+        SYM_WK_ASYNC_ITERATOR,
+        IteratorFn::AsyncIteratorProtoAsyncIterator,
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+}
+
 pub(super) fn call_iterator_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: IteratorFn,
     this_arg: JsValue,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::IteratorCtor => iterator_ctor(rt, is_construct),
-        NativeFn::IteratorFrom => iterator_from(rt, arg(0)),
-        NativeFn::IteratorProtoConstructorGet => Ok(iterator_proto_constructor_get(rt)),
-        NativeFn::IteratorProtoConstructorSet => {
-            iterator_proto_constructor_set(rt, this_arg, arg(0))
-        }
-        NativeFn::IteratorProtoToStringTagGet => Ok(iterator_proto_to_string_tag_get(rt)),
-        NativeFn::IteratorProtoToStringTagSet => {
-            iterator_proto_to_string_tag_set(rt, this_arg, arg(0))
-        }
-        NativeFn::IteratorProtoIterator => Ok(this_arg),
-        NativeFn::IteratorProtoMap => iterator_proto_map(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoFilter => iterator_proto_filter(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoTake => iterator_proto_take(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoDrop => iterator_proto_drop(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoFlatMap => iterator_proto_flat_map(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoReduce => iterator_proto_reduce(rt, this_arg, args),
-        NativeFn::IteratorProtoToArray => iterator_proto_to_array(rt, this_arg),
-        NativeFn::IteratorProtoForEach => iterator_proto_for_each(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoSome => {
-            iterator_proto_predicate(rt, this_arg, arg(0), IterPredMode::Some)
-        }
-        NativeFn::IteratorProtoEvery => {
+        IteratorFn::Ctor => iterator_ctor(rt, is_construct),
+        IteratorFn::From => iterator_from(rt, arg(0)),
+        IteratorFn::ProtoConstructorGet => Ok(iterator_proto_constructor_get(rt)),
+        IteratorFn::ProtoConstructorSet => iterator_proto_constructor_set(rt, this_arg, arg(0)),
+        IteratorFn::ProtoToStringTagGet => Ok(iterator_proto_to_string_tag_get(rt)),
+        IteratorFn::ProtoToStringTagSet => iterator_proto_to_string_tag_set(rt, this_arg, arg(0)),
+        IteratorFn::ProtoIterator => Ok(this_arg),
+        IteratorFn::ProtoMap => iterator_proto_map(rt, this_arg, arg(0)),
+        IteratorFn::ProtoFilter => iterator_proto_filter(rt, this_arg, arg(0)),
+        IteratorFn::ProtoTake => iterator_proto_take(rt, this_arg, arg(0)),
+        IteratorFn::ProtoDrop => iterator_proto_drop(rt, this_arg, arg(0)),
+        IteratorFn::ProtoFlatMap => iterator_proto_flat_map(rt, this_arg, arg(0)),
+        IteratorFn::ProtoReduce => iterator_proto_reduce(rt, this_arg, args),
+        IteratorFn::ProtoToArray => iterator_proto_to_array(rt, this_arg),
+        IteratorFn::ProtoForEach => iterator_proto_for_each(rt, this_arg, arg(0)),
+        IteratorFn::ProtoSome => iterator_proto_predicate(rt, this_arg, arg(0), IterPredMode::Some),
+        IteratorFn::ProtoEvery => {
             iterator_proto_predicate(rt, this_arg, arg(0), IterPredMode::Every)
         }
-        NativeFn::IteratorProtoFind => {
-            iterator_proto_predicate(rt, this_arg, arg(0), IterPredMode::Find)
-        }
-        NativeFn::IteratorHelperProtoNext => iterator_helper_next(rt, this_arg),
-        NativeFn::IteratorHelperProtoReturn => iterator_helper_return(rt, this_arg),
-        NativeFn::WrapForValidIterProtoNext => wrap_for_valid_iter_next(rt, this_arg),
-        NativeFn::WrapForValidIterProtoReturn => wrap_for_valid_iter_return(rt, this_arg),
-        NativeFn::AsyncIteratorProtoAsyncIterator => Ok(this_arg),
-        _ => unreachable!("unexpected NativeFn in iterators"),
+        IteratorFn::ProtoFind => iterator_proto_predicate(rt, this_arg, arg(0), IterPredMode::Find),
+        IteratorFn::HelperProtoNext => iterator_helper_next(rt, this_arg),
+        IteratorFn::HelperProtoReturn => iterator_helper_return(rt, this_arg),
+        IteratorFn::WrapForValidIterProtoNext => wrap_for_valid_iter_next(rt, this_arg),
+        IteratorFn::WrapForValidIterProtoReturn => wrap_for_valid_iter_return(rt, this_arg),
+        IteratorFn::AsyncIteratorProtoAsyncIterator => Ok(this_arg),
     }
 }
 

@@ -1,21 +1,69 @@
 //! `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry` built-in dispatch.
 
 use crate::gc::{
-    FinalizationCell, FinalizationRegistryData, JsObject, NativeFn, ObjectKind, WeakKey,
+    FinalizationCell, FinalizationRegistryData, JsObject, ObjectKind, WeakKey, WeakRefFn,
 };
 use crate::runtime::Runtime;
-use crate::value::{JsResult, JsThrow, JsValue};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue};
+
+use super::{define_to_string_tag, install_global_ctor, install_method, install_methods};
+
+pub(super) fn install_weak_ref_builtins(rt: &mut Runtime, global: GcRef) {
+    let wm_proto = rt.intrinsics.weak_map_proto;
+    install_global_ctor(rt, global, WeakRefFn::WeakMapCtor, wm_proto);
+    install_methods(
+        rt,
+        wm_proto,
+        &[
+            WeakRefFn::WeakMapProtoGet,
+            WeakRefFn::WeakMapProtoSet,
+            WeakRefFn::WeakMapProtoHas,
+            WeakRefFn::WeakMapProtoDelete,
+        ],
+    );
+    define_to_string_tag(rt, wm_proto, "WeakMap");
+
+    let ws_proto = rt.intrinsics.weak_set_proto;
+    install_global_ctor(rt, global, WeakRefFn::WeakSetCtor, ws_proto);
+    install_methods(
+        rt,
+        ws_proto,
+        &[
+            WeakRefFn::WeakSetProtoAdd,
+            WeakRefFn::WeakSetProtoHas,
+            WeakRefFn::WeakSetProtoDelete,
+        ],
+    );
+    define_to_string_tag(rt, ws_proto, "WeakSet");
+
+    let wr_proto = rt.intrinsics.weak_ref_proto;
+    install_global_ctor(rt, global, WeakRefFn::WeakRefCtor, wr_proto);
+    install_method(rt, wr_proto, WeakRefFn::WeakRefProtoDeref);
+    define_to_string_tag(rt, wr_proto, "WeakRef");
+
+    let fr_proto = rt.intrinsics.finalization_registry_proto;
+    install_global_ctor(rt, global, WeakRefFn::FinalizationRegistryCtor, fr_proto);
+    install_methods(
+        rt,
+        fr_proto,
+        &[
+            WeakRefFn::FinalizationRegistryProtoRegister,
+            WeakRefFn::FinalizationRegistryProtoUnregister,
+        ],
+    );
+    define_to_string_tag(rt, fr_proto, "FinalizationRegistry");
+}
 
 pub(super) fn call_weak_refs_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: WeakRefFn,
     this_arg: JsValue,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::WeakMapCtor => {
+        WeakRefFn::WeakMapCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor WeakMap requires 'new'");
                 return Err(JsThrow);
@@ -59,7 +107,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(wm_val)
         }
-        NativeFn::WeakMapProtoGet => {
+        WeakRefFn::WeakMapProtoGet => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("WeakMap.prototype.get called on incompatible receiver");
                 return Err(JsThrow);
@@ -76,7 +124,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::WeakMapProtoSet => {
+        WeakRefFn::WeakMapProtoSet => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("WeakMap.prototype.set called on incompatible receiver");
                 return Err(JsThrow);
@@ -94,7 +142,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(this_arg)
         }
-        NativeFn::WeakMapProtoHas => {
+        WeakRefFn::WeakMapProtoHas => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("WeakMap.prototype.has called on incompatible receiver");
                 return Err(JsThrow);
@@ -111,7 +159,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(JsValue::FALSE)
         }
-        NativeFn::WeakMapProtoDelete => {
+        WeakRefFn::WeakMapProtoDelete => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("WeakMap.prototype.delete called on incompatible receiver");
                 return Err(JsThrow);
@@ -128,7 +176,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(JsValue::FALSE)
         }
-        NativeFn::WeakSetCtor => {
+        WeakRefFn::WeakSetCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor WeakSet requires 'new'");
                 return Err(JsThrow);
@@ -158,7 +206,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(ws_val)
         }
-        NativeFn::WeakSetProtoAdd => {
+        WeakRefFn::WeakSetProtoAdd => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("WeakSet.prototype.add called on incompatible receiver");
                 return Err(JsThrow);
@@ -176,7 +224,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(this_arg)
         }
-        NativeFn::WeakSetProtoHas => {
+        WeakRefFn::WeakSetProtoHas => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("WeakSet.prototype.has called on incompatible receiver");
                 return Err(JsThrow);
@@ -193,7 +241,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(JsValue::FALSE)
         }
-        NativeFn::WeakSetProtoDelete => {
+        WeakRefFn::WeakSetProtoDelete => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("WeakSet.prototype.delete called on incompatible receiver");
                 return Err(JsThrow);
@@ -210,7 +258,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(JsValue::FALSE)
         }
-        NativeFn::WeakRefCtor => {
+        WeakRefFn::WeakRefCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor WeakRef requires 'new'");
                 return Err(JsThrow);
@@ -225,7 +273,7 @@ pub(super) fn call_weak_refs_native(
             obj.kind = ObjectKind::WeakRef(Some(key));
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
-        NativeFn::WeakRefProtoDeref => {
+        WeakRefFn::WeakRefProtoDeref => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("WeakRef.prototype.deref called on incompatible receiver");
                 return Err(JsThrow);
@@ -245,7 +293,7 @@ pub(super) fn call_weak_refs_native(
                 None => Ok(JsValue::UNDEFINED),
             }
         }
-        NativeFn::FinalizationRegistryCtor => {
+        WeakRefFn::FinalizationRegistryCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor FinalizationRegistry requires 'new'");
                 return Err(JsThrow);
@@ -262,7 +310,7 @@ pub(super) fn call_weak_refs_native(
             }));
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
-        NativeFn::FinalizationRegistryProtoRegister => {
+        WeakRefFn::FinalizationRegistryProtoRegister => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error(
                     "FinalizationRegistry.prototype.register called on incompatible receiver",
@@ -313,7 +361,7 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::FinalizationRegistryProtoUnregister => {
+        WeakRefFn::FinalizationRegistryProtoUnregister => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error(
                     "FinalizationRegistry.prototype.unregister called on incompatible receiver",
@@ -345,6 +393,5 @@ pub(super) fn call_weak_refs_native(
             }
             Ok(JsValue::from_bool(removed))
         }
-        _ => unreachable!("unexpected NativeFn in weak_refs"),
     }
 }

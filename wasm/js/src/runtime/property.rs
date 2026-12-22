@@ -1478,70 +1478,41 @@ impl Runtime {
             && matches!(
                 self.heap.get_object(fn_ref).kind,
                 ObjectKind::Function(JsFunction::Native {
-                    func: crate::gc::NativeFn::GeneratorProtoNext,
+                    func: crate::gc::NativeFn::FunctionSymbol(
+                        crate::gc::FunctionSymbolFn::GeneratorProtoNext
+                    ),
                     ..
                 })
             )
             && matches!(self.heap.get_object(gen_ref).kind, ObjectKind::Generator(_))
         {
-            let saved_sp = self.shadow.sp();
-            if self.root_push(iter).is_err() {
-                self.shadow.pop_to(saved_sp);
-                return Err(JsThrow);
-            }
-            let step = self.resume_generator_step(
+            let mut rt = self.shadow_scope();
+            rt.root(iter)?;
+            let step = rt.resume_generator_step(
                 gen_ref,
                 iter,
                 crate::gc::GenResumeKind::Next,
                 JsValue::UNDEFINED,
-            );
-            match step {
-                Err(JsThrow) => {
-                    self.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-                Ok(super::GenStepOutcome::Yielded(v)) => {
-                    self.shadow.pop_to(saved_sp);
-                    return Ok(Some(v));
-                }
-                Ok(super::GenStepOutcome::Done(_)) => {
-                    self.shadow.pop_to(saved_sp);
-                    return Ok(None);
-                }
-                Ok(super::GenStepOutcome::RawResult(result)) => {
+            )?;
+            return match step {
+                super::GenStepOutcome::Yielded(v) => Ok(Some(v)),
+                super::GenStepOutcome::Done(_) => Ok(None),
+                super::GenStepOutcome::RawResult(result) => {
                     // `yield*` delegated a raw inner iterator result object;
                     // inspect `.done` and `.value` via full property semantics.
                     if !result.is_object() {
-                        self.shadow.pop_to(saved_sp);
-                        self.throw_type_error("Iterator result is not an object");
+                        rt.throw_type_error("Iterator result is not an object");
                         return Err(JsThrow);
                     }
-                    if self.root_push(result).is_err() {
-                        self.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
+                    rt.root(result)?;
+                    let done_val = rt.get_property_sym(result, SYM_DONE)?;
+                    if rt.to_boolean(done_val) {
+                        Ok(None)
+                    } else {
+                        Ok(Some(rt.get_property_sym(result, SYM_VALUE)?))
                     }
-                    let done_val = match self.get_property_sym(result, SYM_DONE) {
-                        Ok(v) => v,
-                        Err(JsThrow) => {
-                            self.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    if self.to_boolean(done_val) {
-                        self.shadow.pop_to(saved_sp);
-                        return Ok(None);
-                    }
-                    let value = match self.get_property_sym(result, SYM_VALUE) {
-                        Ok(v) => v,
-                        Err(JsThrow) => {
-                            self.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    self.shadow.pop_to(saved_sp);
-                    return Ok(Some(value));
                 }
-            }
+            };
         }
         let saved_sp = self.shadow.sp();
         if self.root_push_all(&[iter, next_method]).is_err() {

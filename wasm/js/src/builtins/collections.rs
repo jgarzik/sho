@@ -2,23 +2,111 @@
 //! and ES2025 `Set.prototype` set-algebra methods.
 
 use crate::gc::{
-    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, IterKind, JsObject,
-    NativeFn, ObjectKind,
+    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, CollectionFn, IterKind,
+    JsObject, ObjectKind, PromiseFn, PropertyAttrs,
 };
-use crate::intern::SYM_NEXT;
+use crate::intern::{SYM_NEXT, SYM_WK_ITERATOR, SYM_WK_SPECIES};
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_integer_or_infinity};
 
+use super::{
+    define_data, define_to_string_tag, install_getter, install_global_ctor, install_method,
+    install_methods, install_sym_getter,
+};
+
+pub(super) fn install_collection_builtins(rt: &mut Runtime, global: GcRef) {
+    let map_proto = rt.intrinsics.map_proto;
+    let map_ctor = install_global_ctor(rt, global, CollectionFn::MapCtor, map_proto);
+    install_method(rt, map_ctor, CollectionFn::MapGroupBy);
+    install_sym_getter(rt, map_ctor, SYM_WK_SPECIES, PromiseFn::Species);
+    install_methods(
+        rt,
+        map_proto,
+        &[
+            CollectionFn::MapProtoGet,
+            CollectionFn::MapProtoSet,
+            CollectionFn::MapProtoHas,
+            CollectionFn::MapProtoDelete,
+            CollectionFn::MapProtoClear,
+            CollectionFn::MapProtoForEach,
+            CollectionFn::MapProtoKeys,
+            CollectionFn::MapProtoValues,
+        ],
+    );
+    let map_entries_fn = rt.alloc_native_builtin(CollectionFn::MapProtoEntries);
+    define_data(
+        rt,
+        map_proto,
+        "entries",
+        JsValue::from_object(map_entries_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    rt.define_own_data_property(
+        map_proto,
+        SYM_WK_ITERATOR,
+        JsValue::from_object(map_entries_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    install_getter(rt, map_proto, "size", CollectionFn::MapProtoGetSize);
+    define_to_string_tag(rt, map_proto, "Map");
+
+    let set_proto = rt.intrinsics.set_proto;
+    let set_ctor = install_global_ctor(rt, global, CollectionFn::SetCtor, set_proto);
+    install_sym_getter(rt, set_ctor, SYM_WK_SPECIES, PromiseFn::Species);
+    install_methods(
+        rt,
+        set_proto,
+        &[
+            CollectionFn::SetProtoAdd,
+            CollectionFn::SetProtoHas,
+            CollectionFn::SetProtoDelete,
+            CollectionFn::SetProtoClear,
+            CollectionFn::SetProtoForEach,
+            CollectionFn::SetProtoEntries,
+            CollectionFn::SetProtoUnion,
+            CollectionFn::SetProtoIntersection,
+            CollectionFn::SetProtoDifference,
+            CollectionFn::SetProtoSymmetricDifference,
+            CollectionFn::SetProtoIsSubsetOf,
+            CollectionFn::SetProtoIsSupersetOf,
+            CollectionFn::SetProtoIsDisjointFrom,
+        ],
+    );
+    let set_values_fn = rt.alloc_native_builtin(CollectionFn::SetProtoValues);
+    define_data(
+        rt,
+        set_proto,
+        "values",
+        JsValue::from_object(set_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    define_data(
+        rt,
+        set_proto,
+        "keys",
+        JsValue::from_object(set_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    rt.define_own_data_property(
+        set_proto,
+        SYM_WK_ITERATOR,
+        JsValue::from_object(set_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    install_getter(rt, set_proto, "size", CollectionFn::SetProtoGetSize);
+    define_to_string_tag(rt, set_proto, "Set");
+}
+
 pub(super) fn call_collections_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: CollectionFn,
     this_arg: JsValue,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::MapCtor => {
+        CollectionFn::MapCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Map requires 'new'");
                 return Err(JsThrow);
@@ -72,7 +160,7 @@ pub(super) fn call_collections_native(
             }
             Ok(map_val)
         }
-        NativeFn::MapProtoGet => {
+        CollectionFn::MapProtoGet => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Map.prototype.get requires Map");
                 return Err(JsThrow);
@@ -83,7 +171,7 @@ pub(super) fn call_collections_native(
             }
             Ok(map_get(rt, r, arg(0)).unwrap_or(JsValue::UNDEFINED))
         }
-        NativeFn::MapProtoSet => {
+        CollectionFn::MapProtoSet => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Map.prototype.set requires Map");
                 return Err(JsThrow);
@@ -95,7 +183,7 @@ pub(super) fn call_collections_native(
             map_set(rt, r, arg(0), arg(1));
             Ok(this_arg)
         }
-        NativeFn::MapProtoHas => {
+        CollectionFn::MapProtoHas => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Map.prototype.has requires Map");
                 return Err(JsThrow);
@@ -106,7 +194,7 @@ pub(super) fn call_collections_native(
             }
             Ok(JsValue::from_bool(map_get(rt, r, arg(0)).is_some()))
         }
-        NativeFn::MapProtoDelete => {
+        CollectionFn::MapProtoDelete => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Map.prototype.delete requires Map");
                 return Err(JsThrow);
@@ -117,7 +205,7 @@ pub(super) fn call_collections_native(
             }
             Ok(JsValue::from_bool(map_delete(rt, r, arg(0))))
         }
-        NativeFn::MapProtoClear => {
+        CollectionFn::MapProtoClear => {
             if let Some(r) = this_arg.as_object_ref()
                 && let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind
             {
@@ -130,7 +218,7 @@ pub(super) fn call_collections_native(
             rt.throw_type_error("Map.prototype.clear requires Map");
             Err(JsThrow)
         }
-        NativeFn::MapProtoForEach => {
+        CollectionFn::MapProtoForEach => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Map.prototype.forEach requires Map");
                 return Err(JsThrow);
@@ -180,11 +268,11 @@ pub(super) fn call_collections_native(
             }
             res
         }
-        NativeFn::MapProtoKeys => create_map_iterator(rt, this_arg, IterKind::MapKeys),
-        NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
-        NativeFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
-        NativeFn::MapGroupBy => map_group_by(rt, arg(0), arg(1)),
-        NativeFn::SetCtor => {
+        CollectionFn::MapProtoKeys => create_map_iterator(rt, this_arg, IterKind::MapKeys),
+        CollectionFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
+        CollectionFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
+        CollectionFn::MapGroupBy => map_group_by(rt, arg(0), arg(1)),
+        CollectionFn::SetCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Set requires 'new'");
                 return Err(JsThrow);
@@ -225,7 +313,7 @@ pub(super) fn call_collections_native(
             }
             Ok(set_val)
         }
-        NativeFn::SetProtoAdd => {
+        CollectionFn::SetProtoAdd => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Set.prototype.add requires Set");
                 return Err(JsThrow);
@@ -237,7 +325,7 @@ pub(super) fn call_collections_native(
             set_add(rt, r, arg(0));
             Ok(this_arg)
         }
-        NativeFn::SetProtoHas => {
+        CollectionFn::SetProtoHas => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Set.prototype.has requires Set");
                 return Err(JsThrow);
@@ -248,7 +336,7 @@ pub(super) fn call_collections_native(
             }
             Ok(JsValue::from_bool(set_has(rt, r, arg(0))))
         }
-        NativeFn::SetProtoDelete => {
+        CollectionFn::SetProtoDelete => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Set.prototype.delete requires Set");
                 return Err(JsThrow);
@@ -259,7 +347,7 @@ pub(super) fn call_collections_native(
             }
             Ok(JsValue::from_bool(set_delete(rt, r, arg(0))))
         }
-        NativeFn::SetProtoClear => {
+        CollectionFn::SetProtoClear => {
             if let Some(r) = this_arg.as_object_ref()
                 && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind
             {
@@ -272,7 +360,7 @@ pub(super) fn call_collections_native(
             rt.throw_type_error("Set.prototype.clear requires Set");
             Err(JsThrow)
         }
-        NativeFn::SetProtoForEach => {
+        CollectionFn::SetProtoForEach => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Set.prototype.forEach requires Set");
                 return Err(JsThrow);
@@ -322,20 +410,20 @@ pub(super) fn call_collections_native(
             }
             res
         }
-        NativeFn::SetProtoValues => create_set_iterator(rt, this_arg, IterKind::SetValues),
-        NativeFn::SetProtoEntries => create_set_iterator(rt, this_arg, IterKind::SetEntries),
-        NativeFn::SetProtoUnion => set_proto_union(rt, this_arg, arg(0)),
-        NativeFn::SetProtoIntersection => set_proto_intersection(rt, this_arg, arg(0)),
-        NativeFn::SetProtoDifference => set_proto_difference(rt, this_arg, arg(0)),
-        NativeFn::SetProtoSymmetricDifference => {
+        CollectionFn::SetProtoValues => create_set_iterator(rt, this_arg, IterKind::SetValues),
+        CollectionFn::SetProtoEntries => create_set_iterator(rt, this_arg, IterKind::SetEntries),
+        CollectionFn::SetProtoUnion => set_proto_union(rt, this_arg, arg(0)),
+        CollectionFn::SetProtoIntersection => set_proto_intersection(rt, this_arg, arg(0)),
+        CollectionFn::SetProtoDifference => set_proto_difference(rt, this_arg, arg(0)),
+        CollectionFn::SetProtoSymmetricDifference => {
             set_proto_symmetric_difference(rt, this_arg, arg(0))
         }
-        NativeFn::SetProtoIsSubsetOf => set_proto_is_subset_of(rt, this_arg, arg(0)),
-        NativeFn::SetProtoIsSupersetOf => set_proto_is_superset_of(rt, this_arg, arg(0)),
-        NativeFn::SetProtoIsDisjointFrom => set_proto_is_disjoint_from(rt, this_arg, arg(0)),
-        NativeFn::MapIterProtoNext => map_iterator_next(rt, this_arg),
-        NativeFn::SetIterProtoNext => set_iterator_next(rt, this_arg),
-        NativeFn::MapProtoGetSize => {
+        CollectionFn::SetProtoIsSubsetOf => set_proto_is_subset_of(rt, this_arg, arg(0)),
+        CollectionFn::SetProtoIsSupersetOf => set_proto_is_superset_of(rt, this_arg, arg(0)),
+        CollectionFn::SetProtoIsDisjointFrom => set_proto_is_disjoint_from(rt, this_arg, arg(0)),
+        CollectionFn::MapIterProtoNext => map_iterator_next(rt, this_arg),
+        CollectionFn::SetIterProtoNext => set_iterator_next(rt, this_arg),
+        CollectionFn::MapProtoGetSize => {
             if let Some(r) = this_arg.as_object_ref()
                 && let ObjectKind::Map(m) = &rt.heap.get_object(r).kind
             {
@@ -344,7 +432,7 @@ pub(super) fn call_collections_native(
             rt.throw_type_error("Method get Map.prototype.size called on incompatible receiver");
             Err(JsThrow)
         }
-        NativeFn::SetProtoGetSize => {
+        CollectionFn::SetProtoGetSize => {
             if let Some(r) = this_arg.as_object_ref()
                 && let ObjectKind::Set(s) = &rt.heap.get_object(r).kind
             {
@@ -353,8 +441,6 @@ pub(super) fn call_collections_native(
             rt.throw_type_error("Method get Set.prototype.size called on incompatible receiver");
             Err(JsThrow)
         }
-
-        _ => unreachable!("unexpected NativeFn in collections"),
     }
 }
 

@@ -1,7 +1,8 @@
 //! TC39 `ShadowRealm` isolated realm implementation with wrapped callable boundary.
 
-use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
-use crate::intern::{SYM_LENGTH, SYM_NAME, SYM_WK_TO_STRING_TAG};
+use crate::builtins::{define_to_string_tag, install_global_ctor, install_methods};
+use crate::gc::{JsFunction, JsObject, ObjectKind, PropertyAttrs, ShadowRealmFn};
+use crate::intern::{SYM_LENGTH, SYM_NAME};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue};
 
@@ -9,61 +10,31 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue};
 pub fn install_shadow_realm(rt: &mut Runtime) {
     let global = rt.global_obj;
     let proto = rt.intrinsics.shadow_realm_proto;
-    let ctor = rt.alloc_native_fn("ShadowRealm", NativeFn::ShadowRealmCtor, 0, true);
-
-    let sym_proto = rt.interner.intern("prototype");
-    let sym_ctor = rt.interner.intern("constructor");
-    rt.define_own_data_property(
-        ctor,
-        sym_proto,
-        JsValue::from_object(proto),
-        PropertyAttrs::new(false, false, false),
-    );
-    rt.define_own_data_property(
+    install_global_ctor(rt, global, ShadowRealmFn::Ctor, proto);
+    install_methods(
+        rt,
         proto,
-        sym_ctor,
-        JsValue::from_object(ctor),
-        PropertyAttrs::METHOD_DEFAULT,
+        &[
+            ShadowRealmFn::ProtoEvaluate,
+            ShadowRealmFn::ProtoImportValue,
+        ],
     );
+    define_to_string_tag(rt, proto, "ShadowRealm");
+}
 
-    let eval_fn = rt.alloc_native_fn("evaluate", NativeFn::ShadowRealmProtoEvaluate, 1, false);
-    let sym_eval = rt.interner.intern("evaluate");
-    rt.define_own_data_property(
-        proto,
-        sym_eval,
-        JsValue::from_object(eval_fn),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-
-    let imp_fn = rt.alloc_native_fn(
-        "importValue",
-        NativeFn::ShadowRealmProtoImportValue,
-        2,
-        false,
-    );
-    let sym_imp = rt.interner.intern("importValue");
-    rt.define_own_data_property(
-        proto,
-        sym_imp,
-        JsValue::from_object(imp_fn),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-
-    let tag = rt.alloc_string("ShadowRealm");
-    rt.define_own_data_property(
-        proto,
-        SYM_WK_TO_STRING_TAG,
-        tag,
-        PropertyAttrs::new(false, false, true),
-    );
-
-    let sym_sr = rt.interner.intern("ShadowRealm");
-    rt.define_own_data_property(
-        global,
-        sym_sr,
-        JsValue::from_object(ctor),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
+pub fn call_shadow_realm_native(
+    rt: &mut Runtime,
+    func: ShadowRealmFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
+        ShadowRealmFn::Ctor => shadow_realm_ctor(rt, is_construct),
+        ShadowRealmFn::ProtoEvaluate => shadow_realm_evaluate(rt, this_arg, arg(0)),
+        ShadowRealmFn::ProtoImportValue => shadow_realm_import_value(rt, this_arg, arg(0), arg(1)),
+    }
 }
 
 /// Transfers a primitive value from `src_rt` into `dst_rt`. Returns `None` if `val` is an object.

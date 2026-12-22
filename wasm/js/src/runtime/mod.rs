@@ -683,7 +683,7 @@ impl Runtime {
         let function_proto = heap.alloc_object(JsObject::new_function(
             Some(object_proto),
             JsFunction::Native {
-                func: NativeFn::FunctionProtoNoop,
+                func: NativeFn::FunctionSymbol(crate::gc::FunctionSymbolFn::FunctionProtoNoop),
                 arity: 0,
                 is_constructor: false,
                 name: crate::intern::SYM_EMPTY,

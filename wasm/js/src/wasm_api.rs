@@ -1,7 +1,11 @@
 //! WebAssembly JavaScript Interface (`WebAssembly` global API) backed natively
 //! by `sho.ring_enter` (`OP_MODULE_COMPILE` / `OP_MODULE_INSTANTIATE` / `OP_MODULE_UNLOAD`).
 
-use crate::gc::{ArrayBufferData, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
+use crate::builtins::{
+    define_data, define_to_string_tag, install_accessor, install_method, install_method_alias,
+    install_methods, link_ctor_proto,
+};
+use crate::gc::{ArrayBufferData, JsFunction, JsObject, ObjectKind, PropertyAttrs, WasmFn};
 use crate::host::{
     HostModuleCallError, HostModuleVal, HostWasmExport, HostWasmImport, HostWasmImportKind,
     decode_host_module_val, encode_host_module_val, host_module_call, host_module_compile,
@@ -11,7 +15,7 @@ use crate::host::{
     host_wasm_table_get, host_wasm_table_grow, host_wasm_table_new, host_wasm_table_set,
     host_wasm_table_size,
 };
-use crate::intern::{SYM_LENGTH, SYM_NAME, SYM_VALUE, SYM_WK_TO_STRING_TAG};
+use crate::intern::{SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_VALUE};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_int32};
 
@@ -120,80 +124,45 @@ pub fn install_webassembly(rt: &mut Runtime) {
     let wasm_obj = rt.alloc_object_with_proto(Some(obj_proto));
     // Attach to `global` immediately so `wasm_obj` is strongly reachable before any
     // subsequent allocations, even if called outside a `GcInhibitGuard`.
-    let sym_wasm = rt.interner.intern("WebAssembly");
-    rt.define_own_data_property(
+    define_data(
+        rt,
         global,
-        sym_wasm,
+        "WebAssembly",
         JsValue::from_object(wasm_obj),
         PropertyAttrs::METHOD_DEFAULT,
     );
-
-    let tag = rt.alloc_string("WebAssembly");
-    rt.define_own_data_property(
-        wasm_obj,
-        SYM_WK_TO_STRING_TAG,
-        tag,
-        PropertyAttrs::new(false, false, true),
-    );
+    define_to_string_tag(rt, wasm_obj, "WebAssembly");
 
     // Static methods on `WebAssembly`
-    for (name, func, arity) in [
-        ("validate", NativeFn::WasmValidate, 1),
-        ("compile", NativeFn::WasmCompile, 1),
-        ("instantiate", NativeFn::WasmInstantiate, 1),
-    ] {
-        let f = rt.alloc_native_fn(name, func, arity, false);
-        let sym = rt.interner.intern(name);
-        rt.define_own_data_property(
-            wasm_obj,
-            sym,
-            JsValue::from_object(f),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
-    }
+    install_methods(
+        rt,
+        wasm_obj,
+        &[WasmFn::Validate, WasmFn::Compile, WasmFn::Instantiate],
+    );
 
     // Error subclasses: CompileError, LinkError, RuntimeError
-    for (name, proto, ctor_fn) in [
+    for (proto, ctor_fn) in [
         (
-            "CompileError",
             rt.intrinsics.wasm_compile_error_proto,
-            NativeFn::WasmCompileErrorCtor,
+            WasmFn::CompileErrorCtor,
         ),
+        (rt.intrinsics.wasm_link_error_proto, WasmFn::LinkErrorCtor),
         (
-            "LinkError",
-            rt.intrinsics.wasm_link_error_proto,
-            NativeFn::WasmLinkErrorCtor,
-        ),
-        (
-            "RuntimeError",
             rt.intrinsics.wasm_runtime_error_proto,
-            NativeFn::WasmRuntimeErrorCtor,
+            WasmFn::RuntimeErrorCtor,
         ),
     ] {
-        let ctor = rt.alloc_native_fn(name, ctor_fn, 1, true);
-        let sym_proto = rt.interner.intern("prototype");
-        let sym_ctor = rt.interner.intern("constructor");
-        let sym_msg = rt.interner.intern("message");
-        rt.define_own_data_property(
-            ctor,
-            sym_proto,
-            JsValue::from_object(proto),
-            PropertyAttrs::new(false, false, false),
-        );
-        rt.define_own_data_property(
-            proto,
-            sym_ctor,
-            JsValue::from_object(ctor),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
+        let name = ctor_fn.meta().name;
+        let ctor = rt.alloc_native_builtin(ctor_fn);
+        link_ctor_proto(rt, ctor, proto);
         let n_val = rt.alloc_string(name);
         rt.define_own_data_property(proto, SYM_NAME, n_val, PropertyAttrs::METHOD_DEFAULT);
         let empty = rt.alloc_string("");
-        rt.define_own_data_property(proto, sym_msg, empty, PropertyAttrs::METHOD_DEFAULT);
-        let sym_name = rt.interner.intern(name);
-        rt.define_own_data_property(
+        rt.define_own_data_property(proto, SYM_MESSAGE, empty, PropertyAttrs::METHOD_DEFAULT);
+        define_data(
+            rt,
             wasm_obj,
-            sym_name,
+            name,
             JsValue::from_object(ctor),
             PropertyAttrs::METHOD_DEFAULT,
         );
@@ -201,48 +170,42 @@ pub fn install_webassembly(rt: &mut Runtime) {
 
     // `WebAssembly.Module`
     let mod_proto = rt.intrinsics.wasm_module_proto;
-    let mod_ctor = rt.alloc_native_fn("Module", NativeFn::WasmModuleCtor, 1, true);
+    let mod_ctor = rt.alloc_native_builtin(WasmFn::ModuleCtor);
     link_proto(rt, mod_ctor, mod_proto, "WebAssembly.Module");
-    for (name, func, arity) in [
-        ("exports", NativeFn::WasmModuleExports, 1),
-        ("imports", NativeFn::WasmModuleImports, 1),
-        ("customSections", NativeFn::WasmModuleCustomSections, 2),
-    ] {
-        let f = rt.alloc_native_fn(name, func, arity, false);
-        let sym = rt.interner.intern(name);
-        rt.define_own_data_property(
-            mod_ctor,
-            sym,
-            JsValue::from_object(f),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
-    }
-    let sym_mod = rt.interner.intern("Module");
-    rt.define_own_data_property(
+    install_methods(
+        rt,
+        mod_ctor,
+        &[
+            WasmFn::ModuleExports,
+            WasmFn::ModuleImports,
+            WasmFn::ModuleCustomSections,
+        ],
+    );
+    define_data(
+        rt,
         wasm_obj,
-        sym_mod,
+        "Module",
         JsValue::from_object(mod_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
     // `WebAssembly.Instance`
     let inst_proto = rt.intrinsics.wasm_instance_proto;
-    let inst_ctor = rt.alloc_native_fn("Instance", NativeFn::WasmInstanceCtor, 1, true);
+    let inst_ctor = rt.alloc_native_builtin(WasmFn::InstanceCtor);
     link_proto(rt, inst_ctor, inst_proto, "WebAssembly.Instance");
-    let sym_inst = rt.interner.intern("Instance");
-    rt.define_own_data_property(
+    define_data(
+        rt,
         wasm_obj,
-        sym_inst,
+        "Instance",
         JsValue::from_object(inst_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
     // `WebAssembly.Memory`
     let mem_proto = rt.intrinsics.wasm_memory_proto;
-    let mem_ctor = rt.alloc_native_fn("Memory", NativeFn::WasmMemoryCtor, 1, true);
+    let mem_ctor = rt.alloc_native_builtin(WasmFn::MemoryCtor);
     link_proto(rt, mem_ctor, mem_proto, "WebAssembly.Memory");
-    let mem_buf_get =
-        rt.alloc_native_fn("get buffer", NativeFn::WasmMemoryProtoGetBuffer, 0, false);
+    let mem_buf_get = rt.alloc_native_builtin(WasmFn::MemoryProtoGetBuffer);
     let sym_buf = rt.interner.intern("buffer");
     rt.define_own_accessor_property(
         mem_proto,
@@ -251,27 +214,20 @@ pub fn install_webassembly(rt: &mut Runtime) {
         JsValue::UNDEFINED,
         PropertyAttrs::accessor(true, true),
     );
-    let mem_grow = rt.alloc_native_fn("grow", NativeFn::WasmMemoryProtoGrow, 1, false);
-    let sym_grow = rt.interner.intern("grow");
-    rt.define_own_data_property(
-        mem_proto,
-        sym_grow,
-        JsValue::from_object(mem_grow),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-    let sym_mem = rt.interner.intern("Memory");
-    rt.define_own_data_property(
+    install_method(rt, mem_proto, WasmFn::MemoryProtoGrow);
+    define_data(
+        rt,
         wasm_obj,
-        sym_mem,
+        "Memory",
         JsValue::from_object(mem_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
     // `WebAssembly.Table`
     let tbl_proto = rt.intrinsics.wasm_table_proto;
-    let tbl_ctor = rt.alloc_native_fn("Table", NativeFn::WasmTableCtor, 1, true);
+    let tbl_ctor = rt.alloc_native_builtin(WasmFn::TableCtor);
     link_proto(rt, tbl_ctor, tbl_proto, "WebAssembly.Table");
-    let tbl_len_get = rt.alloc_native_fn("get length", NativeFn::WasmTableProtoGetLength, 0, false);
+    let tbl_len_get = rt.alloc_native_builtin(WasmFn::TableProtoGetLength);
     rt.define_own_accessor_property(
         tbl_proto,
         SYM_LENGTH,
@@ -279,80 +235,100 @@ pub fn install_webassembly(rt: &mut Runtime) {
         JsValue::UNDEFINED,
         PropertyAttrs::accessor(true, true),
     );
-    for (name, func, arity) in [
-        ("get", NativeFn::WasmTableProtoGet, 1),
-        ("set", NativeFn::WasmTableProtoSet, 1),
-        ("grow", NativeFn::WasmTableProtoGrow, 1),
-    ] {
-        let f = rt.alloc_native_fn(name, func, arity, false);
-        let sym = rt.interner.intern(name);
-        rt.define_own_data_property(
-            tbl_proto,
-            sym,
-            JsValue::from_object(f),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
-    }
-    let sym_tbl = rt.interner.intern("Table");
-    rt.define_own_data_property(
+    install_methods(
+        rt,
+        tbl_proto,
+        &[
+            WasmFn::TableProtoGet,
+            WasmFn::TableProtoSet,
+            WasmFn::TableProtoGrow,
+        ],
+    );
+    define_data(
+        rt,
         wasm_obj,
-        sym_tbl,
+        "Table",
         JsValue::from_object(tbl_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
     // `WebAssembly.Global`
     let glb_proto = rt.intrinsics.wasm_global_proto;
-    let glb_ctor = rt.alloc_native_fn("Global", NativeFn::WasmGlobalCtor, 1, true);
+    let glb_ctor = rt.alloc_native_builtin(WasmFn::GlobalCtor);
     link_proto(rt, glb_ctor, glb_proto, "WebAssembly.Global");
-    let glb_get = rt.alloc_native_fn("get value", NativeFn::WasmGlobalProtoGetValue, 0, false);
-    let glb_set = rt.alloc_native_fn("set value", NativeFn::WasmGlobalProtoSetValue, 1, false);
-    rt.define_own_accessor_property(
+    install_accessor(
+        rt,
         glb_proto,
         SYM_VALUE,
-        JsValue::from_object(glb_get),
-        JsValue::from_object(glb_set),
+        WasmFn::GlobalProtoGetValue,
+        WasmFn::GlobalProtoSetValue,
         PropertyAttrs::accessor(true, true),
     );
-    let glb_valof = rt.alloc_native_fn("valueOf", NativeFn::WasmGlobalProtoGetValue, 0, false);
-    let sym_valof = rt.interner.intern("valueOf");
-    rt.define_own_data_property(
-        glb_proto,
-        sym_valof,
-        JsValue::from_object(glb_valof),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-    let sym_glb = rt.interner.intern("Global");
-    rt.define_own_data_property(
+    install_method_alias(rt, glb_proto, "valueOf", WasmFn::GlobalProtoGetValue, 0);
+    define_data(
+        rt,
         wasm_obj,
-        sym_glb,
+        "Global",
         JsValue::from_object(glb_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 }
 
+pub fn call_wasm_native(
+    rt: &mut Runtime,
+    func: WasmFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
+        WasmFn::Validate => wasm_validate(rt, arg(0)),
+        WasmFn::Compile => wasm_compile(rt, arg(0)),
+        WasmFn::Instantiate => wasm_instantiate(rt, arg(0), arg(1)),
+        WasmFn::CompileErrorCtor => wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_compile_error_proto,
+            "CompileError",
+            arg(0),
+            arg(1),
+        ),
+        WasmFn::LinkErrorCtor => wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_link_error_proto,
+            "LinkError",
+            arg(0),
+            arg(1),
+        ),
+        WasmFn::RuntimeErrorCtor => wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_runtime_error_proto,
+            "RuntimeError",
+            arg(0),
+            arg(1),
+        ),
+        WasmFn::ModuleCtor => wasm_module_ctor(rt, is_construct, arg(0)),
+        WasmFn::ModuleExports => wasm_module_exports(rt, arg(0)),
+        WasmFn::ModuleImports => wasm_module_imports(rt, arg(0)),
+        WasmFn::ModuleCustomSections => wasm_module_custom_sections(rt, arg(0), arg(1)),
+        WasmFn::InstanceCtor => wasm_instance_ctor(rt, is_construct, arg(0), arg(1)),
+        WasmFn::MemoryCtor => wasm_memory_ctor(rt, is_construct, arg(0)),
+        WasmFn::MemoryProtoGetBuffer => wasm_memory_get_buffer(rt, this_arg),
+        WasmFn::MemoryProtoGrow => wasm_memory_grow(rt, this_arg, arg(0)),
+        WasmFn::TableCtor => wasm_table_ctor(rt, is_construct, arg(0), args.get(1).copied()),
+        WasmFn::TableProtoGetLength => wasm_table_get_length(rt, this_arg),
+        WasmFn::TableProtoGet => wasm_table_get(rt, this_arg, arg(0)),
+        WasmFn::TableProtoSet => wasm_table_set(rt, this_arg, arg(0), args.get(1).copied()),
+        WasmFn::TableProtoGrow => wasm_table_grow(rt, this_arg, arg(0), args.get(1).copied()),
+        WasmFn::GlobalCtor => wasm_global_ctor(rt, is_construct, arg(0), args.get(1).copied()),
+        WasmFn::GlobalProtoGetValue => wasm_global_get_value(rt, this_arg),
+        WasmFn::GlobalProtoSetValue => wasm_global_set_value(rt, this_arg, arg(0)),
+    }
+}
+
 fn link_proto(rt: &mut Runtime, ctor: GcRef, proto: GcRef, tag: &str) {
-    let sym_proto = rt.interner.intern("prototype");
-    let sym_ctor = rt.interner.intern("constructor");
-    rt.define_own_data_property(
-        ctor,
-        sym_proto,
-        JsValue::from_object(proto),
-        PropertyAttrs::new(false, false, false),
-    );
-    rt.define_own_data_property(
-        proto,
-        sym_ctor,
-        JsValue::from_object(ctor),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-    let tag_val = rt.alloc_string(tag);
-    rt.define_own_data_property(
-        proto,
-        SYM_WK_TO_STRING_TAG,
-        tag_val,
-        PropertyAttrs::new(false, false, true),
-    );
+    link_ctor_proto(rt, ctor, proto);
+    define_to_string_tag(rt, proto, tag);
 }
 
 fn throw_wasm_error(rt: &mut Runtime, proto: GcRef, name: &str, msg: &str) -> JsThrow {

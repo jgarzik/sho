@@ -1,23 +1,98 @@
 //! `Array` and `ArrayIterator` built-in dispatch and array-like helpers.
 
-use crate::gc::{BuiltinIterator, IterKind, JsObject, NativeFn, ObjectKind};
-use crate::intern::{SYM_LENGTH, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_ITERATOR};
+use crate::gc::{
+    ArrayFn, BuiltinIterator, IterKind, JsObject, NativeFn, ObjectFn, ObjectKind, PromiseFn,
+    PropertyAttrs,
+};
+use crate::intern::{SYM_LENGTH, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_ITERATOR, SYM_WK_SPECIES};
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_integer_or_infinity};
 
 use super::string::normalize_idx;
-use super::{MAX_ARRAY_ALLOC_LEN, MAX_SAFE_ARRAY_LENGTH, call_native, to_object_for_array_method};
+use super::{
+    MAX_ARRAY_ALLOC_LEN, MAX_SAFE_ARRAY_LENGTH, call_native, define_data, install_global_ctor,
+    install_methods, install_sym_getter, to_object_for_array_method,
+};
+
+pub(super) fn install_array_builtins(rt: &mut Runtime, global: GcRef) {
+    let arr_proto = rt.intrinsics.array_proto;
+    let arr_ctor = install_global_ctor(rt, global, ArrayFn::Ctor, arr_proto);
+    install_methods(
+        rt,
+        arr_ctor,
+        &[ArrayFn::IsArray, ArrayFn::From, ArrayFn::Of],
+    );
+    install_sym_getter(rt, arr_ctor, SYM_WK_SPECIES, PromiseFn::Species);
+    install_methods(
+        rt,
+        arr_proto,
+        &[
+            ArrayFn::ProtoPush,
+            ArrayFn::ProtoPop,
+            ArrayFn::ProtoShift,
+            ArrayFn::ProtoUnshift,
+            ArrayFn::ProtoSlice,
+            ArrayFn::ProtoSplice,
+            ArrayFn::ProtoConcat,
+            ArrayFn::ProtoJoin,
+            ArrayFn::ProtoIndexOf,
+            ArrayFn::ProtoLastIndexOf,
+            ArrayFn::ProtoIncludes,
+            ArrayFn::ProtoReverse,
+            ArrayFn::ProtoSort,
+            ArrayFn::ProtoMap,
+            ArrayFn::ProtoFilter,
+            ArrayFn::ProtoReduce,
+            ArrayFn::ProtoReduceRight,
+            ArrayFn::ProtoForEach,
+            ArrayFn::ProtoFind,
+            ArrayFn::ProtoFindIndex,
+            ArrayFn::ProtoFindLast,
+            ArrayFn::ProtoFindLastIndex,
+            ArrayFn::ProtoSome,
+            ArrayFn::ProtoEvery,
+            ArrayFn::ProtoFlat,
+            ArrayFn::ProtoFlatMap,
+            ArrayFn::ProtoFill,
+            ArrayFn::ProtoCopyWithin,
+            ArrayFn::ProtoAt,
+            ArrayFn::ProtoToReversed,
+            ArrayFn::ProtoToSorted,
+            ArrayFn::ProtoToSpliced,
+            ArrayFn::ProtoWith,
+            ArrayFn::ProtoKeys,
+            ArrayFn::ProtoEntries,
+            ArrayFn::ProtoToString,
+            ArrayFn::ProtoToLocaleString,
+        ],
+    );
+    let arr_values_fn = rt.alloc_native_builtin(ArrayFn::ProtoValues);
+    rt.intrinsics.array_proto_values = arr_values_fn;
+    define_data(
+        rt,
+        arr_proto,
+        "values",
+        JsValue::from_object(arr_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    rt.define_own_data_property(
+        arr_proto,
+        SYM_WK_ITERATOR,
+        JsValue::from_object(arr_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+}
 
 pub(super) fn call_array_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: ArrayFn,
     this_arg: JsValue,
     args: &[JsValue],
     _is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::ArrayCtor => {
+        ArrayFn::Ctor => {
             if args.len() == 1
                 && let Some(n) = args[0].as_number()
             {
@@ -36,12 +111,12 @@ pub(super) fn call_array_native(
             }
             Ok(rt.alloc_array(args.to_vec()))
         }
-        NativeFn::ArrayIsArray => Ok(JsValue::from_bool(crate::proxy::is_array_checked(
+        ArrayFn::IsArray => Ok(JsValue::from_bool(crate::proxy::is_array_checked(
             rt,
             arg(0),
         )?)),
-        NativeFn::ArrayOf => Ok(rt.alloc_array(args.to_vec())),
-        NativeFn::ArrayFrom => {
+        ArrayFn::Of => Ok(rt.alloc_array(args.to_vec())),
+        ArrayFn::From => {
             let src = arg(0);
             let map_fn = arg(1);
             let map_this = arg(2);
@@ -106,7 +181,7 @@ pub(super) fn call_array_native(
             }
             Ok(out_val)
         }
-        NativeFn::ArrayProtoPush => {
+        ArrayFn::ProtoPush => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             if let Some(r) = is_plain_array(rt, obj)
                 && !proto_chain_has_indexed_or_exotic(rt, r)
@@ -139,7 +214,7 @@ pub(super) fn call_array_native(
             rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(cur as f64), true)?;
             Ok(JsValue::from_number(cur as f64))
         }
-        NativeFn::ArrayProtoPop => {
+        ArrayFn::ProtoPop => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             if let Some(r) = is_plain_array(rt, obj)
                 && !proto_chain_has_indexed_or_exotic(rt, r)
@@ -179,7 +254,7 @@ pub(super) fn call_array_native(
             rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(new_len as f64), true)?;
             Ok(elem)
         }
-        NativeFn::ArrayProtoShift => {
+        ArrayFn::ProtoShift => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             if let Some(r) = is_plain_array(rt, obj)
                 && !proto_chain_has_indexed_or_exotic(rt, r)
@@ -228,7 +303,7 @@ pub(super) fn call_array_native(
             array_like_set_length(rt, obj, len - 1)?;
             Ok(first)
         }
-        NativeFn::ArrayProtoUnshift => {
+        ArrayFn::ProtoUnshift => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             if let Some(r) = is_plain_array(rt, obj)
                 && !proto_chain_has_indexed_or_exotic(rt, r)
@@ -272,7 +347,7 @@ pub(super) fn call_array_native(
             array_like_set_length(rt, obj, new_len)?;
             Ok(JsValue::from_number(new_len as f64))
         }
-        NativeFn::ArrayProtoSlice => {
+        ArrayFn::ProtoSlice => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -314,7 +389,7 @@ pub(super) fn call_array_native(
             }
             Ok(out_val)
         }
-        NativeFn::ArrayProtoSplice => {
+        ArrayFn::ProtoSplice => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -409,7 +484,7 @@ pub(super) fn call_array_native(
             array_like_set_length(rt, obj, len - del_count + insert_count)?;
             Ok(out_val)
         }
-        NativeFn::ArrayProtoConcat => {
+        ArrayFn::ProtoConcat => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let out_val = rt.alloc_array(Vec::new());
@@ -455,7 +530,7 @@ pub(super) fn call_array_native(
             }
             Ok(out_val)
         }
-        NativeFn::ArrayProtoToString => {
+        ArrayFn::ProtoToString => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let sym_join = rt.interner.intern("join");
@@ -463,10 +538,16 @@ pub(super) fn call_array_native(
             if rt.is_callable(func) {
                 rt.call_value(func, obj, &[])
             } else {
-                call_native(rt, NativeFn::ObjectProtoToString, obj, &[], false)
+                call_native(
+                    rt,
+                    NativeFn::Object(ObjectFn::ProtoToString),
+                    obj,
+                    &[],
+                    false,
+                )
             }
         }
-        NativeFn::ArrayProtoJoin => {
+        ArrayFn::ProtoJoin => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -486,7 +567,7 @@ pub(super) fn call_array_native(
             }
             Ok(rt.alloc_string(parts.join(&sep)))
         }
-        NativeFn::ArrayProtoIndexOf => {
+        ArrayFn::ProtoIndexOf => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -526,7 +607,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::from_number(-1.0))
         }
-        NativeFn::ArrayProtoLastIndexOf => {
+        ArrayFn::ProtoLastIndexOf => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -573,7 +654,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::from_number(-1.0))
         }
-        NativeFn::ArrayProtoIncludes => {
+        ArrayFn::ProtoIncludes => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -615,7 +696,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::FALSE)
         }
-        NativeFn::ArrayProtoReverse => {
+        ArrayFn::ProtoReverse => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             if let Some(r) = is_plain_array(rt, obj) {
                 let frozen = rt.heap.get_object(r).frozen_elements;
@@ -667,7 +748,7 @@ pub(super) fn call_array_native(
             }
             Ok(obj)
         }
-        NativeFn::ArrayProtoSort => {
+        ArrayFn::ProtoSort => {
             let cmp_fn = arg(0);
             if !cmp_fn.is_undefined() && !rt.is_callable(cmp_fn) {
                 rt.throw_type_error("Array.prototype.sort comparator must be a function");
@@ -713,7 +794,7 @@ pub(super) fn call_array_native(
             }
             Ok(obj)
         }
-        NativeFn::ArrayProtoMap => {
+        ArrayFn::ProtoMap => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -765,7 +846,7 @@ pub(super) fn call_array_native(
             }
             Ok(out_val)
         }
-        NativeFn::ArrayProtoFilter => {
+        ArrayFn::ProtoFilter => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -802,7 +883,7 @@ pub(super) fn call_array_native(
             }
             Ok(out_val)
         }
-        NativeFn::ArrayProtoReduce => {
+        ArrayFn::ProtoReduce => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -847,7 +928,7 @@ pub(super) fn call_array_native(
             }
             Ok(acc)
         }
-        NativeFn::ArrayProtoReduceRight => {
+        ArrayFn::ProtoReduceRight => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -894,7 +975,7 @@ pub(super) fn call_array_native(
             }
             Ok(acc)
         }
-        NativeFn::ArrayProtoForEach => {
+        ArrayFn::ProtoForEach => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -913,7 +994,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::ArrayProtoFind => {
+        ArrayFn::ProtoFind => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -933,7 +1014,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::ArrayProtoFindIndex => {
+        ArrayFn::ProtoFindIndex => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -953,7 +1034,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::from_number(-1.0))
         }
-        NativeFn::ArrayProtoFindLast => {
+        ArrayFn::ProtoFindLast => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -973,7 +1054,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::ArrayProtoFindLastIndex => {
+        ArrayFn::ProtoFindLastIndex => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -993,7 +1074,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::from_number(-1.0))
         }
-        NativeFn::ArrayProtoSome => {
+        ArrayFn::ProtoSome => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -1016,7 +1097,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::FALSE)
         }
-        NativeFn::ArrayProtoEvery => {
+        ArrayFn::ProtoEvery => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -1039,7 +1120,7 @@ pub(super) fn call_array_native(
             }
             Ok(JsValue::TRUE)
         }
-        NativeFn::ArrayProtoFlat => {
+        ArrayFn::ProtoFlat => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -1061,7 +1142,7 @@ pub(super) fn call_array_native(
             flatten_into_array(rt, out_ref, obj, len, depth, None)?;
             Ok(out_val)
         }
-        NativeFn::ArrayProtoFlatMap => {
+        ArrayFn::ProtoFlatMap => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -1076,7 +1157,7 @@ pub(super) fn call_array_native(
             flatten_into_array(rt, out_ref, obj, len, 1, Some((cb, arg(1))))?;
             Ok(out_val)
         }
-        NativeFn::ArrayProtoFill => {
+        ArrayFn::ProtoFill => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -1130,7 +1211,7 @@ pub(super) fn call_array_native(
             }
             Ok(obj)
         }
-        NativeFn::ArrayProtoCopyWithin => {
+        ArrayFn::ProtoCopyWithin => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -1171,7 +1252,7 @@ pub(super) fn call_array_native(
             }
             Ok(obj)
         }
-        NativeFn::ArrayProtoAt => {
+        ArrayFn::ProtoAt => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -1182,7 +1263,7 @@ pub(super) fn call_array_native(
             }
             array_like_get_index(rt, obj, k as usize)
         }
-        NativeFn::ArrayProtoToReversed => {
+        ArrayFn::ProtoToReversed => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -1195,7 +1276,7 @@ pub(super) fn call_array_native(
             }
             Ok(out_val)
         }
-        NativeFn::ArrayProtoToSorted => {
+        ArrayFn::ProtoToSorted => {
             let cmp_fn = arg(0);
             if !cmp_fn.is_undefined() && !rt.is_callable(cmp_fn) {
                 rt.throw_type_error("Array.prototype.toSorted comparator must be a function");
@@ -1214,7 +1295,7 @@ pub(super) fn call_array_native(
             sort_values_stable(rt, out_ref, cmp_fn)?;
             Ok(out_val)
         }
-        NativeFn::ArrayProtoToSpliced => {
+        ArrayFn::ProtoToSpliced => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -1257,7 +1338,7 @@ pub(super) fn call_array_native(
             }
             Ok(out_val)
         }
-        NativeFn::ArrayProtoWith => {
+        ArrayFn::ProtoWith => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -1282,11 +1363,11 @@ pub(super) fn call_array_native(
             }
             Ok(out_val)
         }
-        NativeFn::ArrayProtoKeys => create_array_iterator(rt, this_arg, IterKind::ArrayKeys),
-        NativeFn::ArrayProtoValues => create_array_iterator(rt, this_arg, IterKind::ArrayValues),
-        NativeFn::ArrayProtoEntries => create_array_iterator(rt, this_arg, IterKind::ArrayEntries),
-        NativeFn::ArrayIterProtoNext => array_iterator_next(rt, this_arg),
-        NativeFn::ArrayProtoToLocaleString => {
+        ArrayFn::ProtoKeys => create_array_iterator(rt, this_arg, IterKind::ArrayKeys),
+        ArrayFn::ProtoValues => create_array_iterator(rt, this_arg, IterKind::ArrayValues),
+        ArrayFn::ProtoEntries => create_array_iterator(rt, this_arg, IterKind::ArrayEntries),
+        ArrayFn::IterProtoNext => array_iterator_next(rt, this_arg),
+        ArrayFn::ProtoToLocaleString => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             rt.root_push(obj)?;
             let len = length_of_array_like(rt, obj)?;
@@ -1311,8 +1392,6 @@ pub(super) fn call_array_native(
             }
             Ok(rt.alloc_string(out))
         }
-
-        _ => unreachable!("unexpected NativeFn in array"),
     }
 }
 

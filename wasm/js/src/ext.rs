@@ -697,6 +697,7 @@ mod tests {
         let base_proto = rt.intrinsics.object_proto;
         let host_ref = rt.alloc_host_object(class_id, 9, Some(base_proto));
         let host_val = JsValue::from_object(host_ref);
+        assert!(rt.try_root_push(host_val).is_some());
         let sym_exp = rt.interner.intern("exp");
         let sym_tag = SymId::from_js_symbol(rt.alloc_symbol(Some("tag".to_owned())).unwrap());
         rt.define_own_data_property(
@@ -759,7 +760,6 @@ mod tests {
         assert!(rt.new_target_stack.is_empty());
 
         // Forced-GC liveness when allocating host functions and host objects with a custom proto.
-        assert!(rt.try_root_push(host_val).is_some());
         for i in 0..16u64 {
             let custom_proto = rt.alloc_ordinary_object().as_object_ref().unwrap();
             rt.heap.charge_bytes(16 * 1024 * 1024);

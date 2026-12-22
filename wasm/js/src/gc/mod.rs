@@ -14,7 +14,11 @@ pub use arena::ShadowStack;
 pub use array::{
     ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, JsArray, JsArrayIter, JsSlotVec,
 };
-pub use native_fn::NativeFn;
+pub use native_fn::{
+    ArrayFn, BuiltinFn, BuiltinMeta, CollectionFn, DateFn, FunctionSymbolFn, IteratorFn, NativeFn,
+    NumberMathFn, ObjectFn, PromiseFn, ProxyReflectFn, RegExpFn, ShadowRealmFn, StringFn,
+    TypedArrayFn, WasmFn, WeakRefFn,
+};
 pub use object::{
     ArrayBufferData, AsyncFrameData, AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState,
     AsyncGeneratorData, BoundFnData, BuiltinIterator, COLLECTION_BUCKET_EMPTY,
@@ -164,6 +168,15 @@ impl Heap {
             + self.envs.live_count
             + self.bigints.live_count
             + self.accessors.live_count
+    }
+
+    #[cfg(test)]
+    pub fn iter_live_objects(&self) -> impl Iterator<Item = &JsObject> {
+        self.objects
+            .slots
+            .iter()
+            .filter(|s| s.val.gc_live)
+            .map(|s| &s.val)
     }
 
     #[inline]

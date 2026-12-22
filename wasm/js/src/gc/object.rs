@@ -526,7 +526,7 @@ pub enum WeakKey {
 }
 
 /// Element type for the 12 ECMAScript TypedArray constructors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypedArrayKind {
     Int8,
     Uint8,

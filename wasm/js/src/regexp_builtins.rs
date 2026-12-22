@@ -4,10 +4,10 @@
 //! `String.prototype.{match, matchAll, replace, replaceAll, search, split}`.
 
 use crate::builtins::{
-    alloc_rooted_empty_array, define_data, define_method, define_to_string_tag, link_ctor_proto,
-    push_array_elem,
+    alloc_rooted_empty_array, define_to_string_tag, install_global_ctor, install_method,
+    install_methods, install_sym_getter, install_sym_method, push_array_elem,
 };
-use crate::gc::{JsObject, NativeFn, ObjectKind, PropertyAttrs, RegExpStringIterData};
+use crate::gc::{JsObject, ObjectKind, PropertyAttrs, RegExpFn, RegExpStringIterData};
 use crate::intern::{
     SYM_CONSTRUCTOR, SYM_DOT_ALL, SYM_EXEC, SYM_FLAGS, SYM_GLOBAL, SYM_GROUPS, SYM_HAS_INDICES,
     SYM_IGNORE_CASE, SYM_INDEX, SYM_INDICES, SYM_INPUT, SYM_LAST_INDEX, SYM_LENGTH, SYM_MULTILINE,
@@ -27,127 +27,93 @@ use crate::value::{JsResult, JsThrow, JsValue, to_integer_or_infinity, to_uint32
 pub fn install_regexp_builtins(rt: &mut Runtime) {
     let global = rt.global_obj;
     let re_proto = rt.intrinsics.regexp_proto;
-    let re_ctor = rt.alloc_native_fn("RegExp", NativeFn::RegExpCtor, 2, true);
+    let re_ctor = install_global_ctor(rt, global, RegExpFn::Ctor, re_proto);
     rt.intrinsics.regexp_ctor = re_ctor;
-    link_ctor_proto(rt, re_ctor, re_proto);
-    define_method(rt, re_ctor, "escape", NativeFn::RegExpEscape, 1);
+    install_method(rt, re_ctor, RegExpFn::Escape);
+    install_sym_getter(rt, re_ctor, SYM_WK_SPECIES, RegExpFn::Species);
 
-    // `RegExp[Symbol.species]` getter
-    let species_getter =
-        rt.alloc_native_fn("get [Symbol.species]", NativeFn::RegExpSpecies, 0, false);
-    rt.define_own_accessor_property(
-        re_ctor,
-        SYM_WK_SPECIES,
-        JsValue::from_object(species_getter),
-        JsValue::UNDEFINED,
-        PropertyAttrs::accessor(false, true),
+    install_methods(
+        rt,
+        re_proto,
+        &[
+            RegExpFn::ProtoExec,
+            RegExpFn::ProtoTest,
+            RegExpFn::ProtoToString,
+        ],
     );
 
-    // `RegExp.prototype` methods
-    define_method(rt, re_proto, "exec", NativeFn::RegExpProtoExec, 1);
-    define_method(rt, re_proto, "test", NativeFn::RegExpProtoTest, 1);
-    define_method(rt, re_proto, "toString", NativeFn::RegExpProtoToString, 0);
-
-    // `RegExp.prototype` getters
-    for (sym, getter_name, func) in [
-        (SYM_SOURCE, "get source", NativeFn::RegExpProtoSource),
-        (SYM_FLAGS, "get flags", NativeFn::RegExpProtoFlags),
-        (
-            SYM_HAS_INDICES,
-            "get hasIndices",
-            NativeFn::RegExpProtoHasIndices,
-        ),
-        (SYM_GLOBAL, "get global", NativeFn::RegExpProtoGlobal),
-        (
-            SYM_IGNORE_CASE,
-            "get ignoreCase",
-            NativeFn::RegExpProtoIgnoreCase,
-        ),
-        (
-            SYM_MULTILINE,
-            "get multiline",
-            NativeFn::RegExpProtoMultiline,
-        ),
-        (SYM_DOT_ALL, "get dotAll", NativeFn::RegExpProtoDotAll),
-        (SYM_UNICODE, "get unicode", NativeFn::RegExpProtoUnicode),
-        (
-            SYM_UNICODE_SETS,
-            "get unicodeSets",
-            NativeFn::RegExpProtoUnicodeSets,
-        ),
-        (SYM_STICKY, "get sticky", NativeFn::RegExpProtoSticky),
+    for (sym, func) in [
+        (SYM_SOURCE, RegExpFn::ProtoSource),
+        (SYM_FLAGS, RegExpFn::ProtoFlags),
+        (SYM_HAS_INDICES, RegExpFn::ProtoHasIndices),
+        (SYM_GLOBAL, RegExpFn::ProtoGlobal),
+        (SYM_IGNORE_CASE, RegExpFn::ProtoIgnoreCase),
+        (SYM_MULTILINE, RegExpFn::ProtoMultiline),
+        (SYM_DOT_ALL, RegExpFn::ProtoDotAll),
+        (SYM_UNICODE, RegExpFn::ProtoUnicode),
+        (SYM_UNICODE_SETS, RegExpFn::ProtoUnicodeSets),
+        (SYM_STICKY, RegExpFn::ProtoSticky),
     ] {
-        let g = rt.alloc_native_fn(getter_name, func, 0, false);
-        rt.define_own_accessor_property(
-            re_proto,
-            sym,
-            JsValue::from_object(g),
-            JsValue::UNDEFINED,
-            PropertyAttrs::accessor(false, true),
-        );
+        install_sym_getter(rt, re_proto, sym, func);
     }
 
-    // `RegExp.prototype` well-known Symbol hooks
-    for (sym, fn_name, func, arity) in [
-        (
-            SYM_WK_MATCH,
-            "[Symbol.match]",
-            NativeFn::RegExpProtoMatch,
-            1,
-        ),
-        (
-            SYM_WK_MATCH_ALL,
-            "[Symbol.matchAll]",
-            NativeFn::RegExpProtoMatchAll,
-            1,
-        ),
-        (
-            SYM_WK_REPLACE,
-            "[Symbol.replace]",
-            NativeFn::RegExpProtoReplace,
-            2,
-        ),
-        (
-            SYM_WK_SEARCH,
-            "[Symbol.search]",
-            NativeFn::RegExpProtoSearch,
-            1,
-        ),
-        (
-            SYM_WK_SPLIT,
-            "[Symbol.split]",
-            NativeFn::RegExpProtoSplit,
-            2,
-        ),
+    for (sym, func) in [
+        (SYM_WK_MATCH, RegExpFn::ProtoMatch),
+        (SYM_WK_MATCH_ALL, RegExpFn::ProtoMatchAll),
+        (SYM_WK_REPLACE, RegExpFn::ProtoReplace),
+        (SYM_WK_SEARCH, RegExpFn::ProtoSearch),
+        (SYM_WK_SPLIT, RegExpFn::ProtoSplit),
     ] {
-        let f = rt.alloc_native_fn(fn_name, func, arity, false);
-        rt.define_own_data_property(
-            re_proto,
-            sym,
-            JsValue::from_object(f),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
+        install_sym_method(rt, re_proto, sym, func, PropertyAttrs::METHOD_DEFAULT);
     }
 
-    // `%RegExpStringIteratorPrototype%`
     let iter_proto = rt.intrinsics.regexp_string_iterator_proto;
-    define_method(
-        rt,
-        iter_proto,
-        "next",
-        NativeFn::RegExpStringIterProtoNext,
-        0,
-    );
+    install_method(rt, iter_proto, RegExpFn::StringIterProtoNext);
     define_to_string_tag(rt, iter_proto, "RegExp String Iterator");
+}
 
-    // Global `RegExp`
-    define_data(
-        rt,
-        global,
-        "RegExp",
-        JsValue::from_object(re_ctor),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
+pub fn call_regexp_native(
+    rt: &mut Runtime,
+    func: RegExpFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
+        RegExpFn::Ctor => regexp_ctor(rt, arg(0), arg(1), is_construct),
+        RegExpFn::Escape => regexp_escape(rt, arg(0)),
+        RegExpFn::Species => Ok(this_arg),
+        RegExpFn::ProtoExec => regexp_proto_exec(rt, this_arg, arg(0)),
+        RegExpFn::ProtoTest => regexp_proto_test(rt, this_arg, arg(0)),
+        RegExpFn::ProtoToString => regexp_proto_to_string(rt, this_arg),
+        RegExpFn::ProtoSource => regexp_proto_source(rt, this_arg),
+        RegExpFn::ProtoFlags => regexp_proto_flags(rt, this_arg),
+        RegExpFn::ProtoHasIndices => regexp_flag_getter(rt, this_arg, FLAG_HAS_INDICES),
+        RegExpFn::ProtoGlobal => regexp_flag_getter(rt, this_arg, FLAG_GLOBAL),
+        RegExpFn::ProtoIgnoreCase => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_IGNORE_CASE)
+        }
+        RegExpFn::ProtoMultiline => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_MULTILINE)
+        }
+        RegExpFn::ProtoDotAll => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_DOT_ALL)
+        }
+        RegExpFn::ProtoUnicode => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_UNICODE)
+        }
+        RegExpFn::ProtoUnicodeSets => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_UNICODE_SETS)
+        }
+        RegExpFn::ProtoSticky => regexp_flag_getter(rt, this_arg, FLAG_STICKY),
+        RegExpFn::ProtoMatch => regexp_proto_match(rt, this_arg, arg(0)),
+        RegExpFn::ProtoMatchAll => regexp_proto_match_all(rt, this_arg, arg(0)),
+        RegExpFn::ProtoReplace => regexp_proto_replace(rt, this_arg, arg(0), arg(1)),
+        RegExpFn::ProtoSearch => regexp_proto_search(rt, this_arg, arg(0)),
+        RegExpFn::ProtoSplit => regexp_proto_split(rt, this_arg, arg(0), arg(1)),
+        RegExpFn::StringIterProtoNext => regexp_string_iter_next(rt, this_arg),
+    }
 }
 
 #[inline]

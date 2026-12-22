@@ -1103,7 +1103,7 @@ pub extern "C" fn js_rt_promise_then_fast(
         }
         let res = crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::PromiseProtoThen,
+            crate::gc::NativeFn::Promise(crate::gc::PromiseFn::ProtoThen),
             p_val,
             &[on_ful, on_rej],
             false,
@@ -1144,7 +1144,7 @@ pub extern "C" fn js_rt_array_push_intrinsic(
         }
         match crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::ArrayProtoPush,
+            crate::gc::NativeFn::Array(crate::gc::ArrayFn::ProtoPush),
             arr,
             &[val],
             false,
@@ -1167,7 +1167,7 @@ pub extern "C" fn js_rt_str_char_code_at(rt_ptr: u32, s_slot: u32, idx_slot: u32
         let idx = rt.shadow.get(idx_slot as usize);
         match crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::StringProtoCharCodeAt,
+            crate::gc::NativeFn::String(crate::gc::StringFn::ProtoCharCodeAt),
             s,
             &[idx],
             false,
@@ -1216,7 +1216,7 @@ pub extern "C" fn js_rt_str_slice(
         }
         match crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::StringProtoSlice,
+            crate::gc::NativeFn::String(crate::gc::StringFn::ProtoSlice),
             s,
             &[start, end],
             false,
@@ -1250,7 +1250,7 @@ pub extern "C" fn js_rt_str_index_of(rt_ptr: u32, s_slot: u32, needle_slot: u32,
         }
         match crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::StringProtoIndexOf,
+            crate::gc::NativeFn::String(crate::gc::StringFn::ProtoIndexOf),
             s,
             &[needle],
             false,
