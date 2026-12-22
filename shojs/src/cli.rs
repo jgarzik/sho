@@ -162,6 +162,26 @@ pub(crate) struct Cli {
     )]
     pub(crate) print: Option<String>,
 
+    /// Syntax check the entry script/module without executing it
+    #[arg(short = 'c', long = "check", conflicts_with_all = ["eval", "print", "test"])]
+    pub(crate) check: bool,
+
+    /// Discover and run test files in isolated per-file shoken domains
+    #[arg(long = "test", conflicts_with_all = ["eval", "print", "serve"])]
+    pub(crate) test: bool,
+
+    /// Filter `node:test` test names matching REGEX when running with `--test`
+    #[arg(long = "test-name-pattern", value_name = "REGEX")]
+    pub(crate) test_name_pattern: Option<String>,
+
+    /// Maximum number of concurrent isolated test domains for `--test`
+    #[arg(
+        long = "test-concurrency",
+        value_name = "N",
+        value_parser = parse_workers
+    )]
+    pub(crate) test_concurrency: Option<usize>,
+
     /// Preload CommonJS module(s) before executing the entrypoint (repeatable)
     #[arg(short = 'r', long = "require", value_name = "MODULE", action = ArgAction::Append)]
     pub(crate) require: Vec<String>,

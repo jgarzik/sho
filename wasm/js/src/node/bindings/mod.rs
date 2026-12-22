@@ -940,6 +940,11 @@ fn b_boot_config(
         None => JsValue::NULL,
     };
     set_prop(rt, r, "entryPath", entry_v);
+    let pat_v = match boot.test_name_pattern {
+        Some(p) => rt.alloc_string(p),
+        None => JsValue::NULL,
+    };
+    set_prop(rt, r, "testNamePattern", pat_v);
     set_prop(
         rt,
         r,

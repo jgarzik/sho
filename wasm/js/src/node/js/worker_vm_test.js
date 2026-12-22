@@ -335,6 +335,9 @@
   const rootTests = [];
   let runnerScheduled = false;
   let currentSuite = null;
+  const nameFilterRe = internal.boot && internal.boot.testNamePattern
+    ? new RegExp(internal.boot.testNamePattern)
+    : null;
 
   function makeSuite(name) {
     return { name, tests: [], before: [], after: [], beforeEach: [], afterEach: [] };
@@ -343,7 +346,7 @@
   async function runSingleTest(entry, indent) {
     let passed = 0, failed = 0, skipped = 0;
     const pad = '  '.repeat(indent);
-    if (entry.skip) {
+    if (entry.skip || (nameFilterRe && !nameFilterRe.test(entry.name))) {
       g.console.log(`${pad}ok - ${entry.name} # SKIP`);
       return { passed: 0, failed: 0, skipped: 1 };
     }

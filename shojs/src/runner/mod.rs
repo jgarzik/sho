@@ -2,10 +2,12 @@
 //! execution dispatch for `shojs`.
 
 mod esm_repl;
+mod test_runner;
 mod wasi;
 mod workers;
 
 use std::io::{self, Write};
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -19,11 +21,11 @@ use crate::cli::{BuiltinRegistry, CliError, InputType, JsModules, WasiDirMap, de
 use crate::sandbox::SandboxPolicy;
 use crate::service::{HostServiceBroker, SharedServiceBroker, WorkerSpawnCtx};
 
+pub(crate) use self::esm_repl::collect_relative_esm_graph;
 #[cfg(test)]
-pub(crate) use self::esm_repl::{
-    collect_relative_esm_graph, extract_relative_esm_specifiers, run_repl_io,
-};
+pub(crate) use self::esm_repl::{extract_relative_esm_specifiers, run_repl_io};
 pub(crate) use self::esm_repl::{run_js_module, run_repl};
+pub(crate) use self::test_runner::{check_js_syntax, run_test_suite};
 pub(crate) use self::wasi::serve_wasi_http;
 pub(crate) use self::workers::{WorkerSpawnRequest, spawn_worker_domain};
 
@@ -40,6 +42,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
     pub(crate) no_osr: bool,
     pub(crate) no_strip_types: bool,
+    pub(crate) test_name_pattern: Option<&'a str>,
     pub(crate) wasi_dirs: &'a [WasiDirMap],
 }
 
@@ -146,6 +149,7 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) argv: Vec<String>,
     pub(super) cwd_override: Option<String>,
     pub(super) attach_stdio: bool,
+    pub(super) stdio_override: Option<(RawFd, RawFd)>,
     pub(super) in_slots: usize,
     pub(super) in_max_msg: usize,
     pub(super) out_slots: usize,
@@ -157,6 +161,7 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) code_cache: Option<Arc<dyn shoken::CodeCache>>,
     pub(super) no_osr: bool,
     pub(super) no_strip_types: bool,
+    pub(super) test_name_pattern: Option<String>,
 }
 
 pub(super) enum BootOutcome {
@@ -183,6 +188,7 @@ pub(super) struct NodeDomain {
     h_parent_tx: u32,
     dirs: Vec<(u32, String, bool)>,
     no_strip_types: bool,
+    test_name_pattern: Option<String>,
 }
 
 pub(super) struct BootParams<'a> {
@@ -203,10 +209,15 @@ impl NodeDomain {
 
         let mut caps = CapTable::new();
         caps.set_max_open_fds(4_096);
+        let attach_host_stdio = cfg.attach_stdio && cfg.stdio_override.is_none();
         let dirs = cfg
             .policy
-            .apply_to_caps(&mut caps, cfg.argv, cfg.attach_stdio)
+            .apply_to_caps(&mut caps, cfg.argv, attach_host_stdio)
             .map_err(CliError::Config)?;
+        if let Some((out_fd, err_fd)) = cfg.stdio_override {
+            let _ = caps.set_stdout_fd(out_fd);
+            let _ = caps.set_stderr_fd(err_fd);
+        }
         if let Some(cwd) = cfg.cwd_override {
             caps.set_cwd(cwd);
         }
@@ -302,6 +313,7 @@ impl NodeDomain {
             h_parent_tx,
             dirs,
             no_strip_types: cfg.no_strip_types,
+            test_name_pattern: cfg.test_name_pattern,
         })
     }
 
@@ -313,6 +325,7 @@ impl NodeDomain {
             self.h_parent_tx,
             &self.dirs,
             self.no_strip_types,
+            self.test_name_pattern.as_deref(),
             params,
         )
     }
@@ -438,6 +451,7 @@ fn format_node_boot_envelope(
     parent_tx: u32,
     dirs: &[(u32, String, bool)],
     no_strip_types: bool,
+    test_name_pattern: Option<&str>,
     params: &BootParams<'_>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
@@ -475,6 +489,9 @@ fn format_node_boot_envelope(
     );
     if no_strip_types {
         push_boot_kv(&mut out, "strip_types", "0");
+    }
+    if let Some(pat) = test_name_pattern {
+        push_boot_kv(&mut out, "test_name_pattern", pat);
     }
     out
 }
@@ -565,6 +582,7 @@ pub(crate) fn run_js_script(
         argv: opts.argv,
         cwd_override: None,
         attach_stdio: true,
+        stdio_override: None,
         in_slots: 8,
         in_max_msg: script_frame.len().max(128 * 1024),
         out_slots: 8,
@@ -576,6 +594,7 @@ pub(crate) fn run_js_script(
         code_cache: opts.code_cache,
         no_osr: opts.no_osr,
         no_strip_types: opts.no_strip_types,
+        test_name_pattern: opts.test_name_pattern.map(str::to_owned),
     })?;
 
     let entry_str = entry_path.map(|p| p.to_string_lossy().into_owned());

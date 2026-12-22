@@ -372,6 +372,7 @@ pub(crate) fn run_js_module(
         argv: opts.argv,
         cwd_override: None,
         attach_stdio: true,
+        stdio_override: None,
         in_slots: bundle.len() + 8,
         in_max_msg: max_msg,
         out_slots: bundle.len() + 8,
@@ -383,6 +384,7 @@ pub(crate) fn run_js_module(
         code_cache: opts.code_cache,
         no_osr: opts.no_osr,
         no_strip_types: opts.no_strip_types,
+        test_name_pattern: opts.test_name_pattern.map(str::to_owned),
     })?;
 
     match domain.boot(
@@ -472,6 +474,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         argv: build_node_argv("", &[]),
         cwd_override: None,
         attach_stdio: false,
+        stdio_override: None,
         in_slots: 8,
         in_max_msg: 256 * 1024,
         out_slots: 8,
@@ -483,6 +486,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         code_cache: opts.code_cache,
         no_osr: opts.no_osr,
         no_strip_types: opts.no_strip_types,
+        test_name_pattern: opts.test_name_pattern.map(str::to_owned),
     })?;
 
     match domain.boot(opts.conditions, opts.preloads, None, "repl", false)? {

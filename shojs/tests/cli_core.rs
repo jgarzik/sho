@@ -425,3 +425,138 @@ fn large_script_above_128kib_fits_framed_channel() {
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "12345\n");
 }
+
+#[test]
+fn check_syntax_validates_without_executing() {
+    let dir = TempDir::new("check_syntax");
+
+    // 1. Valid JS/TS/ESM files pass `-c` / `--check` with zero side effects.
+    let valid_js = dir.path().join("ok.js");
+    fs::write(
+        &valid_js,
+        "throw new Error('must not execute');\nconst x = 1 + 2;\n",
+    )
+    .unwrap();
+    let out = run_shojs(&["-c", valid_js.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "valid JS check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+
+    let valid_ts = dir.path().join("ok.mts");
+    fs::write(
+        &valid_ts,
+        "export interface Foo { n: number }\nexport const f = (x: Foo): number => x.n;\n",
+    )
+    .unwrap();
+    let out_ts = run_shojs(&["--check", valid_ts.to_str().unwrap()], None);
+    assert!(
+        out_ts.status.success(),
+        "valid TS check failed: {}",
+        String::from_utf8_lossy(&out_ts.stderr)
+    );
+
+    // 2. Broken JS and non-erasable TS fail `--check`.
+    let bad_js = dir.path().join("bad.js");
+    fs::write(&bad_js, "const = ;\n").unwrap();
+    let out_bad = run_shojs(&["-c", bad_js.to_str().unwrap()], None);
+    assert!(!out_bad.status.success());
+
+    let bad_ts = dir.path().join("bad.ts");
+    fs::write(&bad_ts, "enum E { A = 1 }\n").unwrap();
+    let out_bad_ts = run_shojs(&["--check", bad_ts.to_str().unwrap()], None);
+    assert!(!out_bad_ts.status.success());
+}
+
+#[test]
+fn test_runner_discovers_isolates_and_filters_domains() {
+    let dir = TempDir::new("test_runner");
+    fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+    fs::write(
+        dir.path().join("node_modules/ignored.test.js"),
+        "process.exit(99);\n",
+    )
+    .unwrap();
+
+    // File 1: CJS test that mutates globalThis (must not leak to sibling domains)
+    fs::write(
+        dir.path().join("alpha.test.js"),
+        r#"
+const test = require('node:test');
+const assert = require('node:assert/strict');
+globalThis.__LEAKED__ = 'alpha';
+test('alpha passes', () => { assert.equal(1 + 1, 2); });
+test('alpha filtered', () => { assert.equal(2 + 2, 4); });
+"#,
+    )
+    .unwrap();
+
+    // File 2: TypeScript ESM test verifying isolation from alpha.test.js
+    fs::write(
+        dir.path().join("beta.test.mts"),
+        r#"
+import test from 'node:test';
+import assert from 'node:assert/strict';
+const add = (a: number, b: number): number => a + b;
+test('beta isolated', () => {
+  assert.equal((globalThis as { __LEAKED__?: string }).__LEAKED__, undefined);
+  assert.equal(add(3, 4), 7);
+});
+"#,
+    )
+    .unwrap();
+
+    // Run directory discovery across both files on shared SMP Kernel
+    let out = run_shojs(
+        &[
+            "--test",
+            "--test-concurrency",
+            "2",
+            dir.path().to_str().unwrap(),
+        ],
+        None,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "shojs --test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("TAP version 13"));
+    assert!(stdout.contains("# tests 2"));
+    assert!(stdout.contains("# pass 2"));
+    assert!(stdout.contains("# fail 0"));
+    assert!(!stdout.contains("ignored.test.js"));
+
+    // Verify `--test-name-pattern` skips non-matching tests
+    let filt = run_shojs(
+        &[
+            "--test",
+            "--test-name-pattern",
+            "passes",
+            dir.path().join("alpha.test.js").to_str().unwrap(),
+        ],
+        None,
+    );
+    let filt_out = String::from_utf8_lossy(&filt.stdout);
+    assert!(filt.status.success(), "filtered stdout:\n{filt_out}");
+    assert!(filt_out.contains("ok - alpha passes"));
+    assert!(filt_out.contains("ok - alpha filtered # SKIP"));
+
+    // File 3: failing file (explicit process.exit(2)) fails suite without breaking passing files
+    let fail_file = dir.path().join("gamma.test.js");
+    fs::write(
+        &fail_file,
+        "console.log('failing-gamma'); process.exit(2);\n",
+    )
+    .unwrap();
+    let out_fail = run_shojs(&["--test", dir.path().to_str().unwrap()], None);
+    let fail_stdout = String::from_utf8_lossy(&out_fail.stdout);
+    assert!(!out_fail.status.success());
+    assert!(fail_stdout.contains("# tests 3"));
+    assert!(fail_stdout.contains("# pass 2"));
+    assert!(fail_stdout.contains("# fail 1"));
+    assert!(fail_stdout.contains("failing-gamma"));
+}

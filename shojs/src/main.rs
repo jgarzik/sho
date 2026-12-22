@@ -12,10 +12,11 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::cli::{BuiltinRegistry, Cli, CliError, InputType, build_node_argv};
+use crate::cli::{BuiltinRegistry, Cli, CliError, InputType, build_node_argv, detect_input_type};
 use crate::code_cache::DiskCodeCache;
 use crate::runner::{
-    RunOptions, run_bytes, run_js_module, run_js_script, run_repl, serve_wasi_http,
+    RunOptions, check_js_syntax, run_bytes, run_js_module, run_js_script, run_repl, run_test_suite,
+    serve_wasi_http,
 };
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 
@@ -67,6 +68,10 @@ enum RunMode<'a> {
         wit_path: &'a Path,
         wit_world: Option<&'a str>,
     },
+    /// `--test [PATHS...]` domain-isolated multi-file test runner.
+    Test { paths: &'a [String] },
+    /// `-c` / `--check <ENTRY>` parse-only syntax validation without execution.
+    Check { entry: &'a str },
     /// `--serve <ADDR>` WASI HTTP incoming-handler server.
     Serve { bind_addr: &'a str, entry: &'a str },
     /// `-e` / `--eval` or `-p` / `--print` inline JavaScript evaluation.
@@ -97,6 +102,26 @@ fn resolve_run_mode<'a>(cli: &'a Cli, stdin_is_tty: bool) -> Result<RunMode<'a>,
         return Err(CliError::Config(
             "--wit-world requires --wit <PATH>".to_owned(),
         ));
+    }
+
+    if cli.test {
+        if cli.wit.is_some() {
+            return Err(CliError::Config(
+                "--test cannot be combined with --wit".to_owned(),
+            ));
+        }
+        return Ok(RunMode::Test {
+            paths: &cli.entry_and_args,
+        });
+    }
+
+    if cli.check {
+        let Some(entry) = cli.entry() else {
+            return Err(CliError::Config(
+                "--check requires a script or module entry path".to_owned(),
+            ));
+        };
+        return Ok(RunMode::Check { entry });
     }
 
     if let Some(wit_path) = cli.wit.as_deref()
@@ -227,11 +252,40 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         code_cache,
         no_osr: cli.no_osr,
         no_strip_types: cli.no_strip_types,
+        test_name_pattern: cli.test_name_pattern.as_deref(),
         wasi_dirs: &cli.dir,
     };
 
     match mode {
         RunMode::WitOnly { .. } => unreachable!(),
+        RunMode::Test { paths } => {
+            let modules = builtins.resolve_js_modules()?;
+            let opts = make_opts(build_node_argv("", &[]));
+            run_test_suite(modules, paths, cli.input_type, cli.test_concurrency, opts)
+        }
+        RunMode::Check { entry } => {
+            let path = Path::new(entry);
+            let bytes = fs::read(path)
+                .map_err(|e| CliError::Io(format!("failed to read `{entry}`: {e}")))?;
+            let input_type = detect_input_type(cli.input_type, Some(path), &bytes);
+            if input_type == InputType::Wasm {
+                return Err(CliError::Config(format!(
+                    "`{entry}` is a WebAssembly binary (unsupported with `--check`)"
+                )));
+            }
+            let source = std::str::from_utf8(&bytes)
+                .map_err(|e| CliError::Io(format!("script is not valid UTF-8: {e}")))?;
+            let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
+            let modules = builtins.resolve_js_modules()?;
+            let opts = make_opts(build_node_argv(&abs_entry.to_string_lossy(), &[]));
+            check_js_syntax(
+                modules,
+                Some(&abs_entry),
+                input_type == InputType::Module,
+                source,
+                opts,
+            )
+        }
         RunMode::Serve { bind_addr, entry } => {
             let path = Path::new(entry);
             let bytes = fs::read(path)
@@ -699,6 +753,7 @@ mod tests {
                 code_cache: None,
                 no_osr: false,
                 no_strip_types: false,
+                test_name_pattern: None,
                 wasi_dirs: &[],
             },
         )
@@ -737,6 +792,7 @@ mod tests {
                 code_cache: None,
                 no_osr: false,
                 no_strip_types: false,
+                test_name_pattern: None,
                 wasi_dirs: &[],
             },
         )
@@ -784,6 +840,7 @@ mod tests {
                 code_cache: None,
                 no_osr: false,
                 no_strip_types: false,
+                test_name_pattern: None,
                 wasi_dirs: &[],
             },
         )

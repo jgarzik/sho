@@ -3475,39 +3475,35 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
             }
             SessionReq::NodeHost(payload) => match crate::node::boot_node_host(&mut rt, payload) {
                 Ok(()) => send_reply_value(out_handle, "ok"),
-                Err(JsThrow) => {
-                    if rt.is_exiting() {
-                        send_reply_exit(out_handle, rt.host_exit_code().unwrap_or(0), "");
-                    } else {
-                        send_exception_or_exit(&mut rt, out_handle, false);
-                    }
+                Err(JsThrow) if rt.is_exiting() => {
+                    send_reply_exit(out_handle, rt.host_exit_code().unwrap_or(0), "")
                 }
+                Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
             },
             SessionReq::SetBase(raw) => {
-                let spec = raw.trim();
-                rt.script_base_spec = if spec.is_empty() {
-                    None
-                } else {
-                    Some(spec.to_owned())
-                };
+                rt.script_base_spec = (!raw.trim().is_empty()).then(|| raw.trim().to_owned());
                 send_reply_value(out_handle, "ok");
             }
+            SessionReq::CheckSyntax {
+                is_module,
+                path,
+                source,
+            } => match crate::node::check_syntax_request(&mut rt, is_module, path, source) {
+                Ok(()) => send_reply_value(out_handle, "ok"),
+                Err(msg) => send_reply_error(out_handle, &msg),
+            },
             SessionReq::RegisterModule { spec, source } => {
                 let clean = rt.preprocess_source(source);
                 rt.module_sources.insert(spec.to_owned(), clean.to_owned());
                 send_reply_value(out_handle, "ok");
             }
             SessionReq::RunModule(entry_spec) => {
-                match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim()) {
-                    Ok(_ns) => match rt.run_event_loop() {
-                        Ok(()) => {
-                            if let Some(code) = rt.host_exit_code() {
-                                send_reply_exit(out_handle, code, "undefined");
-                            } else {
-                                send_reply_value(out_handle, "undefined");
-                            }
-                        }
-                        Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
+                match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim())
+                    .and_then(|_| rt.run_event_loop())
+                {
+                    Ok(()) => match rt.host_exit_code() {
+                        Some(code) => send_reply_exit(out_handle, code, "undefined"),
+                        None => send_reply_value(out_handle, "undefined"),
                     },
                     Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, true),
                 }

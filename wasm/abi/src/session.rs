@@ -28,6 +28,7 @@ pub const REQ_SET_BASE: u8 = 0x07;
 pub const REQ_REGISTER_MODULE: u8 = 0x08;
 pub const REQ_RUN_MODULE: u8 = 0x09;
 pub const REQ_EVAL_SCRIPT: u8 = 0x0A;
+pub const REQ_CHECK_SYNTAX: u8 = 0x0B;
 
 /// Structured reply tags (byte 1 after [`FRAME_MAGIC`]).
 pub const REPLY_VALUE: u8 = 0x01;
@@ -53,6 +54,13 @@ pub enum SessionReq<'a> {
         source: &'a str,
     },
     RunModule(&'a str),
+    /// Parse-only syntax check (plus erasable TypeScript stripping when enabled)
+    /// without compiling or executing code (`shojs -c` / `--check`).
+    CheckSyntax {
+        is_module: bool,
+        path: &'a str,
+        source: &'a str,
+    },
 }
 
 /// Decoded structured reply sent over the `eval_ipc` output channel.
@@ -123,6 +131,26 @@ pub fn decode_req(raw: &[u8]) -> Result<SessionReq<'_>, &'static str> {
         REQ_EVAL_SCRIPT => {
             let s = str::from_utf8(payload).map_err(|_| "invalid UTF-8 script")?;
             Ok(SessionReq::EvalScript(s))
+        }
+        REQ_CHECK_SYNTAX => {
+            if payload.len() < 5 {
+                return Err("malformed syntax-check frame");
+            }
+            let is_module = payload[0] != 0;
+            let path_len =
+                u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+            let rest = &payload[5..];
+            if path_len > rest.len() {
+                return Err("truncated path in syntax-check frame");
+            }
+            let path = str::from_utf8(&rest[..path_len]).map_err(|_| "invalid UTF-8 check path")?;
+            let source =
+                str::from_utf8(&rest[path_len..]).map_err(|_| "invalid UTF-8 check source")?;
+            Ok(SessionReq::CheckSyntax {
+                is_module,
+                path,
+                source,
+            })
         }
         _ => Err("unknown session control frame tag"),
     }

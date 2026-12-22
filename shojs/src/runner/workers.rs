@@ -215,6 +215,7 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         argv,
         cwd_override: worker_cwd,
         attach_stdio: true,
+        stdio_override: None,
         in_slots: 8,
         in_max_msg: 16 * 1024 * 1024,
         out_slots: 8,
@@ -226,6 +227,7 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         code_cache: ctx.code_cache.clone(),
         no_osr: ctx.no_osr,
         no_strip_types: ctx.no_strip_types,
+        test_name_pattern: None,
     })
     .map_err(|e| e.to_string())?;
 

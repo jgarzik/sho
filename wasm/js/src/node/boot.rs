@@ -25,6 +25,37 @@ pub fn boot_node_host(rt: &mut Runtime, payload: &[u8]) -> JsResult<()> {
     install_node_host(rt, NodeBootConfig::parse_framed(payload))
 }
 
+/// Validates syntax for `shojs -c` / `--check` (including erasable TypeScript
+/// stripping for `.ts`/`.mts`/`.cts`) without compiling or executing code.
+pub fn check_syntax_request(
+    rt: &mut Runtime,
+    is_module: bool,
+    path: &str,
+    source: &str,
+) -> Result<(), String> {
+    let clean = strip_shebang(source);
+    let stripped = match preprocess_ts_source(rt, path, clean) {
+        Ok(s) => s,
+        Err(_) => {
+            let exc = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            return Err(rt.format_display(exc));
+        }
+    };
+    let parsed = if is_module {
+        crate::parser::parse_module(&stripped)
+    } else {
+        // Wrap CJS/script body inside a function just like Node `--check` for
+        // `.js`/`.cjs` so top-level `return` is permitted in CJS files while
+        // script syntax errors are still caught accurately.
+        let wrapped = format!(
+            "(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})"
+        );
+        crate::parser::parse_program(&wrapped, false)
+    };
+    parsed.map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Installs the opt-in Node.js runtime state, native fast `console`, and lazy
 /// global accessors on `rt`, deferring `GLOBALS_JS` compilation until first
 /// Node/Web global or module access.
