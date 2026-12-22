@@ -338,17 +338,25 @@ sharing wire contracts from a single source of truth:
 
 - **`wasm/abi` (`sho-abi`, `#![no_std]`):** Zero-dependency shared ABI crate
   owning `sho.ring_enter` opcodes/status/flags/layouts (`ring`), host service
-  broker opcodes (`broker`), Component Model `SHCP` v3 wire tags (`shcp`), and
-  DOM ABI enums (`dom`).
+  broker opcodes (`broker`), Component Model `SHCP` v3 wire tags (`shcp`),
+  framed `eval_ipc` session protocol & canonical guest export hook names
+  (`session`), and DOM ABI enums (`dom`).
+- **`wasm/guest` (`sho-guest`, `#![no_std] + alloc`):** Zero-dependency shared
+  guest support crate for `shomado` `.wasm` components providing `GenArena<T>`,
+  `sho.ring_enter` client/stashing helpers, staging buffer ABI codecs, and DOM
+  peer helpers.
 - **`wasm/http` (`sho-http`, `#![no_std] + alloc`):** Zero-dependency HTTP/1.1
   parser and serializer shared by `wasm/wasi` and `wasm/js`.
 - **`shoken` (root library crate):** Curated top-level WasmKit embedding facade
   (`Engine`, `Module`, `Store`, `Kernel`, `CompletionRing`), `shoken::abi`
-  (re-exporting `sho_abi::ring::*`), `shoken::aot`, `cache`, `component`
+  (re-exporting `sho_abi::{ring,session}`), `shoken::aot`, `cache`, `component`
   (Component Model decoder, validator, and `SHCP` v3 plan encoder), `types`,
-  and `wit` (WIT parser, resolver, and conformance checker). Low-level engine,
-  validator (`pub(crate) mod validate`), and kernel modules stay crate-private
-  (`binary` is `#[doc(hidden)]` for the AST fuzz oracle).
+  and `wit` (WIT parser, resolver, and conformance checker). Internal tiering
+  and instantiation share `TierManager` and `ModuleLinkView`; guest ring
+  dispatch uses declarative `GUEST_OP_SPECS` with `OpCtx`/`OpOutcome` and
+  modular `kernel/dynamic/*`. Low-level engine, validator (`pub(crate) mod
+  validate`), and kernel modules stay crate-private (`binary` is
+  `#[doc(hidden)]` for the AST fuzz oracle).
 - **`shojs` (`shojs/`, binary `shojs`):** Node-compatible CLI linking `shoken`
   and pure-Rust crypto/TLS/zlib crates (zero C/`*-sys`).
   - Compiles `wasm/{unicode,regexp,wasi,js}` and 14 lazy Node/Web JS runtime
@@ -365,10 +373,15 @@ sharing wire contracts from a single source of truth:
 - **`wasm/wasi`:** Standalone `wasm32-unknown-unknown` WASI 0.1 (46 calls),
   WASI 0.2, and WASI 0.3 Component Model runtime layered over `sho.ring_enter`
   and `OP_WASM_CTL`.
-  - Uses typed lower-time host bindings (`host_abi.rs`), generic `LowerCanon`
-    dispatch (`component.rs`), an explicit 6-state `TaskPhase` async lifecycle
-    machine, unified host stream I/O (`stream_io.rs`), and modular runtime
-    entry points (`rt_ctx.rs`, `trampoline.rs`, `scheduler.rs`, `serve.rs`).
+  - Pre-resolves all WASI 0.2/0.3 host imports once at lower time into typed
+    `WasiHostOp` (`host_abi.rs`, `CanonArgs`/`ResultWriter`), shares ring
+    clock/FS/socket/HTTP primitives across 0.1/0.2/0.3 in `ops/*`, dispatches
+    via generic `LowerCanon` (`component.rs`), drives async tasks with an
+    explicit 6-state `TaskPhase` machine across modular `async_abi/*`
+    (including non-blocking WASI 0.3 outbound HTTP via `AsyncHttpClientOp`
+    over `NET_{SEND,RECV}_NONBLOCK`, `OP_IO_POLL`, and `OP_TIMEOUT`), unifies
+    host stream I/O in `stream_io.rs`, and separates runtime entry points
+    (`rt_ctx.rs`, `trampoline.rs`, `scheduler.rs`, `serve.rs`).
   - **Known gap:** WASI 0.3 host streams currently buffer bounded chunks
     eagerly rather than streaming zero-copy directly from `io_uring`.
 - **`wasm/unicode`:** Standalone `wasm32-unknown-unknown` zero-dependency
@@ -392,18 +405,23 @@ sharing wire contracts from a single source of truth:
     `GcInhibitGuard` rooting, and iterative mark-sweep GC with ephemeron
     `WeakMap`/`WeakSet`, `WeakRef`, and `FinalizationRegistry`.
   - **Host extension interface (`ext.rs`) and opt-in Node host (`node/`):**
-    Core JS runtime communicates with optional host layers strictly through
-    `HostRuntimeHooks` (event loop, tick/rejection hooks, ESM resolver) and
-    opaque `HostClassId` objects; Node globals and `node:*` modules remain
-    inactive for pure ECMA-262 embedders.
-  - **Compiler (`compiler/{ir,ir_emit,driver,ic_emit,builtins_inline,fast_ops,...}.rs`):**
+    Core JS runtime and compiler hold zero `crate::node` references,
+    communicating with optional host layers strictly through
+    `HostRuntimeHooks`, opaque `HostState` (traced via GC hooks), and
+    `HostClassId` objects; Node globals, declarative `node/manifest.rs`
+    bundles, and `node/*` modules remain inactive for pure ECMA-262 embedders.
+  - **Compiler (`compiler/{ir,ir_emit,driver,ic_emit,builtins_inline,fast_ops,...}`):**
     Single-parser `PreParser` lazy compilation, compile-time `RtFn` import
     table (`rt_abi.rs`), typed `CompileError` (`error.rs`), compact stack-inline
-    flat-arena typed expression IR (`ir.rs`) with single `ValRepr`-polymorphic
-    WASM emitter (`ir_emit.rs`), loop-invariant property-shape CSE, monomorphic
-    and 4-way polymorphic property ICs, fast register-ABI entry points, and
-    background Tier-2 Cranelift + mid-loop OSR promotion.
-  - **Standard library and explicit boundaries:** ES2025 built-ins plus
+    flat-arena typed expression IR (`ir.rs`) lowering every `ast::Expr`
+    exhaustively into a single `ValRepr`-polymorphic WASM emitter
+    (`ir_emit/{mod,assign,cold,class}.rs`, including direct `ValRepr::Slot`
+    destination mode and suspendable generator/async CFG lowering),
+    loop-invariant property-shape CSE, monomorphic and 4-way polymorphic
+    property ICs, fast register-ABI entry points, and background Tier-2
+    Cranelift + mid-loop OSR promotion.
+  - **Standard library and explicit boundaries:** Declarative domain builtin
+    tables and modular realm installers (`builtins/*`), ES2025 built-ins plus
     foundational ECMA-402 `Intl` (`en`/`en-US`/`und`, UTC and fixed `±HH:MM`
     offsets) and ES2026 `Temporal` (ISO-8601 calendar, UTC and fixed `±HH:MM`
     offsets). Unsupported non-UTC IANA time zones and non-ISO calendars fail

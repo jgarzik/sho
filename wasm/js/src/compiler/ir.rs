@@ -7,9 +7,8 @@
 //! `CONST_LOCAL`).
 //!
 //! Eliminates the repeated O(N^2) recursive AST predicate walks and allows the
-//! single [`ValRepr`]-polymorphic emitter in `ir_emit.rs` to replace the five
-//! parallel `compile_expr_{int64,f64,i64,discard}` / `compile_cond_i32` match
-//! trees.
+//! single [`ValRepr`]-polymorphic emitter in `ir_emit/` to handle every
+//! `ast::Expr` across register, boolean, discard, and `ShadowStack` slot modes.
 
 use crate::abi::{
     BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
