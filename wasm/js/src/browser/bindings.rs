@@ -2,7 +2,8 @@
 //! [`crate::browser::bridge::DocEngine`] and the `websho` host service broker.
 
 use sho_abi::broker::{
-    SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_STORAGE,
+    SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_NAVIGATE,
+    SVC_BROWSER_STORAGE,
 };
 
 #[cfg(test)]
@@ -743,9 +744,236 @@ fn b_clear_console_logs(rt: &mut Runtime, _: JsValue, _: &[JsValue], _: bool) ->
     Ok(JsValue::UNDEFINED)
 }
 
+fn b_host_navigate(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let url = arg_str(rt, args, 0)?;
+    let st = require_state(rt)?;
+    if st.boot.svc_call == 0 {
+        return Ok(JsValue::from_bool(false));
+    }
+    match st.service_call(SVC_BROWSER_NAVIGATE, url.as_bytes()) {
+        Ok(_) => Ok(JsValue::from_bool(true)),
+        Err(msg) => Err(throw_err(rt, &msg)),
+    }
+}
+
 fn b_eval_script(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let src = arg_str(rt, args, 0)?;
     eval_script_source(rt, &src, false)
+}
+
+fn b_eval_module(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let spec = arg_str(rt, args, 0)?;
+    let src = arg_str(rt, args, 1)?;
+    rt.module_sources.insert(spec.clone(), src);
+    crate::modules::evaluate_module_entry(rt, &spec)?;
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_base64_decode_bytes(
+    rt: &mut Runtime,
+    _: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let input = arg_str(rt, args, 0)?;
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(throw_err(rt, "invalid base64 character")),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    alloc_uint8_array(rt, out)
+}
+
+/// Resolves relative ES module specifiers against the importing module URL or
+/// current browser URL.
+pub fn browser_resolve_module(rt: &mut Runtime, referrer: Option<&str>, spec: &str) -> String {
+    if spec.starts_with("http://")
+        || spec.starts_with("https://")
+        || spec.starts_with("file://")
+        || spec.starts_with("data:")
+    {
+        return spec.to_owned();
+    }
+    let base = referrer
+        .map(str::to_owned)
+        .or_else(|| browser_state(rt).map(|s| s.boot.url.clone()))
+        .unwrap_or_else(|| "about:blank".to_owned());
+    resolve_url_relative(&base, spec)
+}
+
+fn resolve_url_relative(base: &str, rel: &str) -> String {
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return crate::modules::resolve_specifier(Some(base), rel);
+    };
+    let rest_no_hash = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_q) = match rest_no_hash.find('/') {
+        Some(idx) => (&rest_no_hash[..idx], &rest_no_hash[idx..]),
+        None => (rest_no_hash, "/"),
+    };
+    if rel.starts_with("//") {
+        return format!("{scheme}:{rel}");
+    }
+    if rel.starts_with('/') {
+        return format!("{scheme}://{authority}{rel}");
+    }
+    let path_only = path_q.split('?').next().unwrap_or("/");
+    let dir = match path_only.rfind('/') {
+        Some(idx) => &path_only[..=idx],
+        None => "/",
+    };
+    let combined = format!("{dir}{rel}");
+    let normalized = crate::modules::resolve_specifier(None, &combined);
+    format!("{scheme}://{authority}{normalized}")
+}
+
+/// Fetches an ES module specifier via `SVC_BROWSER_FETCH` on demand.
+pub fn browser_load_module(rt: &mut Runtime, spec: &str) -> JsResult<bool> {
+    if rt.module_sources.contains_key(spec) {
+        return Ok(false);
+    }
+    let svc_call = browser_state(rt).map_or(0, |s| s.boot.svc_call);
+    if svc_call == 0 {
+        return Ok(false);
+    }
+    let mut req = String::from("{\"method\":\"GET\",\"url\":\"");
+    for ch in spec.chars() {
+        match ch {
+            '"' => req.push_str("\\\""),
+            '\\' => req.push_str("\\\\"),
+            c => req.push(c),
+        }
+    }
+    req.push_str("\",\"headers\":{}}");
+    let raw = match require_state(rt)?.service_call(SVC_BROWSER_FETCH, req.as_bytes()) {
+        Ok(b) => b,
+        Err(msg) => return Err(throw_err(rt, &msg)),
+    };
+    let resp_str = String::from_utf8_lossy(&raw).into_owned();
+    let mut rt = rt.shadow_scope();
+    let parsed = crate::json::parse(&mut rt, &resp_str)?;
+    rt.root(parsed)?;
+    let sym_err = rt.interner.intern("error");
+    let err_v = rt.get_property_sym(parsed, sym_err)?;
+    if !err_v.is_undefined() && !err_v.is_null() {
+        let msg = rt.to_string_rust(err_v)?;
+        return Err(throw_err(&mut rt, &format!("module fetch failed: {msg}")));
+    }
+    let sym_status = rt.interner.intern("status");
+    let status_n = rt.get_property_sym(parsed, sym_status)?;
+    let status = rt.to_number(status_n)? as i32;
+    if !(200..300).contains(&status) {
+        return Err(throw_err(
+            &mut rt,
+            &format!("module fetch HTTP {status}: {spec}"),
+        ));
+    }
+    let sym_body = rt.interner.intern("body");
+    let body_v = rt.get_property_sym(parsed, sym_body)?;
+    let body = rt.to_string_rust(body_v)?;
+    rt.module_sources.insert(spec.to_owned(), body);
+    Ok(false)
+}
+
+/// Bounded browser event-loop turn driver (`on_drive_event_loop`).
+///
+/// Drains microtasks and fires only timers whose deadline has already arrived
+/// (`due_ms <= now_ms`), capped at 64 ticks per turn so pages using
+/// `setInterval(fn, 1000)` or long `setTimeout`s never hang navigation or eval.
+pub fn drive_browser_event_loop(rt: &mut Runtime) -> JsResult<()> {
+    const MAX_TURN_TICKS: usize = 64;
+    rt.drain_microtasks();
+    let _ = rt.run_checkpoint();
+    for _ in 0..MAX_TURN_TICKS {
+        if rt.timers.is_empty() {
+            break;
+        }
+        let mut best_idx = 0usize;
+        for i in 1..rt.timers.len() {
+            let a = &rt.timers[i];
+            let b = &rt.timers[best_idx];
+            if a.due_ms < b.due_ms || (a.due_ms == b.due_ms && a.id < b.id) {
+                best_idx = i;
+            }
+        }
+        let now = host_clock_now_ms();
+        if rt.timers[best_idx].due_ms > now {
+            // Remaining timers are scheduled for the future; return promptly.
+            break;
+        }
+        let entry = rt.timers.remove(best_idx);
+        rt.async_waiters.retain(|w| w.timer_id != Some(entry.id));
+        if let Some(iv) = entry.interval_ms {
+            let step = iv.max(1);
+            rt.timers.push(crate::runtime::TimerEntry {
+                id: entry.id,
+                callback: entry.callback,
+                args: entry.args.clone(),
+                due_ms: now.saturating_add(step),
+                interval_ms: Some(step),
+                refed: entry.refed,
+                async_ctx: entry.async_ctx,
+            });
+        }
+        let mut scope = rt.shadow_scope();
+        let _ = scope.root(entry.callback);
+        let _ = scope.root(entry.async_ctx.context);
+        for &a in &entry.args {
+            let _ = scope.root(a);
+        }
+        scope.push_async_context(entry.async_ctx);
+        let saved_exc = scope.pending_exception;
+        scope.pending_exception = JsValue::UNDEFINED;
+        let global_this = JsValue::from_object(scope.global_obj);
+        let call_res = if scope.is_callable(entry.callback) {
+            scope.call_value(entry.callback, global_this, &entry.args)
+        } else if let Some(eval_fn) = scope.eval_compiler {
+            match scope.to_string_rust(entry.callback) {
+                Ok(src) => eval_fn(&mut scope, &src, false),
+                Err(JsThrow) => Err(JsThrow),
+            }
+        } else {
+            Ok(JsValue::UNDEFINED)
+        };
+        if call_res.is_err() {
+            let exc = scope.pending_exception;
+            scope.pending_exception = JsValue::UNDEFINED;
+            let msg = scope.format_display(exc);
+            scope.pop_async_context();
+            if let Some(st) = browser_state_mut(&mut scope) {
+                if st.console_logs.len() >= 4096 {
+                    st.console_logs.remove(0);
+                }
+                st.console_logs.push(("error".to_owned(), msg));
+            }
+        } else {
+            scope.pop_async_context();
+        }
+        scope.pending_exception = saved_exc;
+        drop(scope);
+        rt.drain_microtasks();
+        let _ = rt.run_checkpoint();
+    }
+    Ok(())
 }
 
 fn b_drain_microtasks(rt: &mut Runtime, _: JsValue, _: &[JsValue], _: bool) -> JsResult<JsValue> {
@@ -869,9 +1097,12 @@ pub fn create_browser_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_fn(&mut rt, r, "hostCookie", b_host_cookie, 1);
     register_fn(&mut rt, r, "hostStorage", b_host_storage, 1);
     register_fn(&mut rt, r, "hostConsole", b_host_console, 2);
+    register_fn(&mut rt, r, "hostNavigate", b_host_navigate, 1);
     register_fn(&mut rt, r, "getConsoleLogs", b_get_console_logs, 0);
     register_fn(&mut rt, r, "clearConsoleLogs", b_clear_console_logs, 0);
     register_fn(&mut rt, r, "evalScript", b_eval_script, 1);
+    register_fn(&mut rt, r, "evalModule", b_eval_module, 2);
+    register_fn(&mut rt, r, "base64DecodeBytes", b_base64_decode_bytes, 1);
     register_fn(&mut rt, r, "drainMicrotasks", b_drain_microtasks, 0);
     register_fn(&mut rt, r, "setRoot", b_set_root, 2);
     register_fn(&mut rt, r, "perfNow", b_perf_now, 0);

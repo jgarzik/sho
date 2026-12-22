@@ -166,6 +166,7 @@ mod tests {
                 broker::SVC_BROWSER_COOKIE,
                 broker::SVC_BROWSER_STORAGE,
                 broker::SVC_BROWSER_CONSOLE,
+                broker::SVC_BROWSER_NAVIGATE,
             ],
         );
         assert_unique(

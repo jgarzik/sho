@@ -42,6 +42,7 @@
   const READ_ATTR_BASE = 5;
 
   const HTML_FLAG_SCRIPTING = 1;
+  const HTML_FLAG_NO_SNIFF = 4;
   const HTML_FEED_EOF = 1;
   const HTML_FEED_DOC_WRITE = 2;
   const HTML_STATUS_NEED_MORE = 0;
@@ -163,6 +164,31 @@
     return "/" + stack.join("/");
   }
 
+  function lenientPercentDecode(input) {
+    const s = String(input);
+    if (!s.includes("%")) return s;
+    const bytes = [];
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charCodeAt(i);
+      if (ch === 37 && i + 2 < s.length) {
+        const hi = parseInt(s[i + 1], 16);
+        const lo = parseInt(s[i + 2], 16);
+        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+          bytes.push((hi << 4) | lo);
+          i += 2;
+          continue;
+        }
+      }
+      if (ch < 128) {
+        bytes.push(ch);
+      } else {
+        const enc = B.utf8Encode(s[i]);
+        for (let j = 0; j < enc.length; j++) bytes.push(enc[j]);
+      }
+    }
+    return B.utf8Decode(new Uint8Array(bytes));
+  }
+
   class URLSearchParams {
     constructor(init = "") {
       this._list = [];
@@ -174,7 +200,10 @@
             const eq = pair.indexOf("=");
             const k = eq >= 0 ? pair.slice(0, eq) : pair;
             const v = eq >= 0 ? pair.slice(eq + 1) : "";
-            this._list.push([decodeURIComponent(k.replace(/\+/g, " ")), decodeURIComponent(v.replace(/\+/g, " "))]);
+            this._list.push([
+              lenientPercentDecode(k.replace(/\+/g, " ")),
+              lenientPercentDecode(v.replace(/\+/g, " ")),
+            ]);
           }
         }
       } else if (init instanceof URLSearchParams) {
@@ -453,6 +482,20 @@
     }
   }
 
+  let reportingUncaught = false;
+  function reportUncaughtError(err) {
+    const msg = err && err.message ? err.message : String(err);
+    try { consoleObj.error("Uncaught " + msg); } catch (_) {}
+    if (reportingUncaught) return;
+    reportingUncaught = true;
+    try {
+      G.dispatchEvent(new ErrorEvent("error", { message: msg, error: err }));
+    } catch (_) {
+    } finally {
+      reportingUncaught = false;
+    }
+  }
+
   function invokeListeners(target, event, capturePhase) {
     const map = target && target._listeners;
     if (map) {
@@ -468,10 +511,14 @@
           if (rec.once) {
             target.removeEventListener(event.type, rec.callback, rec.capture);
           }
-          if (typeof rec.callback === "function") {
-            rec.callback.call(target, event);
-          } else if (rec.callback && typeof rec.callback.handleEvent === "function") {
-            rec.callback.handleEvent(event);
+          try {
+            if (typeof rec.callback === "function") {
+              rec.callback.call(target, event);
+            } else if (rec.callback && typeof rec.callback.handleEvent === "function") {
+              rec.callback.handleEvent(event);
+            }
+          } catch (err) {
+            reportUncaughtError(err);
           }
         }
       }
@@ -481,8 +528,12 @@
       const prop = "on" + event.type;
       const fn = target[prop];
       if (typeof fn === "function") {
-        const res = fn.call(target, event);
-        if (res === false && event.cancelable) event.preventDefault();
+        try {
+          const res = fn.call(target, event);
+          if (res === false && event.cancelable) event.preventDefault();
+        } catch (err) {
+          reportUncaughtError(err);
+        }
       }
     }
   }
@@ -648,6 +699,23 @@
     stylesDirty = true;
   }
 
+  function mediaAppliesToScreen(mediaAttr) {
+    const m = (mediaAttr || "").trim().toLowerCase();
+    if (!m || m === "all" || m === "screen") return { apply: true, wrap: null };
+    if (m === "print" || m === "speech" || m === "aural" || m === "braille") {
+      return { apply: false, wrap: null };
+    }
+    // Evaluate comma-separated media queries: skip if all branches target non-screen types.
+    const branches = m.split(",").map((b) => b.trim()).filter(Boolean);
+    const hasScreenBranch = branches.some((b) => {
+      if (b.startsWith("not print") || b.startsWith("not speech")) return true;
+      if (b.startsWith("print") || b.startsWith("only print") || b.startsWith("speech")) return false;
+      return true;
+    });
+    if (!hasScreenBranch) return { apply: false, wrap: null };
+    return { apply: true, wrap: mediaAttr.trim() };
+  }
+
   function collectStyleElements(rootId, out) {
     let cur = B.domGet(rootId, GET_FIRST_CHILD);
     while (cur > 0) {
@@ -655,12 +723,20 @@
       if (kind === KIND_ELEMENT) {
         const tag = B.domRead(cur, READ_NAME);
         if (tag === "style") {
-          out.push({ kind: "style", id: cur });
+          if (B.domReadAttr(cur, "disabled") === null) {
+            const media = B.domReadAttr(cur, "media") || "";
+            const info = mediaAppliesToScreen(media);
+            if (info.apply) out.push({ kind: "style", id: cur, mediaWrap: info.wrap });
+          }
         } else if (tag === "link") {
-          const rel = (B.domReadAttr(cur, "rel") || "").toLowerCase();
-          const href = B.domReadAttr(cur, "href");
-          if (rel.split(/\s+/).includes("stylesheet") && href) {
-            out.push({ kind: "link", id: cur, href });
+          if (B.domReadAttr(cur, "disabled") === null) {
+            const relTokens = (B.domReadAttr(cur, "rel") || "").toLowerCase().split(/\s+/).filter(Boolean);
+            const href = B.domReadAttr(cur, "href");
+            if (relTokens.includes("stylesheet") && !relTokens.includes("alternate") && href) {
+              const media = B.domReadAttr(cur, "media") || "";
+              const info = mediaAppliesToScreen(media);
+              if (info.apply) out.push({ kind: "link", id: cur, href, mediaWrap: info.wrap });
+            }
           }
         }
         collectStyleElements(cur, out);
@@ -701,8 +777,9 @@
         }
       }
       if (cssText && cssText.trim().length > 0) {
+        const finalCss = item.mediaWrap ? "@media " + item.mediaWrap + " {\n" + cssText + "\n}" : cssText;
         try {
-          const sh = B.cssParse(cssText);
+          const sh = B.cssParse(finalCss);
           B.cssAdopt(master, sh, CSS_ORIGIN_AUTHOR);
           adoptedAuthorSheets.push(sh);
         } catch (_) {}
@@ -1050,8 +1127,30 @@
     }
   }
 
+  function subtreeHasWrapper(nodeId) {
+    if (B.wrapGet(nodeId) !== undefined) return true;
+    let cur = B.domGet(nodeId, GET_FIRST_CHILD);
+    while (cur > 0) {
+      if (subtreeHasWrapper(cur)) return true;
+      cur = B.domGet(cur, GET_NEXT_SIBLING);
+    }
+    return false;
+  }
+
+  function clearChildrenReclaimingUnwrapped(parentId) {
+    let cur = B.domGet(parentId, GET_FIRST_CHILD);
+    while (cur > 0) {
+      const next = B.domGet(cur, GET_NEXT_SIBLING);
+      B.domRemove(cur);
+      if (!subtreeHasWrapper(cur)) {
+        try { B.domFree(cur); } catch (_) {}
+      }
+      cur = next;
+    }
+  }
+
   function parseHtmlFragment(contextTag, html) {
-    const fragId = B.htmlBegin(contextTag || "div", 0);
+    const fragId = B.htmlBegin(contextTag || "div", HTML_FLAG_NO_SNIFF);
     B.htmlFeed(fragId, String(html), HTML_FEED_EOF);
     B.htmlFree(fragId);
     return fragId;
@@ -1115,12 +1214,7 @@
         B.domSetData(this._id, text);
         return;
       }
-      let cur = B.domGet(this._id, GET_FIRST_CHILD);
-      while (cur > 0) {
-        const next = B.domGet(cur, GET_NEXT_SIBLING);
-        B.domRemove(cur);
-        cur = next;
-      }
+      clearChildrenReclaimingUnwrapped(this._id);
       if (text.length > 0) {
         const t = B.domCreate(KIND_TEXT, NS_NONE, text);
         const ownerDoc = B.domGet(this._id, GET_OWNER_DOC);
@@ -1272,8 +1366,7 @@
     append(...nodes) { insertNodesBefore(this, nodes, null); }
     prepend(...nodes) { insertNodesBefore(this, nodes, this.firstChild); }
     replaceChildren(...nodes) {
-      let cur = B.domGet(this._id, GET_FIRST_CHILD);
-      while (cur > 0) { const n = B.domGet(cur, GET_NEXT_SIBLING); B.domRemove(cur); cur = n; }
+      clearChildrenReclaimingUnwrapped(this._id);
       insertNodesBefore(this, nodes, null);
     }
   }
@@ -1372,16 +1465,23 @@
       B.domRemove(this._id);
     }
     get innerHTML() {
+      const targetId =
+        this.localName === "template" && B.domGet(this._id, GET_NS) === NS_HTML
+          ? B.domGet(this._id, GET_TEMPLATE_CONTENT)
+          : this._id;
+      if (targetId <= 0) return "";
       let out = "";
-      let cur = B.domGet(this._id, GET_FIRST_CHILD);
+      let cur = B.domGet(targetId, GET_FIRST_CHILD);
       while (cur > 0) { out += B.domRead(cur, READ_HTML); cur = B.domGet(cur, GET_NEXT_SIBLING); }
       return out;
     }
     set innerHTML(html) {
-      let cur = B.domGet(this._id, GET_FIRST_CHILD);
-      while (cur > 0) { const n = B.domGet(cur, GET_NEXT_SIBLING); B.domRemove(cur); cur = n; }
-      const fragId = parseHtmlFragment(this.localName, html);
-      moveFragmentChildren(fragId, this._id, 0, B.domGet(this._id, GET_OWNER_DOC));
+      const isTemplate = this.localName === "template" && B.domGet(this._id, GET_NS) === NS_HTML;
+      const targetId = isTemplate ? B.domGet(this._id, GET_TEMPLATE_CONTENT) : this._id;
+      if (targetId <= 0) return;
+      clearChildrenReclaimingUnwrapped(targetId);
+      const fragId = parseHtmlFragment(isTemplate ? "template" : this.localName, html);
+      moveFragmentChildren(fragId, targetId, 0, B.domGet(this._id, GET_OWNER_DOC));
     }
     insertAdjacentHTML(position, text) {
       const pos = String(position).toLowerCase();
@@ -1454,8 +1554,7 @@
       }
     }
     replaceChildren(...nodes) {
-      let cur = B.domGet(this._id, GET_FIRST_CHILD);
-      while (cur > 0) { const n = B.domGet(cur, GET_NEXT_SIBLING); B.domRemove(cur); cur = n; }
+      clearChildrenReclaimingUnwrapped(this._id);
       insertNodesBefore(this, nodes, null);
     }
     attachShadow(init) {
@@ -1607,13 +1706,18 @@
     get compatMode() { return this._quirks === 2 ? "BackCompat" : "CSS1Compat"; }
     get URL() { return currentUrl.href; }
     get documentURI() { return currentUrl.href; }
-    get location() { return G.location; }
+    get location() { return locationObj; }
+    set location(v) { requestNavigation(v); }
     get activeElement() { return this._activeElement || this.body || this.documentElement; }
     get cookie() { return getDocumentCookie(); }
     set cookie(v) { setDocumentCookie(v); }
     createElement(tagName) {
-      const id = B.domCreate(KIND_ELEMENT, NS_HTML, String(tagName).toLowerCase());
+      const lower = String(tagName).toLowerCase();
+      const id = B.domCreate(KIND_ELEMENT, NS_HTML, lower);
       B.domAdopt(this._id, id);
+      if (lower === "template") {
+        B.domAttach(id, 0);
+      }
       return wrapNode(id);
     }
     createElementNS(nsUri, tagName) {
@@ -1696,8 +1800,12 @@
 
   class DOMParser {
     parseFromString(str, _type) {
-      const docId = B.htmlBegin("", 0);
-      B.htmlFeed(docId, String(str), HTML_FEED_EOF);
+      const docId = B.htmlBegin("", HTML_FLAG_NO_SNIFF);
+      const st = B.htmlFeed(docId, String(str), HTML_FEED_EOF);
+      if (st !== HTML_STATUS_DONE) {
+        B.htmlFree(docId);
+        throw new Error("DOMParser.parseFromString: unexpected parser status " + st);
+      }
       const quirks = B.htmlInfoQuirks(docId);
       B.htmlFree(docId);
       const doc = wrapNode(docId);
@@ -1815,7 +1923,11 @@
         if (obs._queue.length > 0) {
           const batch = obs._queue;
           obs._queue = [];
-          obs._callback.call(obs, batch, obs);
+          try {
+            obs._callback.call(obs, batch, obs);
+          } catch (err) {
+            reportUncaughtError(err);
+          }
         }
       }
     } finally {
@@ -1829,8 +1941,8 @@
   // -------------------------------------------------------------------------
 
   class Storage {
-    constructor(persistent) {
-      this._persistent = persistent;
+    constructor(kind) {
+      this._kind = kind;
       this._origins = new Map();
     }
     _currentMap() {
@@ -1840,8 +1952,8 @@
       return m;
     }
     _syncFromHost() {
-      if (!this._persistent || !BOOT.hasHost) return;
-      const raw = B.hostStorage(JSON.stringify({ op: "dump", origin: currentUrl.origin }));
+      if (!BOOT.hasHost) return;
+      const raw = B.hostStorage(JSON.stringify({ op: "dump", kind: this._kind }));
       if (raw !== null) {
         try {
           const obj = JSON.parse(raw);
@@ -1866,22 +1978,22 @@
     setItem(k, v) {
       const key = String(k);
       const val = String(v);
-      this._currentMap().set(key, val);
-      if (this._persistent && BOOT.hasHost) {
-        B.hostStorage(JSON.stringify({ op: "set", origin: currentUrl.origin, key, value: val }));
+      if (BOOT.hasHost) {
+        B.hostStorage(JSON.stringify({ op: "set", kind: this._kind, key, value: val }));
       }
+      this._currentMap().set(key, val);
     }
     removeItem(k) {
       const key = String(k);
       this._currentMap().delete(key);
-      if (this._persistent && BOOT.hasHost) {
-        B.hostStorage(JSON.stringify({ op: "remove", origin: currentUrl.origin, key }));
+      if (BOOT.hasHost) {
+        B.hostStorage(JSON.stringify({ op: "remove", kind: this._kind, key }));
       }
     }
     clear() {
       this._currentMap().clear();
-      if (this._persistent && BOOT.hasHost) {
-        B.hostStorage(JSON.stringify({ op: "clear", origin: currentUrl.origin }));
+      if (BOOT.hasHost) {
+        B.hostStorage(JSON.stringify({ op: "clear", kind: this._kind }));
       }
     }
     _snapshot() {
@@ -1892,26 +2004,37 @@
     }
   }
 
-  const localStorageObj = new Storage(true);
-  const sessionStorageObj = new Storage(false);
+  const localStorageObj = new Storage("local");
+  const sessionStorageObj = new Storage("session");
 
   const historyStack = [{ state: null, url: currentUrl.href }];
   let historyIndex = 0;
+
+  function assertSameOriginHistory(nextUrl) {
+    if (nextUrl.origin !== currentUrl.origin) {
+      throw new DOMException(
+        "Failed to execute history state change: cross-origin URL '" + nextUrl.href + "' blocked",
+        "SecurityError"
+      );
+    }
+  }
 
   const historyObj = {
     get length() { return historyStack.length; },
     get state() { return historyStack[historyIndex].state; },
     pushState(state, _title, url) {
-      const nextUrl = url != null ? new URL(String(url), currentUrl.href).href : currentUrl.href;
+      const nextUrl = url != null ? new URL(String(url), currentUrl.href) : new URL(currentUrl.href);
+      assertSameOriginHistory(nextUrl);
       historyStack.splice(historyIndex + 1);
-      historyStack.push({ state: structuredClone(state), url: nextUrl });
+      historyStack.push({ state: structuredClone(state), url: nextUrl.href });
       historyIndex = historyStack.length - 1;
-      currentUrl = new URL(nextUrl);
+      currentUrl = nextUrl;
     },
     replaceState(state, _title, url) {
-      const nextUrl = url != null ? new URL(String(url), currentUrl.href).href : currentUrl.href;
-      historyStack[historyIndex] = { state: structuredClone(state), url: nextUrl };
-      currentUrl = new URL(nextUrl);
+      const nextUrl = url != null ? new URL(String(url), currentUrl.href) : new URL(currentUrl.href);
+      assertSameOriginHistory(nextUrl);
+      historyStack[historyIndex] = { state: structuredClone(state), url: nextUrl.href };
+      currentUrl = nextUrl;
     },
     go(delta = 0) {
       const next = historyIndex + (Number(delta) | 0);
@@ -1924,20 +2047,74 @@
     forward() { this.go(1); },
   };
 
+  function requestNavigation(rawUrl) {
+    const target = new URL(String(rawUrl), currentUrl.href);
+    const sameWithoutHash =
+      target.href.split("#")[0] === currentUrl.href.split("#")[0] &&
+      target.hash !== currentUrl.hash;
+    if (sameWithoutHash) {
+      currentUrl.hash = target.hash;
+      G.dispatchEvent(new Event("hashchange", { bubbles: false }));
+      return;
+    }
+    if (BOOT.hasHost) {
+      B.hostNavigate(target.href);
+    } else {
+      currentUrl = target;
+    }
+  }
+
   const locationObj = {
     get href() { return currentUrl.href; },
-    set href(v) { currentUrl = new URL(String(v), currentUrl.href); },
+    set href(v) { requestNavigation(v); },
     get protocol() { return currentUrl.protocol; },
+    set protocol(v) {
+      const next = new URL(currentUrl.href);
+      next.protocol = String(v).endsWith(":") ? String(v) : String(v) + ":";
+      requestNavigation(next.href);
+    },
     get host() { return currentUrl.host; },
+    set host(v) {
+      const next = new URL(currentUrl.href);
+      next.host = String(v);
+      requestNavigation(next.href);
+    },
     get hostname() { return currentUrl.hostname; },
+    set hostname(v) {
+      const next = new URL(currentUrl.href);
+      next.hostname = String(v);
+      requestNavigation(next.href);
+    },
     get port() { return currentUrl.port; },
+    set port(v) {
+      const next = new URL(currentUrl.href);
+      next.port = String(v);
+      requestNavigation(next.href);
+    },
     get pathname() { return currentUrl.pathname; },
+    set pathname(v) {
+      const next = new URL(currentUrl.href);
+      const s = String(v);
+      next.pathname = s.startsWith("/") ? s : "/" + s;
+      requestNavigation(next.href);
+    },
     get search() { return currentUrl.search; },
+    set search(v) {
+      const next = new URL(currentUrl.href);
+      next.search = String(v);
+      requestNavigation(next.href);
+    },
     get hash() { return currentUrl.hash; },
+    set hash(v) {
+      const next = new URL(currentUrl.href);
+      const s = String(v);
+      next.hash = s && !s.startsWith("#") ? "#" + s : s;
+      requestNavigation(next.href);
+    },
     get origin() { return currentUrl.origin; },
-    assign(v) { this.href = v; },
-    replace(v) { this.href = v; },
-    reload() {},
+    assign(v) { requestNavigation(v); },
+    replace(v) { requestNavigation(v); },
+    reload() { requestNavigation(currentUrl.href); },
     toString() { return currentUrl.href; },
   };
 
@@ -2021,6 +2198,7 @@
   class Response {
     constructor(body = "", init = {}) {
       this._body = body == null ? "" : String(body);
+      this._bodyBase64 = init && typeof init.bodyBase64 === "string" ? init.bodyBase64 : null;
       this.status = init.status !== undefined ? Number(init.status) : 200;
       this.statusText = init.statusText !== undefined ? String(init.statusText) : "OK";
       this.headers = new Headers(init.headers);
@@ -2032,6 +2210,9 @@
     async json() { this.bodyUsed = true; return JSON.parse(this._body); }
     async arrayBuffer() {
       this.bodyUsed = true;
+      if (this._bodyBase64 !== null) {
+        return B.base64DecodeBytes(this._bodyBase64).buffer;
+      }
       return B.utf8Encode(this._body).buffer;
     }
     clone() {
@@ -2040,6 +2221,7 @@
         statusText: this.statusText,
         headers: this.headers,
         url: this.url,
+        bodyBase64: this._bodyBase64,
       });
     }
   }
@@ -2073,6 +2255,7 @@
           statusText: res.statusText || "",
           headers: res.headers || {},
           url: res.url || req.url,
+          bodyBase64: typeof res.bodyBase64 === "string" ? res.bodyBase64 : null,
         }));
       } catch (err) {
         reject(err);
@@ -2097,37 +2280,47 @@
     "text/javascript1.3",
     "text/javascript1.4",
     "text/javascript1.5",
-    "module",
   ]);
 
-  function runScriptElement(doc, scriptEl) {
-    const rawType = (scriptEl.getAttribute("type") || "").trim().toLowerCase().split(";")[0].trim();
-    if (!JS_MIME_TYPES.has(rawType)) return;
+  let inlineModuleSeq = 0;
+
+  function fetchOrReadScriptSource(scriptEl) {
     const srcAttr = scriptEl.getAttribute("src");
-    let code = "";
     if (srcAttr !== null && srcAttr !== "") {
-      if (!BOOT.hasHost) return;
+      if (!BOOT.hasHost) return null;
       const resolved = resolveUrlStr(srcAttr);
       try {
         const resp = syncHostFetch({ method: "GET", url: resolved, headers: {} });
-        if (!resp || resp.error || resp.status >= 400) return;
-        code = resp.body || "";
+        if (!resp || resp.error || resp.status >= 400) return null;
+        return { spec: resolved, code: resp.body || "" };
       } catch (err) {
         consoleObj.error("Failed to fetch script " + resolved + ": " + String(err));
-        return;
+        return null;
       }
-    } else {
-      code = scriptEl.textContent || "";
     }
-    if (!code.trim()) return;
+    inlineModuleSeq += 1;
+    return {
+      spec: currentUrl.href + "#inline-module-" + inlineModuleSeq,
+      code: scriptEl.textContent || "",
+    };
+  }
+
+  function runScriptElement(doc, scriptEl) {
+    const rawType = (scriptEl.getAttribute("type") || "").trim().toLowerCase().split(";")[0].trim();
+    const isModule = rawType === "module";
+    if (!isModule && !JS_MIME_TYPES.has(rawType)) return;
+    const loaded = fetchOrReadScriptSource(scriptEl);
+    if (!loaded || !loaded.code.trim()) return;
     const prevScript = doc.currentScript;
-    doc.currentScript = scriptEl;
+    doc.currentScript = isModule ? null : scriptEl;
     try {
-      B.evalScript(code);
+      if (isModule) {
+        B.evalModule(loaded.spec, loaded.code);
+      } else {
+        B.evalScript(loaded.code);
+      }
     } catch (err) {
-      const msg = err && err.message ? err.message : String(err);
-      consoleObj.error("Uncaught " + msg);
-      try { G.dispatchEvent(new ErrorEvent("error", { message: msg, error: err })); } catch (_) {}
+      reportUncaughtError(err);
     } finally {
       doc.currentScript = prevScript;
       B.drainMicrotasks();
@@ -2157,7 +2350,7 @@
       currentDocument = null;
     }
 
-    const docId = B.htmlBegin("", HTML_FLAG_SCRIPTING);
+    const docId = B.htmlBegin("", HTML_FLAG_SCRIPTING | HTML_FLAG_NO_SNIFF);
     const doc = wrapNode(docId);
     doc.readyState = "loading";
     currentDocument = doc;
@@ -2176,8 +2369,13 @@
         const pausedId = B.htmlInfoPause(docId);
         const scriptEl = wrapNode(pausedId);
         if (scriptEl && scriptEl.nodeType === KIND_ELEMENT && scriptEl.localName === "script") {
+          const rawType = (scriptEl.getAttribute("type") || "").trim().toLowerCase().split(";")[0].trim();
+          const isModule = rawType === "module";
           const hasSrc = scriptEl.hasAttribute("src");
-          if (hasSrc && scriptEl.hasAttribute("async")) {
+          if (isModule) {
+            if (scriptEl.hasAttribute("async")) asyncScripts.push(scriptEl);
+            else deferredScripts.push(scriptEl);
+          } else if (hasSrc && scriptEl.hasAttribute("async")) {
             asyncScripts.push(scriptEl);
           } else if (hasSrc && scriptEl.hasAttribute("defer")) {
             deferredScripts.push(scriptEl);
@@ -2193,11 +2391,17 @@
           status = B.htmlFeed(docId, "", eofSent ? HTML_FEED_EOF : 0);
         }
       } else if (status === HTML_STATUS_NEED_MORE) {
-        if (eofSent) break;
+        if (eofSent) {
+          B.htmlFree(docId);
+          activeParserDoc = 0;
+          throw new Error("loadHtmlDocument: parser requested more input after EOF");
+        }
         eofSent = true;
         status = B.htmlFeed(docId, "", HTML_FEED_EOF);
       } else {
-        break;
+        B.htmlFree(docId);
+        activeParserDoc = 0;
+        throw new Error("loadHtmlDocument: unexpected HTML parser status " + status);
       }
     }
 
@@ -2205,7 +2409,7 @@
     B.htmlFree(docId);
     activeParserDoc = 0;
 
-    // Apply stylesheets before running defer scripts & DOMContentLoaded.
+    // Apply stylesheets before running defer/module scripts & DOMContentLoaded.
     stylesDirty = true;
     syncDocumentStyles(docId);
 
@@ -2267,7 +2471,6 @@
     Storage,
     localStorage: localStorageObj,
     sessionStorage: sessionStorageObj,
-    location: locationObj,
     history: historyObj,
     navigator: navigatorObj,
     console: consoleObj,
@@ -2293,8 +2496,17 @@
     G[k] = globals[k];
   }
 
+  // Define `window.location` as a non-configurable accessor so assigning
+  // `window.location = '/next'` navigates instead of clobbering `location`.
+  Object.defineProperty(G, "location", {
+    get() { return locationObj; },
+    set(v) { requestNavigation(v); },
+    enumerable: true,
+    configurable: false,
+  });
+
   // Internal controller used by `websho` CLI, WebSocket server, and test runners.
-  const controller = {
+  const controller = Object.freeze({
     loadHtml(html, url) {
       loadHtmlDocument(html, url);
       return JSON.stringify({
@@ -2354,13 +2566,13 @@
       try { return JSON.stringify({ ok: true, value: JSON.stringify(val) }); }
       catch (_) { return JSON.stringify({ ok: true, value: String(val) }); }
     },
-  };
+  });
 
   Object.defineProperty(G, "__websho", {
     value: controller,
     writable: false,
     enumerable: false,
-    configurable: true,
+    configurable: false,
   });
   B.setRoot("controller", controller);
 });

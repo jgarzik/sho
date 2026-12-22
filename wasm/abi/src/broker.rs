@@ -35,6 +35,7 @@ pub const SVC_BROWSER_FETCH: u16 = 50;
 pub const SVC_BROWSER_COOKIE: u16 = 51;
 pub const SVC_BROWSER_STORAGE: u16 = 52;
 pub const SVC_BROWSER_CONSOLE: u16 = 53;
+pub const SVC_BROWSER_NAVIGATE: u16 = 54;
 
 // Async event tags emitted on the parent domain's `evt_tx` channel.
 pub const EVT_WORKER_MSG: u8 = 1;

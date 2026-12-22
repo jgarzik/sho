@@ -2,12 +2,12 @@
 
 use std::any::Any;
 
-use crate::browser::bridge::DocEngine;
+use crate::browser::bridge::{DocEngine, GetKey, NodeKind};
 use crate::ext::{HostState, HostTracer};
 use crate::fxhash::FxHashMap;
 use crate::host::{host_clock_now_ms, host_ipc_call};
 use crate::runtime::Runtime;
-use crate::value::JsValue;
+use crate::value::{GcRef, JsValue};
 
 /// Parsed framed `BrowserHost` boot configuration sent by `websho`.
 #[derive(Clone, Debug)]
@@ -145,8 +145,57 @@ impl HostState for BrowserState {
         for &v in self.roots.values() {
             tracer.mark_value(v);
         }
-        for &v in self.wrappers.values() {
-            tracer.mark_value(v);
+        // Keep wrappers for connected/document/shadow-hosted nodes strongly
+        // rooted so event listeners and expandos on live DOM nodes survive GC.
+        // Detached nodes are weakly tracked in `wrappers` and reclaimed by
+        // `sweep_weak_refs` once JS drops all references to them.
+        for (&node_id, &v) in &self.wrappers {
+            let connected = self
+                .doc_engine
+                .get(node_id, GetKey::Parent)
+                .is_ok_and(|p| p > 0)
+                || self
+                    .doc_engine
+                    .get(node_id, GetKey::Host)
+                    .is_ok_and(|h| h > 0)
+                || self
+                    .doc_engine
+                    .get(node_id, GetKey::Kind)
+                    .is_ok_and(|k| k == NodeKind::Document as i64);
+            if connected {
+                tracer.mark_value(v);
+            }
+        }
+    }
+
+    fn sweep_weak_refs(&mut self, is_live: &dyn Fn(GcRef) -> bool) {
+        let mut dead_ids = Vec::new();
+        self.wrappers.retain(|&node_id, &mut val| {
+            let keep = match val.as_object_ref() {
+                Some(r) => is_live(r),
+                None => false,
+            };
+            if !keep {
+                dead_ids.push(node_id);
+            }
+            keep
+        });
+        for node_id in dead_ids {
+            let is_detached_root = self
+                .doc_engine
+                .get(node_id, GetKey::Parent)
+                .is_ok_and(|p| p == 0)
+                && self
+                    .doc_engine
+                    .get(node_id, GetKey::Host)
+                    .is_ok_and(|h| h == 0)
+                && self
+                    .doc_engine
+                    .get(node_id, GetKey::Kind)
+                    .is_ok_and(|k| k != NodeKind::Document as i64);
+            if is_detached_root {
+                let _ = self.doc_engine.free(node_id);
+            }
         }
     }
 }

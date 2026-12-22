@@ -9,7 +9,10 @@ pub mod bindings;
 pub mod bridge;
 pub mod state;
 
-use crate::browser::bindings::{browser_checkpoint_hook, create_browser_binding_object};
+use crate::browser::bindings::{
+    browser_checkpoint_hook, browser_load_module, browser_resolve_module,
+    create_browser_binding_object, drive_browser_event_loop,
+};
 use crate::browser::state::{BrowserBootConfig, BrowserState, browser_state_mut};
 use crate::compiler::eval_script_source;
 use crate::gc::PropertyAttrs;
@@ -32,6 +35,9 @@ pub fn install_browser_host(rt: &mut Runtime, boot: BrowserBootConfig) -> JsResu
     let state = BrowserState::from_boot(boot);
     rt.set_host_state(Box::new(state));
     rt.host_hooks.on_checkpoint = Some(browser_checkpoint_hook);
+    rt.host_hooks.on_drive_event_loop = Some(drive_browser_event_loop);
+    rt.host_hooks.on_resolve_module = Some(browser_resolve_module);
+    rt.host_hooks.on_load_module = Some(browser_load_module);
 
     let global_obj = rt.global_obj;
     let global_val = JsValue::from_object(global_obj);
@@ -170,8 +176,19 @@ mod tests {
             .expect("browser state")
             .set_root("binding", binding);
 
+        let doc_id = browser_state_mut(&mut rt)
+            .expect("browser state")
+            .doc_engine
+            .create(NodeKind::Document, Namespace::None, "")
+            .expect("create doc");
         let node_id = test_dom_create_and_wrap(&mut rt, "section").expect("domCreate");
         assert!(node_id > 0);
+        // Attach node_id to doc so it is connected and stays strongly rooted.
+        browser_state_mut(&mut rt)
+            .expect("browser state")
+            .doc_engine
+            .insert(doc_id, node_id, 0)
+            .expect("attach connected node");
 
         let obj_val = rt.alloc_ordinary_object();
         let saved_sp = rt.shadow.sp();
@@ -196,9 +213,36 @@ mod tests {
         let wrapped = browser_state(&rt)
             .expect("browser state")
             .wrapper(node_id)
-            .expect("wrapper preserved");
+            .expect("connected wrapper preserved");
         assert_eq!(wrapped.0, obj_val.0);
         let read_back = rt.get_property_sym(wrapped, sym).expect("get tag");
         assert_eq!(rt.format_display(read_back), "preserved");
+
+        // Detach node_id with no JS reference -> GC weak sweep reclaims wrapper AND DOM node!
+        let live_before = browser_state(&rt)
+            .expect("browser state")
+            .doc_engine
+            .live_count();
+        browser_state_mut(&mut rt)
+            .expect("browser state")
+            .doc_engine
+            .remove(node_id)
+            .expect("detach node");
+        rt.gc_collect();
+        assert!(
+            browser_state(&rt)
+                .expect("browser state")
+                .wrapper(node_id)
+                .is_none(),
+            "detached unreachable wrapper must be swept"
+        );
+        assert!(
+            browser_state(&rt)
+                .expect("browser state")
+                .doc_engine
+                .live_count()
+                < live_before,
+            "detached unreachable DOM node must be freed on GC"
+        );
     }
 }
