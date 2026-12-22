@@ -1430,14 +1430,7 @@ fn instantiate_wasm_module_obj(
         return Err(JsThrow);
     }
 
-    let saved = rt.shadow.sp();
-    if rt
-        .root_push_all(&[JsValue::from_object(mod_ref), import_obj])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[JsValue::from_object(mod_ref), import_obj])?;
 
     let mut added_cb_ids: Vec<u32> = Vec::new();
     let mut callback_vals: Vec<JsValue> = Vec::new();
@@ -1647,7 +1640,6 @@ fn instantiate_wasm_module_obj(
             let _ = host_wasm_res_free(3, hid);
         }
         rt.wasm_externref_pins.truncate(saved_pins);
-        rt.shadow.pop_to(saved);
         return Err(e);
     }
 
@@ -1667,7 +1659,6 @@ fn instantiate_wasm_module_obj(
                 for cb_id in added_cb_ids {
                     rt.wasm_import_callbacks.remove(&cb_id);
                 }
-                rt.shadow.pop_to(saved);
                 return Err(e);
             }
             exps
@@ -1679,7 +1670,6 @@ fn instantiate_wasm_module_obj(
             for hid in temp_host_globals {
                 let _ = host_wasm_res_free(3, hid);
             }
-            rt.shadow.pop_to(saved);
             if import_threw {
                 return Err(JsThrow);
             }
@@ -1697,7 +1687,6 @@ fn instantiate_wasm_module_obj(
             for hid in temp_host_globals {
                 let _ = host_wasm_res_free(3, hid);
             }
-            rt.shadow.pop_to(saved);
             return Err(throw_wasm_error(
                 rt,
                 rt.intrinsics.wasm_link_error_proto,
@@ -1715,16 +1704,10 @@ fn instantiate_wasm_module_obj(
         callbacks: callback_vals,
         deps: imported_deps,
     }));
-    if rt.root_push(JsValue::from_object(inst_ref)).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
+    rt.root_push(JsValue::from_object(inst_ref))?;
 
     let exports_obj = rt.alloc_object_with_proto(None);
-    if rt.root_push(JsValue::from_object(exports_obj)).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
+    rt.root_push(JsValue::from_object(exports_obj))?;
 
     for (i, exp) in exports_meta.iter().enumerate() {
         let Some(&he) = host_exports.get(i) else {
@@ -1772,13 +1755,7 @@ fn instantiate_wasm_module_obj(
                 JsValue::from_object(fn_ref)
             }
             ("memory", HostWasmExport::Memory(hid)) => {
-                let mem_ref = match wrap_host_memory(rt, hid, exp.maximum) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        rt.shadow.pop_to(saved);
-                        return Err(e);
-                    }
-                };
+                let mem_ref = wrap_host_memory(rt, hid, exp.maximum)?;
                 JsValue::from_object(mem_ref)
             }
             ("table", HostWasmExport::Table(hid)) => {
@@ -1830,7 +1807,6 @@ fn instantiate_wasm_module_obj(
         JsValue::from_object(exports_obj),
         PropertyAttrs::new(false, true, false),
     );
-    rt.shadow.pop_to(saved);
     Ok(inst_ref)
 }
 
@@ -1876,7 +1852,6 @@ pub fn wasm_module_ctor(
 pub fn wasm_compile(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
     let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let prom_val = JsValue::from_object(prom_ref);
-    let saved = rt.shadow.sp();
     rt.root_push(prom_val)?;
     let res =
         extract_buffer_source(rt, bytes_val).and_then(|bytes| compile_wasm_module_obj(rt, &bytes));
@@ -1888,7 +1863,6 @@ pub fn wasm_compile(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
             rt.reject_promise(prom_ref, exc);
         }
     }
-    rt.shadow.pop_to(saved);
     Ok(prom_val)
 }
 
@@ -1917,11 +1891,7 @@ pub fn wasm_instantiate(
 ) -> JsResult<JsValue> {
     let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let prom_val = JsValue::from_object(prom_ref);
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[prom_val, import_obj]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[prom_val, import_obj])?;
 
     let is_mod = first_arg
         .as_object_ref()
@@ -1964,7 +1934,6 @@ pub fn wasm_instantiate(
             rt.reject_promise(prom_ref, exc);
         }
     }
-    rt.shadow.pop_to(saved);
     Ok(prom_val)
 }
 
@@ -1978,7 +1947,6 @@ pub fn wasm_module_exports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
     };
     let arr = rt.alloc_array(Vec::with_capacity(exports.len()));
     let arr_ref = arr.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
     rt.root_push(arr)?;
     let sym_kind = rt.interner.intern("kind");
     for e in exports {
@@ -1993,7 +1961,6 @@ pub fn wasm_module_exports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
         let k = rt.alloc_string(e.kind);
         rt.define_own_data_property(oref, sym_kind, k, PropertyAttrs::DATA_DEFAULT);
     }
-    rt.shadow.pop_to(saved);
     Ok(arr)
 }
 
@@ -2007,7 +1974,6 @@ pub fn wasm_module_imports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
     };
     let arr = rt.alloc_array(Vec::with_capacity(imports.len()));
     let arr_ref = arr.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
     rt.root_push(arr)?;
     let sym_mod = rt.interner.intern("module");
     let sym_kind = rt.interner.intern("kind");
@@ -2024,7 +1990,6 @@ pub fn wasm_module_imports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
         let k = rt.alloc_string(imp.kind);
         rt.define_own_data_property(oref, sym_kind, k, PropertyAttrs::DATA_DEFAULT);
     }
-    rt.shadow.pop_to(saved);
     Ok(arr)
 }
 
@@ -2043,7 +2008,6 @@ pub fn wasm_module_custom_sections(
     let target = rt.to_string_rust(name_val)?;
     let arr = rt.alloc_array(Vec::new());
     let arr_ref = arr.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
     rt.root_push(arr)?;
     for (name, data) in sections {
         if name == target {
@@ -2063,7 +2027,6 @@ pub fn wasm_module_custom_sections(
             }
         }
     }
-    rt.shadow.pop_to(saved);
     Ok(arr)
 }
 
@@ -2362,14 +2325,12 @@ pub fn wasm_table_ctor(
         return Err(JsThrow);
     }
     let fill = coerce_wasm_ref_val(rt, element, init_elem)?;
-    let saved = rt.shadow.sp();
     rt.root_push(fill)?;
     let saved_pins = rt.wasm_externref_pins.len();
     let host_init = match marshal_js_val_for_wasm(rt, element, fill) {
         Ok(v) => v,
         Err(e) => {
             rt.wasm_externref_pins.truncate(saved_pins);
-            rt.shadow.pop_to(saved);
             return Err(e);
         }
     };
@@ -2382,14 +2343,7 @@ pub fn wasm_table_ctor(
         other => other,
     };
     rt.wasm_externref_pins.truncate(saved_pins);
-    let host_id =
-        match host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Table") {
-            Ok(id) => id,
-            Err(e) => {
-                rt.shadow.pop_to(saved);
-                return Err(e);
-            }
-        };
+    let host_id = host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Table")?;
     let mut linked_instances = Vec::new();
     if let Some(fr) = fill.as_object_ref()
         && let ObjectKind::Function(JsFunction::WasmExportFn(w)) = &rt.heap.get_object(fr).kind
@@ -2410,7 +2364,6 @@ pub fn wasm_table_ctor(
         linked_instances,
     }));
     let tbl_ref = rt.heap.alloc_object(tbl);
-    rt.shadow.pop_to(saved);
     if let Some(hid) = host_id {
         rt.wasm_host_tables.insert(hid, tbl_ref);
     }
@@ -2670,28 +2623,19 @@ pub fn wasm_global_ctor(
     let mut_v = rt.get_property_sym(desc, sym_mut)?;
     let mutable = rt.to_boolean(mut_v);
     let coerced = coerce_wasm_global_val(rt, val_type, init_val.filter(|v| !v.is_undefined()))?;
-    let saved = rt.shadow.sp();
     rt.root_push(coerced)?;
     let saved_pins = rt.wasm_externref_pins.len();
     let host_init = match marshal_js_val_for_wasm(rt, val_type, coerced) {
         Ok(v) => v,
         Err(e) => {
             rt.wasm_externref_pins.truncate(saved_pins);
-            rt.shadow.pop_to(saved);
             return Err(e);
         }
     };
     let val_tag = val_type_to_wire_tag(val_type).unwrap_or(0);
     let host_id_res = host_wasm_global_new(val_tag, mutable, host_init);
     rt.wasm_externref_pins.truncate(saved_pins);
-    let host_id =
-        match host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Global") {
-            Ok(id) => id,
-            Err(e) => {
-                rt.shadow.pop_to(saved);
-                return Err(e);
-            }
-        };
+    let host_id = host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Global")?;
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.wasm_global_proto));
     obj.kind = ObjectKind::WasmGlobal(Box::new(WasmGlobalData {
         host_id,
@@ -2701,7 +2645,6 @@ pub fn wasm_global_ctor(
         linked_instances: Vec::new(),
     }));
     let g_ref = rt.heap.alloc_object(obj);
-    rt.shadow.pop_to(saved);
     if let Some(hid) = host_id {
         rt.wasm_host_globals.insert(hid, g_ref);
     }
@@ -2746,7 +2689,6 @@ pub fn wasm_global_set_value(
         return Err(JsThrow);
     }
     let coerced = coerce_wasm_global_val(rt, vt, Some(val))?;
-    let saved = rt.shadow.sp();
     rt.root_push(coerced)?;
     if let Some(hid) = host_id {
         let saved_pins = rt.wasm_externref_pins.len();
@@ -2754,14 +2696,12 @@ pub fn wasm_global_set_value(
             Ok(v) => v,
             Err(e) => {
                 rt.wasm_externref_pins.truncate(saved_pins);
-                rt.shadow.pop_to(saved);
                 return Err(e);
             }
         };
         let set_res = host_wasm_global_set(hid, hv);
         rt.wasm_externref_pins.truncate(saved_pins);
         if set_res.is_err() {
-            rt.shadow.pop_to(saved);
             rt.throw_type_error("Failed to update WebAssembly.Global value");
             return Err(JsThrow);
         }
@@ -2769,7 +2709,6 @@ pub fn wasm_global_set_value(
     if let ObjectKind::WasmGlobal(g) = &mut rt.heap.get_object_mut(r).kind {
         g.value = coerced;
     }
-    rt.shadow.pop_to(saved);
     Ok(JsValue::UNDEFINED)
 }
 

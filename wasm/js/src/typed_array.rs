@@ -1109,7 +1109,7 @@ fn construct_typed_array(
     rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         rt.root_push(first)?;
         let iter_method = rt.get_method(first, SYM_WK_ITERATOR)?;
-        let (_, items_val, items_ref) = alloc_rooted_empty_array(rt)?;
+        let (items_val, items_ref) = alloc_rooted_empty_array(rt)?;
         if let Some(m) = iter_method {
             rt.root_push(m)?;
             let iter = rt.call_value(m, first, &[])?;
@@ -1649,7 +1649,7 @@ pub fn call_typed_array_native(
             rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
                 rt.root_push(this_arg)?;
                 rt.root_push(src)?;
-                let (_, _, items_ref) = alloc_rooted_empty_array(rt)?;
+                let (_, items_ref) = alloc_rooted_empty_array(rt)?;
                 if let Some(m) = rt.get_method(src, SYM_WK_ITERATOR)? {
                     let iter = rt.call_value(m, src, &[])?;
                     rt.root_push(iter)?;
@@ -1968,35 +1968,31 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             let cb_this = arg(1);
-            let (saved, _, kept_ref) = alloc_rooted_empty_array(rt)?;
-            let res = (|| -> JsResult<JsValue> {
-                for i in 0..ta.length {
-                    let v = read_typed_array_elem(rt, ta_ref, i);
-                    let keep =
-                        rt.call_value(cb, cb_this, &[v, JsValue::from_number(i as f64), this_arg])?;
-                    if rt.to_boolean(keep) {
-                        push_array_elem(rt, kept_ref, v);
-                    }
+            let (_, kept_ref) = alloc_rooted_empty_array(rt)?;
+            for i in 0..ta.length {
+                let v = read_typed_array_elem(rt, ta_ref, i);
+                let keep =
+                    rt.call_value(cb, cb_this, &[v, JsValue::from_number(i as f64), this_arg])?;
+                if rt.to_boolean(keep) {
+                    push_array_elem(rt, kept_ref, v);
                 }
-                let klen = match &rt.heap.get_object(kept_ref).kind {
-                    ObjectKind::Array(e) => e.len(),
-                    _ => 0,
+            }
+            let klen = match &rt.heap.get_object(kept_ref).kind {
+                ObjectKind::Array(e) => e.len(),
+                _ => 0,
+            };
+            let ab = alloc_array_buffer(rt, klen * ta.kind.elem_size())?;
+            let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, klen);
+            let out_val = JsValue::from_object(out_ref);
+            rt.root_push(out_val)?;
+            for i in 0..klen {
+                let v = match &rt.heap.get_object(kept_ref).kind {
+                    ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
+                    _ => JsValue::UNDEFINED,
                 };
-                let ab = alloc_array_buffer(rt, klen * ta.kind.elem_size())?;
-                let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, klen);
-                let out_val = JsValue::from_object(out_ref);
-                rt.root_push(out_val)?;
-                for i in 0..klen {
-                    let v = match &rt.heap.get_object(kept_ref).kind {
-                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    write_typed_array_elem(rt, out_ref, i, v)?;
-                }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+                write_typed_array_elem(rt, out_ref, i, v)?;
+            }
+            Ok(out_val)
         }
         NativeFn::TypedArrayProtoForEach => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
@@ -2025,7 +2021,7 @@ pub fn call_typed_array_native(
                 rt.throw_type_error("Reduce of empty typed array with no initial value");
                 return Err(JsThrow);
             }
-            let saved = rt.shadow.sp();
+            let acc_slot = rt.shadow.sp();
             let mut acc = if has_init {
                 args[1]
             } else if right {
@@ -2034,34 +2030,30 @@ pub fn call_typed_array_native(
                 read_typed_array_elem(rt, ta_ref, 0)
             };
             rt.root_push(acc)?;
-            let res = (|| -> JsResult<JsValue> {
-                if right {
-                    let end = if has_init { ta.length } else { ta.length - 1 };
-                    for i in (0..end).rev() {
-                        let v = read_typed_array_elem(rt, ta_ref, i);
-                        acc = rt.call_value(
-                            cb,
-                            JsValue::UNDEFINED,
-                            &[acc, v, JsValue::from_number(i as f64), this_arg],
-                        )?;
-                        rt.shadow.set(saved, acc);
-                    }
-                } else {
-                    let start = usize::from(!has_init);
-                    for i in start..ta.length {
-                        let v = read_typed_array_elem(rt, ta_ref, i);
-                        acc = rt.call_value(
-                            cb,
-                            JsValue::UNDEFINED,
-                            &[acc, v, JsValue::from_number(i as f64), this_arg],
-                        )?;
-                        rt.shadow.set(saved, acc);
-                    }
+            if right {
+                let end = if has_init { ta.length } else { ta.length - 1 };
+                for i in (0..end).rev() {
+                    let v = read_typed_array_elem(rt, ta_ref, i);
+                    acc = rt.call_value(
+                        cb,
+                        JsValue::UNDEFINED,
+                        &[acc, v, JsValue::from_number(i as f64), this_arg],
+                    )?;
+                    rt.shadow.set(acc_slot, acc);
                 }
-                Ok(acc)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            } else {
+                let start = usize::from(!has_init);
+                for i in start..ta.length {
+                    let v = read_typed_array_elem(rt, ta_ref, i);
+                    acc = rt.call_value(
+                        cb,
+                        JsValue::UNDEFINED,
+                        &[acc, v, JsValue::from_number(i as f64), this_arg],
+                    )?;
+                    rt.shadow.set(acc_slot, acc);
+                }
+            }
+            Ok(acc)
         }
         NativeFn::TypedArrayProtoFind | NativeFn::TypedArrayProtoFindIndex => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
@@ -2289,28 +2281,22 @@ pub fn call_typed_array_native(
             }
 
             // Custom JS comparator: root a single snapshot Array (O(1) shadow-stack slots).
-            let (saved, snap_val, snap_ref) = alloc_rooted_empty_array(rt)?;
-            let _ = snap_val;
+            let (_snap_val, snap_ref) = alloc_rooted_empty_array(rt)?;
             for i in 0..ta.length {
                 let v = read_typed_array_elem(rt, ta_ref, i);
                 if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(snap_ref).kind {
                     elems.push(v);
                 }
             }
-            let res = (|| -> JsResult<()> {
-                let n = ta.length;
-                crate::builtins::array::sort_values_stable(rt, snap_ref, cmp_fn)?;
-                for i in 0..n {
-                    let v = match &rt.heap.get_object(snap_ref).kind {
-                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    write_typed_array_elem(rt, ta_ref, i, v)?;
-                }
-                Ok(())
-            })();
-            rt.shadow.pop_to(saved);
-            res?;
+            let n = ta.length;
+            crate::builtins::array::sort_values_stable(rt, snap_ref, cmp_fn)?;
+            for i in 0..n {
+                let v = match &rt.heap.get_object(snap_ref).kind {
+                    ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
+                    _ => JsValue::UNDEFINED,
+                };
+                write_typed_array_elem(rt, ta_ref, i, v)?;
+            }
             Ok(this_arg)
         }
         NativeFn::TypedArrayProtoFindLast | NativeFn::TypedArrayProtoFindLastIndex => {
@@ -2382,18 +2368,9 @@ pub fn call_typed_array_native(
             }
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
-            let saved = rt.shadow.sp();
             rt.root_push(out_val)?;
             let _ = ta_ref;
-            let res = call_typed_array_native(
-                rt,
-                NativeFn::TypedArrayProtoSort,
-                out_val,
-                &[cmp_fn],
-                false,
-            );
-            rt.shadow.pop_to(saved);
-            res
+            call_typed_array_native(rt, NativeFn::TypedArrayProtoSort, out_val, &[cmp_fn], false)
         }
         NativeFn::TypedArrayProtoWith => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;

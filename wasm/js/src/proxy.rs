@@ -1138,12 +1138,11 @@ pub fn call_proxy_or_reflect(
                 return Err(JsThrow);
             };
             let keys = mop_own_property_keys(rt, target_ref)?;
-            let (saved, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for sym in keys {
                 let kv = sym_to_js_key(rt, sym);
                 push_array_elem(rt, out_ref, kv);
             }
-            rt.shadow.pop_to(saved);
             Ok(out_val)
         }
         NativeFn::ReflectPreventExtensions => {

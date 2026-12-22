@@ -24,7 +24,6 @@ pub(super) fn call_promise_native(
                 rt.throw_type_error("Promise resolver is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = rt.shadow.sp();
             rt.root_push(executor)?;
             let p_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
             let p_val = JsValue::from_object(p_ref);
@@ -35,30 +34,19 @@ pub(super) fn call_promise_native(
                 .is_err()
             {
                 if rt.is_exiting() {
-                    rt.shadow.pop_to(saved_sp);
                     return Err(JsThrow);
                 }
                 let exc = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
-                if rt
-                    .call_value(reject_fn, JsValue::UNDEFINED, &[exc])
-                    .is_err()
-                {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
+                rt.call_value(reject_fn, JsValue::UNDEFINED, &[exc])?;
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(p_val)
         }
         NativeFn::PromiseResolve => rt.promise_resolve_ctor(this_arg, arg(0)),
         NativeFn::PromiseReject => {
             let (promise, _resolve, reject) = rt.new_promise_capability(this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push_all(&[promise, reject])?;
-            let res = rt.call_value(reject, JsValue::UNDEFINED, &[arg(0)]);
-            rt.shadow.pop_to(saved_sp);
-            res?;
+            rt.call_value(reject, JsValue::UNDEFINED, &[arg(0)])?;
             Ok(promise)
         }
         NativeFn::PromiseSpecies => Ok(this_arg),
@@ -131,7 +119,6 @@ pub(super) fn call_promise_native(
             }
             let ctor = rt.species_constructor(this_arg, rt.intrinsics.promise_ctor)?;
             let on_finally = arg(0);
-            let saved_sp = rt.shadow.sp();
             rt.root_push(ctor)?;
             let (then_fin, catch_fin) = if !rt.is_callable(on_finally) {
                 (on_finally, on_finally)
@@ -145,9 +132,7 @@ pub(super) fn call_promise_native(
                 (tf, cf)
             };
             let then_fn = rt.get_property_sym(this_arg, SYM_THEN)?;
-            let res = rt.call_value(then_fn, this_arg, &[then_fin, catch_fin]);
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.call_value(then_fn, this_arg, &[then_fin, catch_fin])
         }
 
         _ => unreachable!("unexpected NativeFn in promise"),
@@ -159,11 +144,8 @@ fn reject_promise_cap(
     promise: JsValue,
     reject: JsValue,
     err: JsValue,
-    saved_sp: usize,
 ) -> JsResult<JsValue> {
-    let res = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
-    rt.shadow.pop_to(saved_sp);
-    res?;
+    rt.call_value(reject, JsValue::UNDEFINED, &[err])?;
     Ok(promise)
 }
 
@@ -173,7 +155,6 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
         return Err(JsThrow);
     }
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
-    let saved_sp = rt.shadow.sp();
     rt.root_push_all(&[promise, resolve, reject])?;
 
     let resolve_sym = rt.interner.intern("resolve");
@@ -185,12 +166,12 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
                 "TypeError",
                 "Promise.resolve is not callable",
             );
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
         Err(JsThrow) => {
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
     };
     rt.root_push(promise_resolve)?;
@@ -200,7 +181,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
         Err(JsThrow) => {
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
     };
     rt.root_push_all(&[iter, next_fn])?;
@@ -209,15 +190,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
     let values_ref = values_val.as_object_ref().unwrap();
     rt.root_push(values_val)?;
     let remaining_cell = rt.alloc_promise_all_counter(1);
-    if rt
-        .shadow
-        .push(JsValue::from_object(remaining_cell))
-        .is_none()
-    {
-        rt.shadow.pop_to(saved_sp);
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(JsValue::from_object(remaining_cell))?;
 
     let mut index = 0usize;
     loop {
@@ -226,7 +199,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
             Err(JsThrow) => {
                 let err = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
-                return reject_promise_cap(rt, promise, reject, err, saved_sp);
+                return reject_promise_cap(rt, promise, reject, err);
             }
         };
         let Some(next_val) = step else {
@@ -238,12 +211,8 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
                 _ => 1,
             };
             if rem == 0 {
-                let res = rt.call_value(resolve, JsValue::UNDEFINED, &[values_val]);
-                rt.shadow.pop_to(saved_sp);
-                res?;
-                return Ok(promise);
+                rt.call_value(resolve, JsValue::UNDEFINED, &[values_val])?;
             }
-            rt.shadow.pop_to(saved_sp);
             return Ok(promise);
         };
         if index >= MAX_ITER_ELEMS {
@@ -256,7 +225,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
             let _ = rt.iterator_close(iter, true);
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
 
         if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(values_ref).kind {
@@ -268,7 +237,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
                 let _ = rt.iterator_close(iter, true);
                 let err = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
-                return reject_promise_cap(rt, promise, reject, err, saved_sp);
+                return reject_promise_cap(rt, promise, reject, err);
             }
         };
         let iter_sp = rt.shadow.sp();
@@ -298,7 +267,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
             let _ = rt.iterator_close(iter, true);
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
         index += 1;
     }
@@ -310,7 +279,6 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
         return Err(JsThrow);
     }
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
-    let saved_sp = rt.shadow.sp();
     rt.root_push_all(&[promise, resolve, reject])?;
 
     let resolve_sym = rt.interner.intern("resolve");
@@ -322,12 +290,12 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
                 "TypeError",
                 "Promise.resolve is not callable",
             );
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
         Err(JsThrow) => {
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
     };
     rt.root_push(promise_resolve)?;
@@ -337,7 +305,7 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
         Err(JsThrow) => {
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
     };
     rt.root_push_all(&[iter, next_fn])?;
@@ -349,11 +317,10 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
             Err(JsThrow) => {
                 let err = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
-                return reject_promise_cap(rt, promise, reject, err, saved_sp);
+                return reject_promise_cap(rt, promise, reject, err);
             }
         };
         let Some(next_val) = step else {
-            rt.shadow.pop_to(saved_sp);
             return Ok(promise);
         };
         if count >= MAX_ITER_ELEMS {
@@ -366,7 +333,7 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
             let _ = rt.iterator_close(iter, true);
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
         count += 1;
         let next_promise = match rt.call_value(promise_resolve, ctor, &[next_val]) {
@@ -375,7 +342,7 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
                 let _ = rt.iterator_close(iter, true);
                 let err = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
-                return reject_promise_cap(rt, promise, reject, err, saved_sp);
+                return reject_promise_cap(rt, promise, reject, err);
             }
         };
         let iter_sp = rt.shadow.sp();
@@ -388,7 +355,7 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
             let _ = rt.iterator_close(iter, true);
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_promise_cap(rt, promise, reject, err, saved_sp);
+            return reject_promise_cap(rt, promise, reject, err);
         }
     }
 }

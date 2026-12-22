@@ -107,51 +107,35 @@ pub(super) fn call_string_native(
         }
         NativeFn::StringProtoCharAt => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let idx_res = rt.to_number(arg(0));
+            let n = rt.to_number(arg(0))?;
             let s_ref = s_val.as_string_ref().unwrap();
-            let out = match idx_res {
-                Ok(n) => {
-                    let idx = to_integer_or_infinity(n);
-                    let ch = if idx >= 0.0 && idx.is_finite() {
-                        rt.heap
-                            .get_string(s_ref)
-                            .code_unit_at(idx as usize)
-                            .map(crate::js_string::JsString::from_code_unit)
-                    } else {
-                        None
-                    };
-                    Ok(rt.alloc_string(ch.unwrap_or_else(crate::js_string::JsString::empty)))
-                }
-                Err(JsThrow) => Err(JsThrow),
+            let idx = to_integer_or_infinity(n);
+            let ch = if idx >= 0.0 && idx.is_finite() {
+                rt.heap
+                    .get_string(s_ref)
+                    .code_unit_at(idx as usize)
+                    .map(crate::js_string::JsString::from_code_unit)
+            } else {
+                None
             };
-            rt.shadow.pop_to(saved_sp);
-            out
+            Ok(rt.alloc_string(ch.unwrap_or_else(crate::js_string::JsString::empty)))
         }
         NativeFn::StringProtoCharCodeAt => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let idx_res = rt.to_number(arg(0));
+            let n = rt.to_number(arg(0))?;
             let s_ref = s_val.as_string_ref().unwrap();
-            let out = match idx_res {
-                Ok(n) => {
-                    let idx = to_integer_or_infinity(n);
-                    let code = if idx >= 0.0 && idx.is_finite() {
-                        rt.heap
-                            .get_string(s_ref)
-                            .code_unit_at(idx as usize)
-                            .map(f64::from)
-                    } else {
-                        None
-                    };
-                    Ok(JsValue::from_number(code.unwrap_or(f64::NAN)))
-                }
-                Err(JsThrow) => Err(JsThrow),
+            let idx = to_integer_or_infinity(n);
+            let code = if idx >= 0.0 && idx.is_finite() {
+                rt.heap
+                    .get_string(s_ref)
+                    .code_unit_at(idx as usize)
+                    .map(f64::from)
+            } else {
+                None
             };
-            rt.shadow.pop_to(saved_sp);
-            out
+            Ok(JsValue::from_number(code.unwrap_or(f64::NAN)))
         }
         NativeFn::StringProtoConcat => {
             if this_arg.is_nullish() {
@@ -171,223 +155,180 @@ pub(super) fn call_string_native(
                 return Err(JsThrow);
             }
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let idx_res = rt.to_number(arg(0));
+            let n = rt.to_number(arg(0))?;
             let s_ref = s_val.as_string_ref().unwrap();
-            let out = match idx_res {
-                Ok(n) => {
-                    let idx = to_integer_or_infinity(n);
-                    let cp = if idx >= 0.0 && idx.is_finite() {
-                        rt.heap.get_string(s_ref).code_point_at(idx as usize)
-                    } else {
-                        None
-                    };
-                    Ok(match cp {
-                        Some(c) => JsValue::from_number(f64::from(c)),
-                        None => JsValue::UNDEFINED,
-                    })
-                }
-                Err(JsThrow) => Err(JsThrow),
+            let idx = to_integer_or_infinity(n);
+            let cp = if idx >= 0.0 && idx.is_finite() {
+                rt.heap.get_string(s_ref).code_point_at(idx as usize)
+            } else {
+                None
             };
-            rt.shadow.pop_to(saved_sp);
-            out
+            Ok(match cp {
+                Some(c) => JsValue::from_number(f64::from(c)),
+                None => JsValue::UNDEFINED,
+            })
         }
         NativeFn::StringProtoSlice => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let res = (|| {
-                let s_ref = s_val.as_string_ref().unwrap();
-                let len = rt.heap.get_string(s_ref).utf16_len() as isize;
-                let start = if arg(0).is_undefined() {
-                    0
-                } else {
-                    to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-                };
-                let end = if arg(1).is_undefined() {
-                    len
-                } else {
-                    to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-                };
-                let a = normalize_idx(start, len);
-                let b = normalize_idx(end, len);
-                let slice_str = rt.heap.get_string(s_ref).slice_u16(a, b);
-                Ok(rt.alloc_string(slice_str))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            let s_ref = s_val.as_string_ref().unwrap();
+            let len = rt.heap.get_string(s_ref).utf16_len() as isize;
+            let start = if arg(0).is_undefined() {
+                0
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
+            };
+            let end = if arg(1).is_undefined() {
+                len
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
+            };
+            let a = normalize_idx(start, len);
+            let b = normalize_idx(end, len);
+            let slice_str = rt.heap.get_string(s_ref).slice_u16(a, b);
+            Ok(rt.alloc_string(slice_str))
         }
         NativeFn::StringProtoSubstring => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let res = (|| {
-                let s_ref = s_val.as_string_ref().unwrap();
-                let ulen = rt.heap.get_string(s_ref).utf16_len();
-                let clamp = |v: f64| -> usize {
-                    let i = to_integer_or_infinity(v);
-                    if i <= 0.0 {
-                        0
-                    } else if i >= ulen as f64 {
-                        ulen
-                    } else {
-                        i as usize
-                    }
-                };
-                let a = if arg(0).is_undefined() {
+            let s_ref = s_val.as_string_ref().unwrap();
+            let ulen = rt.heap.get_string(s_ref).utf16_len();
+            let clamp = |v: f64| -> usize {
+                let i = to_integer_or_infinity(v);
+                if i <= 0.0 {
                     0
-                } else {
-                    clamp(rt.to_number(arg(0))?)
-                };
-                let b = if arg(1).is_undefined() {
+                } else if i >= ulen as f64 {
                     ulen
                 } else {
-                    clamp(rt.to_number(arg(1))?)
-                };
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                let sub = rt.heap.get_string(s_ref).slice_u16(lo, hi);
-                Ok(rt.alloc_string(sub))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                    i as usize
+                }
+            };
+            let a = if arg(0).is_undefined() {
+                0
+            } else {
+                clamp(rt.to_number(arg(0))?)
+            };
+            let b = if arg(1).is_undefined() {
+                ulen
+            } else {
+                clamp(rt.to_number(arg(1))?)
+            };
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let sub = rt.heap.get_string(s_ref).slice_u16(lo, hi);
+            Ok(rt.alloc_string(sub))
         }
         NativeFn::StringProtoIndexOf => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                rt.root_push(pat_val)?;
-                let from_raw = if args.len() > 1 {
-                    rt.to_number(arg(1))?
-                } else {
-                    0.0
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let slen = s.utf16_len();
-                let start = if from_raw.is_nan() || from_raw <= 0.0 {
-                    0
-                } else if from_raw >= slen as f64 {
-                    slen
-                } else {
-                    from_raw as usize
-                };
-                let pos = s.index_of_u16(pat, start);
-                Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let from_raw = if args.len() > 1 {
+                rt.to_number(arg(1))?
+            } else {
+                0.0
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let slen = s.utf16_len();
+            let start = if from_raw.is_nan() || from_raw <= 0.0 {
+                0
+            } else if from_raw >= slen as f64 {
+                slen
+            } else {
+                from_raw as usize
+            };
+            let pos = s.index_of_u16(pat, start);
+            Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
         }
         NativeFn::StringProtoLastIndexOf => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                rt.root_push(pat_val)?;
-                let from_num = if args.len() > 1 {
-                    Some(rt.to_number(arg(1))?)
-                } else {
-                    None
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let slen = s.utf16_len();
-                let max_pos = match from_num {
-                    Some(n) if !n.is_nan() => (n.max(0.0) as usize).min(slen),
-                    _ => slen,
-                };
-                let pos = s.last_index_of_u16(pat, max_pos);
-                Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let from_num = if args.len() > 1 {
+                Some(rt.to_number(arg(1))?)
+            } else {
+                None
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let slen = s.utf16_len();
+            let max_pos = match from_num {
+                Some(n) if !n.is_nan() => (n.max(0.0) as usize).min(slen),
+                _ => slen,
+            };
+            let pos = s.last_index_of_u16(pat, max_pos);
+            Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
         }
         NativeFn::StringProtoIncludes => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                rt.root_push(pat_val)?;
-                let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
-                    to_integer_or_infinity(rt.to_number(arg(1))?)
-                } else {
-                    0.0
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let slen = s.utf16_len();
-                let start = if pos_raw <= 0.0 {
-                    0
-                } else if pos_raw >= slen as f64 {
-                    slen
-                } else {
-                    pos_raw as usize
-                };
-                Ok(JsValue::from_bool(s.index_of_u16(pat, start).is_some()))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                to_integer_or_infinity(rt.to_number(arg(1))?)
+            } else {
+                0.0
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let slen = s.utf16_len();
+            let start = if pos_raw <= 0.0 {
+                0
+            } else if pos_raw >= slen as f64 {
+                slen
+            } else {
+                pos_raw as usize
+            };
+            Ok(JsValue::from_bool(s.index_of_u16(pat, start).is_some()))
         }
         NativeFn::StringProtoStartsWith => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                rt.root_push(pat_val)?;
-                let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
-                    to_integer_or_infinity(rt.to_number(arg(1))?)
-                } else {
-                    0.0
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let slen = s.utf16_len();
-                let start = if pos_raw <= 0.0 {
-                    0
-                } else if pos_raw >= slen as f64 {
-                    slen
-                } else {
-                    pos_raw as usize
-                };
-                Ok(JsValue::from_bool(s.starts_with_u16(pat, start)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                to_integer_or_infinity(rt.to_number(arg(1))?)
+            } else {
+                0.0
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let slen = s.utf16_len();
+            let start = if pos_raw <= 0.0 {
+                0
+            } else if pos_raw >= slen as f64 {
+                slen
+            } else {
+                pos_raw as usize
+            };
+            Ok(JsValue::from_bool(s.starts_with_u16(pat, start)))
         }
         NativeFn::StringProtoEndsWith => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
             rt.root_push(s_val)?;
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                rt.root_push(pat_val)?;
-                let slen = rt
-                    .heap
-                    .get_string(s_val.as_string_ref().unwrap())
-                    .utf16_len();
-                let end_raw = if args.len() > 1 && !arg(1).is_undefined() {
-                    to_integer_or_infinity(rt.to_number(arg(1))?)
-                } else {
-                    slen as f64
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let end_pos = if end_raw <= 0.0 {
-                    0
-                } else if end_raw >= slen as f64 {
-                    slen
-                } else {
-                    end_raw as usize
-                };
-                Ok(JsValue::from_bool(s.ends_with_u16(pat, end_pos)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let slen = rt
+                .heap
+                .get_string(s_val.as_string_ref().unwrap())
+                .utf16_len();
+            let end_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                to_integer_or_infinity(rt.to_number(arg(1))?)
+            } else {
+                slen as f64
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let end_pos = if end_raw <= 0.0 {
+                0
+            } else if end_raw >= slen as f64 {
+                slen
+            } else {
+                end_raw as usize
+            };
+            Ok(JsValue::from_bool(s.ends_with_u16(pat, end_pos)))
         }
         NativeFn::StringProtoMatch => {
             crate::regexp_builtins::string_proto_match(rt, this_arg, arg(0))

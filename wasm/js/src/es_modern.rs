@@ -301,11 +301,8 @@ fn reject_cap(
     promise: JsValue,
     reject: JsValue,
     err: JsValue,
-    saved_sp: usize,
 ) -> JsResult<JsValue> {
-    let call_res = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
-    rt.shadow.pop_to(saved_sp);
-    call_res?;
+    rt.call_value(reject, JsValue::UNDEFINED, &[err])?;
     Ok(promise)
 }
 
@@ -330,11 +327,7 @@ pub fn promise_combinator(
         return Err(JsThrow);
     }
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
-    let saved_sp = rt.shadow.sp();
-    if rt.root_push_all(&[promise, resolve, reject]).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[promise, resolve, reject])?;
 
     let resolve_sym = rt.interner.intern("resolve");
     let promise_resolve = match rt.get_property_sym(ctor, resolve_sym) {
@@ -345,42 +338,30 @@ pub fn promise_combinator(
                 "TypeError",
                 "Promise.resolve is not callable",
             );
-            return reject_cap(rt, promise, reject, err, saved_sp);
+            return reject_cap(rt, promise, reject, err);
         }
         Err(JsThrow) => {
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_cap(rt, promise, reject, err, saved_sp);
+            return reject_cap(rt, promise, reject, err);
         }
     };
-    if rt.root_push(promise_resolve).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push(promise_resolve)?;
 
     let (iter, next_fn) = match rt.get_iterator(iterable) {
         Ok(pair) => pair,
         Err(JsThrow) => {
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_cap(rt, promise, reject, err, saved_sp);
+            return reject_cap(rt, promise, reject, err);
         }
     };
-    if rt.root_push_all(&[iter, next_fn]).is_err() {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[iter, next_fn])?;
 
     let values_val = rt.alloc_array(Vec::new());
     let values_ref = values_val.as_object_ref().unwrap();
     let remaining_cell = rt.alloc_promise_all_counter(1);
-    if rt
-        .root_push_all(&[values_val, JsValue::from_object(remaining_cell)])
-        .is_err()
-    {
-        rt.shadow.pop_to(saved_sp);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[values_val, JsValue::from_object(remaining_cell)])?;
 
     let mut index = 0usize;
     loop {
@@ -389,7 +370,7 @@ pub fn promise_combinator(
             Err(JsThrow) => {
                 let err = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
-                return reject_cap(rt, promise, reject, err, saved_sp);
+                return reject_cap(rt, promise, reject, err);
             }
         };
         let Some(next_val) = step else {
@@ -401,21 +382,17 @@ pub fn promise_combinator(
                 _ => 1,
             };
             if rem == 0 {
-                let res = match kind {
+                match kind {
                     CombinatorKind::AllSettled => {
-                        rt.call_value(resolve, JsValue::UNDEFINED, &[values_val])
+                        rt.call_value(resolve, JsValue::UNDEFINED, &[values_val])?;
                     }
                     CombinatorKind::Any => {
                         let agg =
                             rt.alloc_aggregate_error(values_val, "All promises were rejected");
-                        rt.call_value(reject, JsValue::UNDEFINED, &[agg])
+                        rt.call_value(reject, JsValue::UNDEFINED, &[agg])?;
                     }
-                };
-                rt.shadow.pop_to(saved_sp);
-                res?;
-                return Ok(promise);
+                }
             }
-            rt.shadow.pop_to(saved_sp);
             return Ok(promise);
         };
         if index >= MAX_ITER_ELEMS {
@@ -428,7 +405,7 @@ pub fn promise_combinator(
             let _ = rt.iterator_close(iter, true);
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_cap(rt, promise, reject, err, saved_sp);
+            return reject_cap(rt, promise, reject, err);
         }
 
         if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(values_ref).kind {
@@ -440,14 +417,11 @@ pub fn promise_combinator(
                 let _ = rt.iterator_close(iter, true);
                 let err = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
-                return reject_cap(rt, promise, reject, err, saved_sp);
+                return reject_cap(rt, promise, reject, err);
             }
         };
         let iter_sp = rt.shadow.sp();
-        if rt.root_push(next_promise).is_err() {
-            rt.shadow.pop_to(saved_sp);
-            return Err(JsThrow);
-        }
+        rt.root_push(next_promise)?;
         let already_called = rt.alloc_bool_cell(false);
         if let ObjectKind::PromiseAllCounter(c) = &mut rt.heap.get_object_mut(remaining_cell).kind {
             *c += 1;
@@ -493,10 +467,7 @@ pub fn promise_combinator(
                 (resolve, JsValue::from_object(on_rej))
             }
         };
-        if rt.root_push_all(&[on_ful_val, on_rej_val]).is_err() {
-            rt.shadow.pop_to(saved_sp);
-            return Err(JsThrow);
-        }
+        rt.root_push_all(&[on_ful_val, on_rej_val])?;
         let then_res = rt
             .get_property_sym(next_promise, SYM_THEN)
             .and_then(|then_fn| rt.call_value(then_fn, next_promise, &[on_ful_val, on_rej_val]));
@@ -505,7 +476,7 @@ pub fn promise_combinator(
             let _ = rt.iterator_close(iter, true);
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            return reject_cap(rt, promise, reject, err, saved_sp);
+            return reject_cap(rt, promise, reject, err);
         }
         index += 1;
     }
@@ -514,11 +485,7 @@ pub fn promise_combinator(
 /// ES2024 `Promise.withResolvers()`.
 pub fn promise_with_resolvers(rt: &mut Runtime, ctor: JsValue) -> JsResult<JsValue> {
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[promise, resolve, reject]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[promise, resolve, reject])?;
     let obj = rt.alloc_ordinary_object();
     let obj_ref = obj.as_object_ref().unwrap();
     let sym_promise = rt.interner.intern("promise");
@@ -527,7 +494,6 @@ pub fn promise_with_resolvers(rt: &mut Runtime, ctor: JsValue) -> JsResult<JsVal
     rt.define_own_data_property(obj_ref, sym_promise, promise, PropertyAttrs::DATA_DEFAULT);
     rt.define_own_data_property(obj_ref, sym_resolve, resolve, PropertyAttrs::DATA_DEFAULT);
     rt.define_own_data_property(obj_ref, sym_reject, reject, PropertyAttrs::DATA_DEFAULT);
-    rt.shadow.pop_to(saved);
     Ok(obj)
 }
 
@@ -538,24 +504,18 @@ pub fn promise_try(rt: &mut Runtime, ctor: JsValue, args: &[JsValue]) -> JsResul
         return Err(JsThrow);
     }
     let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[promise, resolve, reject]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[promise, resolve, reject])?;
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let cb_args = if args.len() > 1 { &args[1..] } else { &[] };
     match rt.call_value(cb, JsValue::UNDEFINED, cb_args) {
         Ok(val) => {
-            let res = rt.call_value(resolve, JsValue::UNDEFINED, &[val]);
-            rt.shadow.pop_to(saved);
-            res?;
+            rt.call_value(resolve, JsValue::UNDEFINED, &[val])?;
             Ok(promise)
         }
         Err(JsThrow) => {
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
-            reject_cap(rt, promise, reject, err, saved)
+            reject_cap(rt, promise, reject, err)
         }
     }
 }
@@ -908,11 +868,7 @@ pub fn set_proto_is_subset_of(
     if (set_live_len(rt, this_ref) as f64) > rec.size {
         return Ok(JsValue::FALSE);
     }
-    let saved = rt.shadow.sp();
-    if rt.root_push_all(&[this_arg, rec.set_obj, rec.has]).is_err() {
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[this_arg, rec.set_obj, rec.has])?;
     let guard = SetIterGuard::enter(rt, this_ref);
     let mut idx = 0usize;
     let mut res = Ok(JsValue::TRUE);
@@ -939,7 +895,6 @@ pub fn set_proto_is_subset_of(
         }
     }
     guard.leave(rt);
-    rt.shadow.pop_to(saved);
     res
 }
 

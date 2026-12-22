@@ -6,9 +6,7 @@ use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_integer_or_infinity};
 
 use super::string::normalize_idx;
-use super::{
-    MAX_ARRAY_ALLOC_LEN, MAX_SAFE_ARRAY_LENGTH, call_native, root_value, to_object_for_array_method,
-};
+use super::{MAX_ARRAY_ALLOC_LEN, MAX_SAFE_ARRAY_LENGTH, call_native, to_object_for_array_method};
 
 pub(super) fn call_array_native(
     rt: &mut Runtime,
@@ -56,7 +54,7 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.from mapFn is not a function");
                 return Err(JsThrow);
             }
-            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             let iter_method = rt.get_method(src, SYM_WK_ITERATOR)?;
             if let Some(method) = iter_method {
                 let (iter, next_fn) = rt.get_iterator_with_method(src, method)?;
@@ -70,7 +68,6 @@ pub(super) fn call_array_native(
                     if k >= MAX_ITER_ELEMS {
                         rt.throw_range_error("Invalid array length");
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
                     let final_item = if has_map {
@@ -82,7 +79,6 @@ pub(super) fn call_array_native(
                             Ok(v) => v,
                             Err(JsThrow) => {
                                 let _ = rt.iterator_close(iter, true);
-                                rt.shadow.pop_to(saved_sp);
                                 return Err(JsThrow);
                             }
                         }
@@ -92,7 +88,6 @@ pub(super) fn call_array_native(
                     push_array_elem(rt, out_ref, final_item);
                     k += 1;
                 }
-                rt.shadow.pop_to(saved_sp);
                 return Ok(out_val);
             }
 
@@ -109,7 +104,6 @@ pub(super) fn call_array_native(
                 };
                 push_array_elem(rt, out_ref, final_item);
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(out_val)
         }
         NativeFn::ArrayProtoPush => {
@@ -130,24 +124,20 @@ pub(super) fn call_array_native(
                     return Ok(JsValue::from_number(elems.len() as f64));
                 }
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like_u64(rt, obj)?;
-                let arg_count = args.len() as u64;
-                if len.saturating_add(arg_count) > MAX_SAFE_ARRAY_LENGTH {
-                    rt.throw_type_error("Array length exceeds 2^53 - 1");
-                    return Err(JsThrow);
-                }
-                let mut cur = len;
-                for &v in args {
-                    rt.set_property_val(obj, JsValue::from_number(cur as f64), v, true)?;
-                    cur += 1;
-                }
-                rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(cur as f64), true)?;
-                Ok(JsValue::from_number(cur as f64))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let len = length_of_array_like_u64(rt, obj)?;
+            let arg_count = args.len() as u64;
+            if len.saturating_add(arg_count) > MAX_SAFE_ARRAY_LENGTH {
+                rt.throw_type_error("Array length exceeds 2^53 - 1");
+                return Err(JsThrow);
+            }
+            let mut cur = len;
+            for &v in args {
+                rt.set_property_val(obj, JsValue::from_number(cur as f64), v, true)?;
+                cur += 1;
+            }
+            rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(cur as f64), true)?;
+            Ok(JsValue::from_number(cur as f64))
         }
         NativeFn::ArrayProtoPop => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -175,23 +165,19 @@ pub(super) fn call_array_native(
                     });
                 }
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like_u64(rt, obj)?;
-                if len == 0 {
-                    rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(0.0), true)?;
-                    return Ok(JsValue::UNDEFINED);
-                }
-                let new_len = len - 1;
-                let idx_v = JsValue::from_number(new_len as f64);
-                let elem = rt.get_property_val(obj, idx_v)?;
-                rt.root_push(elem)?;
-                rt.delete_property_val(obj, idx_v, true)?;
-                rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(new_len as f64), true)?;
-                Ok(elem)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let len = length_of_array_like_u64(rt, obj)?;
+            if len == 0 {
+                rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(0.0), true)?;
+                return Ok(JsValue::UNDEFINED);
+            }
+            let new_len = len - 1;
+            let idx_v = JsValue::from_number(new_len as f64);
+            let elem = rt.get_property_val(obj, idx_v)?;
+            rt.root_push(elem)?;
+            rt.delete_property_val(obj, idx_v, true)?;
+            rt.set_property_sym(obj, SYM_LENGTH, JsValue::from_number(new_len as f64), true)?;
+            Ok(elem)
         }
         NativeFn::ArrayProtoShift => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -222,29 +208,25 @@ pub(super) fn call_array_native(
                     });
                 }
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                if len == 0 {
-                    array_like_set_length(rt, obj, 0)?;
-                    return Ok(JsValue::UNDEFINED);
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            if len == 0 {
+                array_like_set_length(rt, obj, 0)?;
+                return Ok(JsValue::UNDEFINED);
+            }
+            let first = array_like_get_index(rt, obj, 0)?;
+            rt.root_push(first)?;
+            for k in 1..len {
+                if array_like_has_index(rt, obj, k)? {
+                    let v = array_like_get_index(rt, obj, k)?;
+                    array_like_set_index(rt, obj, k - 1, v)?;
+                } else {
+                    array_like_delete_index(rt, obj, k - 1)?;
                 }
-                let first = array_like_get_index(rt, obj, 0)?;
-                rt.root_push(first)?;
-                for k in 1..len {
-                    if array_like_has_index(rt, obj, k)? {
-                        let v = array_like_get_index(rt, obj, k)?;
-                        array_like_set_index(rt, obj, k - 1, v)?;
-                    } else {
-                        array_like_delete_index(rt, obj, k - 1)?;
-                    }
-                }
-                array_like_delete_index(rt, obj, len - 1)?;
-                array_like_set_length(rt, obj, len - 1)?;
-                Ok(first)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            array_like_delete_index(rt, obj, len - 1)?;
+            array_like_set_length(rt, obj, len - 1)?;
+            Ok(first)
         }
         NativeFn::ArrayProtoUnshift => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -266,408 +248,372 @@ pub(super) fn call_array_native(
                     return Ok(JsValue::from_number(elems.len() as f64));
                 }
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let arg_count = args.len();
-                if arg_count > 0 {
-                    if (len as u64).saturating_add(arg_count as u64) > MAX_SAFE_ARRAY_LENGTH {
-                        rt.throw_type_error("Array length exceeds 2^53 - 1");
-                        return Err(JsThrow);
-                    }
-                    for k in (0..len).rev() {
-                        if array_like_has_index(rt, obj, k)? {
-                            let v = array_like_get_index(rt, obj, k)?;
-                            array_like_set_index(rt, obj, k + arg_count, v)?;
-                        } else {
-                            array_like_delete_index(rt, obj, k + arg_count)?;
-                        }
-                    }
-                    for (j, &a) in args.iter().enumerate() {
-                        array_like_set_index(rt, obj, j, a)?;
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let arg_count = args.len();
+            if arg_count > 0 {
+                if (len as u64).saturating_add(arg_count as u64) > MAX_SAFE_ARRAY_LENGTH {
+                    rt.throw_type_error("Array length exceeds 2^53 - 1");
+                    return Err(JsThrow);
+                }
+                for k in (0..len).rev() {
+                    if array_like_has_index(rt, obj, k)? {
+                        let v = array_like_get_index(rt, obj, k)?;
+                        array_like_set_index(rt, obj, k + arg_count, v)?;
+                    } else {
+                        array_like_delete_index(rt, obj, k + arg_count)?;
                     }
                 }
-                let new_len = len + arg_count;
-                array_like_set_length(rt, obj, new_len)?;
-                Ok(JsValue::from_number(new_len as f64))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                for (j, &a) in args.iter().enumerate() {
+                    array_like_set_index(rt, obj, j, a)?;
+                }
+            }
+            let new_len = len + arg_count;
+            array_like_set_length(rt, obj, new_len)?;
+            Ok(JsValue::from_number(new_len as f64))
         }
         NativeFn::ArrayProtoSlice => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let len_i = len as isize;
-                let start = if arg(0).is_undefined() {
-                    0
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let len_i = len as isize;
+            let start = if arg(0).is_undefined() {
+                0
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
+            };
+            let end = if arg(1).is_undefined() {
+                len_i
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
+            };
+            let a = normalize_idx(start, len_i);
+            let b = normalize_idx(end, len_i);
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+                && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                && elems.len() == len
+            {
+                let out = if a < b {
+                    elems.iter_vals().skip(a).take(b - a).collect()
                 } else {
-                    to_integer_or_infinity(rt.to_number(arg(0))?) as isize
+                    Vec::new()
                 };
-                let end = if arg(1).is_undefined() {
-                    len_i
+                return Ok(rt.alloc_array(out));
+            }
+            let out_val = rt.alloc_array(Vec::with_capacity(b.saturating_sub(a)));
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            for k in a..b {
+                if array_like_has_index(rt, obj, k)? {
+                    let v = array_like_get_index(rt, obj, k)?;
+                    push_array_elem(rt, out_ref, v);
                 } else {
-                    to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-                };
-                let a = normalize_idx(start, len_i);
-                let b = normalize_idx(end, len_i);
-                if let Some(r) = is_plain_array(rt, obj)
-                    && !proto_chain_has_indexed_or_exotic(rt, r)
-                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
-                    && elems.len() == len
-                {
-                    let out = if a < b {
-                        elems.iter_vals().skip(a).take(b - a).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    return Ok(rt.alloc_array(out));
+                    push_array_elem(rt, out_ref, JsValue::EMPTY);
                 }
-                let out_val = rt.alloc_array(Vec::with_capacity(b.saturating_sub(a)));
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                for k in a..b {
-                    if array_like_has_index(rt, obj, k)? {
-                        let v = array_like_get_index(rt, obj, k)?;
-                        push_array_elem(rt, out_ref, v);
-                    } else {
-                        push_array_elem(rt, out_ref, JsValue::EMPTY);
-                    }
-                }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(out_val)
         }
         NativeFn::ArrayProtoSplice => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let len_i = len as isize;
-                let start_raw = if args.is_empty() {
-                    0
-                } else {
-                    to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-                };
-                let start = normalize_idx(start_raw, len_i);
-                let del_count = if args.is_empty() {
-                    0
-                } else if args.len() < 2 {
-                    len.saturating_sub(start)
-                } else {
-                    let d = to_integer_or_infinity(rt.to_number(arg(1))?).max(0.0) as usize;
-                    d.min(len.saturating_sub(start))
-                };
-                let inserts = if args.len() > 2 { &args[2..] } else { &[] };
-                let insert_count = inserts.len();
-                if let Some(r) = is_plain_array(rt, obj)
-                    && !proto_chain_has_indexed_or_exotic(rt, r)
-                {
-                    let (frozen, sealed, extensible, same_len) = {
-                        let o = rt.heap.get_object(r);
-                        let same = match &o.kind {
-                            ObjectKind::Array(elems) => elems.len() == len,
-                            _ => false,
-                        };
-                        (o.frozen_elements, o.sealed_elements, o.extensible, same)
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let len_i = len as isize;
+            let start_raw = if args.is_empty() {
+                0
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
+            };
+            let start = normalize_idx(start_raw, len_i);
+            let del_count = if args.is_empty() {
+                0
+            } else if args.len() < 2 {
+                len.saturating_sub(start)
+            } else {
+                let d = to_integer_or_infinity(rt.to_number(arg(1))?).max(0.0) as usize;
+                d.min(len.saturating_sub(start))
+            };
+            let inserts = if args.len() > 2 { &args[2..] } else { &[] };
+            let insert_count = inserts.len();
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+            {
+                let (frozen, sealed, extensible, same_len) = {
+                    let o = rt.heap.get_object(r);
+                    let same = match &o.kind {
+                        ObjectKind::Array(elems) => elems.len() == len,
+                        _ => false,
                     };
-                    if same_len {
-                        if frozen
-                            || (sealed && del_count != insert_count)
-                            || (!extensible && insert_count > del_count)
-                        {
-                            rt.throw_type_error(
-                                "Cannot splice frozen, sealed, or non-extensible Array",
-                            );
-                            return Err(JsThrow);
-                        }
-                        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                            let removed: Vec<JsValue> = elems.with_vec_mut(|v| {
-                                v.splice(start..start + del_count, inserts.iter().copied())
-                                    .collect()
-                            });
-                            return Ok(rt.alloc_array(removed));
-                        }
+                    (o.frozen_elements, o.sealed_elements, o.extensible, same)
+                };
+                if same_len {
+                    if frozen
+                        || (sealed && del_count != insert_count)
+                        || (!extensible && insert_count > del_count)
+                    {
+                        rt.throw_type_error(
+                            "Cannot splice frozen, sealed, or non-extensible Array",
+                        );
+                        return Err(JsThrow);
+                    }
+                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                        let removed: Vec<JsValue> = elems.with_vec_mut(|v| {
+                            v.splice(start..start + del_count, inserts.iter().copied())
+                                .collect()
+                        });
+                        return Ok(rt.alloc_array(removed));
                     }
                 }
-                let out_val = rt.alloc_array(Vec::with_capacity(del_count));
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                for k in 0..del_count {
-                    let from = start + k;
+            }
+            let out_val = rt.alloc_array(Vec::with_capacity(del_count));
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            for k in 0..del_count {
+                let from = start + k;
+                if array_like_has_index(rt, obj, from)? {
+                    let v = array_like_get_index(rt, obj, from)?;
+                    push_array_elem(rt, out_ref, v);
+                } else {
+                    push_array_elem(rt, out_ref, JsValue::EMPTY);
+                }
+            }
+            if insert_count < del_count {
+                for k in start..(len - del_count) {
+                    let from = k + del_count;
+                    let to = k + insert_count;
                     if array_like_has_index(rt, obj, from)? {
                         let v = array_like_get_index(rt, obj, from)?;
-                        push_array_elem(rt, out_ref, v);
+                        array_like_set_index(rt, obj, to, v)?;
                     } else {
-                        push_array_elem(rt, out_ref, JsValue::EMPTY);
+                        array_like_delete_index(rt, obj, to)?;
                     }
                 }
-                if insert_count < del_count {
-                    for k in start..(len - del_count) {
-                        let from = k + del_count;
-                        let to = k + insert_count;
-                        if array_like_has_index(rt, obj, from)? {
-                            let v = array_like_get_index(rt, obj, from)?;
-                            array_like_set_index(rt, obj, to, v)?;
-                        } else {
-                            array_like_delete_index(rt, obj, to)?;
-                        }
-                    }
-                    for k in ((len - del_count + insert_count)..len).rev() {
-                        array_like_delete_index(rt, obj, k)?;
-                    }
-                } else if insert_count > del_count {
-                    for k in (start..(len - del_count)).rev() {
-                        let from = k + del_count;
-                        let to = k + insert_count;
-                        if array_like_has_index(rt, obj, from)? {
-                            let v = array_like_get_index(rt, obj, from)?;
-                            array_like_set_index(rt, obj, to, v)?;
-                        } else {
-                            array_like_delete_index(rt, obj, to)?;
-                        }
+                for k in ((len - del_count + insert_count)..len).rev() {
+                    array_like_delete_index(rt, obj, k)?;
+                }
+            } else if insert_count > del_count {
+                for k in (start..(len - del_count)).rev() {
+                    let from = k + del_count;
+                    let to = k + insert_count;
+                    if array_like_has_index(rt, obj, from)? {
+                        let v = array_like_get_index(rt, obj, from)?;
+                        array_like_set_index(rt, obj, to, v)?;
+                    } else {
+                        array_like_delete_index(rt, obj, to)?;
                     }
                 }
-                for (i, &item) in inserts.iter().enumerate() {
-                    array_like_set_index(rt, obj, start + i, item)?;
-                }
-                array_like_set_length(rt, obj, len - del_count + insert_count)?;
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            for (i, &item) in inserts.iter().enumerate() {
+                array_like_set_index(rt, obj, start + i, item)?;
+            }
+            array_like_set_length(rt, obj, len - del_count + insert_count)?;
+            Ok(out_val)
         }
         NativeFn::ArrayProtoConcat => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let out_val = rt.alloc_array(Vec::new());
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                let mut items = Vec::with_capacity(1 + args.len());
-                items.push(obj);
-                items.extend_from_slice(args);
-                for item in items {
-                    if is_concat_spreadable(rt, item)? {
-                        if let Some(r) = is_plain_array(rt, item)
-                            && !proto_chain_has_indexed_or_exotic(rt, r)
-                            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+            rt.root_push(obj)?;
+            let out_val = rt.alloc_array(Vec::new());
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            let mut items = Vec::with_capacity(1 + args.len());
+            items.push(obj);
+            items.extend_from_slice(args);
+            for item in items {
+                if is_concat_spreadable(rt, item)? {
+                    if let Some(r) = is_plain_array(rt, item)
+                        && !proto_chain_has_indexed_or_exotic(rt, r)
+                        && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                    {
+                        let snapshot = elems.clone();
+                        let new_total = array_len(rt, out_ref).saturating_add(snapshot.len());
+                        if new_total > MAX_ARRAY_ALLOC_LEN {
+                            rt.throw_range_error("Invalid array length");
+                            return Err(JsThrow);
+                        }
+                        if let ObjectKind::Array(out_elems) =
+                            &mut rt.heap.get_object_mut(out_ref).kind
                         {
-                            let snapshot = elems.clone();
-                            let new_total = array_len(rt, out_ref).saturating_add(snapshot.len());
-                            if new_total > MAX_ARRAY_ALLOC_LEN {
-                                rt.throw_range_error("Invalid array length");
-                                return Err(JsThrow);
-                            }
-                            if let ObjectKind::Array(out_elems) =
-                                &mut rt.heap.get_object_mut(out_ref).kind
-                            {
-                                for v in snapshot.iter_vals() {
-                                    out_elems.push(v);
-                                }
-                            }
-                            rt.heap.charge_bytes(snapshot.len().saturating_mul(8));
-                            continue;
-                        }
-                        let len = length_of_array_like(rt, item)?;
-                        for i in 0..len {
-                            if array_like_has_index(rt, item, i)? {
-                                let elem = array_like_get_index(rt, item, i)?;
-                                push_array_elem_bounded(rt, out_ref, elem)?;
-                            } else {
-                                push_array_elem_bounded(rt, out_ref, JsValue::EMPTY)?;
+                            for v in snapshot.iter_vals() {
+                                out_elems.push(v);
                             }
                         }
-                    } else {
-                        push_array_elem_bounded(rt, out_ref, item)?;
+                        rt.heap.charge_bytes(snapshot.len().saturating_mul(8));
+                        continue;
                     }
+                    let len = length_of_array_like(rt, item)?;
+                    for i in 0..len {
+                        if array_like_has_index(rt, item, i)? {
+                            let elem = array_like_get_index(rt, item, i)?;
+                            push_array_elem_bounded(rt, out_ref, elem)?;
+                        } else {
+                            push_array_elem_bounded(rt, out_ref, JsValue::EMPTY)?;
+                        }
+                    }
+                } else {
+                    push_array_elem_bounded(rt, out_ref, item)?;
                 }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(out_val)
         }
         NativeFn::ArrayProtoToString => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let sym_join = rt.interner.intern("join");
-                let func = rt.get_property_sym(obj, sym_join)?;
-                if rt.is_callable(func) {
-                    rt.call_value(func, obj, &[])
-                } else {
-                    call_native(rt, NativeFn::ObjectProtoToString, obj, &[], false)
-                }
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let sym_join = rt.interner.intern("join");
+            let func = rt.get_property_sym(obj, sym_join)?;
+            if rt.is_callable(func) {
+                rt.call_value(func, obj, &[])
+            } else {
+                call_native(rt, NativeFn::ObjectProtoToString, obj, &[], false)
+            }
         }
         NativeFn::ArrayProtoJoin => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let sep = if arg(0).is_undefined() {
-                    ",".to_owned()
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let sep = if arg(0).is_undefined() {
+                ",".to_owned()
+            } else {
+                rt.to_string_rust(arg(0))?
+            };
+            let mut parts = Vec::with_capacity(len);
+            for i in 0..len {
+                let item = array_like_get_index(rt, obj, i)?;
+                if item.is_nullish() || item.is_empty() {
+                    parts.push(String::new());
                 } else {
-                    rt.to_string_rust(arg(0))?
-                };
-                let mut parts = Vec::with_capacity(len);
-                for i in 0..len {
-                    let item = array_like_get_index(rt, obj, i)?;
-                    if item.is_nullish() || item.is_empty() {
-                        parts.push(String::new());
-                    } else {
-                        parts.push(rt.to_string_rust(item)?);
-                    }
+                    parts.push(rt.to_string_rust(item)?);
                 }
-                Ok(rt.alloc_string(parts.join(&sep)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(rt.alloc_string(parts.join(&sep)))
         }
         NativeFn::ArrayProtoIndexOf => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                if len == 0 {
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            if len == 0 {
+                return Ok(JsValue::from_number(-1.0));
+            }
+            let needle = arg(0);
+            let from = if args.len() > 1 {
+                let n = to_integer_or_infinity(rt.to_number(arg(1))?);
+                if n >= len as f64 {
                     return Ok(JsValue::from_number(-1.0));
                 }
-                let needle = arg(0);
-                let from = if args.len() > 1 {
-                    let n = to_integer_or_infinity(rt.to_number(arg(1))?);
-                    if n >= len as f64 {
+                normalize_idx(n as isize, len as isize)
+            } else {
+                0
+            };
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+                && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+            {
+                let end = len.min(elems.len());
+                for i in from.min(end)..end {
+                    let item = elems.get_val(i).unwrap_or(JsValue::EMPTY);
+                    if !item.is_empty() && rt.strict_eq(item, needle) {
+                        return Ok(JsValue::from_number(i as f64));
+                    }
+                }
+                return Ok(JsValue::from_number(-1.0));
+            }
+            for i in from..len {
+                if array_like_has_index(rt, obj, i)? {
+                    let item = array_like_get_index(rt, obj, i)?;
+                    if rt.strict_eq(item, needle) {
+                        return Ok(JsValue::from_number(i as f64));
+                    }
+                }
+            }
+            Ok(JsValue::from_number(-1.0))
+        }
+        NativeFn::ArrayProtoLastIndexOf => {
+            let obj = to_object_for_array_method(rt, this_arg)?;
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            if len == 0 {
+                return Ok(JsValue::from_number(-1.0));
+            }
+            let needle = arg(0);
+            let from = if args.len() > 1 {
+                let n = to_integer_or_infinity(rt.to_number(arg(1))?) as isize;
+                if n < 0 {
+                    let idx = len as isize + n;
+                    if idx < 0 {
                         return Ok(JsValue::from_number(-1.0));
                     }
-                    normalize_idx(n as isize, len as isize)
+                    idx as usize
                 } else {
-                    0
-                };
-                if let Some(r) = is_plain_array(rt, obj)
-                    && !proto_chain_has_indexed_or_exotic(rt, r)
-                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
-                {
-                    let end = len.min(elems.len());
-                    for i in from.min(end)..end {
+                    (n as usize).min(len - 1)
+                }
+            } else {
+                len - 1
+            };
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+                && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+            {
+                let end = from.min(elems.len().saturating_sub(1));
+                if !elems.is_empty() {
+                    for i in (0..=end).rev() {
                         let item = elems.get_val(i).unwrap_or(JsValue::EMPTY);
                         if !item.is_empty() && rt.strict_eq(item, needle) {
                             return Ok(JsValue::from_number(i as f64));
                         }
                     }
-                    return Ok(JsValue::from_number(-1.0));
                 }
-                for i in from..len {
-                    if array_like_has_index(rt, obj, i)? {
-                        let item = array_like_get_index(rt, obj, i)?;
-                        if rt.strict_eq(item, needle) {
-                            return Ok(JsValue::from_number(i as f64));
-                        }
+                return Ok(JsValue::from_number(-1.0));
+            }
+            for i in (0..=from).rev() {
+                if array_like_has_index(rt, obj, i)? {
+                    let item = array_like_get_index(rt, obj, i)?;
+                    if rt.strict_eq(item, needle) {
+                        return Ok(JsValue::from_number(i as f64));
                     }
                 }
-                Ok(JsValue::from_number(-1.0))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
-        }
-        NativeFn::ArrayProtoLastIndexOf => {
-            let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                if len == 0 {
-                    return Ok(JsValue::from_number(-1.0));
-                }
-                let needle = arg(0);
-                let from = if args.len() > 1 {
-                    let n = to_integer_or_infinity(rt.to_number(arg(1))?) as isize;
-                    if n < 0 {
-                        let idx = len as isize + n;
-                        if idx < 0 {
-                            return Ok(JsValue::from_number(-1.0));
-                        }
-                        idx as usize
-                    } else {
-                        (n as usize).min(len - 1)
-                    }
-                } else {
-                    len - 1
-                };
-                if let Some(r) = is_plain_array(rt, obj)
-                    && !proto_chain_has_indexed_or_exotic(rt, r)
-                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
-                {
-                    let end = from.min(elems.len().saturating_sub(1));
-                    if !elems.is_empty() {
-                        for i in (0..=end).rev() {
-                            let item = elems.get_val(i).unwrap_or(JsValue::EMPTY);
-                            if !item.is_empty() && rt.strict_eq(item, needle) {
-                                return Ok(JsValue::from_number(i as f64));
-                            }
-                        }
-                    }
-                    return Ok(JsValue::from_number(-1.0));
-                }
-                for i in (0..=from).rev() {
-                    if array_like_has_index(rt, obj, i)? {
-                        let item = array_like_get_index(rt, obj, i)?;
-                        if rt.strict_eq(item, needle) {
-                            return Ok(JsValue::from_number(i as f64));
-                        }
-                    }
-                }
-                Ok(JsValue::from_number(-1.0))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(JsValue::from_number(-1.0))
         }
         NativeFn::ArrayProtoIncludes => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                if len == 0 {
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            if len == 0 {
+                return Ok(JsValue::FALSE);
+            }
+            let needle = arg(0);
+            let from = if args.len() > 1 {
+                let n = to_integer_or_infinity(rt.to_number(arg(1))?);
+                if n >= len as f64 {
                     return Ok(JsValue::FALSE);
                 }
-                let needle = arg(0);
-                let from = if args.len() > 1 {
-                    let n = to_integer_or_infinity(rt.to_number(arg(1))?);
-                    if n >= len as f64 {
-                        return Ok(JsValue::FALSE);
-                    }
-                    normalize_idx(n as isize, len as isize)
-                } else {
-                    0
-                };
-                if let Some(r) = is_plain_array(rt, obj)
-                    && !proto_chain_has_indexed_or_exotic(rt, r)
-                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
-                {
-                    let end = len.min(elems.len());
-                    for i in from.min(end)..end {
-                        let v = elems.get_val(i).unwrap_or(JsValue::EMPTY);
-                        let eff = if v.is_empty() { JsValue::UNDEFINED } else { v };
-                        if rt.same_value_zero(eff, needle) {
-                            return Ok(JsValue::TRUE);
-                        }
-                    }
-                    if end < len && rt.same_value_zero(JsValue::UNDEFINED, needle) {
-                        return Ok(JsValue::TRUE);
-                    }
-                    return Ok(JsValue::FALSE);
-                }
-                for i in from..len {
-                    let item = array_like_get_index(rt, obj, i)?;
-                    if rt.same_value_zero(item, needle) {
+                normalize_idx(n as isize, len as isize)
+            } else {
+                0
+            };
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+                && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+            {
+                let end = len.min(elems.len());
+                for i in from.min(end)..end {
+                    let v = elems.get_val(i).unwrap_or(JsValue::EMPTY);
+                    let eff = if v.is_empty() { JsValue::UNDEFINED } else { v };
+                    if rt.same_value_zero(eff, needle) {
                         return Ok(JsValue::TRUE);
                     }
                 }
-                Ok(JsValue::FALSE)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                if end < len && rt.same_value_zero(JsValue::UNDEFINED, needle) {
+                    return Ok(JsValue::TRUE);
+                }
+                return Ok(JsValue::FALSE);
+            }
+            for i in from..len {
+                let item = array_like_get_index(rt, obj, i)?;
+                if rt.same_value_zero(item, needle) {
+                    return Ok(JsValue::TRUE);
+                }
+            }
+            Ok(JsValue::FALSE)
         }
         NativeFn::ArrayProtoReverse => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -682,48 +628,44 @@ pub(super) fn call_array_native(
                     return Ok(obj);
                 }
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let middle = len / 2;
-                let lower_slot = rt.root_push(JsValue::UNDEFINED)?;
-                let upper_slot = rt.root_push(JsValue::UNDEFINED)?;
-                for lower in 0..middle {
-                    let upper = len - lower - 1;
-                    let lower_exists = array_like_has_index(rt, obj, lower)?;
-                    let lower_val = if lower_exists {
-                        array_like_get_index(rt, obj, lower)?
-                    } else {
-                        JsValue::UNDEFINED
-                    };
-                    rt.shadow.set(lower_slot, lower_val);
-                    let upper_exists = array_like_has_index(rt, obj, upper)?;
-                    let upper_val = if upper_exists {
-                        array_like_get_index(rt, obj, upper)?
-                    } else {
-                        JsValue::UNDEFINED
-                    };
-                    rt.shadow.set(upper_slot, upper_val);
-                    match (lower_exists, upper_exists) {
-                        (true, true) => {
-                            array_like_set_index(rt, obj, lower, upper_val)?;
-                            array_like_set_index(rt, obj, upper, lower_val)?;
-                        }
-                        (false, true) => {
-                            array_like_set_index(rt, obj, lower, upper_val)?;
-                            array_like_delete_index(rt, obj, upper)?;
-                        }
-                        (true, false) => {
-                            array_like_delete_index(rt, obj, lower)?;
-                            array_like_set_index(rt, obj, upper, lower_val)?;
-                        }
-                        (false, false) => {}
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let middle = len / 2;
+            let lower_slot = rt.root_push(JsValue::UNDEFINED)?;
+            let upper_slot = rt.root_push(JsValue::UNDEFINED)?;
+            for lower in 0..middle {
+                let upper = len - lower - 1;
+                let lower_exists = array_like_has_index(rt, obj, lower)?;
+                let lower_val = if lower_exists {
+                    array_like_get_index(rt, obj, lower)?
+                } else {
+                    JsValue::UNDEFINED
+                };
+                rt.shadow.set(lower_slot, lower_val);
+                let upper_exists = array_like_has_index(rt, obj, upper)?;
+                let upper_val = if upper_exists {
+                    array_like_get_index(rt, obj, upper)?
+                } else {
+                    JsValue::UNDEFINED
+                };
+                rt.shadow.set(upper_slot, upper_val);
+                match (lower_exists, upper_exists) {
+                    (true, true) => {
+                        array_like_set_index(rt, obj, lower, upper_val)?;
+                        array_like_set_index(rt, obj, upper, lower_val)?;
                     }
+                    (false, true) => {
+                        array_like_set_index(rt, obj, lower, upper_val)?;
+                        array_like_delete_index(rt, obj, upper)?;
+                    }
+                    (true, false) => {
+                        array_like_delete_index(rt, obj, lower)?;
+                        array_like_set_index(rt, obj, upper, lower_val)?;
+                    }
+                    (false, false) => {}
                 }
-                Ok(obj)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(obj)
         }
         NativeFn::ArrayProtoSort => {
             let cmp_fn = arg(0);
@@ -742,38 +684,34 @@ pub(super) fn call_array_native(
                     return Err(JsThrow);
                 }
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let snap_val = rt.alloc_array(Vec::new());
-                let snap_ref = snap_val.as_object_ref().unwrap();
-                rt.root_push(snap_val)?;
-                for i in 0..len {
-                    if array_like_has_index(rt, obj, i)? {
-                        let v = array_like_get_index(rt, obj, i)?;
-                        push_array_elem(rt, snap_ref, v);
-                    }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let snap_val = rt.alloc_array(Vec::new());
+            let snap_ref = snap_val.as_object_ref().unwrap();
+            rt.root_push(snap_val)?;
+            for i in 0..len {
+                if array_like_has_index(rt, obj, i)? {
+                    let v = array_like_get_index(rt, obj, i)?;
+                    push_array_elem(rt, snap_ref, v);
                 }
-                sort_values_stable(rt, snap_ref, cmp_fn)?;
-                let item_count = array_len(rt, snap_ref);
-                if let Some(r) = is_plain_array(rt, obj)
-                    && rt.heap.get_object(r).frozen_elements
-                    && len > 1
-                {
-                    rt.throw_type_error("Cannot sort frozen Array");
-                    return Err(JsThrow);
-                }
-                for j in 0..item_count {
-                    let v = array_get(rt, snap_ref, j);
-                    array_like_set_index(rt, obj, j, v)?;
-                }
-                for j in item_count..len {
-                    array_like_delete_index(rt, obj, j)?;
-                }
-                Ok(obj)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            sort_values_stable(rt, snap_ref, cmp_fn)?;
+            let item_count = array_len(rt, snap_ref);
+            if let Some(r) = is_plain_array(rt, obj)
+                && rt.heap.get_object(r).frozen_elements
+                && len > 1
+            {
+                rt.throw_type_error("Cannot sort frozen Array");
+                return Err(JsThrow);
+            }
+            for j in 0..item_count {
+                let v = array_get(rt, snap_ref, j);
+                array_like_set_index(rt, obj, j, v)?;
+            }
+            for j in item_count..len {
+                array_like_delete_index(rt, obj, j)?;
+            }
+            Ok(obj)
         }
         NativeFn::ArrayProtoMap => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -782,57 +720,50 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.map callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let cb_this = arg(1);
-                rt.maybe_gc_with_extra(&[cb, cb_this], &[]);
-                let cap = len.min(1024 * 1024);
-                let out_arr = crate::gc::JsArray::with_capacity_i32(cap);
-                let mut out_obj = JsObject::new_array(Some(rt.intrinsics.array_proto), Vec::new());
-                out_obj.kind = ObjectKind::Array(out_arr);
-                let out_ref = rt.heap.alloc_object(out_obj);
-                let initial_charged = cap.saturating_mul(4);
-                rt.heap.charge_bytes(initial_charged);
-                let out_val = JsValue::from_object(out_ref);
-                rt.root_push(out_val)?;
-                let handled = if let Some(arr_ref) = obj.as_object_ref() {
-                    rt.try_dense_array_compiled_loop(arr_ref, len, cb, cb_this, |rt, i, _, v| {
-                        array_map_write(rt, out_ref, i, v);
-                    })?
-                } else {
-                    false
-                };
-                if !handled {
-                    for i in 0..len {
-                        if !array_like_has_index(rt, obj, i)? {
-                            continue;
-                        }
-                        let item = array_like_get_index(rt, obj, i)?;
-                        let v = rt.call_value(
-                            cb,
-                            cb_this,
-                            &[item, JsValue::from_number(i as f64), obj],
-                        )?;
-                        array_map_write(rt, out_ref, i, v);
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let cb_this = arg(1);
+            rt.maybe_gc_with_extra(&[cb, cb_this], &[]);
+            let cap = len.min(1024 * 1024);
+            let out_arr = crate::gc::JsArray::with_capacity_i32(cap);
+            let mut out_obj = JsObject::new_array(Some(rt.intrinsics.array_proto), Vec::new());
+            out_obj.kind = ObjectKind::Array(out_arr);
+            let out_ref = rt.heap.alloc_object(out_obj);
+            let initial_charged = cap.saturating_mul(4);
+            rt.heap.charge_bytes(initial_charged);
+            let out_val = JsValue::from_object(out_ref);
+            rt.root_push(out_val)?;
+            let handled = if let Some(arr_ref) = obj.as_object_ref() {
+                rt.try_dense_array_compiled_loop(arr_ref, len, cb, cb_this, |rt, i, _, v| {
+                    array_map_write(rt, out_ref, i, v);
+                })?
+            } else {
+                false
+            };
+            if !handled {
+                for i in 0..len {
+                    if !array_like_has_index(rt, obj, i)? {
+                        continue;
                     }
+                    let item = array_like_get_index(rt, obj, i)?;
+                    let v =
+                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+                    array_map_write(rt, out_ref, i, v);
                 }
-                let extra_bytes =
-                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(out_ref).kind {
-                        if elems.len() < len {
-                            elems.resize(len, JsValue::EMPTY);
-                        }
-                        elems.heap_bytes().saturating_sub(initial_charged)
-                    } else {
-                        0
-                    };
-                if extra_bytes > 0 {
-                    rt.heap.charge_bytes(extra_bytes);
-                }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            let extra_bytes =
+                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(out_ref).kind {
+                    if elems.len() < len {
+                        elems.resize(len, JsValue::EMPTY);
+                    }
+                    elems.heap_bytes().saturating_sub(initial_charged)
+                } else {
+                    0
+                };
+            if extra_bytes > 0 {
+                rt.heap.charge_bytes(extra_bytes);
+            }
+            Ok(out_val)
         }
         NativeFn::ArrayProtoFilter => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -841,48 +772,35 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.filter callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let out_val = rt.alloc_array(Vec::new());
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                let cb_this = arg(1);
-                let handled = if let Some(arr_ref) = obj.as_object_ref() {
-                    rt.try_dense_array_compiled_loop(
-                        arr_ref,
-                        len,
-                        cb,
-                        cb_this,
-                        |rt, _, item, keep| {
-                            if rt.to_boolean(keep) {
-                                push_array_elem(rt, out_ref, item);
-                            }
-                        },
-                    )?
-                } else {
-                    false
-                };
-                if !handled {
-                    for i in 0..len {
-                        if !array_like_has_index(rt, obj, i)? {
-                            continue;
-                        }
-                        let item = array_like_get_index(rt, obj, i)?;
-                        let keep = rt.call_value(
-                            cb,
-                            cb_this,
-                            &[item, JsValue::from_number(i as f64), obj],
-                        )?;
-                        if rt.to_boolean(keep) {
-                            push_array_elem(rt, out_ref, item);
-                        }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let out_val = rt.alloc_array(Vec::new());
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            let cb_this = arg(1);
+            let handled = if let Some(arr_ref) = obj.as_object_ref() {
+                rt.try_dense_array_compiled_loop(arr_ref, len, cb, cb_this, |rt, _, item, keep| {
+                    if rt.to_boolean(keep) {
+                        push_array_elem(rt, out_ref, item);
+                    }
+                })?
+            } else {
+                false
+            };
+            if !handled {
+                for i in 0..len {
+                    if !array_like_has_index(rt, obj, i)? {
+                        continue;
+                    }
+                    let item = array_like_get_index(rt, obj, i)?;
+                    let keep =
+                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+                    if rt.to_boolean(keep) {
+                        push_array_elem(rt, out_ref, item);
                     }
                 }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(out_val)
         }
         NativeFn::ArrayProtoReduce => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -891,47 +809,43 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.reduce callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let mut k = 0usize;
-                let mut acc = if args.len() > 1 {
-                    arg(1)
-                } else {
-                    let mut found = None;
-                    while k < len {
-                        if array_like_has_index(rt, obj, k)? {
-                            found = Some(array_like_get_index(rt, obj, k)?);
-                            k += 1;
-                            break;
-                        }
-                        k += 1;
-                    }
-                    match found {
-                        Some(v) => v,
-                        None => {
-                            rt.throw_type_error("Reduce of empty array with no initial value");
-                            return Err(JsThrow);
-                        }
-                    }
-                };
-                let acc_slot = rt.root_push(acc)?;
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let mut k = 0usize;
+            let mut acc = if args.len() > 1 {
+                arg(1)
+            } else {
+                let mut found = None;
                 while k < len {
                     if array_like_has_index(rt, obj, k)? {
-                        let item = array_like_get_index(rt, obj, k)?;
-                        acc = rt.call_value(
-                            cb,
-                            JsValue::UNDEFINED,
-                            &[acc, item, JsValue::from_number(k as f64), obj],
-                        )?;
-                        rt.shadow.set(acc_slot, acc);
+                        found = Some(array_like_get_index(rt, obj, k)?);
+                        k += 1;
+                        break;
                     }
                     k += 1;
                 }
-                Ok(acc)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                match found {
+                    Some(v) => v,
+                    None => {
+                        rt.throw_type_error("Reduce of empty array with no initial value");
+                        return Err(JsThrow);
+                    }
+                }
+            };
+            let acc_slot = rt.root_push(acc)?;
+            while k < len {
+                if array_like_has_index(rt, obj, k)? {
+                    let item = array_like_get_index(rt, obj, k)?;
+                    acc = rt.call_value(
+                        cb,
+                        JsValue::UNDEFINED,
+                        &[acc, item, JsValue::from_number(k as f64), obj],
+                    )?;
+                    rt.shadow.set(acc_slot, acc);
+                }
+                k += 1;
+            }
+            Ok(acc)
         }
         NativeFn::ArrayProtoReduceRight => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -940,49 +854,45 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.reduceRight callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let mut k = len as isize - 1;
-                let mut acc = if args.len() > 1 {
-                    arg(1)
-                } else {
-                    let mut found = None;
-                    while k >= 0 {
-                        let ku = k as usize;
-                        if array_like_has_index(rt, obj, ku)? {
-                            found = Some(array_like_get_index(rt, obj, ku)?);
-                            k -= 1;
-                            break;
-                        }
-                        k -= 1;
-                    }
-                    match found {
-                        Some(v) => v,
-                        None => {
-                            rt.throw_type_error("Reduce of empty array with no initial value");
-                            return Err(JsThrow);
-                        }
-                    }
-                };
-                let acc_slot = rt.root_push(acc)?;
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let mut k = len as isize - 1;
+            let mut acc = if args.len() > 1 {
+                arg(1)
+            } else {
+                let mut found = None;
                 while k >= 0 {
                     let ku = k as usize;
                     if array_like_has_index(rt, obj, ku)? {
-                        let item = array_like_get_index(rt, obj, ku)?;
-                        acc = rt.call_value(
-                            cb,
-                            JsValue::UNDEFINED,
-                            &[acc, item, JsValue::from_number(ku as f64), obj],
-                        )?;
-                        rt.shadow.set(acc_slot, acc);
+                        found = Some(array_like_get_index(rt, obj, ku)?);
+                        k -= 1;
+                        break;
                     }
                     k -= 1;
                 }
-                Ok(acc)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                match found {
+                    Some(v) => v,
+                    None => {
+                        rt.throw_type_error("Reduce of empty array with no initial value");
+                        return Err(JsThrow);
+                    }
+                }
+            };
+            let acc_slot = rt.root_push(acc)?;
+            while k >= 0 {
+                let ku = k as usize;
+                if array_like_has_index(rt, obj, ku)? {
+                    let item = array_like_get_index(rt, obj, ku)?;
+                    acc = rt.call_value(
+                        cb,
+                        JsValue::UNDEFINED,
+                        &[acc, item, JsValue::from_number(ku as f64), obj],
+                    )?;
+                    rt.shadow.set(acc_slot, acc);
+                }
+                k -= 1;
+            }
+            Ok(acc)
         }
         NativeFn::ArrayProtoForEach => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -991,21 +901,17 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.forEach callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let cb_this = arg(1);
-                for i in 0..len {
-                    if !array_like_has_index(rt, obj, i)? {
-                        continue;
-                    }
-                    let item = array_like_get_index(rt, obj, i)?;
-                    rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let cb_this = arg(1);
+            for i in 0..len {
+                if !array_like_has_index(rt, obj, i)? {
+                    continue;
                 }
-                Ok(JsValue::UNDEFINED)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                let item = array_like_get_index(rt, obj, i)?;
+                rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+            }
+            Ok(JsValue::UNDEFINED)
         }
         NativeFn::ArrayProtoFind => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -1014,22 +920,18 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.find callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let cb_this = arg(1);
-                for i in 0..len {
-                    let item = array_like_get_index(rt, obj, i)?;
-                    let ok =
-                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
-                    if rt.to_boolean(ok) {
-                        return Ok(item);
-                    }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let cb_this = arg(1);
+            for i in 0..len {
+                let item = array_like_get_index(rt, obj, i)?;
+                let ok =
+                    rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+                if rt.to_boolean(ok) {
+                    return Ok(item);
                 }
-                Ok(JsValue::UNDEFINED)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(JsValue::UNDEFINED)
         }
         NativeFn::ArrayProtoFindIndex => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -1038,22 +940,18 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.findIndex callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let cb_this = arg(1);
-                for i in 0..len {
-                    let item = array_like_get_index(rt, obj, i)?;
-                    let ok =
-                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
-                    if rt.to_boolean(ok) {
-                        return Ok(JsValue::from_number(i as f64));
-                    }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let cb_this = arg(1);
+            for i in 0..len {
+                let item = array_like_get_index(rt, obj, i)?;
+                let ok =
+                    rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+                if rt.to_boolean(ok) {
+                    return Ok(JsValue::from_number(i as f64));
                 }
-                Ok(JsValue::from_number(-1.0))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(JsValue::from_number(-1.0))
         }
         NativeFn::ArrayProtoFindLast => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -1062,22 +960,18 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.findLast callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let cb_this = arg(1);
-                for i in (0..len).rev() {
-                    let item = array_like_get_index(rt, obj, i)?;
-                    let ok =
-                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
-                    if rt.to_boolean(ok) {
-                        return Ok(item);
-                    }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let cb_this = arg(1);
+            for i in (0..len).rev() {
+                let item = array_like_get_index(rt, obj, i)?;
+                let ok =
+                    rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+                if rt.to_boolean(ok) {
+                    return Ok(item);
                 }
-                Ok(JsValue::UNDEFINED)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(JsValue::UNDEFINED)
         }
         NativeFn::ArrayProtoFindLastIndex => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -1086,22 +980,18 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.findLastIndex callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let cb_this = arg(1);
-                for i in (0..len).rev() {
-                    let item = array_like_get_index(rt, obj, i)?;
-                    let ok =
-                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
-                    if rt.to_boolean(ok) {
-                        return Ok(JsValue::from_number(i as f64));
-                    }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let cb_this = arg(1);
+            for i in (0..len).rev() {
+                let item = array_like_get_index(rt, obj, i)?;
+                let ok =
+                    rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+                if rt.to_boolean(ok) {
+                    return Ok(JsValue::from_number(i as f64));
                 }
-                Ok(JsValue::from_number(-1.0))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(JsValue::from_number(-1.0))
         }
         NativeFn::ArrayProtoSome => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -1110,25 +1000,21 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.some callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let cb_this = arg(1);
-                for i in 0..len {
-                    if !array_like_has_index(rt, obj, i)? {
-                        continue;
-                    }
-                    let item = array_like_get_index(rt, obj, i)?;
-                    let ok =
-                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
-                    if rt.to_boolean(ok) {
-                        return Ok(JsValue::TRUE);
-                    }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let cb_this = arg(1);
+            for i in 0..len {
+                if !array_like_has_index(rt, obj, i)? {
+                    continue;
                 }
-                Ok(JsValue::FALSE)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                let item = array_like_get_index(rt, obj, i)?;
+                let ok =
+                    rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+                if rt.to_boolean(ok) {
+                    return Ok(JsValue::TRUE);
+                }
+            }
+            Ok(JsValue::FALSE)
         }
         NativeFn::ArrayProtoEvery => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -1137,51 +1023,43 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.every callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let cb_this = arg(1);
-                for i in 0..len {
-                    if !array_like_has_index(rt, obj, i)? {
-                        continue;
-                    }
-                    let item = array_like_get_index(rt, obj, i)?;
-                    let ok =
-                        rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
-                    if !rt.to_boolean(ok) {
-                        return Ok(JsValue::FALSE);
-                    }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let cb_this = arg(1);
+            for i in 0..len {
+                if !array_like_has_index(rt, obj, i)? {
+                    continue;
                 }
-                Ok(JsValue::TRUE)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                let item = array_like_get_index(rt, obj, i)?;
+                let ok =
+                    rt.call_value(cb, cb_this, &[item, JsValue::from_number(i as f64), obj])?;
+                if !rt.to_boolean(ok) {
+                    return Ok(JsValue::FALSE);
+                }
+            }
+            Ok(JsValue::TRUE)
         }
         NativeFn::ArrayProtoFlat => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let depth = if arg(0).is_undefined() {
-                    1usize
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let depth = if arg(0).is_undefined() {
+                1usize
+            } else {
+                let n = to_integer_or_infinity(rt.to_number(arg(0))?);
+                if n <= 0.0 || n.is_nan() {
+                    0
+                } else if n.is_infinite() {
+                    usize::MAX
                 } else {
-                    let n = to_integer_or_infinity(rt.to_number(arg(0))?);
-                    if n <= 0.0 || n.is_nan() {
-                        0
-                    } else if n.is_infinite() {
-                        usize::MAX
-                    } else {
-                        n.min(usize::MAX as f64) as usize
-                    }
-                };
-                let out_val = rt.alloc_array(Vec::new());
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                flatten_into_array(rt, out_ref, obj, len, depth, None)?;
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                    n.min(usize::MAX as f64) as usize
+                }
+            };
+            let out_val = rt.alloc_array(Vec::new());
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            flatten_into_array(rt, out_ref, obj, len, depth, None)?;
+            Ok(out_val)
         }
         NativeFn::ArrayProtoFlatMap => {
             let obj = to_object_for_array_method(rt, this_arg)?;
@@ -1190,152 +1068,132 @@ pub(super) fn call_array_native(
                 rt.throw_type_error("Array.prototype.flatMap callback is not a function");
                 return Err(JsThrow);
             }
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let out_val = rt.alloc_array(Vec::new());
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                flatten_into_array(rt, out_ref, obj, len, 1, Some((cb, arg(1))))?;
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let out_val = rt.alloc_array(Vec::new());
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            flatten_into_array(rt, out_ref, obj, len, 1, Some((cb, arg(1))))?;
+            Ok(out_val)
         }
         NativeFn::ArrayProtoFill => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let len_i = len as isize;
-                let value = arg(0);
-                let start = if arg(1).is_undefined() {
-                    0
-                } else {
-                    to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-                };
-                let end = if arg(2).is_undefined() {
-                    len_i
-                } else {
-                    to_integer_or_infinity(rt.to_number(arg(2))?) as isize
-                };
-                let a = normalize_idx(start, len_i);
-                let b = normalize_idx(end, len_i);
-                if let Some(r) = is_plain_array(rt, obj)
-                    && !proto_chain_has_indexed_or_exotic(rt, r)
-                    && {
-                        let o = rt.heap.get_object(r);
-                        o.extensible && !o.frozen_elements && !o.has_index_props
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let len_i = len as isize;
+            let value = arg(0);
+            let start = if arg(1).is_undefined() {
+                0
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
+            };
+            let end = if arg(2).is_undefined() {
+                len_i
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(2))?) as isize
+            };
+            let a = normalize_idx(start, len_i);
+            let b = normalize_idx(end, len_i);
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+                && {
+                    let o = rt.heap.get_object(r);
+                    o.extensible && !o.frozen_elements && !o.has_index_props
+                }
+                && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
+                && elems.len() == len
+            {
+                if a == 0 && b == len {
+                    if let Some(n) = value.as_i32_exact() {
+                        *elems = crate::gc::JsArray::from_i32_vec(vec![n; len]);
+                        rt.heap.charge_bytes(len.saturating_mul(4));
+                        return Ok(obj);
                     }
-                    && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
-                    && elems.len() == len
-                {
-                    if a == 0 && b == len {
-                        if let Some(n) = value.as_i32_exact() {
-                            *elems = crate::gc::JsArray::from_i32_vec(vec![n; len]);
-                            rt.heap.charge_bytes(len.saturating_mul(4));
-                            return Ok(obj);
-                        }
-                        if let Some(f) = value.as_number() {
-                            let cf = if f.is_nan() {
-                                f64::from_bits(crate::value::V_CANON_NAN)
-                            } else {
-                                f
-                            };
-                            *elems = crate::gc::JsArray::from_f64_vec(vec![cf; len]);
-                            rt.heap.charge_bytes(len.saturating_mul(8));
-                            return Ok(obj);
-                        }
+                    if let Some(f) = value.as_number() {
+                        let cf = if f.is_nan() {
+                            f64::from_bits(crate::value::V_CANON_NAN)
+                        } else {
+                            f
+                        };
+                        *elems = crate::gc::JsArray::from_f64_vec(vec![cf; len]);
+                        rt.heap.charge_bytes(len.saturating_mul(8));
+                        return Ok(obj);
                     }
-                    for k in a..b {
-                        elems.set_val(k, value);
-                    }
-                    return Ok(obj);
                 }
                 for k in a..b {
-                    array_like_set_index(rt, obj, k, value)?;
+                    elems.set_val(k, value);
                 }
-                Ok(obj)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+                return Ok(obj);
+            }
+            for k in a..b {
+                array_like_set_index(rt, obj, k, value)?;
+            }
+            Ok(obj)
         }
         NativeFn::ArrayProtoCopyWithin => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let len_i = len as isize;
-                let to_raw = to_integer_or_infinity(rt.to_number(arg(0))?) as isize;
-                let from_raw = to_integer_or_infinity(rt.to_number(arg(1))?) as isize;
-                let end_raw = if arg(2).is_undefined() {
-                    len_i
-                } else {
-                    to_integer_or_infinity(rt.to_number(arg(2))?) as isize
-                };
-                let mut to = normalize_idx(to_raw, len_i);
-                let mut from = normalize_idx(from_raw, len_i);
-                let final_idx = normalize_idx(end_raw, len_i);
-                let count = final_idx.saturating_sub(from).min(len.saturating_sub(to));
-                if count > 0 {
-                    if from < to && to < from + count {
-                        for step in (0..count).rev() {
-                            if array_like_has_index(rt, obj, from + step)? {
-                                let v = array_like_get_index(rt, obj, from + step)?;
-                                array_like_set_index(rt, obj, to + step, v)?;
-                            } else {
-                                array_like_delete_index(rt, obj, to + step)?;
-                            }
-                        }
-                    } else {
-                        for _ in 0..count {
-                            if array_like_has_index(rt, obj, from)? {
-                                let v = array_like_get_index(rt, obj, from)?;
-                                array_like_set_index(rt, obj, to, v)?;
-                            } else {
-                                array_like_delete_index(rt, obj, to)?;
-                            }
-                            from += 1;
-                            to += 1;
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let len_i = len as isize;
+            let to_raw = to_integer_or_infinity(rt.to_number(arg(0))?) as isize;
+            let from_raw = to_integer_or_infinity(rt.to_number(arg(1))?) as isize;
+            let end_raw = if arg(2).is_undefined() {
+                len_i
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(2))?) as isize
+            };
+            let mut to = normalize_idx(to_raw, len_i);
+            let mut from = normalize_idx(from_raw, len_i);
+            let final_idx = normalize_idx(end_raw, len_i);
+            let count = final_idx.saturating_sub(from).min(len.saturating_sub(to));
+            if count > 0 {
+                if from < to && to < from + count {
+                    for step in (0..count).rev() {
+                        if array_like_has_index(rt, obj, from + step)? {
+                            let v = array_like_get_index(rt, obj, from + step)?;
+                            array_like_set_index(rt, obj, to + step, v)?;
+                        } else {
+                            array_like_delete_index(rt, obj, to + step)?;
                         }
                     }
+                } else {
+                    for _ in 0..count {
+                        if array_like_has_index(rt, obj, from)? {
+                            let v = array_like_get_index(rt, obj, from)?;
+                            array_like_set_index(rt, obj, to, v)?;
+                        } else {
+                            array_like_delete_index(rt, obj, to)?;
+                        }
+                        from += 1;
+                        to += 1;
+                    }
                 }
-                Ok(obj)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            }
+            Ok(obj)
         }
         NativeFn::ArrayProtoAt => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let rel = to_integer_or_infinity(rt.to_number(arg(0))?) as isize;
-                let k = if rel >= 0 { rel } else { len as isize + rel };
-                if k < 0 || (k as usize) >= len {
-                    return Ok(JsValue::UNDEFINED);
-                }
-                array_like_get_index(rt, obj, k as usize)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let rel = to_integer_or_infinity(rt.to_number(arg(0))?) as isize;
+            let k = if rel >= 0 { rel } else { len as isize + rel };
+            if k < 0 || (k as usize) >= len {
+                return Ok(JsValue::UNDEFINED);
+            }
+            array_like_get_index(rt, obj, k as usize)
         }
         NativeFn::ArrayProtoToReversed => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let out_val = rt.alloc_array(Vec::with_capacity(len));
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                for k in (0..len).rev() {
-                    let v = array_like_get_index(rt, obj, k)?;
-                    push_array_elem(rt, out_ref, v);
-                }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let out_val = rt.alloc_array(Vec::with_capacity(len));
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            for k in (0..len).rev() {
+                let v = array_like_get_index(rt, obj, k)?;
+                push_array_elem(rt, out_ref, v);
+            }
+            Ok(out_val)
         }
         NativeFn::ArrayProtoToSorted => {
             let cmp_fn = arg(0);
@@ -1344,97 +1202,85 @@ pub(super) fn call_array_native(
                 return Err(JsThrow);
             }
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let out_val = rt.alloc_array(Vec::with_capacity(len));
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                for k in 0..len {
-                    let v = array_like_get_index(rt, obj, k)?;
-                    push_array_elem(rt, out_ref, v);
-                }
-                sort_values_stable(rt, out_ref, cmp_fn)?;
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let out_val = rt.alloc_array(Vec::with_capacity(len));
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            for k in 0..len {
+                let v = array_like_get_index(rt, obj, k)?;
+                push_array_elem(rt, out_ref, v);
+            }
+            sort_values_stable(rt, out_ref, cmp_fn)?;
+            Ok(out_val)
         }
         NativeFn::ArrayProtoToSpliced => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let len_i = len as isize;
-                let start = if args.is_empty() {
-                    0
-                } else {
-                    normalize_idx(
-                        to_integer_or_infinity(rt.to_number(arg(0))?) as isize,
-                        len_i,
-                    )
-                };
-                let skip_count = if args.is_empty() {
-                    0
-                } else if args.len() < 2 {
-                    len.saturating_sub(start)
-                } else {
-                    let d = to_integer_or_infinity(rt.to_number(arg(1))?).max(0.0) as usize;
-                    d.min(len.saturating_sub(start))
-                };
-                let inserts = if args.len() > 2 { &args[2..] } else { &[] };
-                let new_len = len - skip_count + inserts.len();
-                if new_len > MAX_ARRAY_ALLOC_LEN {
-                    rt.throw_range_error("Invalid array length");
-                    return Err(JsThrow);
-                }
-                let out_val = rt.alloc_array(Vec::with_capacity(new_len));
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                for k in 0..start {
-                    let v = array_like_get_index(rt, obj, k)?;
-                    push_array_elem(rt, out_ref, v);
-                }
-                for &item in inserts {
-                    push_array_elem(rt, out_ref, item);
-                }
-                for k in (start + skip_count)..len {
-                    let v = array_like_get_index(rt, obj, k)?;
-                    push_array_elem(rt, out_ref, v);
-                }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let len_i = len as isize;
+            let start = if args.is_empty() {
+                0
+            } else {
+                normalize_idx(
+                    to_integer_or_infinity(rt.to_number(arg(0))?) as isize,
+                    len_i,
+                )
+            };
+            let skip_count = if args.is_empty() {
+                0
+            } else if args.len() < 2 {
+                len.saturating_sub(start)
+            } else {
+                let d = to_integer_or_infinity(rt.to_number(arg(1))?).max(0.0) as usize;
+                d.min(len.saturating_sub(start))
+            };
+            let inserts = if args.len() > 2 { &args[2..] } else { &[] };
+            let new_len = len - skip_count + inserts.len();
+            if new_len > MAX_ARRAY_ALLOC_LEN {
+                rt.throw_range_error("Invalid array length");
+                return Err(JsThrow);
+            }
+            let out_val = rt.alloc_array(Vec::with_capacity(new_len));
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            for k in 0..start {
+                let v = array_like_get_index(rt, obj, k)?;
+                push_array_elem(rt, out_ref, v);
+            }
+            for &item in inserts {
+                push_array_elem(rt, out_ref, item);
+            }
+            for k in (start + skip_count)..len {
+                let v = array_like_get_index(rt, obj, k)?;
+                push_array_elem(rt, out_ref, v);
+            }
+            Ok(out_val)
         }
         NativeFn::ArrayProtoWith => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved_sp = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let rel = to_integer_or_infinity(rt.to_number(arg(0))?) as isize;
-                let actual = if rel >= 0 { rel } else { len as isize + rel };
-                if actual < 0 || (actual as usize) >= len {
-                    rt.throw_range_error("Array.prototype.with index out of range");
-                    return Err(JsThrow);
-                }
-                let target_idx = actual as usize;
-                let val = arg(1);
-                let out_val = rt.alloc_array(Vec::with_capacity(len));
-                let out_ref = out_val.as_object_ref().unwrap();
-                rt.root_push(out_val)?;
-                for k in 0..len {
-                    let v = if k == target_idx {
-                        val
-                    } else {
-                        array_like_get_index(rt, obj, k)?
-                    };
-                    push_array_elem(rt, out_ref, v);
-                }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let rel = to_integer_or_infinity(rt.to_number(arg(0))?) as isize;
+            let actual = if rel >= 0 { rel } else { len as isize + rel };
+            if actual < 0 || (actual as usize) >= len {
+                rt.throw_range_error("Array.prototype.with index out of range");
+                return Err(JsThrow);
+            }
+            let target_idx = actual as usize;
+            let val = arg(1);
+            let out_val = rt.alloc_array(Vec::with_capacity(len));
+            let out_ref = out_val.as_object_ref().unwrap();
+            rt.root_push(out_val)?;
+            for k in 0..len {
+                let v = if k == target_idx {
+                    val
+                } else {
+                    array_like_get_index(rt, obj, k)?
+                };
+                push_array_elem(rt, out_ref, v);
+            }
+            Ok(out_val)
         }
         NativeFn::ArrayProtoKeys => create_array_iterator(rt, this_arg, IterKind::ArrayKeys),
         NativeFn::ArrayProtoValues => create_array_iterator(rt, this_arg, IterKind::ArrayValues),
@@ -1442,31 +1288,28 @@ pub(super) fn call_array_native(
         NativeFn::ArrayIterProtoNext => array_iterator_next(rt, this_arg),
         NativeFn::ArrayProtoToLocaleString => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let len = length_of_array_like(rt, obj)?;
-                let sym_tls = rt.interner.intern("toLocaleString");
-                let mut out = String::new();
-                for i in 0..len {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    let elem = array_like_get_index(rt, obj, i)?;
-                    if !elem.is_nullish() {
-                        let e_sp = root_value(rt, elem)?;
-                        let step_res = (|| -> JsResult<String> {
-                            let fn_val = rt.get_property_sym(elem, sym_tls)?;
-                            let s_val = rt.call_value(fn_val, elem, &[])?;
-                            rt.to_string_rust(s_val)
-                        })();
-                        rt.shadow.pop_to(e_sp);
-                        out.push_str(&step_res?);
-                    }
+            rt.root_push(obj)?;
+            let len = length_of_array_like(rt, obj)?;
+            let sym_tls = rt.interner.intern("toLocaleString");
+            let mut out = String::new();
+            for i in 0..len {
+                if i > 0 {
+                    out.push(',');
                 }
-                Ok(rt.alloc_string(out))
-            })();
-            rt.shadow.pop_to(saved);
-            res
+                let elem = array_like_get_index(rt, obj, i)?;
+                if !elem.is_nullish() {
+                    let e_sp = rt.shadow.sp();
+                    rt.root_push(elem)?;
+                    let step_res = (|| -> JsResult<String> {
+                        let fn_val = rt.get_property_sym(elem, sym_tls)?;
+                        let s_val = rt.call_value(fn_val, elem, &[])?;
+                        rt.to_string_rust(s_val)
+                    })();
+                    rt.shadow.pop_to(e_sp);
+                    out.push_str(&step_res?);
+                }
+            }
+            Ok(rt.alloc_string(out))
         }
 
         _ => unreachable!("unexpected NativeFn in array"),
@@ -1860,7 +1703,8 @@ fn flatten_into_array(
 ) -> JsResult<()> {
     let work_sources_val = rt.alloc_array(vec![source]);
     let work_sources_ref = work_sources_val.as_object_ref().unwrap();
-    let saved_sp = root_value(rt, work_sources_val)?;
+    let saved_sp = rt.shadow.sp();
+    rt.root_push(work_sources_val)?;
     let mut frames: Vec<(usize, usize, usize, bool)> =
         vec![(0, source_len, depth, mapper.is_some())];
     let res = (|| -> JsResult<()> {
@@ -1890,7 +1734,8 @@ fn flatten_into_array(
                 )?;
             }
             let should_flatten = if frame_depth > 0 {
-                let saved_elem = root_value(rt, elem)?;
+                let saved_elem = rt.shadow.sp();
+                rt.root_push(elem)?;
                 let is_arr = crate::proxy::is_array_checked(rt, elem);
                 rt.shadow.pop_to(saved_elem);
                 is_arr?
@@ -1898,7 +1743,8 @@ fn flatten_into_array(
                 false
             };
             if should_flatten {
-                let saved_elem = root_value(rt, elem)?;
+                let saved_elem = rt.shadow.sp();
+                rt.root_push(elem)?;
                 let inner_len = length_of_array_like(rt, elem)?;
                 rt.shadow.pop_to(saved_elem);
                 push_array_elem(rt, work_sources_ref, elem);
@@ -1913,12 +1759,11 @@ fn flatten_into_array(
     res
 }
 
-pub(crate) fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(usize, JsValue, GcRef)> {
-    let saved_sp = rt.shadow.sp();
+pub(crate) fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(JsValue, GcRef)> {
     let arr_val = rt.alloc_array(Vec::new());
     let arr_ref = arr_val.as_object_ref().unwrap();
     rt.root_push(arr_val)?;
-    Ok((saved_sp, arr_val, arr_ref))
+    Ok((arr_val, arr_ref))
 }
 
 #[inline]
@@ -2059,12 +1904,9 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     if matches!(kind, IterKind::ArrayValues | IterKind::TypedArrayValues) {
         return rt.alloc_iter_result(elem, false);
     }
-    let saved_sp = rt.shadow.sp();
     rt.root_push(elem)?;
     let pair = rt.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
-    let res = rt.alloc_iter_result(pair, false);
-    rt.shadow.pop_to(saved_sp);
-    res
+    rt.alloc_iter_result(pair, false)
 }
 
 #[cfg(test)]

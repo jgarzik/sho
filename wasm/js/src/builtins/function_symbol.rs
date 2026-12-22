@@ -7,7 +7,7 @@ use crate::runtime::Runtime;
 use crate::value::{JsResult, JsThrow, JsValue, to_int32};
 
 use super::array::{alloc_rooted_empty_array, bounded_alloc_len, push_array_elem};
-use super::{extract_array_elems, root_value};
+use super::extract_array_elems;
 
 pub(super) fn call_function_symbol_native(
     rt: &mut Runtime,
@@ -61,7 +61,7 @@ pub(super) fn call_function_symbol_native(
             if let Some(compiler) = rt.eval_compiler {
                 let fn_val = compiler(rt, &src, false)?;
                 if let Some(fn_ref) = fn_val.as_object_ref() {
-                    let saved = root_value(rt, fn_val)?;
+                    rt.root_push(fn_val)?;
                     let anon = rt.alloc_string("anonymous".to_owned());
                     rt.define_own_data_property(
                         fn_ref,
@@ -69,7 +69,6 @@ pub(super) fn call_function_symbol_native(
                         anon,
                         PropertyAttrs::new(false, false, true),
                     );
-                    rt.shadow.pop_to(saved);
                 }
                 Ok(fn_val)
             } else {
@@ -163,7 +162,7 @@ pub(super) fn call_function_symbol_native(
         NativeFn::FunctionProtoApply => {
             let call_this = arg(0);
             let arg_arr = arg(1);
-            let (saved_sp, _args_val, args_ref) = alloc_rooted_empty_array(rt)?;
+            let (_args_val, args_ref) = alloc_rooted_empty_array(rt)?;
             if !arg_arr.is_nullish() {
                 if let Some(arr_ref) = arg_arr.as_object_ref() {
                     if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
@@ -179,28 +178,18 @@ pub(super) fn call_function_symbol_native(
                         let len_f = rt.to_number(len_val)?;
                         let len = bounded_alloc_len(rt, len_f)?;
                         for i in 0..len {
-                            let elem = match rt
-                                .get_property_val(arg_arr, JsValue::from_number(i as f64))
-                            {
-                                Ok(v) => v,
-                                Err(JsThrow) => {
-                                    rt.shadow.pop_to(saved_sp);
-                                    return Err(JsThrow);
-                                }
-                            };
+                            let elem =
+                                rt.get_property_val(arg_arr, JsValue::from_number(i as f64))?;
                             push_array_elem(rt, args_ref, elem);
                         }
                     }
                 } else {
-                    rt.shadow.pop_to(saved_sp);
                     rt.throw_type_error("CreateListFromArrayLike called on non-object");
                     return Err(JsThrow);
                 }
             }
             let call_args = extract_array_elems(rt, JsValue::from_object(args_ref));
-            let res = rt.call_value(this_arg, call_this, &call_args);
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.call_value(this_arg, call_this, &call_args)
         }
         NativeFn::FunctionProtoBind => {
             let Some(target) = this_arg.as_object_ref() else {

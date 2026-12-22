@@ -1094,14 +1094,13 @@ fn supported_locales_of(rt: &mut Runtime, locales: JsValue, options: JsValue) ->
         res?;
     }
     let requested = canonicalize_locale_list(rt, locales)?;
-    let (saved, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
+    let (arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
     for loc in requested {
         if loc.language == "en" || loc.language == "und" {
             let s = rt.alloc_string(loc.full_tag.as_str());
             push_array_elem(rt, arr_ref, s);
         }
     }
-    rt.shadow.pop_to(saved);
     Ok(arr_val)
 }
 
@@ -2210,27 +2209,22 @@ fn parts_to_string(parts: &[(&'static str, String)]) -> String {
 }
 
 fn parts_to_js_array(rt: &mut Runtime, parts: &[(&'static str, String)]) -> JsResult<JsValue> {
-    let (saved, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
+    let (arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
     let sym_type = rt.interner.intern("type");
     let sym_value = rt.interner.intern("value");
-    let res = (|| -> JsResult<()> {
-        for (ty, val) in parts {
-            let item_saved = rt.shadow.sp();
-            let obj = rt.alloc_ordinary_object();
-            rt.root_push(obj)?;
-            let obj_ref = obj.as_object_ref().unwrap();
-            let tv = rt.alloc_string(*ty);
-            rt.root_push(tv)?;
-            let vv = rt.alloc_string(val.as_str());
-            rt.define_own_data_property(obj_ref, sym_type, tv, PropertyAttrs::DATA_DEFAULT);
-            rt.define_own_data_property(obj_ref, sym_value, vv, PropertyAttrs::DATA_DEFAULT);
-            push_array_elem(rt, arr_ref, obj);
-            rt.shadow.pop_to(item_saved);
-        }
-        Ok(())
-    })();
-    rt.shadow.pop_to(saved);
-    res?;
+    for (ty, val) in parts {
+        let item_saved = rt.shadow.sp();
+        let obj = rt.alloc_ordinary_object();
+        rt.root_push(obj)?;
+        let obj_ref = obj.as_object_ref().unwrap();
+        let tv = rt.alloc_string(*ty);
+        rt.root_push(tv)?;
+        let vv = rt.alloc_string(val.as_str());
+        rt.define_own_data_property(obj_ref, sym_type, tv, PropertyAttrs::DATA_DEFAULT);
+        rt.define_own_data_property(obj_ref, sym_value, vv, PropertyAttrs::DATA_DEFAULT);
+        push_array_elem(rt, arr_ref, obj);
+        rt.shadow.pop_to(item_saved);
+    }
     Ok(arr_val)
 }
 
@@ -3036,12 +3030,11 @@ fn call_intl_locale(
     match func {
         IntlFn::GetCanonicalLocales => {
             let list = canonicalize_locale_list(rt, arg(0))?;
-            let (saved, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
+            let (arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
             for loc in list {
                 let s = rt.alloc_string(loc.full_tag.as_str());
                 push_array_elem(rt, arr_ref, s);
             }
-            rt.shadow.pop_to(saved);
             Ok(arr_val)
         }
         IntlFn::SupportedValuesOf => {
@@ -3070,12 +3063,11 @@ fn call_intl_locale(
                     return Err(JsThrow);
                 }
             };
-            let (saved, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
+            let (arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
             for v in values {
                 let s = rt.alloc_string(*v);
                 push_array_elem(rt, arr_ref, s);
             }
-            rt.shadow.pop_to(saved);
             Ok(arr_val)
         }
 
@@ -3342,7 +3334,6 @@ fn call_intl_collator_and_number(
                 _ => unreachable!(),
             };
             let obj = rt.alloc_ordinary_object();
-            let saved = rt.shadow.sp();
             rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
@@ -3352,7 +3343,6 @@ fn call_intl_collator_and_number(
             set_str_prop(rt, r, "collation", &cfg.collation);
             set_bool_prop(rt, r, "numeric", cfg.numeric);
             set_str_prop(rt, r, "caseFirst", &cfg.case_first);
-            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3427,7 +3417,6 @@ fn call_intl_collator_and_number(
             let nf_ref = require_number_format_ref(rt, this_arg)?;
             let cfg = clone_number_format(rt, nf_ref);
             let obj = rt.alloc_ordinary_object();
-            let saved = rt.shadow.sp();
             rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
@@ -3464,7 +3453,6 @@ fn call_intl_collator_and_number(
                 set_str_prop(rt, r, "compactDisplay", &cfg.compact_display);
             }
             set_str_prop(rt, r, "signDisplay", &cfg.sign_display);
-            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3579,7 +3567,6 @@ fn call_intl_datetime(
             let dtf_ref = require_dtf_ref(rt, this_arg)?;
             let cfg = clone_dtf(rt, dtf_ref);
             let obj = rt.alloc_ordinary_object();
-            let saved = rt.shadow.sp();
             rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
@@ -3618,7 +3605,6 @@ fn call_intl_datetime(
                     set_num_prop(rt, r, "fractionalSecondDigits", f64::from(fsd));
                 }
             }
-            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3717,40 +3703,37 @@ fn call_intl_plural_list_relative(
         IntlFn::PluralRulesResolvedOptions => {
             let cfg = require_plural_rules(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
-            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
-                rt.root_push(obj)?;
-                let r = obj.as_object_ref().unwrap();
-                set_str_prop(rt, r, "locale", &cfg.locale);
-                set_str_prop(rt, r, "type", &cfg.plural_type);
-                set_num_prop(rt, r, "minimumIntegerDigits", cfg.min_int_digits as f64);
-                if let Some(v) = cfg.min_frac_digits {
-                    set_num_prop(rt, r, "minimumFractionDigits", v as f64);
-                }
-                if let Some(v) = cfg.max_frac_digits {
-                    set_num_prop(rt, r, "maximumFractionDigits", v as f64);
-                }
-                if let Some(v) = cfg.min_sig_digits {
-                    set_num_prop(rt, r, "minimumSignificantDigits", v as f64);
-                }
-                if let Some(v) = cfg.max_sig_digits {
-                    set_num_prop(rt, r, "maximumSignificantDigits", v as f64);
-                }
-                set_str_prop(rt, r, "notation", "standard");
-                let (saved, cats_val, cats_ref) = alloc_rooted_empty_array(rt)?;
-                let cats: &[&str] = if cfg.plural_type == "ordinal" {
-                    &["one", "two", "few", "other"]
-                } else {
-                    &["one", "other"]
-                };
-                for c in cats {
-                    let s = rt.alloc_string(*c);
-                    push_array_elem(rt, cats_ref, s);
-                }
-                let sym_pc = rt.interner.intern("pluralCategories");
-                rt.define_own_data_property(r, sym_pc, cats_val, PropertyAttrs::DATA_DEFAULT);
-                rt.shadow.pop_to(saved);
-                Ok(obj)
-            })
+            rt.root_push(obj)?;
+            let r = obj.as_object_ref().unwrap();
+            set_str_prop(rt, r, "locale", &cfg.locale);
+            set_str_prop(rt, r, "type", &cfg.plural_type);
+            set_num_prop(rt, r, "minimumIntegerDigits", cfg.min_int_digits as f64);
+            if let Some(v) = cfg.min_frac_digits {
+                set_num_prop(rt, r, "minimumFractionDigits", v as f64);
+            }
+            if let Some(v) = cfg.max_frac_digits {
+                set_num_prop(rt, r, "maximumFractionDigits", v as f64);
+            }
+            if let Some(v) = cfg.min_sig_digits {
+                set_num_prop(rt, r, "minimumSignificantDigits", v as f64);
+            }
+            if let Some(v) = cfg.max_sig_digits {
+                set_num_prop(rt, r, "maximumSignificantDigits", v as f64);
+            }
+            set_str_prop(rt, r, "notation", "standard");
+            let (cats_val, cats_ref) = alloc_rooted_empty_array(rt)?;
+            let cats: &[&str] = if cfg.plural_type == "ordinal" {
+                &["one", "two", "few", "other"]
+            } else {
+                &["one", "other"]
+            };
+            for c in cats {
+                let s = rt.alloc_string(*c);
+                push_array_elem(rt, cats_ref, s);
+            }
+            let sym_pc = rt.interner.intern("pluralCategories");
+            rt.define_own_data_property(r, sym_pc, cats_val, PropertyAttrs::DATA_DEFAULT);
+            Ok(obj)
         }
 
         // ---- Intl.ListFormat ----
@@ -3803,13 +3786,11 @@ fn call_intl_plural_list_relative(
         IntlFn::ListFormatResolvedOptions => {
             let cfg = require_list_format(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
-            let saved = rt.shadow.sp();
             rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "type", &cfg.list_type);
             set_str_prop(rt, r, "style", &cfg.style);
-            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3887,38 +3868,31 @@ fn call_intl_plural_list_relative(
                 return Err(JsThrow);
             };
             let parts = format_relative_time_parts(&cfg, val, unit);
-            let (saved, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
-            let res = (|| -> JsResult<()> {
-                for (ty, v, u_opt) in parts {
-                    let item_saved = rt.shadow.sp();
-                    let obj = rt.alloc_ordinary_object();
-                    rt.root_push(obj)?;
-                    let r = obj.as_object_ref().unwrap();
-                    set_str_prop(rt, r, "type", &ty);
-                    set_str_prop(rt, r, "value", &v);
-                    if let Some(u) = u_opt {
-                        set_str_prop(rt, r, "unit", &u);
-                    }
-                    push_array_elem(rt, arr_ref, obj);
-                    rt.shadow.pop_to(item_saved);
+            let (arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
+            for (ty, v, u_opt) in parts {
+                let item_saved = rt.shadow.sp();
+                let obj = rt.alloc_ordinary_object();
+                rt.root_push(obj)?;
+                let r = obj.as_object_ref().unwrap();
+                set_str_prop(rt, r, "type", &ty);
+                set_str_prop(rt, r, "value", &v);
+                if let Some(u) = u_opt {
+                    set_str_prop(rt, r, "unit", &u);
                 }
-                Ok(())
-            })();
-            rt.shadow.pop_to(saved);
-            res?;
+                push_array_elem(rt, arr_ref, obj);
+                rt.shadow.pop_to(item_saved);
+            }
             Ok(arr_val)
         }
         IntlFn::RelativeTimeFormatResolvedOptions => {
             let cfg = require_rtf(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
-            let saved = rt.shadow.sp();
             rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "style", &cfg.style);
             set_str_prop(rt, r, "numeric", &cfg.numeric);
             set_str_prop(rt, r, "numberingSystem", &cfg.numbering_system);
-            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3975,12 +3949,10 @@ fn call_intl_segmenter_and_proto(
         IntlFn::SegmenterResolvedOptions => {
             let cfg = require_segmenter(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
-            let saved = rt.shadow.sp();
             rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "granularity", cfg.granularity.as_str());
-            rt.shadow.pop_to(saved);
             Ok(obj)
         }
         IntlFn::SegmentsContaining => {
@@ -4039,11 +4011,8 @@ fn call_intl_segmenter_and_proto(
             match next_entry {
                 Some((gran, seg, idx, inp, wl)) => {
                     let val = make_segment_data_obj(rt, gran, &seg, idx, &inp, wl)?;
-                    let saved = rt.shadow.sp();
                     rt.root_push(val)?;
-                    let iter_res = rt.alloc_iter_result(val, false);
-                    rt.shadow.pop_to(saved);
-                    iter_res
+                    rt.alloc_iter_result(val, false)
                 }
                 None => rt.alloc_iter_result(JsValue::UNDEFINED, true),
             }

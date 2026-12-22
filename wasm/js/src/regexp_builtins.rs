@@ -200,35 +200,23 @@ pub fn regexp_ctor(
         (p, f)
     } else if pattern_is_regexp {
         let p_val = rt.get_property_sym(pattern, SYM_SOURCE)?;
-        let saved = rt.shadow.sp();
         rt.root_push(p_val)?;
         let f_val = if flags.is_undefined() {
-            let r = rt.get_property_sym(pattern, SYM_FLAGS);
-            if r.is_err() {
-                rt.shadow.pop_to(saved);
-                return Err(JsThrow);
-            }
-            r?
+            rt.get_property_sym(pattern, SYM_FLAGS)?
         } else {
             flags
         };
-        let p_res = if p_val.is_undefined() {
-            Ok(String::new())
+        let p = if p_val.is_undefined() {
+            String::new()
         } else {
-            rt.to_string_rust(p_val)
+            rt.to_string_rust(p_val)?
         };
-        let f_res = match p_res {
-            Ok(p) => {
-                if f_val.is_undefined() {
-                    Ok((p, String::new()))
-                } else {
-                    rt.to_string_rust(f_val).map(|f| (p, f))
-                }
-            }
-            Err(e) => Err(e),
+        let f = if f_val.is_undefined() {
+            String::new()
+        } else {
+            rt.to_string_rust(f_val)?
         };
-        rt.shadow.pop_to(saved);
-        f_res?
+        (p, f)
     } else {
         let p = if pattern.is_undefined() {
             String::new()
@@ -402,7 +390,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
             )?;
         }
 
-        let (_, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
+        let (arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
         rt.define_own_data_property(
             arr_ref,
             SYM_INDEX,
@@ -453,7 +441,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
 
         // `indices` array (`MakeIndicesArray` for ES2022 `d` flag)
         if has_indices {
-            let (_, ind_val, ind_ref) = alloc_rooted_empty_array(rt)?;
+            let (ind_val, ind_ref) = alloc_rooted_empty_array(rt)?;
             for &(gs, ge) in &groups {
                 let pair_val = if gs < 0 || ge < 0 {
                     JsValue::UNDEFINED
@@ -549,11 +537,9 @@ pub fn regexp_proto_test(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) -> 
         let s = rt.to_js_string(arg0)?;
         rt.alloc_string(s)
     };
-    let saved = rt.shadow.sp();
     rt.root_push(s_val)?;
-    let res = regexp_exec(rt, this_arg, s_val);
-    rt.shadow.pop_to(saved);
-    Ok(JsValue::from_bool(!res?.is_null()))
+    let res = regexp_exec(rt, this_arg, s_val)?;
+    Ok(JsValue::from_bool(!res.is_null()))
 }
 
 /// `RegExp.prototype[Symbol.match](string)` (ECMA-262 22.2.5.6).
@@ -575,7 +561,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
         let full_unicode = flags_str.contains('u') || flags_str.contains('v');
         rt.set_property_sym(this_arg, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
 
-        let (_, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+        let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
         let mut count = 0usize;
         loop {
             let result = regexp_exec(rt, this_arg, s_val)?;
@@ -800,7 +786,7 @@ pub fn regexp_proto_replace(
 
         // Root collected matches in a single GC-traced array (1 shadow slot) so
         // strings with >16,384 matches never exhaust SHADOW_STACK_CAPACITY.
-        let (_, _results_val, results_ref) = alloc_rooted_empty_array(rt)?;
+        let (_results_val, results_ref) = alloc_rooted_empty_array(rt)?;
         let mut results_count = 0usize;
         loop {
             let result = regexp_exec(rt, this_arg, s_val)?;
@@ -959,7 +945,7 @@ pub fn regexp_proto_split(
         let splitter = rt.construct_value(species, &[this_arg, new_flags_val])?;
         rt.root_push(splitter)?;
 
-        let (_, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+        let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
         let lim = if arg1.is_undefined() {
             u32::MAX
         } else {
@@ -1422,15 +1408,13 @@ pub fn string_proto_split(
         to_uint32(rt.to_number(arg1)?)
     };
     let r = rt.to_js_string(arg0)?;
-    let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+    let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
     if lim == 0 {
-        rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
     if arg0.is_undefined() {
         let sv = rt.alloc_string(s);
         push_array_elem(rt, out_ref, sv);
-        rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
     let s_len = s.utf16_len();
@@ -1440,7 +1424,6 @@ pub fn string_proto_split(
             let sv = rt.alloc_string(s);
             push_array_elem(rt, out_ref, sv);
         }
-        rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
     if r_len == 0 {
@@ -1449,7 +1432,6 @@ pub fn string_proto_split(
             let sv = rt.alloc_string(s.slice_u16(i, i + 1));
             push_array_elem(rt, out_ref, sv);
         }
-        rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
     let mut len_a = 0u32;
@@ -1460,7 +1442,6 @@ pub fn string_proto_split(
         push_array_elem(rt, out_ref, sv);
         len_a += 1;
         if len_a == lim {
-            rt.shadow.pop_to(saved_sp);
             return Ok(out_val);
         }
         p = pos + r_len;
@@ -1468,7 +1449,6 @@ pub fn string_proto_split(
     }
     let tail = rt.alloc_string(s.slice_u16(p, s_len));
     push_array_elem(rt, out_ref, tail);
-    rt.shadow.pop_to(saved_sp);
     Ok(out_val)
 }
 

@@ -931,7 +931,6 @@ fn b_boot_config(
     };
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
     rt.root_push(obj)?;
     let mode_s = rt.alloc_string(boot.mode);
     set_prop(rt, r, "mode", mode_s);
@@ -984,7 +983,6 @@ fn b_boot_config(
     let preloads = rt.alloc_array(preload_vals);
     set_prop(rt, r, "preloads", preloads);
 
-    rt.shadow.pop_to(saved);
     Ok(obj)
 }
 
@@ -992,19 +990,13 @@ fn b_argv(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsRes
     let argv = crate::node::node_state_mut(rt)
         .map(|n| n.argv().to_vec())
         .unwrap_or_default();
-    let saved = rt.shadow.sp();
     let mut vals = Vec::with_capacity(argv.len());
     for a in argv {
         let s = rt.alloc_string(a);
-        if rt.root_push(s).is_err() {
-            rt.shadow.pop_to(saved);
-            return Err(JsThrow);
-        }
+        rt.root_push(s)?;
         vals.push(s);
     }
-    let arr = rt.alloc_array(vals);
-    rt.shadow.pop_to(saved);
-    Ok(arr)
+    Ok(rt.alloc_array(vals))
 }
 
 fn b_cwd(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {

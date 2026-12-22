@@ -2100,13 +2100,6 @@ fn call_native_inner(
     }
 }
 
-#[inline]
-pub(super) fn root_value(rt: &mut Runtime, val: JsValue) -> JsResult<usize> {
-    let saved_sp = rt.shadow.sp();
-    rt.root_push(val)?;
-    Ok(saved_sp)
-}
-
 /// ECMA-262 `ToObject(argument)` for generic `Array.prototype` methods.
 pub(super) fn to_object_for_array_method(rt: &mut Runtime, val: JsValue) -> JsResult<JsValue> {
     if val.is_nullish() {

@@ -228,7 +228,6 @@ pub(super) fn b_net_addr(
     };
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
     if rt.try_root_push(obj).is_none() {
         return Ok(JsValue::NULL);
     }
@@ -237,7 +236,6 @@ pub(super) fn b_net_addr(
     let s_fam = rt.alloc_string(fam.to_owned());
     set_prop(rt, r, "family", s_fam);
     set_prop(rt, r, "port", JsValue::from_i32(i32::from(port)));
-    rt.shadow.pop_to(saved);
     Ok(obj)
 }
 

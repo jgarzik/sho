@@ -21,7 +21,6 @@ pub(super) fn call_collections_native(
                 rt.throw_type_error("Constructor Map requires 'new'");
                 return Err(JsThrow);
             }
-            let saved_sp = rt.shadow.sp();
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
             obj.kind = ObjectKind::Map(Box::default());
             let r = rt.heap.alloc_object(obj);
@@ -32,7 +31,6 @@ pub(super) fn call_collections_native(
                 let set_sym = crate::intern::SYM_SET;
                 let adder = rt.get_property_sym(map_val, set_sym)?;
                 if !rt.is_callable(adder) {
-                    rt.shadow.pop_to(saved_sp);
                     rt.throw_type_error("Map.prototype.set is not callable");
                     return Err(JsThrow);
                 }
@@ -48,53 +46,28 @@ pub(super) fn call_collections_native(
                     if count >= MAX_ITER_ELEMS {
                         rt.throw_range_error("Map maximum size exceeded");
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
                     count += 1;
                     if !pair.is_object() {
                         rt.throw_type_error("Iterator value is not an entry object");
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
-                    let pair_sp = rt.shadow.sp();
-                    if rt.root_push(pair).is_err() {
-                        let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                    let k = match rt.get_property_val(pair, JsValue::from_number(0.0)) {
-                        Ok(x) => x,
-                        Err(JsThrow) => {
-                            let _ = rt.iterator_close(iter, true);
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    if rt.root_push(k).is_err() {
-                        let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved_sp);
-                        return Err(JsThrow);
-                    }
-                    let v = match rt.get_property_val(pair, JsValue::from_number(1.0)) {
-                        Ok(x) => x,
-                        Err(JsThrow) => {
-                            let _ = rt.iterator_close(iter, true);
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    let res = rt.call_value(adder, map_val, &[k, v]);
-                    rt.shadow.pop_to(pair_sp);
+                    let res = rt.with_shadow_scope(|rt| -> JsResult<()> {
+                        rt.root_push(pair)?;
+                        let k = rt.get_property_val(pair, JsValue::from_number(0.0))?;
+                        rt.root_push(k)?;
+                        let v = rt.get_property_val(pair, JsValue::from_number(1.0))?;
+                        rt.call_value(adder, map_val, &[k, v])?;
+                        Ok(())
+                    });
                     if res.is_err() {
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
                 }
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(map_val)
         }
         NativeFn::MapProtoGet => {
@@ -214,7 +187,6 @@ pub(super) fn call_collections_native(
                 rt.throw_type_error("Constructor Set requires 'new'");
                 return Err(JsThrow);
             }
-            let saved_sp = rt.shadow.sp();
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
             obj.kind = ObjectKind::Set(Box::default());
             let r = rt.heap.alloc_object(obj);
@@ -225,7 +197,6 @@ pub(super) fn call_collections_native(
                 let add_sym = rt.interner.intern("add");
                 let adder = rt.get_property_sym(set_val, add_sym)?;
                 if !rt.is_callable(adder) {
-                    rt.shadow.pop_to(saved_sp);
                     rt.throw_type_error("Set.prototype.add is not callable");
                     return Err(JsThrow);
                 }
@@ -241,18 +212,15 @@ pub(super) fn call_collections_native(
                     if count >= MAX_ITER_ELEMS {
                         rt.throw_range_error("Set maximum size exceeded");
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
                     count += 1;
                     if rt.call_value(adder, set_val, &[item]).is_err() {
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
                 }
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(set_val)
         }
         NativeFn::SetProtoAdd => {
@@ -386,37 +354,20 @@ pub(super) fn call_collections_native(
             let wm_val = JsValue::from_object(obj_ref);
             let iterable = arg(0);
             if !iterable.is_nullish() {
-                let saved = rt.shadow.sp();
                 rt.root_push_all(&[wm_val, iterable])?;
                 let adder_sym = rt.interner.intern("set");
-                let adder = match rt.get_property_sym(wm_val, adder_sym) {
-                    Ok(v) if rt.is_callable(v) => v,
-                    Ok(_) => {
-                        rt.shadow.pop_to(saved);
-                        rt.throw_type_error("WeakMap.prototype.set is not callable");
-                        return Err(JsThrow);
-                    }
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved);
-                        return Err(JsThrow);
-                    }
-                };
+                let adder = rt.get_property_sym(wm_val, adder_sym)?;
+                if !rt.is_callable(adder) {
+                    rt.throw_type_error("WeakMap.prototype.set is not callable");
+                    return Err(JsThrow);
+                }
                 rt.root_push(adder)?;
                 let (iter, next_fn) = rt.get_iterator(iterable)?;
                 rt.root_push_all(&[iter, next_fn])?;
-                loop {
-                    let item = match rt.iterator_step(iter, next_fn) {
-                        Ok(Some(v)) => v,
-                        Ok(None) => break,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved);
-                            return Err(JsThrow);
-                        }
-                    };
+                while let Some(item) = rt.iterator_step(iter, next_fn)? {
                     if !item.is_object() {
                         rt.throw_type_error("Iterator value is not an entry object");
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved);
                         return Err(JsThrow);
                     }
                     let res = rt.with_shadow_scope(|rt| -> JsResult<()> {
@@ -430,11 +381,9 @@ pub(super) fn call_collections_native(
                     });
                     if res.is_err() {
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved);
                         return Err(JsThrow);
                     }
                 }
-                rt.shadow.pop_to(saved);
             }
             Ok(wm_val)
         }
@@ -518,40 +467,22 @@ pub(super) fn call_collections_native(
             let ws_val = JsValue::from_object(obj_ref);
             let iterable = arg(0);
             if !iterable.is_nullish() {
-                let saved = rt.shadow.sp();
                 rt.root_push_all(&[ws_val, iterable])?;
                 let adder_sym = rt.interner.intern("add");
-                let adder = match rt.get_property_sym(ws_val, adder_sym) {
-                    Ok(v) if rt.is_callable(v) => v,
-                    Ok(_) => {
-                        rt.shadow.pop_to(saved);
-                        rt.throw_type_error("WeakSet.prototype.add is not callable");
-                        return Err(JsThrow);
-                    }
-                    Err(JsThrow) => {
-                        rt.shadow.pop_to(saved);
-                        return Err(JsThrow);
-                    }
-                };
+                let adder = rt.get_property_sym(ws_val, adder_sym)?;
+                if !rt.is_callable(adder) {
+                    rt.throw_type_error("WeakSet.prototype.add is not callable");
+                    return Err(JsThrow);
+                }
                 rt.root_push(adder)?;
                 let (iter, next_fn) = rt.get_iterator(iterable)?;
                 rt.root_push_all(&[iter, next_fn])?;
-                loop {
-                    let item = match rt.iterator_step(iter, next_fn) {
-                        Ok(Some(v)) => v,
-                        Ok(None) => break,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved);
-                            return Err(JsThrow);
-                        }
-                    };
+                while let Some(item) = rt.iterator_step(iter, next_fn)? {
                     if rt.call_value(adder, ws_val, &[item]).is_err() {
                         let _ = rt.iterator_close(iter, true);
-                        rt.shadow.pop_to(saved);
                         return Err(JsThrow);
                     }
                 }
-                rt.shadow.pop_to(saved);
             }
             Ok(ws_val)
         }
@@ -1152,12 +1083,9 @@ fn map_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
         IterKind::MapKeys => rt.alloc_iter_result(k, false),
         IterKind::MapValues => rt.alloc_iter_result(v, false),
         IterKind::MapEntries => {
-            let saved_sp = rt.shadow.sp();
             rt.root_push_all(&[k, v])?;
             let pair = rt.alloc_array(vec![k, v]);
-            let res = rt.alloc_iter_result(pair, false);
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.alloc_iter_result(pair, false)
         }
         _ => unreachable!(),
     }
@@ -1209,12 +1137,9 @@ fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
     match kind {
         IterKind::SetValues => rt.alloc_iter_result(v, false),
         IterKind::SetEntries => {
-            let saved_sp = rt.shadow.sp();
             rt.root_push(v)?;
             let pair = rt.alloc_array(vec![v, v]);
-            let res = rt.alloc_iter_result(pair, false);
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.alloc_iter_result(pair, false)
         }
         _ => unreachable!(),
     }

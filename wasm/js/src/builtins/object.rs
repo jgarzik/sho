@@ -8,7 +8,7 @@ use crate::runtime::Runtime;
 use crate::value::{JsResult, JsThrow, JsValue};
 
 use super::array::{alloc_rooted_empty_array, push_array_elem};
-use super::{root_value, to_object_for_array_method};
+use super::to_object_for_array_method;
 
 pub(super) fn call_object_native(
     rt: &mut Runtime,
@@ -129,14 +129,13 @@ pub(super) fn call_object_native(
                 return Err(JsThrow);
             };
             let keys = crate::proxy::mop_own_property_keys(rt, obj_ref)?;
-            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for sym in keys {
                 if let Some(s) = rt.interner.try_get_js_string(sym) {
                     let sv = rt.alloc_string(s);
                     push_array_elem(rt, out_ref, sv);
                 }
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(out_val)
         }
         NativeFn::ObjectGetOwnPropertySymbols => {
@@ -215,12 +214,11 @@ pub(super) fn call_object_native(
             } else {
                 Vec::new()
             };
-            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sv = rt.alloc_string(k);
                 push_array_elem(rt, out_ref, sv);
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(out_val)
         }
         NativeFn::ObjectValues => {
@@ -229,13 +227,12 @@ pub(super) fn call_object_native(
                 return Ok(rt.alloc_array(Vec::new()));
             };
             let keys = rt.own_enumerable_keys(obj_ref)?;
-            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sym = rt.interner.intern_js_string(&k);
                 let val = rt.get_property_sym(v, sym)?;
                 push_array_elem(rt, out_ref, val);
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(out_val)
         }
         NativeFn::ObjectEntries => {
@@ -244,7 +241,7 @@ pub(super) fn call_object_native(
                 return Ok(rt.alloc_array(Vec::new()));
             };
             let keys = rt.own_enumerable_keys(obj_ref)?;
-            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sym = rt.interner.intern_js_string(&k);
                 let prop_val = rt.get_property_sym(v, sym)?;
@@ -255,47 +252,28 @@ pub(super) fn call_object_native(
                 rt.shadow.pop_to(p_sp);
                 push_array_elem(rt, out_ref, pair);
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(out_val)
         }
         NativeFn::ObjectAssign => {
             let target = to_object_for_array_method(rt, arg(0))?;
-            let saved = root_value(rt, target)?;
-            let res = (|| -> JsResult<JsValue> {
-                for &raw_src in args.iter().skip(1) {
-                    if raw_src.is_nullish() {
-                        continue;
-                    }
-                    let src = to_object_for_array_method(rt, raw_src)?;
-                    let src_ref = src.as_object_ref().unwrap();
-                    let s_sp = root_value(rt, src)?;
-                    let keys_res = rt.own_enumerable_property_keys(src_ref);
-                    let keys = match keys_res {
-                        Ok(k) => k,
-                        Err(e) => {
-                            rt.shadow.pop_to(s_sp);
-                            return Err(e);
-                        }
-                    };
-                    for sym in keys {
-                        let val = match rt.get_property_sym(src, sym) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                rt.shadow.pop_to(s_sp);
-                                return Err(e);
-                            }
-                        };
-                        if let Err(e) = rt.set_property_sym(target, sym, val, true) {
-                            rt.shadow.pop_to(s_sp);
-                            return Err(e);
-                        }
-                    }
-                    rt.shadow.pop_to(s_sp);
+            rt.root_push(target)?;
+            for &raw_src in args.iter().skip(1) {
+                if raw_src.is_nullish() {
+                    continue;
                 }
-                Ok(target)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+                let src = to_object_for_array_method(rt, raw_src)?;
+                let src_ref = src.as_object_ref().unwrap();
+                rt.with_shadow_scope(|rt| -> JsResult<()> {
+                    rt.root_push(src)?;
+                    let keys = rt.own_enumerable_property_keys(src_ref)?;
+                    for sym in keys {
+                        let val = rt.get_property_sym(src, sym)?;
+                        rt.set_property_sym(target, sym, val, true)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(target)
         }
         NativeFn::ObjectFreeze => {
             let v = arg(0);
@@ -503,7 +481,6 @@ pub(super) fn call_object_native(
             if this_arg.is_null() {
                 return Ok(rt.alloc_string("[object Null]".to_owned()));
             }
-            let saved_sp = rt.shadow.sp();
             rt.root_push(this_arg)?;
             let custom_tag = rt.get_property_sym(this_arg, SYM_WK_TO_STRING_TAG)?;
             let tag = if let Some(s_ref) = custom_tag.as_string_ref() {
@@ -546,7 +523,6 @@ pub(super) fn call_object_native(
             } else {
                 "Object".to_owned()
             };
-            rt.shadow.pop_to(saved_sp);
             Ok(rt.alloc_string(format!("[object {tag}]")))
         }
         NativeFn::ObjectProtoValueOf => Ok(this_arg),
@@ -630,85 +606,71 @@ pub(super) fn call_object_native(
         }
         NativeFn::ObjectProtoToLocaleString => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let sym_to_str = rt.interner.intern("toString");
-                let fn_val = rt.get_property_sym(obj, sym_to_str)?;
-                rt.call_value(fn_val, obj, &[])
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            rt.root_push(obj)?;
+            let sym_to_str = rt.interner.intern("toString");
+            let fn_val = rt.get_property_sym(obj, sym_to_str)?;
+            rt.call_value(fn_val, obj, &[])
         }
         NativeFn::ObjectProtoDefineGetter | NativeFn::ObjectProtoDefineSetter => {
             let is_getter = func == NativeFn::ObjectProtoDefineGetter;
             let obj = to_object_for_array_method(rt, this_arg)?;
             let obj_ref = obj.as_object_ref().unwrap();
-            let saved = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let cb = arg(1);
-                if !rt.is_callable(cb) {
-                    rt.throw_type_error("Accessor must be a function");
-                    return Err(JsThrow);
-                }
-                let sym = rt.to_property_key(arg(0))?;
-                let desc = rt.alloc_ordinary_object();
-                let desc_ref = desc.as_object_ref().unwrap();
-                rt.root_push(desc)?;
-                let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
-                let sym_enum = rt.interner.intern("enumerable");
-                let sym_conf = rt.interner.intern("configurable");
-                rt.define_own_data_property(desc_ref, sym_acc, cb, PropertyAttrs::DATA_DEFAULT);
-                rt.define_own_data_property(
-                    desc_ref,
-                    sym_enum,
-                    JsValue::TRUE,
-                    PropertyAttrs::DATA_DEFAULT,
-                );
-                rt.define_own_data_property(
-                    desc_ref,
-                    sym_conf,
-                    JsValue::TRUE,
-                    PropertyAttrs::DATA_DEFAULT,
-                );
-                if !crate::proxy::mop_define_own_property(rt, obj_ref, sym, desc)? {
-                    rt.throw_type_error("Cannot define property");
-                    return Err(JsThrow);
-                }
-                Ok(JsValue::UNDEFINED)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            rt.root_push(obj)?;
+            let cb = arg(1);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("Accessor must be a function");
+                return Err(JsThrow);
+            }
+            let sym = rt.to_property_key(arg(0))?;
+            let desc = rt.alloc_ordinary_object();
+            let desc_ref = desc.as_object_ref().unwrap();
+            rt.root_push(desc)?;
+            let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
+            let sym_enum = rt.interner.intern("enumerable");
+            let sym_conf = rt.interner.intern("configurable");
+            rt.define_own_data_property(desc_ref, sym_acc, cb, PropertyAttrs::DATA_DEFAULT);
+            rt.define_own_data_property(
+                desc_ref,
+                sym_enum,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            rt.define_own_data_property(
+                desc_ref,
+                sym_conf,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            if !crate::proxy::mop_define_own_property(rt, obj_ref, sym, desc)? {
+                rt.throw_type_error("Cannot define property");
+                return Err(JsThrow);
+            }
+            Ok(JsValue::UNDEFINED)
         }
         NativeFn::ObjectProtoLookupGetter | NativeFn::ObjectProtoLookupSetter => {
             let is_getter = func == NativeFn::ObjectProtoLookupGetter;
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let saved = root_value(rt, obj)?;
-            let res = (|| -> JsResult<JsValue> {
-                let sym = rt.to_property_key(arg(0))?;
-                let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
-                let cur_slot = rt.shadow.sp();
-                rt.root_push(obj)?;
-                let mut cur = obj.as_object_ref();
-                let mut hops = 0usize;
-                while let Some(r) = cur {
-                    if hops > 512 {
-                        break;
-                    }
-                    hops += 1;
-                    rt.shadow.set(cur_slot, JsValue::from_object(r));
-                    let desc = crate::proxy::mop_get_own_property_descriptor(rt, r, sym)?;
-                    if !desc.is_undefined() {
-                        let d_sp = root_value(rt, desc)?;
-                        let got = rt.get_property_sym(desc, sym_acc);
-                        rt.shadow.pop_to(d_sp);
-                        return got;
-                    }
-                    cur = crate::proxy::mop_get_prototype_of(rt, r)?;
+            rt.root_push(obj)?;
+            let sym = rt.to_property_key(arg(0))?;
+            let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
+            let cur_slot = rt.shadow.sp();
+            rt.root_push(obj)?;
+            let mut cur = obj.as_object_ref();
+            let mut hops = 0usize;
+            while let Some(r) = cur {
+                if hops > 512 {
+                    break;
                 }
-                Ok(JsValue::UNDEFINED)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+                hops += 1;
+                rt.shadow.set(cur_slot, JsValue::from_object(r));
+                let desc = crate::proxy::mop_get_own_property_descriptor(rt, r, sym)?;
+                if !desc.is_undefined() {
+                    rt.root_push(desc)?;
+                    return rt.get_property_sym(desc, sym_acc);
+                }
+                cur = crate::proxy::mop_get_prototype_of(rt, r)?;
+            }
+            Ok(JsValue::UNDEFINED)
         }
 
         _ => unreachable!("unexpected NativeFn in object"),

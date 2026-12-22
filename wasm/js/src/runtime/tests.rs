@@ -859,3 +859,62 @@ fn gc_stress_exercises_core_builtins_and_collections() {
         rt.heap.collections - collections_before
     );
 }
+
+#[test]
+fn native_and_host_ext_calls_unwind_shadow_stack_on_ok_and_throw() {
+    let mut rt = Runtime::new();
+    let base_sp = rt.shadow.sp();
+
+    // 1. Built-in native calls that push roots without local `pop_to` restore `shadow.sp()` on Ok.
+    let sym_obj = rt.interner.intern("Object");
+    let sym_keys = rt.interner.intern("keys");
+    let obj_ctor = rt.get_global_binding(sym_obj).unwrap();
+    let keys_fn = rt.get_property_sym(obj_ctor, sym_keys).unwrap();
+    let sample = rt.alloc_ordinary_object();
+    let _ = rt.call_value(keys_fn, obj_ctor, &[sample]).unwrap();
+    assert_eq!(rt.shadow.sp(), base_sp);
+
+    // 2. Built-in native calls that push roots restore `shadow.sp()` on throw.
+    let sym_map = rt.interner.intern("Map");
+    let map_ctor = rt.get_global_binding(sym_map).unwrap();
+    let bad_entries = rt.alloc_array(vec![JsValue::from_i32(42)]);
+    assert!(rt.construct_value(map_ctor, &[bad_entries]).is_err());
+    rt.pending_exception = JsValue::UNDEFINED;
+    assert_eq!(rt.shadow.sp(), base_sp);
+
+    // 3. HostExt callbacks pushing shadow roots restore `shadow.sp()` on Ok and Err
+    //    across both `call_value` and `construct_value`.
+    let push_ok_id = rt.register_host_fn(|rt, _this, _args, _is_ctor| {
+        let s1 = rt.alloc_string("rooted-a");
+        rt.root_push(s1)?;
+        let s2 = rt.alloc_string("rooted-b");
+        rt.root_push(s2)?;
+        Ok(rt.alloc_ordinary_object())
+    });
+    let push_err_id = rt.register_host_fn(|rt, _this, _args, _is_ctor| {
+        let s1 = rt.alloc_string("rooted-err");
+        rt.root_push(s1)?;
+        rt.throw_type_error("boom");
+        Err(JsThrow)
+    });
+    let ok_fn = JsValue::from_object(rt.alloc_host_fn("okHost", push_ok_id, 0, true));
+    rt.root_push(ok_fn).unwrap();
+    let err_fn = JsValue::from_object(rt.alloc_host_fn("errHost", push_err_id, 0, true));
+    rt.root_push(err_fn).unwrap();
+    let rooted_sp = rt.shadow.sp();
+
+    assert!(rt.call_value(ok_fn, JsValue::UNDEFINED, &[]).is_ok());
+    assert_eq!(rt.shadow.sp(), rooted_sp);
+    assert!(rt.construct_value(ok_fn, &[]).is_ok());
+    assert_eq!(rt.shadow.sp(), rooted_sp);
+
+    assert!(rt.call_value(err_fn, JsValue::UNDEFINED, &[]).is_err());
+    rt.pending_exception = JsValue::UNDEFINED;
+    assert_eq!(rt.shadow.sp(), rooted_sp);
+    assert!(rt.construct_value(err_fn, &[]).is_err());
+    rt.pending_exception = JsValue::UNDEFINED;
+    assert_eq!(rt.shadow.sp(), rooted_sp);
+
+    rt.shadow.pop_to(base_sp);
+    assert_eq!(rt.shadow.sp(), base_sp);
+}
