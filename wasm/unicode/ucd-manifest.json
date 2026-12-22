@@ -17,7 +17,7 @@
     "emoji/emoji-zwj-sequences.txt": "5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad"
   },
   "output": "wasm/unicode/src/tables.rs",
-  "output_sha256": "8599581f59099fcd263be50a4bc3721f36decb4b46b366bd35321ff2a1218626",
+  "output_sha256": "7ce56d0091459b725c274c17dcee195960b770599255fd8cc4fdb67eb63ddfe8",
   "counts": {
     "RANGES": 22207,
     "PROP_DESCS": 441,

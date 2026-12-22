@@ -424,6 +424,9 @@ mod tests {
         assert!(exec_str("^[\\p{Lu}\\p{Nd}]+$", "u", "a7").is_none());
         assert!(compile_str("\\p{NotAProperty}", "u").is_err());
         assert!(compile_str("\\p{Basic_Emoji}", "u").is_err());
+        assert!(exec_str("^\\p{space}+$", "u", " \t\u{00A0}").is_some());
+        assert!(exec_str("^\\p{space}+$", "u", "a").is_none());
+        assert!(compile_str("\\p{WSpace}", "u").is_err());
 
         // Subtle `iu` vs `iv` complement semantics for `\P{Lowercase}`:
         assert!(exec_str("^\\P{Lowercase}$", "iu", "a").is_some());

@@ -317,6 +317,17 @@ mod tests {
         assert_eq!(lookup_property("letter", false), None);
         assert_eq!(lookup_property("Basic_Emoji", false), None);
 
+        // White_Space uses ECMA-262 Table 66 alias `space` (not UCD short name `WSpace`).
+        let ws = lookup_property("White_Space", false);
+        assert!(ws.is_some());
+        assert_eq!(lookup_property("space", false), ws);
+        assert_eq!(lookup_property("WSpace", false), None);
+        if let Some(PropertyId::CodePoint(id)) = ws {
+            assert!(ranges_contain(prop_ranges(id), 0x20));
+            assert!(ranges_contain(prop_ranges(id), 0x00A0));
+            assert!(!ranges_contain(prop_ranges(id), 'A' as u32));
+        }
+
         // ES2024 string properties require v-mode
         let rgi_flag = match lookup_property("RGI_Emoji_Flag_Sequence", true) {
             Some(PropertyId::Strings(sid)) => sid,

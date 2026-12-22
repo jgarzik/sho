@@ -22748,12 +22748,12 @@ pub const BIN_PROPS: &[(&str, u16)] = &[
     ("Uppercase", 48),
     ("VS", 49),
     ("Variation_Selector", 49),
-    ("WSpace", 50),
     ("White_Space", 50),
     ("XIDC", 51),
     ("XIDS", 52),
     ("XID_Continue", 51),
     ("XID_Start", 52),
+    ("space", 50),
 ];
 
 pub const GC_PROPS: &[(&str, u16)] = &[

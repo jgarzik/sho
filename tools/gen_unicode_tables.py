@@ -194,7 +194,9 @@ def generate_tables(manifest: dict, ucd_dir: Path) -> str:
                 continue
             parts = [p.strip() for p in line.split(";")]
             if len(parts) >= 2 and parts[1] in bin_aliases:
-                for alias in parts[:2]:
+                # ECMA-262 Table 66 specifies `space` (col 2) for White_Space, not `WSpace` (col 0).
+                aliases = parts[1:] if parts[1] == "White_Space" else parts[:2]
+                for alias in aliases:
                     if alias and alias not in bin_aliases[parts[1]]:
                         bin_aliases[parts[1]].append(alias)
 
