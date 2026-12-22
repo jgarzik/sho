@@ -90,12 +90,15 @@ impl Cli {
     }
 }
 
-/// Runs the one-shot `websho` CLI workflow.
+/// Runs the `websho` CLI or WebSocket + Protobuf v1 control server.
 pub fn run_cli(cli: Cli) -> Result<u8, String> {
     if let Some(addr) = &cli.listen {
-        return Err(format!(
-            "WebSocket control server on {addr} is wired in the next phase"
-        ));
+        let cfg = cli.to_browser_config("about:blank".to_owned())?;
+        let server = crate::ws_server::WsControlServer::bind(addr, cfg)?;
+        let bound = server.local_addr()?;
+        eprintln!("websho listening on ws://{bound} (protobuf websho.v1)");
+        server.serve()?;
+        return Ok(0);
     }
 
     let url = cli.url.clone().unwrap_or_else(|| "about:blank".to_owned());

@@ -7,7 +7,9 @@ pub mod cookies;
 pub mod http_client;
 pub mod json;
 pub mod page;
+pub mod protocol;
 pub mod storage;
+pub mod ws_server;
 
 #[allow(dead_code)]
 #[path = "../../shojs/src/tls_provider.rs"]
