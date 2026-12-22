@@ -500,27 +500,8 @@ pub(super) fn b_io_cancel(
     if ud == 0 {
         return Ok(JsValue::UNDEFINED);
     }
-    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-        // Fast path: if the SQE is still queued and has not been submitted to
-        // the host yet, drop it locally with zero ring syscall.
-        if let Some(pos) = node.queued_sqes.iter().position(|s| s.user_data == ud) {
-            node.queued_sqes.remove(pos);
-            if let Some(op) = node.async_ops.remove(&ud) {
-                node.recycle_read_buf(op.buf);
-            }
-            return Ok(JsValue::UNDEFINED);
-        }
-        // Already submitted to host: disarm the JS callback and unref the op
-        // WITHOUT dropping `op.buf` yet so any in-flight kernel `io_uring`
-        // completion cannot write into freed linear memory; `dispatch_async_cqe`
-        // reclaims `op` once the terminal CQE arrives.
-        if let Some(op) = node.async_ops.get_mut(&ud) {
-            op.refed = false;
-            op.multishot = false;
-            op.js_cb = JsValue::UNDEFINED;
-            op.js_aux = JsValue::UNDEFINED;
-            op.js_extra = JsValue::UNDEFINED;
-        }
+    if crate::node::node_state_mut(rt).is_some_and(|n| n.cancel_async_op(ud)) {
+        return Ok(JsValue::UNDEFINED);
     }
     queue_fire_and_forget_sqe(
         rt,
@@ -541,10 +522,8 @@ pub(super) fn b_io_set_ref(
 ) -> JsResult<JsValue> {
     let ud = arg_f64(rt, args, 0, 0.0)? as u64;
     let refed = arg_bool(rt, args, 1);
-    if let Some(node) = crate::node::node_state_mut(&mut *rt)
-        && let Some(op) = node.async_ops.get_mut(&ud)
-    {
-        op.refed = refed;
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.set_async_op_ref(ud, refed);
     }
     Ok(JsValue::UNDEFINED)
 }

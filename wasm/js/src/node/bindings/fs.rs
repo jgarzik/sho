@@ -89,9 +89,7 @@ pub(super) fn b_fs_close_sync(
     }
     // Flush any queued async SQEs (e.g. `OP_CANCEL` or `OP_NET_SHUTDOWN` on
     // this descriptor) before synchronously closing `fd` so ordering is exact.
-    if crate::node::node_state(&*rt).is_some_and(|n| !n.queued_sqes.is_empty()) {
-        flush_queued_sqes_nonblocking(rt);
-    }
+    flush_queued_sqes_nonblocking(rt);
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_IO_CLOSE,
         handle: fd,
@@ -412,8 +410,8 @@ pub(super) fn b_fs_readdir_sync(
         ));
     }
     let fd = RingFd::new(open_cqe.aux);
-    let mut buf = crate::node::node_state_mut(&mut *rt)
-        .map(|n| std::mem::take(&mut n.readdir_scratch))
+    let mut buf = crate::node::node_state_mut(rt)
+        .map(|n| n.take_readdir_scratch())
         .unwrap_or_default();
     if buf.len() < 64 * 1024 {
         buf.resize(64 * 1024, 0);
@@ -463,8 +461,8 @@ pub(super) fn b_fs_readdir_sync(
         }
         cookie = last_off;
     }
-    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-        node.readdir_scratch = buf;
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.return_readdir_scratch(buf);
     }
     drop(fd);
     if let Some(cqe) = read_err {

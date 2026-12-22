@@ -31,8 +31,8 @@ pub(super) fn b_set_node_hooks(
 ) -> JsResult<JsValue> {
     let name = arg_str(rt, args, 0)?;
     let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-        node.roots.insert(name, val);
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.set_root(name, val);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -86,7 +86,7 @@ pub(super) fn b_vm_run_in_context(
         rt.root(v)?;
     }
     let ctx_lex_vals: Vec<JsValue> = crate::node::node_state(&rt)
-        .and_then(|n| n.vm_lex_envs.get(&sandbox_ref))
+        .and_then(|n| n.vm_lex_env(sandbox_ref))
         .map(|m| {
             m.values()
                 .filter_map(|&(v, _)| v.as_gc_root().map(|_| v))
@@ -171,7 +171,7 @@ pub(super) fn b_vm_run_in_context(
 
     let saved_lex = rt.vm_active_lex.take();
     let ctx_lex = crate::node::node_state_mut(&mut rt)
-        .and_then(|n| n.vm_lex_envs.remove(&sandbox_ref))
+        .and_then(|n| n.take_vm_lex_env(sandbox_ref))
         .unwrap_or_default();
 
     rt.set_object_proto(sandbox_ref, Some(bridge));
@@ -189,7 +189,7 @@ pub(super) fn b_vm_run_in_context(
     rt.global_obj = saved_global;
     rt.set_object_proto(sandbox_ref, orig_proto);
     if let Some(node) = crate::node::node_state_mut(&mut rt) {
-        node.vm_lex_envs.insert(sandbox_ref, updated_lex);
+        node.set_vm_lex_env(sandbox_ref, updated_lex);
     }
     res
 }

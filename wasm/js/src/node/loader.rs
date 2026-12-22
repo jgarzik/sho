@@ -164,7 +164,7 @@ fn build_conditions(rt: &Runtime, is_esm: bool) -> Vec<String> {
         "require".to_owned()
     });
     if let Some(node) = crate::node::node_state(rt) {
-        for extra in &node.boot.conditions {
+        for extra in &node.boot().conditions {
             if !c.contains(extra) {
                 c.push(extra.clone());
             }
@@ -625,8 +625,8 @@ fn resolve_module_inner(
     }
     let spec = strip_file_url(request);
     let base_dir = if parent_dir.is_empty() {
-        crate::node::node_state(&*rt)
-            .map(|n| n.cwd.clone())
+        crate::node::node_state(rt)
+            .map(|n| n.cwd().to_owned())
             .unwrap_or_else(|| "/".to_owned())
     } else {
         normalize_posix_path(parent_dir)
@@ -750,7 +750,7 @@ pub fn resolve_node_esm_specifier(
         .as_deref()
         .filter(|p| p.starts_with('/'))
         .map(dirname_posix)
-        .or_else(|| crate::node::node_state(&*rt).map(|n| n.cwd.as_str()))
+        .or_else(|| crate::node::node_state(rt).map(|n| n.cwd()))
         .unwrap_or("/")
         .to_owned();
 
@@ -864,8 +864,8 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
     // 1. Built-in `node:*` module
     if let Some(bare) = spec.strip_prefix("node:") {
         crate::node::ensure_node_globals_loaded(rt)?;
-        let loader_fn = crate::node::node_state(&*rt)
-            .and_then(|n| n.roots.get("loadBuiltin").copied())
+        let loader_fn = crate::node::node_state(rt)
+            .and_then(|n| n.root("loadBuiltin"))
             .unwrap_or(JsValue::UNDEFINED);
         if !rt.is_callable(loader_fn) {
             rt.throw_syntax_error(&format!("Cannot load built-in module '{spec}'"));
@@ -932,8 +932,8 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
         spec.ends_with(".cjs") || (spec.ends_with(".js") && !nearest_package_is_esm(rt, spec));
     if is_cjs {
         crate::node::ensure_node_globals_loaded(rt)?;
-        let req_fn = crate::node::node_state(&*rt)
-            .and_then(|n| n.roots.get("requireFromEsm").copied())
+        let req_fn = crate::node::node_state(rt)
+            .and_then(|n| n.root("requireFromEsm"))
             .unwrap_or(JsValue::UNDEFINED);
         if rt.is_callable(req_fn) {
             let arg = rt.alloc_string(spec.to_owned());

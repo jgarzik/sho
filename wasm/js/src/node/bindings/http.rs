@@ -55,7 +55,7 @@ fn validate_header_value_val(rt: &mut Runtime, name: &str, val: JsValue) -> JsRe
 /// on the ASCII fast path.
 #[inline]
 fn alloc_latin1_js_string(rt: &mut Runtime, bytes: &[u8]) -> JsValue {
-    if let Some(atoms) = crate::node::node_state(&*rt).and_then(|n| n.http_atoms.as_ref())
+    if let Some(atoms) = crate::node::node_state(rt).and_then(|n| n.http_atoms())
         && let Some(cached) = atoms.lookup_str(bytes)
     {
         return cached;
@@ -73,7 +73,7 @@ fn alloc_latin1_js_string(rt: &mut Runtime, bytes: &[u8]) -> JsValue {
 /// for names up to 64 bytes (using cached common header `SymId`s first).
 #[inline]
 fn intern_lowercase_header(rt: &mut Runtime, key_b: &[u8]) -> crate::value::SymId {
-    if let Some(atoms) = crate::node::node_state(&*rt).and_then(|n| n.http_atoms.as_ref())
+    if let Some(atoms) = crate::node::node_state(rt).and_then(|n| n.http_atoms())
         && let Some(sym) = atoms.lookup_header_sym(key_b)
     {
         return sym;
@@ -96,10 +96,10 @@ fn intern_lowercase_header(rt: &mut Runtime, key_b: &[u8]) -> crate::value::SymI
 }
 
 fn ensure_http_atoms(rt: &mut Runtime) {
-    if crate::node::node_state(&*rt).is_some_and(|n| n.http_atoms.is_none()) {
+    if crate::node::node_state(rt).is_some_and(|n| n.http_atoms().is_none()) {
         let cache = Box::new(crate::node::HttpAtomCache::init(rt));
-        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-            node.http_atoms = Some(cache);
+        if let Some(node) = crate::node::node_state_mut(rt) {
+            node.set_http_atoms(cache);
         }
     }
 }
@@ -243,7 +243,7 @@ pub(super) fn b_http_collect_headers(
     for (key_sym, val) in dedup {
         let cached_ks = rt.interner.try_get(key_sym).and_then(|s| {
             crate::node::node_state(&rt)
-                .and_then(|n| n.http_atoms.as_ref())
+                .and_then(|n| n.http_atoms())
                 .and_then(|a| a.lookup_str(s.as_bytes()))
         });
         let ks = if let Some(v) = cached_ks {
@@ -632,7 +632,7 @@ pub(super) fn b_http_parse_head(
     };
 
     let head_shape =
-        if let Some(cached) = crate::node::node_state(&rt).and_then(|n| n.http_head_shape) {
+        if let Some(cached) = crate::node::node_state(&rt).and_then(|n| n.http_head_shape()) {
             cached
         } else {
             let mut s = crate::gc::ShapeTable::EMPTY;
@@ -656,7 +656,7 @@ pub(super) fn b_http_parse_head(
                 s = next;
             }
             if let Some(node) = crate::node::node_state_mut(&mut rt) {
-                node.http_head_shape = Some(s);
+                node.set_http_head_shape(s);
             }
             s
         };

@@ -120,9 +120,7 @@ pub(super) fn b_fs_realpath_sync(
     let abs = if raw.starts_with('/') {
         normalize_posix_path(&raw)
     } else {
-        let cwd = crate::node::node_state(&*rt)
-            .map(|n| n.cwd.as_str())
-            .unwrap_or("/");
+        let cwd = crate::node::node_state(rt).map(|n| n.cwd()).unwrap_or("/");
         let joined = if cwd == "/" {
             format!("/{raw}")
         } else {
@@ -156,7 +154,7 @@ pub(super) fn b_fs_is_dir_writable(
         rt.pending_exception = JsValue::UNDEFINED;
         return Ok(JsValue::from_bool(false));
     };
-    let ro = crate::node::node_state(&*rt).is_some_and(|n| n.boot.ro_dirs.contains(&dir_h));
+    let ro = crate::node::node_state(rt).is_some_and(|n| n.boot().ro_dirs.contains(&dir_h));
     Ok(JsValue::from_bool(!ro))
 }
 
@@ -559,7 +557,8 @@ pub(super) fn b_tls_feed(
         }
         None => JsValue::NULL,
     };
-    let shape = if let Some(cached) = crate::node::node_state(&rt).and_then(|n| n.tls_feed_shape) {
+    let shape = if let Some(cached) = crate::node::node_state(&rt).and_then(|n| n.tls_feed_shape())
+    {
         cached
     } else {
         let mut s = crate::gc::ShapeTable::EMPTY;
@@ -571,7 +570,7 @@ pub(super) fn b_tls_feed(
             s = next;
         }
         if let Some(node) = crate::node::node_state_mut(&mut rt) {
-            node.tls_feed_shape = Some(s);
+            node.set_tls_feed_shape(s);
         }
         s
     };
@@ -609,8 +608,8 @@ pub(super) fn b_worker_spawn(
     } else {
         arg_str(rt, args, 2)?
     };
-    let worker_cwd = crate::node::node_state(&*rt)
-        .map(|n| n.cwd.clone())
+    let worker_cwd = crate::node::node_state(rt)
+        .map(|n| n.cwd().to_owned())
         .unwrap_or_default();
     let mut wr = WireWriter::new();
     wr.push_u8(u8::from(is_eval));
@@ -622,21 +621,16 @@ pub(super) fn b_worker_spawn(
         .read_u32()
         .ok_or_else(|| throw_msg_error(rt, "invalid worker spawn response"))?;
     // Ensure evt_rx async IPC reader is armed and refed.
-    let (evt_rx, already_armed) =
-        crate::node::node_state(&*rt).map_or((0, true), |n| (n.boot.evt_rx, n.evt_rx_ud.is_some()));
-    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-        node.active_refed_workers = node.active_refed_workers.saturating_add(1);
+    let (evt_rx, already_armed) = crate::node::node_state(rt)
+        .map_or((0, true), |n| (n.boot().evt_rx, n.evt_rx_ud().is_some()));
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.adjust_refed_workers(1);
     }
     if evt_rx != 0 && !already_armed {
         let ud = arm_ipc_recv(rt, evt_rx, true, on_worker_evt_ipc);
-        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-            node.evt_rx_ud = Some(ud);
+        if let Some(node) = crate::node::node_state_mut(rt) {
+            node.set_evt_rx_ud(Some(ud));
         }
-    } else if let Some(node) = crate::node::node_state_mut(&mut *rt)
-        && let Some(ud) = node.evt_rx_ud
-        && let Some(op) = node.async_ops.get_mut(&ud)
-    {
-        op.refed = true;
     }
     Ok(JsValue::from_number(f64::from(wid)))
 }
@@ -674,7 +668,7 @@ pub(super) fn b_worker_parent_post(
     _: bool,
 ) -> JsResult<JsValue> {
     let msg = arg_str(rt, args, 0)?;
-    let tx = crate::node::node_state(&*rt).map_or(0, |n| n.boot.parent_tx);
+    let tx = crate::node::node_state(rt).map_or(0, |n| n.boot().parent_tx);
     if tx != 0 {
         let _ = host_ipc_send(tx as i32, msg.as_bytes());
     }
@@ -691,37 +685,20 @@ pub(super) fn b_worker_set_ref(
     let delta_or_flag = arg_f64(rt, args, 1, 0.0)? as i32;
     if is_parent {
         let refed = delta_or_flag != 0;
-        let (parent_rx, armed) = crate::node::node_state(&*rt)
-            .map_or((0, true), |n| (n.boot.parent_rx, n.parent_rx_ud.is_some()));
-        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-            node.parent_port_refed = refed;
-            if let Some(ud) = node.parent_rx_ud
-                && let Some(op) = node.async_ops.get_mut(&ud)
-            {
-                op.refed = refed;
-            }
+        let (parent_rx, armed) = crate::node::node_state(rt).map_or((0, true), |n| {
+            (n.boot().parent_rx, n.parent_rx_ud().is_some())
+        });
+        if let Some(node) = crate::node::node_state_mut(rt) {
+            node.set_parent_port_refed(refed);
         }
         if refed && parent_rx != 0 && !armed {
             let ud = arm_ipc_recv(rt, parent_rx, true, on_worker_evt_ipc);
-            if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-                node.parent_rx_ud = Some(ud);
+            if let Some(node) = crate::node::node_state_mut(rt) {
+                node.set_parent_rx_ud(Some(ud));
             }
         }
-    } else if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-        if delta_or_flag < 0 {
-            node.active_refed_workers = node
-                .active_refed_workers
-                .saturating_sub(delta_or_flag.unsigned_abs());
-        } else {
-            node.active_refed_workers = node
-                .active_refed_workers
-                .saturating_add(delta_or_flag as u32);
-        }
-        if let Some(ud) = node.evt_rx_ud
-            && let Some(op) = node.async_ops.get_mut(&ud)
-        {
-            op.refed = node.active_refed_workers > 0;
-        }
+    } else if let Some(node) = crate::node::node_state_mut(rt) {
+        node.adjust_refed_workers(delta_or_flag);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -733,16 +710,17 @@ pub(super) fn b_worker_set_handler(
     _: bool,
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-        node.roots.insert("workerEventHandler".to_owned(), cb);
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.set_root("workerEventHandler", cb);
     }
     // Arm parent_rx in worker domains when handler is installed (unrefed until listener added).
-    let (parent_rx, armed) = crate::node::node_state(&*rt)
-        .map_or((0, true), |n| (n.boot.parent_rx, n.parent_rx_ud.is_some()));
+    let (parent_rx, armed) = crate::node::node_state(rt).map_or((0, true), |n| {
+        (n.boot().parent_rx, n.parent_rx_ud().is_some())
+    });
     if parent_rx != 0 && !armed {
         let ud = arm_ipc_recv(rt, parent_rx, false, on_worker_evt_ipc);
-        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
-            node.parent_rx_ud = Some(ud);
+        if let Some(node) = crate::node::node_state_mut(rt) {
+            node.set_parent_rx_ud(Some(ud));
         }
     }
     Ok(JsValue::UNDEFINED)
