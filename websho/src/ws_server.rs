@@ -28,12 +28,12 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// WebSocket frame opcodes (RFC 6455 §5.2).
-pub const OP_CONT: u8 = 0x0;
-pub const OP_TEXT: u8 = 0x1;
-pub const OP_BINARY: u8 = 0x2;
-pub const OP_CLOSE: u8 = 0x8;
-pub const OP_PING: u8 = 0x9;
-pub const OP_PONG: u8 = 0xA;
+pub const WS_OP_CONT: u8 = 0x0;
+pub const WS_OP_TEXT: u8 = 0x1;
+pub const WS_OP_BINARY: u8 = 0x2;
+pub const WS_OP_CLOSE: u8 = 0x8;
+pub const WS_OP_PING: u8 = 0x9;
+pub const WS_OP_PONG: u8 = 0xA;
 
 /// Bound WebSocket + Protobuf control server.
 pub struct WsControlServer {
@@ -197,12 +197,12 @@ pub fn read_ws_message(stream: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, 
         if opcode >= 0x8 {
             return Ok(Some((opcode, payload)));
         }
-        if opcode != OP_CONT {
+        if opcode != WS_OP_CONT {
             message_op = Some(opcode);
         }
         message_buf.extend_from_slice(&payload);
         if fin {
-            return Ok(Some((message_op.unwrap_or(OP_BINARY), message_buf)));
+            return Ok(Some((message_op.unwrap_or(WS_OP_BINARY), message_buf)));
         }
     }
 }
@@ -295,23 +295,23 @@ fn handle_client(mut stream: TcpStream, config: BrowserConfig) -> Result<(), Str
         };
         let bytes = env.encode_to_vec();
         if let Ok(mut guard) = console_writer.lock() {
-            let _ = write_ws_frame(&mut *guard, OP_BINARY, &bytes, false);
+            let _ = write_ws_frame(&mut *guard, WS_OP_BINARY, &bytes, false);
         }
     })));
 
     while let Some((opcode, payload)) = read_ws_message(&mut stream)? {
         match opcode {
-            OP_PING => {
+            WS_OP_PING => {
                 let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
-                write_ws_frame(&mut *guard, OP_PONG, &payload, false)?;
+                write_ws_frame(&mut *guard, WS_OP_PONG, &payload, false)?;
             }
-            OP_PONG => {}
-            OP_CLOSE => {
+            WS_OP_PONG => {}
+            WS_OP_CLOSE => {
                 let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = write_ws_frame(&mut *guard, OP_CLOSE, &[], false);
+                let _ = write_ws_frame(&mut *guard, WS_OP_CLOSE, &[], false);
                 break;
             }
-            OP_BINARY => {
+            WS_OP_BINARY => {
                 let (resp, should_close) = dispatch_request(&mut page, &payload);
                 let env = BrowserEnvelope {
                     kind: Some(browser_envelope::Kind::Response(resp)),
@@ -319,11 +319,11 @@ fn handle_client(mut stream: TcpStream, config: BrowserConfig) -> Result<(), Str
                 let encoded = env.encode_to_vec();
                 {
                     let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
-                    write_ws_frame(&mut *guard, OP_BINARY, &encoded, false)?;
+                    write_ws_frame(&mut *guard, WS_OP_BINARY, &encoded, false)?;
                 }
                 if should_close {
                     let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = write_ws_frame(&mut *guard, OP_CLOSE, &[], false);
+                    let _ = write_ws_frame(&mut *guard, WS_OP_CLOSE, &[], false);
                     break;
                 }
             }
@@ -337,7 +337,7 @@ fn handle_client(mut stream: TcpStream, config: BrowserConfig) -> Result<(), Str
                     kind: Some(browser_envelope::Kind::Response(resp)),
                 };
                 let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
-                write_ws_frame(&mut *guard, OP_BINARY, &env.encode_to_vec(), false)?;
+                write_ws_frame(&mut *guard, WS_OP_BINARY, &env.encode_to_vec(), false)?;
             }
         }
     }

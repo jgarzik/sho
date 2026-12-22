@@ -60,7 +60,7 @@ def is_test_file(rel: str) -> bool:
 
 
 def iter_source_files() -> list[tuple[str, Path]]:
-    roots = [REPO_ROOT / "src", REPO_ROOT / "shojs" / "src"]
+    roots = [REPO_ROOT / "src", REPO_ROOT / "shojs" / "src", REPO_ROOT / "websho" / "src"]
     wasm_dir = REPO_ROOT / "wasm"
     if wasm_dir.is_dir():
         for child in sorted(wasm_dir.iterdir()):
@@ -206,26 +206,30 @@ def save_ratchet(oversized: dict[str, int]) -> None:
 
 
 def check_js_bundles(errors: list[str]) -> int:
-    js_dir = REPO_ROOT / "wasm" / "js" / "src" / "node" / "js"
-    if not js_dir.is_dir():
-        return 0
+    js_dirs = [
+        REPO_ROOT / "wasm" / "js" / "src" / "node" / "js",
+        REPO_ROOT / "wasm" / "js" / "src" / "browser",
+    ]
     count = 0
-    for path in sorted(js_dir.rglob("*.js")):
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        count += 1
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            errors.append(f"{rel}: invalid UTF-8 in JS bundle ({exc})")
+    for js_dir in js_dirs:
+        if not js_dir.is_dir():
             continue
-        if not text.strip():
-            errors.append(f"{rel}: empty JS bundle file")
-            continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if line.startswith(("<<<<<<<", "=======", ">>>>>>>")):
-                errors.append(f"{rel}:{lineno}: merge conflict marker in JS bundle")
-            if re.match(r"^\s*debugger\s*;?\s*$", line):
-                errors.append(f"{rel}:{lineno}: stray `debugger;` statement in JS bundle")
+        for path in sorted(js_dir.rglob("*.js")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            count += 1
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                errors.append(f"{rel}: invalid UTF-8 in JS bundle ({exc})")
+                continue
+            if not text.strip():
+                errors.append(f"{rel}: empty JS bundle file")
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if line.startswith(("<<<<<<<", "=======", ">>>>>>>")):
+                    errors.append(f"{rel}:{lineno}: merge conflict marker in JS bundle")
+                if re.match(r"^\s*debugger\s*;?\s*$", line):
+                    errors.append(f"{rel}:{lineno}: stray `debugger;` statement in JS bundle")
     return count
 
 

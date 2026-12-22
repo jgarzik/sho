@@ -25,7 +25,7 @@ use websho::protocol::{
     browser_event, browser_request, browser_response,
 };
 use websho::ws_server::{
-    OP_BINARY, WsControlServer, compute_ws_accept, read_ws_message, write_ws_frame,
+    WS_OP_BINARY, WsControlServer, compute_ws_accept, read_ws_message, write_ws_frame,
 };
 
 /// Minimal single-test local HTTP/1.1 server serving HTML, CSS, JS, and API routes.
@@ -342,12 +342,12 @@ fn websocket_protobuf_v1_control_server_end_to_end() {
             id,
             command: Some(cmd),
         };
-        write_ws_frame(&mut client, OP_BINARY, &req.encode_to_vec(), true).expect("write req");
+        write_ws_frame(&mut client, WS_OP_BINARY, &req.encode_to_vec(), true).expect("write req");
         loop {
             let (op, payload) = read_ws_message(&mut client)
                 .expect("read ws msg")
                 .expect("expected frame");
-            assert_eq!(op, OP_BINARY);
+            assert_eq!(op, WS_OP_BINARY);
             let env = BrowserEnvelope::decode(payload.as_slice()).expect("decode envelope");
             match env.kind.expect("envelope kind") {
                 browser_envelope::Kind::Event(ev) => {
