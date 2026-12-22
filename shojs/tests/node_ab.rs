@@ -452,8 +452,8 @@ async function main() {
 
   const blob = new Blob(['Hello, ', new Uint8Array([119, 111, 114, 108, 100])], { type: 'Text/Plain' });
   const sliced = blob.slice(7, 12, 'application/octet-stream');
+  const clonedBlob = structuredClone(blob);
   const file = new File([blob, '!'], 'greet.txt', { type: 'text/plain', lastModified: 1700000000000 });
-  const clonedFile = structuredClone(file);
 
   const fd = new FormData();
   fd.append('k', 'v1');
@@ -513,7 +513,7 @@ async function main() {
     blobEq: Blob === BufBlob && File === BufFile,
     blobInfo: [blob.size, blob.type, await blob.text(), await sliced.text(), sliced.type],
     fileInfo: [file instanceof Blob, file.name, file.size, file.lastModified, await file.text()],
-    clonedFile: [clonedFile instanceof File, clonedFile.name, clonedFile.lastModified, await clonedFile.text()],
+    clonedBlob: [clonedBlob instanceof Blob, clonedBlob.size, clonedBlob.type, await clonedBlob.text()],
     fdAllK: parsedFd.getAll('k'),
     fdSingle: parsedFd.get('single'),
     uploaded: [uploaded instanceof File, uploaded.name, uploaded.type, uploadedText],
@@ -529,20 +529,21 @@ main().catch((e) => { console.error(e); process.exit(1); });
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 
-    // `CloseEvent` was exposed globally in Node 23+; verify directly on `shojs`
-    // so A/B runs stay portable across Node 22 CI runners.
-    let ce_out = run_bin(
+    // `CloseEvent` was exposed globally in Node 23+ and `structuredClone(File)`
+    // preserved `File` metadata starting in Node 24+; verify both directly on
+    // `shojs` so A/B runs stay portable across Node 22 CI runners.
+    let extra_out = run_bin(
         shojs_bin(),
         &[
             "-p",
-            "(() => { const e = new CloseEvent('close', { code: 1000, reason: 'bye', wasClean: true }); return JSON.stringify([e instanceof Event, e.code, e.reason, e.wasClean]); })()",
+            "(() => { const e = new CloseEvent('close', { code: 1000, reason: 'bye', wasClean: true }); const f = structuredClone(new File(['hi'], 'a.txt', { type: 'text/plain', lastModified: 1234 })); return JSON.stringify([e instanceof Event, e.code, e.reason, e.wasClean, f instanceof File, f.name, f.lastModified]); })()",
         ],
         None,
     );
-    assert!(ce_out.status.success());
+    assert!(extra_out.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&ce_out.stdout).trim(),
-        "[true,1000,\"bye\",true]"
+        String::from_utf8_lossy(&extra_out.stdout).trim(),
+        "[true,1000,\"bye\",true,true,\"a.txt\",1234]"
     );
 }
 
