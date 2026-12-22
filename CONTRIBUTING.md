@@ -32,7 +32,8 @@ python3 tools/check.py --fmt-fix               # format workspace + all standalo
 `cargo test --workspace` runs:
 
 - Unit tests across `shoken` (decoder, validator, x86-64 emitter, PIC/AOT,
-  `io_uring`, memory/traps, runtime, IPC, and SMP kernel) and `shojs`.
+  `io_uring`, memory/traps, runtime, IPC, and SMP kernel), `shojs`, and
+  `websho`.
 - Compile-fail encapsulation doctests.
 - Exhaustive instruction tests (`tests/wasm_ops.rs`).
 - Official WebAssembly Core 3.0 `.wast` specification tests
@@ -47,8 +48,9 @@ python3 tools/check.py --fmt-fix               # format workspace + all standalo
   async host I/O (`OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`,
   `OP_RANDOM_BYTES`), and SMP `io_uring`/`CompletionRing` stress tests
   (`tests/integration.rs`, `tests/host_io.rs`, `tests/wasi.rs`,
-  `tests/js_compiled.rs`, `tests/js_layer_b.rs`), plus `shojs` binary CLI tests (`shojs/tests/cli_*.rs`)
-  and side-by-side A/B Node.js parity tests (`shojs/tests/node_ab.rs`).
+  `tests/js_compiled.rs`, `tests/js_layer_b.rs`), plus `shojs` binary CLI
+  tests (`shojs/tests/cli_*.rs`) and side-by-side A/B Node.js parity tests
+  (`shojs/tests/node_ab.rs`).
 - Hash-locked upstream TC39 Test262 ECMAScript suites (`tests/test262.rs`,
   fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;
   set `SHO_OFFLINE=1` to require a warm cache and `SHO_TEST262_SHARD=<i>/<n>`
@@ -57,6 +59,11 @@ python3 tools/check.py --fmt-fix               # format workspace + all standalo
   computed-value goldens, and randomized mutation/restyle suites
   (`tests/document.rs`, fetched and SHA-256-verified on first run into
   `~/.cache/sho/document/`; set `SHO_OFFLINE=1` to require a warm cache).
+- Sandboxed headless browser integration and E2E tests
+  (`websho/tests/browser_e2e.rs`), covering live `<script>` / ES module /
+  `document.write()` execution (including upstream `html5lib-tests`
+  `scripted_*.dat`), default-deny domain isolation, and the WebSocket +
+  Protobuf v1 control server.
 
 `cargo test --manifest-path wasm/{dom,html,css}/Cargo.toml --locked` runs the
 native DOM arena/pool, HTML tokenizer/tree-builder, and CSS selector/cascade

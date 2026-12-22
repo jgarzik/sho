@@ -2,9 +2,9 @@
 
 `sho` separates the trusted native execution kernel (`shoken`) from modular
 WebAssembly browser and runtime components (`shomado`, under `wasm/`) and
-end-user applications (`shojs` and the planned `websho` headless browser).
-The kernel knows nothing about JavaScript or browser protocols; those live as
-isolated WebAssembly components.
+end-user applications (`shojs` and `websho`). The kernel knows nothing about
+JavaScript or browser protocols; those live as isolated WebAssembly
+components.
 
 ## Product family and boundaries
 
@@ -33,14 +33,16 @@ Four deliverables share one native engine and one guest completion-ring ABI:
   stand-ins for A/B testing against Node.js/V8, while exposing opt-in
   sandboxing flags (`--deny-*`, `--allow-*`, `--fuel`) backed by `shoken`'s
   default-deny `CapTable`.
-- **`websho` (planned app):** Long-term headless web browser assembled from
-  `shoken` and `shomado`, controlled externally over high-speed WebSockets and
-  Protocol Buffers.
+- **`websho` (`websho/`, binary `websho`):** Default-deny headless web browser
+  assembled from `shoken` and six AOT-embedded `shomado` modules (`unicode`,
+  `regexp`, `dom`, `html`, `css`, `js --features browser`), exposing both a
+  one-shot CLI and an RFC 6455 WebSocket + Protocol Buffers v1 remote control
+  server (`interfaces/websho/v1/browser.proto`).
 
 ## System overview
 
 ```text
-                  shojs / downstream Rust embedders
+              shojs / websho / downstream Rust embedders
                                   |
            Curated WasmKit facade (Engine, Module, Store,
                   Kernel, CompletionRing, shoken::aot)
@@ -362,16 +364,18 @@ sharing wire contracts from a single source of truth:
   - Compiles `wasm/{unicode,regexp,wasi,js}` and 14 lazy Node/Web JS runtime
     bundles into Cranelift AOT ELF sections at build time.
   - Parses CLI execution modes upfront into a typed `RunMode` enum (`main.rs`)
-    and splits execution into `runner/{mod,workers,wasi,esm_repl,test_runner}.rs`,
-    `sandbox.rs`, `code_cache.rs` (HMAC-SHA256 disk cache), `tls_provider.rs`,
-    and inline `service/` (`HostServiceBroker` over `OP_IPC_CALL`).
+    and splits execution into `runner/{mod,workers,wasi,esm_repl,
+    test_runner}.rs`, `sandbox.rs`, `code_cache.rs` (HMAC-SHA256 disk cache),
+    `tls_provider.rs`, and inline `service/` (`HostServiceBroker` over
+    `OP_IPC_CALL`).
   - Auto-detects Component Model, Core WASI 0.1, plain Core `.wasm`, CJS, ESM
-    (including Node 23+ automatic top-level ESM syntax detection for `.js`/`.ts`),
-    and erasable TypeScript (`.ts`/`.mts`/`.cts`, opt-out via `--no-strip-types`);
-    supports `-c`/`--check` parse-only validation, `--test` isolated
-    domain-per-file test execution on a shared SMP `Kernel` with per-domain
-    stdio pipe capture, synchronous `require(esm)`, `import.meta.resolve`,
-    HTTP/HTTPS keep-alive pooling and `upgrade`, RFC 6455 `WebSocket`,
+    (including Node 23+ automatic top-level ESM syntax detection for `.js`/
+    `.ts`), and erasable TypeScript (`.ts`/`.mts`/`.cts`, opt-out via
+    `--no-strip-types`); supports `-c`/`--check` parse-only validation,
+    `--test` isolated domain-per-file test execution on a shared SMP `Kernel`
+    with per-domain stdio pipe capture, synchronous `require(esm)`,
+    `import.meta.resolve`, HTTP/HTTPS keep-alive pooling and `upgrade`,
+    RFC 6455 `WebSocket`,
     `node:dgram` IPv4/IPv6 UDP (unicast, connected, broadcast, multicast),
     `node:async_hooks` (`AsyncLocalStorage`/`AsyncResource` backed by a
     first-class per-`Runtime` `AsyncContext` register),
@@ -428,13 +432,13 @@ sharing wire contracts from a single source of truth:
   [doc/document-engine.md](doc/document-engine.md)).
 - **`wasm/js`:** Standalone `wasm32-unknown-unknown` compiled JS-to-WASM
   engine (`cdylib` + `rlib`):
-  - **Value model, allocator, and GC (`gc/{arena,array,native_fn,object,shape,mod}.rs`):**
-    64-bit NaN-boxed `JsValue` ABI (`f64`, `Int50`, WTF-16 strings, `BigInt`),
-    dense typed GC arenas, hashed hidden-class shapes with dictionary-mode
-    fallback, dense unboxed `i32`/`f64` arrays, small-object slab allocator
-    with 512 KiB compiler scratch bump arena, RAII `ShadowScope` /
-    `GcInhibitGuard` rooting, and iterative mark-sweep GC with ephemeron
-    `WeakMap`/`WeakSet`, `WeakRef`, and `FinalizationRegistry`.
+  - **Value model, allocator, and GC (`gc/`):** 64-bit NaN-boxed `JsValue` ABI
+    (`f64`, `Int50`, WTF-16 strings, `BigInt`), dense typed GC arenas, hashed
+    hidden-class shapes with dictionary-mode fallback, dense unboxed
+    `i32`/`f64` arrays, small-object slab allocator with 512 KiB compiler
+    scratch bump arena, RAII `ShadowScope` / `GcInhibitGuard` rooting, and
+    iterative mark-sweep GC with ephemeron `WeakMap`/`WeakSet`, `WeakRef`, and
+    `FinalizationRegistry`.
   - **Host extension interface (`ext.rs`) and opt-in Node host (`node/`):**
     Core JS runtime and compiler hold zero `crate::node` references,
     communicating with optional host layers strictly through
@@ -443,11 +447,10 @@ sharing wire contracts from a single source of truth:
     (`AsyncContextSnapshot`, propagated across Promises, microtasks, timers,
     and host async continuations); Node globals, declarative `node/manifest.rs`
     bundles, and `node/*` modules remain inactive for pure ECMA-262 embedders.
-  - **Compiler (`compiler/{ir,ir_emit,driver,ic_emit,builtins_inline,fast_ops,...}`):**
-    Single-parser `PreParser` lazy compilation, compile-time `RtFn` import
-    table (`rt_abi.rs`), typed `CompileError` (`error.rs`), flat-arena typed
-    expression IR (`ir.rs`) lowering every `ast::Expr` exhaustively into a
-    single `ValRepr`-polymorphic WASM emitter
+  - **Compiler (`compiler/`):** Single-parser `PreParser` lazy compilation,
+    compile-time `RtFn` import table (`rt_abi.rs`), typed `CompileError`
+    (`error.rs`), flat-arena typed expression IR (`ir.rs`) lowering every
+    `ast::Expr` exhaustively into a single `ValRepr`-polymorphic WASM emitter
     (`ir_emit/{mod,assign,cold,class}.rs`, including direct `ValRepr::Slot`
     destination mode, iterative postfix-chain flattening, and suspendable
     generator/async CFG lowering), loop-invariant property-shape CSE,
