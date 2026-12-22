@@ -342,7 +342,7 @@ sharing wire contracts from a single source of truth:
   framed `eval_ipc` session protocol & canonical guest export hook names
   (`session`), and DOM ABI enums (`dom`).
 - **`wasm/guest` (`sho-guest`, `#![no_std] + alloc`):** Zero-dependency shared
-  guest support crate for `shomado` `.wasm` components providing `GenArena<T>`,
+  guest support crate for `shomado` `.wasm` components providing
   `sho.ring_enter` client/stashing helpers, staging buffer ABI codecs, and DOM
   peer helpers.
 - **`wasm/http` (`sho-http`, `#![no_std] + alloc`):** Zero-dependency HTTP/1.1
@@ -412,14 +412,14 @@ sharing wire contracts from a single source of truth:
     bundles, and `node/*` modules remain inactive for pure ECMA-262 embedders.
   - **Compiler (`compiler/{ir,ir_emit,driver,ic_emit,builtins_inline,fast_ops,...}`):**
     Single-parser `PreParser` lazy compilation, compile-time `RtFn` import
-    table (`rt_abi.rs`), typed `CompileError` (`error.rs`), compact stack-inline
-    flat-arena typed expression IR (`ir.rs`) lowering every `ast::Expr`
-    exhaustively into a single `ValRepr`-polymorphic WASM emitter
+    table (`rt_abi.rs`), typed `CompileError` (`error.rs`), flat-arena typed
+    expression IR (`ir.rs`) lowering every `ast::Expr` exhaustively into a
+    single `ValRepr`-polymorphic WASM emitter
     (`ir_emit/{mod,assign,cold,class}.rs`, including direct `ValRepr::Slot`
-    destination mode and suspendable generator/async CFG lowering),
-    loop-invariant property-shape CSE, monomorphic and 4-way polymorphic
-    property ICs, fast register-ABI entry points, and background Tier-2
-    Cranelift + mid-loop OSR promotion.
+    destination mode, iterative postfix-chain flattening, and suspendable
+    generator/async CFG lowering), loop-invariant property-shape CSE,
+    monomorphic and 4-way polymorphic property ICs, fast register-ABI entry
+    points, and background Tier-2 Cranelift + mid-loop OSR promotion.
   - **Standard library and explicit boundaries:** Declarative domain builtin
     tables and modular realm installers (`builtins/*`), ES2025 built-ins plus
     foundational ECMA-402 `Intl` (`en`/`en-US`/`und`, UTC and fixed `±HH:MM`

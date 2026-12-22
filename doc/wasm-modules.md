@@ -37,8 +37,10 @@ strip = "symbols"
 
 Dependency rules:
 
-- **Zero Cargo dependencies on `wasm32-unknown-unknown`** by default: pure
-  Rust, zero C/C++/`*-sys` crates.
+- **Zero external Cargo dependencies on `wasm32-unknown-unknown`** by default:
+  pure Rust, zero C/C++/`*-sys` crates. Internal zero-dependency shared
+  contract crates (`wasm/abi`, `wasm/guest`, `wasm/http`) may be referenced by
+  path when sharing ring, DOM, staging, or HTTP/1.1 wire contracts.
 - Native host builds
   (`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`) may reference
   peer `wasm/*` crates by path (see `wasm/html/Cargo.toml` and
@@ -108,8 +110,8 @@ Before committing a new `wasm/<name>/` module, verify every item:
 
 ```bash
 nice cargo fmt --manifest-path wasm/<name>/Cargo.toml --check
-nice cargo clippy --manifest-path wasm/<name>/Cargo.toml --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/<name>/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+nice cargo clippy --manifest-path wasm/<name>/Cargo.toml --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+nice cargo clippy --manifest-path wasm/<name>/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings -D clippy::undocumented_unsafe_blocks
 ```
 
 2. **Native unit tests:**
@@ -127,7 +129,8 @@ nice cargo build --manifest-path wasm/<name>/Cargo.toml --target wasm32-unknown-
    Verify the emitted `shomado_<name>.wasm` decodes, validates, instantiates,
    and executes end-to-end on `shoken::Engine` / `Store` (exercising normal
    inputs, handle reclamation, malformed-input error codes, DoS budgets, and
-   fuel exhaustion), and wire `fmt`/`clippy`/`test` steps into
+   fuel exhaustion), add `wasm/<name>` to `tools/check.py` (which drives both
+   local checks and CI) and to the `rust-cache` workspace list in
    `.github/workflows/rust.yml`.
 4. **No workspace regressions:** Leave `git status` clean of scratch artifacts
    and commit sequentially on `updates` with a detailed message.
