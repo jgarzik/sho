@@ -2080,13 +2080,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_store(3, rel_slot * 8);
     }
 
-    fn emit_store_bool(&mut self, rel_slot: u32, v: bool) {
-        self.body.local_get(self.l_faddr);
-        self.body
-            .i64_const(if v { V_BOOL_TRUE } else { V_BOOL_FALSE } as i64);
-        self.body.i64_store(3, rel_slot * 8);
-    }
-
     fn emit_store_number(&mut self, rel_slot: u32, n: f64) {
         let bits = JsValue::from_number(n).to_bits();
         self.body.local_get(self.l_faddr);

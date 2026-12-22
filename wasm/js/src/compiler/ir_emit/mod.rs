@@ -1,21 +1,27 @@
 //! Unified `ValRepr`-polymorphic WebAssembly emitter for the flat-arena typed
 //! expression IR (`ir.rs`).
 //!
-//! Replaces the five parallel `compile_expr_{int64,f64,i64,discard}` and
-//! `compile_cond_i32` AST match trees with a single emitter that selects the
-//! optimal WASM representation for each [`IrNode`] and centralizes all value
-//! representation coercions in [`FuncCompiler::emit_coerce`].
+//! Selects the optimal WASM representation (`Int64`, `Float64`, `BoolI32`,
+//! `JsVal`, `Discard`, or direct `ShadowStack` destination `Slot(u32)`) for
+//! each [`IrNode`] and centralizes all representation coercions and slot
+//! deliveries.
 
-use crate::ast::{AssignOp, BinOp, Expr, LogicOp, UnaryOp, UpdateOp};
-use crate::error::CompileResult;
-use crate::value::{TAG_OBJECT, V_BOOL_FALSE, V_INT_BIAS, V_INT_LO, V_TAG_BASE};
-
-mod class;
-use super::fast_ops::{
-    compound_fast_binop, emit_f64_arith_op, emit_f64_cmp_op, emit_i64_s_cmp_op, emit_num_to_f64,
-    is_fast_binop,
+use crate::abi::{UNOP_BIT_NOT, UNOP_NEG, UNOP_POS, UNOP_TYPEOF};
+use crate::ast::{BinOp, Expr, LogicOp, MemberProp, UnaryOp};
+use crate::error::{CompileError, CompileResult};
+use crate::value::{
+    JsValue, TAG_OBJECT, TAG_UNDEFINED, V_BOOL_FALSE, V_INT_BIAS, V_INT_LO, V_TAG_BASE,
 };
-use super::ir::{BuiltinFastCall, IrArena, IrEnv, IrId, IrKind, IrType, ValRepr, const_truthy};
+
+mod assign;
+mod class;
+
+use super::fast_ops::{
+    emit_f64_arith_op, emit_f64_cmp_op, emit_i64_s_cmp_op, emit_num_to_f64, is_fast_binop,
+};
+use super::ir::{
+    BuiltinFastCall, IrArena, IrEnv, IrId, IrKind, IrType, ValRepr, binop_code, const_truthy,
+};
 use super::{FuncCompiler, P_FAST_THIS, P_RT, VarStorage};
 
 impl IrEnv for FuncCompiler<'_, '_> {
@@ -35,13 +41,8 @@ impl IrEnv for FuncCompiler<'_, '_> {
     }
 
     #[inline]
-    fn is_fast_reg(&self) -> bool {
-        self.is_fast_reg
-    }
-
-    #[inline]
-    fn uses_captured_this(&self) -> bool {
-        self.uses_captured_this
+    fn is_suspendable(&self) -> bool {
+        FuncCompiler::is_suspendable(self)
     }
 }
 
@@ -115,67 +116,148 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     /// Lowers `expr` once into a stack-inline [`IrArena`] and emits WASM for `want`.
-    fn compile_expr_repr(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
-        if self.is_suspendable() {
-            return self.emit_opaque_suspendable(expr, want);
-        }
+    pub(super) fn compile_expr_repr(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
         let mut arena = IrArena::new();
         let root = arena.lower_expr(self, expr);
         self.emit_ir(&arena, root, want)
     }
 
-    fn emit_opaque_suspendable(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
-        let tmp = self.alloc_slot();
-        self.compile_expr(expr, tmp)?;
-        match want {
-            ValRepr::Discard => {}
-            ValRepr::BoolI32 => self.emit_to_bool_i32(tmp),
-            ValRepr::JsVal => {
-                self.body.local_get(self.l_faddr);
-                self.body.i64_load(3, tmp * 8);
-            }
-            ValRepr::Int64 | ValRepr::Float64 => {
-                self.body.local_get(self.l_faddr);
-                self.body.i64_load(3, tmp * 8);
-                self.emit_coerce(ValRepr::JsVal, want);
-            }
-        }
-        Ok(())
+    fn emit_opaque(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
+        self.with_dst_slot(want, |this, slot| this.compile_expr(expr, slot))
     }
 
-    fn emit_opaque(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
-        let mark = self.save_temps();
-        let tmp = self.alloc_slot();
-        self.compile_expr(expr, tmp)?;
+    // -----------------------------------------------------------------------
+    // Central Representation Coercion & Destination Delivery
+    // -----------------------------------------------------------------------
+
+    /// Delivers a value currently on the top of the WASM stack (in `from`
+    /// representation) to the requested destination `want`.
+    pub(super) fn emit_deliver_stack(&mut self, from: ValRepr, want: ValRepr) {
+        if let ValRepr::Slot(dst) = want {
+            self.emit_coerce(from, ValRepr::JsVal);
+            let tmp = self.alloc_i64_temp();
+            self.body.local_set(tmp);
+            self.emit_ensure_lazy_frame();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(tmp);
+            self.body.i64_store(3, dst * 8);
+            self.free_i64_temp(tmp);
+        } else {
+            self.emit_coerce(from, want);
+        }
+    }
+
+    /// Delivers a NaN-boxed `JsValue` held in WASM `i64` local `loc` to `want`.
+    pub(super) fn emit_deliver_local(&mut self, loc: u32, want: ValRepr) {
         match want {
             ValRepr::Discard => {}
-            ValRepr::JsVal => {
+            ValRepr::Slot(dst) => {
+                self.emit_ensure_lazy_frame();
                 self.body.local_get(self.l_faddr);
-                self.body.i64_load(3, tmp * 8);
+                self.body.local_get(loc);
+                self.body.i64_store(3, dst * 8);
+            }
+            ValRepr::JsVal => {
+                self.body.local_get(loc);
             }
             ValRepr::BoolI32 => {
-                let val_loc = self.alloc_i64_temp();
-                self.body.local_get(self.l_faddr);
-                self.body.i64_load(3, tmp * 8);
-                self.body.local_set(val_loc);
-                self.emit_to_bool_i32_local(val_loc);
-                self.free_i64_temp(val_loc);
+                self.emit_to_bool_i32_local(loc);
             }
             ValRepr::Int64 | ValRepr::Float64 => {
-                self.body.local_get(self.l_faddr);
-                self.body.i64_load(3, tmp * 8);
+                self.body.local_get(loc);
                 self.emit_coerce(ValRepr::JsVal, want);
             }
         }
-        self.restore_temps(mark);
-        Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // Central Representation Coercion
-    // -----------------------------------------------------------------------
+    /// Delivers a NaN-boxed `JsValue` already stored in `ShadowStack` slot `slot`
+    /// to `want`.
+    pub(super) fn emit_deliver_slot(&mut self, slot: u32, want: ValRepr) {
+        match want {
+            ValRepr::Discard => {}
+            ValRepr::Slot(dst) => {
+                if slot != dst {
+                    self.emit_copy_rel_to_rel(slot, dst);
+                }
+            }
+            ValRepr::JsVal => {
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, slot * 8);
+            }
+            ValRepr::BoolI32 => {
+                if self.is_suspendable() {
+                    self.emit_to_bool_i32(slot);
+                } else {
+                    let val_loc = self.alloc_i64_temp();
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_load(3, slot * 8);
+                    self.body.local_set(val_loc);
+                    self.emit_to_bool_i32_local(val_loc);
+                    self.free_i64_temp(val_loc);
+                }
+            }
+            ValRepr::Int64 | ValRepr::Float64 => {
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, slot * 8);
+                self.emit_coerce(ValRepr::JsVal, want);
+            }
+        }
+    }
 
-    /// Converts the top-of-stack WASM value from `from` representation to `to`.
+    /// Executes a slot-producing emitter `f(this, dst_slot)` and delivers the
+    /// result to `want`. When `want` is `ValRepr::Slot(dst)`, writes directly
+    /// into `dst` with zero temporary slot allocation and zero copy.
+    pub(super) fn with_dst_slot<F>(&mut self, want: ValRepr, f: F) -> CompileResult<()>
+    where
+        F: FnOnce(&mut Self, u32) -> CompileResult<()>,
+    {
+        let mark = self.save_temps();
+        let res = if let ValRepr::Slot(dst) = want {
+            self.emit_ensure_lazy_frame();
+            f(self, dst)
+        } else {
+            let tmp = self.alloc_slot();
+            f(self, tmp).map(|()| self.emit_deliver_slot(tmp, want))
+        };
+        self.restore_temps(mark);
+        res
+    }
+
+    /// Emits a compile-time constant `val` into `want`.
+    fn emit_const(&mut self, val: JsValue, want: ValRepr) {
+        match want {
+            ValRepr::Discard => {}
+            ValRepr::Slot(dst) => {
+                self.emit_ensure_lazy_frame();
+                self.body.local_get(self.l_faddr);
+                self.body.i64_const(val.to_bits() as i64);
+                self.body.i64_store(3, dst * 8);
+            }
+            ValRepr::JsVal => self.body.i64_const(val.to_bits() as i64),
+            ValRepr::Int64 => {
+                if let Some(i) = val.as_int() {
+                    self.body.i64_const(i);
+                } else {
+                    self.body.i64_const(val.to_bits() as i64);
+                    self.emit_any_i64_to_unboxed_int();
+                }
+            }
+            ValRepr::Float64 => {
+                if let Some(n) = val.as_number() {
+                    self.body.f64_const(n);
+                } else {
+                    self.body.i64_const(val.to_bits() as i64);
+                    self.emit_any_i64_to_f64();
+                }
+            }
+            ValRepr::BoolI32 => {
+                self.body.i32_const(i32::from(const_truthy(val)));
+            }
+        }
+    }
+
+    /// Converts the top-of-stack WASM value from `from` representation to `to`
+    /// (for non-`Slot` targets).
     fn emit_coerce(&mut self, from: ValRepr, to: ValRepr) {
         if from == to {
             return;
@@ -241,7 +323,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_to_bool_i32_local(tmp);
                 self.free_i64_temp(tmp);
             }
-            (ValRepr::Discard, _) => unreachable!("cannot coerce from ValRepr::Discard"),
+            (ValRepr::Discard | ValRepr::Slot(_), _) | (_, ValRepr::Slot(_)) => {
+                unreachable!("invalid stack coercion between {from:?} and {to:?}")
+            }
             _ => unreachable!(),
         }
     }
@@ -275,7 +359,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_store(3, s_slot * 8);
         let f = self.mc.import_rt(crate::rt_abi::RtFn::Unary);
         self.body.local_get(P_RT);
-        self.body.i32_const(crate::abi::UNOP_POS as i32);
+        self.body.i32_const(UNOP_POS as i32);
         self.emit_abs_slot(s_slot);
         self.emit_abs_slot(d_slot);
         self.body.call(f);
@@ -337,124 +421,103 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.free_i64_temp(tmp);
     }
 
+    /// Applies any binary operator to two `ShadowStack` slots, storing into `dst`.
+    pub(super) fn emit_binop_slot(&mut self, op: BinOp, lhs: u32, rhs: u32, dst: u32) {
+        if is_fast_binop(op) {
+            let l_val = self.alloc_i64_temp();
+            let r_val = self.alloc_i64_temp();
+            let res_val = self.alloc_i64_temp();
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, lhs * 8);
+            self.body.local_set(l_val);
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, rhs * 8);
+            self.body.local_set(r_val);
+            self.emit_binop_val(op, l_val, r_val, res_val);
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(res_val);
+            self.body.i64_store(3, dst * 8);
+            self.free_i64_temp(res_val);
+            self.free_i64_temp(r_val);
+            self.free_i64_temp(l_val);
+        } else {
+            self.emit_rt_binop(op, lhs, rhs, dst);
+        }
+    }
+
+    fn emit_rt_binop(&mut self, op: BinOp, lhs: u32, rhs: u32, dst: u32) {
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
+        self.body.local_get(P_RT);
+        self.body.i32_const(binop_code(op) as i32);
+        self.emit_abs_slot(lhs);
+        self.emit_abs_slot(rhs);
+        self.emit_abs_slot(dst);
+        self.body.call(f);
+        self.emit_check_throw();
+    }
+
     // -----------------------------------------------------------------------
     // Single Unified IR Emitter
     // -----------------------------------------------------------------------
 
-    fn emit_ir(&mut self, arena: &IrArena<'_>, id: IrId, want: ValRepr) -> CompileResult<()> {
+    pub(super) fn emit_ir(
+        &mut self,
+        arena: &IrArena<'_>,
+        id: IrId,
+        want: ValRepr,
+    ) -> CompileResult<()> {
         let node = *arena.get(id);
         match node.kind {
             IrKind::Empty => unreachable!("uninitialized IrNode"),
 
             IrKind::Const(val) => {
-                match want {
-                    ValRepr::Discard => {}
-                    ValRepr::JsVal => self.body.i64_const(val.to_bits() as i64),
-                    ValRepr::Int64 => {
-                        if let Some(i) = val.as_int() {
-                            self.body.i64_const(i);
-                        } else {
-                            self.body.i64_const(val.to_bits() as i64);
-                            self.emit_any_i64_to_unboxed_int();
-                        }
-                    }
-                    ValRepr::Float64 => {
-                        if let Some(n) = val.as_number() {
-                            self.body.f64_const(n);
-                        } else {
-                            self.body.i64_const(val.to_bits() as i64);
-                            self.emit_any_i64_to_f64();
-                        }
-                    }
-                    ValRepr::BoolI32 => {
-                        self.body.i32_const(i32::from(const_truthy(val)));
-                    }
-                }
+                self.emit_const(val, want);
                 Ok(())
             }
 
-            IrKind::This => {
-                if want != ValRepr::Discard {
-                    self.body.local_get(P_FAST_THIS);
-                    self.emit_coerce(ValRepr::JsVal, want);
-                }
-                Ok(())
-            }
+            IrKind::This => self.emit_ir_this(want),
 
             IrKind::Ident { name, storage } => self.emit_ir_ident(name, storage, want),
 
-            IrKind::Unary { op, arg, raw } => self.emit_ir_unary(arena, op, arg, raw, want),
+            IrKind::TypeofUndeclared(name) => self.emit_ir_typeof_undeclared(name, want),
 
-            IrKind::Binary { op, lhs, rhs, raw } => {
-                self.emit_ir_binary(arena, id, op, lhs, rhs, raw, want)
-            }
+            IrKind::Delete(inner) => self.emit_ir_delete(inner, want),
 
-            IrKind::Logical { op, lhs, rhs, raw } => {
-                if want == ValRepr::BoolI32 {
-                    self.emit_ir(arena, lhs, ValRepr::BoolI32)?;
-                    self.body.if_i32();
-                    self.wasm_depth += 1;
-                    if op == LogicOp::And {
-                        self.emit_ir(arena, rhs, ValRepr::BoolI32)?;
-                        self.body.else_op();
-                        self.body.i32_const(0);
-                    } else {
-                        self.body.i32_const(1);
-                        self.body.else_op();
-                        self.emit_ir(arena, rhs, ValRepr::BoolI32)?;
-                    }
-                    self.body.end();
-                    self.wasm_depth -= 1;
-                    Ok(())
-                } else {
-                    self.emit_opaque(raw, want)
-                }
-            }
+            IrKind::Unary { op, arg } => self.emit_ir_unary(arena, op, arg, want),
+
+            IrKind::Binary { op, lhs, rhs } => self.emit_ir_binary(arena, id, op, lhs, rhs, want),
+
+            IrKind::Logical { op, lhs, rhs } => self.emit_ir_logical(arena, op, lhs, rhs, want),
 
             IrKind::Conditional { test, cons, alt } => {
-                if want == ValRepr::Discard {
-                    self.emit_ir(arena, test, ValRepr::BoolI32)?;
-                    self.body.if_void();
-                    self.wasm_depth += 1;
-                    self.emit_ir(arena, cons, ValRepr::Discard)?;
-                    self.body.else_op();
-                    self.emit_ir(arena, alt, ValRepr::Discard)?;
-                    self.body.end();
-                    self.wasm_depth -= 1;
-                    Ok(())
-                } else {
-                    let res_loc = self.alloc_i64_temp();
-                    self.emit_ir(arena, test, ValRepr::BoolI32)?;
-                    self.body.if_void();
-                    self.wasm_depth += 1;
-                    self.emit_ir(arena, cons, ValRepr::JsVal)?;
-                    self.body.local_set(res_loc);
-                    self.body.else_op();
-                    self.emit_ir(arena, alt, ValRepr::JsVal)?;
-                    self.body.local_set(res_loc);
-                    self.body.end();
-                    self.wasm_depth -= 1;
-                    self.body.local_get(res_loc);
-                    self.free_i64_temp(res_loc);
-                    self.emit_coerce(ValRepr::JsVal, want);
-                    Ok(())
-                }
+                self.emit_ir_conditional(arena, test, cons, alt, want)
             }
 
-            IrKind::MemberNamed { obj_ast, name } => {
-                let res_loc = self.alloc_i64_temp();
-                self.emit_get_prop_ic_val_cse(obj_ast, name, res_loc)?;
-                if want != ValRepr::Discard {
-                    self.body.local_get(res_loc);
-                    self.emit_coerce(ValRepr::JsVal, want);
+            IrKind::Sequence(list) => {
+                if let Some((last, init)) = list.split_last() {
+                    for e in init {
+                        self.compile_expr_repr(e, ValRepr::Discard)?;
+                    }
+                    self.compile_expr_repr(last, want)?;
                 }
-                self.free_i64_temp(res_loc);
                 Ok(())
             }
 
-            IrKind::MemberComputed { obj, key } => {
-                self.emit_ir_member_computed(arena, obj, key, want)
+            IrKind::MemberNamed {
+                obj_ast,
+                name,
+                optional,
+            } => self.emit_ir_member_named(obj_ast, name, optional, want),
+
+            IrKind::MemberComputed { obj, key, optional } => {
+                self.emit_ir_member_computed(arena, obj, key, optional, want)
             }
+
+            IrKind::MemberPrivate {
+                obj_ast,
+                name,
+                optional,
+            } => self.emit_ir_member_private(obj_ast, name, optional, want),
 
             IrKind::MathUnary {
                 math_op,
@@ -476,9 +539,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 } else {
                     let res_loc = self.alloc_i64_temp();
                     if self.try_emit_fast_reg_call_val(raw, callee, args, Some(res_loc))? {
-                        self.body.local_get(res_loc);
+                        self.emit_deliver_local(res_loc, want);
                         self.free_i64_temp(res_loc);
-                        self.emit_coerce(ValRepr::JsVal, want);
                         return Ok(());
                     }
                     self.free_i64_temp(res_loc);
@@ -486,33 +548,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
             }
 
-            IrKind::UpdateIdent {
+            IrKind::Update {
                 op,
-                name,
+                prefix,
+                target,
                 storage,
-                raw,
-            } => {
-                if want == ValRepr::Discard && self.try_emit_update_ident_discard(op, name, storage)
-                {
-                    return Ok(());
-                }
-                self.emit_opaque(raw, want)
-            }
+            } => self.emit_ir_update(op, prefix, target, storage, want),
 
             IrKind::AssignIdent {
                 op,
                 name,
                 storage,
                 right,
-                raw,
-            } => {
-                if want == ValRepr::Discard
-                    && self.try_emit_assign_ident_discard(arena, op, name, storage, right)?
-                {
-                    return Ok(());
-                }
-                self.emit_opaque(raw, want)
-            }
+                right_ast,
+            } => self.emit_ir_assign_ident(arena, op, name, storage, right, right_ast, want),
 
             IrKind::AssignMemberNamed {
                 op,
@@ -521,26 +570,26 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 name,
                 right,
                 right_ast,
-                raw,
-            } => {
-                if want == ValRepr::Discard {
-                    return self.emit_assign_member_named_discard(
-                        arena, op, obj, obj_ast, name, right, right_ast,
-                    );
-                }
-                self.emit_opaque(raw, want)
-            }
+            } => self
+                .emit_ir_assign_member_named(arena, op, obj, obj_ast, name, right, right_ast, want),
 
             IrKind::AssignMemberComputed {
+                op,
                 obj,
                 key,
                 right,
-                raw,
-            } => {
-                if want == ValRepr::Discard {
-                    return self.emit_assign_member_computed_discard(arena, obj, key, right);
-                }
-                self.emit_opaque(raw, want)
+                right_ast,
+            } => self.emit_ir_assign_member_computed(arena, op, obj, key, right, right_ast, want),
+
+            IrKind::AssignMemberPrivate {
+                op,
+                obj_ast,
+                name,
+                right_ast,
+            } => self.emit_ir_assign_member_private(op, obj_ast, name, right_ast, want),
+
+            IrKind::AssignPattern { op, pat, right_ast } => {
+                self.emit_ir_assign_pattern(op, pat, right_ast, want)
             }
 
             IrKind::Opaque(raw) => self.emit_opaque(raw, want),
@@ -548,8 +597,29 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     // -----------------------------------------------------------------------
-    // Per-Kind Emitters (each handles ALL ValReprs in one place)
+    // Per-Kind Emitters (each handles ALL ValReprs + suspendable in one place)
     // -----------------------------------------------------------------------
+
+    fn emit_ir_this(&mut self, want: ValRepr) -> CompileResult<()> {
+        if self.uses_captured_this {
+            // `$this` may be in TDZ in a derived constructor before `super()`.
+            self.with_dst_slot(want, |this, slot| this.emit_var_get("$this", slot))
+        } else if want == ValRepr::Discard {
+            Ok(())
+        } else if self.is_fast_reg {
+            self.body.local_get(P_FAST_THIS);
+            self.emit_deliver_stack(ValRepr::JsVal, want);
+            Ok(())
+        } else if self.is_suspendable() {
+            self.emit_deliver_slot(self.gen_this_slot, want);
+            Ok(())
+        } else {
+            self.with_dst_slot(want, |this, slot| {
+                this.emit_copy_this_to_rel(slot);
+                Ok(())
+            })
+        }
+    }
 
     fn emit_ir_ident(
         &mut self,
@@ -562,21 +632,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 VarStorage::UnboxedInt { wasm_local, .. } => {
                     if want != ValRepr::Discard {
                         self.body.local_get(wasm_local);
-                        self.emit_coerce(ValRepr::Int64, want);
+                        self.emit_deliver_stack(ValRepr::Int64, want);
                     }
                     return Ok(());
                 }
                 VarStorage::UnboxedF64 { wasm_local, .. } => {
                     if want != ValRepr::Discard {
                         self.body.local_get(wasm_local);
-                        self.emit_coerce(ValRepr::Float64, want);
+                        self.emit_deliver_stack(ValRepr::Float64, want);
                     }
                     return Ok(());
                 }
                 VarStorage::FastParam { wasm_local, .. } => {
                     if want != ValRepr::Discard {
                         self.body.local_get(wasm_local);
-                        self.emit_coerce(ValRepr::JsVal, want);
+                        self.emit_deliver_stack(ValRepr::JsVal, want);
                     }
                     return Ok(());
                 }
@@ -592,17 +662,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                     } else {
                         self.emit_read_local_to_stack(name, slot, Some(loc), tdz);
-                        self.emit_coerce(ValRepr::JsVal, want);
+                        self.emit_deliver_stack(ValRepr::JsVal, want);
                     }
                     return Ok(());
                 }
                 VarStorage::Env { env_idx, slot, .. } if self.env_hops(env_idx) == 0 => {
                     let res_loc = self.alloc_i64_temp();
                     self.emit_env_get_hop0_val(slot, res_loc);
-                    if want != ValRepr::Discard {
-                        self.body.local_get(res_loc);
-                        self.emit_coerce(ValRepr::JsVal, want);
-                    }
+                    self.emit_deliver_local(res_loc, want);
                     self.free_i64_temp(res_loc);
                     return Ok(());
                 }
@@ -613,10 +680,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 } => {
                     let res_loc = self.alloc_i64_temp();
                     self.emit_global_lex_get_val(sym, idx, res_loc);
-                    if want != ValRepr::Discard {
-                        self.body.local_get(res_loc);
-                        self.emit_coerce(ValRepr::JsVal, want);
-                    }
+                    self.emit_deliver_local(res_loc, want);
                     self.free_i64_temp(res_loc);
                     return Ok(());
                 }
@@ -628,23 +692,71 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         {
             let res_loc = self.alloc_i64_temp();
             self.emit_global_lex_get_val(lex_sym, idx, res_loc);
-            if want != ValRepr::Discard {
-                self.body.local_get(res_loc);
-                self.emit_coerce(ValRepr::JsVal, want);
-            }
+            self.emit_deliver_local(res_loc, want);
             self.free_i64_temp(res_loc);
             return Ok(());
         }
-        let mark = self.save_temps();
-        let tmp = self.alloc_slot();
-        self.emit_var_get(name, tmp)?;
-        if want != ValRepr::Discard {
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, tmp * 8);
-            self.emit_coerce(ValRepr::JsVal, want);
+        self.with_dst_slot(want, |this, slot| this.emit_var_get(name, slot))
+    }
+
+    fn emit_ir_typeof_undeclared(&mut self, name: &str, want: ValRepr) -> CompileResult<()> {
+        self.with_dst_slot(want, |this, dst_slot| {
+            let sym = this.mc.intern_sym(name);
+            if this.has_direct_eval || this.is_direct_eval {
+                let f = this.mc.import_rt(crate::rt_abi::RtFn::EnvOrGlobalTypeof);
+                this.body.local_get(P_RT);
+                this.body.local_get(this.l_cur_env);
+                this.emit_sym_ref(sym);
+                this.emit_abs_slot(dst_slot);
+                this.body.call(f);
+                this.emit_check_throw();
+            } else {
+                let f = this.mc.import_rt(crate::rt_abi::RtFn::GlobalTypeof);
+                this.body.local_get(P_RT);
+                this.emit_sym_ref(sym);
+                this.emit_abs_slot(dst_slot);
+                this.body.call(f);
+                this.emit_check_throw();
+            }
+            Ok(())
+        })
+    }
+
+    fn emit_ir_delete(&mut self, inner: &Expr, want: ValRepr) -> CompileResult<()> {
+        match inner {
+            Expr::Member { obj, prop, .. } => self.with_dst_slot(want, |this, dst_slot| {
+                let obj_slot = this.alloc_slot();
+                let key_slot = this.alloc_slot();
+                this.compile_expr(obj, obj_slot)?;
+                match prop {
+                    MemberProp::Named(s) => {
+                        this.emit_const_str(s, key_slot);
+                    }
+                    MemberProp::Computed(e) => this.compile_expr(e, key_slot)?,
+                    MemberProp::Private(_) => {
+                        return Err(CompileError::syntax("Private fields can not be deleted"));
+                    }
+                }
+                let f = this.mc.import_rt(crate::rt_abi::RtFn::DeleteElem);
+                this.body.local_get(P_RT);
+                this.emit_abs_slot(obj_slot);
+                this.emit_abs_slot(key_slot);
+                this.emit_abs_slot(dst_slot);
+                this.body.i32_const(i32::from(this.is_strict));
+                this.body.call(f);
+                this.emit_check_throw();
+                Ok(())
+            }),
+            Expr::Ident(_) => {
+                self.emit_const(JsValue::FALSE, want);
+                Ok(())
+            }
+            other => {
+                self.compile_expr_repr(other, ValRepr::Discard)?;
+                self.emit_const(JsValue::TRUE, want);
+                Ok(())
+            }
         }
-        self.restore_temps(mark);
-        Ok(())
     }
 
     fn emit_ir_unary(
@@ -652,17 +764,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         arena: &IrArena<'_>,
         op: UnaryOp,
         arg: IrId,
-        raw: &Expr,
         want: ValRepr,
     ) -> CompileResult<()> {
         match op {
+            UnaryOp::Void => {
+                self.emit_ir(arena, arg, ValRepr::Discard)?;
+                self.emit_const(JsValue::UNDEFINED, want);
+                Ok(())
+            }
             UnaryOp::Not => {
                 self.emit_ir(arena, arg, ValRepr::BoolI32)?;
                 if want == ValRepr::Discard {
                     self.body.drop_op();
                 } else {
                     self.body.i32_eqz();
-                    self.emit_coerce(ValRepr::BoolI32, want);
+                    self.emit_deliver_stack(ValRepr::BoolI32, want);
                 }
                 Ok(())
             }
@@ -688,7 +804,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i32_and();
                 self.body.if_void();
                 self.wasm_depth += 1;
-                self.body.i64_const(0xFFFC_0000_0000_0000u64 as i64);
+                self.body.i64_const(V_INT_LO as i64);
                 self.body.local_get(arg_val);
                 self.body.i64_sub();
                 self.body.local_set(res_loc);
@@ -713,7 +829,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i64_store(3, s_slot * 8);
                 let f = self.mc.import_rt(crate::rt_abi::RtFn::Unary);
                 self.body.local_get(P_RT);
-                self.body.i32_const(crate::abi::UNOP_NEG as i32);
+                self.body.i32_const(UNOP_NEG as i32);
                 self.emit_abs_slot(s_slot);
                 self.emit_abs_slot(d_slot);
                 self.body.call(f);
@@ -726,19 +842,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.wasm_depth -= 1;
                 self.body.end();
                 self.wasm_depth -= 1;
-                if want != ValRepr::Discard {
-                    self.body.local_get(res_loc);
-                    self.emit_coerce(ValRepr::JsVal, want);
-                }
+                self.emit_deliver_local(res_loc, want);
                 self.free_i64_temp(res_loc);
                 self.free_i64_temp(arg_val);
                 Ok(())
             }
-            _ => self.emit_opaque(raw, want),
+            UnaryOp::Pos | UnaryOp::BitNot | UnaryOp::Typeof => {
+                let code = match op {
+                    UnaryOp::Pos => UNOP_POS,
+                    UnaryOp::BitNot => UNOP_BIT_NOT,
+                    UnaryOp::Typeof => UNOP_TYPEOF,
+                    _ => unreachable!(),
+                };
+                self.with_dst_slot(want, |this, dst_slot| {
+                    let src = this.alloc_slot();
+                    this.emit_ir(arena, arg, ValRepr::Slot(src))?;
+                    let f = this.mc.import_rt(crate::rt_abi::RtFn::Unary);
+                    this.body.local_get(P_RT);
+                    this.body.i32_const(code as i32);
+                    this.emit_abs_slot(src);
+                    this.emit_abs_slot(dst_slot);
+                    this.body.call(f);
+                    this.emit_check_throw();
+                    Ok(())
+                })
+            }
+            UnaryOp::Delete => unreachable!("Delete lowered to IrKind::Delete"),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_ir_binary(
         &mut self,
         arena: &IrArena<'_>,
@@ -746,9 +878,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         op: BinOp,
         lhs: IrId,
         rhs: IrId,
-        raw: &Expr,
         want: ValRepr,
     ) -> CompileResult<()> {
+        if self.is_suspendable() {
+            return self.with_dst_slot(want, |this, dst_slot| {
+                let l = this.alloc_slot();
+                let r = this.alloc_slot();
+                this.emit_ir(arena, lhs, ValRepr::Slot(l))?;
+                this.emit_ir(arena, rhs, ValRepr::Slot(r))?;
+                this.emit_binop_slot(op, l, r, dst_slot);
+                Ok(())
+            });
+        }
+
         let node = *arena.get(id);
         let l_flags = arena.get(lhs).flags;
         let r_flags = arena.get(rhs).flags;
@@ -806,7 +948,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } else {
                 self.body.i64_extend_i32_s();
             }
-            self.emit_coerce(ValRepr::Int64, want);
+            self.emit_deliver_stack(ValRepr::Int64, want);
             return Ok(());
         }
 
@@ -860,7 +1002,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.free_i64_temp(l_loc);
                 self.restore_temps(mark);
             }
-            self.emit_coerce(ValRepr::Float64, want);
+            self.emit_deliver_stack(ValRepr::Float64, want);
             return Ok(());
         }
 
@@ -878,10 +1020,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_ir(arena, rhs, ValRepr::JsVal)?;
             self.body.local_set(r_val);
             self.emit_binop_val(op, l_val, r_val, res_loc);
-            if want != ValRepr::Discard {
-                self.body.local_get(res_loc);
-                self.emit_coerce(ValRepr::JsVal, want);
-            }
+            self.emit_deliver_local(res_loc, want);
             self.free_i64_temp(res_loc);
             self.free_i64_temp(r_val);
             self.free_i64_temp(l_val);
@@ -889,7 +1028,260 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             return Ok(());
         }
 
-        self.emit_opaque(raw, want)
+        // 6. Cold binary operators (`**`, `in`, `instanceof`) via `RtFn::Binop`.
+        self.with_dst_slot(want, |this, dst_slot| {
+            let l = this.alloc_slot();
+            let r = this.alloc_slot();
+            this.emit_ir(arena, lhs, ValRepr::Slot(l))?;
+            this.emit_ir(arena, rhs, ValRepr::Slot(r))?;
+            this.emit_rt_binop(op, l, r, dst_slot);
+            Ok(())
+        })
+    }
+
+    fn emit_ir_logical(
+        &mut self,
+        arena: &IrArena<'_>,
+        op: LogicOp,
+        lhs: IrId,
+        rhs: IrId,
+        want: ValRepr,
+    ) -> CompileResult<()> {
+        if self.is_suspendable() {
+            return self.with_dst_slot(want, |this, dst_slot| {
+                this.emit_ir(arena, lhs, ValRepr::Slot(dst_slot))?;
+                let rhs_bb = this.new_gen_block();
+                let join_bb = this.new_gen_block();
+                match op {
+                    LogicOp::And => this.emit_to_bool_i32(dst_slot),
+                    LogicOp::Or => {
+                        this.emit_to_bool_i32(dst_slot);
+                        this.body.i32_eqz();
+                    }
+                    LogicOp::Nullish => this.emit_is_nullish_i32(dst_slot),
+                }
+                this.body.if_void();
+                this.wasm_depth += 1;
+                this.emit_gen_goto(rhs_bb);
+                this.body.else_op();
+                this.emit_gen_goto(join_bb);
+                this.body.end();
+                this.wasm_depth -= 1;
+
+                this.switch_gen_block(rhs_bb);
+                this.emit_ir(arena, rhs, ValRepr::Slot(dst_slot))?;
+                this.emit_gen_goto(join_bb);
+
+                this.switch_gen_block(join_bb);
+                Ok(())
+            });
+        }
+
+        if want == ValRepr::BoolI32 && matches!(op, LogicOp::And | LogicOp::Or) {
+            self.emit_ir(arena, lhs, ValRepr::BoolI32)?;
+            self.body.if_i32();
+            self.wasm_depth += 1;
+            if op == LogicOp::And {
+                self.emit_ir(arena, rhs, ValRepr::BoolI32)?;
+                self.body.else_op();
+                self.body.i32_const(0);
+            } else {
+                self.body.i32_const(1);
+                self.body.else_op();
+                self.emit_ir(arena, rhs, ValRepr::BoolI32)?;
+            }
+            self.body.end();
+            self.wasm_depth -= 1;
+            return Ok(());
+        }
+
+        let res_loc = self.alloc_i64_temp();
+        self.emit_ir(arena, lhs, ValRepr::JsVal)?;
+        self.body.local_set(res_loc);
+        match op {
+            LogicOp::And => {
+                self.emit_to_bool_i32_local(res_loc);
+            }
+            LogicOp::Or => {
+                self.emit_to_bool_i32_local(res_loc);
+                self.body.i32_eqz();
+            }
+            LogicOp::Nullish => {
+                self.body.local_get(res_loc);
+                self.body.i64_const(32);
+                self.body.i64_shr_u();
+                self.body.i32_wrap_i64();
+                self.body.i32_const(TAG_UNDEFINED as i32);
+                self.body.i32_sub();
+                self.body.i32_const(1);
+                self.body.i32_le_u();
+            }
+        }
+        self.body.if_void();
+        self.wasm_depth += 1;
+        if want == ValRepr::Discard {
+            self.emit_ir(arena, rhs, ValRepr::Discard)?;
+        } else {
+            self.emit_ir(arena, rhs, ValRepr::JsVal)?;
+            self.body.local_set(res_loc);
+        }
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.emit_deliver_local(res_loc, want);
+        self.free_i64_temp(res_loc);
+        Ok(())
+    }
+
+    fn emit_ir_conditional(
+        &mut self,
+        arena: &IrArena<'_>,
+        test: IrId,
+        cons: IrId,
+        alt: IrId,
+        want: ValRepr,
+    ) -> CompileResult<()> {
+        if self.is_suspendable() {
+            return self.with_dst_slot(want, |this, dst_slot| {
+                let c = this.alloc_slot();
+                this.emit_ir(arena, test, ValRepr::Slot(c))?;
+                let then_bb = this.new_gen_block();
+                let else_bb = this.new_gen_block();
+                let join_bb = this.new_gen_block();
+                this.emit_to_bool_i32(c);
+                this.body.if_void();
+                this.wasm_depth += 1;
+                this.emit_gen_goto(then_bb);
+                this.body.else_op();
+                this.emit_gen_goto(else_bb);
+                this.body.end();
+                this.wasm_depth -= 1;
+
+                this.switch_gen_block(then_bb);
+                this.emit_ir(arena, cons, ValRepr::Slot(dst_slot))?;
+                this.emit_gen_goto(join_bb);
+
+                this.switch_gen_block(else_bb);
+                this.emit_ir(arena, alt, ValRepr::Slot(dst_slot))?;
+                this.emit_gen_goto(join_bb);
+
+                this.switch_gen_block(join_bb);
+                Ok(())
+            });
+        }
+
+        match want {
+            ValRepr::Discard => {
+                self.emit_ir(arena, test, ValRepr::BoolI32)?;
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_ir(arena, cons, ValRepr::Discard)?;
+                self.body.else_op();
+                self.emit_ir(arena, alt, ValRepr::Discard)?;
+                self.body.end();
+                self.wasm_depth -= 1;
+                Ok(())
+            }
+            ValRepr::Slot(dst) => {
+                self.emit_ensure_lazy_frame();
+                self.emit_ir(arena, test, ValRepr::BoolI32)?;
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_ir(arena, cons, ValRepr::Slot(dst))?;
+                self.body.else_op();
+                self.emit_ir(arena, alt, ValRepr::Slot(dst))?;
+                self.body.end();
+                self.wasm_depth -= 1;
+                Ok(())
+            }
+            _ => {
+                let res_loc = self.alloc_i64_temp();
+                self.emit_ir(arena, test, ValRepr::BoolI32)?;
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_ir(arena, cons, ValRepr::JsVal)?;
+                self.body.local_set(res_loc);
+                self.body.else_op();
+                self.emit_ir(arena, alt, ValRepr::JsVal)?;
+                self.body.local_set(res_loc);
+                self.body.end();
+                self.wasm_depth -= 1;
+                self.emit_deliver_local(res_loc, want);
+                self.free_i64_temp(res_loc);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_optional_member_guard<F>(
+        &mut self,
+        obj_slot: u32,
+        dst_slot: u32,
+        emit_get: F,
+    ) -> CompileResult<()>
+    where
+        F: FnOnce(&mut Self) -> CompileResult<()>,
+    {
+        if self.is_suspendable() {
+            let non_null_bb = self.new_gen_block();
+            let join_bb = self.new_gen_block();
+            self.emit_is_nullish_i32(obj_slot);
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_store_undefined(dst_slot);
+            self.emit_gen_goto(join_bb);
+            self.body.else_op();
+            self.emit_gen_goto(non_null_bb);
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.switch_gen_block(non_null_bb);
+            emit_get(self)?;
+            self.emit_gen_goto(join_bb);
+
+            self.switch_gen_block(join_bb);
+            Ok(())
+        } else {
+            self.emit_is_nullish_i32(obj_slot);
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_store_undefined(dst_slot);
+            self.body.else_op();
+            emit_get(self)?;
+            self.body.end();
+            self.wasm_depth -= 1;
+            Ok(())
+        }
+    }
+
+    fn emit_ir_member_named(
+        &mut self,
+        obj_ast: &Expr,
+        name: &str,
+        optional: bool,
+        want: ValRepr,
+    ) -> CompileResult<()> {
+        if !optional && !self.is_suspendable() {
+            let res_loc = self.alloc_i64_temp();
+            self.emit_get_prop_ic_val_cse(obj_ast, name, res_loc)?;
+            self.emit_deliver_local(res_loc, want);
+            self.free_i64_temp(res_loc);
+            return Ok(());
+        }
+
+        self.with_dst_slot(want, |this, dst_slot| {
+            let obj_slot = this.alloc_slot();
+            this.compile_expr(obj_ast, obj_slot)?;
+            let sym = this.mc.intern_sym(name);
+            if optional {
+                this.emit_optional_member_guard(obj_slot, dst_slot, |this| {
+                    this.emit_get_prop_ic(obj_slot, sym, dst_slot);
+                    Ok(())
+                })
+            } else {
+                this.emit_get_prop_ic(obj_slot, sym, dst_slot);
+                Ok(())
+            }
+        })
     }
 
     fn emit_ir_member_computed(
@@ -897,8 +1289,29 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         arena: &IrArena<'_>,
         obj: IrId,
         key: IrId,
+        optional: bool,
         want: ValRepr,
     ) -> CompileResult<()> {
+        if optional || self.is_suspendable() {
+            return self.with_dst_slot(want, |this, dst_slot| {
+                let obj_slot = this.alloc_slot();
+                this.emit_ir(arena, obj, ValRepr::Slot(obj_slot))?;
+                if optional {
+                    this.emit_optional_member_guard(obj_slot, dst_slot, |this| {
+                        let key_slot = this.alloc_slot();
+                        this.emit_ir(arena, key, ValRepr::Slot(key_slot))?;
+                        this.emit_get_elem_fast(obj_slot, key_slot, dst_slot);
+                        Ok(())
+                    })
+                } else {
+                    let key_slot = this.alloc_slot();
+                    this.emit_ir(arena, key, ValRepr::Slot(key_slot))?;
+                    this.emit_get_elem_fast(obj_slot, key_slot, dst_slot);
+                    Ok(())
+                }
+            });
+        }
+
         let obj_flags = arena.get(obj).flags;
         let key_flags = arena.get(key).flags;
 
@@ -1006,15 +1419,42 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_set(key_val);
             self.emit_get_elem_fast_val(obj_val, key_val, res_loc);
         }
-        if want != ValRepr::Discard {
-            self.body.local_get(res_loc);
-            self.emit_coerce(ValRepr::JsVal, want);
-        }
+        self.emit_deliver_local(res_loc, want);
         self.free_i64_temp(res_loc);
         self.free_i64_temp(key_val);
         self.free_i64_temp(obj_val);
         self.restore_temps(mark);
         Ok(())
+    }
+
+    fn emit_ir_member_private(
+        &mut self,
+        obj_ast: &Expr,
+        name: &str,
+        optional: bool,
+        want: ValRepr,
+    ) -> CompileResult<()> {
+        self.with_dst_slot(want, |this, dst_slot| {
+            let obj_slot = this.alloc_slot();
+            this.compile_expr(obj_ast, obj_slot)?;
+            let emit_get = |this: &mut Self| -> CompileResult<()> {
+                let priv_slot = this.alloc_slot();
+                this.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
+                let f = this.mc.import_rt(crate::rt_abi::RtFn::PrivateGet);
+                this.body.local_get(P_RT);
+                this.emit_abs_slot(obj_slot);
+                this.emit_abs_slot(priv_slot);
+                this.emit_abs_slot(dst_slot);
+                this.body.call(f);
+                this.emit_check_throw();
+                Ok(())
+            };
+            if optional {
+                this.emit_optional_member_guard(obj_slot, dst_slot, emit_get)
+            } else {
+                emit_get(this)
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1023,7 +1463,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         arena: &IrArena<'_>,
         math_op: u32,
         obj_ast: &Expr,
-        prop: &crate::ast::MemberProp,
+        prop: &MemberProp,
         arg: IrId,
         args: &[crate::ast::CallArg],
         raw: &Expr,
@@ -1118,10 +1558,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         self.body.end();
         self.wasm_depth -= 1;
-        if want != ValRepr::Discard {
-            self.body.local_get(res_loc);
-            self.emit_coerce(ValRepr::JsVal, want);
-        }
+        self.emit_deliver_local(res_loc, want);
         self.free_i64_temp(arg_val);
         self.free_i64_temp(res_loc);
         Ok(())
@@ -1199,470 +1636,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
         if let Some(res_loc) = out {
-            self.body.local_get(res_loc);
+            self.emit_deliver_local(res_loc, want);
             self.free_i64_temp(res_loc);
-            self.emit_coerce(ValRepr::JsVal, want);
         }
-        Ok(())
-    }
-
-    // -----------------------------------------------------------------------
-    // Discarded Update & Assignment Zero-Temp Fast Paths
-    // -----------------------------------------------------------------------
-
-    fn try_emit_update_ident_discard(
-        &mut self,
-        op: UpdateOp,
-        name: &str,
-        storage: Option<VarStorage>,
-    ) -> bool {
-        let Some(st) = storage else {
-            return false;
-        };
-        let is_inc = op == UpdateOp::Inc;
-        match st {
-            VarStorage::UnboxedInt {
-                wasm_local,
-                is_const: false,
-            } => {
-                self.body.local_get(wasm_local);
-                self.body.i64_const(if is_inc { 1 } else { -1 });
-                self.body.i64_add();
-                self.body.local_set(wasm_local);
-                true
-            }
-            VarStorage::UnboxedF64 {
-                wasm_local,
-                is_const: false,
-            } => {
-                self.body.local_get(wasm_local);
-                self.body.f64_const(if is_inc { 1.0 } else { -1.0 });
-                self.body.f64_add();
-                self.body.local_set(wasm_local);
-                true
-            }
-            VarStorage::Local {
-                slot,
-                wasm_local: Some(loc),
-                is_const: false,
-                tdz,
-            } => {
-                let delta = if is_inc { 1.0 } else { -1.0 };
-                let limit = if is_inc { u64::MAX } else { V_INT_LO };
-                if tdz {
-                    self.emit_tdz_check_local(name, loc);
-                }
-                // Fast path 1: Int50 not at boundary -> raw bits ± 1 in register!
-                self.body.local_get(loc);
-                self.body.i64_const(V_INT_LO as i64);
-                self.body.i64_ge_u();
-                self.body.local_get(loc);
-                self.body.i64_const(limit as i64);
-                self.body.i64_ne();
-                self.body.i32_and();
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.body.local_get(loc);
-                self.body.i64_const(if is_inc { 1 } else { -1 });
-                self.body.i64_add();
-                self.emit_write_local_from_stack(slot, Some(loc));
-                self.body.else_op();
-                // Fast path 2: unbiased f64
-                self.body.local_get(loc);
-                self.body.i64_const(V_TAG_BASE as i64);
-                self.body.i64_lt_u();
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.body.local_get(loc);
-                self.body.f64_reinterpret_i64();
-                self.body.f64_const(delta);
-                self.body.f64_add();
-                self.body.i64_reinterpret_f64();
-                self.emit_write_local_from_stack(slot, Some(loc));
-                self.body.else_op();
-                let mark = self.save_temps();
-                let new_slot = self.alloc_slot();
-                let f_inc = self.mc.import_rt(crate::rt_abi::RtFn::IncDec);
-                self.body.local_get(P_RT);
-                self.emit_abs_slot(slot);
-                self.emit_abs_slot(new_slot);
-                self.body.i32_const(if is_inc { 1 } else { -1 });
-                self.body.call(f_inc);
-                self.emit_check_throw();
-                self.body.local_get(self.l_faddr);
-                self.body.i64_load(3, new_slot * 8);
-                self.emit_write_local_from_stack(slot, Some(loc));
-                self.restore_temps(mark);
-                self.body.end();
-                self.wasm_depth -= 1;
-                self.body.end();
-                self.wasm_depth -= 1;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn try_emit_assign_ident_discard(
-        &mut self,
-        arena: &IrArena<'_>,
-        op: AssignOp,
-        name: &str,
-        storage: Option<VarStorage>,
-        right: IrId,
-    ) -> CompileResult<bool> {
-        let r_flags = arena.get(right).flags;
-
-        if op == AssignOp::Assign {
-            if let Some(st) = storage {
-                match st {
-                    VarStorage::UnboxedInt {
-                        wasm_local,
-                        is_const: false,
-                    } => {
-                        self.emit_ir(arena, right, ValRepr::Int64)?;
-                        self.body.local_set(wasm_local);
-                        return Ok(true);
-                    }
-                    VarStorage::UnboxedF64 {
-                        wasm_local,
-                        is_const: false,
-                    } => {
-                        self.emit_ir(arena, right, ValRepr::Float64)?;
-                        self.body.local_set(wasm_local);
-                        return Ok(true);
-                    }
-                    VarStorage::Local {
-                        slot,
-                        wasm_local: Some(loc),
-                        is_const: false,
-                        tdz,
-                    } => {
-                        let val_loc = self.alloc_i64_temp();
-                        self.emit_ir(arena, right, ValRepr::JsVal)?;
-                        self.body.local_set(val_loc);
-                        if tdz {
-                            self.emit_tdz_check_local(name, loc);
-                        }
-                        self.body.local_get(val_loc);
-                        self.emit_write_local_from_stack(slot, Some(loc));
-                        self.free_i64_temp(val_loc);
-                        return Ok(true);
-                    }
-                    VarStorage::Env {
-                        env_idx,
-                        slot,
-                        is_const: false,
-                    } if self.env_hops(env_idx) == 0 => {
-                        let val_loc = self.alloc_i64_temp();
-                        self.emit_ir(arena, right, ValRepr::JsVal)?;
-                        self.body.local_set(val_loc);
-                        self.emit_env_set_hop0_val(slot, val_loc);
-                        self.free_i64_temp(val_loc);
-                        return Ok(true);
-                    }
-                    VarStorage::GlobalLex {
-                        sym,
-                        cell_idx: Some(idx),
-                        is_const: false,
-                    } => {
-                        let val_loc = self.alloc_i64_temp();
-                        self.emit_ir(arena, right, ValRepr::JsVal)?;
-                        self.body.local_set(val_loc);
-                        self.emit_global_lex_set_val(sym, idx, val_loc);
-                        self.free_i64_temp(val_loc);
-                        return Ok(true);
-                    }
-                    _ => return Ok(false),
-                }
-            } else if !self.has_direct_eval
-                && !self.is_direct_eval
-                && let Some((lex_sym, idx)) = self.mc.lookup_global_lex_cell(name)
-            {
-                let val_loc = self.alloc_i64_temp();
-                self.emit_ir(arena, right, ValRepr::JsVal)?;
-                self.body.local_set(val_loc);
-                self.emit_global_lex_set_val(lex_sym, idx, val_loc);
-                self.free_i64_temp(val_loc);
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-
-        let Some(bin_op) = compound_fast_binop(op) else {
-            return Ok(false);
-        };
-        let Some(st) = storage else {
-            return Ok(false);
-        };
-        match st {
-            VarStorage::UnboxedInt {
-                wasm_local,
-                is_const: false,
-            } => match bin_op {
-                BinOp::Add => {
-                    self.body.local_get(wasm_local);
-                    self.emit_ir(arena, right, ValRepr::Int64)?;
-                    self.body.i64_add();
-                    self.body.local_set(wasm_local);
-                    Ok(true)
-                }
-                BinOp::BitAnd
-                | BinOp::BitOr
-                | BinOp::BitXor
-                | BinOp::Shl
-                | BinOp::Shr
-                | BinOp::UShr
-                    if r_flags.is_unboxed_int() =>
-                {
-                    self.body.local_get(wasm_local);
-                    self.body.i32_wrap_i64();
-                    self.emit_ir(arena, right, ValRepr::Int64)?;
-                    self.body.i32_wrap_i64();
-                    emit_i32_bitop(&mut self.body, bin_op);
-                    if matches!(bin_op, BinOp::UShr) {
-                        self.body.i64_extend_i32_u();
-                    } else {
-                        self.body.i64_extend_i32_s();
-                    }
-                    self.body.local_set(wasm_local);
-                    Ok(true)
-                }
-                _ => Ok(false),
-            },
-            VarStorage::UnboxedF64 {
-                wasm_local,
-                is_const: false,
-            } if matches!(bin_op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) => {
-                if r_flags.is_pure_number() {
-                    self.body.local_get(wasm_local);
-                    self.emit_ir(arena, right, ValRepr::Float64)?;
-                    emit_f64_arith_op(&mut self.body, bin_op);
-                    self.body.local_set(wasm_local);
-                } else {
-                    // Preserve ECMA-262 LHS value capture before evaluating RHS.
-                    let lhs_f = self.alloc_f64_temp();
-                    self.body.local_get(wasm_local);
-                    self.body.local_set(lhs_f);
-                    self.emit_ir(arena, right, ValRepr::Float64)?;
-                    let rhs_f = self.alloc_f64_temp();
-                    self.body.local_set(rhs_f);
-                    self.body.local_get(lhs_f);
-                    self.body.local_get(rhs_f);
-                    emit_f64_arith_op(&mut self.body, bin_op);
-                    self.body.local_set(wasm_local);
-                    self.free_f64_temp(rhs_f);
-                    self.free_f64_temp(lhs_f);
-                }
-                Ok(true)
-            }
-            VarStorage::Local {
-                slot,
-                wasm_local: Some(loc),
-                is_const: false,
-                tdz,
-            } => {
-                let mark = self.save_temps();
-                let cur_val = self.alloc_i64_temp();
-                let rhs_val = self.alloc_i64_temp();
-                let res_loc = self.alloc_i64_temp();
-                self.emit_read_local_to_stack(name, slot, Some(loc), tdz);
-                self.body.local_set(cur_val);
-                if !r_flags.cannot_gc() {
-                    let root = self.alloc_slot();
-                    self.body.local_get(self.l_faddr);
-                    self.body.local_get(cur_val);
-                    self.body.i64_store(3, root * 8);
-                }
-                self.emit_ir(arena, right, ValRepr::JsVal)?;
-                self.body.local_set(rhs_val);
-                self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
-                self.body.local_get(res_loc);
-                self.emit_write_local_from_stack(slot, Some(loc));
-                self.free_i64_temp(res_loc);
-                self.free_i64_temp(rhs_val);
-                self.free_i64_temp(cur_val);
-                self.restore_temps(mark);
-                Ok(true)
-            }
-            VarStorage::Env {
-                env_idx,
-                slot,
-                is_const: false,
-            } if self.env_hops(env_idx) == 0 => {
-                let mark = self.save_temps();
-                let cur_val = self.alloc_i64_temp();
-                let rhs_val = self.alloc_i64_temp();
-                let res_loc = self.alloc_i64_temp();
-                self.emit_env_get_hop0_val(slot, cur_val);
-                if !r_flags.cannot_gc() {
-                    let root = self.alloc_slot();
-                    self.body.local_get(self.l_faddr);
-                    self.body.local_get(cur_val);
-                    self.body.i64_store(3, root * 8);
-                }
-                self.emit_ir(arena, right, ValRepr::JsVal)?;
-                self.body.local_set(rhs_val);
-                self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
-                self.emit_env_set_hop0_val(slot, res_loc);
-                self.free_i64_temp(res_loc);
-                self.free_i64_temp(rhs_val);
-                self.free_i64_temp(cur_val);
-                self.restore_temps(mark);
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_assign_member_named_discard(
-        &mut self,
-        arena: &IrArena<'_>,
-        op: AssignOp,
-        obj: IrId,
-        obj_ast: &Expr,
-        name: &str,
-        right: IrId,
-        right_ast: &Expr,
-    ) -> CompileResult<()> {
-        let obj_flags = arena.get(obj).flags;
-        let r_flags = arena.get(right).flags;
-        let cse = self.resolve_prop_cse_var(obj_ast).and_then(|v| {
-            self.lookup_prop_cse(v, name)
-                .map(|(s, b, _, sa)| (v, s, b, sa))
-        });
-
-        if op == AssignOp::Assign {
-            let mark = self.save_temps();
-            let obj_val = self.alloc_i64_temp();
-            let val_loc = self.alloc_i64_temp();
-            self.emit_ir(arena, obj, ValRepr::JsVal)?;
-            self.body.local_set(obj_val);
-            if !r_flags.cannot_gc() && !obj_flags.is_const_local() {
-                let root = self.alloc_slot();
-                self.body.local_get(self.l_faddr);
-                self.body.local_get(obj_val);
-                self.body.i64_store(3, root * 8);
-            }
-            self.emit_ir(arena, right, ValRepr::JsVal)?;
-            self.body.local_set(val_loc);
-            let sym = self.mc.intern_sym(name);
-            self.emit_set_prop_ic_val_cse(obj_val, cse, sym, val_loc);
-            self.free_i64_temp(val_loc);
-            self.free_i64_temp(obj_val);
-            self.restore_temps(mark);
-            return Ok(());
-        }
-
-        let bin_op = compound_fast_binop(op).expect("ir only builds fast compound ops");
-        if let Some((var_loc, shape_loc, slots_base_loc, set_addr)) = cse {
-            return self.emit_compound_member_assign_cse(
-                obj_ast,
-                name,
-                bin_op,
-                right_ast,
-                var_loc,
-                shape_loc,
-                slots_base_loc,
-                set_addr,
-            );
-        }
-        let mark = self.save_temps();
-        let obj_val = self.alloc_i64_temp();
-        let cur_val = self.alloc_i64_temp();
-        let rhs_val = self.alloc_i64_temp();
-        let res_loc = self.alloc_i64_temp();
-        self.emit_ir(arena, obj, ValRepr::JsVal)?;
-        self.body.local_set(obj_val);
-        if !obj_flags.is_const_local() {
-            let root = self.alloc_slot();
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(obj_val);
-            self.body.i64_store(3, root * 8);
-        }
-        let sym = self.mc.intern_sym(name);
-        self.emit_get_prop_ic_val(obj_val, sym, cur_val);
-        if !r_flags.cannot_gc() {
-            let root = self.alloc_slot();
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(cur_val);
-            self.body.i64_store(3, root * 8);
-        }
-        if matches!(bin_op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
-            && r_flags.prefers_f64()
-        {
-            let rhs_f = self.alloc_f64_temp();
-            self.emit_ir(arena, right, ValRepr::Float64)?;
-            self.body.local_set(rhs_f);
-            self.emit_binop_any_f64(bin_op, cur_val, rhs_f, res_loc);
-            self.free_f64_temp(rhs_f);
-        } else {
-            self.emit_ir(arena, right, ValRepr::JsVal)?;
-            self.body.local_set(rhs_val);
-            self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
-        }
-        self.emit_set_prop_ic_val(obj_val, sym, res_loc);
-        self.free_i64_temp(res_loc);
-        self.free_i64_temp(rhs_val);
-        self.free_i64_temp(cur_val);
-        self.free_i64_temp(obj_val);
-        self.restore_temps(mark);
-        Ok(())
-    }
-
-    fn emit_assign_member_computed_discard(
-        &mut self,
-        arena: &IrArena<'_>,
-        obj: IrId,
-        key: IrId,
-        right: IrId,
-    ) -> CompileResult<()> {
-        let obj_flags = arena.get(obj).flags;
-        let key_flags = arena.get(key).flags;
-        let r_flags = arena.get(right).flags;
-
-        let mark = self.save_temps();
-        let obj_val = self.alloc_i64_temp();
-        let key_val = self.alloc_i64_temp();
-        let val_loc = self.alloc_i64_temp();
-        self.emit_ir(arena, obj, ValRepr::JsVal)?;
-        self.body.local_set(obj_val);
-        if (!key_flags.cannot_gc() || !r_flags.cannot_gc()) && !obj_flags.is_const_local() {
-            let root = self.alloc_slot();
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(obj_val);
-            self.body.i64_store(3, root * 8);
-        }
-        if key_flags.is_unboxed_int() {
-            self.emit_ir(arena, key, ValRepr::Int64)?;
-            self.body.local_set(key_val);
-            self.emit_ir(arena, right, ValRepr::JsVal)?;
-            self.body.local_set(val_loc);
-            self.emit_set_elem_fast_int_val(obj_val, key_val, val_loc);
-        } else {
-            self.emit_ir(arena, key, ValRepr::JsVal)?;
-            self.body.local_set(key_val);
-            if !r_flags.cannot_gc() && !key_flags.is_const_local() {
-                let root = self.alloc_slot();
-                self.body.local_get(self.l_faddr);
-                self.body.local_get(key_val);
-                self.body.i64_store(3, root * 8);
-            }
-            self.emit_ir(arena, right, ValRepr::JsVal)?;
-            self.body.local_set(val_loc);
-            self.emit_set_elem_fast_val(obj_val, key_val, val_loc);
-        }
-        self.free_i64_temp(val_loc);
-        self.free_i64_temp(key_val);
-        self.free_i64_temp(obj_val);
-        self.restore_temps(mark);
         Ok(())
     }
 }
 
 #[inline]
-fn emit_i32_bitop(body: &mut crate::wasm_emit::FuncBody, op: BinOp) {
+pub(super) fn emit_i32_bitop(body: &mut crate::wasm_emit::FuncBody, op: BinOp) {
     match op {
         BinOp::BitAnd => body.i32_and(),
         BinOp::BitOr => body.i32_or(),

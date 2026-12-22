@@ -17,13 +17,12 @@ use crate::abi::{
     BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR,
 };
 use crate::ast::{
-    AssignOp, AssignTarget, BinOp, CallArg, Expr, LogicOp, MemberProp, UnaryOp, UpdateOp,
+    AssignOp, AssignTarget, BinOp, CallArg, Expr, LogicOp, MemberProp, Pattern, UnaryOp, UpdateOp,
 };
 use crate::value::{JsValue, to_int32, to_uint32};
 
 use super::VarStorage;
-use super::capture::is_anonymous_fn_def;
-use super::fast_ops::{compound_fast_binop, is_fast_binop, is_fast_cmp};
+use super::fast_ops::is_fast_cmp;
 use super::num_analysis::as_safe_i64_lit;
 
 /// Inline stack capacity before spilling to a heap `Vec`.
@@ -48,6 +47,9 @@ pub(super) enum ValRepr {
     BoolI32,
     /// Value discarded (nothing left on the WASM stack).
     Discard,
+    /// Store NaN-boxed 64-bit [`JsValue`] into relative `ShadowStack` slot
+    /// `u32`, leaving the WASM operand stack unchanged.
+    Slot(u32),
 }
 
 /// Statically inferred primary type of an [`IrNode`].
@@ -180,42 +182,45 @@ pub(super) enum IrKind<'ast> {
     Empty,
     /// Compile-time folded primitive constant (`Number`, `Bool`, `Null`, `Undefined`).
     Const(JsValue),
-    /// Fast register-ABI `this` load.
+    /// `this` value (handles captured `$this`, fast-reg, suspendable, and standard ABI).
     This,
     /// Identifier read with binding resolved once during lowering.
     Ident {
         name: &'ast str,
         storage: Option<VarStorage>,
     },
-    /// Unary operator (`!`, `-`, `+`, `~`).
-    Unary {
-        op: UnaryOp,
-        arg: IrId,
-        raw: &'ast Expr,
-    },
-    /// Binary arithmetic, bitwise, or comparison operator.
-    Binary {
-        op: BinOp,
-        lhs: IrId,
-        rhs: IrId,
-        raw: &'ast Expr,
-    },
-    /// Short-circuit logical `&&` / `||` (fast-pathed for `ValRepr::BoolI32`).
-    Logical {
-        op: LogicOp,
-        lhs: IrId,
-        rhs: IrId,
-        raw: &'ast Expr,
-    },
+    /// `typeof ident` where `ident` has no lexical binding (never throws `ReferenceError`).
+    TypeofUndeclared(&'ast str),
+    /// `delete expr` (`Member`, `Ident`, or general expression).
+    Delete(&'ast Expr),
+    /// Unary operator (`!`, `-`, `+`, `~`, `typeof`, `void`).
+    Unary { op: UnaryOp, arg: IrId },
+    /// Binary arithmetic, bitwise, comparison, `**`, `in`, or `instanceof` operator.
+    Binary { op: BinOp, lhs: IrId, rhs: IrId },
+    /// Short-circuit logical `&&`, `||`, or `??`.
+    Logical { op: LogicOp, lhs: IrId, rhs: IrId },
     /// Ternary `test ? cons : alt`.
     Conditional { test: IrId, cons: IrId, alt: IrId },
-    /// Non-optional named property access `obj.name`.
+    /// Comma sequence `(e1, e2, ..., en)`.
+    Sequence(&'ast [Expr]),
+    /// Named property access `obj.name` or `obj?.name`.
     MemberNamed {
         obj_ast: &'ast Expr,
         name: &'ast str,
+        optional: bool,
     },
-    /// Non-optional computed element access `obj[key]`.
-    MemberComputed { obj: IrId, key: IrId },
+    /// Computed element access `obj[key]` or `obj?.[key]`.
+    MemberComputed {
+        obj: IrId,
+        key: IrId,
+        optional: bool,
+    },
+    /// Private field/method access `obj.#name` or `obj?.#name`.
+    MemberPrivate {
+        obj_ast: &'ast Expr,
+        name: &'ast str,
+        optional: bool,
+    },
     /// Guarded intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)`.
     MathUnary {
         math_op: u32,
@@ -233,22 +238,22 @@ pub(super) enum IrKind<'ast> {
         callee: &'ast Expr,
         args: &'ast [CallArg],
     },
-    /// `++x` / `--x` / `x++` / `x--` on an identifier (fast-pathed when discarded).
-    UpdateIdent {
+    /// `++target` / `--target` / `target++` / `target--` on any `AssignTarget`.
+    Update {
         op: UpdateOp,
-        name: &'ast str,
+        prefix: bool,
+        target: &'ast AssignTarget,
         storage: Option<VarStorage>,
-        raw: &'ast Expr,
     },
-    /// `x = rhs` or `x op= rhs` on an identifier (fast-pathed when discarded).
+    /// `x = rhs`, `x op= rhs`, or `x &&=/||=/??= rhs` on an identifier.
     AssignIdent {
         op: AssignOp,
         name: &'ast str,
         storage: Option<VarStorage>,
         right: IrId,
-        raw: &'ast Expr,
+        right_ast: &'ast Expr,
     },
-    /// `obj.prop = rhs` or `obj.prop op= rhs` (fast-pathed when discarded).
+    /// `obj.prop = rhs`, `obj.prop op= rhs`, or logical assign.
     AssignMemberNamed {
         op: AssignOp,
         obj: IrId,
@@ -256,14 +261,27 @@ pub(super) enum IrKind<'ast> {
         name: &'ast str,
         right: IrId,
         right_ast: &'ast Expr,
-        raw: &'ast Expr,
     },
-    /// `obj[key] = rhs` (fast-pathed when discarded).
+    /// `obj[key] = rhs`, `obj[key] op= rhs`, or logical assign.
     AssignMemberComputed {
+        op: AssignOp,
         obj: IrId,
         key: IrId,
         right: IrId,
-        raw: &'ast Expr,
+        right_ast: &'ast Expr,
+    },
+    /// `obj.#priv = rhs`, `obj.#priv op= rhs`, or logical assign.
+    AssignMemberPrivate {
+        op: AssignOp,
+        obj_ast: &'ast Expr,
+        name: &'ast str,
+        right_ast: &'ast Expr,
+    },
+    /// Destructuring assignment `[a, b] = rhs` or `({a} = rhs)`.
+    AssignPattern {
+        op: AssignOp,
+        pat: &'ast Pattern,
+        right_ast: &'ast Expr,
     },
     /// Cold or general expression lowered via slot-based `compile_expr`.
     Opaque(&'ast Expr),
@@ -291,8 +309,7 @@ pub(super) trait IrEnv {
     fn resolve_var(&self, name: &str) -> Option<VarStorage>;
     fn has_direct_eval(&self) -> bool;
     fn is_direct_eval(&self) -> bool;
-    fn is_fast_reg(&self) -> bool;
-    fn uses_captured_this(&self) -> bool;
+    fn is_suspendable(&self) -> bool;
 }
 
 /// Contiguous flat arena of [`IrNode`]s for a single lowered expression tree.
@@ -360,7 +377,7 @@ impl<'ast> IrArena<'ast> {
                 ty: IrType::Any,
                 flags: IrFlags::CANNOT_GC,
             }),
-            Expr::This if env.is_fast_reg() && !env.uses_captured_this() => self.push(IrNode {
+            Expr::This => self.push(IrNode {
                 kind: IrKind::This,
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
@@ -410,6 +427,22 @@ impl<'ast> IrArena<'ast> {
                     flags,
                 })
             }
+            Expr::Unary(UnaryOp::Typeof, inner) if matches!(inner.as_ref(), Expr::Ident(name) if env.resolve_var(name).is_none()) =>
+            {
+                let Expr::Ident(name) = inner.as_ref() else {
+                    unreachable!();
+                };
+                self.push(IrNode {
+                    kind: IrKind::TypeofUndeclared(name.as_str()),
+                    ty: IrType::Any,
+                    flags: IrFlags::NONE,
+                })
+            }
+            Expr::Unary(UnaryOp::Delete, inner) => self.push(IrNode {
+                kind: IrKind::Delete(inner),
+                ty: IrType::Bool,
+                flags: IrFlags::NONE,
+            }),
             Expr::Unary(op, inner) => {
                 let arg_id = self.lower_expr(env, inner);
                 let arg = *self.get(arg_id);
@@ -459,7 +492,6 @@ impl<'ast> IrArena<'ast> {
                     kind: IrKind::Unary {
                         op: *op,
                         arg: arg_id,
-                        raw: expr,
                     },
                     ty,
                     flags,
@@ -545,19 +577,14 @@ impl<'ast> IrArena<'ast> {
                 } else {
                     IrType::Any
                 };
-                let kind = if is_fast_binop(*op) || is_fast_cmp(*op) {
-                    IrKind::Binary {
-                        op: *op,
-                        lhs: l_id,
-                        rhs: r_id,
-                        raw: expr,
-                    }
-                } else {
-                    IrKind::Opaque(expr)
+                let kind = IrKind::Binary {
+                    op: *op,
+                    lhs: l_id,
+                    rhs: r_id,
                 };
                 self.push(IrNode { kind, ty, flags })
             }
-            Expr::Logical(op @ (LogicOp::And | LogicOp::Or), lhs, rhs) => {
+            Expr::Logical(op, lhs, rhs) => {
                 let l_id = self.lower_expr(env, lhs);
                 let r_id = self.lower_expr(env, rhs);
                 self.push(IrNode {
@@ -565,7 +592,6 @@ impl<'ast> IrArena<'ast> {
                         op: *op,
                         lhs: l_id,
                         rhs: r_id,
-                        raw: expr,
                     },
                     ty: IrType::Any,
                     flags: IrFlags::NONE,
@@ -591,14 +617,20 @@ impl<'ast> IrArena<'ast> {
                     flags,
                 })
             }
+            Expr::Sequence(list) => self.push(IrNode {
+                kind: IrKind::Sequence(list),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
             Expr::Member {
                 obj,
                 prop: MemberProp::Named(name),
-                optional: false,
+                optional,
             } => self.push(IrNode {
                 kind: IrKind::MemberNamed {
                     obj_ast: obj,
                     name: name.as_str(),
+                    optional: *optional,
                 },
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
@@ -606,7 +638,7 @@ impl<'ast> IrArena<'ast> {
             Expr::Member {
                 obj,
                 prop: MemberProp::Computed(key),
-                optional: false,
+                optional,
             } => {
                 let obj_id = self.lower_expr(env, obj);
                 let key_id = self.lower_expr(env, key);
@@ -614,39 +646,48 @@ impl<'ast> IrArena<'ast> {
                     kind: IrKind::MemberComputed {
                         obj: obj_id,
                         key: key_id,
+                        optional: *optional,
                     },
                     ty: IrType::Any,
                     flags: IrFlags::NONE,
                 })
             }
+            Expr::Member {
+                obj,
+                prop: MemberProp::Private(name),
+                optional,
+            } => self.push(IrNode {
+                kind: IrKind::MemberPrivate {
+                    obj_ast: obj,
+                    name: name.as_str(),
+                    optional: *optional,
+                },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
             Expr::Call {
                 callee,
                 args,
                 optional: false,
             } => self.lower_call(env, expr, callee, args),
-            Expr::Update {
-                op,
-                target: AssignTarget::Ident(name),
-                ..
-            } => {
-                let storage = env.resolve_var(name);
+            Expr::Update { op, prefix, target } => {
+                let storage = match target {
+                    AssignTarget::Ident(name) => env.resolve_var(name),
+                    _ => None,
+                };
                 self.push(IrNode {
-                    kind: IrKind::UpdateIdent {
+                    kind: IrKind::Update {
                         op: *op,
-                        name: name.as_str(),
+                        prefix: *prefix,
+                        target,
                         storage,
-                        raw: expr,
                     },
                     ty: IrType::Any,
                     flags: IrFlags::NONE,
                 })
             }
-            Expr::Assign {
-                op,
-                left: AssignTarget::Ident(name),
-                right,
-            } if *op != AssignOp::Assign || !is_anonymous_fn_def(right) => {
-                if *op == AssignOp::Assign || compound_fast_binop(*op).is_some() {
+            Expr::Assign { op, left, right } => match left {
+                AssignTarget::Ident(name) => {
                     let storage = env.resolve_var(name);
                     let r_id = self.lower_expr(env, right);
                     self.push(IrNode {
@@ -655,67 +696,73 @@ impl<'ast> IrArena<'ast> {
                             name: name.as_str(),
                             storage,
                             right: r_id,
-                            raw: expr,
+                            right_ast: right,
                         },
                         ty: IrType::Any,
                         flags: IrFlags::NONE,
                     })
-                } else {
+                }
+                AssignTarget::Member {
+                    obj,
+                    prop: MemberProp::Named(name),
+                } => {
+                    let obj_id = self.lower_expr(env, obj);
+                    let r_id = self.lower_expr(env, right);
                     self.push(IrNode {
-                        kind: IrKind::Opaque(expr),
+                        kind: IrKind::AssignMemberNamed {
+                            op: *op,
+                            obj: obj_id,
+                            obj_ast: obj,
+                            name: name.as_str(),
+                            right: r_id,
+                            right_ast: right,
+                        },
                         ty: IrType::Any,
                         flags: IrFlags::NONE,
                     })
                 }
-            }
-            Expr::Assign {
-                op,
-                left:
-                    AssignTarget::Member {
-                        obj,
-                        prop: MemberProp::Named(name),
-                    },
-                right,
-            } if *op == AssignOp::Assign || compound_fast_binop(*op).is_some() => {
-                let obj_id = self.lower_expr(env, obj);
-                let r_id = self.lower_expr(env, right);
-                self.push(IrNode {
-                    kind: IrKind::AssignMemberNamed {
+                AssignTarget::Member {
+                    obj,
+                    prop: MemberProp::Computed(key),
+                } => {
+                    let obj_id = self.lower_expr(env, obj);
+                    let key_id = self.lower_expr(env, key);
+                    let r_id = self.lower_expr(env, right);
+                    self.push(IrNode {
+                        kind: IrKind::AssignMemberComputed {
+                            op: *op,
+                            obj: obj_id,
+                            key: key_id,
+                            right: r_id,
+                            right_ast: right,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    })
+                }
+                AssignTarget::Member {
+                    obj,
+                    prop: MemberProp::Private(name),
+                } => self.push(IrNode {
+                    kind: IrKind::AssignMemberPrivate {
                         op: *op,
-                        obj: obj_id,
                         obj_ast: obj,
                         name: name.as_str(),
-                        right: r_id,
                         right_ast: right,
-                        raw: expr,
                     },
                     ty: IrType::Any,
                     flags: IrFlags::NONE,
-                })
-            }
-            Expr::Assign {
-                op: AssignOp::Assign,
-                left:
-                    AssignTarget::Member {
-                        obj,
-                        prop: MemberProp::Computed(key),
-                    },
-                right,
-            } => {
-                let obj_id = self.lower_expr(env, obj);
-                let key_id = self.lower_expr(env, key);
-                let r_id = self.lower_expr(env, right);
-                self.push(IrNode {
-                    kind: IrKind::AssignMemberComputed {
-                        obj: obj_id,
-                        key: key_id,
-                        right: r_id,
-                        raw: expr,
+                }),
+                AssignTarget::Pattern(pat) => self.push(IrNode {
+                    kind: IrKind::AssignPattern {
+                        op: *op,
+                        pat,
+                        right_ast: right,
                     },
                     ty: IrType::Any,
                     flags: IrFlags::NONE,
-                })
-            }
+                }),
+            },
             _ => self.push(IrNode {
                 kind: IrKind::Opaque(expr),
                 ty: IrType::Any,
@@ -731,6 +778,13 @@ impl<'ast> IrArena<'ast> {
         callee: &'ast Expr,
         args: &'ast [CallArg],
     ) -> IrId {
+        if env.is_suspendable() {
+            return self.push(IrNode {
+                kind: IrKind::Opaque(raw),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            });
+        }
         if let Expr::Member {
             obj,
             prop: prop @ MemberProp::Named(method),
@@ -957,7 +1011,7 @@ mod tests {
     struct MockEnv {
         vars: HashMap<String, VarStorage>,
         has_direct_eval: bool,
-        is_fast_reg: bool,
+        is_suspendable: bool,
     }
 
     impl MockEnv {
@@ -965,7 +1019,7 @@ mod tests {
             Self {
                 vars: HashMap::default(),
                 has_direct_eval: false,
-                is_fast_reg: true,
+                is_suspendable: false,
             }
         }
     }
@@ -980,11 +1034,8 @@ mod tests {
         fn is_direct_eval(&self) -> bool {
             false
         }
-        fn is_fast_reg(&self) -> bool {
-            self.is_fast_reg
-        }
-        fn uses_captured_this(&self) -> bool {
-            false
+        fn is_suspendable(&self) -> bool {
+            self.is_suspendable
         }
     }
 
@@ -1135,5 +1186,108 @@ mod tests {
         assert!(arena.len() > INLINE_CAP);
         assert!(arena.get(root).flags.is_pure_number());
         assert!(arena.get(root).flags.cannot_gc());
+    }
+
+    #[test]
+    fn ir_lowers_typeof_undeclared_delete_nullish_pow_optional_and_suspendable() {
+        let mut env = MockEnv::new();
+        env.vars.insert(
+            "declared".to_owned(),
+            VarStorage::Local {
+                slot: 0,
+                wasm_local: Some(3),
+                is_const: false,
+                tdz: true,
+            },
+        );
+        let mut arena = IrArena::new();
+
+        // `typeof missing` -> TypeofUndeclared (never throws ReferenceError).
+        let e_typeof_missing =
+            Expr::Unary(UnaryOp::Typeof, Box::new(Expr::Ident("missing".to_owned())));
+        let id = arena.lower_expr(&env, &e_typeof_missing);
+        assert!(matches!(
+            arena.get(id).kind,
+            IrKind::TypeofUndeclared("missing")
+        ));
+
+        // `typeof declared` -> regular Unary(Typeof) so TDZ check runs.
+        let e_typeof_decl = Expr::Unary(
+            UnaryOp::Typeof,
+            Box::new(Expr::Ident("declared".to_owned())),
+        );
+        let id = arena.lower_expr(&env, &e_typeof_decl);
+        assert!(matches!(
+            arena.get(id).kind,
+            IrKind::Unary {
+                op: UnaryOp::Typeof,
+                ..
+            }
+        ));
+
+        // `delete x` -> IrKind::Delete without lowering `x`.
+        let e_del = Expr::Unary(UnaryOp::Delete, Box::new(Expr::Ident("missing".to_owned())));
+        let id = arena.lower_expr(&env, &e_del);
+        assert!(matches!(arena.get(id).kind, IrKind::Delete(_)));
+
+        // `a ?? b` -> IrKind::Logical(Nullish).
+        let e_nullish = Expr::Logical(
+            LogicOp::Nullish,
+            Box::new(Expr::Ident("declared".to_owned())),
+            Box::new(Expr::Number(1.0)),
+        );
+        let id = arena.lower_expr(&env, &e_nullish);
+        assert!(matches!(
+            arena.get(id).kind,
+            IrKind::Logical {
+                op: LogicOp::Nullish,
+                ..
+            }
+        ));
+
+        // `a ** b`, `a in b`, `a instanceof b` -> IrKind::Binary (not Opaque).
+        for op in [BinOp::Pow, BinOp::In, BinOp::Instanceof] {
+            let mut op_arena = IrArena::new();
+            let e = Expr::Binary(
+                op,
+                Box::new(Expr::Ident("declared".to_owned())),
+                Box::new(Expr::Number(2.0)),
+            );
+            let id = op_arena.lower_expr(&env, &e);
+            assert!(matches!(
+                op_arena.get(id).kind,
+                IrKind::Binary { op: got, .. } if got == op
+            ));
+        }
+
+        // `a?.b` -> IrKind::MemberNamed { optional: true }.
+        let e_opt = Expr::Member {
+            obj: Box::new(Expr::Ident("declared".to_owned())),
+            prop: MemberProp::Named("b".to_owned()),
+            optional: true,
+        };
+        let id = arena.lower_expr(&env, &e_opt);
+        assert!(matches!(
+            arena.get(id).kind,
+            IrKind::MemberNamed {
+                name: "b",
+                optional: true,
+                ..
+            }
+        ));
+
+        // Suspendable functions skip `MathUnary` / `DirectCall` fast paths.
+        env.is_suspendable = true;
+        let e_math = Expr::Call {
+            callee: Box::new(Expr::Member {
+                obj: Box::new(Expr::Ident("Math".to_owned())),
+                prop: MemberProp::Named("sqrt".to_owned()),
+                optional: false,
+            }),
+            args: vec![CallArg::Expr(Expr::Number(9.0))],
+            optional: false,
+        };
+        let id = arena.lower_expr(&env, &e_math);
+        assert!(matches!(arena.get(id).kind, IrKind::Opaque(_)));
     }
 }
