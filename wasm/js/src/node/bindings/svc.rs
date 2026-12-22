@@ -5,8 +5,9 @@ use crate::node::{
     SVC_CRYPTO_CIPHER, SVC_CRYPTO_DH, SVC_CRYPTO_HASH, SVC_CRYPTO_HKDF, SVC_CRYPTO_HMAC,
     SVC_CRYPTO_KEYGEN, SVC_CRYPTO_PBKDF2, SVC_CRYPTO_SCRYPT, SVC_CRYPTO_SIGN, SVC_CRYPTO_VERIFY,
     SVC_OS_INFO, SVC_REALPATH, SVC_TLS_CLIENT_NEW, SVC_TLS_CLOSE, SVC_TLS_FEED, SVC_TLS_SERVER_NEW,
-    SVC_WORKER_POST, SVC_WORKER_SPAWN, SVC_WORKER_TERMINATE, SVC_ZLIB_CLOSE, SVC_ZLIB_FEED,
-    SVC_ZLIB_OP, SVC_ZLIB_OPEN, WireReader, WireWriter, arm_ipc_recv, normalize_posix_path,
+    SVC_TTY_INFO, SVC_TTY_SET_RAW, SVC_WORKER_POST, SVC_WORKER_SPAWN, SVC_WORKER_TERMINATE,
+    SVC_ZLIB_CLOSE, SVC_ZLIB_FEED, SVC_ZLIB_OP, SVC_ZLIB_OPEN, WireReader, WireWriter,
+    arm_ipc_recv, normalize_posix_path,
 };
 use crate::runtime::Runtime;
 use crate::value::{JsResult, JsValue};
@@ -43,6 +44,50 @@ pub(super) fn b_os_info(
     let bytes = call_svc(rt, SVC_OS_INFO, &[])?;
     let json_s = String::from_utf8_lossy(&bytes).into_owned();
     Ok(rt.alloc_string(json_s))
+}
+
+pub(super) fn b_tty_info(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd_f = arg_f64(rt, args, 0, -1.0)?;
+    let (is_tty, cols, rows) = if fd_f.is_finite()
+        && fd_f.fract() == 0.0
+        && (0.0..=2.0).contains(&fd_f)
+        && let Ok(bytes) = call_svc(rt, SVC_TTY_INFO, &(fd_f as u32).to_le_bytes())
+        && bytes.len() >= 5
+    {
+        (
+            bytes[0] != 0,
+            u16::from_le_bytes([bytes[1], bytes[2]]),
+            u16::from_le_bytes([bytes[3], bytes[4]]),
+        )
+    } else {
+        (false, 0, 0)
+    };
+    let obj = rt.alloc_ordinary_object();
+    let r = obj.as_object_ref().unwrap();
+    set_prop(rt, r, "isTTY", JsValue::from_bool(is_tty));
+    set_prop(rt, r, "columns", JsValue::from_i32(i32::from(cols)));
+    set_prop(rt, r, "rows", JsValue::from_i32(i32::from(rows)));
+    Ok(obj)
+}
+
+pub(super) fn b_tty_set_raw(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let enable = arg_bool(rt, args, 1);
+    let mut body = [0u8; 5];
+    body[0..4].copy_from_slice(&fd.to_le_bytes());
+    body[4] = u8::from(enable);
+    let _ = call_svc(rt, SVC_TTY_SET_RAW, &body)?;
+    Ok(JsValue::from_bool(enable))
 }
 
 pub(super) fn b_zlib_op(

@@ -1414,3 +1414,185 @@ main().catch((err) => { console.error(err); process.exit(1); });
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_tty_and_readline() {
+    let tmp = TempDir::new("tty_readline");
+    let script = tmp.path().join("tty_rl.mjs");
+    fs::write(
+        &script,
+        r#"
+import tty from 'node:tty';
+import readline from 'node:readline';
+import readlineP from 'node:readline/promises';
+import { PassThrough } from 'node:stream';
+
+async function main() {
+  // 1. node:tty isatty (non-TTY under piped test runner) & invalid fds
+  const isTtyOut = {
+    fd0: tty.isatty(0),
+    fd1: tty.isatty(1),
+    fdNeg: tty.isatty(-1),
+    fdHigh: tty.isatty(9999),
+    fdStr: tty.isatty('0'),
+    procStdoutTty: Boolean(process.stdout.isTTY),
+  };
+
+  // 2. readline chunked line splitting (\r\n split across chunks, \r, \n, empty line, trailing partial)
+  const src1 = new PassThrough();
+  const rl1 = readline.createInterface({ input: src1, crlfDelay: Infinity });
+  const lines1 = [];
+  const closed1 = new Promise((res) => rl1.once('close', res));
+  rl1.on('line', (l) => lines1.push(l));
+  src1.write('first\r');
+  src1.write('\nsecond\n\nthird\rfourth');
+  src1.end();
+  await closed1;
+
+  // 3. for-await async iterator over readline Interface
+  const src2 = new PassThrough();
+  const rl2 = readline.createInterface({ input: src2 });
+  queueMicrotask(() => src2.end('alpha\nbeta\r\ngamma'));
+  const iterLines = [];
+  for await (const line of rl2) {
+    iterLines.push(line);
+  }
+
+  // 4. readline/promises question() + AbortSignal
+  const qIn = new PassThrough();
+  const qOut = new PassThrough();
+  const qOutChunks = [];
+  qOut.on('data', (c) => qOutChunks.push(c.toString()));
+  const rlQ = readlineP.createInterface({ input: qIn, output: qOut });
+  const pAns = rlQ.question('Name? ');
+  qIn.write('Ada\n');
+  const ans1 = await pAns;
+
+  const ac = new AbortController();
+  const pAborted = rlQ.question('Skip? ', { signal: ac.signal });
+  ac.abort();
+  let abortCode = null;
+  try {
+    await pAborted;
+  } catch (e) {
+    abortCode = e.code;
+  }
+  rlQ.close();
+
+  // 5. ANSI cursor/clear helpers & emitKeypressEvents
+  const ansiOut = new PassThrough();
+  const ansiBuf = [];
+  ansiOut.on('data', (c) => ansiBuf.push(c.toString()));
+  readline.cursorTo(ansiOut, 4, 2);
+  readline.moveCursor(ansiOut, 2, -1);
+  readline.clearLine(ansiOut, 0);
+  readline.clearScreenDown(ansiOut);
+
+  const kpStream = new PassThrough();
+  const keys = [];
+  readline.emitKeypressEvents(kpStream);
+  kpStream.on('keypress', (_s, k) => keys.push(`${k.name}:${k.ctrl}`));
+  kpStream.write('a\r\x03');
+
+  console.log(JSON.stringify({
+    isTtyOut,
+    lines1,
+    iterLines,
+    ans1,
+    qOutStr: qOutChunks.join(''),
+    abortCode,
+    ansi: ansiBuf.join(''),
+    keys,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn tty_real_pty_detects_tty_size_and_restores_raw_mode_on_exit() {
+    use std::ffi::CStr;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::{Command, Stdio};
+
+    // Allocate a Linux PTY pair using pure POSIX libc calls (`posix_openpt` / `grantpt` / `unlockpt` / `ptsname_r`).
+    // SAFETY: Standard POSIX PTY master open.
+    let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(master_raw >= 0, "posix_openpt failed");
+    // SAFETY: Valid owned PTY master fd.
+    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+    // SAFETY: Valid PTY master fd for `grantpt`/`unlockpt`.
+    assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+    // SAFETY: Valid PTY master fd for `unlockpt`.
+    assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+
+    let mut name_buf = [0 as libc::c_char; 128];
+    // SAFETY: Valid PTY master fd and stack buffer for `ptsname_r`.
+    let rc_pts =
+        unsafe { libc::ptsname_r(master.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len()) };
+    assert_eq!(rc_pts, 0);
+    // SAFETY: `ptsname_r` wrote a NUL-terminated path into `name_buf`.
+    let slave_path = unsafe { CStr::from_ptr(name_buf.as_ptr()) };
+    // SAFETY: Valid NUL-terminated slave PTY path.
+    let slave_raw = unsafe { libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(slave_raw >= 0, "open slave pty failed");
+    // SAFETY: Valid owned PTY slave fd.
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+    let ws = libc::winsize {
+        ws_row: 33,
+        ws_col: 111,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: Valid PTY slave fd and `winsize` struct for `TIOCSWINSZ`.
+    let rc_ws = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &raw const ws) };
+    assert_eq!(rc_ws, 0);
+
+    // Record initial slave termios (`ICANON | ECHO` enabled).
+    // SAFETY: `libc::termios` is POD and filled by `tcgetattr`.
+    let mut before: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid slave PTY fd.
+    let rc_before = unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut before) };
+    assert_eq!(rc_before, 0);
+    assert_ne!(before.c_lflag & libc::ICANON, 0);
+
+    let slave_for_in = slave.try_clone().unwrap();
+    let slave_for_out = slave.try_clone().unwrap();
+    let script = r#"
+const tty = require('node:tty');
+process.stdin.setRawMode(true);
+const ok = tty.isatty(0) && tty.isatty(1) && process.stdin.isTTY && process.stdout.isTTY
+  && process.stdin.isRaw === true
+  && process.stdout.columns === 111 && process.stdout.rows === 33;
+process.exit(ok ? 0 : 2);
+"#;
+    let status = Command::new(shojs_bin())
+        .args(["-e", script])
+        .stdin(Stdio::from(slave_for_in))
+        .stdout(Stdio::from(slave_for_out))
+        .stderr(Stdio::piped())
+        .status()
+        .expect("spawn shojs on pty");
+    assert_eq!(status.code(), Some(0), "shojs PTY check failed");
+
+    // Verify `HostServiceBroker::shutdown`/`Drop` restored canonical & echo mode!
+    // SAFETY: `libc::termios` is POD and filled by `tcgetattr`.
+    let mut after: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid slave PTY fd (still open).
+    let rc_after = unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut after) };
+    assert_eq!(rc_after, 0);
+    assert_ne!(
+        after.c_lflag & libc::ICANON,
+        0,
+        "HostServiceBroker must restore ICANON on exit after setRawMode(true)"
+    );
+    assert_ne!(
+        after.c_lflag & libc::ECHO,
+        0,
+        "HostServiceBroker must restore ECHO on exit after setRawMode(true)"
+    );
+}

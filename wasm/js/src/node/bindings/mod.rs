@@ -41,8 +41,9 @@ use svc::{
     b_crypto_cipher, b_crypto_dh, b_crypto_hash, b_crypto_hkdf, b_crypto_hmac, b_crypto_keygen,
     b_crypto_pbkdf2, b_crypto_scrypt, b_crypto_sign, b_crypto_verify, b_fs_is_dir_writable,
     b_fs_realpath_sync, b_os_info, b_tls_client_new, b_tls_close, b_tls_feed, b_tls_server_new,
-    b_worker_parent_post, b_worker_post, b_worker_set_handler, b_worker_set_ref, b_worker_spawn,
-    b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op, b_zlib_open,
+    b_tty_info, b_tty_set_raw, b_worker_parent_post, b_worker_post, b_worker_set_handler,
+    b_worker_set_ref, b_worker_spawn, b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op,
+    b_zlib_open,
 };
 use vm::{
     b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_is_file_esm,
@@ -1632,6 +1633,8 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
 
     // Service Broker: OS / Zlib / Crypto / TLS / Workers
     register_binding_fn(rt, r, "osInfo", b_os_info, 0);
+    register_binding_fn(rt, r, "ttyInfo", b_tty_info, 1);
+    register_binding_fn(rt, r, "ttySetRaw", b_tty_set_raw, 2);
     register_binding_fn(rt, r, "zlibOp", b_zlib_op, 3);
     register_binding_fn(rt, r, "zlibOpen", b_zlib_open, 2);
     register_binding_fn(rt, r, "zlibFeed", b_zlib_feed, 3);

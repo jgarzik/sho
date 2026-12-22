@@ -78,6 +78,7 @@ mod tests {
                 ring::OP_FS_LINK,
                 ring::OP_FS_SYMLINK,
                 ring::OP_FS_READLINK,
+                ring::OP_FS_CHMOD,
             ],
         );
         assert_unique(
@@ -157,6 +158,8 @@ mod tests {
                 broker::SVC_OS_INFO,
                 broker::SVC_CHDIR,
                 broker::SVC_REALPATH,
+                broker::SVC_TTY_INFO,
+                broker::SVC_TTY_SET_RAW,
             ],
         );
         assert_unique(

@@ -114,6 +114,100 @@ impl HostServiceBroker {
         out.extend_from_slice(canon.to_string_lossy().as_bytes());
         Ok(())
     }
+
+    pub(super) fn handle_tty_info(
+        &self,
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        if body.len() < 4 {
+            return Err(ServiceError::new("EINVAL: tty info requires 4-byte fd"));
+        }
+        let fd = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        // Only expose TTY metadata for stdio descriptors (0, 1, 2) so guests
+        // cannot probe arbitrary host process file descriptors.
+        if fd > 2 {
+            out.extend_from_slice(&[0u8; 5]);
+            return Ok(());
+        }
+        // SAFETY: `isatty` is a read-only POSIX query on stdio fd `0..=2`.
+        let is_tty = unsafe { libc::isatty(fd as libc::c_int) } == 1;
+        let (cols, rows) = if is_tty {
+            // SAFETY: `libc::winsize` is POD and zero-initialized before `TIOCGWINSZ`.
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            // SAFETY: Valid stdio TTY fd and writable `libc::winsize` pointer.
+            let rc = unsafe { libc::ioctl(fd as libc::c_int, libc::TIOCGWINSZ, &raw mut ws) };
+            if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+                (ws.ws_col, ws.ws_row)
+            } else {
+                (80u16, 24u16)
+            }
+        } else {
+            (0u16, 0u16)
+        };
+        out.push(u8::from(is_tty));
+        out.extend_from_slice(&cols.to_le_bytes());
+        out.extend_from_slice(&rows.to_le_bytes());
+        Ok(())
+    }
+
+    pub(super) fn handle_tty_set_raw(
+        &mut self,
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        if body.len() < 5 {
+            return Err(ServiceError::new(
+                "EINVAL: tty setRawMode requires [fd:u32, enable:u8]",
+            ));
+        }
+        let fd = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let enable = body[4] != 0;
+        if fd != 0 {
+            return Err(ServiceError::new(
+                "ENOTTY: setRawMode is only supported on stdin (fd 0)",
+            ));
+        }
+        // SAFETY: `isatty` is a read-only query on stdin (fd 0).
+        if unsafe { libc::isatty(0) } != 1 {
+            return Err(ServiceError::new("ENOTTY: stdin is not a TTY"));
+        }
+        if enable {
+            // SAFETY: `libc::termios` is POD and populated by `tcgetattr`.
+            let mut cur: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: Valid stdin TTY fd and writable `termios` pointer.
+            if unsafe { libc::tcgetattr(0, &raw mut cur) } != 0 {
+                return Err(ServiceError::new("EIO: tcgetattr failed"));
+            }
+            if self.saved_termios.is_none() {
+                self.saved_termios = Some(cur);
+            }
+            let mut raw = cur;
+            // Match libuv/Node.js `uv_tty_set_mode(UV_TTY_MODE_RAW)`: disable
+            // canonical input, echo, signals, and input translation while
+            // keeping output post-processing (`OPOST`) intact.
+            raw.c_iflag &= !(libc::BRKINT | libc::ICRNL | libc::INPCK | libc::ISTRIP | libc::IXON);
+            raw.c_cflag |= libc::CS8;
+            raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+            // SAFETY: Valid stdin TTY fd and initialized `termios` struct.
+            if unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &raw const raw) } != 0 {
+                return Err(ServiceError::new("EIO: tcsetattr failed"));
+            }
+        } else {
+            self.restore_tty_raw_mode();
+        }
+        out.push(u8::from(enable));
+        Ok(())
+    }
+
+    pub(super) fn restore_tty_raw_mode(&mut self) {
+        if let Some(orig) = self.saved_termios.take() {
+            // SAFETY: Restoring saved `termios` on stdin (fd 0).
+            let _ = unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &raw const orig) };
+        }
+    }
 }
 
 fn json_escape_str(s: &str) -> String {

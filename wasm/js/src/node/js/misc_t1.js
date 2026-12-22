@@ -737,4 +737,444 @@
     unsubscribe,
     tracingChannel,
   }));
+
+  // -------------------------------------------------------------------------
+  // node:tty
+  // -------------------------------------------------------------------------
+  const { EventEmitter } = internal;
+
+  function isatty(fd) {
+    if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) return false;
+    return Boolean(b.ttyInfo(fd).isTTY);
+  }
+
+  class TtyReadStream extends EventEmitter {
+    constructor(fd) {
+      super();
+      if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) {
+        throw new RangeError('Invalid file descriptor');
+      }
+      this.fd = fd;
+      this.isTTY = isatty(fd);
+      this.isRaw = false;
+      this.readable = true;
+      this._src = fd === 0 ? g.process.stdin : null;
+      if (this._src) {
+        this._src.on('data', (c) => this.emit('data', c));
+        this._src.on('end', () => this.emit('end'));
+      }
+    }
+
+    setRawMode(flag) {
+      const en = Boolean(flag);
+      b.ttySetRaw(this.fd, en);
+      this.isRaw = en;
+      return this;
+    }
+
+    resume() { if (this._src) this._src.resume(); return this; }
+    pause() { if (this._src) this._src.pause(); return this; }
+    destroy() { if (this._src) this._src.destroy(); return this; }
+  }
+
+  class TtyWriteStream extends EventEmitter {
+    constructor(fd) {
+      super();
+      if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) {
+        throw new RangeError('Invalid file descriptor');
+      }
+      this.fd = fd;
+      this.writable = true;
+      const info = b.ttyInfo(fd);
+      this.isTTY = info.isTTY;
+      this.columns = info.isTTY ? info.columns : undefined;
+      this.rows = info.isTTY ? info.rows : undefined;
+    }
+
+    getWindowSize() {
+      const info = b.ttyInfo(this.fd);
+      this.columns = info.isTTY ? info.columns : undefined;
+      this.rows = info.isTTY ? info.rows : undefined;
+      return [info.columns, info.rows];
+    }
+
+    getColorDepth(env = g.process.env) {
+      return internal.computeColorDepth(env, this.isTTY);
+    }
+
+    hasColors(count, env) {
+      if (typeof count === 'object' && count !== null) { env = count; count = 16; }
+      const depth = this.getColorDepth(env || g.process.env);
+      const needed = count === undefined ? 16 : Number(count);
+      return (1 << depth) >= needed;
+    }
+
+    write(chunk, encoding, cb) {
+      if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
+      const data = typeof chunk === 'string' ? b.encodeString(chunk, encoding || 'utf8') : chunk;
+      if (this.fd === 1 || this.fd === 2) {
+        b.writeStdio(this.fd, data);
+      } else {
+        b.fsWriteSync(this.fd, data, 0, data.length, null);
+      }
+      if (typeof cb === 'function') cb();
+      return true;
+    }
+
+    cursorTo(x, y, cb) { return internal.ansiCursorTo(this, x, y, cb); }
+    moveCursor(dx, dy, cb) { return internal.ansiMoveCursor(this, dx, dy, cb); }
+    clearLine(dir, cb) { return internal.ansiClearLine(this, dir, cb); }
+    clearScreenDown(cb) { return internal.ansiClearScreenDown(this, cb); }
+  }
+
+  internal.registerBuiltin('tty', () => ({
+    isatty,
+    ReadStream: TtyReadStream,
+    WriteStream: TtyWriteStream,
+  }));
+
+  // -------------------------------------------------------------------------
+  // node:readline & node:readline/promises
+  // -------------------------------------------------------------------------
+  const kKeypressAttached = Symbol('sho.keypressAttached');
+
+  function emitKeypressEvents(stream, iface) {
+    if (!stream || stream[kKeypressAttached]) return;
+    stream[kKeypressAttached] = true;
+    const onData = (chunk) => {
+      const str = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        const code = ch.charCodeAt(0);
+        let key;
+        if (ch === '\r') key = { sequence: ch, name: 'return', ctrl: false, meta: false, shift: false };
+        else if (ch === '\n') key = { sequence: ch, name: 'enter', ctrl: false, meta: false, shift: false };
+        else if (ch === '\t') key = { sequence: ch, name: 'tab', ctrl: false, meta: false, shift: false };
+        else if (ch === '\x7f' || ch === '\b') key = { sequence: ch, name: 'backspace', ctrl: false, meta: false, shift: false };
+        else if (code >= 1 && code <= 26) key = { sequence: ch, name: String.fromCharCode(code + 96), ctrl: true, meta: false, shift: false };
+        else key = { sequence: ch, name: ch.toLowerCase(), ctrl: false, meta: false, shift: ch !== ch.toLowerCase() };
+        stream.emit('keypress', ch, key);
+        if (iface && ch === '\x03') iface.emit('SIGINT');
+      }
+    };
+    stream.on('data', onData);
+  }
+
+  class ReadlineInterface extends EventEmitter {
+    constructor(inputOrOpts, output, completer, terminal) {
+      super();
+      let opts;
+      if (inputOrOpts && typeof inputOrOpts === 'object' && typeof inputOrOpts.on !== 'function') {
+        opts = inputOrOpts;
+      } else {
+        opts = { input: inputOrOpts, output, completer, terminal };
+      }
+      this.input = opts.input;
+      this.output = opts.output || null;
+      this.completer = typeof opts.completer === 'function' ? opts.completer : null;
+      this.terminal = opts.terminal !== undefined ? Boolean(opts.terminal) : Boolean(this.output && this.output.isTTY);
+      this._prompt = opts.prompt !== undefined ? String(opts.prompt) : '> ';
+      this.history = Array.isArray(opts.history) ? opts.history.slice() : [];
+      this.historySize = opts.historySize !== undefined ? Math.max(0, Number(opts.historySize) | 0) : 30;
+      this.removeHistoryDuplicates = Boolean(opts.removeHistoryDuplicates);
+      this.crlfDelay = opts.crlfDelay !== undefined ? Math.max(100, Number(opts.crlfDelay)) : 100;
+      this.line = '';
+      this.cursor = 0;
+      this.closed = false;
+      this._paused = false;
+      this._sawCR = false;
+      this._pendingLines = [];
+      this._questionCb = null;
+      this._questionAbortCleanup = null;
+
+      this._onData = (chunk) => this._handleChunk(chunk);
+      this._onEnd = () => this._handleEnd();
+      this._onError = (err) => this.emit('error', err);
+      this._onClose = () => this.close();
+
+      if (this.input && typeof this.input.on === 'function') {
+        this.input.on('data', this._onData);
+        this.input.on('end', this._onEnd);
+        this.input.on('error', this._onError);
+        this.input.on('close', this._onClose);
+      }
+    }
+
+    _pushHistory(line) {
+      if (this.historySize <= 0 || line.length === 0) return;
+      if (this.removeHistoryDuplicates) {
+        const idx = this.history.indexOf(line);
+        if (idx !== -1) this.history.splice(idx, 1);
+      }
+      this.history.unshift(line);
+      if (this.history.length > this.historySize) {
+        this.history.length = this.historySize;
+      }
+      this.emit('history', this.history);
+    }
+
+    _deliverLine(line) {
+      this._pushHistory(line);
+      if (this._questionCb) {
+        const cb = this._questionCb;
+        this._questionCb = null;
+        if (this._questionAbortCleanup) {
+          this._questionAbortCleanup();
+          this._questionAbortCleanup = null;
+        }
+        cb(line);
+      } else {
+        this.emit('line', line);
+      }
+    }
+
+    _flushPendingLines() {
+      while (!this._paused && !this.closed && this._pendingLines.length > 0) {
+        this._deliverLine(this._pendingLines.shift());
+      }
+    }
+
+    _handleChunk(chunk) {
+      if (this.closed) return;
+      const str = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      let start = 0;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (this._sawCR) {
+          this._sawCR = false;
+          if (ch === '\n') {
+            start = i + 1;
+            continue;
+          }
+        }
+        if (ch === '\r' || ch === '\n') {
+          const piece = str.slice(start, i);
+          const full = this.line + piece;
+          this.line = '';
+          this.cursor = 0;
+          if (ch === '\r') this._sawCR = true;
+          start = i + 1;
+          if (this._paused) {
+            this._pendingLines.push(full);
+          } else {
+            this._deliverLine(full);
+            if (this.closed) return;
+          }
+        }
+      }
+      if (start < str.length) {
+        this.line += str.slice(start);
+        this.cursor = this.line.length;
+      }
+    }
+
+    _handleEnd() {
+      if (this.closed) return;
+      this._sawCR = false;
+      if (this.line.length > 0) {
+        const trailing = this.line;
+        this.line = '';
+        this.cursor = 0;
+        if (this._paused) {
+          this._pendingLines.push(trailing);
+        } else {
+          this._deliverLine(trailing);
+        }
+      }
+      if (!this._paused) this.close();
+    }
+
+    setPrompt(prompt) { this._prompt = String(prompt); }
+    getPrompt() { return this._prompt; }
+
+    prompt(preserveCursor) {
+      if (this._paused) this.resume();
+      if (this.output && typeof this.output.write === 'function') {
+        this.output.write(this._prompt);
+      }
+      if (!preserveCursor) this.cursor = this.line.length;
+    }
+
+    write(data, key) {
+      if (this._paused) this.resume();
+      if (key && typeof key === 'object') {
+        if (key.ctrl && key.name === 'c') {
+          this.emit('SIGINT');
+          return;
+        }
+        if (key.name === 'return' || key.name === 'enter') {
+          this._handleChunk('\n');
+          return;
+        }
+      }
+      if (data !== null && data !== undefined) {
+        this._handleChunk(String(data));
+      }
+    }
+
+    question(query, options, cb) {
+      if (typeof options === 'function') { cb = options; options = undefined; }
+      if (typeof cb !== 'function') throw new TypeError('The "callback" argument must be of type function');
+      const signal = options && options.signal;
+      if (signal && signal.aborted) return;
+      if (this.output && typeof this.output.write === 'function' && query) {
+        this.output.write(String(query));
+      }
+      this._questionCb = cb;
+      if (signal) {
+        const onAbort = () => {
+          this._questionCb = null;
+          this._questionAbortCleanup = null;
+          if (this.output && typeof this.output.write === 'function') this.output.write('\r\n');
+          this.pause();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        this._questionAbortCleanup = () => signal.removeEventListener('abort', onAbort);
+      }
+      if (this._paused) this.resume();
+    }
+
+    pause() {
+      if (this._paused) return this;
+      this._paused = true;
+      if (this.input && typeof this.input.pause === 'function') this.input.pause();
+      this.emit('pause');
+      return this;
+    }
+
+    resume() {
+      if (!this._paused) return this;
+      this._paused = false;
+      if (this.input && typeof this.input.resume === 'function') this.input.resume();
+      this.emit('resume');
+      this._flushPendingLines();
+      if (this.input && this.input.readableEnded && !this.closed) this.close();
+      return this;
+    }
+
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      if (this._questionAbortCleanup) {
+        this._questionAbortCleanup();
+        this._questionAbortCleanup = null;
+      }
+      this._questionCb = null;
+      if (this.input && typeof this.input.off === 'function') {
+        this.input.off('data', this._onData);
+        this.input.off('end', this._onEnd);
+        this.input.off('error', this._onError);
+        this.input.off('close', this._onClose);
+        if (typeof this.input.pause === 'function') this.input.pause();
+      }
+      this.emit('close');
+    }
+
+    [Symbol.dispose]() { this.close(); }
+    async [Symbol.asyncDispose]() { this.close(); }
+
+    async *[Symbol.asyncIterator]() {
+      const queue = [];
+      let done = this.closed;
+      let err = null;
+      let notify = null;
+      const wake = () => { if (notify) { const f = notify; notify = null; f(); } };
+      const onLine = (line) => { queue.push(line); wake(); };
+      const onClose = () => { done = true; wake(); };
+      const onError = (e) => { err = e; done = true; wake(); };
+      this.on('line', onLine);
+      this.once('close', onClose);
+      this.once('error', onError);
+      try {
+        while (true) {
+          if (queue.length > 0) { yield queue.shift(); continue; }
+          if (err) throw err;
+          if (done) return;
+          await new Promise((r) => { notify = r; });
+        }
+      } finally {
+        this.off('line', onLine);
+        this.off('close', onClose);
+        this.off('error', onError);
+        this.close();
+      }
+    }
+  }
+
+  class ReadlinePromisesInterface extends ReadlineInterface {
+    question(query, options) {
+      const signal = options && options.signal;
+      if (signal && signal.aborted) {
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        err.code = 'ABORT_ERR';
+        return Promise.reject(err);
+      }
+      return new Promise((resolve, reject) => {
+        if (this.output && typeof this.output.write === 'function' && query) {
+          this.output.write(String(query));
+        }
+        const onClose = () => {
+          cleanup();
+          const err = new Error('readline was closed');
+          err.code = 'ERR_USE_AFTER_CLOSE';
+          reject(err);
+        };
+        const onAbort = () => {
+          cleanup();
+          if (this.output && typeof this.output.write === 'function') this.output.write('\r\n');
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          err.code = 'ABORT_ERR';
+          reject(err);
+        };
+        const cleanup = () => {
+          this.off('close', onClose);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          this._questionCb = null;
+          this._questionAbortCleanup = null;
+        };
+        this.once('close', onClose);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        this._questionCb = (answer) => {
+          cleanup();
+          resolve(answer);
+        };
+        if (this._paused) this.resume();
+      });
+    }
+  }
+
+  const readlinePromisesExports = {
+    Interface: ReadlinePromisesInterface,
+    Readline: class ReadlineBatch {
+      constructor(stream) { this._stream = stream; this._ops = []; }
+      cursorTo(x, y) { this._ops.push((s) => internal.ansiCursorTo(s, x, y)); return this; }
+      moveCursor(dx, dy) { this._ops.push((s) => internal.ansiMoveCursor(s, dx, dy)); return this; }
+      clearLine(dir) { this._ops.push((s) => internal.ansiClearLine(s, dir)); return this; }
+      clearScreenDown() { this._ops.push((s) => internal.ansiClearScreenDown(s)); return this; }
+      rollback() { this._ops.length = 0; return this; }
+      async commit() {
+        const ops = this._ops.splice(0, this._ops.length);
+        for (const fn of ops) fn(this._stream);
+      }
+    },
+    createInterface(inputOrOpts, output, completer, terminal) {
+      return new ReadlinePromisesInterface(inputOrOpts, output, completer, terminal);
+    },
+  };
+
+  internal.registerBuiltin('readline/promises', () => readlinePromisesExports);
+  internal.registerBuiltin('readline', () => ({
+    Interface: ReadlineInterface,
+    promises: readlinePromisesExports,
+    createInterface(inputOrOpts, output, completer, terminal) {
+      return new ReadlineInterface(inputOrOpts, output, completer, terminal);
+    },
+    cursorTo: internal.ansiCursorTo,
+    moveCursor: internal.ansiMoveCursor,
+    clearLine: internal.ansiClearLine,
+    clearScreenDown: internal.ansiClearScreenDown,
+    emitKeypressEvents,
+  }));
 });

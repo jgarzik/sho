@@ -657,8 +657,46 @@
   function makeStdioWritable(fd) {
     const s = new EventEmitter();
     s.fd = fd;
-    s.isTTY = false;
     s.writable = true;
+    let ttyCache = null;
+    const getTty = () => {
+      if (!ttyCache) ttyCache = b.ttyInfo(fd);
+      return ttyCache;
+    };
+    Object.defineProperty(s, 'isTTY', {
+      enumerable: true,
+      configurable: true,
+      get() { return getTty().isTTY; },
+      set(v) { ttyCache = { isTTY: Boolean(v), columns: getTty().columns, rows: getTty().rows }; },
+    });
+    Object.defineProperty(s, 'columns', {
+      enumerable: true,
+      configurable: true,
+      get() { const t = getTty(); return t.isTTY ? t.columns : undefined; },
+    });
+    Object.defineProperty(s, 'rows', {
+      enumerable: true,
+      configurable: true,
+      get() { const t = getTty(); return t.isTTY ? t.rows : undefined; },
+    });
+    s.getWindowSize = function getWindowSize() {
+      const t = b.ttyInfo(fd);
+      ttyCache = t;
+      return [t.columns, t.rows];
+    };
+    s.getColorDepth = function getColorDepth(env = g.process.env) {
+      return internal.computeColorDepth(env, s.isTTY);
+    };
+    s.hasColors = function hasColors(count, env) {
+      if (typeof count === 'object' && count !== null) { env = count; count = 16; }
+      const depth = s.getColorDepth(env || g.process.env);
+      const needed = count === undefined ? 16 : Number(count);
+      return (1 << depth) >= needed;
+    };
+    s.cursorTo = function cursorTo(x, y, cb) { return internal.ansiCursorTo(s, x, y, cb); };
+    s.moveCursor = function moveCursor(dx, dy, cb) { return internal.ansiMoveCursor(s, dx, dy, cb); };
+    s.clearLine = function clearLine(dir, cb) { return internal.ansiClearLine(s, dir, cb); };
+    s.clearScreenDown = function clearScreenDown(cb) { return internal.ansiClearScreenDown(s, cb); };
     s.write = function write(chunk, encoding, cb) {
       if (typeof encoding === 'function') {
         cb = encoding;
@@ -678,10 +716,89 @@
     return s;
   }
 
+  internal.computeColorDepth = function computeColorDepth(env, isTTY) {
+    const e = env || {};
+    if (e.FORCE_COLOR !== undefined && e.FORCE_COLOR !== '') {
+      const fc = String(e.FORCE_COLOR).toLowerCase();
+      if (fc === '0' || fc === 'false') return 1;
+      if (fc === '1' || fc === 'true') return 4;
+      if (fc === '2') return 8;
+      if (fc === '3') return 24;
+      return 4;
+    }
+    if (e.NO_COLOR !== undefined && e.NO_COLOR !== '') return 1;
+    if (e.NODE_DISABLE_COLORS !== undefined && e.NODE_DISABLE_COLORS !== '') return 1;
+    if (!isTTY) return 1;
+    const ct = String(e.COLORTERM || '').toLowerCase();
+    if (ct === 'truecolor' || ct === '24bit') return 24;
+    const term = String(e.TERM || '').toLowerCase();
+    if (term === 'dumb') return 1;
+    if (term.includes('256color')) return 8;
+    if (term.includes('color') || term.includes('xterm') || term.includes('screen') || term.includes('vt100') || term.includes('ansi')) return 4;
+    return 4;
+  };
+  internal.ansiCursorTo = function ansiCursorTo(stream, x, y, cb) {
+    if (typeof y === 'function') { cb = y; y = undefined; }
+    if (stream === null || stream === undefined) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    if (typeof x !== 'number') throw new TypeError('The "x" argument must be of type number');
+    const seq = typeof y === 'number' ? `\x1b[${y + 1};${x + 1}H` : `\x1b[${x + 1}G`;
+    return stream.write(seq, cb);
+  };
+  internal.ansiMoveCursor = function ansiMoveCursor(stream, dx, dy, cb) {
+    if (stream === null || stream === undefined) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    let seq = '';
+    if (dx < 0) seq += `\x1b[${-dx}D`;
+    else if (dx > 0) seq += `\x1b[${dx}C`;
+    if (dy < 0) seq += `\x1b[${-dy}A`;
+    else if (dy > 0) seq += `\x1b[${dy}B`;
+    if (!seq) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    return stream.write(seq, cb);
+  };
+  internal.ansiClearLine = function ansiClearLine(stream, dir, cb) {
+    if (stream === null || stream === undefined) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    const seq = dir < 0 ? '\x1b[1K' : dir > 0 ? '\x1b[0K' : '\x1b[2K';
+    return stream.write(seq, cb);
+  };
+  internal.ansiClearScreenDown = function ansiClearScreenDown(stream, cb) {
+    if (stream === null || stream === undefined) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    return stream.write('\x1b[0J', cb);
+  };
+
   function makeStdinReadable() {
     const s = new EventEmitter();
     s.fd = 0;
-    s.isTTY = false;
+    let stdinTtyCache = null;
+    Object.defineProperty(s, 'isTTY', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (stdinTtyCache === null) stdinTtyCache = b.ttyInfo(0).isTTY;
+        return stdinTtyCache;
+      },
+      set(v) { stdinTtyCache = Boolean(v); },
+    });
+    s.isRaw = false;
+    s.setRawMode = function setRawMode(flag) {
+      const en = Boolean(flag);
+      b.ttySetRaw(0, en);
+      s.isRaw = en;
+      return s;
+    };
     s.readable = true;
     s.readableEnded = false;
     s.destroyed = false;

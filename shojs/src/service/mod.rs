@@ -278,6 +278,9 @@ pub(crate) struct HostServiceBroker {
     spawn_ctx: Option<WorkerSpawnCtx>,
     parent_evt_tx: Option<ChannelEndpoint>,
     policy: SandboxPolicy,
+    /// Original stdin `termios` saved before enabling TTY raw mode so shutdown
+    /// or drop always restores the user's terminal state.
+    saved_termios: Option<libc::termios>,
 }
 
 /// Thread-safe handle to a domain's [`HostServiceBroker`] shared between
@@ -332,11 +335,14 @@ impl HostServiceBroker {
             spawn_ctx,
             parent_evt_tx,
             policy,
+            saved_termios: None,
         }
     }
 
-    /// Drops child workers, TLS/zlib sessions, and cached configs on domain teardown.
+    /// Drops child workers, TLS/zlib sessions, and cached configs on domain teardown,
+    /// and restores stdin `termios` if TTY raw mode was enabled.
     pub(crate) fn shutdown(&mut self) {
+        self.restore_tty_raw_mode();
         self.workers.clear();
         self.draining_workers.clear();
         self.tls_sessions = SessionTable::new(MAX_TLS_SESSIONS, "too many concurrent TLS sessions");
@@ -384,6 +390,8 @@ impl HostServiceBroker {
             }
             SVC_CHDIR => self.handle_chdir(body, out),
             SVC_REALPATH => self.handle_realpath(body, out),
+            SVC_TTY_INFO => self.handle_tty_info(body, out),
+            SVC_TTY_SET_RAW => self.handle_tty_set_raw(body, out),
             _ => Err(ServiceError::new(format!(
                 "unknown host service opcode {op}"
             ))),
@@ -396,6 +404,12 @@ impl HostServiceBroker {
             }
             Err(err) => write_err_frame(out, &err.0),
         }
+    }
+}
+
+impl Drop for HostServiceBroker {
+    fn drop(&mut self) {
+        self.restore_tty_raw_mode();
     }
 }
 
