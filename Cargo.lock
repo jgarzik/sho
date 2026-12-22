@@ -1537,6 +1537,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "websho"
+version = "0.1.0"
+dependencies = [
+ "aead",
+ "aes-gcm",
+ "base64ct",
+ "chacha20poly1305",
+ "clap",
+ "digest 0.10.7",
+ "ed25519-dalek",
+ "flate2",
+ "hmac 0.12.1",
+ "p256",
+ "p384",
+ "pkcs8 0.10.2",
+ "rand_core 0.6.4",
+ "rsa",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "sec1",
+ "sha2 0.10.9",
+ "sho-abi",
+ "sho-http",
+ "shoken",
+ "signature 2.2.0",
+ "webpki-roots",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
