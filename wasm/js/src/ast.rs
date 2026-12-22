@@ -432,3 +432,69 @@ pub enum Expr {
     },
     Await(Box<Expr>),
 }
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack: Vec<Expr> = Vec::new();
+        drain_expr_children(self, &mut stack);
+        while let Some(mut child) = stack.pop() {
+            drain_expr_children(&mut child, &mut stack);
+        }
+    }
+}
+
+/// Moves nested child [`Expr`] subtrees out of `expr` into `out` (replacing
+/// them with [`Expr::Null`]) so dropping arbitrarily deep left-associative
+/// chains (`a+b+...`, `b.b(1).b(1)...`, `a||b||...`) uses O(1) call stack.
+fn drain_expr_children(expr: &mut Expr, out: &mut Vec<Expr>) {
+    match expr {
+        Expr::DynamicImport(a)
+        | Expr::Unary(_, a)
+        | Expr::PrivateIn { rhs: a, .. }
+        | Expr::Await(a) => {
+            out.push(core::mem::replace(a.as_mut(), Expr::Null));
+        }
+        Expr::Yield { arg: Some(a), .. } => {
+            out.push(core::mem::replace(a.as_mut(), Expr::Null));
+        }
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            out.push(core::mem::replace(a.as_mut(), Expr::Null));
+            out.push(core::mem::replace(b.as_mut(), Expr::Null));
+        }
+        Expr::Conditional { test, cons, alt } => {
+            out.push(core::mem::replace(test.as_mut(), Expr::Null));
+            out.push(core::mem::replace(cons.as_mut(), Expr::Null));
+            out.push(core::mem::replace(alt.as_mut(), Expr::Null));
+        }
+        Expr::Member { obj, prop, .. } => {
+            out.push(core::mem::replace(obj.as_mut(), Expr::Null));
+            if let MemberProp::Computed(k) = prop {
+                out.push(core::mem::replace(k.as_mut(), Expr::Null));
+            }
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            out.push(core::mem::replace(callee.as_mut(), Expr::Null));
+            for a in args.drain(..) {
+                let (CallArg::Expr(e) | CallArg::Spread(e)) = a;
+                out.push(e);
+            }
+        }
+        Expr::Assign { left, right, .. } => {
+            out.push(core::mem::replace(right.as_mut(), Expr::Null));
+            if let AssignTarget::Member { obj, prop } = left {
+                out.push(core::mem::replace(obj.as_mut(), Expr::Null));
+                if let MemberProp::Computed(k) = prop {
+                    out.push(core::mem::replace(k.as_mut(), Expr::Null));
+                }
+            }
+        }
+        Expr::TaggedTemplate { tag, exprs, .. } => {
+            out.push(core::mem::replace(tag.as_mut(), Expr::Null));
+            out.append(exprs);
+        }
+        Expr::Sequence(es) | Expr::Template { exprs: es, .. } => {
+            out.append(es);
+        }
+        _ => {}
+    }
+}

@@ -932,3 +932,145 @@ fn unified_ir_repr_parity_fallbacks_and_suspendable_expressions() {
     assert_eq!(replies[4], "started");
     assert_eq!(replies[5], r#"[42,"ok",9,true]"#);
 }
+
+#[test]
+fn compiler_depth_frames_and_calls() {
+    // 1. Nested direct calls, JSX-shaped calls, arithmetic-interleaved calls,
+    //    and nested Math.sqrt (all previously blew up 2^n and trapped at ~15).
+    let mut direct = String::from("0");
+    let mut arith = String::from("0");
+    let mut math = String::from("16");
+    for _ in 0..24 {
+        direct = format!("f({direct})");
+        arith = format!("f(1 + {arith})");
+        math = format!("Math.sqrt({math})");
+    }
+    let mut jsx = String::from("0");
+    for _ in 0..20 {
+        jsx = format!("h(\"div\", {{c: {jsx}}})");
+    }
+    let nested_src = format!(
+        r#"(() => {{
+            function f(x) {{ return x + 1; }}
+            function h(t, p) {{ return {{ t, c: p.c }}; }}
+            let n = {jsx}, depth = 0;
+            while (typeof n === "object") {{ depth++; n = n.c; }}
+            const origSqrt = Math.sqrt;
+            // ECMA-262 order: Math.sqrt is resolved before evaluating its argument.
+            const orderVal = Math.sqrt((Math.sqrt = (s) => typeof s === "string" ? s.length : 99, 4));
+            const patchedStr = Math.sqrt("hello");
+            const patchedNum = Math.sqrt(4);
+            Math.sqrt = origSqrt;
+            // Also exercise slow arm under `new` (fast_call_disabled != 0).
+            let side = 0;
+            function g(a) {{ return a + 10; }}
+            function Ctor() {{
+                this.v = g(g((side++, 5)));
+            }}
+            const inst = new Ctor();
+            return JSON.stringify([
+                {direct},
+                {arith},
+                depth,
+                {math} > 1 && {math} < 1.0001,
+                orderVal,
+                patchedStr,
+                patchedNum,
+                inst.v,
+                side,
+            ]);
+        }})()"#
+    );
+
+    // 2. Suspendable async frame depth with 60 `s = s + c * 2 - c;` statements
+    //    (must reach >= 35 depth, matching pre-IR baseline) + 30-case generator switch.
+    let mut async_body = String::from("let s = 0;");
+    for _ in 0..60 {
+        async_body.push_str("s = s + c * 2 - c;");
+    }
+    async_body.push_str("return n > 0 ? await f(n - 1) : s;");
+    let mut sw_cases = String::new();
+    for k in 0..30 {
+        sw_cases.push_str(&format!("case {k}: yield {k}; break;"));
+    }
+    let async_src = format!(
+        r#"(() => {{
+            globalThis.__async_depth_out = null;
+            let c = 3;
+            async function f(n) {{ {async_body} }}
+            function* g(x) {{ switch (x) {{ {sw_cases} }} }}
+            f(34).then(
+                v => {{ globalThis.__async_depth_out = JSON.stringify([v, [...g(17)][0]]); }},
+                e => {{ globalThis.__async_depth_out = "ERR:" + e.message; }}
+            );
+            return "started";
+        }})()"#
+    );
+
+    // 3. Long flat expression chains on wasm32:
+    //    - 1,000-call fluent method chain `b.b(1).b(1)...`
+    //    - 2,000-term logical chain `b===2 || b===2 || ...`
+    //    - 2,000-term arithmetic chain `0+b+b+...`
+    //    - 1,000-pair string concat chain `""+b+"x"+...`
+    //    - 1,000-link named member chain `a.p.p.p...`
+    //    - Catchable RangeError on 600-deep non-flattened `f()()()...` (no trap!).
+    let mut fluent = String::from("b");
+    for _ in 0..1000 {
+        fluent.push_str(".b(1)");
+    }
+    let mut logic = String::from("b===2");
+    for _ in 1..2000 {
+        logic.push_str("||b===2");
+    }
+    let mut add = String::from("0");
+    for _ in 0..2000 {
+        add.push_str("+b");
+    }
+    let mut str_cat = String::from("\"\"");
+    for _ in 0..1000 {
+        str_cat.push_str("+b+\"x\"");
+    }
+    let mut prop_chain = String::from("a");
+    for _ in 0..1000 {
+        prop_chain.push_str(".p");
+    }
+    let mut curried = String::from("f");
+    for _ in 0..600 {
+        curried.push_str("()");
+    }
+    let chains_src = format!(
+        r#"(() => {{
+            let hits = 0;
+            const b = {{ b(n) {{ hits += n; return this; }} }};
+            const f1 = {fluent} === b;
+            const l1 = ((b) => {logic})(0);
+            const l2 = ((b) => {logic})(2);
+            const a1 = ((b) => {add})(1);
+            const s1 = ((b) => {str_cat})("a").length;
+            const a = {{}};
+            a.p = a;
+            const p1 = {prop_chain} === a;
+            let caught = "none";
+            try {{
+                new Function("f", "return {curried};");
+            }} catch (e) {{
+                caught = e.name;
+            }}
+            return JSON.stringify([f1, hits, l1, l2, a1, s1, p1, caught]);
+        }})()"#
+    );
+
+    let replies = eval_batch(&[
+        &nested_src,
+        &async_src,
+        "String(globalThis.__async_depth_out)",
+        &chains_src,
+    ]);
+    assert_eq!(replies[0], "[24,48,20,true,2,5,99,25,1]");
+    assert_eq!(replies[1], "started");
+    assert_eq!(replies[2], "[180,17]");
+    assert_eq!(
+        replies[3],
+        r#"[true,1000,false,true,2000,2000,true,"RangeError"]"#
+    );
+}

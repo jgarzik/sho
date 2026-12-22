@@ -282,3 +282,37 @@ fn framed_session_reply_distinguishes_value_starting_with_error_prefix() {
         "Error: not actually an exception\n"
     );
 }
+
+#[test]
+fn bundle_retry_after_stack_overflow() {
+    // Trigger a RangeError while lazily loading the `crypto` Node bundle deep
+    // on the call stack, catch it, and verify a retry succeeds cleanly.
+    let src = r#"
+        let firstErr = null;
+        function deep(n) {
+            if (n === 0) return require("crypto");
+            try { return deep(n - 1); }
+            catch (e) {
+                if (firstErr === null && e instanceof RangeError) firstErr = e.name;
+                throw e;
+            }
+        }
+        for (let d = 120; d <= 140 && !firstErr; d++) {
+            try { deep(d); } catch (e) {
+                if (e instanceof RangeError) firstErr = e.name;
+            }
+        }
+        const c = require("crypto");
+        console.log(firstErr, typeof c.createHash);
+    "#;
+    let out = run_shojs(&["-e", src], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "RangeError function\n"
+    );
+}

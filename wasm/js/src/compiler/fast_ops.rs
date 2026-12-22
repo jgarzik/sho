@@ -852,6 +852,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // 4b. Register-passing polymorphic / prototype-chain / compiled-getter helper
         //     (zero `ShadowStack` slots allocated on own-data, proto-data, or fast getter hit!).
+        //     Stage the return value in `l_tmp_i64_a` so an IC miss (`V_EMPTY`) never
+        //     clobbers `obj_val` when `obj_val == res_loc` (e.g. chained `a.b.c` lookups).
         if !self.is_suspendable() {
             let poly_fn = self.mc.ensure_ic_get_poly();
             self.body.local_get(P_RT);
@@ -860,14 +862,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i32_add();
             self.body.local_get(obj_val);
             self.body.call_defined(poly_fn);
-            self.body.local_tee(res_loc);
+            self.body.local_tee(self.l_tmp_i64_a);
             self.body.i64_const(super::V_POLY_THROW as i64);
             self.body.i64_eq();
             self.emit_check_throw();
-            self.body.local_get(res_loc);
+            self.body.local_get(self.l_tmp_i64_a);
             self.body.i64_const(V_EMPTY as i64);
             self.body.i64_ne();
-            self.body.br_if(1); // hit! exits outer if (0) -> $done (1)
+            self.body.if_void();
+            self.body.local_get(self.l_tmp_i64_a);
+            self.body.local_set(res_loc);
+            self.body.br(2); // hit! exits if (0), outer if (1) -> $done (2)
+            self.body.end();
         }
 
         self.body.end(); // outer if

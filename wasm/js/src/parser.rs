@@ -3165,75 +3165,81 @@ impl Parser {
     }
 }
 
-fn expr_to_update_target(expr: Expr) -> CompileResult<AssignTarget> {
-    match expr {
-        Expr::Ident(name) => Ok(AssignTarget::Ident(name)),
+fn expr_to_update_target(mut expr: Expr) -> CompileResult<AssignTarget> {
+    match &mut expr {
+        Expr::Ident(name) => Ok(AssignTarget::Ident(core::mem::take(name))),
         Expr::Member {
             obj,
             prop,
             optional: false,
-        } => Ok(AssignTarget::Member { obj, prop }),
+        } => Ok(AssignTarget::Member {
+            obj: core::mem::replace(obj, Box::new(Expr::Null)),
+            prop: core::mem::replace(prop, MemberProp::Named(String::new())),
+        }),
         _ => Err(syntax_err("invalid left-hand side expression in update")),
     }
 }
 
-fn expr_to_assign_target(expr: Expr) -> CompileResult<AssignTarget> {
-    match expr {
-        Expr::Ident(name) => Ok(AssignTarget::Ident(name)),
+fn expr_to_assign_target(mut expr: Expr) -> CompileResult<AssignTarget> {
+    match &mut expr {
+        Expr::Ident(name) => Ok(AssignTarget::Ident(core::mem::take(name))),
         Expr::Member {
             obj,
             prop,
             optional: false,
-        } => Ok(AssignTarget::Member { obj, prop }),
+        } => Ok(AssignTarget::Member {
+            obj: core::mem::replace(obj, Box::new(Expr::Null)),
+            prop: core::mem::replace(prop, MemberProp::Named(String::new())),
+        }),
         Expr::Array(_) | Expr::Object(_) => Ok(AssignTarget::Pattern(expr_to_pattern(expr)?)),
         _ => Err(syntax_err("invalid left-hand side in assignment")),
     }
 }
 
-fn expr_to_pattern(expr: Expr) -> CompileResult<Pattern> {
-    match expr {
-        Expr::Ident(name) => Ok(Pattern::Ident(name)),
+fn expr_to_pattern(mut expr: Expr) -> CompileResult<Pattern> {
+    match &mut expr {
+        Expr::Ident(name) => Ok(Pattern::Ident(core::mem::take(name))),
         Expr::Member {
             obj,
             prop,
             optional: false,
-        } => Ok(Pattern::Member { obj, prop }),
-        Expr::Assign {
-            op: AssignOp::Assign,
-            left: AssignTarget::Ident(name),
-            right,
-        } => Ok(Pattern::Default {
-            pat: Box::new(Pattern::Ident(name)),
-            default: right,
+        } => Ok(Pattern::Member {
+            obj: core::mem::replace(obj, Box::new(Expr::Null)),
+            prop: core::mem::replace(prop, MemberProp::Named(String::new())),
         }),
         Expr::Assign {
             op: AssignOp::Assign,
-            left: AssignTarget::Member { obj, prop },
+            left,
             right,
-        } => Ok(Pattern::Default {
-            pat: Box::new(Pattern::Member { obj, prop }),
-            default: right,
-        }),
-        Expr::Assign {
-            op: AssignOp::Assign,
-            left: AssignTarget::Pattern(pat),
-            right,
-        } => Ok(Pattern::Default {
-            pat: Box::new(pat),
-            default: right,
-        }),
+        } => {
+            let pat = match left {
+                AssignTarget::Ident(name) => Pattern::Ident(core::mem::take(name)),
+                AssignTarget::Member { obj, prop } => Pattern::Member {
+                    obj: core::mem::replace(obj, Box::new(Expr::Null)),
+                    prop: core::mem::replace(prop, MemberProp::Named(String::new())),
+                },
+                AssignTarget::Pattern(pat) => {
+                    core::mem::replace(pat, Pattern::Ident(String::new()))
+                }
+            };
+            Ok(Pattern::Default {
+                pat: Box::new(pat),
+                default: core::mem::replace(right, Box::new(Expr::Null)),
+            })
+        }
         Expr::Array(items) => {
             let mut elems = Vec::new();
             let mut rest = None;
-            for (idx, item) in items.iter().enumerate() {
+            let n = items.len();
+            for (idx, item) in core::mem::take(items).into_iter().enumerate() {
                 match item {
                     ArrayElem::Hole => elems.push(None),
-                    ArrayElem::Expr(e) => elems.push(Some(expr_to_pattern(e.clone())?)),
+                    ArrayElem::Expr(e) => elems.push(Some(expr_to_pattern(e)?)),
                     ArrayElem::Spread(e) => {
-                        if idx + 1 != items.len() {
+                        if idx + 1 != n {
                             return Err(syntax_err("rest element must be last"));
                         }
-                        rest = Some(Box::new(expr_to_pattern(e.clone())?));
+                        rest = Some(Box::new(expr_to_pattern(e)?));
                     }
                 }
             }
@@ -3242,25 +3248,26 @@ fn expr_to_pattern(expr: Expr) -> CompileResult<Pattern> {
         Expr::Object(items) => {
             let mut props = Vec::new();
             let mut rest = None;
-            for (idx, item) in items.iter().enumerate() {
+            let n = items.len();
+            for (idx, item) in core::mem::take(items).into_iter().enumerate() {
                 match item {
                     ObjProp::Prop(key, val) => {
-                        props.push((key.clone(), expr_to_pattern(val.clone())?));
+                        props.push((key, expr_to_pattern(val)?));
                     }
                     ObjProp::CoverInit(name, default) => {
                         props.push((
                             PropKey::Ident(name.clone()),
                             Pattern::Default {
-                                pat: Box::new(Pattern::Ident(name.clone())),
-                                default: Box::new(default.clone()),
+                                pat: Box::new(Pattern::Ident(name)),
+                                default: Box::new(default),
                             },
                         ));
                     }
                     ObjProp::Spread(e) => {
-                        if idx + 1 != items.len() {
+                        if idx + 1 != n {
                             return Err(syntax_err("rest property must be last"));
                         }
-                        rest = Some(Box::new(expr_to_pattern(e.clone())?));
+                        rest = Some(Box::new(expr_to_pattern(e)?));
                     }
                     _ => {
                         return Err(syntax_err("invalid property in destructuring pattern"));
