@@ -4625,6 +4625,10 @@ fn wasi03_http_client_and_server() {
       (type $res_run (result))
       (core func $tr (canon task.return (result $res_run)))
       (core func $sd (canon subtask.drop))
+      (core func $wsn (canon waitable-set.new))
+      (core func $wj (canon waitable.join))
+      (core func $wsw (canon waitable-set.wait (memory $mem)))
+      (core func $wsd (canon waitable-set.drop))
       (core func $sn (canon stream.new $t_stream_u8))
       (core func $sr (canon stream.read $t_stream_u8 (memory $mem)))
       (core func $sw_async (canon stream.write $t_stream_u8 async (memory $mem)))
@@ -4650,6 +4654,10 @@ fn wasi03_http_client_and_server() {
         (import "w" "send" (func $send (param i32 i32) (result i32)))
         (import "cm" "tr" (func $tr (param i32)))
         (import "cm" "sd" (func $sd (param i32)))
+        (import "cm" "wsn" (func $wsn (result i32)))
+        (import "cm" "wj" (func $wj (param i32 i32)))
+        (import "cm" "wsw" (func $wsw (param i32 i32) (result i32)))
+        (import "cm" "wsd" (func $wsd (param i32)))
         (import "cm" "sn" (func $sn (result i64)))
         (import "cm" "sr" (func $sr (param i32 i32 i32) (result i32)))
         (import "cm" "sw_async" (func $sw_async (param i32 i32 i32) (result i32)))
@@ -4666,7 +4674,7 @@ fn wasi03_http_client_and_server() {
           (local $packed i64) (local $sr_h i32) (local $sw_h i32)
           (local $ft_r i32) (local $ft_w i32) (local $fu_r i32) (local $fu_w i32)
           (local $req i32) (local $done_fut i32) (local $resp i32) (local $resp_sr i32) (local $resp_tr i32)
-          (local $n i32) (local $i i32) (local $st i32) (local $sub_h i32)
+          (local $n i32) (local $i i32) (local $st i32) (local $sub_h i32) (local $ws i32)
 
           ;; 1. Build POST http://127.0.0.1:{mock_port}/v03-client streaming body in 2 chunks ("ping" + "-03") AFTER send() starts!
           (local.set $packed (call $sn))
@@ -4693,6 +4701,14 @@ fn wasi03_http_client_and_server() {
           (drop (call $sw_async (local.get $sw_h) (i32.const 160) (i32.const 4)))
           (drop (call $sw_async (local.get $sw_h) (i32.const 164) (i32.const 3)))
           (call $sdw (local.get $sw_h))
+          ;; Wait for the non-blocking outbound HTTP subtask to complete before dropping it.
+          (local.set $ws (call $wsn))
+          (call $wj (local.get $sub_h) (local.get $ws))
+          (if (i32.ne (call $wsw (local.get $ws) (i32.const 900)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load (i32.const 900)) (local.get $sub_h)) (then (unreachable)))
+          (if (i32.ne (i32.load (i32.const 904)) (i32.const 2)) (then (unreachable)))
+          (call $wj (local.get $sub_h) (i32.const 0))
+          (call $wsd (local.get $ws))
           (call $sd (local.get $sub_h))
           (if (i32.ne (i32.load8_u (i32.const 600)) (i32.const 0)) (then (unreachable)))
           (local.set $resp (i32.load (i32.const 608)))
@@ -4752,6 +4768,10 @@ fn wasi03_http_client_and_server() {
       (core instance $cm
         (export "tr" (func $tr))
         (export "sd" (func $sd))
+        (export "wsn" (func $wsn))
+        (export "wj" (func $wj))
+        (export "wsw" (func $wsw))
+        (export "wsd" (func $wsd))
         (export "sn" (func $sn))
         (export "sr" (func $sr))
         (export "sw_async" (func $sw_async))
@@ -4814,6 +4834,428 @@ fn wasi03_http_client_and_server() {
     );
     assert_eq!(i32::from_le_bytes(reply2[1..5].try_into().unwrap()), 0);
     let _ = mock_thread.join();
+}
+
+#[test]
+fn wasi03_http_outbound_client_does_not_block_concurrent_incoming_requests() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    // Deterministic upstream gate: blocks `/slow-upstream` response until
+    // the test confirms a concurrent `/fast` request succeeded on the SAME
+    // WASI 0.3 server component instance.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream mock");
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let gate_up = Arc::clone(&gate);
+    let upstream_thread = std::thread::spawn(move || {
+        let (mut sock, _) = upstream_listener.accept().expect("accept upstream");
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut req = vec![0u8; 4096];
+        let mut total = 0usize;
+        while total < req.len() {
+            let n = sock.read(&mut req[total..]).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if req[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let req_str = String::from_utf8_lossy(&req[..total]);
+        assert!(
+            req_str.starts_with("GET /slow-upstream HTTP/1.1\r\n"),
+            "unexpected upstream req: {req_str:?}"
+        );
+        // Notify test that outbound request is in-flight, then wait for release.
+        let (lock, cvar) = &*gate_up;
+        let mut st = lock.lock().unwrap();
+        st.0 = true;
+        cvar.notify_all();
+        while !st.1 {
+            st = cvar.wait(st).unwrap();
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow")
+            .unwrap();
+    });
+
+    let upstream_auth = format!("127.0.0.1:{upstream_port}");
+    let upstream_auth_len = upstream_auth.len();
+    let server_wat = format!(
+        r#"(component
+      (type $t_err (variant (case "dns-timeout") (case "body-size" (option u64))))
+      (type $t_res_unit (result (error $t_err)))
+      (type $t_method (variant (case "get") (case "head") (case "post") (case "other" string)))
+      (type $t_scheme (variant (case "HTTP") (case "HTTPS") (case "other" string)))
+      (type $t_opt_scheme (option $t_scheme))
+      (type $t_opt_str (option string))
+      (type $t_stream_u8 (stream u8))
+      (type $t_opt_stream (option $t_stream_u8))
+      (type $t_fut_unit (future $t_res_unit))
+
+      (import "wasi:http/types@0.3.0" (instance $htypes
+        (export "fields" (type $fields (sub resource)))
+        (export "request-options" (type $req_opts (sub resource)))
+        (export "request" (type $request (sub resource)))
+        (export "response" (type $response (sub resource)))
+        (export "[constructor]fields" (func (result (own $fields))))
+        (export "[static]request.new" (func
+          (param "headers" (own $fields))
+          (param "contents" $t_opt_stream)
+          (param "trailers" (future (result (option (own $fields)) (error $t_err))))
+          (param "options" (option (own $req_opts)))
+          (result (tuple (own $request) $t_fut_unit))
+        ))
+        (export "[method]request.get-path-with-query" (func (param "self" (borrow $request)) (result $t_opt_str)))
+        (export "[method]request.set-scheme" (func (param "self" (borrow $request)) (param "scheme" $t_opt_scheme) (result (result))))
+        (export "[method]request.set-authority" (func (param "self" (borrow $request)) (param "authority" $t_opt_str) (result (result))))
+        (export "[method]request.set-path-with-query" (func (param "self" (borrow $request)) (param "path" $t_opt_str) (result (result))))
+        (export "[static]response.new" (func
+          (param "headers" (own $fields))
+          (param "contents" $t_opt_stream)
+          (param "trailers" (future (result (option (own $fields)) (error $t_err))))
+          (result (tuple (own $response) $t_fut_unit))
+        ))
+        (export "[method]response.set-status-code" (func (param "self" (borrow $response)) (param "code" u16) (result (result))))
+        (export "[static]response.consume-body" (func
+          (param "this" (own $response))
+          (param "res" (future $t_res_unit))
+          (result (tuple $t_stream_u8 (future (result (option (own $fields)) (error $t_err)))))
+        ))
+      ))
+
+      (alias export $htypes "fields" (type $fields_t))
+      (alias export $htypes "request" (type $request_t))
+      (alias export $htypes "response" (type $response_t))
+      (type $t_res_resp (result (own $response_t) (error $t_err)))
+      (type $t_res_trailers (result (option (own $fields_t)) (error $t_err)))
+      (type $t_fut_trailers (future $t_res_trailers))
+
+      (import "wasi:http/client@0.3.0" (instance $hclient
+        (export "send" (func async (param "request" (own $request_t)) (result $t_res_resp)))
+      ))
+
+      (core module $mem_mod
+        (memory (export "mem") 2)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+          (local $p i32)
+          (local.set $p (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.xor (i32.sub (local.get $align) (i32.const 1)) (i32.const -1))))
+          (global.set $bump (i32.add (local.get $p) (local.get $new_sz)))
+          (local.get $p)
+        )
+        (data (i32.const 64) "{upstream_auth}")
+        (data (i32.const 128) "/slow-upstream")
+        (data (i32.const 192) "fast")
+      )
+      (core instance $mem_i (instantiate $mem_mod))
+      (alias core export $mem_i "mem" (core memory $mem))
+      (alias core export $mem_i "realloc" (core func $realloc))
+
+      (alias export $htypes "[constructor]fields" (func $f_fields_new))
+      (alias export $htypes "[static]request.new" (func $f_req_new))
+      (alias export $htypes "[method]request.get-path-with-query" (func $f_req_path))
+      (alias export $htypes "[method]request.set-scheme" (func $f_set_scheme))
+      (alias export $htypes "[method]request.set-authority" (func $f_set_auth))
+      (alias export $htypes "[method]request.set-path-with-query" (func $f_set_path))
+      (alias export $htypes "[static]response.new" (func $f_resp_new))
+      (alias export $htypes "[method]response.set-status-code" (func $f_resp_status))
+      (alias export $htypes "[static]response.consume-body" (func $f_resp_consume))
+      (alias export $hclient "send" (func $f_send))
+
+      (core func $c_fields_new (canon lower (func $f_fields_new)))
+      (core func $c_req_new (canon lower (func $f_req_new) (memory $mem)))
+      (core func $c_req_path (canon lower (func $f_req_path) (memory $mem) (realloc $realloc)))
+      (core func $c_set_scheme (canon lower (func $f_set_scheme) (memory $mem)))
+      (core func $c_set_auth (canon lower (func $f_set_auth) (memory $mem)))
+      (core func $c_set_path (canon lower (func $f_set_path) (memory $mem)))
+      (core func $c_resp_new (canon lower (func $f_resp_new) (memory $mem)))
+      (core func $c_resp_status (canon lower (func $f_resp_status)))
+      (core func $c_resp_consume (canon lower (func $f_resp_consume) (memory $mem)))
+      (core func $c_send (canon lower (func $f_send) async (memory $mem)))
+
+      (core func $tr (canon task.return (result $t_res_resp) (memory $mem)))
+      (core func $sd (canon subtask.drop))
+      (core func $wsn (canon waitable-set.new))
+      (core func $wj (canon waitable.join))
+      (core func $wsw (canon waitable-set.wait (memory $mem)))
+      (core func $wsd (canon waitable-set.drop))
+      (core func $sn (canon stream.new $t_stream_u8))
+      (core func $sr (canon stream.read $t_stream_u8 (memory $mem)))
+      (core func $sw (canon stream.write $t_stream_u8 (memory $mem)))
+      (core func $sdr (canon stream.drop-readable $t_stream_u8))
+      (core func $sdw (canon stream.drop-writable $t_stream_u8))
+      (core func $fn_u (canon future.new $t_fut_unit))
+      (core func $fdr_u (canon future.drop-readable $t_fut_unit))
+      (core func $fdw_u (canon future.drop-writable $t_fut_unit))
+      (core func $fn_t (canon future.new $t_fut_trailers))
+      (core func $fdr_t (canon future.drop-readable $t_fut_trailers))
+      (core func $fdw_t (canon future.drop-writable $t_fut_trailers))
+
+      (core module $app
+        (import "env" "mem" (memory 2))
+        (import "env" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "w" "fields_new" (func $fields_new (result i32)))
+        (import "w" "req_new" (func $req_new (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "w" "req_path" (func $req_path (param i32 i32)))
+        (import "w" "set_scheme" (func $set_scheme (param i32 i32 i32 i32 i32) (result i32)))
+        (import "w" "set_auth" (func $set_auth (param i32 i32 i32 i32) (result i32)))
+        (import "w" "set_path" (func $set_path (param i32 i32 i32 i32) (result i32)))
+        (import "w" "resp_new" (func $resp_new (param i32 i32 i32 i32 i32)))
+        (import "w" "resp_status" (func $resp_status (param i32 i32) (result i32)))
+        (import "w" "resp_consume" (func $resp_consume (param i32 i32 i32)))
+        (import "w" "send" (func $send (param i32 i32) (result i32)))
+        (import "cm" "tr" (func $tr (param i32 i32 i32 i64)))
+        (import "cm" "sd" (func $sd (param i32)))
+        (import "cm" "wsn" (func $wsn (result i32)))
+        (import "cm" "wj" (func $wj (param i32 i32)))
+        (import "cm" "wsw" (func $wsw (param i32 i32) (result i32)))
+        (import "cm" "wsd" (func $wsd (param i32)))
+        (import "cm" "sn" (func $sn (result i64)))
+        (import "cm" "sr" (func $sr (param i32 i32 i32) (result i32)))
+        (import "cm" "sw" (func $sw (param i32 i32 i32) (result i32)))
+        (import "cm" "sdr" (func $sdr (param i32)))
+        (import "cm" "sdw" (func $sdw (param i32)))
+        (import "cm" "fn_u" (func $fn_u (result i64)))
+        (import "cm" "fdr_u" (func $fdr_u (param i32)))
+        (import "cm" "fdw_u" (func $fdw_u (param i32)))
+        (import "cm" "fn_t" (func $fn_t (result i64)))
+        (import "cm" "fdr_t" (func $fdr_t (param i32)))
+        (import "cm" "fdw_t" (func $fdw_t (param i32)))
+
+        (func (export "handle") (param $req i32)
+          (local $slot i32) (local $path_ptr i32) (local $first_ch i32)
+          (local $out_req i32) (local $out_done i32) (local $st i32) (local $sub_h i32) (local $ws i32)
+          (local $up_resp i32) (local $up_sr i32) (local $up_tr i32) (local $n i32)
+          (local $packed i64) (local $out_sr i32) (local $out_sw i32)
+          (local $fu_r i32) (local $fu_w i32) (local $ft_r i32) (local $ft_w i32)
+          (local $resp i32) (local $resp_done i32) (local $body_ptr i32) (local $body_len i32)
+
+          ;; Per-task scratch buffer (256 bytes) so concurrent tasks never alias.
+          (local.set $slot (call $realloc (i32.const 0) (i32.const 0) (i32.const 8) (i32.const 256)))
+
+          ;; Inspect path: "/proxy" starts with 'p' (112), "/fast" starts with 'f' (102).
+          (call $req_path (local.get $req) (local.get $slot))
+          (local.set $path_ptr (i32.load (i32.add (local.get $slot) (i32.const 4))))
+          (local.set $first_ch (i32.load8_u (i32.add (local.get $path_ptr) (i32.const 1))))
+
+          (if (i32.eq (local.get $first_ch) (i32.const 112))
+            (then
+              ;; /proxy -> make async outbound HTTP call to blocked upstream server.
+              (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.add (local.get $slot) (i32.const 16)))
+              (local.set $out_req (i32.load (i32.add (local.get $slot) (i32.const 16))))
+              (local.set $out_done (i32.load (i32.add (local.get $slot) (i32.const 20))))
+              (drop (call $set_scheme (local.get $out_req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+              (drop (call $set_auth (local.get $out_req) (i32.const 1) (i32.const 64) (i32.const {upstream_auth_len})))
+              (drop (call $set_path (local.get $out_req) (i32.const 1) (i32.const 128) (i32.const 14)))
+
+              (local.set $st (call $send (local.get $out_req) (i32.add (local.get $slot) (i32.const 32))))
+              (if (i32.eq (i32.and (local.get $st) (i32.const 0xF)) (i32.const 1))
+                (then
+                  (local.set $sub_h (i32.shr_u (local.get $st) (i32.const 4)))
+                  (local.set $ws (call $wsn))
+                  (call $wj (local.get $sub_h) (local.get $ws))
+                  (if (i32.ne (call $wsw (local.get $ws) (i32.add (local.get $slot) (i32.const 80))) (i32.const 1))
+                    (then (unreachable)))
+                  (call $wj (local.get $sub_h) (i32.const 0))
+                  (call $wsd (local.get $ws))
+                  (call $sd (local.get $sub_h))
+                )
+              )
+              (if (i32.ne (i32.load8_u (i32.add (local.get $slot) (i32.const 32))) (i32.const 0)) (then (unreachable)))
+              (local.set $up_resp (i32.load (i32.add (local.get $slot) (i32.const 40))))
+
+              (local.set $packed (call $fn_u))
+              (local.set $fu_r (i32.wrap_i64 (local.get $packed)))
+              (local.set $fu_w (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))
+              (call $resp_consume (local.get $up_resp) (local.get $fu_r) (i32.add (local.get $slot) (i32.const 96)))
+              (local.set $up_sr (i32.load (i32.add (local.get $slot) (i32.const 96))))
+              (local.set $up_tr (i32.load (i32.add (local.get $slot) (i32.const 100))))
+              (local.set $body_ptr (i32.add (local.get $slot) (i32.const 128)))
+              (local.set $body_len (i32.shr_u (call $sr (local.get $up_sr) (local.get $body_ptr) (i32.const 64)) (i32.const 4)))
+              (call $sdr (local.get $up_sr))
+              (call $fdr_t (local.get $up_tr))
+              (call $fdw_u (local.get $fu_w))
+              (call $fdr_u (local.get $out_done))
+            )
+            (else
+              ;; /fast -> immediate response "fast" without waiting on upstream.
+              (local.set $body_ptr (i32.const 192))
+              (local.set $body_len (i32.const 4))
+            )
+          )
+
+          (local.set $packed (call $sn))
+          (local.set $out_sr (i32.wrap_i64 (local.get $packed)))
+          (local.set $out_sw (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))
+          (local.set $packed (call $fn_t))
+          (local.set $ft_r (i32.wrap_i64 (local.get $packed)))
+          (local.set $ft_w (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))
+          (call $resp_new (call $fields_new) (i32.const 1) (local.get $out_sr) (local.get $ft_r) (i32.add (local.get $slot) (i32.const 200)))
+          (local.set $resp (i32.load (i32.add (local.get $slot) (i32.const 200))))
+          (local.set $resp_done (i32.load (i32.add (local.get $slot) (i32.const 204))))
+          (drop (call $resp_status (local.get $resp) (i32.const 200)))
+
+          (call $tr (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0))
+          (drop (call $sw (local.get $out_sw) (local.get $body_ptr) (local.get $body_len)))
+          (call $sdw (local.get $out_sw))
+          (call $fdr_u (local.get $resp_done))
+          (call $fdw_t (local.get $ft_w))
+        )
+      )
+
+      (core instance $env (export "mem" (memory $mem)) (export "realloc" (func $realloc)))
+      (core instance $w
+        (export "fields_new" (func $c_fields_new))
+        (export "req_new" (func $c_req_new))
+        (export "req_path" (func $c_req_path))
+        (export "set_scheme" (func $c_set_scheme))
+        (export "set_auth" (func $c_set_auth))
+        (export "set_path" (func $c_set_path))
+        (export "resp_new" (func $c_resp_new))
+        (export "resp_status" (func $c_resp_status))
+        (export "resp_consume" (func $c_resp_consume))
+        (export "send" (func $c_send))
+      )
+      (core instance $cm
+        (export "tr" (func $tr))
+        (export "sd" (func $sd))
+        (export "wsn" (func $wsn))
+        (export "wj" (func $wj))
+        (export "wsw" (func $wsw))
+        (export "wsd" (func $wsd))
+        (export "sn" (func $sn))
+        (export "sr" (func $sr))
+        (export "sw" (func $sw))
+        (export "sdr" (func $sdr))
+        (export "sdw" (func $sdw))
+        (export "fn_u" (func $fn_u))
+        (export "fdr_u" (func $fdr_u))
+        (export "fdw_u" (func $fdw_u))
+        (export "fn_t" (func $fn_t))
+        (export "fdr_t" (func $fdr_t))
+        (export "fdw_t" (func $fdw_t))
+      )
+      (core instance $app_i (instantiate $app (with "env" (instance $env)) (with "w" (instance $w)) (with "cm" (instance $cm))))
+      (alias core export $app_i "handle" (core func $handle_core))
+      (type $handle_ty (func async (param "request" (own $request_t)) (result $t_res_resp)))
+      (func $handle_lifted (type $handle_ty) (canon lift (core func $handle_core) async (memory $mem)))
+      (instance $handler (export "handle" (func $handle_lifted)))
+      (export "wasi:http/handler@0.3.0" (instance $handler))
+    )"#
+    );
+
+    let buf = wast::parser::ParseBuffer::new(&server_wat).expect("lex proxy server wat");
+    let mut parsed = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse proxy server wat");
+    let server_bytes = parsed.encode().expect("encode proxy server wat");
+    let server_plan = decode_component(&server_bytes)
+        .expect("decode proxy server component")
+        .encode_plan()
+        .expect("encode proxy server SHCP v3 plan");
+
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    caps.set_net_policy(shoken::NetPolicy::loopback_only());
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    // Serve exactly 2 requests: `/proxy` (slow outbound HTTP) and `/fast`.
+    let mut boot = encode_wasi_boot(2, "127.0.0.1:0", &[], &server_plan);
+    boot.extend_from_slice(&0u32.to_le_bytes()); // svc_handle = 0
+    boot.push(0u8); // reuse_port = false
+    boot.extend_from_slice(&2u32.to_le_bytes()); // max_requests = 2
+    in_tx.send_blocking(boot).unwrap();
+
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    let ready = out_rx
+        .recv_blocking()
+        .expect("ready message from proxy server");
+    assert!(ready.len() >= 3 && ready[0] == 2);
+    let server_port = u16::from_le_bytes([ready[1], ready[2]]);
+
+    // 1. Fire `/proxy` in a background thread.
+    let proxy_client = std::thread::spawn(move || {
+        let mut c = TcpStream::connect(("127.0.0.1", server_port)).expect("connect /proxy");
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let req = format!(
+            "GET /proxy HTTP/1.1\r\nHost: 127.0.0.1:{server_port}\r\nConnection: close\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        resp
+    });
+
+    // 2. Deterministically wait until the WASI 0.3 outbound `client.send` has
+    //    reached the upstream server and is suspended waiting for its reply.
+    {
+        let (lock, cvar) = &*gate;
+        let mut st = lock.lock().unwrap();
+        while !st.0 {
+            let (next, timeout) = cvar
+                .wait_timeout(st, std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for outbound HTTP request to reach upstream"
+            );
+            st = next;
+        }
+    }
+
+    // 3. While the upstream server is STILL HELD CLOSED, send `/fast` to the
+    //    SAME WASI 0.3 server component instance and verify it completes!
+    let mut fast_sock = TcpStream::connect(("127.0.0.1", server_port)).expect("connect /fast");
+    fast_sock
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let fast_req =
+        format!("GET /fast HTTP/1.1\r\nHost: 127.0.0.1:{server_port}\r\nConnection: close\r\n\r\n");
+    fast_sock.write_all(fast_req.as_bytes()).unwrap();
+    let mut fast_resp = String::new();
+    fast_sock.read_to_string(&mut fast_resp).unwrap();
+    assert!(
+        fast_resp.starts_with("HTTP/1.1 200 OK\r\n") && fast_resp.ends_with("\r\n\r\nfast"),
+        "concurrent /fast request failed while outbound HTTP was in flight: {fast_resp:?}"
+    );
+
+    // 4. ONLY NOW release the upstream gate and verify `/proxy` completes with "slow".
+    {
+        let (lock, cvar) = &*gate;
+        let mut st = lock.lock().unwrap();
+        st.1 = true;
+        cvar.notify_all();
+    }
+    let proxy_resp = proxy_client.join().expect("join /proxy client");
+    assert!(
+        proxy_resp.starts_with("HTTP/1.1 200 OK\r\n") && proxy_resp.ends_with("\r\n\r\nslow"),
+        "proxy response mismatch: {proxy_resp:?}"
+    );
+
+    let reply = out_rx.recv_blocking().expect("proxy server exit reply");
+    let outcome = dom.join();
+    drop(in_tx);
+    upstream_thread.join().expect("join upstream");
+    assert!(outcome.result.is_ok(), "proxy server trapped: {outcome:?}");
+    assert_eq!(
+        reply[0],
+        0,
+        "proxy server failed: {}",
+        String::from_utf8_lossy(&reply[5..])
+    );
 }
 
 #[test]

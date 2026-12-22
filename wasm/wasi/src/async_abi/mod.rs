@@ -10,10 +10,13 @@ use crate::resources::PendingHttpRequest;
 
 mod futures;
 mod host_streams;
+mod http_client;
 mod ring_poll;
 mod streams;
 mod tasks;
 mod waitables;
+
+pub use http_client::AsyncHttpClientOp;
 
 /// Sentinel returned by async `stream.*`, `future.*`, and `subtask.cancel` when
 /// the operation cannot complete immediately and will report via a waitable set.
@@ -421,6 +424,11 @@ pub enum PendingRingOp {
     StreamFdReadable { pair_id: u32 },
     /// `OP_IO_POLL(IO_POLL_IN)` wakeup for a live `HostStreamSource::TcpAccept`.
     StreamTcpAccept { pair_id: u32 },
+    /// Non-blocking I/O step (`OP_DNS_RESOLVE`, `OP_NET_CONNECT`, `OP_IO_POLL`)
+    /// for an in-flight WASI 0.3 outbound HTTP client subtask.
+    HttpClientIo { subtask_handle: u32 },
+    /// Timeout watchdog (`OP_TIMEOUT`) for an in-flight WASI 0.3 outbound HTTP subtask.
+    HttpClientTimeout { subtask_handle: u32 },
 }
 
 /// Deferred host action executed once an `OP_IO_POLL` readiness event fires.
@@ -454,6 +462,10 @@ pub struct AsyncState {
     pub tasks: BTreeMap<u32, AsyncTask>,
     pub task_queue: VecDeque<u32>,
     pub pending_ring_ops: BTreeMap<u64, PendingRingOp>,
+    /// Active non-blocking WASI 0.3 outbound HTTP client operations keyed by subtask handle.
+    pub http_client_ops: BTreeMap<u32, AsyncHttpClientOp>,
+    /// Cancelled in-flight DNS output buffers kept alive until their late CQE settles.
+    pub orphaned_dns_bufs: BTreeMap<u64, Box<[u8; 4096]>>,
     /// Deferred `task.return` / stream / future / host-subtask lowers awaiting
     /// execution outside `ACTIVE`'s `RefCell` borrow.
     pub deferred_lowers: VecDeque<DeferredLowerResult>,
@@ -485,6 +497,8 @@ impl AsyncState {
             tasks: BTreeMap::new(),
             task_queue: VecDeque::new(),
             pending_ring_ops: BTreeMap::new(),
+            http_client_ops: BTreeMap::new(),
+            orphaned_dns_bufs: BTreeMap::new(),
             deferred_lowers: VecDeque::new(),
             http_listener_ready: false,
         }

@@ -92,6 +92,7 @@ impl AsyncState {
         cqe: GuestCqe,
         resources: Option<&mut ResourceTable>,
     ) -> Result<(), String> {
+        self.orphaned_dns_bufs.remove(&cqe.user_data);
         let Some(op) = self.pending_ring_ops.remove(&cqe.user_data) else {
             return Ok(());
         };
@@ -361,12 +362,38 @@ impl AsyncState {
                     )?;
                 }
             }
+            PendingRingOp::HttpClientIo { subtask_handle } => {
+                let Some(res_tbl) = resources else {
+                    self.pending_ring_ops.insert(
+                        cqe.user_data,
+                        PendingRingOp::HttpClientIo { subtask_handle },
+                    );
+                    crate::host::stash_async_cqe(cqe);
+                    return Ok(());
+                };
+                self.on_http_client_io_cqe(subtask_handle, cqe, res_tbl)?;
+            }
+            PendingRingOp::HttpClientTimeout { subtask_handle } => {
+                let Some(res_tbl) = resources else {
+                    self.pending_ring_ops.insert(
+                        cqe.user_data,
+                        PendingRingOp::HttpClientTimeout { subtask_handle },
+                    );
+                    crate::host::stash_async_cqe(cqe);
+                    return Ok(());
+                };
+                self.on_http_client_timeout_cqe(subtask_handle, res_tbl)?;
+            }
         }
         Ok(())
     }
 
     /// Cancels all in-flight kernel ring ops when tearing down the runtime.
     pub fn cancel_all_ring_ops(&mut self) {
+        let http_subs: Vec<u32> = self.http_client_ops.keys().copied().collect();
+        for sub_h in http_subs {
+            self.cancel_http_client_subtask(sub_h);
+        }
         let uds: Vec<u64> = self.pending_ring_ops.keys().copied().collect();
         self.pending_ring_ops.clear();
         for ud in uds {

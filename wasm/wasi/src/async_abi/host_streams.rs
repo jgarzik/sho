@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use crate::canon::{CanonVal, ResolvedType};
 use crate::host::{GuestCqe, guest_mem_read};
 use crate::plan::{HostResourceKind, PlanPrim};
-use crate::resources::{HostResource, PendingHttpRequest, ResourceTable};
+use crate::resources::{PendingHttpRequest, ResourceTable};
 
 use super::{
     AsyncState, CallerResultSink, DeferredLowerResult, EVENT_STREAM_WRITE, HostErrStyle,
@@ -482,47 +482,22 @@ impl AsyncState {
                 subtask_handle,
                 ..
             } => {
-                let outcome = if overflowed {
-                    Err(crate::http::HTTP_ERR_HTTP_PROTOCOL_ERROR)
+                if overflowed {
+                    self.complete_http_client_subtask(
+                        subtask_handle,
+                        Err(crate::http::HTTP_ERR_HTTP_PROTOCOL_ERROR),
+                        resources,
+                    )?;
                 } else {
-                    crate::http::execute_http_request(
+                    let _ = self.start_http_client_on_subtask(
+                        subtask_handle,
                         svc_handle,
-                        &pending,
-                        &body,
-                        trailers.as_deref(),
-                    )
-                };
-                let sink = self
-                    .subtasks
-                    .get(&subtask_handle)
-                    .and_then(|s| s.caller_sink.clone());
-                match outcome {
-                    Ok((status_code, resp_headers, resp_body, resp_trailers)) => {
-                        let resp_h = resources.insert(HostResource::HttpResponse {
-                            status_code,
-                            headers: resp_headers,
-                            body_bytes: Some(resp_body),
-                            body_stream: None,
-                            trailers: resp_trailers,
-                            trailers_future: None,
-                        })?;
-                        if let Some(s) = sink {
-                            let mut out = [0u8; 40];
-                            out[0] = 0; // Ok
-                            out[8..12].copy_from_slice(&resp_h.to_le_bytes());
-                            crate::wasi_core::write_retptr(s.mem_id, s.retptr, &out)?;
-                        }
-                    }
-                    Err(code) => {
-                        if let Some(s) = sink {
-                            let mut out = [0u8; 40];
-                            out[0] = 1; // Err
-                            out[8] = code;
-                            crate::wasi_core::write_retptr(s.mem_id, s.retptr, &out)?;
-                        }
-                    }
+                        *pending,
+                        body,
+                        trailers,
+                        resources,
+                    )?;
                 }
-                self.transition_subtask(subtask_handle, SUBTASK_RETURNED);
             }
         }
         Ok(())

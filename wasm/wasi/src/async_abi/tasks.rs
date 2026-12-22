@@ -313,6 +313,13 @@ impl AsyncState {
         ) {
             return Ok((cur_state, Vec::new()));
         }
+        if self.cancel_http_client_subtask(sub_h) {
+            if let Some(sub) = self.subtasks.get_mut(&sub_h) {
+                sub.state = SUBTASK_RETURN_CANCELLED;
+                sub.ring_user_data = None;
+            }
+            return Ok((SUBTASK_RETURN_CANCELLED, Vec::new()));
+        }
         if let Some(ud) = ring_ud {
             self.pending_ring_ops.remove(&ud);
             let _ = crate::host::ring_submit_one(GuestSqe {

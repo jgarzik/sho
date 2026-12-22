@@ -7,8 +7,7 @@ use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::CoreVal;
 use crate::host_abi::{HostCallCtx, Http03Op};
 use crate::http::{
-    decode_method_args, decode_scheme_args, execute_http_request, write_method_step,
-    write_opt_scheme_step,
+    decode_method_args, decode_scheme_args, write_method_step, write_opt_scheme_step,
 };
 use crate::plan::{HostResourceKind, StringEncoding};
 use crate::resources::{HostResource, HttpMethod, PendingHttpRequest};
@@ -466,64 +465,62 @@ fn dispatch_http_client_send(
         between_bytes_timeout: between_bytes_timeout_ns,
     };
 
+    let sink = crate::async_abi::CallerResultSink {
+        mem_id: ctx.mem_id,
+        realloc_slot: None,
+        encoding: StringEncoding::Utf8,
+        retptr,
+        result_ty: None,
+    };
+
     let (pending, trailers, body) = if let Some(sh) = body_stream {
-        let sink = crate::async_abi::CallerResultSink {
-            mem_id: ctx.mem_id,
-            realloc_slot: None,
-            encoding: StringEncoding::Utf8,
-            retptr,
-            result_ty: None,
-        };
         match rt.async_state.attach_http_send_consumer(
             sh,
             rt.svc_handle,
             pending,
             trailers,
-            sink,
+            sink.clone(),
         )? {
-            Ok(sub_h) => {
-                if ctx.is_async {
-                    return Ok(DispatchStep::AsyncSubtaskStatus(
-                        crate::async_abi::pack_subtask_start(
-                            crate::async_abi::SUBTASK_STARTED,
-                            sub_h,
-                        ),
-                    ));
-                } else if rt.async_state.is_in_stackful_sub_fiber() {
-                    return Ok(DispatchStep::FiberYieldWait {
-                        tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
-                        handle: sub_h,
-                        mem_id: None,
-                        retptr: 0,
-                    });
-                } else {
-                    return Ok(DispatchStep::DriveSyncWait {
-                        tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
-                        handle: sub_h,
-                        caller_lower: None,
-                        result_ty: None,
-                        caller_retptr: None,
-                    });
-                }
-            }
+            Ok(sub_h) => return Ok(finish_http_send_subtask(rt, ctx.is_async, sub_h)),
             Err(ready) => ready,
         }
     } else {
         (pending, trailers, body_bytes.unwrap_or_default())
     };
 
-    match execute_http_request(rt.svc_handle, &pending, &body, trailers.as_deref()) {
-        Ok((status_code, resp_headers, resp_body, resp_trailers)) => {
-            let resp_h = rt.resources.insert(HostResource::HttpResponse {
-                status_code,
-                headers: resp_headers,
-                body_bytes: Some(resp_body),
-                body_stream: None,
-                trailers: resp_trailers,
-                trailers_future: None,
-            })?;
-            ctx.writer(retptr).http_ok_handle(resp_h)
+    match rt.async_state.spawn_http_client_subtask(
+        rt.svc_handle,
+        pending,
+        body,
+        trailers,
+        sink,
+        &mut rt.resources,
+    )? {
+        Some(sub_h) => Ok(finish_http_send_subtask(rt, ctx.is_async, sub_h)),
+        None => Ok(DispatchStep::Done(Vec::new())),
+    }
+}
+
+fn finish_http_send_subtask(rt: &ComponentRuntime, is_async: bool, sub_h: u32) -> DispatchStep {
+    if is_async {
+        DispatchStep::AsyncSubtaskStatus(crate::async_abi::pack_subtask_start(
+            crate::async_abi::SUBTASK_STARTED,
+            sub_h,
+        ))
+    } else if rt.async_state.is_in_stackful_sub_fiber() {
+        DispatchStep::FiberYieldWait {
+            tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
+            handle: sub_h,
+            mem_id: None,
+            retptr: 0,
         }
-        Err(code) => ctx.writer(retptr).http_err(code),
+    } else {
+        DispatchStep::DriveSyncWait {
+            tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
+            handle: sub_h,
+            caller_lower: None,
+            result_ty: None,
+            caller_retptr: None,
+        }
     }
 }
