@@ -210,9 +210,10 @@ impl Runtime {
         res
     }
 
-    /// Attaches opaque host embedder state to this runtime.
+    /// Attaches opaque host embedder state to this runtime and clears the exiting flag.
     pub fn set_host_state(&mut self, state: Box<dyn HostState>) {
         self.host_state = Some(state);
+        self.exiting = false;
     }
 
     /// Detaches any host embedder state and clears the exiting flag.

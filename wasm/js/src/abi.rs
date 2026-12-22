@@ -3377,11 +3377,6 @@ pub fn runtime_direct_eval_hook(
     crate::compiler::eval_direct_source(rt, src, cur_env, caller_strict, this_val)
 }
 
-/// Guest WASM entrypoint invoked by `shoken` domains (`shojs` and integration tests).
-///
-/// Loops reading UTF-8 JavaScript source messages from `in_handle`, compiling
-/// each script directly to WebAssembly, loading it dynamically through
-/// `sho.ring_enter`, executing natively on `shoken`'s x86-64-v3 backend, and
 fn send_reply_value(out_handle: i32, body: &str) {
     let mut frame = Vec::with_capacity(2 + body.len());
     frame.extend_from_slice(&sho_abi::session::frame_header(

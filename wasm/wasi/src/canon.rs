@@ -2004,12 +2004,9 @@ pub fn lower_lowered_call_result(
 }
 
 // ---------------------------------------------------------------------------
-// Resource ownership & borrow tracking across component calls
+// Shared WIT type constructors
 // ---------------------------------------------------------------------------
 
-/// Validates and moves any `own<T>` resources returned by a cross-component
-/// callee (and rejects any illegal `borrow<T>` return handles). Returns the
-/// newly-allocated handle IDs so the caller can reclaim them on lowering error.
 pub fn ty_bytes() -> ResolvedType {
     ResolvedType::List(Box::new(ResolvedType::Prim(PlanPrim::U8)))
 }

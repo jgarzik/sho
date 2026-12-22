@@ -1624,9 +1624,9 @@ fn compare_sort_gt(
         return Ok(false);
     }
     if cmp_fn.is_undefined() {
-        let sa = rt.to_string_rust(a)?;
-        let sb = rt.to_string_rust(b)?;
-        Ok(sa.encode_utf16().cmp(sb.encode_utf16()) == std::cmp::Ordering::Greater)
+        let sa = rt.to_js_string(a)?;
+        let sb = rt.to_js_string(b)?;
+        Ok(sa > sb)
     } else {
         let c = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[a, b])?;
         rt.root_set(cmp_res_slot, c);
@@ -2099,18 +2099,45 @@ mod tests {
         rt.with_shadow_scope(|rt| -> JsResult<()> {
             rt.root_push(snap_val)?;
             // U+1F600 (UTF-16 surrogate pair 0xD83D 0xDE00) sorts BEFORE U+E000
-            // in UTF-16 code-unit order (opposite of UTF-8 / codepoint order).
-            for s in ["\u{E000}", "10", "2", "\u{1F600}", "1"] {
+            // in UTF-16 code-unit order, and lone surrogates 0xD800 < 0xD801
+            // sort strictly by code unit (never collapsed to U+FFFD).
+            for s in ["\u{FFFD}", "\u{E000}", "10", "2", "\u{1F600}", "1"] {
                 let v = rt.alloc_string(s);
                 push_array_elem(rt, snap_ref, v);
             }
+            let hi1 = JsValue::from_string(
+                rt.heap
+                    .alloc_string(crate::js_string::JsString::Utf16(vec![0xD801])),
+            );
+            let hi0 = JsValue::from_string(
+                rt.heap
+                    .alloc_string(crate::js_string::JsString::Utf16(vec![0xD800])),
+            );
+            push_array_elem(rt, snap_ref, hi1);
+            push_array_elem(rt, snap_ref, hi0);
             push_array_elem(rt, snap_ref, JsValue::UNDEFINED);
             sort_values_stable(rt, snap_ref, JsValue::UNDEFINED)?;
-            let got: Vec<String> = (0..5)
-                .map(|i| rt.to_string_rust(array_get(rt, snap_ref, i)).unwrap())
+            let got: Vec<Vec<u16>> = (0..8)
+                .map(|i| {
+                    rt.to_js_string(array_get(rt, snap_ref, i))
+                        .unwrap()
+                        .to_utf16_vec()
+                })
                 .collect();
-            assert_eq!(got, vec!["1", "10", "2", "\u{1F600}", "\u{E000}"]);
-            assert!(array_get(rt, snap_ref, 5).is_undefined());
+            assert_eq!(
+                got,
+                vec![
+                    vec![b'1' as u16],
+                    vec![b'1' as u16, b'0' as u16],
+                    vec![b'2' as u16],
+                    vec![0xD800],
+                    vec![0xD801],
+                    vec![0xD83D, 0xDE00],
+                    vec![0xE000],
+                    vec![0xFFFD],
+                ]
+            );
+            assert!(array_get(rt, snap_ref, 8).is_undefined());
             Ok(())
         })
         .expect("default sort test");

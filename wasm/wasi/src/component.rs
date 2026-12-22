@@ -2421,7 +2421,7 @@ impl ComponentRuntime {
                 is_async,
             } => {
                 if let Some(ref s) = sig {
-                    validate_host_core_arity(s, is_async, args.len(), &op.display_label())?;
+                    validate_host_core_arity(s, is_async, args.len(), || op.display_label())?;
                 }
                 let mut unpacked_buf: Option<Vec<CoreVal>> = None;
                 let mut async_retptr: Option<u32> = None;

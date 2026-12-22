@@ -997,7 +997,7 @@ pub fn validate_host_core_arity(
     sig: &ResolvedFuncType,
     is_async: bool,
     actual_args: usize,
-    label: &str,
+    label: impl FnOnce() -> String,
 ) -> Result<(), String> {
     let flat_params = flatten_params(&sig.params).len();
     let expected = if is_async {
@@ -1021,7 +1021,8 @@ pub fn validate_host_core_arity(
     };
     if actual_args != expected {
         return Err(format!(
-            "host import `{label}` core arity mismatch: expected {expected}, got {actual_args}"
+            "host import `{}` core arity mismatch: expected {expected}, got {actual_args}",
+            label()
         ));
     }
     Ok(())
@@ -1346,16 +1347,16 @@ mod tests {
             params: vec![u32_ty.clone(), u32_ty.clone()],
             result: Some(str_ty.clone()),
         };
-        assert!(validate_host_core_arity(&sync_sig, false, 3, "t").is_ok());
-        assert!(validate_host_core_arity(&sync_sig, false, 2, "t").is_err());
+        assert!(validate_host_core_arity(&sync_sig, false, 3, || "t".to_owned()).is_ok());
+        assert!(validate_host_core_arity(&sync_sig, false, 2, || "t".to_owned()).is_err());
 
         let async_sig = ResolvedFuncType {
             is_async: true,
             params: vec![u32_ty; 5],
             result: Some(str_ty),
         };
-        assert!(validate_host_core_arity(&async_sig, true, 2, "t").is_ok());
-        assert!(validate_host_core_arity(&async_sig, true, 6, "t").is_err());
+        assert!(validate_host_core_arity(&async_sig, true, 2, || "t".to_owned()).is_ok());
+        assert!(validate_host_core_arity(&async_sig, true, 6, || "t".to_owned()).is_err());
     }
 
     #[test]

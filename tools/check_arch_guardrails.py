@@ -47,7 +47,10 @@ MAX_SOFT_LINES = 2000
 
 WIRE_CONST_RE = re.compile(
     r"\b(?:pub(?:\([^)]*\))?\s+)?const\s+"
-    r"(?:OP_[A-Z0-9_]+|RING_E[A-Z0-9_]+|MAX_HTTP_HEADER_BYTES|SHCP_[A-Z0-9_]+|BROKER_[A-Z0-9_]+)\s*:"
+    r"(?:OP_[A-Z0-9_]+|RING_E[A-Z0-9_]+|WASM_CTL_[A-Z0-9_]+|MAX_HTTP_HEADER_BYTES"
+    r"|SHCP_[A-Z0-9_]+|BROKER_[A-Z0-9_]+|SVC_[A-Z0-9_]+|EVT_[A-Z0-9_]+"
+    r"|REQ_[A-Z0-9_]+|REPLY_[A-Z0-9_]+|FS_OPEN_[A-Z0-9_]+"
+    r"|NET_(?:AF|SOCK|SHUT|SEND|RECV|SOCKOPT)_[A-Z0-9_]+)\s*:"
 )
 
 
