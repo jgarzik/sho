@@ -139,8 +139,19 @@ impl AsyncState {
         );
         self.pending_ring_ops
             .insert(ud, PendingRingOp::SubtaskTimeout { subtask_handle: h });
-        for cqe in &cqes[..(n as usize).min(cqes.len())] {
-            self.process_ring_cqe(*cqe, None)?;
+        let mut count = (n as usize).min(cqes.len());
+        loop {
+            for cqe in &cqes[..count] {
+                self.process_ring_cqe(*cqe, None)?;
+            }
+            if count < cqes.len() {
+                break;
+            }
+            let more = ring_enter(&[], &mut cqes, 0);
+            if more <= 0 {
+                break;
+            }
+            count = (more as usize).min(cqes.len());
         }
         Ok(h)
     }

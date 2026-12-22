@@ -6505,7 +6505,7 @@ fn wasi03_http_rejected_poll_err() {
             let _ = sock.read(&mut req_buf);
             let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nH");
             let _ = sock.flush();
-            let _ = done_a_rx.recv();
+            let _ = done_a_rx.recv_timeout(std::time::Duration::from_secs(30));
         }
     });
 
@@ -6517,7 +6517,7 @@ fn wasi03_http_rejected_poll_err() {
             let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(30)));
             let mut req_buf = [0u8; 512];
             let _ = sock.read(&mut req_buf);
-            let _ = done_b_rx.recv();
+            let _ = done_b_rx.recv_timeout(std::time::Duration::from_secs(30));
         }
     });
 

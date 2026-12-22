@@ -912,17 +912,29 @@ impl AsyncState {
 
                     // Separate immediate synchronous completions for this op
                     // from unrelated completions (which are stashed for poll_ring).
-                    let count = (n as usize).min(cqes.len());
+                    // Drain all currently ready CQEs so a freshly pushed RING_ELIMIT
+                    // CQE is never hidden behind >8 older completions.
+                    let mut count = (n as usize).min(cqes.len());
                     let mut sync_io_cqe: Option<GuestCqe> = None;
                     let mut sync_timer_cqe: Option<GuestCqe> = None;
-                    for &cqe in &cqes[..count] {
-                        if cqe.user_data == io_ud {
-                            sync_io_cqe = Some(cqe);
-                        } else if Some(cqe.user_data) == timer_ud {
-                            sync_timer_cqe = Some(cqe);
-                        } else {
-                            crate::host::stash_async_cqe(cqe);
+                    loop {
+                        for &cqe in &cqes[..count] {
+                            if cqe.user_data == io_ud {
+                                sync_io_cqe = Some(cqe);
+                            } else if Some(cqe.user_data) == timer_ud {
+                                sync_timer_cqe = Some(cqe);
+                            } else {
+                                crate::host::stash_async_cqe(cqe);
+                            }
                         }
+                        if count < cqes.len() {
+                            break;
+                        }
+                        let more = ring_enter(&[], &mut cqes, 0);
+                        if more <= 0 {
+                            break;
+                        }
+                        count = (more as usize).min(cqes.len());
                     }
 
                     if sync_io_cqe.is_none() && sync_timer_cqe.is_none() {
