@@ -316,3 +316,20 @@ fn bundle_retry_after_stack_overflow() {
         "RangeError function\n"
     );
 }
+
+#[test]
+fn nul_prefixed_script_fails_with_syntax_error() {
+    // Leading NUL + control tag bytes must be framed as REQ_EVAL_SCRIPT so
+    // the guest never mistakes script source for a session control command.
+    let out = run_shojs(&[], Some(b"\0\x01junk that never runs"));
+    assert!(
+        !out.status.success(),
+        "NUL-prefixed script must not silently succeed: stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SyntaxError"),
+        "expected SyntaxError on stderr, got: {stderr}"
+    );
+}

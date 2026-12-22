@@ -234,6 +234,7 @@ mod tests {
                 session::REQ_SET_BASE,
                 session::REQ_REGISTER_MODULE,
                 session::REQ_RUN_MODULE,
+                session::REQ_EVAL_SCRIPT,
             ],
         );
         assert_unique(
@@ -243,6 +244,14 @@ mod tests {
                 session::REPLY_ERROR,
                 session::REPLY_EXIT,
             ],
+        );
+        // Framed EvalScript starting with NUL + control tag decodes as script, not control frame.
+        let mut eval_raw = [0u8; 8];
+        eval_raw[..2].copy_from_slice(&session::frame_header(session::REQ_EVAL_SCRIPT));
+        eval_raw[2..8].copy_from_slice(b"\0\x01junk");
+        assert_eq!(
+            session::decode_req(&eval_raw),
+            Ok(session::SessionReq::EvalScript("\0\x01junk"))
         );
         // Framed value starting with `"Error: "` decodes unambiguously as `Value`.
         let mut raw = [0u8; 16];

@@ -27,6 +27,7 @@ pub const REQ_NODE_HOST: u8 = 0x06;
 pub const REQ_SET_BASE: u8 = 0x07;
 pub const REQ_REGISTER_MODULE: u8 = 0x08;
 pub const REQ_RUN_MODULE: u8 = 0x09;
+pub const REQ_EVAL_SCRIPT: u8 = 0x0A;
 
 /// Structured reply tags (byte 1 after [`FRAME_MAGIC`]).
 pub const REPLY_VALUE: u8 = 0x01;
@@ -118,6 +119,10 @@ pub fn decode_req(raw: &[u8]) -> Result<SessionReq<'_>, &'static str> {
         REQ_RUN_MODULE => {
             let s = str::from_utf8(payload).map_err(|_| "invalid UTF-8 module specifier")?;
             Ok(SessionReq::RunModule(s))
+        }
+        REQ_EVAL_SCRIPT => {
+            let s = str::from_utf8(payload).map_err(|_| "invalid UTF-8 script")?;
+            Ok(SessionReq::EvalScript(s))
         }
         _ => Err("unknown session control frame tag"),
     }

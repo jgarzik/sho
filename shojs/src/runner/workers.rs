@@ -12,7 +12,8 @@ use shoken::{ChannelEndpoint, DomainHandle};
 use crate::cli::{InputType, build_node_argv, detect_input_type};
 use crate::runner::{
     BootParams, GuestReply, NodeDomain, NodeDomainConfig, default_log_sink,
-    encode_register_module_frame, encode_run_module_frame, parse_guest_reply, validate_module_spec,
+    encode_eval_script_frame, encode_register_module_frame, encode_run_module_frame,
+    parse_guest_reply, validate_module_spec,
 };
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 use crate::service::{
@@ -360,7 +361,10 @@ fn run_worker_session(
         if in_tx.send_blocking(encode_run_module_frame(ep)).is_err() {
             return (None, 1);
         }
-    } else if in_tx.send_blocking(script_body.into_bytes()).is_err() {
+    } else if in_tx
+        .send_blocking(encode_eval_script_frame(&script_body))
+        .is_err()
+    {
         return (None, 1);
     }
     drop(in_tx);

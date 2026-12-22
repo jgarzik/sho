@@ -12,8 +12,8 @@ use shoken::Kernel;
 use crate::cli::{CliError, JsModules, build_node_argv};
 use crate::runner::{
     BootOutcome, GuestReply, NodeDomain, NodeDomainConfig, RunOptions, decode_guest_reply,
-    default_log_sink, encode_register_module_frame, encode_run_module_frame, parse_guest_reply,
-    validate_module_spec,
+    default_log_sink, encode_eval_script_frame, encode_register_module_frame,
+    encode_run_module_frame, parse_guest_reply, validate_module_spec,
 };
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 
@@ -520,7 +520,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         if trimmed == ".exit" {
             break;
         }
-        if domain.send(trimmed.as_bytes().to_vec()).is_err() {
+        if domain.send(encode_eval_script_frame(trimmed)).is_err() {
             break;
         }
         match domain.recv() {

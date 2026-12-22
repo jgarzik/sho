@@ -100,6 +100,15 @@ pub(super) fn encode_run_module_frame(spec: &str) -> Vec<u8> {
     out
 }
 
+pub(super) fn encode_eval_script_frame(script: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + script.len());
+    out.extend_from_slice(&sho_abi::session::frame_header(
+        sho_abi::session::REQ_EVAL_SCRIPT,
+    ));
+    out.extend_from_slice(script.as_bytes());
+    out
+}
+
 pub(super) fn decode_guest_reply(reply: &[u8], print_result: bool) -> Result<u8, CliError> {
     match parse_guest_reply(reply) {
         GuestReply::Exit { code, body } => {
@@ -579,7 +588,7 @@ pub(crate) fn run_js_script(
         }
     }
 
-    domain.send(script.as_bytes().to_vec())?;
+    domain.send(encode_eval_script_frame(script))?;
     let (outcome, out_rx) = domain.finish();
     match outcome.result {
         Ok(_) => {
