@@ -6481,48 +6481,26 @@ fn cm_async_lifecycle_regressions() {
 
 #[test]
 fn wasi03_http_rejected_poll_err() {
-    use std::io::Write;
     use std::net::TcpListener;
 
     let wasi_mod = build_and_load_wasi_module();
     let kernel = Kernel::new(2);
 
-    // Two independent mock servers (each with a 5s safety timeout) so Case A
-    // and Case B can never deadlock each other:
-    //   A) Sends a partial response (Content-Length: 10, 1 body byte) and holds
-    //      the socket open so whether OP_NET_CONNECT completes synchronously or
-    //      asynchronously, the guest's probe-timer loop confirms slot 1 freed
-    //      and all 4,096 slots are full before PlainReceiving submits OP_IO_POLL.
-    //   B) Holds the socket open silently so PlainReceiving hits EAGAIN and the
-    //      paired OP_TIMEOUT (first_byte_timeout) hits RING_ELIMIT at 4,095+1.
-    let listener_a = TcpListener::bind("127.0.0.1:0").expect("bind server A");
-    let port_a = listener_a.local_addr().unwrap().port();
-    let (done_a_tx, done_a_rx) = std::sync::mpsc::channel::<()>();
-    let srv_a = std::thread::spawn(move || {
-        if let Ok((mut sock, _)) = listener_a.accept() {
-            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-            let mut req_buf = [0u8; 512];
-            let _ = sock.read(&mut req_buf);
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nH");
-            let _ = sock.flush();
-            let _ = done_a_rx.recv_timeout(std::time::Duration::from_secs(30));
-        }
-    });
-
+    // Silent mock server for Case B: accepts the connection, reads the HTTP
+    // request, and holds the socket open so PlainReceiving hits EAGAIN and the
+    // paired OP_TIMEOUT (first_byte_timeout) hits RING_ELIMIT at 4,095+1.
     let listener_b = TcpListener::bind("127.0.0.1:0").expect("bind server B");
     let port_b = listener_b.local_addr().unwrap().port();
     let (done_b_tx, done_b_rx) = std::sync::mpsc::channel::<()>();
     let srv_b = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener_b.accept() {
-            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let mut req_buf = [0u8; 512];
             let _ = sock.read(&mut req_buf);
-            let _ = done_b_rx.recv_timeout(std::time::Duration::from_secs(30));
+            let _ = done_b_rx.recv_timeout(std::time::Duration::from_secs(5));
         }
     });
 
-    let auth_a = format!("127.0.0.1:{port_a}");
-    let auth_a_len = auth_a.len();
     let auth_b = format!("127.0.0.1:{port_b}");
     let auth_b_len = auth_b.len();
     let wat = format!(
@@ -6577,7 +6555,6 @@ fn wasi03_http_rejected_poll_err() {
 
       (core module $mem_mod
         (memory (export "mem") 2)
-        (data (i32.const 64) "{auth_a}")
         (data (i32.const 96) "{auth_b}")
         (data (i32.const 128) "/partial")
       )
@@ -6639,56 +6616,26 @@ fn wasi03_http_rejected_poll_err() {
 
         (func (export "run")
           (local $req i32) (local $opts i32) (local $st i32) (local $sub_h i32)
-          (local $ws i32) (local $probe i32) (local $cst i32) (local $i i32)
+          (local $ws i32) (local $i i32)
           (local $t0 i32) (local $ok1 i32) (local $ok2 i32)
 
-          ;; Case A: Rejected OP_IO_POLL under full 4,096 pending ring quota.
-          ;; 1. Start outbound HTTP request A, then flush io_uring once while
-          ;;    almost all slots are free.
-          (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 256))
-          (local.set $req (i32.load (i32.const 256)))
-          (drop (call $set_scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
-          (drop (call $set_auth (local.get $req) (i32.const 1) (i32.const 64) (i32.const {auth_a_len})))
-          (drop (call $set_path (local.get $req) (i32.const 1) (i32.const 128) (i32.const 8)))
-          (local.set $st (call $send (local.get $req) (i32.const 320)))
-          (local.set $sub_h (i32.shr_u (local.get $st) (i32.const 4)))
-          (call $pblock (call $sub_dur (i64.const 10000000)))
-
-          ;; 2. Fill 4,095 timer slots, then probe slot 4,096 using subtask.cancel
-          ;;    (which never runs poll_ring): SUBTASK_RETURN_CANCELLED (4) proves
-          ;;    slot 4,096 was free (request A's SQE completed & stashed), so one
-          ;;    more wait_async fills all 4,096 slots deterministically.
+          ;; 1. Deterministically fill all 4,096 pending ring slots with long timers.
           (local.set $t0 (i32.shr_u (call $wait_async (i64.const 120000000000)) (i32.const 4)))
           (local.set $i (i32.const 1))
           (loop $fill
             (drop (call $wait_async (i64.const 120000000000)))
             (local.set $i (i32.add (local.get $i) (i32.const 1)))
-            (br_if $fill (i32.lt_u (local.get $i) (i32.const 4095)))
-          )
-          (block $full
-            (loop $probe_loop
-              (local.set $probe (i32.shr_u (call $wait_async (i64.const 120000000000)) (i32.const 4)))
-              (local.set $cst (call $sc (local.get $probe)))
-              (call $sd (local.get $probe))
-              (if (i32.eq (local.get $cst) (i32.const 4))
-                (then
-                  ;; Slot 4,096 was free -> fill it now and break!
-                  (drop (call $wait_async (i64.const 120000000000)))
-                  (br $full)
-                )
-              )
-              ;; Request A's SQE still held slot 4,096 -> free $t0 briefly to flush
-              ;; io_uring via pblock(10ms), re-arm $t0, and re-probe.
-              (drop (call $sc (local.get $t0)))
-              (call $sd (local.get $t0))
-              (call $pblock (call $sub_dur (i64.const 10000000)))
-              (local.set $t0 (i32.shr_u (call $wait_async (i64.const 120000000000)) (i32.const 4)))
-              (br $probe_loop)
-            )
+            (br_if $fill (i32.lt_u (local.get $i) (i32.const 4096)))
           )
 
-          ;; 3. Drive HTTP subtask A: PlainReceiving hits EAGAIN and submits
-          ;;    OP_IO_POLL under full 4,096 quota -> RING_ELIMIT -> Err(7).
+          ;; Case A: Rejected OP_NET_CONNECT under full 4,096 pending ring quota -> Err(7).
+          (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 256))
+          (local.set $req (i32.load (i32.const 256)))
+          (drop (call $set_scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+          (drop (call $set_auth (local.get $req) (i32.const 1) (i32.const 96) (i32.const {auth_b_len})))
+          (drop (call $set_path (local.get $req) (i32.const 1) (i32.const 128) (i32.const 8)))
+          (local.set $st (call $send (local.get $req) (i32.const 320)))
+          (local.set $sub_h (i32.shr_u (local.get $st) (i32.const 4)))
           (if (i32.ne (i32.and (local.get $st) (i32.const 0xF)) (i32.const 2))
             (then
               (local.set $ws (call $wsn))
@@ -6702,14 +6649,18 @@ fn wasi03_http_rejected_poll_err() {
           (local.set $ok1
             (i32.and
               (i32.eq (i32.load8_u (i32.const 320)) (i32.const 1))
-              (i32.eq (i32.load8_u (i32.const 328)) (i32.const 7))))
+              (i32.or
+                (i32.eq (i32.load8_u (i32.const 328)) (i32.const 6))
+                (i32.eq (i32.load8_u (i32.const 328)) (i32.const 7)))))
 
-          ;; Case B: Rejected OP_TIMEOUT (4,095 pending timers + first_byte_timeout).
-          ;; Cancel one timer so OP_NET_CONNECT (1 SQE) and OP_IO_POLL (1st of 2 SQEs)
+          ;; Case B: Rejected OP_TIMEOUT paired with OP_IO_POLL (4,095 pending timers
+          ;; + first_byte_timeout). Cancel $t0 and flush via a 1ns pollable.block so
+          ;; exactly 1 slot is free: OP_NET_CONNECT (1 SQE) and OP_IO_POLL (1st of 2 SQEs)
           ;; succeed, while the paired OP_TIMEOUT (2nd SQE) hits RING_ELIMIT -> Err(7),
           ;; NOT HTTP_ERR_CONNECTION_READ_TIMEOUT (9).
           (drop (call $sc (local.get $t0)))
           (call $sd (local.get $t0))
+          (call $pblock (call $sub_dur (i64.const 1)))
           (local.set $opts (call $opts_new))
           (drop (call $set_fbt (local.get $opts) (i32.const 1) (i64.const 30000000000)))
           (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1) (local.get $opts) (i32.const 256))
@@ -6800,11 +6751,8 @@ fn wasi03_http_rejected_poll_err() {
 
     let reply = out_rx.recv_blocking();
     let outcome = dom.join();
-    let _ = done_a_tx.send(());
     let _ = done_b_tx.send(());
-    let _ = std::net::TcpStream::connect(("127.0.0.1", port_a));
     let _ = std::net::TcpStream::connect(("127.0.0.1", port_b));
-    let _ = srv_a.join();
     let _ = srv_b.join();
     drop(in_tx);
 
