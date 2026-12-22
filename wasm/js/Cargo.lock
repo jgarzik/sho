@@ -18,12 +18,41 @@ name = "sho-http"
 version = "0.1.0"
 
 [[package]]
+name = "shomado-css"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-guest",
+ "shomado-dom",
+]
+
+[[package]]
+name = "shomado-dom"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-guest",
+]
+
+[[package]]
+name = "shomado-html"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-guest",
+ "shomado-dom",
+]
+
+[[package]]
 name = "shomado-js"
 version = "0.1.0"
 dependencies = [
  "sho-abi",
  "sho-guest",
  "sho-http",
+ "shomado-css",
+ "shomado-dom",
+ "shomado-html",
  "shomado-regexp",
  "shomado-unicode",
 ]

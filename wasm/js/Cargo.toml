@@ -19,6 +19,7 @@ sho-http = { path = "../http" }
 [features]
 precompile = []
 gc-stress = []
+browser = []
 
 [[bin]]
 name = "precompile_node_bundles"
@@ -27,9 +28,13 @@ required-features = ["precompile"]
 
 # On `wasm32-unknown-unknown`, `shomado_js.wasm` has zero Cargo dependencies and
 # imports `"regexp"::*` directly from the peer `shomado_regexp.wasm` module via
-# `shoken`'s same-`Store` library linking. Native host unit tests delegate to the
-# same `shomado-regexp` crate directly.
+# `shoken`'s same-`Store` library linking (and `"dom"`, `"html"`, `"css"` when
+# built with `--features browser` for `websho`). Native host unit tests delegate
+# to the corresponding `shomado-*` crates directly.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+shomado-css = { path = "../css" }
+shomado-dom = { path = "../dom" }
+shomado-html = { path = "../html" }
 shomado-regexp = { path = "../regexp" }
 shomado-unicode = { path = "../unicode" }
 

@@ -31,6 +31,10 @@ pub const SVC_TTY_INFO: u16 = 43;
 pub const SVC_TTY_SET_RAW: u16 = 44;
 pub const SVC_NET_IF_RESOLVE: u16 = 45;
 pub const SVC_TTY_WATCH_RESIZE: u16 = 46;
+pub const SVC_BROWSER_FETCH: u16 = 50;
+pub const SVC_BROWSER_COOKIE: u16 = 51;
+pub const SVC_BROWSER_STORAGE: u16 = 52;
+pub const SVC_BROWSER_CONSOLE: u16 = 53;
 
 // Async event tags emitted on the parent domain's `evt_tx` channel.
 pub const EVT_WORKER_MSG: u8 = 1;
