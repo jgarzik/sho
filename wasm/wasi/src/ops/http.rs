@@ -43,6 +43,14 @@ pub const HTTP_ERR_HTTP_PROTOCOL_ERROR: u8 = 35;
 pub const MAX_HTTP_HEADERS: usize = 256;
 pub const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_INTERIM_RESPONSES: usize = 16;
+
+/// Returns `true` iff `s` contains no ASCII control characters (`<= 0x20` or
+/// `0x7f`), rejecting CR/LF/SP request-smuggling injections in HTTP/1.1
+/// request-target (`path-with-query`) and `Host` (`authority`) fields.
+#[inline]
+pub fn is_valid_http_uri_part(s: &str) -> bool {
+    !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
 const SERVER_HEADER_TIMEOUT_NS: u64 = 10_000_000_000;
 const SERVER_IDLE_TIMEOUT_NS: u64 = 30_000_000_000;
 
@@ -182,10 +190,13 @@ pub fn execute_http_request(
         .authority
         .as_deref()
         .ok_or(HTTP_ERR_HTTP_REQUEST_URI_INVALID)?;
+    if !is_valid_http_uri_part(authority) {
+        return Err(HTTP_ERR_HTTP_REQUEST_URI_INVALID);
+    }
     let default_port = if is_https { 443 } else { 80 };
     let (host, port) = parse_authority(authority, default_port)?;
     let path = req.path_with_query.as_deref().unwrap_or("/");
-    if !path.starts_with('/') && path != "*" {
+    if (!path.starts_with('/') && path != "*") || !is_valid_http_uri_part(path) {
         return Err(HTTP_ERR_HTTP_REQUEST_URI_INVALID);
     }
 

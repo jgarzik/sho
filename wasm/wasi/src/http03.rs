@@ -146,7 +146,11 @@ pub fn dispatch_wasi_http_03(
             } else {
                 let ptr = ctx.args.next_u32()?;
                 let len = ctx.args.next_u32()?;
-                Some(ctx.read_string(ptr, len, "set-path-with-query")?)
+                let s = ctx.read_string(ptr, len, "set-path-with-query")?;
+                if !crate::ops::http::is_valid_http_uri_part(&s) {
+                    return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
+                }
+                Some(s)
             };
             match rt.resources.get_mut(h) {
                 Some(HostResource::HttpRequest {
@@ -208,7 +212,11 @@ pub fn dispatch_wasi_http_03(
             } else {
                 let ptr = ctx.args.next_u32()?;
                 let len = ctx.args.next_u32()?;
-                Some(ctx.read_string(ptr, len, "set-authority")?)
+                let s = ctx.read_string(ptr, len, "set-authority")?;
+                if !crate::ops::http::is_valid_http_uri_part(&s) {
+                    return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
+                }
+                Some(s)
             };
             match rt.resources.get_mut(h) {
                 Some(HostResource::HttpRequest { authority, .. }) => {

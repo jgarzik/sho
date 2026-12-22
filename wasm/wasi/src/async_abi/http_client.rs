@@ -18,7 +18,7 @@ use crate::ops::http::{
     HTTP_ERR_CONNECTION_TIMEOUT, HTTP_ERR_DESTINATION_IP_PROHIBITED, HTTP_ERR_DNS_ERROR,
     HTTP_ERR_DNS_TIMEOUT, HTTP_ERR_HTTP_PROTOCOL_ERROR, HTTP_ERR_HTTP_REQUEST_DENIED,
     HTTP_ERR_HTTP_REQUEST_URI_INVALID, HTTP_ERR_TLS_PROTOCOL_ERROR, MAX_HTTP_BODY_BYTES,
-    ParsedHttpResponse, is_response_framing_complete, parse_authority,
+    ParsedHttpResponse, is_response_framing_complete, is_valid_http_uri_part, parse_authority,
     parse_http1_response_checked, parse_ip_literal_wire, serialize_http1_request, tls_client_close,
     tls_client_new, tls_feed,
 };
@@ -146,6 +146,60 @@ impl AsyncHttpClientOp {
             HttpClientStage::Connecting { .. } => HTTP_ERR_CONNECTION_TIMEOUT,
             _ => HTTP_ERR_CONNECTION_READ_TIMEOUT,
         }
+    }
+
+    /// Extracts the DNS output buffer only when in `ResolvingDns`, leaving all
+    /// other stages intact so `close_transport` still closes open sockets and
+    /// TLS sessions.
+    fn take_dns_out_buf(&mut self) -> Option<Box<[u8; 4096]>> {
+        if !matches!(self.stage, HttpClientStage::ResolvingDns { .. }) {
+            return None;
+        }
+        match core::mem::replace(
+            &mut self.stage,
+            HttpClientStage::PlainSending {
+                sock_cap: 0,
+                send_off: 0,
+            },
+        ) {
+            HttpClientStage::ResolvingDns { out_buf } => Some(out_buf),
+            _ => None,
+        }
+    }
+
+    /// Returns true if a timed-out `Connecting` stage has another resolved
+    /// candidate address to try.
+    fn has_next_connect_addr(&self) -> bool {
+        matches!(
+            &self.stage,
+            HttpClientStage::Connecting { addrs, idx, .. } if *idx + 1 < addrs.len()
+        )
+    }
+
+    /// Closes the timed-out connecting socket and advances to the next
+    /// resolved candidate address, if any remain.
+    fn try_connect_next_after_timeout(&mut self) -> Option<StepAction> {
+        if !self.has_next_connect_addr() {
+            return None;
+        }
+        let HttpClientStage::Connecting {
+            addrs,
+            idx,
+            sock_cap,
+        } = core::mem::replace(
+            &mut self.stage,
+            HttpClientStage::PlainSending {
+                sock_cap: 0,
+                send_off: 0,
+            },
+        )
+        else {
+            return None;
+        };
+        if sock_cap != 0 {
+            close_cap_quiet(sock_cap);
+        }
+        Some(self.start_connect_from(addrs, idx + 1, HTTP_ERR_CONNECTION_TIMEOUT))
     }
 
     /// Opens the next candidate address in `addrs[start_idx..]` and prepares an
@@ -713,6 +767,14 @@ impl AsyncState {
             )?;
             return Ok(true);
         };
+        if !is_valid_http_uri_part(authority) {
+            self.complete_http_client_subtask(
+                sub_h,
+                Err(HTTP_ERR_HTTP_REQUEST_URI_INVALID),
+                resources,
+            )?;
+            return Ok(true);
+        }
         let default_port = if is_https { 443 } else { 80 };
         let (host, port) = match parse_authority(authority, default_port) {
             Ok(v) => v,
@@ -722,7 +784,7 @@ impl AsyncState {
             }
         };
         let path = pending.path_with_query.as_deref().unwrap_or("/");
-        if !path.starts_with('/') && path != "*" {
+        if (!path.starts_with('/') && path != "*") || !is_valid_http_uri_part(path) {
             self.complete_http_client_subtask(
                 sub_h,
                 Err(HTTP_ERR_HTTP_REQUEST_URI_INVALID),
@@ -796,18 +858,28 @@ impl AsyncState {
         sub_h: u32,
         cqe: GuestCqe,
         resources: &mut ResourceTable,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(mut op) = self.http_client_ops.remove(&sub_h) else {
-            return Ok(());
+            return Ok(true);
         };
+        op.timer_ud = None;
+        if cqe.status >= 0 && op.has_next_connect_addr() {
+            if let Some(iud) = op.io_ud.take() {
+                self.cancel_ring_op(iud);
+            }
+            if let Some(next_action) = op.try_connect_next_after_timeout() {
+                self.http_client_ops.insert(sub_h, op);
+                return self.apply_http_client_action(sub_h, next_action, resources);
+            }
+        }
         let err = if cqe.status < 0 {
             HTTP_ERR_CONNECTION_TERMINATED
         } else {
             op.timeout_err()
         };
-        op.timer_ud = None;
         self.cancel_and_cleanup_http_op(op);
-        self.complete_http_client_subtask(sub_h, Err(err), resources)
+        self.complete_http_client_subtask(sub_h, Err(err), resources)?;
+        Ok(true)
     }
 
     pub(super) fn cancel_http_client_subtask(&mut self, sub_h: u32) -> bool {
@@ -825,13 +897,7 @@ impl AsyncState {
         if let Some(iud) = op.io_ud.take() {
             // Preserve the DNS output buffer until the late CQE settles so the
             // host DNS worker's `CompletedIo::CopyBytes` never writes to freed memory.
-            if let HttpClientStage::ResolvingDns { out_buf } = core::mem::replace(
-                &mut op.stage,
-                HttpClientStage::PlainSending {
-                    sock_cap: 0,
-                    send_off: 0,
-                },
-            ) {
+            if let Some(out_buf) = op.take_dns_out_buf() {
                 self.orphaned_dns_bufs.insert(iud, out_buf);
             }
             self.cancel_ring_op(iud);
@@ -984,8 +1050,7 @@ impl AsyncState {
                             subtask_handle: sub_h,
                         },
                     );
-                    self.on_http_client_timeout_cqe(sub_h, timer_cqe, resources)?;
-                    return Ok(true);
+                    return self.on_http_client_timeout_cqe(sub_h, timer_cqe, resources);
                 }
             }
         }
@@ -1136,5 +1201,75 @@ mod tests {
                 StepAction::Wait { .. } => panic!("rejected poll CQE must not re-arm"),
             }
         }
+    }
+
+    #[test]
+    fn http_client_take_dns_buf_preserves_transport_handles() {
+        let mut dns_op = dummy_op(HttpClientStage::ResolvingDns {
+            out_buf: Box::new([0u8; 4096]),
+        });
+        assert!(dns_op.take_dns_out_buf().is_some());
+
+        let mut plain_op = dummy_op(HttpClientStage::PlainReceiving {
+            sock_cap: 42,
+            resp: Vec::new(),
+        });
+        assert!(plain_op.take_dns_out_buf().is_none());
+        assert!(matches!(
+            plain_op.stage,
+            HttpClientStage::PlainReceiving { sock_cap: 42, .. }
+        ));
+
+        let mut tls_op = dummy_op(HttpClientStage::TlsReceiving {
+            sock_cap: 99,
+            tls_id: 7,
+            pending_send: Vec::new(),
+            send_off: 0,
+            resp: Vec::new(),
+            peer_eof: false,
+        });
+        assert!(tls_op.take_dns_out_buf().is_none());
+        assert!(matches!(
+            tls_op.stage,
+            HttpClientStage::TlsReceiving {
+                sock_cap: 99,
+                tls_id: 7,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn http_client_connect_timeout_advances_to_next_addr() {
+        let mut single = dummy_op(HttpClientStage::Connecting {
+            addrs: vec![vec![1, 127, 0, 0, 1, 0, 80]],
+            idx: 0,
+            sock_cap: 0,
+        });
+        assert!(single.try_connect_next_after_timeout().is_none());
+
+        // Second candidate has an unknown address family tag so start_connect_from
+        // deterministically skips it and surfaces HTTP_ERR_CONNECTION_TIMEOUT.
+        let mut multi = dummy_op(HttpClientStage::Connecting {
+            addrs: vec![vec![1, 127, 0, 0, 1, 0, 80], vec![99]],
+            idx: 0,
+            sock_cap: 0,
+        });
+        match multi.try_connect_next_after_timeout() {
+            Some(StepAction::Done(Err(code))) => assert_eq!(code, HTTP_ERR_CONNECTION_TIMEOUT),
+            Some(StepAction::Done(Ok(_))) => panic!("unexpected Ok on invalid candidate"),
+            Some(StepAction::Wait { .. }) => panic!("unexpected Wait on invalid candidate"),
+            None => panic!("expected failover attempt to run"),
+        }
+    }
+
+    #[test]
+    fn http_client_rejects_smuggled_uri_parts() {
+        assert!(is_valid_http_uri_part("example.com:8080"));
+        assert!(is_valid_http_uri_part("/api/v1?a=1&b=2"));
+        assert!(!is_valid_http_uri_part("/foo HTTP/1.1\r\nX-Evil: 1"));
+        assert!(!is_valid_http_uri_part("example.com\r\nHost: evil.com"));
+        assert!(!is_valid_http_uri_part("/bad path"));
+        assert!(!is_valid_http_uri_part("/bad\0path"));
     }
 }

@@ -483,7 +483,7 @@ pub fn dispatch_wasi_http(
             let val = if req_u32(args, 1)? != 0 {
                 let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
                 let s = read_cabi_string(m, encoding, req_u32(args, 2)?, req_u32(args, 3)?)?;
-                if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                if !crate::ops::http::is_valid_http_uri_part(&s) {
                     return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
                 }
                 Some(s)
@@ -551,7 +551,7 @@ pub fn dispatch_wasi_http(
             let val = if req_u32(args, 1)? != 0 {
                 let m = mem_id.ok_or_else(|| "missing memory".to_owned())?;
                 let s = read_cabi_string(m, encoding, req_u32(args, 2)?, req_u32(args, 3)?)?;
-                if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                if !crate::ops::http::is_valid_http_uri_part(&s) {
                     return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
                 }
                 Some(s)

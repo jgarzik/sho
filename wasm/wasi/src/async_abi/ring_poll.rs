@@ -382,7 +382,7 @@ impl AsyncState {
                     crate::host::stash_async_cqe(cqe);
                     return Ok(());
                 };
-                self.on_http_client_timeout_cqe(subtask_handle, cqe, res_tbl)?;
+                let _ = self.on_http_client_timeout_cqe(subtask_handle, cqe, res_tbl)?;
             }
         }
         Ok(())

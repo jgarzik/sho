@@ -6628,7 +6628,8 @@ fn wasi03_http_rejected_poll_err() {
             (br_if $fill (i32.lt_u (local.get $i) (i32.const 4096)))
           )
 
-          ;; Case A: Rejected OP_NET_CONNECT under full 4,096 pending ring quota -> Err(7).
+          ;; Case A: Rejected socket_open/OP_NET_CONNECT under full 4,096 pending ring
+          ;; quota -> Err(6) (connection-refused) or Err(7) (connection-terminated).
           (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 256))
           (local.set $req (i32.load (i32.const 256)))
           (drop (call $set_scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
@@ -6768,4 +6769,291 @@ fn wasi03_http_rejected_poll_err() {
         String::from_utf8_lossy(&reply[5..])
     );
     assert_eq!(i32::from_le_bytes(reply[1..5].try_into().unwrap()), 0);
+}
+
+#[test]
+fn wasi03_http_cancel_timeout_eof_and_uri_guard() {
+    use std::net::TcpListener;
+
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+
+    // Silent mock server handling 2 sequential connections (Case 1: timeout,
+    // Case 2: subtask.cancel). After reading the request, each connection must
+    // observe peer EOF while the component is still alive (before domain exit).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let port = listener.local_addr().unwrap().port();
+    let (eof_tx, eof_rx) = std::sync::mpsc::channel::<bool>();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept() else {
+                let _ = eof_tx.send(false);
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req);
+            // Wait for peer FIN (n == 0). The component sleeps 250ms after
+            // timeout/cancel before exiting, so EOF arriving within 150ms proves
+            // the socket closed during cleanup rather than on domain teardown.
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut eof_buf = [0u8; 16];
+            let saw_eof = matches!(sock.read(&mut eof_buf), Ok(0));
+            let _ = eof_tx.send(saw_eof);
+        }
+    });
+
+    let auth = format!("127.0.0.1:{port}");
+    let auth_len = auth.len();
+    let wat = format!(
+        r#"(component
+      (type $t_err (variant (case "dns-timeout") (case "body-size" (option u64))))
+      (type $t_res_unit (result (error $t_err)))
+      (type $t_scheme (variant (case "HTTP") (case "HTTPS") (case "other" string)))
+      (type $t_opt_scheme (option $t_scheme))
+      (type $t_opt_str (option string))
+      (type $t_opt_dur (option u64))
+      (type $t_stream_u8 (stream u8))
+      (type $t_opt_stream (option $t_stream_u8))
+      (type $t_fut_unit (future $t_res_unit))
+
+      (import "wasi:clocks/monotonic-clock@0.3.0" (instance $mclk
+        (export "wait-for" (func async (param "how-long" u64)))
+      ))
+      (import "wasi:http/types@0.3.0" (instance $htypes
+        (export "fields" (type $fields (sub resource)))
+        (export "request-options" (type $req_opts (sub resource)))
+        (export "request" (type $request (sub resource)))
+        (export "response" (type $response (sub resource)))
+        (export "[constructor]fields" (func (result (own $fields))))
+        (export "[constructor]request-options" (func (result (own $req_opts))))
+        (export "[method]request-options.set-first-byte-timeout" (func (param "self" (borrow $req_opts)) (param "duration" $t_opt_dur) (result (result))))
+        (export "[static]request.new" (func
+          (param "headers" (own $fields))
+          (param "contents" $t_opt_stream)
+          (param "trailers" (future (result (option (own $fields)) (error $t_err))))
+          (param "options" (option (own $req_opts)))
+          (result (tuple (own $request) $t_fut_unit))
+        ))
+        (export "[method]request.set-scheme" (func (param "self" (borrow $request)) (param "scheme" $t_opt_scheme) (result (result))))
+        (export "[method]request.set-authority" (func (param "self" (borrow $request)) (param "authority" $t_opt_str) (result (result))))
+        (export "[method]request.set-path-with-query" (func (param "self" (borrow $request)) (param "path" $t_opt_str) (result (result))))
+      ))
+      (alias export $htypes "request" (type $request_t))
+      (alias export $htypes "response" (type $response_t))
+      (type $t_res_resp (result (own $response_t) (error $t_err)))
+
+      (import "wasi:http/client@0.3.0" (instance $hclient
+        (export "send" (func async (param "request" (own $request_t)) (result $t_res_resp)))
+      ))
+
+      (core module $mem_mod
+        (memory (export "mem") 2)
+        (data (i32.const 64) "{auth}")
+        (data (i32.const 128) "/slow")
+        (data (i32.const 160) "/ok HTTP/1.1\0d\0aX: 1")
+        (data (i32.const 192) "127.0.0.1\0d\0aHost: x")
+      )
+      (core instance $mem_i (instantiate $mem_mod))
+      (alias core export $mem_i "mem" (core memory $mem))
+
+      (alias export $mclk "wait-for" (func $f_wait_for))
+      (alias export $htypes "[constructor]fields" (func $f_fields_new))
+      (alias export $htypes "[constructor]request-options" (func $f_opts_new))
+      (alias export $htypes "[method]request-options.set-first-byte-timeout" (func $f_set_fbt))
+      (alias export $htypes "[static]request.new" (func $f_req_new))
+      (alias export $htypes "[method]request.set-scheme" (func $f_set_scheme))
+      (alias export $htypes "[method]request.set-authority" (func $f_set_auth))
+      (alias export $htypes "[method]request.set-path-with-query" (func $f_set_path))
+      (alias export $hclient "send" (func $f_send))
+
+      (core func $c_wait (canon lower (func $f_wait_for) async))
+      (core func $c_fields_new (canon lower (func $f_fields_new)))
+      (core func $c_opts_new (canon lower (func $f_opts_new)))
+      (core func $c_set_fbt (canon lower (func $f_set_fbt)))
+      (core func $c_req_new (canon lower (func $f_req_new) (memory $mem)))
+      (core func $c_set_scheme (canon lower (func $f_set_scheme) (memory $mem)))
+      (core func $c_set_auth (canon lower (func $f_set_auth) (memory $mem)))
+      (core func $c_set_path (canon lower (func $f_set_path) (memory $mem)))
+      (core func $c_send (canon lower (func $f_send) async (memory $mem)))
+
+      (core func $tr (canon task.return (result (result))))
+      (core func $sc (canon subtask.cancel))
+      (core func $sd (canon subtask.drop))
+      (core func $wsn (canon waitable-set.new))
+      (core func $wj (canon waitable.join))
+      (core func $wsw (canon waitable-set.wait (memory $mem)))
+      (core func $wsd (canon waitable-set.drop))
+
+      (core module $app
+        (import "env" "mem" (memory 2))
+        (import "w" "wait" (func $wait (param i64) (result i32)))
+        (import "w" "fields_new" (func $fields_new (result i32)))
+        (import "w" "opts_new" (func $opts_new (result i32)))
+        (import "w" "set_fbt" (func $set_fbt (param i32 i32 i64) (result i32)))
+        (import "w" "req_new" (func $req_new (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "w" "set_scheme" (func $set_scheme (param i32 i32 i32 i32 i32) (result i32)))
+        (import "w" "set_auth" (func $set_auth (param i32 i32 i32 i32) (result i32)))
+        (import "w" "set_path" (func $set_path (param i32 i32 i32 i32) (result i32)))
+        (import "w" "send" (func $send (param i32 i32) (result i32)))
+        (import "cm" "tr" (func $tr (param i32)))
+        (import "cm" "sc" (func $sc (param i32) (result i32)))
+        (import "cm" "sd" (func $sd (param i32)))
+        (import "cm" "wsn" (func $wsn (result i32)))
+        (import "cm" "wj" (func $wj (param i32 i32)))
+        (import "cm" "wsw" (func $wsw (param i32 i32) (result i32)))
+        (import "cm" "wsd" (func $wsd (param i32)))
+
+        (func $sleep_ms (param $ms i64)
+          (local $st i32) (local $sh i32) (local $ws i32)
+          (local.set $st (call $wait (i64.mul (local.get $ms) (i64.const 1000000))))
+          (if (i32.ne (i32.and (local.get $st) (i32.const 0xF)) (i32.const 2))
+            (then
+              (local.set $sh (i32.shr_u (local.get $st) (i32.const 4)))
+              (local.set $ws (call $wsn))
+              (call $wj (local.get $sh) (local.get $ws))
+              (drop (call $wsw (local.get $ws) (i32.const 400)))
+              (call $wj (local.get $sh) (i32.const 0))
+              (call $sd (local.get $sh))
+              (call $wsd (local.get $ws))
+            )
+          )
+        )
+
+        (func (export "run")
+          (local $req i32) (local $opts i32) (local $st i32) (local $sub_h i32)
+          (local $ws i32) (local $ok i32)
+          (local.set $ok (i32.const 1))
+
+          ;; 1. Verify set-path-with-query & set-authority reject CRLF smuggling.
+          (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 256))
+          (local.set $req (i32.load (i32.const 256)))
+          (if (i32.ne (call $set_path (local.get $req) (i32.const 1) (i32.const 160) (i32.const 18)) (i32.const 1))
+            (then (local.set $ok (i32.const 0)))
+          )
+          (if (i32.ne (call $set_auth (local.get $req) (i32.const 1) (i32.const 192) (i32.const 18)) (i32.const 1))
+            (then (local.set $ok (i32.const 0)))
+          )
+
+          ;; 2. First-byte timeout must close the TCP socket immediately -> Err(9).
+          (local.set $opts (call $opts_new))
+          (drop (call $set_fbt (local.get $opts) (i32.const 1) (i64.const 40000000)))
+          (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1) (local.get $opts) (i32.const 256))
+          (local.set $req (i32.load (i32.const 256)))
+          (drop (call $set_scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+          (drop (call $set_auth (local.get $req) (i32.const 1) (i32.const 64) (i32.const {auth_len})))
+          (drop (call $set_path (local.get $req) (i32.const 1) (i32.const 128) (i32.const 5)))
+          (local.set $st (call $send (local.get $req) (i32.const 320)))
+          (local.set $sub_h (i32.shr_u (local.get $st) (i32.const 4)))
+          (if (i32.ne (i32.and (local.get $st) (i32.const 0xF)) (i32.const 2))
+            (then
+              (local.set $ws (call $wsn))
+              (call $wj (local.get $sub_h) (local.get $ws))
+              (drop (call $wsw (local.get $ws) (i32.const 400)))
+              (call $wj (local.get $sub_h) (i32.const 0))
+              (call $sd (local.get $sub_h))
+              (call $wsd (local.get $ws))
+            )
+          )
+          (if (i32.ne (i32.load8_u (i32.const 320)) (i32.const 1))
+            (then (local.set $ok (i32.const 0)))
+          )
+          (if (i32.ne (i32.load8_u (i32.const 328)) (i32.const 9))
+            (then (local.set $ok (i32.const 0)))
+          )
+          ;; Keep the component alive longer than the server's 200ms EOF timeout.
+          (call $sleep_ms (i64.const 250))
+
+          ;; 3. subtask.cancel while awaiting response must also close socket immediately.
+          (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 256))
+          (local.set $req (i32.load (i32.const 256)))
+          (drop (call $set_scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+          (drop (call $set_auth (local.get $req) (i32.const 1) (i32.const 64) (i32.const {auth_len})))
+          (drop (call $set_path (local.get $req) (i32.const 1) (i32.const 128) (i32.const 5)))
+          (local.set $st (call $send (local.get $req) (i32.const 360)))
+          (local.set $sub_h (i32.shr_u (local.get $st) (i32.const 4)))
+          (call $sleep_ms (i64.const 30))
+          (drop (call $sc (local.get $sub_h)))
+          (call $sd (local.get $sub_h))
+          (call $sleep_ms (i64.const 250))
+
+          (if (local.get $ok)
+            (then (call $tr (i32.const 0)))
+            (else (call $tr (i32.const 1)))
+          )
+        )
+      )
+
+      (core instance $env (export "mem" (memory $mem)))
+      (core instance $w
+        (export "wait" (func $c_wait))
+        (export "fields_new" (func $c_fields_new))
+        (export "opts_new" (func $c_opts_new))
+        (export "set_fbt" (func $c_set_fbt))
+        (export "req_new" (func $c_req_new))
+        (export "set_scheme" (func $c_set_scheme))
+        (export "set_auth" (func $c_set_auth))
+        (export "set_path" (func $c_set_path))
+        (export "send" (func $c_send))
+      )
+      (core instance $cm
+        (export "tr" (func $tr))
+        (export "sc" (func $sc))
+        (export "sd" (func $sd))
+        (export "wsn" (func $wsn))
+        (export "wj" (func $wj))
+        (export "wsw" (func $wsw))
+        (export "wsd" (func $wsd))
+      )
+      (core instance $app_i (instantiate $app (with "env" (instance $env)) (with "w" (instance $w)) (with "cm" (instance $cm))))
+      (alias core export $app_i "run" (core func $run_core))
+      (type $run_ty (func async (result (result))))
+      (func $run_lifted (type $run_ty) (canon lift (core func $run_core) async (memory $mem)))
+      (instance $cli_run (export "run" (func $run_lifted)))
+      (export "wasi:cli/run@0.3.0" (instance $cli_run))
+    )"#
+    );
+
+    let buf = wast::parser::ParseBuffer::new(&wat).expect("lex wat");
+    let mut parsed = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse wat");
+    let comp_bytes = parsed.encode().expect("encode wat");
+    let plan = decode_component(&comp_bytes)
+        .expect("decode component")
+        .encode_plan()
+        .expect("encode plan");
+
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    caps.set_net_policy(shoken::NetPolicy::loopback_only());
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut boot = encode_wasi_boot(1, "", &[], &plan);
+    boot.extend_from_slice(&0u32.to_le_bytes());
+    in_tx.send_blocking(boot).unwrap();
+
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    let reply = out_rx.recv_blocking();
+    let outcome = dom.join();
+    let _ = srv.join();
+    drop(in_tx);
+
+    assert!(outcome.result.is_ok(), "component trapped: {outcome:?}");
+    let reply = reply.expect("component reply");
+    assert_eq!(reply[0], 0, "component failed");
+    assert_eq!(i32::from_le_bytes(reply[1..5].try_into().unwrap()), 0);
+    assert!(
+        eof_rx.recv().unwrap(),
+        "peer must see TCP EOF immediately on first-byte timeout"
+    );
+    assert!(
+        eof_rx.recv().unwrap(),
+        "peer must see TCP EOF immediately on subtask.cancel"
+    );
 }
