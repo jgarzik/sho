@@ -1,100 +1,8 @@
 //! Layer B (`wasm/js`) steady-state optimization compliance and regression tests.
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+mod common;
 
-use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
-
-fn build_wasm(rel_dir: &str, wasm_name: &str) -> Arc<Module> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wasm_dir = root.join(rel_dir);
-    let manifest = wasm_dir.join("Cargo.toml");
-    let output = Command::new("cargo")
-        .current_dir(&wasm_dir)
-        .args([
-            "build",
-            "--manifest-path",
-            manifest.to_str().unwrap(),
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            "--locked",
-        ])
-        .output()
-        .unwrap_or_else(|e| panic!("build {rel_dir}: {e}"));
-    assert!(
-        output.status.success(),
-        "building {rel_dir} failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let wasm_path = wasm_dir
-        .join("target/wasm32-unknown-unknown/release")
-        .join(wasm_name);
-    let bytes = std::fs::read(&wasm_path).expect("read wasm");
-    Engine::new().compile(&bytes).expect("compile wasm")
-}
-
-fn js_wasm_module() -> Arc<Module> {
-    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(JS_MOD.get_or_init(|| build_wasm("wasm/js", "shomado_js.wasm")))
-}
-
-fn regexp_wasm_module() -> Arc<Module> {
-    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(REGEXP_MOD.get_or_init(|| build_wasm("wasm/regexp", "shomado_regexp.wasm")))
-}
-
-fn unicode_wasm_module() -> Arc<Module> {
-    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(UNICODE_MOD.get_or_init(|| build_wasm("wasm/unicode", "shomado_unicode.wasm")))
-}
-
-fn eval_batch(scripts: &[&str]) -> Vec<String> {
-    let kernel = Kernel::new(1);
-    let compiled = js_wasm_module();
-    let (in_tx, in_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(scripts.len().max(1) + 2, 256 * 1024);
-
-    let mut caps = CapTable::new();
-    caps.set_allow_log(true);
-    caps.set_allow_code_load(true);
-    let h_in = caps.insert(in_rx).unwrap();
-    let h_out = caps.insert(out_tx).unwrap();
-
-    let mut spec = DomainSpec::new(compiled, "eval_ipc")
-        .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module());
-    spec.caps = caps;
-    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
-    spec.config = InstanceConfig {
-        max_memory_pages: 1024,
-        ..InstanceConfig::default()
-    };
-
-    let handle = kernel.spawn(spec).unwrap();
-    for s in scripts {
-        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
-    }
-    drop(in_tx);
-
-    let outcome = handle.join();
-    assert_eq!(
-        outcome.result,
-        Ok(vec![Val::I32(0)]),
-        "domain trapped: {:?}",
-        outcome.result
-    );
-    let mut replies = Vec::new();
-    while let Ok(msg) = out_rx.recv_host() {
-        replies.push(String::from_utf8(msg).unwrap());
-    }
-    replies
-}
-
-fn eval_one(script: &str) -> String {
-    eval_batch(&[script]).into_iter().next().unwrap()
-}
+use common::{eval_js_batch as eval_batch, eval_js_one as eval_one};
 
 #[test]
 fn prop_cse_invalidation_freeze_delete_proto_and_rhs_rebind() {
@@ -483,7 +391,7 @@ fn constant_folding_preserves_ieee754_and_ecma262_edge_cases() {
 }
 
 #[test]
-fn layer_b_fresh_eyes_review_regressions() {
+fn layer_b_optimization_edge_cases() {
     let replies = eval_batch(&[
         r#"
         (function() {
@@ -709,11 +617,11 @@ fn nested_then_and_map_set_compile_linearly() {
 
 #[test]
 fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
-    let replies = eval_batch(&[
-        "\0LAZY_FORCE\n",
+    let replies = common::eval_js_frames(&[
+        shoken::abi::session::frame_header(shoken::abi::session::REQ_LAZY_FORCE).to_vec(),
         // 1. Closures, sibling reuse, mutation, nested 3-deep lazy functions,
         //    named function expression recursion, arrow lexical `this`/`arguments`.
-        r#"(() => {
+        br#"(() => {
             let shared = 10;
             function makeAdder(base) {
                 const delta = base + shared;
@@ -749,10 +657,11 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
                 arrowRes: obj.getThisAndArgs(3, 4),
                 getterRes: obj.doubled,
             });
-        })()"#,
+        })()"#
+            .to_vec(),
         // 2. Constructors, `new.target`, class methods, `super`, `#private`,
         //    direct `eval`, generators, dense `Array.prototype.map`, and early syntax errors.
-        r#"(() => {
+        br#"(() => {
             function Box(x) {
                 this.x = x;
                 this.nt = new.target === Box;
@@ -802,9 +711,10 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
                 mapped,
                 threwSyntax,
             });
-        })()"#,
+        })()"#
+            .to_vec(),
         // 3. Async lazy function + microtask drain.
-        r#"(() => {
+        br#"(() => {
             async function asyncAdd(a, b) {
                 const x = await Promise.resolve(a + 10);
                 return x + b;
@@ -812,15 +722,22 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
             globalThis.__lazy_async = 0;
             asyncAdd(5, 7).then((v) => { globalThis.__lazy_async = v; });
             return "scheduled";
-        })()"#,
-        "String(globalThis.__lazy_async)",
+        })()"#
+            .to_vec(),
+        b"String(globalThis.__lazy_async)".to_vec(),
         // 4. ES module with lazy exported function reading live binding + `import.meta`.
-        "\0MOD\n/lazy_dep.mjs\nexport let counter = 1;\nexport function bump(n) { counter += n; return counter; }\n",
-        "\0MOD\n/lazy_main.mjs\nimport { counter, bump } from '/lazy_dep.mjs';\nexport function readState(k) {\n  const after = bump(k);\n  return after * 10 + counter + (import.meta.url.endsWith('lazy_main.mjs') ? 1 : 0);\n}\nglobalThis.__lazy_mod = readState(4);\n",
-        "\0RUN_MOD\n/lazy_main.mjs",
-        "String(globalThis.__lazy_mod)",
+        common::encode_register_module(
+            "/lazy_dep.mjs",
+            "export let counter = 1;\nexport function bump(n) { counter += n; return counter; }\n",
+        ),
+        common::encode_register_module(
+            "/lazy_main.mjs",
+            "import { counter, bump } from '/lazy_dep.mjs';\nexport function readState(k) {\n  const after = bump(k);\n  return after * 10 + counter + (import.meta.url.endsWith('lazy_main.mjs') ? 1 : 0);\n}\nglobalThis.__lazy_mod = readState(4);\n",
+        ),
+        common::encode_run_module("/lazy_main.mjs"),
+        b"String(globalThis.__lazy_mod)".to_vec(),
         // 5. Repeated calls across heavy GC churn keep nested lazy children alive.
-        r#"(() => {
+        br#"(() => {
             function outer(x) {
                 function inner(y) { return y * 3 + x; }
                 return inner(x + 1);
@@ -831,7 +748,8 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
                 sum += outer(junk.a & 7);
             }
             return String(sum);
-        })()"#,
+        })()"#
+            .to_vec(),
     ]);
     assert_eq!(replies[0], "ok");
     assert_eq!(
@@ -846,4 +764,344 @@ fn lazy_per_function_compilation_forced_all_semantics_and_edge_cases() {
     assert_eq!(replies[4], "22");
     assert_eq!(replies[8], "56");
     assert_eq!(replies[9], "68000");
+}
+
+#[test]
+fn unified_ir_repr_parity_fallbacks_and_suspendable_expressions() {
+    let replies = eval_batch(&[
+        // 1. Mutated Math.* fallback across Float64, JsVal, Slot, and Discard reprs
+        //    (exercises emit_ir_math_unary cold path without self-recursion).
+        r#"(() => {
+            const origSqrt = Math.sqrt;
+            let calls = 0;
+            Math.sqrt = function(x) { calls++; return x * 10; };
+            try {
+                let acc = 0.5;
+                acc += Math.sqrt(9);            // Float64 repr (unboxed f64 local)
+                const arr = [Math.sqrt(3)];     // Slot repr (array elem)
+                const v = Math.sqrt(2);         // JsVal repr
+                Math.sqrt(1);                   // Discard repr
+                const cond = Math.sqrt(0) ? 1 : 0; // BoolI32 repr
+                return JSON.stringify([acc, arr[0], v, cond, calls]);
+            } finally {
+                Math.sqrt = origSqrt;
+            }
+        })()"#,
+        // 2. Direct fast-reg call fallback under `fast_call_disabled != 0` (via eval)
+        //    across Slot, JsVal, BoolI32, and Discard reprs (zero self-recursion).
+        r#"eval(`(() => {
+            let log = 0;
+            function bump(a, b) { log += a; return a + b; }
+            const slotVal = [bump(1, 2)][0];
+            const jsVal = bump(3, 4);
+            const condVal = bump(0, 0) ? "t" : "f";
+            bump(5, 6);
+            return JSON.stringify([slotVal, jsVal, condVal, log]);
+        })()`)"#,
+        // 3. `typeof` undeclared vs declared TDZ, `delete`, ES6 NamedEvaluation,
+        //    logical assignment short-circuit on `const`, optional chaining `this`,
+        //    and `super()` + fields + `super.m()` + tagged template on `super`.
+        r#"(() => {
+            // typeof undeclared across Slot, JsVal, BoolI32, Discard
+            const tSlot = [typeof __never_declared_ir_sym][0];
+            const tVal = typeof __never_declared_ir_sym;
+            const tCond = (typeof __never_declared_ir_sym) ? true : false;
+            typeof __never_declared_ir_sym;
+            let tdzThrew = false;
+            try {
+                (() => {
+                    const _ = typeof tdzLocal;
+                    let tdzLocal = 1;
+                    return _;
+                })();
+            } catch (e) {
+                tdzThrew = e instanceof ReferenceError;
+            }
+
+            // delete across member, computed, non-member expr, and ident
+            const delObj = { a: 1, b: 2 };
+            let sideDel = 0;
+            const d1 = delete delObj.a;
+            const d2 = [delete delObj["b"]][0];
+            const d3 = delete (sideDel++, 123);
+            const d4 = delete delObj ? true : false;
+
+            // ES6 NamedEvaluation in discarded statement and value-producing positions
+            let fnStmt, fnExpr, clsStmt;
+            fnStmt = () => 1;
+            const fnExprRes = (fnExpr = function() { return 2; });
+            clsStmt = class {};
+
+            // Logical assignment short-circuit on `const` must not eval RHS or throw
+            let logSide = 0;
+            const c1 = 1;
+            const c0 = 0;
+            c1 ||= (logSide++, 9);
+            c1 ??= (logSide++, 9);
+            c0 &&= (logSide++, 9);
+
+            // Optional chaining `this` binding and short-circuiting
+            let optSide = 0;
+            const nil = null;
+            const opt1 = nil?.[optSide++];
+            const opt2 = nil?.m(optSide++);
+            const rec = { v: 41, inc(d) { return this.v + d; } };
+            const opt3 = rec?.inc(1);
+            const opt4 = rec.inc?.(2);
+
+            // super() + derived fields + super.m() + tagged template on super
+            class Base {
+                constructor(x) { this.base = x; }
+                fmt(v) { return "B:" + this.base + ":" + v; }
+                tag(s, v) { return s[0] + this.base + "/" + v + s[1]; }
+            }
+            class Sub extends Base {
+                #p = 7;
+                inst = 10;
+                constructor(x) {
+                    super(x);
+                    this.after = this.inst + this.#p;
+                }
+                run() {
+                    return super.fmt(this.after) + "|" + super.tag`[${this.#p}]`;
+                }
+            }
+            const subOut = new Sub(5).run();
+
+            return JSON.stringify({
+                typeofRes: [tSlot, tVal, tCond, tdzThrew],
+                delRes: [d1, d2, d3, d4, sideDel, "a" in delObj, "b" in delObj],
+                names: [fnStmt.name, fnExpr.name, fnExprRes.name, clsStmt.name],
+                constLog: [c1, c0, logSide],
+                opt: [opt1 === undefined, opt2 === undefined, optSide, opt3, opt4],
+                subOut,
+            });
+        })()"#,
+        // 4. Suspendable generator `yield` inside binary, logical, conditional,
+        //    optional member/call, sequence, computed member, and logical assign.
+        r#"(() => {
+            function* gen() {
+                const a = (yield "b1") + (yield "b2");
+                const b = (yield "l1") && (yield "l2");
+                const c = (yield "n1") ?? (yield "n2");
+                const d = (yield "t1") ? (yield "c1") : (yield "a1");
+                const obj = { k: 10, m(v) { return this.k + v; } };
+                const e = obj[(yield "k1")] + (yield "o1")?.m(yield "o2");
+                let x = null;
+                x ??= (yield "la1");
+                const seq = ((yield "s1"), (yield "s2"));
+                return [a, b, c, d, e, x, seq];
+            }
+            const it = gen();
+            const feed = [undefined, 10, 20, true, 7, null, 99, false, "alt", "k", { k: 3, m(v) { return this.k + v; } }, 4, 55, "ignored", "last"];
+            let step = it.next();
+            const yielded = [];
+            let i = 1;
+            while (!step.done) {
+                yielded.push(step.value);
+                step = it.next(feed[i++]);
+            }
+            return JSON.stringify({ yielded, ret: step.value });
+        })()"#,
+        // 5. Async `await` inside binary, nullish, conditional, and optional chaining.
+        r#"(() => {
+            globalThis.__ir_async_out = null;
+            async function run() {
+                const sum = (await Promise.resolve(12)) + (await Promise.resolve(30));
+                const nul = (await Promise.resolve(null)) ?? (await Promise.resolve("ok"));
+                const cond = (await Promise.resolve(true)) ? (await Promise.resolve(9)) : 0;
+                const opt = (await Promise.resolve(undefined))?.foo;
+                globalThis.__ir_async_out = JSON.stringify([sum, nul, cond, opt === undefined]);
+            }
+            run();
+            return "started";
+        })()"#,
+        "String(globalThis.__ir_async_out)",
+    ]);
+
+    assert_eq!(replies[0], "[90.5,30,20,0,5]");
+    assert_eq!(replies[1], r#"[3,7,"f",9]"#);
+    assert_eq!(
+        replies[2],
+        r#"{"typeofRes":["undefined","undefined",true,true],"delRes":[true,true,true,false,1,false,false],"names":["fnStmt","fnExpr","fnExpr","clsStmt"],"constLog":[1,0,0],"opt":[true,true,0,42,43],"subOut":"B:5:17|[5/7]"}"#
+    );
+    assert_eq!(
+        replies[3],
+        r#"{"yielded":["b1","b2","l1","l2","n1","n2","t1","a1","k1","o1","o2","la1","s1","s2"],"ret":[30,7,99,"alt",17,55,"last"]}"#
+    );
+    assert_eq!(replies[4], "started");
+    assert_eq!(replies[5], r#"[42,"ok",9,true]"#);
+}
+
+#[test]
+fn compiler_depth_frames_and_calls() {
+    // 1. Nested direct calls, JSX-shaped calls, arithmetic-interleaved calls,
+    //    and nested Math.sqrt (all previously blew up 2^n and trapped at ~15).
+    let mut direct = String::from("0");
+    let mut arith = String::from("0");
+    let mut math = String::from("16");
+    for _ in 0..24 {
+        direct = format!("f({direct})");
+        arith = format!("f(1 + {arith})");
+        math = format!("Math.sqrt({math})");
+    }
+    let mut jsx = String::from("0");
+    for _ in 0..20 {
+        jsx = format!("h(\"div\", {{c: {jsx}}})");
+    }
+    let nested_src = format!(
+        r#"(() => {{
+            function f(x) {{ return x + 1; }}
+            function h(t, p) {{ return {{ t, c: p.c }}; }}
+            let n = {jsx}, depth = 0;
+            while (typeof n === "object") {{ depth++; n = n.c; }}
+            const origSqrt = Math.sqrt;
+            // ECMA-262 order: Math.sqrt is resolved before evaluating its argument.
+            const orderVal = Math.sqrt((Math.sqrt = (s) => typeof s === "string" ? s.length : 99, 4));
+            const patchedStr = Math.sqrt("hello");
+            const patchedNum = Math.sqrt(4);
+            Math.sqrt = origSqrt;
+            // Also exercise slow arm under `new` (fast_call_disabled != 0).
+            let side = 0;
+            function g(a) {{ return a + 10; }}
+            function Ctor() {{
+                this.v = g(g((side++, 5)));
+            }}
+            const inst = new Ctor();
+            return JSON.stringify([
+                {direct},
+                {arith},
+                depth,
+                {math} > 1 && {math} < 1.0001,
+                orderVal,
+                patchedStr,
+                patchedNum,
+                inst.v,
+                side,
+            ]);
+        }})()"#
+    );
+
+    // 2. Suspendable async frame depth with 60 `s = s + c * 2 - c;` statements
+    //    (must reach >= 35 depth, matching pre-IR baseline) + 30-case generator switch.
+    let mut async_body = String::from("let s = 0;");
+    for _ in 0..60 {
+        async_body.push_str("s = s + c * 2 - c;");
+    }
+    async_body.push_str("return n > 0 ? await f(n - 1) : s;");
+    let mut sw_cases = String::new();
+    for k in 0..30 {
+        sw_cases.push_str(&format!("case {k}: yield {k}; break;"));
+    }
+    let async_src = format!(
+        r#"(() => {{
+            globalThis.__async_depth_out = null;
+            let c = 3;
+            async function f(n) {{ {async_body} }}
+            function* g(x) {{ switch (x) {{ {sw_cases} }} }}
+            f(34).then(
+                v => {{ globalThis.__async_depth_out = JSON.stringify([v, [...g(17)][0]]); }},
+                e => {{ globalThis.__async_depth_out = "ERR:" + e.message; }}
+            );
+            return "started";
+        }})()"#
+    );
+
+    // 3. Long flat expression chains on wasm32:
+    //    - 1,000-call fluent method chain `b.b(1).b(1)...`
+    //    - 300-link Map.set, Set.add, String.slice, 4-arg, spread, a[0][0],
+    //      optional ?., curried f()(), and async method chains
+    //    - 2,000-term logical chain `b===2 || b===2 || ...`
+    //    - 2,000-term arithmetic chain `0+b+b+...`
+    //    - 1,000-pair string concat chain `""+b+"x"+...`
+    //    - 1,000-link named member chain `a.p.p.p...`
+    //    - Catchable RangeError on 200-deep non-flattened `x|0|0|...` (no trap!).
+    let mut fluent = String::from("b");
+    for _ in 0..1000 {
+        fluent.push_str(".b(1)");
+    }
+    let mut map_set = String::from("new Map()");
+    let mut wide_chain = String::from("b");
+    let mut elem_chain = String::from("arr");
+    let mut opt_chain = String::from("a");
+    let mut curried = String::from("f");
+    let mut async_chain = String::from("b");
+    for i in 0..300 {
+        map_set.push_str(&format!(".set({i},{i})"));
+        wide_chain.push_str(".w(1,2,3,4)");
+        elem_chain.push_str("[0]");
+        opt_chain.push_str("?.p");
+        curried.push_str("()");
+        async_chain.push_str(".b(1)");
+    }
+    let mut logic = String::from("b===2");
+    for _ in 1..2000 {
+        logic.push_str("||b===2");
+    }
+    let mut add = String::from("0");
+    for _ in 0..2000 {
+        add.push_str("+b");
+    }
+    let mut str_cat = String::from("\"\"");
+    for _ in 0..1000 {
+        str_cat.push_str("+b+\"x\"");
+    }
+    let mut prop_chain = String::from("a");
+    for _ in 0..1000 {
+        prop_chain.push_str(".p");
+    }
+    let mut deep_bit = String::from("n");
+    for _ in 0..200 {
+        deep_bit.push_str("|0");
+    }
+    let chains_src = format!(
+        r#"(() => {{
+            let hits = 0, wideHits = 0, curriedHits = 0;
+            const b = {{
+                b(n) {{ hits += n; return this; }},
+                w(a, x, c, d) {{ wideHits += a + x + c + d; return this; }}
+            }};
+            const f1 = {fluent} === b;
+            const mSize = ({map_set}).size;
+            const wOk = {wide_chain} === b && wideHits === 3000;
+            const arr = [];
+            arr[0] = arr;
+            const eOk = {elem_chain} === arr;
+            const l1 = ((b) => {logic})(0);
+            const l2 = ((b) => {logic})(2);
+            const a1 = ((b) => {add})(1);
+            const s1 = ((b) => {str_cat})("a").length;
+            const a = {{}};
+            a.p = a;
+            const p1 = {prop_chain} === a;
+            const o1 = {opt_chain} === a;
+            const f = () => {{ curriedHits++; return f; }};
+            const cOk = {curried} === f && curriedHits === 300;
+            globalThis.__async_chain_ok = false;
+            (async () => {{ globalThis.__async_chain_ok = ({async_chain} === b); }})();
+            let caught = "none";
+            try {{
+                new Function("let n = 0; return {deep_bit};");
+            }} catch (e) {{
+                caught = e.name;
+            }}
+            return JSON.stringify([f1, hits, mSize, wOk, eOk, l1, l2, a1, s1, p1, o1, cOk, caught]);
+        }})()"#
+    );
+
+    let replies = eval_batch(&[
+        &nested_src,
+        &async_src,
+        "String(globalThis.__async_depth_out)",
+        &chains_src,
+        "String(globalThis.__async_chain_ok)",
+    ]);
+    assert_eq!(replies[0], "[24,48,20,true,2,5,99,25,1]");
+    assert_eq!(replies[1], "started");
+    assert_eq!(replies[2], "[180,17]");
+    assert_eq!(
+        replies[3],
+        r#"[true,1300,300,true,true,false,true,2000,2000,true,true,true,"RangeError"]"#
+    );
+    assert_eq!(replies[4], "true");
 }

@@ -50,9 +50,10 @@ Four deliverables share one native engine and one guest completion-ring ABI:
    |                                                             |
    |  +-------------------------------------------------------+  |
    |  | shomado WASM components (micro isolation: SFI)        |  |
-   |  | js | regexp | unicode | dom | html | css              |  |
+   |  | js | wasi | regexp | unicode | dom | html | css       |  |
    |  +-------------------------------------------------------+  |
    |                             |                               |
+   |   Shared contracts: `sho-abi` (ring/broker/SHCP/DOM)        |
    |        Sole persistent guest ABI: `sho.ring_enter`          |
    |   (LOG, IPC, TIMEOUT, MODULE/WASM_CTL, FS, NET, DNS, PROC)  |
    |                             |                               |
@@ -151,10 +152,13 @@ baseline emitter with no interpreter:
   (`Cow::Borrowed` at instantiation, verified against `AOT_ABI_VERSION`).
   `shoken::cache::CodeCache` defines a fail-open binary codec and composite key
   for persisting Cranelift artifacts across runs without adding crypto crates
-  to `shoken`. Cranelift modules meter fuel on loop backedges and non-leaf
-  prologues via a `PreserveAll` refill stub and interoperate seamlessly with T1
-  via tiny adapter thunks plus zero-thunk `clif_delta` / `clif_entry_ptr` fast
-  paths.
+  to `shoken`. Cranelift currently lowers scalar Core WebAssembly instructions
+  (integer/float arithmetic, linear memory 0, structured control flow, direct/
+  indirect calls); modules using SIMD, WasmGC, exception handling, reference/
+  table ops, or memory64 fall back explicitly to the baseline T1 backend.
+  Cranelift modules meter fuel on loop backedges and non-leaf prologues via a
+  `PreserveAll` refill stub and interoperate seamlessly with T1 via tiny
+  adapter thunks plus zero-thunk `clif_delta` / `clif_entry_ptr` fast paths.
 - **Background Tier-2 compilation and targeted WASM loop OSR.** A bounded lazy
   Cranelift worker pool (`1..=2` threads with 8 MiB stacks) compiles hot
   dynamic modules asynchronously (`WASM_CTL_OPTIMIZE_MODULE_ASYNC`) and
@@ -329,152 +333,96 @@ child-process quotas, default-deny `NetPolicy`/`ProcPolicy`/`allow_random`
 controls, and non-aliasing 15-bit generation counters (retiring exhausted
 slots permanently and rejecting handles with bit 31 set).
 
-Workspace layout avoids hyper-splitting while isolating guest components:
+Workspace layout avoids hyper-splitting while isolating guest components and
+sharing wire contracts from a single source of truth:
 
-- `shoken` (root library crate): curated top-level WasmKit embedding facade,
-  `shoken::aot`, `binary`, `cache`, `component` (pure-Rust Component Model
-  binary decoder, validator, Component Model Async types/canonical builtins,
-  and compact `SHCP` v3 nested-component execution-plan encoder), `types`,
-  `validate`, and `wit` (zero-dependency pure-Rust WIT text lexer/parser with
-  `error-context`, `stream`, `future`, and `async` functions, multi-file
-  package resolver, and component-to-world conformance checker); low-level
-  engine and kernel modules remain `pub(crate)`.
-- `shojs`: Node-compatible CLI (`shojs [OPTIONS] [ENTRY] [ARGS]...`)
-  depending on `shoken` plus audited pure-Rust crypto/TLS/zlib crates (zero
-  C/`*-sys` on Linux x86-64). Compiles `wasm/unicode`, `wasm/regexp`,
-  `wasm/wasi`, `wasm/js`, and 14 lazy Node/Web JS runtime bundles (including
-  `node:wasi`) into Cranelift-optimized ELF `.text`/`.rodata` at build time
-  (attached via `DomainSpec::with_lazy_precompiled_module` and loaded on
-  demand over `WASM_CTL_LOAD_PRECOMPILED`), implements
-  `shoken::cache::CodeCache` with an HMAC-SHA256 authenticated disk cache
-  (`shojs/src/code_cache.rs`, using `dir_fd` `*at` syscalls and disabled
-  automatically when sandbox FS grants overlap the cache directory), runs a
-  pure-Rust `HostServiceBroker` (`shojs/src/service/`) inline via `OP_IPC_CALL`
-  with an in-repo `rustls` `CryptoProvider` (`shojs/src/tls_provider.rs`),
-  cached `ClientConfig`/`ServerConfig` TLS 1.3 session resumption, RustCrypto,
-  `flate2`, OS metadata, and `node:worker_threads` SMP domains, launches all
-  script/module/REPL/worker domains through a unified RAII `NodeDomain`
-  (`shojs/src/runner.rs`), and maps `--deny-*`/`--allow-*`/`--dir`/
-  `--env-file`/`--fuel`/`--no-code-cache`/`--code-cache-dir`/`--no-osr`/
-  `--serve`/`--wit`/`--wit-world` flags onto `shoken`'s default-deny
-  `CapTable`, `shoken::wit`, and domain config (`shojs/src/sandbox.rs`).
-  Auto-detects Component Model, Core WASI 0.1, and plain Core `.wasm` binaries
-  (keeping plain Core `.wasm` execution zero-builtin), serves WASI 0.2
-  `wasi:http/incoming-handler` and WASI 0.3 async `wasi:http/handler`
-  components over `--serve <ADDR>` (with bounded in-flight request
-  multiplexing per worker plus `SO_REUSEPORT` scaling across `--workers N`
-  and inline brokered HTTPS for WASI 0.2/0.3 HTTP clients), validates
-  standalone WIT packages and component conformance via `--wit`, and supports
-  CommonJS (`require`,
-  `package.json` `exports`/`imports`/`main`/`type`, `node_modules`), ESM
-  (`node:*`, `.json`, `.wasm`, CJS interop), `-r`/`--require`, `--conditions`,
-  shebangs, HTTP/HTTPS keep-alive connection pooling, and an interactive REPL
-  (including `worker_threads`).
-- `wasm/wasi`: standalone `wasm32-unknown-unknown` zero-dependency pure-Rust
-  WASI 0.1 (`wasi_snapshot_preview1`, all 46 calls), WASI 0.2, and WASI 0.3
-  Component Model runtime (`SHCP` v3 recursive nested component instantiation,
-  `AliasTarget::Outer`, component `start`, full cross-component Canonical ABI
-  marshaling for primitives, UTF-8/UTF-16/Latin1+UTF-16 strings, lists,
-  records, tuples, variants, enums, flags, options, results, and linear
-  `own`/`borrow` resource handles; Component Model Async ABI covering
-  `stream<T?>`, `future<T?>`, `error-context`, `waitable-set`, subtasks,
-  backpressure, task context slots, callback-mode and cooperative stackful
-  sub-fiber concurrency; plus WASI 0.2/0.3 `cli`, `io`, `clocks`, `random`,
-  `filesystem`, `sockets`, and `http` HTTP/1.1 client and multiplexed async
-  server with optional inline `OP_IPC_CALL` TLS) layered directly over
-  `sho.ring_enter` and `OP_WASM_CTL`.
-- `wasm/unicode`: standalone `wasm32-unknown-unknown` zero-dependency
-  pure-Rust Unicode 17.0.0 property and simple case-folding component exposing
-  Core 1.0 scalar `u_*` exports covering all ECMA-262 binary code-point
-  properties, General Categories, Scripts, Script_Extensions, ES2024 properties
-  of strings, Simple Case Folding, and `ID_Start`/`ID_Continue` identifier
-  classification, linked into `wasm/regexp` and `wasm/js` via
-  `DomainSpec::linked_modules`.
-- `wasm/regexp`: standalone `wasm32-unknown-unknown` pure-Rust ES2025 RegExp
-  bytecode compiler and explicit-stack backtracking VM with zero external
-  `wasm32` dependencies, UTF-16 code-unit & Unicode 17.0.0 Simple Case Folding,
-  `\p{}`/`\P{}` property escapes, ES2024 `v` (`unicodeSets`) set operations and
-  string disjunctions, ES2025 inline modifiers (`(?ims-ims:...)`) and duplicate
-  named capturing groups across alternatives, O(1)-memory greedy class loops,
-  Annex B non-`u` syntax, generational `i64` handles (`GenArena<T>`), and
-  Core 1.0 scalar `rx_*` exports linked into `wasm/js` via
-  `DomainSpec::linked_modules` (same `Store`, isolated linear memories, shared
-  fuel, GC-swept handle reclamation).
-- `wasm/dom`, `wasm/html`, `wasm/css`: standalone zero-dependency
-  `wasm32-unknown-unknown` document-engine components linked inside one
-  `Store` (see [doc/document-engine.md](doc/document-engine.md)):
-  - `wasm/dom` owns generational `i64` DOM trees, `Send + Sync` reference-
-    counted `StringPool` interning, UTF-16 boundary conversion, live ranges
-    and iterators, shadow roots and `<slot>` assignment, bounded mutation
-    observer and reaction queues, event paths, and split `DomRead`/`DomMut`
-    traits for lock-free native multi-core reads.
-  - `wasm/html` implements the WHATWG HTML5 tokenizer (compile-time sorted
-    named character reference table) and iterative tree builder directly
-    against `"dom"`, with streaming script pauses, `document.write`
-    insertion, BOM and `<meta charset>` prescan, and element/attribute filters.
-  - `wasm/css` implements Selectors Level 4 matching, editable stylesheets,
-    cascade origins/layers/`@scope`/`@media`/`@supports`/`@container`/
-    `@property`, bounded `var()` and `:has()` budgets, and DOM-revision
-    computed-style caching directly against read-only `"dom"` queries.
-- `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
-  (`cdylib` + `rlib`) with zero external `wasm32` dependencies:
-  - **Value model, allocator, and GC:** 64-bit NaN-boxed `JsValue` ABI
-    (IEEE-754 `f64`, 50-bit `Int50`, WTF-16 strings, arbitrary-precision
-    `BigInt`), dense typed GC arenas (`objects`, `strings`, `envs`, `bigints`,
-    `accessors`) with stable linear-memory base pointers in `Runtime`'s
-    `#[repr(C)]` header, cold-boxed `ObjectKind`/`JsFunction` payloads,
-    inline `PropSlots` with heap spillover, O(1) hashed hidden-class shapes
-    and dictionary-mode (`DictProps`) fallback for large or mutated objects,
-    dense unboxed `i32`/`f64` array storage, a single-threaded small-object
-    slab allocator (`SmallSlabAlloc`) with an O(1) scoped 512 KiB compiler
-    scratch bump arena on `wasm32`, a fixed linear-memory shadow root stack
-    managed via RAII `ShadowScope` / `GcInhibitGuard`, and an iterative
-    mark-sweep GC with ephemeron `WeakMap`/`WeakSet` collection,
-    `WeakRef`/`FinalizationRegistry`, and byte-budget triggers.
-  - **Host extension interface (`wasm/js/src/ext.rs`) and opt-in Node host
-    (`wasm/js/src/node/`):** exposes domain-agnostic opaque host objects
-    (`HostClassId` + `u64` payload), host functions and constructors, dynamic
-    indexed/named property hooks (`get`, `set`, `has`, `delete`,
-    `get_own_property`, `own_keys` with expando/prototype fallthrough),
-    cross-graph GC tracing and finalization hooks, and microtask/script
-    checkpoints for `shojs` and embedding `shomado` modules. When booted with
-    `shojs`'s `\0NODE_HOST\n` envelope, installs Node/Web globals, CJS/ESM
-    loaders, unified `sho.ring_enter` event loop, and lazily compiled `node:*`
-    Tier 1/2 modules while remaining completely inactive for pure ECMA-262
-    embedders.
-  - **Compilation and async runtime:** parses cold non-IIFE block functions in
-    larger scripts via single-parser `PreParser` mode (retaining zero cold AST
-    nodes and delazifying on first invocation via `FLAG_LAZY` with sibling
-    caching and transitive GC liveness) and compiles scripts, ES modules (live
-    bindings, cycles, dynamic `import()`), direct `eval`, ES6
-    `NamedEvaluation`, pooled state-machine generators, and `async`/`await` +
-    async iteration into dynamic WebAssembly modules over `sho.ring_enter`
-    using WASM SSA register locals (with static unboxed `i64`/`f64` inference
-    and compile-time constant folding), loop-invariant property shape/slot-
-    pointer CSE, direct global lexical cells, inline monomorphic and shared
-    4-way polymorphic/prototype/getter property ICs, inline dense array,
-    `Map`/`Set`, `Promise.then`, `Math`, and string fast paths, zero-copy
-    HTTP header parsing, fast register-ABI entry points
-    (`(rt, env, this, a0..a_{k-1}) -> i64`) with direct static calls and lazy
-    `ShadowStack` frames, and non-blocking background Tier-1 -> Cranelift
-    Tier-2 promotion (`WASM_CTL_OPTIMIZE_MODULE_ASYNC`) plus mid-loop OSR for
-    hot scripts, alongside pooled direct `Promise` reactions/microtasks, `OP_TIMEOUT` timers, `ShadowRealm`
-    isolation, and the `WebAssembly` JS API (full `importObject` linking with
-    re-entrant JS callbacks, host-backed shared `Memory`/`Table`/`Global`,
-    synthesized `funcref` wrappers, GC-reclaimed `externref` handles,
-    multi-value returns, and catchable traps over `OP_MODULE_CALL` and
-    `OP_WASM_CTL`).
-  - **Standard library and explicit boundaries:** implements ES2025 standard
-    ECMAScript built-ins (classes with public/private fields, private
-    methods/accessors, `#x in obj`, and `static` blocks; `Proxy`/`Reflect` MOP;
-    `Date` over `OP_CLOCK_NOW`; `Promise.{allSettled,any,withResolvers,try}`;
-    `Object.groupBy`/`Map.groupBy`; ES2025 `Set` methods and `Iterator`
-    helpers; `Error` `cause`/`isError` and `AggregateError`; global URI
-    functions; `ResizableArrayBuffer`, `SharedArrayBuffer`, `Atomics`,
-    `DataView`, all 12 TypedArrays including `Float16Array`, and ES2023
-    immutable `TypedArray` methods; ES2025 `RegExp` including `RegExp.escape`,
-    inline modifiers, and duplicate named groups linked against `wasm/regexp`
-    and `wasm/unicode`), plus pure-Rust foundational ECMA-402 `Intl`
-    (`en`/`en-US`/`und`, UTC and fixed `±HH:MM` offsets) and ES2026 `Temporal`
-    (ISO-8601 calendar, UTC and fixed `±HH:MM` offsets). Unsupported non-UTC
-    IANA time zones and non-ISO calendars fail explicitly with `RangeError`.
+- **`wasm/abi` (`sho-abi`, `#![no_std]`):** Zero-dependency shared ABI crate
+  owning `sho.ring_enter` opcodes/status/flags/layouts (`ring`), host service
+  broker opcodes (`broker`), Component Model `SHCP` v3 wire tags (`shcp`),
+  framed `eval_ipc` session protocol & canonical guest export hook names
+  (`session`), and DOM ABI enums (`dom`).
+- **`wasm/guest` (`sho-guest`, `#![no_std] + alloc`):** Zero-dependency shared
+  guest support crate for `shomado` `.wasm` components providing
+  `sho.ring_enter` client/stashing helpers, staging buffer ABI codecs, and DOM
+  peer helpers.
+- **`wasm/http` (`sho-http`, `#![no_std] + alloc`):** Zero-dependency HTTP/1.1
+  parser and serializer shared by `wasm/wasi` and `wasm/js`.
+- **`shoken` (root library crate):** Curated top-level WasmKit embedding facade
+  (`Engine`, `Module`, `Store`, `Kernel`, `CompletionRing`), `shoken::abi`
+  (re-exporting `sho_abi::{ring,session}`), `shoken::aot`, `cache`, `component`
+  (Component Model decoder, validator, and `SHCP` v3 plan encoder), `types`,
+  and `wit` (WIT parser, resolver, and conformance checker). Internal tiering
+  and instantiation share `TierManager` and `ModuleLinkView`; guest ring
+  dispatch uses declarative `GUEST_OP_SPECS` with `OpCtx`/`OpOutcome` and
+  modular `kernel/dynamic/*`. Low-level engine, validator (`pub(crate) mod
+  validate`), and kernel modules stay crate-private (`binary` is
+  `#[doc(hidden)]` for the AST fuzz oracle).
+- **`shojs` (`shojs/`, binary `shojs`):** Node-compatible CLI linking `shoken`
+  and pure-Rust crypto/TLS/zlib crates (zero C/`*-sys`).
+  - Compiles `wasm/{unicode,regexp,wasi,js}` and 14 lazy Node/Web JS runtime
+    bundles into Cranelift AOT ELF sections at build time.
+  - Parses CLI execution modes upfront into a typed `RunMode` enum (`main.rs`)
+    and splits execution into `runner/{mod,workers,wasi,esm_repl}.rs`,
+    `sandbox.rs`, `code_cache.rs` (HMAC-SHA256 disk cache), `tls_provider.rs`,
+    and inline `service/` (`HostServiceBroker` over `OP_IPC_CALL`).
+  - Auto-detects Component Model, Core WASI 0.1, and plain Core `.wasm`
+    binaries; serves WASI 0.2/0.3 HTTP components via `--serve <ADDR>` with
+    `SO_REUSEPORT`; validates WIT packages via `--wit`; supports CJS, ESM,
+    HTTP/HTTPS keep-alive pooling, `node:worker_threads`, and an interactive
+    REPL.
+- **`wasm/wasi`:** Standalone `wasm32-unknown-unknown` WASI 0.1 (46 calls),
+  WASI 0.2, and WASI 0.3 Component Model runtime layered over `sho.ring_enter`
+  and `OP_WASM_CTL`.
+  - Pre-resolves all WASI 0.2/0.3 host imports once at lower time into typed
+    `WasiHostOp` (`host_abi.rs`, `CanonArgs`/`ResultWriter`), shares ring
+    clock/FS/socket/HTTP primitives across 0.1/0.2/0.3 in `ops/*`, dispatches
+    via generic `LowerCanon` (`component.rs`), drives async tasks with an
+    explicit 6-state `TaskPhase` machine across modular `async_abi/*`
+    (including non-blocking WASI 0.3 outbound HTTP via `AsyncHttpClientOp`
+    over `NET_{SEND,RECV}_NONBLOCK`, `OP_IO_POLL`, and `OP_TIMEOUT`), unifies
+    host stream I/O in `stream_io.rs`, and separates runtime entry points
+    (`rt_ctx.rs`, `trampoline.rs`, `scheduler.rs`, `serve.rs`).
+  - **Known gap:** WASI 0.3 host streams currently buffer bounded chunks
+    eagerly rather than streaming zero-copy directly from `io_uring`.
+- **`wasm/unicode`:** Standalone `wasm32-unknown-unknown` zero-dependency
+  Unicode 17.0.0 property and simple case-folding component (`u_*` scalar
+  exports). Generated tables (`tables.rs`) are pinned by
+  `wasm/unicode/ucd-manifest.json` and verified/regenerated by
+  `tools/gen_unicode_tables.py`.
+- **`wasm/regexp`:** Standalone `wasm32-unknown-unknown` ES2025 RegExp
+  bytecode compiler and explicit-stack VM (`rx_*` scalar exports, `GenArena<T>`
+  handles, linked against `wasm/unicode`).
+- **`wasm/dom`, `wasm/html`, `wasm/css`:** Standalone document-engine
+  components linked inside one `Store` (see
+  [doc/document-engine.md](doc/document-engine.md)).
+- **`wasm/js`:** Standalone `wasm32-unknown-unknown` compiled JS-to-WASM
+  engine (`cdylib` + `rlib`):
+  - **Value model, allocator, and GC (`gc/{arena,array,native_fn,object,shape,mod}.rs`):**
+    64-bit NaN-boxed `JsValue` ABI (`f64`, `Int50`, WTF-16 strings, `BigInt`),
+    dense typed GC arenas, hashed hidden-class shapes with dictionary-mode
+    fallback, dense unboxed `i32`/`f64` arrays, small-object slab allocator
+    with 512 KiB compiler scratch bump arena, RAII `ShadowScope` /
+    `GcInhibitGuard` rooting, and iterative mark-sweep GC with ephemeron
+    `WeakMap`/`WeakSet`, `WeakRef`, and `FinalizationRegistry`.
+  - **Host extension interface (`ext.rs`) and opt-in Node host (`node/`):**
+    Core JS runtime and compiler hold zero `crate::node` references,
+    communicating with optional host layers strictly through
+    `HostRuntimeHooks`, opaque `HostState` (traced via GC hooks), and
+    `HostClassId` objects; Node globals, declarative `node/manifest.rs`
+    bundles, and `node/*` modules remain inactive for pure ECMA-262 embedders.
+  - **Compiler (`compiler/{ir,ir_emit,driver,ic_emit,builtins_inline,fast_ops,...}`):**
+    Single-parser `PreParser` lazy compilation, compile-time `RtFn` import
+    table (`rt_abi.rs`), typed `CompileError` (`error.rs`), flat-arena typed
+    expression IR (`ir.rs`) lowering every `ast::Expr` exhaustively into a
+    single `ValRepr`-polymorphic WASM emitter
+    (`ir_emit/{mod,assign,cold,class}.rs`, including direct `ValRepr::Slot`
+    destination mode, iterative postfix-chain flattening, and suspendable
+    generator/async CFG lowering), loop-invariant property-shape CSE,
+    monomorphic and 4-way polymorphic property ICs, fast register-ABI entry
+    points, and background Tier-2 Cranelift + mid-loop OSR promotion.
+  - **Standard library and explicit boundaries:** Declarative domain builtin
+    tables and modular realm installers (`builtins/*`), ES2025 built-ins plus
+    foundational ECMA-402 `Intl` (`en`/`en-US`/`und`, UTC and fixed `±HH:MM`
+    offsets) and ES2026 `Temporal` (ISO-8601 calendar, UTC and fixed `±HH:MM`
+    offsets). Unsupported non-UTC IANA time zones and non-ISO calendars fail
+    explicitly with `RangeError`.

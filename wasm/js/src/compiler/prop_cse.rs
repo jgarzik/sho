@@ -260,146 +260,159 @@ impl PropScan {
         }
     }
 
-    fn scan_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Null
-            | Expr::Bool(_)
-            | Expr::Number(_)
-            | Expr::BigInt(_)
-            | Expr::Str(_)
-            | Expr::RegExp { .. }
-            | Expr::Ident(_)
-            | Expr::This
-            | Expr::NewTarget
-            | Expr::ImportMeta
-            | Expr::Function(_)
-            | Expr::Arrow(_) => {}
-            Expr::Class(_) => {
-                self.call_count += 1;
-            }
-            Expr::Array(elems) => {
-                for el in elems {
-                    match el {
-                        ArrayElem::Expr(e) | ArrayElem::Spread(e) => self.scan_expr(e),
-                        ArrayElem::Hole => {}
-                    }
+    fn scan_expr(&mut self, mut expr: &Expr) {
+        loop {
+            match expr {
+                Expr::Unary(_, e)
+                | Expr::Await(e)
+                | Expr::DynamicImport(e)
+                | Expr::PrivateIn { rhs: e, .. } => {
+                    expr = e;
+                    continue;
                 }
-            }
-            Expr::Object(props) => {
-                for p in props {
-                    match p {
-                        ObjProp::Prop(k, v) => {
-                            if let PropKey::Computed(ke) = k {
-                                self.scan_expr(ke);
-                            }
-                            self.scan_expr(v);
+                Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                    self.scan_expr(r);
+                    expr = l;
+                    continue;
+                }
+                Expr::Member {
+                    obj,
+                    prop,
+                    optional,
+                } => {
+                    if !*optional
+                        && let MemberProp::Named(p) = prop
+                        && let Expr::Ident(v) = obj.as_ref()
+                    {
+                        self.record_prop(v, p, true, false);
+                    } else {
+                        if let MemberProp::Computed(k) = prop {
+                            self.scan_expr(k);
                         }
-                        ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
-                            if let PropKey::Computed(ke) = k {
-                                self.scan_expr(ke);
-                            }
+                        expr = obj;
+                        continue;
+                    }
+                }
+                Expr::Call { callee, args, .. } => {
+                    let is_inline_math = matches!(
+                        callee.as_ref(),
+                        Expr::Member {
+                            obj,
+                            prop: MemberProp::Named(m),
+                            optional: false,
+                        } if matches!(obj.as_ref(), Expr::Ident(n) if n == "Math")
+                            && matches!(m.as_str(), "sqrt" | "abs" | "floor" | "ceil" | "trunc")
+                    );
+                    for a in args {
+                        match a {
+                            CallArg::Expr(e) | CallArg::Spread(e) => self.scan_expr(e),
                         }
-                        ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => self.scan_expr(e),
+                    }
+                    if !is_inline_math {
+                        self.call_count += 1;
+                        expr = callee;
+                        continue;
                     }
                 }
-            }
-            Expr::Template { exprs, .. } => {
-                for e in exprs {
-                    self.scan_expr(e);
-                }
-            }
-            Expr::TaggedTemplate { tag, exprs, .. } => {
-                self.call_count += 1;
-                self.scan_expr(tag);
-                for e in exprs {
-                    self.scan_expr(e);
-                }
-            }
-            Expr::Unary(_, e) | Expr::Await(e) | Expr::DynamicImport(e) => self.scan_expr(e),
-            Expr::Yield { arg, .. } => {
-                if let Some(e) = arg {
-                    self.scan_expr(e);
-                }
-            }
-            Expr::Update { target, .. } => self.scan_assign_target_write(target, true),
-            Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
-                self.scan_expr(l);
-                self.scan_expr(r);
-            }
-            Expr::PrivateIn { rhs, .. } => self.scan_expr(rhs),
-            Expr::Assign { op, left, right } => {
-                self.scan_assign_target_write(left, *op != AssignOp::Assign);
-                self.scan_expr(right);
-            }
-            Expr::Conditional { test, cons, alt } => {
-                self.scan_expr(test);
-                self.scan_expr(cons);
-                self.scan_expr(alt);
-            }
-            Expr::Sequence(es) => {
-                for e in es {
-                    self.scan_expr(e);
-                }
-            }
-            Expr::Member {
-                obj,
-                prop,
-                optional,
-            } => {
-                if !*optional
-                    && let MemberProp::Named(p) = prop
-                    && let Expr::Ident(v) = obj.as_ref()
-                {
-                    self.record_prop(v, p, true, false);
-                } else {
-                    self.scan_expr(obj);
-                    if let MemberProp::Computed(k) = prop {
-                        self.scan_expr(k);
-                    }
-                }
-            }
-            Expr::SuperMember(prop) => {
-                if let MemberProp::Computed(k) = prop {
-                    self.scan_expr(k);
-                }
-            }
-            Expr::Call { callee, args, .. } => {
-                let is_inline_math = matches!(
-                    callee.as_ref(),
-                    Expr::Member {
-                        obj,
-                        prop: MemberProp::Named(m),
-                        optional: false,
-                    } if matches!(obj.as_ref(), Expr::Ident(n) if n == "Math")
-                        && matches!(m.as_str(), "sqrt" | "abs" | "floor" | "ceil" | "trunc")
-                );
-                if !is_inline_math {
+                Expr::New { callee, args } => {
                     self.call_count += 1;
-                    self.scan_expr(callee);
+                    for a in args {
+                        match a {
+                            CallArg::Expr(e) | CallArg::Spread(e) => self.scan_expr(e),
+                        }
+                    }
+                    expr = callee;
+                    continue;
                 }
-                for a in args {
-                    match a {
-                        CallArg::Expr(e) | CallArg::Spread(e) => self.scan_expr(e),
+                Expr::Null
+                | Expr::Bool(_)
+                | Expr::Number(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::RegExp { .. }
+                | Expr::Ident(_)
+                | Expr::This
+                | Expr::NewTarget
+                | Expr::ImportMeta
+                | Expr::Function(_)
+                | Expr::Arrow(_) => {}
+                Expr::Class(_) => {
+                    self.call_count += 1;
+                }
+                Expr::Array(elems) => {
+                    for el in elems {
+                        match el {
+                            ArrayElem::Expr(e) | ArrayElem::Spread(e) => self.scan_expr(e),
+                            ArrayElem::Hole => {}
+                        }
+                    }
+                }
+                Expr::Object(props) => {
+                    for p in props {
+                        match p {
+                            ObjProp::Prop(k, v) => {
+                                if let PropKey::Computed(ke) = k {
+                                    self.scan_expr(ke);
+                                }
+                                self.scan_expr(v);
+                            }
+                            ObjProp::Method(k, _)
+                            | ObjProp::Getter(k, _)
+                            | ObjProp::Setter(k, _) => {
+                                if let PropKey::Computed(ke) = k {
+                                    self.scan_expr(ke);
+                                }
+                            }
+                            ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => self.scan_expr(e),
+                        }
+                    }
+                }
+                Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+                    for e in exprs {
+                        self.scan_expr(e);
+                    }
+                }
+                Expr::TaggedTemplate { tag, exprs, .. } => {
+                    self.call_count += 1;
+                    self.scan_expr(tag);
+                    for e in exprs {
+                        self.scan_expr(e);
+                    }
+                }
+                Expr::Yield { arg, .. } => {
+                    if let Some(e) = arg {
+                        expr = e;
+                        continue;
+                    }
+                }
+                Expr::Update { target, .. } => self.scan_assign_target_write(target, true),
+                Expr::Assign { op, left, right } => {
+                    self.scan_assign_target_write(left, *op != AssignOp::Assign);
+                    expr = right;
+                    continue;
+                }
+                Expr::Conditional { test, cons, alt } => {
+                    self.scan_expr(test);
+                    self.scan_expr(cons);
+                    expr = alt;
+                    continue;
+                }
+                Expr::SuperMember(prop) => {
+                    if let MemberProp::Computed(k) = prop {
+                        expr = k;
+                        continue;
+                    }
+                }
+                Expr::SuperCall(args) => {
+                    self.call_count += 1;
+                    for a in args {
+                        match a {
+                            CallArg::Expr(e) | CallArg::Spread(e) => self.scan_expr(e),
+                        }
                     }
                 }
             }
-            Expr::New { callee, args } => {
-                self.call_count += 1;
-                self.scan_expr(callee);
-                for a in args {
-                    match a {
-                        CallArg::Expr(e) | CallArg::Spread(e) => self.scan_expr(e),
-                    }
-                }
-            }
-            Expr::SuperCall(args) => {
-                self.call_count += 1;
-                for a in args {
-                    match a {
-                        CallArg::Expr(e) | CallArg::Spread(e) => self.scan_expr(e),
-                    }
-                }
-            }
+            return;
         }
     }
 }

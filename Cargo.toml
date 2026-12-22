@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "shojs"]
+members = [".", "shojs", "wasm/abi", "wasm/guest", "wasm/http"]
 exclude = ["wasm/css", "wasm/dom", "wasm/html", "wasm/js", "wasm/regexp", "wasm/unicode", "wasm/wasi"]
 resolver = "3"
 
@@ -19,6 +19,7 @@ publish = false
 cranelift-codegen = { version = "0.136", default-features = false, features = ["std", "x86"] }
 cranelift-frontend = { version = "0.136", default-features = false, features = ["std"] }
 libc = "0.2"
+sho-abi = { path = "wasm/abi" }
 
 [dev-dependencies]
 wast = "264"

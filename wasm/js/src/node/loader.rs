@@ -6,47 +6,9 @@ use crate::node::{normalize_posix_path, strip_shebang};
 use crate::runtime::{ModuleExportTarget, ModuleRecord, ModuleStatus, Runtime};
 use crate::value::{JsResult, JsThrow, JsValue, SymId};
 
-/// Built-in `node:*` module names recognized by `shojs`.
-pub const BUILTIN_MODULES: &[&str] = &[
-    "assert",
-    "assert/strict",
-    "buffer",
-    "child_process",
-    "console",
-    "crypto",
-    "dns",
-    "dns/promises",
-    "events",
-    "fs",
-    "fs/promises",
-    "http",
-    "https",
-    "module",
-    "net",
-    "os",
-    "path",
-    "path/posix",
-    "path/win32",
-    "perf_hooks",
-    "process",
-    "querystring",
-    "stream",
-    "stream/consumers",
-    "stream/promises",
-    "stream/web",
-    "string_decoder",
-    "test",
-    "timers",
-    "timers/promises",
-    "tls",
-    "url",
-    "util",
-    "util/types",
-    "vm",
-    "wasi",
-    "worker_threads",
-    "zlib",
-];
+/// Built-in `node:*` module names recognized by `shojs` (single source of
+/// truth in `crate::node::manifest`).
+pub use crate::node::manifest::BUILTIN_MODULES;
 
 pub fn is_builtin_module(name: &str) -> bool {
     let bare = name.strip_prefix("node:").unwrap_or(name);
@@ -99,7 +61,7 @@ fn dirname_posix(path: &str) -> &str {
 }
 
 fn path_is_file(rt: &Runtime, abs_path: &str) -> bool {
-    let Some(node) = rt.node.as_ref() else {
+    let Some(node) = crate::node::node_state(rt) else {
         return false;
     };
     node.fs_stat_sync(abs_path, false)
@@ -107,7 +69,7 @@ fn path_is_file(rt: &Runtime, abs_path: &str) -> bool {
 }
 
 fn read_text_file(rt: &Runtime, abs_path: &str) -> Option<String> {
-    let node = rt.node.as_ref()?;
+    let node = crate::node::node_state(rt)?;
     let bytes = node.fs_read_file_sync(abs_path).ok()?;
     String::from_utf8(bytes).ok()
 }
@@ -201,8 +163,8 @@ fn build_conditions(rt: &Runtime, is_esm: bool) -> Vec<String> {
     } else {
         "require".to_owned()
     });
-    if let Some(node) = rt.node.as_ref() {
-        for extra in &node.boot.conditions {
+    if let Some(node) = crate::node::node_state(rt) {
+        for extra in &node.boot().conditions {
             if !c.contains(extra) {
                 c.push(extra.clone());
             }
@@ -663,9 +625,8 @@ fn resolve_module_inner(
     }
     let spec = strip_file_url(request);
     let base_dir = if parent_dir.is_empty() {
-        rt.node
-            .as_ref()
-            .map(|n| n.cwd.clone())
+        crate::node::node_state(rt)
+            .map(|n| n.cwd().to_owned())
             .unwrap_or_else(|| "/".to_owned())
     } else {
         normalize_posix_path(parent_dir)
@@ -765,7 +726,7 @@ fn resolve_module_inner(
     })
 }
 
-/// Resolves an ESM import specifier in Node mode (`rt.node.is_some()`).
+/// Resolves an ESM import specifier in Node mode.
 pub fn resolve_node_esm_specifier(
     rt: &mut Runtime,
     referrer: Option<&str>,
@@ -789,7 +750,7 @@ pub fn resolve_node_esm_specifier(
         .as_deref()
         .filter(|p| p.starts_with('/'))
         .map(dirname_posix)
-        .or_else(|| rt.node.as_ref().map(|n| n.cwd.as_str()))
+        .or_else(|| crate::node::node_state(rt).map(|n| n.cwd()))
         .unwrap_or("/")
         .to_owned();
 
@@ -894,7 +855,7 @@ pub fn synthesize_evaluated_module_record(
 }
 
 /// Attempts to load `spec` on demand for `modules.rs::parse_graph` when running
-/// under `shojs` (`rt.node.is_some()`).
+/// under `shojs`.
 ///
 /// Returns `Ok(true)` if a synthetic `ModuleRecord` was registered directly
 /// (skipping JS ESM parsing), `Ok(false)` if UTF-8 ESM source was placed into
@@ -903,21 +864,18 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
     // 1. Built-in `node:*` module
     if let Some(bare) = spec.strip_prefix("node:") {
         crate::node::ensure_node_globals_loaded(rt)?;
-        let loader_fn = rt
-            .node
-            .as_ref()
-            .and_then(|n| n.roots.get("loadBuiltin").copied())
+        let loader_fn = crate::node::node_state(rt)
+            .and_then(|n| n.root("loadBuiltin"))
             .unwrap_or(JsValue::UNDEFINED);
         if !rt.is_callable(loader_fn) {
             rt.throw_syntax_error(&format!("Cannot load built-in module '{spec}'"));
             return Err(JsThrow);
         }
         let arg = rt.alloc_string(bare.to_owned());
-        let saved = rt.shadow.sp();
-        let _ = rt.shadow.push(arg);
-        let res = rt.call_value(loader_fn, JsValue::UNDEFINED, &[arg]);
-        rt.shadow.pop_to(saved);
-        let exports_val = res?;
+        let exports_val = rt.with_shadow_scope(|rt| {
+            rt.root_push(arg)?;
+            rt.call_value(loader_fn, JsValue::UNDEFINED, &[arg])
+        })?;
         synthesize_evaluated_module_record(rt, spec, exports_val, true)?;
         return Ok(true);
     }
@@ -936,7 +894,7 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
     // 3. WebAssembly module (`.wasm`)
     if spec.ends_with(".wasm") {
         let bytes = {
-            let Some(node) = rt.node.as_ref() else {
+            let Some(node) = crate::node::node_state(&*rt) else {
                 rt.throw_syntax_error(&format!("Cannot find module '{spec}'"));
                 return Err(JsThrow);
             };
@@ -949,9 +907,8 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
             }
         };
         let wasm_bytes_val = crate::node::bindings::alloc_uint8_array(rt, bytes)?;
-        let saved = rt.shadow.sp();
-        let _ = rt.shadow.push(wasm_bytes_val);
-        let wasm_exports_res = (|| -> JsResult<JsValue> {
+        let wasm_exports = rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+            rt.root_push(wasm_bytes_val)?;
             let sym_wa = rt.interner.intern("WebAssembly");
             let global_val = JsValue::from_object(rt.global_obj);
             let wa_obj = rt.get_property_sym(global_val, sym_wa)?;
@@ -960,14 +917,12 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
             let mod_ctor = rt.get_property_sym(wa_obj, sym_mod)?;
             let inst_ctor = rt.get_property_sym(wa_obj, sym_inst)?;
             let wasm_mod = rt.construct_value(mod_ctor, &[wasm_bytes_val])?;
-            let _ = rt.shadow.push(wasm_mod);
+            rt.root_push(wasm_mod)?;
             let wasm_inst = rt.construct_value(inst_ctor, &[wasm_mod])?;
-            let _ = rt.shadow.push(wasm_inst);
+            rt.root_push(wasm_inst)?;
             let sym_exports = rt.interner.intern("exports");
             rt.get_property_sym(wasm_inst, sym_exports)
-        })();
-        rt.shadow.pop_to(saved);
-        let wasm_exports = wasm_exports_res?;
+        })?;
         synthesize_evaluated_module_record(rt, spec, wasm_exports, true)?;
         return Ok(true);
     }
@@ -977,18 +932,15 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
         spec.ends_with(".cjs") || (spec.ends_with(".js") && !nearest_package_is_esm(rt, spec));
     if is_cjs {
         crate::node::ensure_node_globals_loaded(rt)?;
-        let req_fn = rt
-            .node
-            .as_ref()
-            .and_then(|n| n.roots.get("requireFromEsm").copied())
+        let req_fn = crate::node::node_state(rt)
+            .and_then(|n| n.root("requireFromEsm"))
             .unwrap_or(JsValue::UNDEFINED);
         if rt.is_callable(req_fn) {
             let arg = rt.alloc_string(spec.to_owned());
-            let saved = rt.shadow.sp();
-            let _ = rt.shadow.push(arg);
-            let res = rt.call_value(req_fn, JsValue::UNDEFINED, &[arg]);
-            rt.shadow.pop_to(saved);
-            let exports_val = res?;
+            let exports_val = rt.with_shadow_scope(|rt| {
+                rt.root_push(arg)?;
+                rt.call_value(req_fn, JsValue::UNDEFINED, &[arg])
+            })?;
             synthesize_evaluated_module_record(rt, spec, exports_val, true)?;
             return Ok(true);
         }

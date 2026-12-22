@@ -9,9 +9,10 @@
 use crate::fxhash::FxHashSet as HashSet;
 
 use crate::builtins::{
-    alloc_rooted_empty_array, define_data, define_method, define_to_string_tag, push_array_elem,
+    alloc_rooted_empty_array, define_data, define_to_string_tag, install_method, install_methods,
+    push_array_elem,
 };
-use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs, ProxyData};
+use crate::gc::{JsFunction, JsObject, ObjectKind, PropertyAttrs, ProxyData, ProxyReflectFn};
 use crate::intern::{
     SYM_CONFIGURABLE, SYM_ENUMERABLE, SYM_GET, SYM_LENGTH, SYM_SET, SYM_VALUE, SYM_WRITABLE,
 };
@@ -23,8 +24,8 @@ pub fn install_proxy_and_reflect(rt: &mut Runtime, global: GcRef) {
     let obj_proto = rt.intrinsics.object_proto;
 
     // `Proxy` constructor (no `.prototype` property per ECMA-262 28.2.2)
-    let proxy_ctor = rt.alloc_native_fn("Proxy", NativeFn::ProxyCtor, 2, true);
-    define_method(rt, proxy_ctor, "revocable", NativeFn::ProxyRevocable, 2);
+    let proxy_ctor = rt.alloc_native_builtin(ProxyReflectFn::ProxyCtor);
+    install_method(rt, proxy_ctor, ProxyReflectFn::ProxyRevocable);
     define_data(
         rt,
         global,
@@ -35,27 +36,25 @@ pub fn install_proxy_and_reflect(rt: &mut Runtime, global: GcRef) {
 
     // `Reflect` namespace object
     let reflect = rt.alloc_object_with_proto(Some(obj_proto));
-    for (name, func, arity) in [
-        ("apply", NativeFn::ReflectApply, 3),
-        ("construct", NativeFn::ReflectConstruct, 2),
-        ("defineProperty", NativeFn::ReflectDefineProperty, 3),
-        ("deleteProperty", NativeFn::ReflectDeleteProperty, 2),
-        ("get", NativeFn::ReflectGet, 2),
-        (
-            "getOwnPropertyDescriptor",
-            NativeFn::ReflectGetOwnPropertyDescriptor,
-            2,
-        ),
-        ("getPrototypeOf", NativeFn::ReflectGetPrototypeOf, 1),
-        ("has", NativeFn::ReflectHas, 2),
-        ("isExtensible", NativeFn::ReflectIsExtensible, 1),
-        ("ownKeys", NativeFn::ReflectOwnKeys, 1),
-        ("preventExtensions", NativeFn::ReflectPreventExtensions, 1),
-        ("set", NativeFn::ReflectSet, 3),
-        ("setPrototypeOf", NativeFn::ReflectSetPrototypeOf, 2),
-    ] {
-        define_method(rt, reflect, name, func, arity);
-    }
+    install_methods(
+        rt,
+        reflect,
+        &[
+            ProxyReflectFn::ReflectApply,
+            ProxyReflectFn::ReflectConstruct,
+            ProxyReflectFn::ReflectDefineProperty,
+            ProxyReflectFn::ReflectDeleteProperty,
+            ProxyReflectFn::ReflectGet,
+            ProxyReflectFn::ReflectGetOwnPropertyDescriptor,
+            ProxyReflectFn::ReflectGetPrototypeOf,
+            ProxyReflectFn::ReflectHas,
+            ProxyReflectFn::ReflectIsExtensible,
+            ProxyReflectFn::ReflectOwnKeys,
+            ProxyReflectFn::ReflectPreventExtensions,
+            ProxyReflectFn::ReflectSet,
+            ProxyReflectFn::ReflectSetPrototypeOf,
+        ],
+    );
     define_to_string_tag(rt, reflect, "Reflect");
     define_data(
         rt,
@@ -127,8 +126,7 @@ pub fn create_list_from_array_like(rt: &mut Runtime, arg_list: JsValue) -> JsRes
         rt.throw_type_error("CreateListFromArrayLike called on non-object");
         return Err(JsThrow);
     }
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<Vec<JsValue>> {
+    rt.with_shadow_scope(|rt| -> JsResult<Vec<JsValue>> {
         rt.root_push(arg_list)?;
         let len_v = rt.get_property_sym(arg_list, SYM_LENGTH)?;
         let len_f = to_integer_or_infinity(rt.to_number(len_v)?);
@@ -150,9 +148,7 @@ pub fn create_list_from_array_like(rt: &mut Runtime, arg_list: JsValue) -> JsRes
             out.push(elem);
         }
         Ok(out)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// ECMA-262 7.2.2 `IsArray(arg)` supporting Proxies and throwing on revoked Proxies.
@@ -189,8 +185,7 @@ pub fn mop_get_prototype_of(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Option
         return Ok(rt.heap.get_object(obj_ref).proto());
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<Option<GcRef>> {
+    rt.with_shadow_scope(|rt| -> JsResult<Option<GcRef>> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -215,9 +210,7 @@ pub fn mop_get_prototype_of(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Option
             return Err(JsThrow);
         }
         Ok(handler_proto)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[SetPrototypeOf]](V)`
@@ -242,8 +235,7 @@ pub fn mop_set_prototype_of(
         return Ok(true);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         let proto_val = proto.map_or(JsValue::NULL, JsValue::from_object);
@@ -268,9 +260,7 @@ pub fn mop_set_prototype_of(
             return Err(JsThrow);
         }
         Ok(true)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[IsExtensible]]()`
@@ -279,8 +269,7 @@ pub fn mop_is_extensible(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool> {
         return Ok(rt.heap.get_object(obj_ref).extensible);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -298,9 +287,7 @@ pub fn mop_is_extensible(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool> {
             return Err(JsThrow);
         }
         Ok(bool_res)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[PreventExtensions]]()`
@@ -310,8 +297,7 @@ pub fn mop_prevent_extensions(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool
         return Ok(true);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -328,9 +314,7 @@ pub fn mop_prevent_extensions(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool
             return Err(JsThrow);
         }
         Ok(bool_res)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// Descriptor snapshot used for Proxy invariant checks.
@@ -353,8 +337,7 @@ fn read_desc_info(rt: &mut Runtime, desc_val: JsValue) -> JsResult<Option<DescIn
         rt.throw_type_error("Property description must be an object");
         return Err(JsThrow);
     };
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<Option<DescInfo>> {
+    rt.with_shadow_scope(|rt| -> JsResult<Option<DescInfo>> {
         rt.root_push(desc_val)?;
         let has_get = mop_has_property(rt, desc_ref, SYM_GET)?;
         let has_set = mop_has_property(rt, desc_ref, SYM_SET)?;
@@ -418,9 +401,7 @@ fn read_desc_info(rt: &mut Runtime, desc_val: JsValue) -> JsResult<Option<DescIn
             enumerable,
             configurable,
         }))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 fn build_complete_desc_object(rt: &mut Runtime, info: DescInfo) -> JsResult<JsValue> {
@@ -472,8 +453,7 @@ pub fn mop_get_own_property_descriptor(
         return Ok(rt.get_own_property_descriptor(obj_ref, key));
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -579,9 +559,7 @@ pub fn mop_get_own_property_descriptor(
         }
 
         build_complete_desc_object(rt, res_info)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[DefineOwnProperty]](P, Desc)` returning `bool` (false on rejection without throwing,
@@ -596,8 +574,7 @@ pub fn mop_define_own_property(
         return rt.ordinary_define_own_property(obj_ref, key, desc);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -674,9 +651,7 @@ pub fn mop_define_own_property(
             }
         }
         Ok(true)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[HasProperty]](P)`
@@ -703,8 +678,7 @@ pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResul
         return Ok(false);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -737,9 +711,7 @@ pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResul
             }
         }
         Ok(bool_res)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Get]](P, Receiver)` (ECMA-262 10.5.8).
@@ -750,8 +722,7 @@ pub fn proxy_get(
     receiver: JsValue,
 ) -> JsResult<JsValue> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -785,9 +756,7 @@ pub fn proxy_get(
             }
         }
         Ok(trap_res)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Set]](P, V, Receiver)` (ECMA-262 10.5.9).
@@ -799,8 +768,7 @@ pub fn proxy_set(
     receiver: JsValue,
 ) -> JsResult<bool> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -837,16 +805,13 @@ pub fn proxy_set(
             }
         }
         Ok(true)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Delete]](P)` (ECMA-262 10.5.10).
 pub fn proxy_delete(rt: &mut Runtime, proxy_ref: GcRef, key: SymId) -> JsResult<bool> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<bool> {
+    rt.with_shadow_scope(|rt| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -879,9 +844,7 @@ pub fn proxy_delete(rt: &mut Runtime, proxy_ref: GcRef, key: SymId) -> JsResult<
             }
         }
         Ok(true)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `O.[[OwnPropertyKeys]]()` (ECMA-262 10.5.11 + OrdinaryOwnPropertyKeys).
@@ -890,8 +853,7 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
         return rt.ordinary_own_property_keys(obj_ref);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<Vec<SymId>> {
+    rt.with_shadow_scope(|rt| -> JsResult<Vec<SymId>> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -973,9 +935,7 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
             return Err(JsThrow);
         }
         Ok(trap_keys)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Call]](thisArgument, argumentsList)` (ECMA-262 10.5.12).
@@ -986,8 +946,7 @@ pub fn proxy_call(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -1002,9 +961,7 @@ pub fn proxy_call(
         let arg_arr = rt.alloc_array(args.to_vec());
         rt.root_push(arg_arr)?;
         rt.call_value(trap, handler_val, &[target_val, this_arg, arg_arr])
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `Proxy.[[Construct]](argumentsList, newTarget)` (ECMA-262 10.5.13).
@@ -1015,8 +972,7 @@ pub fn proxy_construct(
     new_target: JsValue,
 ) -> JsResult<JsValue> {
     let (target, handler) = proxy_target_handler(rt, proxy_ref)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         rt.root_push(target_val)?;
@@ -1036,9 +992,7 @@ pub fn proxy_construct(
             return Err(JsThrow);
         }
         Ok(out)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,13 +1001,13 @@ pub fn proxy_construct(
 
 pub fn call_proxy_or_reflect(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: ProxyReflectFn,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::ProxyCtor => {
+        ProxyReflectFn::ProxyCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Proxy requires 'new'");
                 return Err(JsThrow);
@@ -1061,11 +1015,10 @@ pub fn call_proxy_or_reflect(
             let p = proxy_create(rt, arg(0), arg(1))?;
             Ok(JsValue::from_object(p))
         }
-        NativeFn::ProxyRevocable => {
+        ProxyReflectFn::ProxyRevocable => {
             let p = proxy_create(rt, arg(0), arg(1))?;
             let p_val = JsValue::from_object(p);
-            let saved = rt.shadow.sp();
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
                 rt.root_push(p_val)?;
                 let revoke_fn = rt.heap.alloc_object(JsObject::new_function(
                     Some(rt.intrinsics.function_proto),
@@ -1091,13 +1044,11 @@ pub fn call_proxy_or_reflect(
                     PropertyAttrs::DATA_DEFAULT,
                 );
                 Ok(out)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
 
         // ---- Reflect.* ----
-        NativeFn::ReflectApply => {
+        ProxyReflectFn::ReflectApply => {
             let target = arg(0);
             if !rt.is_callable(target) {
                 rt.throw_type_error("Reflect.apply called on non-callable target");
@@ -1106,7 +1057,7 @@ pub fn call_proxy_or_reflect(
             let arg_list = create_list_from_array_like(rt, arg(2))?;
             rt.call_value(target, arg(1), &arg_list)
         }
-        NativeFn::ReflectConstruct => {
+        ProxyReflectFn::ReflectConstruct => {
             let target = arg(0);
             if !rt.is_constructor(target) {
                 rt.throw_type_error("Reflect.construct target is not a constructor");
@@ -1120,7 +1071,7 @@ pub fn call_proxy_or_reflect(
             let arg_list = create_list_from_array_like(rt, arg(1))?;
             rt.construct_value_with_new_target(target, &arg_list, new_target)
         }
-        NativeFn::ReflectDefineProperty => {
+        ProxyReflectFn::ReflectDefineProperty => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.defineProperty called on non-object");
                 return Err(JsThrow);
@@ -1129,7 +1080,7 @@ pub fn call_proxy_or_reflect(
             let ok = mop_define_own_property(rt, target_ref, key, arg(2))?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectDeleteProperty => {
+        ProxyReflectFn::ReflectDeleteProperty => {
             if !arg(0).is_object() {
                 rt.throw_type_error("Reflect.deleteProperty called on non-object");
                 return Err(JsThrow);
@@ -1138,7 +1089,7 @@ pub fn call_proxy_or_reflect(
             let ok = rt.delete_property_sym(arg(0), key, false)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectGet => {
+        ProxyReflectFn::ReflectGet => {
             if !arg(0).is_object() {
                 rt.throw_type_error("Reflect.get called on non-object");
                 return Err(JsThrow);
@@ -1147,7 +1098,7 @@ pub fn call_proxy_or_reflect(
             let receiver = if args.len() >= 3 { arg(2) } else { arg(0) };
             rt.get_property_sym_with_receiver(arg(0), key, receiver)
         }
-        NativeFn::ReflectGetOwnPropertyDescriptor => {
+        ProxyReflectFn::ReflectGetOwnPropertyDescriptor => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.getOwnPropertyDescriptor called on non-object");
                 return Err(JsThrow);
@@ -1155,7 +1106,7 @@ pub fn call_proxy_or_reflect(
             let key = rt.to_property_key(arg(1))?;
             mop_get_own_property_descriptor(rt, target_ref, key)
         }
-        NativeFn::ReflectGetPrototypeOf => {
+        ProxyReflectFn::ReflectGetPrototypeOf => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.getPrototypeOf called on non-object");
                 return Err(JsThrow);
@@ -1163,7 +1114,7 @@ pub fn call_proxy_or_reflect(
             let proto = mop_get_prototype_of(rt, target_ref)?;
             Ok(proto.map_or(JsValue::NULL, JsValue::from_object))
         }
-        NativeFn::ReflectHas => {
+        ProxyReflectFn::ReflectHas => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.has called on non-object");
                 return Err(JsThrow);
@@ -1172,7 +1123,7 @@ pub fn call_proxy_or_reflect(
             let ok = mop_has_property(rt, target_ref, key)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectIsExtensible => {
+        ProxyReflectFn::ReflectIsExtensible => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.isExtensible called on non-object");
                 return Err(JsThrow);
@@ -1180,21 +1131,20 @@ pub fn call_proxy_or_reflect(
             let ok = mop_is_extensible(rt, target_ref)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectOwnKeys => {
+        ProxyReflectFn::ReflectOwnKeys => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.ownKeys called on non-object");
                 return Err(JsThrow);
             };
             let keys = mop_own_property_keys(rt, target_ref)?;
-            let (saved, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for sym in keys {
                 let kv = sym_to_js_key(rt, sym);
                 push_array_elem(rt, out_ref, kv);
             }
-            rt.shadow.pop_to(saved);
             Ok(out_val)
         }
-        NativeFn::ReflectPreventExtensions => {
+        ProxyReflectFn::ReflectPreventExtensions => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.preventExtensions called on non-object");
                 return Err(JsThrow);
@@ -1202,7 +1152,7 @@ pub fn call_proxy_or_reflect(
             let ok = mop_prevent_extensions(rt, target_ref)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectSet => {
+        ProxyReflectFn::ReflectSet => {
             if !arg(0).is_object() {
                 rt.throw_type_error("Reflect.set called on non-object");
                 return Err(JsThrow);
@@ -1212,7 +1162,7 @@ pub fn call_proxy_or_reflect(
             let ok = rt.set_property_sym_with_receiver(arg(0), key, arg(2), receiver, false)?;
             Ok(JsValue::from_bool(ok))
         }
-        NativeFn::ReflectSetPrototypeOf => {
+        ProxyReflectFn::ReflectSetPrototypeOf => {
             let Some(target_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Reflect.setPrototypeOf called on non-object");
                 return Err(JsThrow);
@@ -1228,6 +1178,5 @@ pub fn call_proxy_or_reflect(
             let ok = mop_set_prototype_of(rt, target_ref, proto)?;
             Ok(JsValue::from_bool(ok))
         }
-        _ => unreachable!("unexpected NativeFn in call_proxy_or_reflect"),
     }
 }

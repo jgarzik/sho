@@ -1,33 +1,228 @@
 //! `Number`, `BigInt`, `Boolean`, `Math`, and numeric global built-in dispatch.
 
-use crate::gc::{JsObject, NativeFn, ObjectKind};
+use crate::gc::{JsObject, NumberMathFn, ObjectKind, PropertyAttrs};
 use crate::runtime::Runtime;
 use crate::value::{
-    JsResult, JsThrow, JsValue, format_number, js_parse_float, js_parse_int, to_int32,
+    GcRef, JsResult, JsThrow, JsValue, format_number, js_parse_float, js_parse_int, to_int32,
     to_integer_or_infinity,
 };
 
+use super::{define_data, define_to_string_tag, install_global_ctor, install_methods};
+
+pub(super) fn install_global_numeric_fns(rt: &mut Runtime, global: GcRef) -> (GcRef, GcRef) {
+    let parse_int_fn = rt.alloc_native_builtin(NumberMathFn::ParseInt);
+    define_data(
+        rt,
+        global,
+        "parseInt",
+        JsValue::from_object(parse_int_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    let parse_float_fn = rt.alloc_native_builtin(NumberMathFn::ParseFloat);
+    define_data(
+        rt,
+        global,
+        "parseFloat",
+        JsValue::from_object(parse_float_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    install_methods(rt, global, &[NumberMathFn::IsNaN, NumberMathFn::IsFinite]);
+    (parse_int_fn, parse_float_fn)
+}
+
+pub(super) fn install_number_math_builtins(
+    rt: &mut Runtime,
+    global: GcRef,
+    parse_int_fn: GcRef,
+    parse_float_fn: GcRef,
+) {
+    // `Number` & `Number.prototype`
+    let num_proto = rt.intrinsics.number_proto;
+    let num_ctor = install_global_ctor(rt, global, NumberMathFn::NumberCtor, num_proto);
+    install_methods(
+        rt,
+        num_ctor,
+        &[
+            NumberMathFn::NumberIsNaN,
+            NumberMathFn::NumberIsFinite,
+            NumberMathFn::NumberIsInteger,
+            NumberMathFn::NumberIsSafeInteger,
+        ],
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "parseInt",
+        JsValue::from_object(parse_int_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "parseFloat",
+        JsValue::from_object(parse_float_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    for (name, val) in [
+        ("NaN", f64::NAN),
+        ("POSITIVE_INFINITY", f64::INFINITY),
+        ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+        ("MAX_VALUE", f64::MAX),
+        ("MIN_VALUE", f64::from_bits(1)),
+        ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
+        ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
+        ("EPSILON", f64::EPSILON),
+    ] {
+        define_data(
+            rt,
+            num_ctor,
+            name,
+            JsValue::from_number(val),
+            PropertyAttrs::CONST_HIDDEN,
+        );
+    }
+    install_methods(
+        rt,
+        num_proto,
+        &[
+            NumberMathFn::NumberProtoToFixed,
+            NumberMathFn::NumberProtoToExponential,
+            NumberMathFn::NumberProtoToPrecision,
+            NumberMathFn::NumberProtoToString,
+            NumberMathFn::NumberProtoValueOf,
+        ],
+    );
+
+    // `BigInt` & `BigInt.prototype`
+    let bi_proto = rt.intrinsics.bigint_proto;
+    let bi_ctor = install_global_ctor(rt, global, NumberMathFn::BigIntCtor, bi_proto);
+    install_methods(
+        rt,
+        bi_ctor,
+        &[NumberMathFn::BigIntAsIntN, NumberMathFn::BigIntAsUintN],
+    );
+    install_methods(
+        rt,
+        bi_proto,
+        &[
+            NumberMathFn::BigIntProtoToString,
+            NumberMathFn::BigIntProtoValueOf,
+        ],
+    );
+    define_to_string_tag(rt, bi_proto, "BigInt");
+
+    // `Boolean` & `Boolean.prototype`
+    let bool_proto = rt.intrinsics.boolean_proto;
+    install_global_ctor(rt, global, NumberMathFn::BooleanCtor, bool_proto);
+    install_methods(
+        rt,
+        bool_proto,
+        &[
+            NumberMathFn::BooleanProtoToString,
+            NumberMathFn::BooleanProtoValueOf,
+        ],
+    );
+
+    // `Math`
+    let math = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
+    for (name, val) in [
+        ("E", std::f64::consts::E),
+        ("LN10", std::f64::consts::LN_10),
+        ("LN2", std::f64::consts::LN_2),
+        ("LOG10E", std::f64::consts::LOG10_E),
+        ("LOG2E", std::f64::consts::LOG2_E),
+        ("PI", std::f64::consts::PI),
+        ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
+        ("SQRT2", std::f64::consts::SQRT_2),
+    ] {
+        define_data(
+            rt,
+            math,
+            name,
+            JsValue::from_number(val),
+            PropertyAttrs::CONST_HIDDEN,
+        );
+    }
+    install_methods(
+        rt,
+        math,
+        &[
+            NumberMathFn::MathAbs,
+            NumberMathFn::MathAcos,
+            NumberMathFn::MathAcosh,
+            NumberMathFn::MathAsin,
+            NumberMathFn::MathAsinh,
+            NumberMathFn::MathAtan,
+            NumberMathFn::MathAtan2,
+            NumberMathFn::MathAtanh,
+            NumberMathFn::MathCbrt,
+            NumberMathFn::MathCeil,
+            NumberMathFn::MathClz32,
+            NumberMathFn::MathCos,
+            NumberMathFn::MathCosh,
+            NumberMathFn::MathExp,
+            NumberMathFn::MathExpm1,
+            NumberMathFn::MathF16round,
+            NumberMathFn::MathFloor,
+            NumberMathFn::MathFround,
+            NumberMathFn::MathHypot,
+            NumberMathFn::MathImul,
+            NumberMathFn::MathLog,
+            NumberMathFn::MathLog1p,
+            NumberMathFn::MathLog10,
+            NumberMathFn::MathLog2,
+            NumberMathFn::MathMax,
+            NumberMathFn::MathMin,
+            NumberMathFn::MathPow,
+            NumberMathFn::MathRandom,
+            NumberMathFn::MathRound,
+            NumberMathFn::MathSign,
+            NumberMathFn::MathSin,
+            NumberMathFn::MathSinh,
+            NumberMathFn::MathSqrt,
+            NumberMathFn::MathTan,
+            NumberMathFn::MathTanh,
+            NumberMathFn::MathTrunc,
+        ],
+    );
+    define_to_string_tag(rt, math, "Math");
+    define_data(
+        rt,
+        global,
+        "Math",
+        JsValue::from_object(math),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    rt.intrinsics.math_obj = math;
+    // Mark `Math` and `globalThis` as `is_proto` so inline SET ICs cannot bypass
+    // `set_property_sym` -> `note_obj_mutated` invalidation of `fast_math_valid`.
+    rt.heap.get_object_mut(math).is_proto = true;
+    rt.heap.get_object_mut(global).is_proto = true;
+    rt.math_intact = true;
+    rt.fast_math_valid = 1;
+}
+
 pub(super) fn call_number_math_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: NumberMathFn,
     this_arg: JsValue,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::ParseInt => {
+        NumberMathFn::ParseInt => {
             let s = rt.to_string_rust(arg(0))?;
             let radix = rt.to_number(arg(1))?;
             Ok(JsValue::from_number(js_parse_int(&s, radix)))
         }
-        NativeFn::ParseFloat => {
+        NumberMathFn::ParseFloat => {
             let s = rt.to_string_rust(arg(0))?;
             Ok(JsValue::from_number(js_parse_float(&s)))
         }
-        NativeFn::IsNaN => Ok(JsValue::from_bool(rt.to_number(arg(0))?.is_nan())),
-        NativeFn::IsFinite => Ok(JsValue::from_bool(rt.to_number(arg(0))?.is_finite())),
-        NativeFn::NumberCtor => {
+        NumberMathFn::IsNaN => Ok(JsValue::from_bool(rt.to_number(arg(0))?.is_nan())),
+        NumberMathFn::IsFinite => Ok(JsValue::from_bool(rt.to_number(arg(0))?.is_finite())),
+        NumberMathFn::NumberCtor => {
             let n = if args.is_empty() {
                 0.0
             } else {
@@ -47,23 +242,23 @@ pub(super) fn call_number_math_native(
                 Ok(nv)
             }
         }
-        NativeFn::NumberIsNaN => Ok(JsValue::from_bool(
+        NumberMathFn::NumberIsNaN => Ok(JsValue::from_bool(
             arg(0).as_number().is_some_and(f64::is_nan),
         )),
-        NativeFn::NumberIsFinite => Ok(JsValue::from_bool(
+        NumberMathFn::NumberIsFinite => Ok(JsValue::from_bool(
             arg(0).as_number().is_some_and(f64::is_finite),
         )),
-        NativeFn::NumberIsInteger => Ok(JsValue::from_bool(
+        NumberMathFn::NumberIsInteger => Ok(JsValue::from_bool(
             arg(0)
                 .as_number()
                 .is_some_and(|n| n.is_finite() && n.fract() == 0.0),
         )),
-        NativeFn::NumberIsSafeInteger => {
+        NumberMathFn::NumberIsSafeInteger => {
             Ok(JsValue::from_bool(arg(0).as_number().is_some_and(|n| {
                 n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0
             })))
         }
-        NativeFn::NumberProtoToFixed => {
+        NumberMathFn::NumberProtoToFixed => {
             let n = unbox_number(rt, this_arg)?;
             let digits = if arg(0).is_undefined() {
                 0usize
@@ -80,7 +275,7 @@ pub(super) fn call_number_math_native(
             }
             Ok(rt.alloc_string(format!("{n:.digits$}")))
         }
-        NativeFn::NumberProtoToString => {
+        NumberMathFn::NumberProtoToString => {
             let n = unbox_number(rt, this_arg)?;
             let radix = if arg(0).is_undefined() {
                 10
@@ -97,8 +292,8 @@ pub(super) fn call_number_math_native(
             }
             Ok(rt.alloc_string(format_int_radix(n as i64, radix)))
         }
-        NativeFn::NumberProtoValueOf => Ok(JsValue::from_number(unbox_number(rt, this_arg)?)),
-        NativeFn::BooleanCtor => {
+        NumberMathFn::NumberProtoValueOf => Ok(JsValue::from_number(unbox_number(rt, this_arg)?)),
+        NumberMathFn::BooleanCtor => {
             let b = JsValue::from_bool(rt.to_boolean(arg(0)));
             if is_construct {
                 let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.boolean_proto));
@@ -108,14 +303,14 @@ pub(super) fn call_number_math_native(
                 Ok(b)
             }
         }
-        NativeFn::BooleanProtoToString => {
+        NumberMathFn::BooleanProtoToString => {
             let b = unbox_bool(rt, this_arg)?;
             Ok(rt.alloc_string(if b { "true" } else { "false" }.to_owned()))
         }
-        NativeFn::BooleanProtoValueOf => Ok(JsValue::from_bool(unbox_bool(rt, this_arg)?)),
-        NativeFn::MathFloor => Ok(JsValue::from_number(rt.to_number(arg(0))?.floor())),
-        NativeFn::MathCeil => Ok(JsValue::from_number(rt.to_number(arg(0))?.ceil())),
-        NativeFn::MathRound => {
+        NumberMathFn::BooleanProtoValueOf => Ok(JsValue::from_bool(unbox_bool(rt, this_arg)?)),
+        NumberMathFn::MathFloor => Ok(JsValue::from_number(rt.to_number(arg(0))?.floor())),
+        NumberMathFn::MathCeil => Ok(JsValue::from_number(rt.to_number(arg(0))?.ceil())),
+        NumberMathFn::MathRound => {
             let n = rt.to_number(arg(0))?;
             let r = if !n.is_finite() || n == 0.0 {
                 n
@@ -126,11 +321,11 @@ pub(super) fn call_number_math_native(
             };
             Ok(JsValue::from_number(r))
         }
-        NativeFn::MathTrunc => Ok(JsValue::from_number(rt.to_number(arg(0))?.trunc())),
-        NativeFn::MathAbs => Ok(JsValue::from_number(rt.to_number(arg(0))?.abs())),
-        NativeFn::MathSqrt => Ok(JsValue::from_number(rt.to_number(arg(0))?.sqrt())),
-        NativeFn::MathPow => rt.op_pow(arg(0), arg(1)),
-        NativeFn::MathMin => {
+        NumberMathFn::MathTrunc => Ok(JsValue::from_number(rt.to_number(arg(0))?.trunc())),
+        NumberMathFn::MathAbs => Ok(JsValue::from_number(rt.to_number(arg(0))?.abs())),
+        NumberMathFn::MathSqrt => Ok(JsValue::from_number(rt.to_number(arg(0))?.sqrt())),
+        NumberMathFn::MathPow => rt.op_pow(arg(0), arg(1)),
+        NumberMathFn::MathMin => {
             let mut acc = f64::INFINITY;
             for &a in args {
                 let n = rt.to_number(a)?;
@@ -143,7 +338,7 @@ pub(super) fn call_number_math_native(
             }
             Ok(JsValue::from_number(acc))
         }
-        NativeFn::MathMax => {
+        NumberMathFn::MathMax => {
             let mut acc = f64::NEG_INFINITY;
             for &a in args {
                 let n = rt.to_number(a)?;
@@ -156,7 +351,7 @@ pub(super) fn call_number_math_native(
             }
             Ok(JsValue::from_number(acc))
         }
-        NativeFn::MathSign => {
+        NumberMathFn::MathSign => {
             let n = rt.to_number(arg(0))?;
             let res = if n.is_nan() || n == 0.0 {
                 n
@@ -167,27 +362,27 @@ pub(super) fn call_number_math_native(
             };
             Ok(JsValue::from_number(res))
         }
-        NativeFn::MathClz32 => {
+        NumberMathFn::MathClz32 => {
             let u = crate::value::to_uint32(rt.to_number(arg(0))?);
             Ok(JsValue::from_number(f64::from(u.leading_zeros())))
         }
-        NativeFn::MathImul => {
+        NumberMathFn::MathImul => {
             let a = to_int32(rt.to_number(arg(0))?);
             let b = to_int32(rt.to_number(arg(1))?);
             Ok(JsValue::from_i32(a.wrapping_mul(b)))
         }
-        NativeFn::MathFround => Ok(JsValue::from_number(
-            f64::from(rt.to_number(arg(0))? as f32),
-        )),
-        NativeFn::MathF16round => Ok(JsValue::from_number(crate::typed_array::f16_round(
+        NumberMathFn::MathFround => Ok(JsValue::from_number(f64::from(
+            rt.to_number(arg(0))? as f32
+        ))),
+        NumberMathFn::MathF16round => Ok(JsValue::from_number(crate::typed_array::f16_round(
             rt.to_number(arg(0))?,
         ))),
-        NativeFn::MathSin => Ok(JsValue::from_number(rt.to_number(arg(0))?.sin())),
-        NativeFn::MathCos => Ok(JsValue::from_number(rt.to_number(arg(0))?.cos())),
-        NativeFn::MathTan => Ok(JsValue::from_number(rt.to_number(arg(0))?.tan())),
-        NativeFn::MathLog => Ok(JsValue::from_number(rt.to_number(arg(0))?.ln())),
-        NativeFn::MathExp => Ok(JsValue::from_number(rt.to_number(arg(0))?.exp())),
-        NativeFn::BigIntCtor => {
+        NumberMathFn::MathSin => Ok(JsValue::from_number(rt.to_number(arg(0))?.sin())),
+        NumberMathFn::MathCos => Ok(JsValue::from_number(rt.to_number(arg(0))?.cos())),
+        NumberMathFn::MathTan => Ok(JsValue::from_number(rt.to_number(arg(0))?.tan())),
+        NumberMathFn::MathLog => Ok(JsValue::from_number(rt.to_number(arg(0))?.ln())),
+        NumberMathFn::MathExp => Ok(JsValue::from_number(rt.to_number(arg(0))?.exp())),
+        NumberMathFn::BigIntCtor => {
             if is_construct {
                 rt.throw_type_error("BigInt is not a constructor");
                 return Err(JsThrow);
@@ -205,7 +400,7 @@ pub(super) fn call_number_math_native(
             let bi = rt.to_bigint(prim)?;
             Ok(rt.alloc_bigint(bi))
         }
-        NativeFn::BigIntAsIntN => {
+        NumberMathFn::BigIntAsIntN => {
             let bits_f = to_integer_or_infinity(rt.to_number(arg(0))?);
             if bits_f < 0.0 || bits_f > 9_007_199_254_740_991.0 {
                 rt.throw_range_error("Invalid index for BigInt.asIntN");
@@ -220,7 +415,7 @@ pub(super) fn call_number_math_native(
                 }
             }
         }
-        NativeFn::BigIntAsUintN => {
+        NumberMathFn::BigIntAsUintN => {
             let bits_f = to_integer_or_infinity(rt.to_number(arg(0))?);
             if bits_f < 0.0 || bits_f > 9_007_199_254_740_991.0 {
                 rt.throw_range_error("Invalid index for BigInt.asUintN");
@@ -235,7 +430,7 @@ pub(super) fn call_number_math_native(
                 }
             }
         }
-        NativeFn::BigIntProtoToString => {
+        NumberMathFn::BigIntProtoToString => {
             let bi_ref = if let Some(br) = this_arg.as_bigint_ref() {
                 br
             } else if let Some(r) = this_arg.as_object_ref()
@@ -260,7 +455,7 @@ pub(super) fn call_number_math_native(
             let s = rt.heap.get_bigint(bi_ref).to_radix_string(radix);
             Ok(rt.alloc_string(s))
         }
-        NativeFn::BigIntProtoValueOf => {
+        NumberMathFn::BigIntProtoValueOf => {
             if let Some(br) = this_arg.as_bigint_ref() {
                 return Ok(JsValue::from_bigint(br));
             }
@@ -273,7 +468,7 @@ pub(super) fn call_number_math_native(
             rt.throw_type_error("BigInt.prototype.valueOf requires a BigInt");
             Err(JsThrow)
         }
-        NativeFn::NumberProtoToExponential => {
+        NumberMathFn::NumberProtoToExponential => {
             let n = unbox_number(rt, this_arg)?;
             let f_arg = arg(0);
             let f = if f_arg.is_undefined() {
@@ -294,7 +489,7 @@ pub(super) fn call_number_math_native(
             }
             Ok(rt.alloc_string(format_js_exponential(n, f)))
         }
-        NativeFn::NumberProtoToPrecision => {
+        NumberMathFn::NumberProtoToPrecision => {
             let n = unbox_number(rt, this_arg)?;
             let p_arg = arg(0);
             if p_arg.is_undefined() {
@@ -310,25 +505,21 @@ pub(super) fn call_number_math_native(
             }
             Ok(rt.alloc_string(format_js_precision(n, p as usize)))
         }
-        NativeFn::NumberProtoToLocaleString => {
-            let n = unbox_number(rt, this_arg)?;
-            Ok(rt.alloc_string(crate::value::format_number(n)))
-        }
-        NativeFn::MathAcos => Ok(JsValue::from_number(rt.to_number(arg(0))?.acos())),
-        NativeFn::MathAcosh => Ok(JsValue::from_number(rt.to_number(arg(0))?.acosh())),
-        NativeFn::MathAsin => Ok(JsValue::from_number(rt.to_number(arg(0))?.asin())),
-        NativeFn::MathAsinh => Ok(JsValue::from_number(rt.to_number(arg(0))?.asinh())),
-        NativeFn::MathAtan => Ok(JsValue::from_number(rt.to_number(arg(0))?.atan())),
-        NativeFn::MathAtan2 => {
+        NumberMathFn::MathAcos => Ok(JsValue::from_number(rt.to_number(arg(0))?.acos())),
+        NumberMathFn::MathAcosh => Ok(JsValue::from_number(rt.to_number(arg(0))?.acosh())),
+        NumberMathFn::MathAsin => Ok(JsValue::from_number(rt.to_number(arg(0))?.asin())),
+        NumberMathFn::MathAsinh => Ok(JsValue::from_number(rt.to_number(arg(0))?.asinh())),
+        NumberMathFn::MathAtan => Ok(JsValue::from_number(rt.to_number(arg(0))?.atan())),
+        NumberMathFn::MathAtan2 => {
             let y = rt.to_number(arg(0))?;
             let x = rt.to_number(arg(1))?;
             Ok(JsValue::from_number(y.atan2(x)))
         }
-        NativeFn::MathAtanh => Ok(JsValue::from_number(rt.to_number(arg(0))?.atanh())),
-        NativeFn::MathCbrt => Ok(JsValue::from_number(rt.to_number(arg(0))?.cbrt())),
-        NativeFn::MathCosh => Ok(JsValue::from_number(rt.to_number(arg(0))?.cosh())),
-        NativeFn::MathExpm1 => Ok(JsValue::from_number(rt.to_number(arg(0))?.exp_m1())),
-        NativeFn::MathHypot => {
+        NumberMathFn::MathAtanh => Ok(JsValue::from_number(rt.to_number(arg(0))?.atanh())),
+        NumberMathFn::MathCbrt => Ok(JsValue::from_number(rt.to_number(arg(0))?.cbrt())),
+        NumberMathFn::MathCosh => Ok(JsValue::from_number(rt.to_number(arg(0))?.cosh())),
+        NumberMathFn::MathExpm1 => Ok(JsValue::from_number(rt.to_number(arg(0))?.exp_m1())),
+        NumberMathFn::MathHypot => {
             let mut vals = Vec::with_capacity(args.len());
             for &a in args {
                 vals.push(rt.to_number(a)?);
@@ -361,10 +552,10 @@ pub(super) fn call_number_math_native(
             }
             Ok(JsValue::from_number(max_abs * sum.sqrt()))
         }
-        NativeFn::MathLog1p => Ok(JsValue::from_number(rt.to_number(arg(0))?.ln_1p())),
-        NativeFn::MathLog10 => Ok(JsValue::from_number(rt.to_number(arg(0))?.log10())),
-        NativeFn::MathLog2 => Ok(JsValue::from_number(rt.to_number(arg(0))?.log2())),
-        NativeFn::MathRandom => {
+        NumberMathFn::MathLog1p => Ok(JsValue::from_number(rt.to_number(arg(0))?.ln_1p())),
+        NumberMathFn::MathLog10 => Ok(JsValue::from_number(rt.to_number(arg(0))?.log10())),
+        NumberMathFn::MathLog2 => Ok(JsValue::from_number(rt.to_number(arg(0))?.log2())),
+        NumberMathFn::MathRandom => {
             // SplitMix64 -> 53-bit uniform IEEE-754 double in [0, 1).
             rt.rng_state = rt.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut z = rt.rng_state;
@@ -374,10 +565,8 @@ pub(super) fn call_number_math_native(
             let unit = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
             Ok(JsValue::from_number(unit))
         }
-        NativeFn::MathSinh => Ok(JsValue::from_number(rt.to_number(arg(0))?.sinh())),
-        NativeFn::MathTanh => Ok(JsValue::from_number(rt.to_number(arg(0))?.tanh())),
-
-        _ => unreachable!("unexpected NativeFn in number_math"),
+        NumberMathFn::MathSinh => Ok(JsValue::from_number(rt.to_number(arg(0))?.sinh())),
+        NumberMathFn::MathTanh => Ok(JsValue::from_number(rt.to_number(arg(0))?.tanh())),
     }
 }
 

@@ -8,45 +8,6 @@
 //! preempted by fuel-slice expiry and interacting with the kernel solely through
 //! `sho.ring_enter`.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::ffi::CString;
-use std::fmt;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, Weak};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use crate::binary::{DecodeConfig, ValType};
-use crate::compile::{CompileConfig, CompileError, CompiledModule};
-use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
-use crate::io::{
-    BlockingReadError, FS_STAT_RECORD_BYTES, MAX_FS_PATH_BYTES, MAX_SOCKADDR_WIRE_BYTES, OpenHow,
-    RESOLVE_NO_MAGICLINKS, decode_sockaddr_wire, dir_resolve_flag_for, encode_sockaddr_wire,
-    encode_statx_record, kill_and_reap_pidfd, pidfd_send_signal, read_dir_entries,
-    reap_pidfd_nonblocking, resolve_dns_blocking, resolve_parent_beneath, spawn_child_with_pidfd,
-    validate_guest_rel_path,
-};
-use crate::ipc::{
-    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, CloseFdHandle,
-    CloseFdOutcome, DomainId, FdQuotaGuard, InProcessChannel, Rights, ServiceEndpoint, TrackedFd,
-    WakeFn, alloc_host_waiter_id, lock_unpoisoned,
-};
-use crate::runtime::{
-    FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Instance, InstanceConfig, LinkError, Val,
-    VmCtx,
-};
-use crate::trap::{
-    Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
-};
-use crate::uring::{
-    IORING_CQE_F_MORE, IORING_FSYNC_DATASYNC, IoUring, IoUringCqe, IoUringFd, KernelTimespec,
-    send_msg_ring_wakeup,
-};
-
 mod abi;
 mod dynamic;
 mod fs;
@@ -60,18 +21,14 @@ mod subfiber;
 #[cfg(test)]
 mod tests;
 
-use self::abi::*;
 pub use self::abi::{
-    CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES,
-    DEFAULT_MAX_DYNAMIC_CODE_BYTES, DEFAULT_MAX_DYNAMIC_INSTANCES,
-    DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES, DEFAULT_MAX_DYNAMIC_MODULE_BYTES,
-    DEFAULT_MAX_DYNAMIC_MODULES, DEFAULT_MAX_SUB_FIBERS, DEFAULT_SUB_FIBER_STACK_BYTES,
-    DomainHandle, DomainOutcome, DomainSpec, DomainStats, FIBER_STATUS_FINISHED,
-    FIBER_STATUS_YIELDED, FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE,
-    FS_OPEN_DIRECTORY, FS_OPEN_EXCL, FS_OPEN_NOFOLLOW, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE,
-    FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_UTIME_NOW, FS_UTIME_OMIT,
-    FS_WRITE_APPEND, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
-    IO_POLL_RDHUP, IPC_CALL_DRAIN_REPLY, LogSink, MAX_BATCH_SQES, MAX_DOMAIN_INFLIGHT_IO_BYTES,
+    CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, DomainHandle,
+    DomainOutcome, DomainSpec, DomainStats, FIBER_STATUS_FINISHED, FIBER_STATUS_YIELDED,
+    FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
+    FS_OPEN_NOFOLLOW, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW,
+    FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_UTIME_NOW, FS_UTIME_OMIT, FS_WRITE_APPEND, GuestCqe,
+    GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP,
+    IPC_CALL_DRAIN_REPLY, LogSink, MAX_BATCH_SQES, MAX_DOMAIN_INFLIGHT_IO_BYTES,
     MAX_IO_CHUNK_BYTES, MAX_MODULE_CALL_ARGS, MAX_PENDING_GUEST_SQES, MAX_RANDOM_BYTES,
     MAX_READY_GUEST_CQES, MODULE_CALL_TAG_EXTERNREF, MODULE_CALL_TAG_F32, MODULE_CALL_TAG_F64,
     MODULE_CALL_TAG_FUNCREF, MODULE_CALL_TAG_I32, MODULE_CALL_TAG_I64, MODULE_COMPILE_OPTIMIZE,
@@ -91,7 +48,7 @@ pub use self::abi::{
     OP_TIMEOUT, OP_WASM_CTL, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
     PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT,
     PrecompiledModule, RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_ECLOSED, RING_EFAULT,
-    RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_ETRAP, RING_MORE, RING_OK,
+    RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_ETRAP, RING_MORE, RING_OK,
     WASM_CTL_EXTERNREF_LIVE_IDS, WASM_CTL_FIBER_DROP, WASM_CTL_FIBER_RESUME, WASM_CTL_FIBER_SPAWN,
     WASM_CTL_FIBER_YIELD, WASM_CTL_FUNC_SIG, WASM_CTL_GLOBAL_GET, WASM_CTL_GLOBAL_NEW,
     WASM_CTL_GLOBAL_SET, WASM_CTL_INSTANTIATE, WASM_CTL_LOAD_PRECOMPILED, WASM_CTL_MEM_GROW,
@@ -100,13 +57,5 @@ pub use self::abi::{
     WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW, WASM_CTL_TABLE_NEW, WASM_CTL_TABLE_SET,
     WASM_CTL_TABLE_SIZE,
 };
-use self::dynamic::*;
-use self::fs::*;
 pub use self::host_ring::{CompletionRing, Cqe, CqeResult, RingError, Sqe};
-use self::io_ctx::*;
-use self::net::*;
-use self::proc::*;
-use self::ring::*;
 pub use self::sched::Kernel;
-use self::sched::*;
-use self::subfiber::*;

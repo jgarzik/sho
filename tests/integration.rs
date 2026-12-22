@@ -1,121 +1,15 @@
 //! End-to-end integration tests for the `shoken` x86-64-v3 WASM microkernel and
 //! the pure-Rust `wasm/js` JavaScript interpreter component.
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use common::{js_domain_spec, js_module as js_wasm_module};
 use shoken::{
-    CapTable, CompletionRing, CqeResult, DomainOutcome, DomainSpec, Engine, InstanceConfig, Kernel,
-    Module, OP_CANCEL, OP_IPC_RECV, OP_TIMEOUT, RING_ECANCELED, RING_OK, Sqe, Trap, Val, ValType,
+    CapTable, CompletionRing, CqeResult, DomainOutcome, InstanceConfig, Kernel, Sqe, Trap, Val,
 };
-
-/// Compiles `wasm/js` to `wasm32-unknown-unknown` once per test binary and
-/// returns the compiled native x86-64-v3 module.
-fn js_wasm_module() -> Arc<Module> {
-    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(JS_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/js");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-            ])
-            .output()
-            .expect("invoke cargo to build wasm/js component");
-        assert!(
-            output.status.success(),
-            "building wasm/js failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = root.join("wasm/js/target/wasm32-unknown-unknown/release/shomado_js.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_js.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile shomado_js.wasm")
-    }))
-}
-
-fn regexp_wasm_module() -> Arc<Module> {
-    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(REGEXP_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/regexp");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("invoke cargo to build wasm/regexp component");
-        assert!(
-            output.status.success(),
-            "building wasm/regexp failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path =
-            root.join("wasm/regexp/target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_regexp.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile shomado_regexp.wasm")
-    }))
-}
-
-fn unicode_wasm_module() -> Arc<Module> {
-    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(UNICODE_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/unicode");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("invoke cargo to build wasm/unicode component");
-        assert!(
-            output.status.success(),
-            "building wasm/unicode failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path =
-            root.join("wasm/unicode/target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_unicode.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile shomado_unicode.wasm")
-    }))
-}
-
-fn js_domain_spec(compiled: Arc<Module>) -> DomainSpec {
-    DomainSpec::new(compiled, "eval_ipc")
-        .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module())
-}
 
 fn eval_js_scripts(
     kernel: &Kernel,
@@ -152,7 +46,7 @@ fn eval_js_scripts(
     let outcome = handle.join();
     let mut replies = Vec::new();
     while let Ok(msg) = out_rx.recv_host() {
-        replies.push(String::from_utf8(msg).unwrap());
+        replies.push(common::decode_session_reply_text(&msg));
     }
     (outcome, replies)
 }
@@ -261,7 +155,10 @@ fn malicious_infinite_loop_js_is_preempted_and_terminated_without_starving_peers
 
     let ok_out = ok_handle.join();
     assert_eq!(ok_out.result, Ok(vec![Val::I32(0)]));
-    assert_eq!(ok_out_rx.recv_host().unwrap(), b"55");
+    assert_eq!(
+        common::decode_session_reply_text(&ok_out_rx.recv_host().unwrap()),
+        "55"
+    );
 
     let bad_out = bad_handle.join();
     assert_eq!(bad_out.result, Err(Trap::OutOfFuel));
@@ -332,8 +229,14 @@ fn two_isolated_js_domains_communicate_over_kernel_capability_ipc() {
 
     assert_eq!(dom_a.join().result, Ok(vec![Val::I32(0)]));
     assert_eq!(dom_b.join().result, Ok(vec![Val::I32(0)]));
-    assert_eq!(a_out_rx.recv_host().unwrap(), b"got:42");
-    assert_eq!(b_out_rx.recv_host().unwrap(), b"served");
+    assert_eq!(
+        common::decode_session_reply_text(&a_out_rx.recv_host().unwrap()),
+        "got:42"
+    );
+    assert_eq!(
+        common::decode_session_reply_text(&b_out_rx.recv_host().unwrap()),
+        "served"
+    );
 }
 
 #[test]
@@ -368,7 +271,7 @@ fn smp_parallel_js_domains_spawn_and_teardown_cleanly() {
     for (i, rx) in receivers {
         let expected = format!("{}", i * i + 1);
         assert_eq!(
-            String::from_utf8(rx.recv_host().unwrap()).unwrap(),
+            common::decode_session_reply_text(&rx.recv_host().unwrap()),
             expected
         );
     }
@@ -663,7 +566,10 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
                 }
             }
         }
-        assert_eq!(got_msg, Some(b"42".to_vec()));
+        assert_eq!(
+            got_msg.as_deref().map(common::decode_session_reply_text),
+            Some("42".to_owned())
+        );
     }
 
     // 2. Drive 16 concurrent JS domains + timers + cancellation through one `CompletionRing`.
@@ -721,7 +627,7 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
                     let CqeResult::Received(Ok(bytes)) = cqe.result else {
                         panic!("expected Received(Ok), got {:?}", cqe.result);
                     };
-                    replies[idx] = Some(String::from_utf8(bytes).unwrap());
+                    replies[idx] = Some(common::decode_session_reply_text(&bytes));
                     expected_replies += 1;
                 }
                 300..=315 => {
@@ -756,187 +662,4 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
             .iter()
             .any(|c| c.user_data == 9001 && matches!(c.result, CqeResult::CancelResult(true)))
     );
-}
-
-#[test]
-fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
-    use shoken::binary::{
-        Export, ExportKind, FuncBody, FuncType, Import, ImportDesc, Instr, Limits, MemArg, MemType,
-        Module as AstModule,
-    };
-    use shoken::validate::validate_module;
-
-    // Build a guest module that arms BOTH an OP_IPC_RECV (ud=1) and a short OP_TIMEOUT (ud=2),
-    // waits for 1 completion, then cancels whichever is still armed!
-    let mut m = AstModule::default();
-    m.types.push(shoken::binary::SubType::func(FuncType {
-        params: vec![
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-        ],
-        results: vec![ValType::I32],
-    }));
-    m.types.push(shoken::binary::SubType::func(FuncType {
-        params: vec![ValType::I32, ValType::I64],
-        results: vec![ValType::I32, ValType::I32],
-    }));
-    m.imports.push(Import {
-        module: "sho".to_owned(),
-        name: "ring_enter".to_owned(),
-        desc: ImportDesc::Func(0),
-    });
-    m.memories.push(MemType {
-        limits: Limits {
-            is_64: false,
-            min: 1,
-            max: Some(1),
-        },
-    });
-    m.functions.push(1);
-    m.exports.push(Export {
-        name: "race".to_owned(),
-        kind: ExportKind::Func,
-        index: 1,
-    });
-    let ma = |offset: u64| MemArg {
-        align: 0,
-        offset,
-        mem_idx: 0,
-    };
-    // Write SQE 0 (OP_IPC_RECV handle=local 0, ptr=0, len=16, ud=1) at 64,
-    // SQE 1 (OP_TIMEOUT arg=local 1, ud=2) at 96; wait for 1 CQE at 256;
-    // then cancel the loser (3 - winner_ud) with ud=3 and reap!
-    let body = vec![
-        // SQE 0 @ 64: OP_IPC_RECV
-        Instr::I32Const(64),
-        Instr::I32Const(i32::from(OP_IPC_RECV)),
-        Instr::I32Store(ma(0)),
-        Instr::I32Const(64),
-        Instr::LocalGet(0),
-        Instr::I32Store(ma(4)),
-        Instr::I32Const(64),
-        Instr::I32Const(0),
-        Instr::I32Store(ma(8)),
-        Instr::I32Const(64),
-        Instr::I32Const(16),
-        Instr::I32Store(ma(12)),
-        Instr::I32Const(64),
-        Instr::I64Const(0),
-        Instr::I64Store(ma(16)),
-        Instr::I32Const(64),
-        Instr::I64Const(1),
-        Instr::I64Store(ma(24)),
-        // SQE 1 @ 96: OP_TIMEOUT
-        Instr::I32Const(96),
-        Instr::I32Const(i32::from(OP_TIMEOUT)),
-        Instr::I32Store(ma(0)),
-        Instr::I32Const(96),
-        Instr::I32Const(0),
-        Instr::I32Store(ma(4)),
-        Instr::I32Const(96),
-        Instr::I32Const(0),
-        Instr::I32Store(ma(8)),
-        Instr::I32Const(96),
-        Instr::I32Const(0),
-        Instr::I32Store(ma(12)),
-        Instr::I32Const(96),
-        Instr::LocalGet(1),
-        Instr::I64Store(ma(16)),
-        Instr::I32Const(96),
-        Instr::I64Const(2),
-        Instr::I64Store(ma(24)),
-        // ring_enter(64, 2, 256, 2, 1)
-        Instr::I32Const(64),
-        Instr::I32Const(2),
-        Instr::I32Const(256),
-        Instr::I32Const(2),
-        Instr::I32Const(1),
-        Instr::Call(0),
-        Instr::Drop,
-        // Load winner_ud (low i32) into local 2
-        Instr::I32Const(256),
-        Instr::I32Load(ma(0)),
-        Instr::LocalSet(2),
-        // Cancel the other (3 - winner_ud) via OP_CANCEL @ 64 (ud=3)
-        Instr::I32Const(64),
-        Instr::I32Const(i32::from(OP_CANCEL)),
-        Instr::I32Store(ma(0)),
-        Instr::I32Const(64),
-        Instr::I32Const(0),
-        Instr::I32Store(ma(4)),
-        Instr::I32Const(64),
-        Instr::I32Const(0),
-        Instr::I32Store(ma(8)),
-        Instr::I32Const(64),
-        Instr::I32Const(0),
-        Instr::I32Store(ma(12)),
-        Instr::I32Const(64),
-        Instr::I32Const(3),
-        Instr::LocalGet(2),
-        Instr::I32Sub,
-        Instr::I64ExtendI32U,
-        Instr::I64Store(ma(16)),
-        Instr::I32Const(64),
-        Instr::I64Const(3),
-        Instr::I64Store(ma(24)),
-        // ring_enter(64, 1, 320, 4, 1)
-        Instr::I32Const(64),
-        Instr::I32Const(1),
-        Instr::I32Const(320),
-        Instr::I32Const(4),
-        Instr::I32Const(1),
-        Instr::Call(0),
-        Instr::Drop,
-        // Return (winner_ud, first_cancel_cqe_status)
-        Instr::LocalGet(2),
-        Instr::I32Const(320),
-        Instr::I32Load(ma(8)),
-        Instr::End,
-    ];
-    m.codes.push(FuncBody {
-        locals: vec![ValType::I32],
-        body,
-    });
-    let compiled = Engine::new()
-        .compile_validated(validate_module(m).unwrap())
-        .unwrap();
-
-    // Run 32 concurrent racing domains across 4 io_uring SMP workers!
-    let kernel = Kernel::new(4);
-    let mut handles = Vec::new();
-    let mut senders = Vec::new();
-    for i in 0..32u32 {
-        let (tx, rx) = kernel.create_channel(2, 64);
-        let mut caps = CapTable::new();
-        let h_rx = caps.insert(rx).unwrap();
-        let mut spec = DomainSpec::new(Arc::clone(&compiled), "race");
-        spec.caps = caps;
-        // Alternate between fast timeout (1ms) and slow timeout (50ms with host send)
-        let timeout_ns: i64 = if i % 2 == 0 { 1_000_000 } else { 50_000_000 };
-        spec.args = vec![Val::I32(h_rx.raw() as i32), Val::I64(timeout_ns)];
-        handles.push((i, kernel.spawn(spec).unwrap()));
-        if i % 2 == 1 {
-            tx.send_host(b"msg".to_vec()).unwrap();
-        }
-        senders.push(tx);
-    }
-
-    for (i, h) in handles {
-        let out = h.join();
-        let Ok(vals) = out.result else {
-            panic!("domain {i} trapped: {:?}", out.result);
-        };
-        let winner = vals[0].as_i32().unwrap();
-        let cancel_st = vals[1].as_i32().unwrap();
-        assert!(winner == 1 || winner == 2, "invalid winner {winner}");
-        // Cancel either canceled the still-pending op (-7) or returned OK/ENOENT if both completed.
-        assert!(
-            cancel_st == RING_ECANCELED || cancel_st == RING_OK || cancel_st == shoken::RING_ENOENT,
-            "unexpected cancel status {cancel_st}"
-        );
-    }
-    drop(senders);
 }

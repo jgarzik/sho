@@ -242,6 +242,7 @@ impl Default for CodeRange {
 // SAFETY: `trap_table` points to immutable `'static` `.rodata` or `CompiledModule`-owned
 // `Vec<TrapSite>` kept alive for the lifetime of the `Store`.
 unsafe impl Send for CodeRange {}
+// SAFETY: `CodeRange` holds immutable code address bounds and a pointer to an immutable trap table.
 unsafe impl Sync for CodeRange {}
 
 /// Registered linear-memory virtual address slab `[start, end)` checked by `segv_handler`.
@@ -493,6 +494,7 @@ unsafe fn install_one_signal(
     prev_slot: &PrevSigAction,
     prev_ready: &AtomicBool,
 ) -> Result<libc::sigaction, i32> {
+    // SAFETY: Installs a valid signal handler with `SA_SIGINFO | SA_ONSTACK` and saves the prior action.
     unsafe {
         let mut prev: libc::sigaction = std::mem::zeroed();
         if libc::sigaction(sig, ptr::null(), &mut prev) != 0 {
@@ -560,12 +562,15 @@ pub fn install_signal_handler() -> Result<(), MemoryError> {
 /// Async-signal-safe lookup of the [`CodeRange`] containing `rip`.
 #[inline]
 unsafe fn find_code_range(frame_ptr: *mut TrapFrame, rip: u64) -> Option<CodeRange> {
+    // SAFETY: Caller guarantees `frame_ptr` is the active thread-local `TrapFrame`.
     let code_ranges = unsafe { (*frame_ptr).code_ranges };
+    // SAFETY: Caller guarantees `frame_ptr` is the active thread-local `TrapFrame`.
     let code_range_count = unsafe { (*frame_ptr).code_range_count };
     if code_ranges.is_null() {
         return None;
     }
     for i in 0..code_range_count {
+        // SAFETY: `code_ranges` points to `code_range_count` initialized `CodeRange` entries.
         let r = unsafe { *code_ranges.add(i) };
         if rip >= r.start && rip < r.end {
             return Some(r);
@@ -584,6 +589,7 @@ unsafe fn lookup_trap_site(table: *const TrapSite, count: usize, rel_pc: u32) ->
     let mut hi = count;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
+        // SAFETY: Caller guarantees `table` points to `count` sorted `TrapSite` entries and `mid < count`.
         let entry = unsafe { *table.add(mid) };
         if entry.pc_off < rel_pc {
             lo = mid + 1;
@@ -604,6 +610,7 @@ unsafe fn redirect_to_trap_frame(
     code: u64,
     fuel_in_r13: bool,
 ) {
+    // SAFETY: Caller guarantees `frame_ptr` and `uc` are valid signal-frame pointers for the active JIT call.
     unsafe {
         if fuel_in_r13 {
             let live_r13 = uc.uc_mcontext.gregs[libc::REG_R13 as usize];
@@ -639,6 +646,7 @@ unsafe fn chain_prev_signal(
     prev_ready: &AtomicBool,
     prev_action: &PrevSigAction,
 ) {
+    // SAFETY: Invoked inside signal handler with kernel-supplied `info`/`uctx` and saved prior `sigaction`.
     unsafe {
         let is_sync_fault = !info.is_null() && (*info).si_code > 0;
         if prev_ready.load(Ordering::Acquire) {
@@ -697,15 +705,20 @@ unsafe fn try_recover_table_trap(uctx: *mut libc::c_void) -> bool {
         .try_with(|slot| slot.load(Ordering::Relaxed))
         .unwrap_or(ptr::null_mut());
     if !frame_ptr.is_null() && !uctx.is_null() {
+        // SAFETY: `frame_ptr` is the active thread-local `TrapFrame` installed by `TrapFrameGuard`.
         let active = unsafe { (*frame_ptr).active };
         if active != 0 {
+            // SAFETY: Kernel passes a valid `ucontext_t` pointer to `SA_SIGINFO` signal handlers.
             let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
             let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
+            // SAFETY: `frame_ptr` is active and its `code_ranges` slice is valid for the JIT call lifetime.
             if let Some(range) = unsafe { find_code_range(frame_ptr, rip) }
                 && let Ok(rel_pc) = u32::try_from(rip - range.start)
                 && let Some(code) =
+                    // SAFETY: `range.trap_table` points to `range.trap_count` sorted `TrapSite` entries.
                     unsafe { lookup_trap_site(range.trap_table, range.trap_count, rel_pc) }
             {
+                // SAFETY: Faulting PC matched a compiled trap site inside the active `TrapFrame`.
                 unsafe {
                     redirect_to_trap_frame(frame_ptr, uc, u64::from(code), range.fuel_in_r13 != 0);
                 }
@@ -721,9 +734,11 @@ unsafe extern "C" fn ill_handler(
     info: *mut libc::siginfo_t,
     uctx: *mut libc::c_void,
 ) {
+    // SAFETY: `uctx` is the kernel-provided `ucontext_t` for this `SIGILL` delivery.
     if unsafe { try_recover_table_trap(uctx) } {
         return;
     }
+    // SAFETY: Unhandled `SIGILL` chains to the saved prior handler or restores default disposition.
     unsafe {
         chain_prev_signal(
             sig,
@@ -740,9 +755,11 @@ unsafe extern "C" fn fpe_handler(
     info: *mut libc::siginfo_t,
     uctx: *mut libc::c_void,
 ) {
+    // SAFETY: `uctx` is the kernel-provided `ucontext_t` for this `SIGFPE` delivery.
     if unsafe { try_recover_table_trap(uctx) } {
         return;
     }
+    // SAFETY: Unhandled `SIGFPE` chains to the saved prior handler or restores default disposition.
     unsafe {
         chain_prev_signal(
             sig,
@@ -765,29 +782,39 @@ unsafe extern "C" fn segv_handler(
     if !frame_ptr.is_null() && !uctx.is_null() && !info.is_null() {
         // Access `TrapFrame` strictly via raw pointers (never forming `&mut TrapFrame`)
         // so unrelated recoverable host faults cannot alias live Rust references.
+        // SAFETY: `frame_ptr` is the live thread-local `TrapFrame` installed by `TrapFrameGuard`.
         let active = unsafe { (*frame_ptr).active };
         if active != 0 {
+            // SAFETY: Kernel passes a valid `ucontext_t` pointer to `SA_SIGINFO` signal handlers.
             let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
             let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
+            // SAFETY: Kernel passes a valid `siginfo_t` pointer (`!info.is_null()` checked above).
             let fault_addr = unsafe { (*info).si_addr() as u64 };
 
             // Only recover faults whose faulting instruction lies strictly inside
             // registered JIT/AOT code so Rust/libc frames (and mutex guards/allocators)
             // are never skipped by nonlocal recovery.
+            // SAFETY: `frame_ptr` is active and its `code_ranges` pointer is valid for the JIT call.
             if let Some(range) = unsafe { find_code_range(frame_ptr, rip) } {
+                // SAFETY: `frame_ptr` is the active `TrapFrame`.
                 let stack_guard_start = unsafe { (*frame_ptr).stack_guard_start };
+                // SAFETY: `frame_ptr` is the active `TrapFrame`.
                 let stack_guard_end = unsafe { (*frame_ptr).stack_guard_end };
                 let in_stack_guard = stack_guard_start != 0
                     && fault_addr >= stack_guard_start
                     && fault_addr < stack_guard_end;
 
+                // SAFETY: `frame_ptr` is the active `TrapFrame`.
                 let mem_slabs = unsafe { (*frame_ptr).mem_slabs };
+                // SAFETY: `frame_ptr` is the active `TrapFrame`.
                 let mem_slab_count = unsafe { (*frame_ptr).mem_slab_count };
                 let trap_code = if in_stack_guard {
                     Some(TrapCode::CallStackExhausted as u64)
                 } else if !mem_slabs.is_null() {
                     let mut in_mem_slab = false;
                     for i in 0..mem_slab_count {
+                        // SAFETY: `frame_ptr` is the active `TrapFrame` on this thread, whose
+                        // `mem_slabs` array stays live for `mem_slab_count` entries for the call.
                         let s = unsafe { *mem_slabs.add(i) };
                         if s.start != 0 && fault_addr >= s.start && fault_addr < s.end {
                             in_mem_slab = true;
@@ -804,6 +831,7 @@ unsafe extern "C" fn segv_handler(
                 };
 
                 if let Some(code) = trap_code {
+                    // SAFETY: Faulting PC and address match a registered JIT trap inside the active `TrapFrame`.
                     unsafe {
                         redirect_to_trap_frame(frame_ptr, uc, code, range.fuel_in_r13 != 0);
                     }
@@ -817,6 +845,7 @@ unsafe extern "C" fn segv_handler(
     // (preserving embedder handlers and Rust's stack-overflow reporting), or
     // restore default disposition, unblock the signal, and re-raise so host
     // faults terminate immediately and never go masked.
+    // SAFETY: Unhandled `SIGSEGV` chains to the saved prior handler or restores default disposition.
     unsafe {
         chain_prev_signal(sig, info, uctx, &PREV_SIGACTION_READY, &PREV_SIGACTION);
     }
@@ -833,6 +862,7 @@ struct Trampolines {
 
 // SAFETY: Function pointers live inside the immutable `CodeArena`.
 unsafe impl Send for Trampolines {}
+// SAFETY: `Trampolines` holds immutable W^X executable trampoline code and function pointers.
 unsafe impl Sync for Trampolines {}
 
 /// Trampoline calling convention:
@@ -1016,7 +1046,9 @@ fn build_trampolines() -> Trampolines {
     // SAFETY: Emitted trampolines strictly follow SysV x86-64 ABI.
     let enter: EnterJitFn = unsafe { arena.fn_ptr(enter_off) };
     let enter_ret_addr = arena.ptr_at(enter_ret_off) as usize as u64;
+    // SAFETY: `raise_off` points to the emitted `RaiseTrapFn` machine code inside `arena`.
     let raise: RaiseTrapFn = unsafe { arena.fn_ptr(raise_off) };
+    // SAFETY: `resume_catch_off` points to the emitted `ResumeCatchFn` machine code inside `arena`.
     let resume_catch: ResumeCatchFn = unsafe { arena.fn_ptr(resume_catch_off) };
     Trampolines {
         _arena: arena,
@@ -1056,6 +1088,8 @@ pub(crate) unsafe fn resume_catch(
     mem0: u64,
     fuel: u64,
 ) -> ! {
+    // SAFETY: Caller guarantees `handler_rip`, `frame_rbp`, `frame_rsp`, `vmctx`, and `mem0`
+    // describe a valid live JIT catch frame on the current stack.
     unsafe { (trampolines().resume_catch)(handler_rip, frame_rbp, frame_rsp, vmctx, mem0, fuel) }
 }
 
@@ -1106,7 +1140,9 @@ mod tests {
         let handle = std::thread::spawn(|| {
             ensure_thread_alt_stack().expect("install thread alt stack");
             assert!(ALT_STACK_READY.with(Cell::get));
+            // SAFETY: `libc::stack_t` is a plain C struct valid when zero-initialized.
             let mut active: libc::stack_t = unsafe { std::mem::zeroed() };
+            // SAFETY: Querying current thread's `sigaltstack` into valid writable `active`.
             assert_eq!(unsafe { libc::sigaltstack(ptr::null(), &mut active) }, 0);
             assert_eq!(active.ss_flags & libc::SS_DISABLE, 0);
             assert!(active.ss_size >= 64 * 1024);
@@ -1169,8 +1205,6 @@ mod tests {
             funcs_len: 0,
             gc_safepoint_rbp: 0,
             gc_safepoint_pc: 0,
-            bg_ready_flag: ptr::null(),
-            bg_drain_hook: None,
         };
         let mut vmctx = VmCtx {
             store_rt: &raw mut store_rt,
@@ -1187,6 +1221,7 @@ mod tests {
 
         let code_ret = {
             let _guard = TrapFrameGuard::activate(&raw mut frame);
+            // SAFETY: Test invokes a valid 2-byte `ud2` JIT stub under an active `TrapFrameGuard`.
             unsafe {
                 enter_jit_fn()(
                     &raw mut frame,

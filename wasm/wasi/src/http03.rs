@@ -2,25 +2,15 @@
 //! layered over `async_abi` (`stream<u8>`, `future<T>`) and `http.rs`'s
 //! HTTP/1.1 + inline brokered TLS engine.
 
-use crate::canon::{CanonVal, ResolvedType, read_cabi_string};
+use crate::canon::{CanonVal, ResolvedType};
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::CoreVal;
+use crate::host_abi::{HostCallCtx, Http03Op};
 use crate::http::{
-    decode_method_args, decode_scheme_args, dispatch_wasi_http, execute_http_request,
-    write_method_step, write_opt_scheme_step,
+    decode_method_args, decode_scheme_args, write_method_step, write_opt_scheme_step,
 };
 use crate::plan::{HostResourceKind, StringEncoding};
 use crate::resources::{HostResource, HttpMethod, PendingHttpRequest};
-use crate::wasi_core::write_retptr;
-
-#[inline]
-fn arg_u32(args: &[CoreVal], idx: usize) -> u32 {
-    args.get(idx).map_or(0u32, |v| v.as_i32() as u32)
-}
-
-fn finish_async_or_sync(_is_async: bool, step: DispatchStep) -> DispatchStep {
-    step
-}
 
 fn http_error_code_ty() -> ResolvedType {
     // Matches WASI HTTP `error-code` variant layout (32 bytes, align 8).
@@ -51,57 +41,22 @@ fn http_trailers_result_ty() -> ResolvedType {
     }
 }
 
-fn write_http_err_variant(mem_id: Option<u32>, retptr: u32, code: u8) -> Result<(), String> {
-    // WASI HTTP `result<own<response>, error-code>`: 40 bytes, align 8.
-    let mut out = [0u8; 40];
-    out[0] = 1; // Result::Err
-    out[8] = code;
-    write_retptr(mem_id, retptr, &out)
-}
-
-/// Dispatches WASI 0.3 `wasi:http/types@0.3` and `wasi:http/client@0.3` calls.
-#[allow(clippy::too_many_arguments)]
+/// Dispatches pre-resolved WASI 0.3 `wasi:http/types@0.3` and `wasi:http/client@0.3` ops.
 pub fn dispatch_wasi_http_03(
     rt: &mut ComponentRuntime,
-    clean_iface: &str,
-    name: &str,
-    mem_id: Option<u32>,
-    realloc: Option<u32>,
-    encoding: StringEncoding,
-    is_async: bool,
-    args: &[CoreVal],
+    op: Http03Op,
+    mut ctx: HostCallCtx<'_>,
 ) -> Result<DispatchStep, String> {
-    match clean_iface {
-        "wasi:http/client" => dispatch_http_client_03(rt, name, mem_id, is_async, args),
-        "wasi:http/types" => dispatch_http_types_03(rt, name, mem_id, realloc, encoding, args),
-        other => Err(format!(
-            "unsupported WASI 0.3 HTTP interface `{other}::{name}`"
-        )),
-    }
-}
-
-fn dispatch_http_types_03(
-    rt: &mut ComponentRuntime,
-    name: &str,
-    mem_id: Option<u32>,
-    realloc: Option<u32>,
-    encoding: StringEncoding,
-    args: &[CoreVal],
-) -> Result<DispatchStep, String> {
-    match name {
-        // Reuse all `fields` and `request-options` operations directly from WASI 0.2.
-        n if n.contains("fields") || n.contains("request-options") => {
-            dispatch_wasi_http(rt, "wasi:http/types", n, mem_id, realloc, encoding, args)
-        }
-        // `[static]request.new(headers, contents: option<stream<u8>>, trailers: future<...>, options: option<request-options>) -> (request, future<result<_, error-code>>)`
-        "[static]request.new" => {
-            let headers_h = arg_u32(args, 0);
-            let has_contents = arg_u32(args, 1) != 0;
-            let contents_h = arg_u32(args, 2);
-            let trailers_fut = arg_u32(args, 3);
-            let has_opts = arg_u32(args, 4) != 0;
-            let opts_h = arg_u32(args, 5);
-            let retptr = arg_u32(args, 6);
+    match op {
+        Http03Op::ClientSend => dispatch_http_client_send(rt, ctx),
+        Http03Op::RequestNew => {
+            let headers_h = ctx.args.next_u32()?;
+            let has_contents = ctx.args.next_bool()?;
+            let contents_h = ctx.args.next_u32()?;
+            let trailers_fut = ctx.args.next_u32()?;
+            let has_opts = ctx.args.next_bool()?;
+            let opts_h = ctx.args.next_u32()?;
+            let retptr = ctx.args.next_u32()?;
 
             let entries = match rt.resources.drop_resource_matching(headers_h, |r| {
                 matches!(r, HostResource::HttpFields { .. })
@@ -142,25 +97,22 @@ fn dispatch_http_types_03(
                 Some(http_unit_result_ty()),
                 Some(Some(CanonVal::Result(Ok(None)))),
             )?;
-            let mut out = [0u8; 8];
-            out[0..4].copy_from_slice(&req_h.to_le_bytes());
-            out[4..8].copy_from_slice(&done_fut.to_le_bytes());
-            write_retptr(mem_id, retptr, &out)?;
-            Ok(DispatchStep::Done(Vec::new()))
+            ctx.writer(retptr).u32_pair(req_h, done_fut)
         }
-        "[method]request.get-method" => {
-            let m = mem_id.ok_or_else(|| "missing memory for request.get-method".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+        Http03Op::RequestGetMethod => {
+            let m = ctx.require_mem("request.get-method")?;
+            let h = ctx.args.next_u32()?;
+            let retptr = ctx.args.next_u32()?;
             let method = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest { method, .. }) => method.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
             };
-            write_method_step(m, realloc, retptr, encoding, &method)
+            write_method_step(m, ctx.realloc, retptr, ctx.encoding, &method)
         }
-        "[method]request.set-method" => {
-            let h = arg_u32(args, 0);
-            let Ok(method) = decode_method_args(mem_id, encoding, args, 1) else {
+        Http03Op::RequestSetMethod => {
+            let h = ctx.args.next_u32()?;
+            let Ok(method) = decode_method_args(ctx.mem_id, ctx.encoding, ctx.args.as_slice(), 1)
+            else {
                 return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
             };
             match rt.resources.get_mut(h) {
@@ -171,38 +123,34 @@ fn dispatch_http_types_03(
                 _ => Err(format!("invalid http request handle {h}")),
             }
         }
-        "[method]request.get-path-with-query" => {
-            let m = mem_id
-                .ok_or_else(|| "missing memory for request.get-path-with-query".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+        Http03Op::RequestGetPathWithQuery => {
+            let h = ctx.args.next_u32()?;
+            let retptr = ctx.args.next_u32()?;
             let text = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest {
                     path_with_query, ..
                 }) => path_with_query.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
             };
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
-                realloc,
+            ctx.lower_canon(
                 retptr,
-                encoding,
-                text,
-            })
+                crate::canon::ty_option(crate::canon::ty_string()),
+                CanonVal::Option(text.map(|s| Box::new(CanonVal::String(s)))),
+                "request.get-path-with-query",
+            )
         }
-        "[method]request.set-path-with-query" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) == 0 {
+        Http03Op::RequestSetPathWithQuery => {
+            let h = ctx.args.next_u32()?;
+            let val = if !ctx.args.next_bool()? {
                 None
             } else {
-                let m =
-                    mem_id.ok_or_else(|| "missing memory for set-path-with-query".to_owned())?;
-                Some(read_cabi_string(
-                    m,
-                    encoding,
-                    arg_u32(args, 2),
-                    arg_u32(args, 3),
-                )?)
+                let ptr = ctx.args.next_u32()?;
+                let len = ctx.args.next_u32()?;
+                let s = ctx.read_string(ptr, len, "set-path-with-query")?;
+                if !crate::ops::http::is_valid_http_uri_part(&s) {
+                    return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
+                }
+                Some(s)
             };
             match rt.resources.get_mut(h) {
                 Some(HostResource::HttpRequest {
@@ -214,22 +162,23 @@ fn dispatch_http_types_03(
                 _ => Err(format!("invalid http request handle {h}")),
             }
         }
-        "[method]request.get-scheme" => {
-            let m = mem_id.ok_or_else(|| "missing memory for request.get-scheme".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+        Http03Op::RequestGetScheme => {
+            let m = ctx.require_mem("request.get-scheme")?;
+            let h = ctx.args.next_u32()?;
+            let retptr = ctx.args.next_u32()?;
             let scheme = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest { scheme, .. }) => scheme.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
             };
-            write_opt_scheme_step(m, realloc, retptr, encoding, scheme.as_ref())
+            write_opt_scheme_step(m, ctx.realloc, retptr, ctx.encoding, scheme.as_ref())
         }
-        "[method]request.set-scheme" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) == 0 {
+        Http03Op::RequestSetScheme => {
+            let h = ctx.args.next_u32()?;
+            let val = if !ctx.args.next_bool()? {
                 None
             } else {
-                let Ok(s) = decode_scheme_args(mem_id, encoding, args, 2) else {
+                let Ok(s) = decode_scheme_args(ctx.mem_id, ctx.encoding, ctx.args.as_slice(), 2)
+                else {
                     return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
                 };
                 Some(s)
@@ -242,34 +191,32 @@ fn dispatch_http_types_03(
                 _ => Err(format!("invalid http request handle {h}")),
             }
         }
-        "[method]request.get-authority" => {
-            let m = mem_id.ok_or_else(|| "missing memory for request.get-authority".to_owned())?;
-            let h = arg_u32(args, 0);
-            let retptr = arg_u32(args, 1);
+        Http03Op::RequestGetAuthority => {
+            let h = ctx.args.next_u32()?;
+            let retptr = ctx.args.next_u32()?;
             let text = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest { authority, .. }) => authority.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
             };
-            Ok(DispatchStep::WriteOptionStringRetptr {
-                mem_id: m,
-                realloc,
+            ctx.lower_canon(
                 retptr,
-                encoding,
-                text,
-            })
+                crate::canon::ty_option(crate::canon::ty_string()),
+                CanonVal::Option(text.map(|s| Box::new(CanonVal::String(s)))),
+                "request.get-authority",
+            )
         }
-        "[method]request.set-authority" => {
-            let h = arg_u32(args, 0);
-            let val = if arg_u32(args, 1) == 0 {
+        Http03Op::RequestSetAuthority => {
+            let h = ctx.args.next_u32()?;
+            let val = if !ctx.args.next_bool()? {
                 None
             } else {
-                let m = mem_id.ok_or_else(|| "missing memory for set-authority".to_owned())?;
-                Some(read_cabi_string(
-                    m,
-                    encoding,
-                    arg_u32(args, 2),
-                    arg_u32(args, 3),
-                )?)
+                let ptr = ctx.args.next_u32()?;
+                let len = ctx.args.next_u32()?;
+                let s = ctx.read_string(ptr, len, "set-authority")?;
+                if !crate::ops::http::is_valid_http_uri_part(&s) {
+                    return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
+                }
+                Some(s)
             };
             match rt.resources.get_mut(h) {
                 Some(HostResource::HttpRequest { authority, .. }) => {
@@ -279,8 +226,8 @@ fn dispatch_http_types_03(
                 _ => Err(format!("invalid http request handle {h}")),
             }
         }
-        "[method]request.get-headers" => {
-            let h = arg_u32(args, 0);
+        Http03Op::RequestGetHeaders => {
+            let h = ctx.args.next_u32()?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpRequest { headers, .. }) => headers.clone(),
                 _ => return Err(format!("invalid http request handle {h}")),
@@ -291,10 +238,10 @@ fn dispatch_http_types_03(
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
-        "[static]request.consume-body" => {
-            let req_h = arg_u32(args, 0);
-            let res_fut = arg_u32(args, 1);
-            let retptr = arg_u32(args, 2);
+        Http03Op::RequestConsumeBody => {
+            let req_h = ctx.args.next_u32()?;
+            let res_fut = ctx.args.next_u32()?;
+            let retptr = ctx.args.next_u32()?;
             if res_fut != 0 {
                 let _ = rt.async_state.future_drop_readable(res_fut);
             }
@@ -334,14 +281,10 @@ fn dispatch_http_types_03(
                     Some(Some(CanonVal::Result(Ok(Some(Box::new(opt_val)))))),
                 )?
             };
-            let mut out = [0u8; 8];
-            out[0..4].copy_from_slice(&stream_h.to_le_bytes());
-            out[4..8].copy_from_slice(&fut_h.to_le_bytes());
-            write_retptr(mem_id, retptr, &out)?;
-            Ok(DispatchStep::Done(Vec::new()))
+            ctx.writer(retptr).u32_pair(stream_h, fut_h)
         }
-        "[resource-drop]request" => {
-            let h = arg_u32(args, 0);
+        Http03Op::DropRequest => {
+            let h = ctx.args.next_u32()?;
             if let Some(HostResource::HttpRequest {
                 body_stream,
                 trailers_future,
@@ -359,13 +302,12 @@ fn dispatch_http_types_03(
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
-        // `[static]response.new(headers, contents: option<stream<u8>>, trailers: future<...>) -> (response, future<result<_, error-code>>)`
-        "[static]response.new" => {
-            let headers_h = arg_u32(args, 0);
-            let has_contents = arg_u32(args, 1) != 0;
-            let contents_h = arg_u32(args, 2);
-            let trailers_fut = arg_u32(args, 3);
-            let retptr = arg_u32(args, 4);
+        Http03Op::ResponseNew => {
+            let headers_h = ctx.args.next_u32()?;
+            let has_contents = ctx.args.next_bool()?;
+            let contents_h = ctx.args.next_u32()?;
+            let trailers_fut = ctx.args.next_u32()?;
+            let retptr = ctx.args.next_u32()?;
 
             let entries = match rt.resources.drop_resource_matching(headers_h, |r| {
                 matches!(r, HostResource::HttpFields { .. })
@@ -385,14 +327,10 @@ fn dispatch_http_types_03(
                 Some(http_unit_result_ty()),
                 Some(Some(CanonVal::Result(Ok(None)))),
             )?;
-            let mut out = [0u8; 8];
-            out[0..4].copy_from_slice(&resp_h.to_le_bytes());
-            out[4..8].copy_from_slice(&done_fut.to_le_bytes());
-            write_retptr(mem_id, retptr, &out)?;
-            Ok(DispatchStep::Done(Vec::new()))
+            ctx.writer(retptr).u32_pair(resp_h, done_fut)
         }
-        "[method]response.get-status-code" => {
-            let h = arg_u32(args, 0);
+        Http03Op::ResponseGetStatusCode => {
+            let h = ctx.args.next_u32()?;
             match rt.resources.get(h) {
                 Some(HostResource::HttpResponse { status_code, .. }) => Ok(DispatchStep::Done(
                     vec![CoreVal::I32(i32::from(*status_code))],
@@ -400,9 +338,9 @@ fn dispatch_http_types_03(
                 _ => Err(format!("invalid http response handle {h}")),
             }
         }
-        "[method]response.set-status-code" => {
-            let h = arg_u32(args, 0);
-            let code = arg_u32(args, 1) as u16;
+        Http03Op::ResponseSetStatusCode => {
+            let h = ctx.args.next_u32()?;
+            let code = ctx.args.next_u16()?;
             if !(100..=599).contains(&code) {
                 return Ok(DispatchStep::Done(vec![CoreVal::I32(1)]));
             }
@@ -414,8 +352,8 @@ fn dispatch_http_types_03(
                 _ => Err(format!("invalid http response handle {h}")),
             }
         }
-        "[method]response.get-headers" => {
-            let h = arg_u32(args, 0);
+        Http03Op::ResponseGetHeaders => {
+            let h = ctx.args.next_u32()?;
             let entries = match rt.resources.get(h) {
                 Some(HostResource::HttpResponse { headers, .. }) => headers.clone(),
                 _ => return Err(format!("invalid http response handle {h}")),
@@ -426,10 +364,10 @@ fn dispatch_http_types_03(
             })?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(fh as i32)]))
         }
-        "[static]response.consume-body" => {
-            let resp_h = arg_u32(args, 0);
-            let res_fut = arg_u32(args, 1);
-            let retptr = arg_u32(args, 2);
+        Http03Op::ResponseConsumeBody => {
+            let resp_h = ctx.args.next_u32()?;
+            let res_fut = ctx.args.next_u32()?;
+            let retptr = ctx.args.next_u32()?;
             if res_fut != 0 {
                 let _ = rt.async_state.future_drop_readable(res_fut);
             }
@@ -469,14 +407,10 @@ fn dispatch_http_types_03(
                     Some(Some(CanonVal::Result(Ok(Some(Box::new(opt_val)))))),
                 )?
             };
-            let mut out = [0u8; 8];
-            out[0..4].copy_from_slice(&stream_h.to_le_bytes());
-            out[4..8].copy_from_slice(&fut_h.to_le_bytes());
-            write_retptr(mem_id, retptr, &out)?;
-            Ok(DispatchStep::Done(Vec::new()))
+            ctx.writer(retptr).u32_pair(stream_h, fut_h)
         }
-        "[resource-drop]response" => {
-            let h = arg_u32(args, 0);
+        Http03Op::DropResponse => {
+            let h = ctx.args.next_u32()?;
             if let Some(HostResource::HttpResponse {
                 body_stream,
                 trailers_future,
@@ -494,22 +428,15 @@ fn dispatch_http_types_03(
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
-        _ => Err(format!("unsupported wasi:http/types@0.3::{name}")),
     }
 }
 
-fn dispatch_http_client_03(
+fn dispatch_http_client_send(
     rt: &mut ComponentRuntime,
-    name: &str,
-    mem_id: Option<u32>,
-    is_async: bool,
-    args: &[CoreVal],
+    mut ctx: HostCallCtx<'_>,
 ) -> Result<DispatchStep, String> {
-    if name != "send" {
-        return Err(format!("unsupported wasi:http/client@0.3::{name}"));
-    }
-    let req_h = arg_u32(args, 0);
-    let retptr = arg_u32(args, 1);
+    let req_h = ctx.args.next_u32()?;
+    let retptr = ctx.args.next_u32()?;
     let Some(HostResource::HttpRequest {
         method,
         scheme,
@@ -546,73 +473,62 @@ fn dispatch_http_client_03(
         between_bytes_timeout: between_bytes_timeout_ns,
     };
 
+    let sink = crate::async_abi::CallerResultSink {
+        mem_id: ctx.mem_id,
+        realloc_slot: None,
+        encoding: StringEncoding::Utf8,
+        retptr,
+        result_ty: None,
+    };
+
     let (pending, trailers, body) = if let Some(sh) = body_stream {
-        let sink = crate::async_abi::CallerResultSink {
-            mem_id,
-            realloc_slot: None,
-            encoding: StringEncoding::Utf8,
-            retptr,
-            result_ty: None,
-        };
         match rt.async_state.attach_http_send_consumer(
             sh,
             rt.svc_handle,
             pending,
             trailers,
-            sink,
+            sink.clone(),
         )? {
-            Ok(sub_h) => {
-                if is_async {
-                    return Ok(DispatchStep::AsyncSubtaskStatus(
-                        crate::async_abi::pack_subtask_start(
-                            crate::async_abi::SUBTASK_STARTED,
-                            sub_h,
-                        ),
-                    ));
-                } else if rt.async_state.is_in_stackful_sub_fiber() {
-                    return Ok(DispatchStep::FiberYieldWait {
-                        tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
-                        handle: sub_h,
-                        mem_id: None,
-                        retptr: 0,
-                    });
-                } else {
-                    return Ok(DispatchStep::DriveSyncWait {
-                        tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
-                        handle: sub_h,
-                        caller_lower: None,
-                        result_ty: None,
-                        caller_retptr: None,
-                    });
-                }
-            }
+            Ok(sub_h) => return Ok(finish_http_send_subtask(rt, ctx.is_async, sub_h)),
             Err(ready) => ready,
         }
     } else {
         (pending, trailers, body_bytes.unwrap_or_default())
     };
 
-    match execute_http_request(rt.svc_handle, &pending, &body, trailers.as_deref()) {
-        Ok((status_code, resp_headers, resp_body, resp_trailers)) => {
-            let resp_h = rt.resources.insert(HostResource::HttpResponse {
-                status_code,
-                headers: resp_headers,
-                body_bytes: Some(resp_body),
-                body_stream: None,
-                trailers: resp_trailers,
-                trailers_future: None,
-            })?;
-            let mut out = [0u8; 40];
-            out[0] = 0; // Ok
-            out[8..12].copy_from_slice(&resp_h.to_le_bytes());
-            write_retptr(mem_id, retptr, &out)?;
+    match rt.async_state.spawn_http_client_subtask(
+        rt.svc_handle,
+        pending,
+        body,
+        trailers,
+        sink,
+        &mut rt.resources,
+    )? {
+        Some(sub_h) => Ok(finish_http_send_subtask(rt, ctx.is_async, sub_h)),
+        None => Ok(DispatchStep::Done(Vec::new())),
+    }
+}
+
+fn finish_http_send_subtask(rt: &ComponentRuntime, is_async: bool, sub_h: u32) -> DispatchStep {
+    if is_async {
+        DispatchStep::AsyncSubtaskStatus(crate::async_abi::pack_subtask_start(
+            crate::async_abi::SUBTASK_STARTED,
+            sub_h,
+        ))
+    } else if rt.async_state.is_in_stackful_sub_fiber() {
+        DispatchStep::FiberYieldWait {
+            tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
+            handle: sub_h,
+            mem_id: None,
+            retptr: 0,
         }
-        Err(code) => {
-            write_http_err_variant(mem_id, retptr, code)?;
+    } else {
+        DispatchStep::DriveSyncWait {
+            tag: crate::async_abi::YIELD_TAG_SYNC_SUBTASK_WAIT,
+            handle: sub_h,
+            caller_lower: None,
+            result_ty: None,
+            caller_retptr: None,
         }
     }
-    Ok(finish_async_or_sync(
-        is_async,
-        DispatchStep::Done(Vec::new()),
-    ))
 }

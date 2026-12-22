@@ -1,4 +1,14 @@
-use super::*;
+use super::abi::{FRAME_OFF_MEM0, FRAME_OFF_VMCTX, FuncKind, LoopFuelReturn};
+use super::store::format_panic_payload;
+use super::{
+    ExnRef, FUEL_BYTES_PER_UNIT, FUEL_ELEMS_PER_UNIT, HostCaller, NULL_REF, RawVal, ResolvedFunc,
+    Store, StoreRuntime, Val, VmCtx,
+};
+use crate::gc::storage_may_hold_gc_ref;
+use crate::trap::{TrapCode, enter_jit_ret_addr, raise_trap, resume_catch};
+use crate::types::{CanonStorageType, CanonicalTypeId};
+use std::ptr;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Extern "C" runtime helpers invoked directly by JIT-compiled code.
@@ -26,11 +36,13 @@ pub(super) unsafe fn run_or_trap<T>(
 ) -> T {
     match body() {
         Ok(val) => val,
+        // SAFETY: `ctx` is an active JIT call under `TrapFrameGuard`; `trap_now` unwinds to `enter_jit`.
         Err(code) => unsafe { trap_now(ctx, code) },
     }
 }
 
 pub(crate) unsafe extern "C" fn rt_trap(ctx: *mut VmCtx, code: u64) -> ! {
+    // SAFETY: `ctx` is an active JIT call under `TrapFrameGuard`; `trap_now` unwinds to `enter_jit`.
     unsafe { trap_now(ctx, TrapCode::from_u64(code)) }
 }
 
@@ -43,6 +55,9 @@ pub(super) unsafe fn refill_fuel_slice_rt(
     rt: *mut StoreRuntime,
     hook_ctx: *mut VmCtx,
 ) -> Result<u64, TrapCode> {
+    // SAFETY: Caller guarantees `rt` points to the live `StoreRuntime` on this
+    // worker thread and `hook_ctx` (when non-null) is its active `*mut VmCtx`
+    // with no overlapping `&mut StoreRuntime` references across `hook`.
     unsafe {
         (*rt).fuel_remaining = 0;
         if (*rt).is_cancelled() {
@@ -80,6 +95,7 @@ pub(super) unsafe fn refill_fuel_slice_rt(
 }
 
 pub(super) unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
+    // SAFETY: `ctx` / `rt` are valid active JIT runtime pointers on the owning worker thread.
     unsafe { refill_fuel_slice_rt((*ctx).store_rt, ctx) }
 }
 
@@ -90,6 +106,8 @@ pub(super) unsafe fn consume_fuel_units_rt(
     hook_ctx: *mut VmCtx,
     mut units: u64,
 ) -> Result<(), TrapCode> {
+    // SAFETY: Caller guarantees `rt` points to the live `StoreRuntime` on this
+    // worker thread and `hook_ctx` (when non-null) is its active `*mut VmCtx`.
     unsafe {
         while units > 0 {
             if (*rt).fuel_remaining == 0 {
@@ -106,6 +124,7 @@ pub(super) unsafe fn consume_fuel_units_rt(
 
 /// Consumes `units` of fuel across one or more preemption slices.
 pub(super) unsafe fn consume_fuel_units(ctx: *mut VmCtx, units: u64) -> Result<(), TrapCode> {
+    // SAFETY: `ctx` / `rt` are valid active JIT runtime pointers on the owning worker thread.
     unsafe { consume_fuel_units_rt((*ctx).store_rt, ctx, units) }
 }
 
@@ -115,17 +134,15 @@ pub(super) unsafe fn consume_fuel_units(ctx: *mut VmCtx, units: u64) -> Result<(
 /// charges 1 unit for the check that triggered this refill, and returns the
 /// remaining slice count in `rax`.
 pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let grant = refill_fuel_slice(ctx)?;
             let after = grant - 1;
             let rt = (*ctx).store_rt;
             (*rt).fuel_remaining = after;
-            if !(*rt).bg_ready_flag.is_null()
-                && (*(*rt).bg_ready_flag).load(Ordering::Acquire)
-                && let Some(drain) = (*rt).bg_drain_hook
-            {
-                drain(ctx);
+            if !(*rt).store.is_null() {
+                (*(*rt).store).drain_tier_mailbox();
             }
             Ok(after)
         })
@@ -146,18 +163,13 @@ pub(crate) unsafe extern "C" fn rt_loop_fuel_check(
     live_r14: u64,
     live_r15: u64,
 ) -> LoopFuelReturn {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     let (after, osr_call) = unsafe {
         run_or_trap(ctx, || {
             let grant = refill_fuel_slice(ctx)?;
             let after = grant - 1;
             let rt = (*ctx).store_rt;
             (*rt).fuel_remaining = after;
-            if !(*rt).bg_ready_flag.is_null()
-                && (*(*rt).bg_ready_flag).load(Ordering::Acquire)
-                && let Some(drain) = (*rt).bg_drain_hook
-            {
-                drain(ctx);
-            }
             let inst_idx = (*ctx).instance_id as usize;
             let store = &mut *(*rt).store;
             let call = store
@@ -196,6 +208,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(
         Return(u64),
         Throw(ExnRef),
     }
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     let outcome = unsafe {
         run_or_trap(ctx, || -> Result<HostCallOutcome, TrapCode> {
             // Read raw metadata from `ctx` BEFORE forming `&mut Store` so no
@@ -386,6 +399,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(
     };
     match outcome {
         HostCallOutcome::Return(v) => v,
+        // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
         HostCallOutcome::Throw(exn) => unsafe {
             unwind_exception(ctx, exn, caller_rbp, caller_pc, is_ret_addr != 0, false)
         },
@@ -400,6 +414,7 @@ pub(crate) unsafe extern "C" fn rt_throw(
     caller_rbp: u64,
     throw_pc: u64,
 ) -> ! {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     let exn = unsafe {
         run_or_trap(ctx, || -> Result<ExnRef, TrapCode> {
             let inst_id = (*ctx).instance_id as usize;
@@ -435,6 +450,7 @@ pub(crate) unsafe extern "C" fn rt_throw(
             }
         })
     };
+    // SAFETY: `ctx`, `caller_rbp`, and PC belong to the active JIT frame chain under `TrapFrameGuard`.
     unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false, true) }
 }
 
@@ -445,6 +461,7 @@ pub(crate) unsafe extern "C" fn rt_throw_ref(
     caller_rbp: u64,
     throw_pc: u64,
 ) -> ! {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     let exn = unsafe {
         run_or_trap(ctx, || -> Result<ExnRef, TrapCode> {
             if raw_exn == NULL_REF {
@@ -464,6 +481,7 @@ pub(crate) unsafe extern "C" fn rt_throw_ref(
             })
         })
     };
+    // SAFETY: `ctx`, `caller_rbp`, and PC belong to the active JIT frame chain under `TrapFrameGuard`.
     unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false, false) }
 }
 
@@ -487,10 +505,13 @@ pub(super) unsafe fn unwind_exception(
     reclaim_if_unref: bool,
 ) -> ! {
     let enter_ret = enter_jit_ret_addr();
+    // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
     let store_ptr: *mut Store = unsafe { (*(*ctx).store_rt).store };
     let (exn_tag_addr, payload_len) = {
+        // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
         let store = unsafe { &*store_ptr };
         let Some(e) = store.exns.get(exn.id) else {
+            // SAFETY: `ctx` is an active JIT call under `TrapFrameGuard`; `trap_now` unwinds to `enter_jit`.
             unsafe { trap_now(ctx, TrapCode::NullExnReference) };
         };
         (e.tag_addr, e.fields.len())
@@ -508,6 +529,7 @@ pub(super) unsafe fn unwind_exception(
         // BOTH live and retired arenas (so active T1 frames whose instance was
         // upgraded in-place to Tier-2 still locate their T1 `try_table` handlers).
         let pc_info = {
+            // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
             let store = unsafe { &*store_ptr };
             store
                 .find_code_module(cur_pc)
@@ -518,13 +540,18 @@ pub(super) unsafe fn unwind_exception(
         // modules, OSR entries/bridges, and any unknown non-T1 PCs unwind cleanly
         // via `[rbp]` without dereferencing `[rbp - 8]`.
         if !matches!(pc_info, Some((_, true))) {
+            // SAFETY: `ctx` / `rt` are valid active JIT runtime pointers on the owning worker thread.
             if let Err(code) = unsafe { consume_fuel_units(ctx, 1) } {
                 if reclaim_if_unref {
+                    // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
                     unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };
                 }
+                // SAFETY: `ctx` is an active JIT call under `TrapFrameGuard`; `trap_now` unwinds to `enter_jit`.
                 unsafe { trap_now(ctx, code) }
             }
+            // SAFETY: `cur_rbp` is a live SysV x86-64 JIT frame pointer in the active chain above `enter_jit`.
             let prev_rbp = unsafe { *(cur_rbp as *const u64) };
+            // SAFETY: `cur_rbp` is a live SysV x86-64 JIT frame pointer in the active chain above `enter_jit`.
             let prev_ret = unsafe { *(cur_rbp.wrapping_add(8) as *const u64) };
             cur_rbp = prev_rbp;
             cur_pc = prev_ret;
@@ -534,12 +561,16 @@ pub(super) unsafe fn unwind_exception(
 
         // Every T1 compiled WASM frame saves `VMCTX` at `[rbp - FRAME_OFF_VMCTX]`
         // and `MEM0` at `[rbp - FRAME_OFF_MEM0]`.
+        // SAFETY: `cur_rbp` is a live SysV x86-64 JIT frame pointer in the active chain above `enter_jit`.
         let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(FRAME_OFF_VMCTX) as *const *mut VmCtx) };
+        // SAFETY: `cur_rbp` is a live SysV x86-64 JIT frame pointer in the active chain above `enter_jit`.
         let frame_mem0 = unsafe { *(cur_rbp.wrapping_sub(FRAME_OFF_MEM0) as *const *mut u8) };
         // Dereference `frame_vmctx` BEFORE borrowing `store` to avoid aliasing `Box<VmCtx>`.
+        // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
         let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
 
         let (matched_catch, work_units, code_base) = {
+            // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
             let store = unsafe { &*store_ptr };
             let inst = &store.instances[inst_id];
             if let Some((code_base, compiled)) = store.find_code_module(cur_pc) {
@@ -552,10 +583,13 @@ pub(super) unsafe fn unwind_exception(
         };
 
         // Meter every unwound frame and catch entry visited; yields cleanly on slice exhaustion.
+        // SAFETY: `ctx` / `rt` are valid active JIT runtime pointers on the owning worker thread.
         if let Err(code) = unsafe { consume_fuel_units(ctx, work_units) } {
             if reclaim_if_unref {
+                // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
                 unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };
             }
+            // SAFETY: `ctx` is an active JIT call under `TrapFrameGuard`; `trap_now` unwinds to `enter_jit`.
             unsafe { trap_now(ctx, code) }
         }
 
@@ -563,18 +597,22 @@ pub(super) unsafe fn unwind_exception(
             let stride = i64::from(clause.slot_stride);
             let mut slot_off = clause.dst_base_off as i64;
             if clause.kind.pushes_payload() {
+                // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
                 let store = unsafe { &*store_ptr };
                 let Some(exn_entry) = store.exns.get(exn.id) else {
+                    // SAFETY: `ctx` is an active JIT call under `TrapFrameGuard`; `trap_now` unwinds to `enter_jit`.
                     unsafe { trap_now(ctx, TrapCode::NullExnReference) };
                 };
                 for &slot in exn_entry.fields.iter().take(payload_len) {
                     let dst = (cur_rbp as i64 + slot_off) as *mut u64;
                     if stride == 16 {
+                        // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
                         unsafe {
                             *dst = slot.lo;
                             *dst.add(1) = slot.hi;
                         }
                     } else {
+                        // SAFETY: `cur_rbp` is a live SysV x86-64 JIT frame pointer in the active chain above `enter_jit`.
                         unsafe { *dst = slot.lo };
                     }
                     slot_off -= stride;
@@ -582,14 +620,18 @@ pub(super) unsafe fn unwind_exception(
             }
             if clause.kind.pushes_exnref() {
                 let dst = (cur_rbp as i64 + slot_off) as *mut RawVal;
+                // SAFETY: `cur_rbp` is a live SysV x86-64 JIT frame pointer in the active chain above `enter_jit`.
                 unsafe { *dst = RawVal(u64::from(exn.id)) };
             } else if reclaim_if_unref {
                 // `exnref` never escaped: reclaim slot & payload immediately in O(1).
+                // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
                 unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };
             }
             let target_rip = code_base + u64::from(clause.handler_pc);
             let target_rsp = cur_rbp - u64::from(entry.frame_bytes);
+            // SAFETY: `store_ptr` is the live `Store` owning this JIT call; no aliasing `&mut Store` is live.
             let fuel = unsafe { (*store_ptr).store_rt.fuel_remaining };
+            // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
             unsafe {
                 resume_catch(
                     target_rip,
@@ -602,18 +644,22 @@ pub(super) unsafe fn unwind_exception(
             }
         }
 
+        // SAFETY: `cur_rbp` is a live SysV x86-64 JIT frame pointer in the active chain above `enter_jit`.
         let prev_rbp = unsafe { *(cur_rbp as *const u64) };
+        // SAFETY: `cur_rbp` is a live SysV x86-64 JIT frame pointer in the active chain above `enter_jit`.
         let prev_ret = unsafe { *(cur_rbp.wrapping_add(8) as *const u64) };
         cur_rbp = prev_rbp;
         cur_pc = prev_ret;
         is_ret_addr = true;
     }
 
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     let trap_frame = unsafe {
         let store = &mut *store_ptr;
         store.pending_exception = Some(exn);
         store.store_rt.trap_frame
     };
+    // SAFETY: `trap_frame` is the active thread-local `TrapFrame` installed by `enter_jit`.
     unsafe { raise_trap(trap_frame, TrapCode::UncaughtException) }
 }
 
@@ -625,6 +671,7 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
     elem_idx: u64,
     expected_type_idx: u32,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let caller_inst_id = (*ctx).instance_id;
@@ -685,7 +732,9 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let store = unsafe { VmCtx::store(ctx) };
     let inst = &store.instances[inst_id];
     let m_addr = inst.memory_ids[mem_idx as usize] as usize;
@@ -693,7 +742,9 @@ pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) ->
 }
 
 pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, delta: u64) -> i64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let store = unsafe { VmCtx::store_mut(ctx) };
     let m_addr = store.instances[inst_id].memory_ids[mem_idx as usize] as usize;
     let Ok(delta_u32) = u32::try_from(delta) else {
@@ -726,12 +777,15 @@ pub(super) unsafe fn take_bulk_chunk(
     rem_items: usize,
     items_per_unit: usize,
 ) -> Result<usize, TrapCode> {
+    // SAFETY: `ctx` / `rt` are valid active JIT runtime pointers on the owning worker thread.
     let mut avail = unsafe { (*(*ctx).store_rt).fuel_remaining };
     if avail == 0 {
+        // SAFETY: `ctx` / `rt` are valid active JIT runtime pointers on the owning worker thread.
         avail = unsafe { refill_fuel_slice(ctx)? };
     }
     let rem_units = rem_items.div_ceil(items_per_unit) as u64;
     let take_units = rem_units.min(avail);
+    // SAFETY: `ctx` / `rt` are valid active JIT runtime pointers on the owning worker thread.
     unsafe { (*(*ctx).store_rt).fuel_remaining -= take_units };
     let chunk = (take_units as usize)
         .saturating_mul(items_per_unit)
@@ -747,6 +801,7 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
     src_off: u64,
     len: u64,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         // Fast path: bounds-check directly via `VmCtx.memories` views and copy
         // in one `memmove` when the active fuel slice covers `len`.
@@ -848,6 +903,7 @@ pub(crate) unsafe extern "C" fn rt_memory_fill(
     val: u32,
     len: u64,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         // Fast path: bounds-check directly via `VmCtx.memories` view and fill
         // in one `memset` when the active fuel slice covers `len`.
@@ -898,6 +954,7 @@ pub(crate) unsafe extern "C" fn rt_memory_init(
     src_off: u32,
     len: u32,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let inst_id = (*ctx).instance_id as usize;
@@ -942,7 +999,9 @@ pub(crate) unsafe extern "C" fn rt_memory_init(
 }
 
 pub(crate) unsafe extern "C" fn rt_data_drop(ctx: *mut VmCtx, data_idx: u32) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let store = unsafe { VmCtx::store_mut(ctx) };
     store.instances[inst_id].data_segments[data_idx as usize] = None;
 }
@@ -952,6 +1011,7 @@ pub(crate) unsafe extern "C" fn rt_data_drop(ctx: *mut VmCtx, data_idx: u32) {
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, idx: u64) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let inst_id = (*ctx).instance_id as usize;
@@ -967,6 +1027,7 @@ pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, id
 }
 
 pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, idx: u64, val: u64) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let inst_id = (*ctx).instance_id as usize;
@@ -985,7 +1046,9 @@ pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, id
 }
 
 pub(crate) unsafe extern "C" fn rt_table_size(ctx: *mut VmCtx, table_idx: u32) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let store = unsafe { VmCtx::store(ctx) };
     let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
     store.tables[t_addr].elems().len() as u64
@@ -997,6 +1060,7 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
     init_val: u64,
     delta: u64,
 ) -> i64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let (t_addr, old, new_len, new_total) = {
@@ -1051,6 +1115,7 @@ pub(crate) unsafe extern "C" fn rt_table_fill(
     val: u64,
     len: u64,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let t_addr = {
@@ -1090,6 +1155,7 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
     src: u64,
     len: u64,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let (d_addr, s_addr) = {
@@ -1173,6 +1239,7 @@ pub(crate) unsafe extern "C" fn rt_table_init(
     src: u32,
     len: u32,
 ) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let inst_id = (*ctx).instance_id as usize;
@@ -1219,7 +1286,9 @@ pub(crate) unsafe extern "C" fn rt_table_init(
 }
 
 pub(crate) unsafe extern "C" fn rt_elem_drop(ctx: *mut VmCtx, elem_idx: u32) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` with exclusive `Store` access.
     let store = unsafe { VmCtx::store_mut(ctx) };
     store.instances[inst_id].elem_segments[elem_idx as usize] = None;
 }
@@ -1305,6 +1374,7 @@ pub(crate) extern "C" fn rt_f64_max(a_bits: u64, b_bits: u64) -> u64 {
 }
 
 pub(crate) unsafe extern "C" fn rt_i32_trunc_f32_s(ctx: *mut VmCtx, bits: u32) -> u32 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let x = f32::from_bits(bits);
@@ -1320,6 +1390,7 @@ pub(crate) unsafe extern "C" fn rt_i32_trunc_f32_s(ctx: *mut VmCtx, bits: u32) -
 }
 
 pub(crate) unsafe extern "C" fn rt_i32_trunc_f32_u(ctx: *mut VmCtx, bits: u32) -> u32 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let x = f32::from_bits(bits);
@@ -1335,6 +1406,7 @@ pub(crate) unsafe extern "C" fn rt_i32_trunc_f32_u(ctx: *mut VmCtx, bits: u32) -
 }
 
 pub(crate) unsafe extern "C" fn rt_i32_trunc_f64_s(ctx: *mut VmCtx, bits: u64) -> u32 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let x = f64::from_bits(bits);
@@ -1350,6 +1422,7 @@ pub(crate) unsafe extern "C" fn rt_i32_trunc_f64_s(ctx: *mut VmCtx, bits: u64) -
 }
 
 pub(crate) unsafe extern "C" fn rt_i32_trunc_f64_u(ctx: *mut VmCtx, bits: u64) -> u32 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let x = f64::from_bits(bits);
@@ -1365,6 +1438,7 @@ pub(crate) unsafe extern "C" fn rt_i32_trunc_f64_u(ctx: *mut VmCtx, bits: u64) -
 }
 
 pub(crate) unsafe extern "C" fn rt_i64_trunc_f32_s(ctx: *mut VmCtx, bits: u32) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let x = f32::from_bits(bits);
@@ -1380,6 +1454,7 @@ pub(crate) unsafe extern "C" fn rt_i64_trunc_f32_s(ctx: *mut VmCtx, bits: u32) -
 }
 
 pub(crate) unsafe extern "C" fn rt_i64_trunc_f32_u(ctx: *mut VmCtx, bits: u32) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let x = f32::from_bits(bits);
@@ -1395,6 +1470,7 @@ pub(crate) unsafe extern "C" fn rt_i64_trunc_f32_u(ctx: *mut VmCtx, bits: u32) -
 }
 
 pub(crate) unsafe extern "C" fn rt_i64_trunc_f64_s(ctx: *mut VmCtx, bits: u64) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let x = f64::from_bits(bits);
@@ -1410,6 +1486,7 @@ pub(crate) unsafe extern "C" fn rt_i64_trunc_f64_s(ctx: *mut VmCtx, bits: u64) -
 }
 
 pub(crate) unsafe extern "C" fn rt_i64_trunc_f64_u(ctx: *mut VmCtx, bits: u64) -> u64 {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
     unsafe {
         run_or_trap(ctx, || {
             let x = f64::from_bits(bits);

@@ -1,4 +1,21 @@
-use super::*;
+use super::helpers::consume_fuel_units_rt;
+use super::instantiate::default_slot_for_storage;
+use super::tier::{TierAsyncOutcome, TierPrepare, TierSyncOutcome};
+use super::{
+    ExnRef, ExternVal, FUEL_ELEMS_PER_UNIT, FiberExecSnapshot, FuncHandle, GlobalHandle,
+    GuestMemoryError, HostCallback, Imports, InstanceId, LinkError, MemoryHandle, MemoryView,
+    RawVal, Store, StoreRuntime, TableHandle, TagHandle, Val, ValSlot, VmCtx,
+};
+use crate::binary::{FuncType, RefType, ValType};
+use crate::cache::CodeCache;
+use crate::compile::CompiledModule;
+use crate::fiber::StackBounds;
+use crate::memory::MemoryError;
+use crate::trap::{Trap, TrapCode};
+use crate::types::{CanonStorageType, CanonValType};
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
 
 /// Safe view handed to registered host functions when invoked by guest WASM.
 ///
@@ -193,6 +210,7 @@ impl<'a> HostCaller<'a> {
         // SAFETY: `store_rt` is valid for the duration of this call; passing raw
         // `*mut StoreRuntime` avoids aliasing `&mut StoreRuntime` across `fuel_yield_hook`.
         let rt_ptr: *mut StoreRuntime = &raw mut *self.store.store_rt;
+        // SAFETY: `rt_ptr` points to this live `StoreRuntime` and `self.caller_ctx` is the active caller `VmCtx`.
         match unsafe { consume_fuel_units_rt(rt_ptr, self.caller_ctx, units) } {
             Ok(()) => Ok(()),
             Err(code) => {
@@ -296,28 +314,6 @@ impl<'a> HostCaller<'a> {
             table_addr: res.table_addr,
             slots: res.func_slots,
         })
-    }
-
-    /// Replaces the compiled machine code of a live instance in-place (used by
-    /// `WASM_CTL_OPTIMIZE_MODULE` for Tier-1 -> Cranelift Tier-2 promotion).
-    pub(crate) fn upgrade_instance_code(
-        &mut self,
-        inst: InstanceId,
-        opt_compiled: Arc<CompiledModule>,
-    ) -> Result<(), LinkError> {
-        self.store.upgrade_instance_code(inst, opt_compiled)
-    }
-
-    /// Returns `true` if `inst` is already backed by Cranelift Tier-2 code.
-    #[inline]
-    pub(crate) fn instance_is_optimized(&self, inst: InstanceId) -> bool {
-        self.store.instance_is_optimized(inst)
-    }
-
-    /// Returns the currently active [`CompiledModule`] backing `inst`.
-    #[inline]
-    pub(crate) fn instance_compiled(&self, inst: InstanceId) -> Option<Arc<CompiledModule>> {
-        self.store.instance_compiled(inst)
     }
 
     /// Overwrites dynamically registered table slots back to `NULL_REF` on
@@ -1125,6 +1121,85 @@ impl<'a> HostCaller<'a> {
     #[inline]
     pub(crate) fn write_i32_global_raw(&mut self, gaddr: u32, val: i32) {
         self.store.write_i32_global_raw(gaddr, val);
+    }
+
+    #[inline]
+    pub(crate) fn drain_tier_mailbox(&mut self) {
+        self.store.drain_tier_mailbox();
+    }
+
+    #[inline]
+    pub(crate) fn tier_remaining_code_bytes(&self) -> usize {
+        self.store.tier_remaining_code_bytes()
+    }
+
+    #[inline]
+    pub(crate) fn tier_try_reserve_code_bytes(&mut self, bytes: usize) -> bool {
+        self.store.tier_try_reserve_code_bytes(bytes)
+    }
+
+    #[inline]
+    pub(crate) fn tier_code_cache(&self) -> Option<Arc<dyn CodeCache>> {
+        self.store.tier_code_cache()
+    }
+
+    pub(crate) fn tier_register_module(
+        &mut self,
+        mod_id: u32,
+        compiled: Arc<CompiledModule>,
+        wasm_hash: Option<[u8; 32]>,
+        precompiled: bool,
+    ) {
+        self.store
+            .tier_register_module(mod_id, compiled, wasm_hash, precompiled);
+    }
+
+    #[inline]
+    pub(crate) fn tier_module_compiled(&self, mod_id: u32) -> Option<Arc<CompiledModule>> {
+        self.store.tier_module_compiled(mod_id)
+    }
+
+    pub(crate) fn tier_attach_instance(&mut self, mod_id: u32, inst_id: InstanceId) {
+        self.store.tier_attach_instance(mod_id, inst_id);
+    }
+
+    pub(crate) fn tier_unregister_module(&mut self, mod_id: u32) {
+        self.store.tier_unregister_module(mod_id);
+    }
+
+    pub(crate) fn tier_optimize_module_sync(
+        &mut self,
+        mod_id: u32,
+    ) -> Result<TierSyncOutcome, Trap> {
+        let plan = match self.store.prepare_module_tier2(mod_id, true) {
+            TierPrepare::NotFound => return Ok(TierSyncOutcome::NotFound),
+            TierPrepare::Ineligible => return Ok(TierSyncOutcome::Ineligible),
+            TierPrepare::AlreadyOptimized => return Ok(TierSyncOutcome::Optimized),
+            TierPrepare::AlreadyOptimizing | TierPrepare::Busy => {
+                unreachable!("sync prepare never returns Optimizing or Busy")
+            }
+            TierPrepare::QuotaExceeded => return Ok(TierSyncOutcome::QuotaExceeded),
+            TierPrepare::Ready(plan) => plan,
+        };
+        self.consume_fuel(plan.fuel_units)?;
+        Ok(self.store.tier_optimize_module_sync_with_plan(*plan))
+    }
+
+    pub(crate) fn tier_optimize_module_async(
+        &mut self,
+        mod_id: u32,
+    ) -> Result<TierAsyncOutcome, Trap> {
+        let plan = match self.store.prepare_module_tier2(mod_id, false) {
+            TierPrepare::NotFound => return Ok(TierAsyncOutcome::NotFound),
+            TierPrepare::Ineligible => return Ok(TierAsyncOutcome::Ineligible),
+            TierPrepare::AlreadyOptimized => return Ok(TierAsyncOutcome::Optimized),
+            TierPrepare::AlreadyOptimizing => return Ok(TierAsyncOutcome::QueuedOrOptimizing),
+            TierPrepare::Busy => return Ok(TierAsyncOutcome::Busy),
+            TierPrepare::QuotaExceeded => return Ok(TierAsyncOutcome::QuotaExceeded),
+            TierPrepare::Ready(plan) => plan,
+        };
+        self.consume_fuel(plan.fuel_units)?;
+        Ok(self.store.tier_optimize_module_async_with_plan(*plan))
     }
 }
 

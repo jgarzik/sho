@@ -134,12 +134,14 @@ mod inner {
             }
             // SAFETY: `SCRATCH_CAP` is a non-zero multiple of `SLAB_ALIGN`.
             let layout = unsafe { Layout::from_size_align_unchecked(SCRATCH_CAP, SLAB_ALIGN) };
+            // SAFETY: `layout` has non-zero size (`SCRATCH_CAP`).
             let base = unsafe { System.alloc(layout) };
             if base.is_null() {
                 return false;
             }
             self.base = base;
             self.cur = base;
+            // SAFETY: `base` points to a valid allocation of `SCRATCH_CAP` bytes.
             self.end = unsafe { base.add(SCRATCH_CAP) };
             true
         }
@@ -151,6 +153,7 @@ mod inner {
             if size > MAX_SCRATCH_ALLOC || align > SLAB_ALIGN {
                 return ptr::null_mut();
             }
+            // SAFETY: Single-threaded allocator initialization guarded by `self.base.is_null()`.
             if self.base.is_null() && !unsafe { self.ensure_init() } {
                 return ptr::null_mut();
             }
@@ -235,12 +238,14 @@ mod inner {
 
         #[inline]
         pub fn enter_scratch(&self) {
+            // SAFETY: `SmallSlabAlloc` is single-threaded with no re-entrant aliasing of `scratch`.
             let s = unsafe { &mut *self.scratch.get() };
             s.active_depth += 1;
         }
 
         #[inline]
         pub fn exit_scratch(&self) {
+            // SAFETY: `SmallSlabAlloc` is single-threaded with no re-entrant aliasing of `scratch`.
             let s = unsafe { &mut *self.scratch.get() };
             s.active_depth = s.active_depth.saturating_sub(1);
             if s.active_depth == 0 {
@@ -250,30 +255,35 @@ mod inner {
 
         #[inline]
         pub fn pause_scratch(&self) {
+            // SAFETY: `SmallSlabAlloc` is single-threaded with no re-entrant aliasing of `scratch`.
             let s = unsafe { &mut *self.scratch.get() };
             s.pause_depth += 1;
         }
 
         #[inline]
         pub fn resume_scratch(&self) {
+            // SAFETY: `SmallSlabAlloc` is single-threaded with no re-entrant aliasing of `scratch`.
             let s = unsafe { &mut *self.scratch.get() };
             s.pause_depth = s.pause_depth.saturating_sub(1);
         }
 
         #[inline]
         pub(super) fn push_scratch_mark(&self) -> bool {
+            // SAFETY: `SmallSlabAlloc` is single-threaded with no re-entrant aliasing of `scratch`.
             let s = unsafe { &mut *self.scratch.get() };
             s.push_mark()
         }
 
         #[inline]
         pub(super) fn pop_scratch_mark(&self) {
+            // SAFETY: `SmallSlabAlloc` is single-threaded with no re-entrant aliasing of `scratch`.
             let s = unsafe { &mut *self.scratch.get() };
             s.pop_mark();
         }
 
         #[cfg(test)]
         pub fn scratch_live_allocs(&self) -> usize {
+            // SAFETY: Single-threaded test access; no concurrent mutable borrow of `scratch`.
             unsafe { (*self.scratch.get()).live_allocs }
         }
 
@@ -302,11 +312,14 @@ mod inner {
             let step = Self::class_size(class);
             // SAFETY: `slab_size` is a non-zero multiple of `SLAB_ALIGN` (4096).
             let slab_layout = unsafe { Layout::from_size_align_unchecked(slab_size, SLAB_ALIGN) };
+            // SAFETY: `slab_layout` has non-zero size (`4096` or `16384`).
             let base = unsafe { System.alloc(slab_layout) };
             if base.is_null() {
                 return ptr::null_mut();
             }
+            // SAFETY: `step <= slab_size` and `base` points to an allocation of `slab_size` bytes.
             state.slab_cur = unsafe { base.add(step) };
+            // SAFETY: `base` points to an allocation of `slab_size` bytes.
             state.slab_end = unsafe { base.add(slab_size) };
             base
         }
@@ -316,21 +329,26 @@ mod inner {
             let size = layout.size();
             let eff = size.max(layout.align());
             if eff > MAX_SMALL {
+                // SAFETY: Caller guarantees `layout.size() > 0`.
                 return unsafe { System.alloc(layout) };
             }
             let class = Self::class_index(eff);
+            // SAFETY: Single-threaded allocator; `class < NUM_CLASSES` and no re-entrant borrow.
             let state = unsafe { &mut (*self.classes.get())[class] };
             let head = state.free_head;
             if !head.is_null() {
+                // SAFETY: `head` is an aligned slab slot storing the next free-list pointer.
                 state.free_head = unsafe { *(head as *const *mut u8) };
                 return head;
             }
             let cur = state.slab_cur;
             let step = Self::class_size(class);
             if (state.slab_end as usize).wrapping_sub(cur as usize) >= step {
+                // SAFETY: Remaining slab span is at least `step` bytes within the same allocation.
                 state.slab_cur = unsafe { cur.add(step) };
                 return cur;
             }
+            // SAFETY: `class < NUM_CLASSES` and `state` is the corresponding class state.
             unsafe { Self::refill_class(state, class) }
         }
 
@@ -338,11 +356,14 @@ mod inner {
         unsafe fn dealloc_normal(&self, ptr: *mut u8, layout: Layout) {
             let eff = layout.size().max(layout.align());
             if eff > MAX_SMALL {
+                // SAFETY: `ptr` was allocated by `System.alloc(layout)` when `eff > MAX_SMALL`.
                 unsafe { System.dealloc(ptr, layout) };
                 return;
             }
             let class = Self::class_index(eff);
+            // SAFETY: Single-threaded allocator; `class < NUM_CLASSES` and no re-entrant borrow.
             let state = unsafe { &mut (*self.classes.get())[class] };
+            // SAFETY: `ptr` is an owned slab slot (`>= 16` bytes, pointer-aligned) returned by `alloc_normal`.
             unsafe { *(ptr as *mut *mut u8) = state.free_head };
             state.free_head = ptr;
         }
@@ -356,11 +377,15 @@ mod inner {
                     return ptr;
                 }
             } else if old_eff > MAX_SMALL && new_eff > MAX_SMALL {
+                // SAFETY: `ptr` came from `System` and caller guarantees `new_size` satisfies `GlobalAlloc::realloc`.
                 return unsafe { System.realloc(ptr, layout, new_size) };
             }
+            // SAFETY: Caller guarantees `new_size > 0` and `layout.align()` is a valid power of two.
             let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+            // SAFETY: `new_layout.size() > 0`.
             let new_ptr = unsafe { self.alloc_normal(new_layout) };
             if !new_ptr.is_null() {
+                // SAFETY: `ptr` and `new_ptr` are distinct valid allocations of at least `min(old, new)` bytes.
                 unsafe {
                     ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
                     self.dealloc_normal(ptr, layout);
@@ -370,6 +395,9 @@ mod inner {
         }
     }
 
+    // SAFETY: `SmallSlabAlloc` preserves `GlobalAlloc` alignment, size, zeroing,
+    // and deallocation invariants across its scratch bump arena, small-object
+    // segregated slabs, and `System` fallback on single-threaded `wasm32`.
     unsafe impl GlobalAlloc for SmallSlabAlloc {
         #[inline]
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -377,13 +405,16 @@ mod inner {
             if size == 0 {
                 return layout.align() as *mut u8;
             }
+            // SAFETY: Single-threaded allocator; no concurrent mutable borrow of `scratch`.
             let scratch = unsafe { &mut *self.scratch.get() };
             if scratch.is_active() {
+                // SAFETY: `layout.size() > 0` checked above.
                 let p = unsafe { scratch.try_alloc(layout) };
                 if !p.is_null() {
                     return p;
                 }
             }
+            // SAFETY: `layout.size() > 0` checked above.
             unsafe { self.alloc_normal(layout) }
         }
 
@@ -393,20 +424,26 @@ mod inner {
             if size == 0 {
                 return layout.align() as *mut u8;
             }
+            // SAFETY: Single-threaded allocator; no concurrent mutable borrow of `scratch`.
             let scratch = unsafe { &mut *self.scratch.get() };
             if scratch.is_active() {
+                // SAFETY: `layout.size() > 0` checked above.
                 let p = unsafe { scratch.try_alloc(layout) };
                 if !p.is_null() {
+                    // SAFETY: `p` is a newly allocated non-null buffer of `size` bytes.
                     unsafe { ptr::write_bytes(p, 0, size) };
                     return p;
                 }
             }
             let eff = size.max(layout.align());
             if eff > MAX_SMALL {
+                // SAFETY: `layout.size() > 0` checked above.
                 return unsafe { System.alloc_zeroed(layout) };
             }
+            // SAFETY: `layout.size() > 0` checked above.
             let p = unsafe { self.alloc_normal(layout) };
             if !p.is_null() {
+                // SAFETY: `p` is a newly allocated non-null buffer of `size` bytes.
                 unsafe { ptr::write_bytes(p, 0, size) };
             }
             p
@@ -418,6 +455,7 @@ mod inner {
             if size == 0 {
                 return;
             }
+            // SAFETY: Single-threaded allocator; no concurrent mutable borrow of `scratch`.
             let scratch = unsafe { &mut *self.scratch.get() };
             if scratch.live_allocs > 0 && scratch.contains_ptr(ptr) {
                 scratch.note_dealloc(ptr);
@@ -431,20 +469,25 @@ mod inner {
                 }
                 return;
             }
+            // SAFETY: `ptr` did not come from `scratch`, so it belongs to `alloc_normal` with `layout`.
             unsafe { self.dealloc_normal(ptr, layout) };
         }
 
         #[inline]
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             if new_size == 0 {
+                // SAFETY: Caller guarantees `ptr` and `layout` satisfy `GlobalAlloc::dealloc`.
                 unsafe { self.dealloc(ptr, layout) };
                 return layout.align() as *mut u8;
             }
             if layout.size() == 0 {
+                // SAFETY: `new_size > 0` and `layout.align()` is valid per `GlobalAlloc::realloc`.
                 let new_layout =
                     unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+                // SAFETY: `new_layout.size() > 0`.
                 return unsafe { self.alloc(new_layout) };
             }
+            // SAFETY: Single-threaded allocator; no concurrent mutable borrow of `scratch`.
             let scratch = unsafe { &mut *self.scratch.get() };
             if scratch.live_allocs > 0 && scratch.contains_ptr(ptr) {
                 let above_top_mark = scratch.mark_depth == 0
@@ -453,6 +496,7 @@ mod inner {
                     if above_top_mark
                         && (ptr as usize).wrapping_add(layout.size()) == scratch.cur as usize
                     {
+                        // SAFETY: `new_size <= layout.size()` keeps `ptr.add(new_size)` inside scratch bounds.
                         scratch.cur = unsafe { ptr.add(new_size) };
                     }
                     return ptr;
@@ -466,22 +510,28 @@ mod inner {
                         .checked_add(new_size)
                         .is_some_and(|next| next <= scratch.end as usize)
                 {
+                    // SAFETY: Checked `ptr + new_size <= scratch.end` within the scratch allocation.
                     scratch.cur = unsafe { ptr.add(new_size) };
                     return ptr;
                 }
+                // SAFETY: `new_size > 0` and `layout.align()` is valid per `GlobalAlloc::realloc`.
                 let new_layout =
                     unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
                 let new_ptr = if scratch.is_active() {
+                    // SAFETY: `new_layout.size() > 0`.
                     let p = unsafe { scratch.try_alloc(new_layout) };
                     if !p.is_null() {
                         p
                     } else {
+                        // SAFETY: `new_layout.size() > 0`.
                         unsafe { self.alloc_normal(new_layout) }
                     }
                 } else {
+                    // SAFETY: `new_layout.size() > 0`.
                     unsafe { self.alloc_normal(new_layout) }
                 };
                 if !new_ptr.is_null() {
+                    // SAFETY: `ptr` and `new_ptr` are distinct valid allocations of at least `min(old, new)` bytes.
                     unsafe {
                         ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
                     }
@@ -494,6 +544,7 @@ mod inner {
             }
             // Keep existing normal-heap allocations on normal heap even if scratch
             // is currently active so they never silently migrate into scratch.
+            // SAFETY: `ptr` belongs to `alloc_normal` and `new_size > 0`.
             unsafe { self.realloc_normal(ptr, layout, new_size) }
         }
     }
@@ -591,6 +642,7 @@ mod tests {
         assert_eq!(SmallSlabAlloc::class_index(2048), 7);
 
         let alloc = SmallSlabAlloc::new();
+        // SAFETY: Single-threaded unit test exercising `GlobalAlloc` contract with matching layouts.
         unsafe {
             // Alignment & LIFO reuse across all small classes.
             for &sz in &[8usize, 16, 24, 64, 128, 300, 1024, 2048] {
@@ -641,6 +693,7 @@ mod tests {
     #[test]
     fn scratch_arena_bump_inplace_realloc_checkpoint_pause_and_overflow() {
         let alloc = SmallSlabAlloc::new();
+        // SAFETY: Single-threaded unit test exercising `GlobalAlloc` contract with matching layouts.
         unsafe {
             // Normal-heap object before entering scratch.
             let l_norm = Layout::from_size_align(64, 8).unwrap();

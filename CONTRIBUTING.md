@@ -17,42 +17,16 @@ rustup target add wasm32-unknown-unknown
 
 ## Build and test workflow
 
-Use `nice` for local builds and tests so interactive work stays responsive:
+Use the unified check runner (`tools/check.py`, shared with CI) with `--nice`
+for local development so interactive work stays responsive:
 
 ```bash
-nice cargo fmt --all --check
-nice cargo fmt --manifest-path wasm/dom/Cargo.toml --check
-nice cargo fmt --manifest-path wasm/html/Cargo.toml --check
-nice cargo fmt --manifest-path wasm/css/Cargo.toml --check
-nice cargo fmt --manifest-path wasm/unicode/Cargo.toml --check
-nice cargo fmt --manifest-path wasm/regexp/Cargo.toml --check
-nice cargo fmt --manifest-path wasm/wasi/Cargo.toml --check
-nice cargo fmt --manifest-path wasm/js/Cargo.toml --check
-nice cargo clippy --workspace --release --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/dom/Cargo.toml --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/dom/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-nice cargo clippy --manifest-path wasm/html/Cargo.toml --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/html/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-nice cargo clippy --manifest-path wasm/css/Cargo.toml --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/css/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-nice cargo clippy --manifest-path wasm/unicode/Cargo.toml --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/unicode/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-nice cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-nice cargo clippy --manifest-path wasm/wasi/Cargo.toml --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/wasi/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --all-targets -- -D warnings
-nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
-nice cargo test --manifest-path wasm/dom/Cargo.toml --locked
-nice cargo test --manifest-path wasm/html/Cargo.toml --locked
-nice cargo test --manifest-path wasm/css/Cargo.toml --locked
-nice cargo test --manifest-path wasm/unicode/Cargo.toml --locked
-nice cargo test --manifest-path wasm/regexp/Cargo.toml --locked
-nice cargo test --manifest-path wasm/wasi/Cargo.toml --locked
-nice cargo test --manifest-path wasm/js/Cargo.toml --locked
-nice cargo test --workspace --locked
-nice cargo test --workspace --release --locked
-nice cargo build --workspace --release --locked
+python3 tools/check.py --nice --quick          # fast local fmt, guardrails, wasm/* + gc-stress tests, clippy
+python3 tools/check.py --nice --lint           # full CI lint-and-wasm check (host + wasm32 clippy, deps, tests)
+python3 tools/check.py --nice --test-release   # workspace release tests (add --with-test262 to include Test262)
+python3 tools/check.py --nice --test-overflow  # workspace overflow-checked tests
+python3 tools/check.py --nice                  # full local verification (--lint + --test-release + --build-release)
+python3 tools/check.py --fmt-fix               # format workspace + all standalone wasm/* crates
 ```
 
 `cargo test --workspace` runs:

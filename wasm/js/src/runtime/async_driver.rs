@@ -25,8 +25,8 @@ impl Runtime {
         args: &[JsValue],
     ) -> JsResult<JsValue> {
         let saved_sp = self.shadow.sp();
-        if env.is_some_and(|e| self.shadow.push(JsValue::from_env(e)).is_none())
-            || self.shadow.push(effective_this).is_none()
+        if env.is_some_and(|e| self.try_root_push(JsValue::from_env(e)).is_none())
+            || self.try_root_push(effective_this).is_none()
         {
             self.shadow.pop_to(saved_sp);
             self.throw_range_error("Maximum call stack size exceeded");
@@ -34,15 +34,13 @@ impl Runtime {
         }
         let promise_ref = self.alloc_promise(self.intrinsics.promise_proto);
         let promise_val = JsValue::from_object(promise_ref);
-        if self.shadow.push(promise_val).is_none() {
+        if self.root_push(promise_val).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let (resolve, reject) = self.create_resolving_functions(promise_ref);
-        if self.shadow.push(resolve).is_none() || self.shadow.push(reject).is_none() {
+        if self.root_push_all(&[resolve, reject]).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let mut frame_obj = JsObject::new_ordinary(None);
@@ -67,9 +65,8 @@ impl Runtime {
             reject,
         }));
         let frame_ref = self.heap.alloc_object(frame_obj);
-        if self.shadow.push(JsValue::from_object(frame_ref)).is_none() {
+        if self.root_push(JsValue::from_object(frame_ref)).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         self.step_async_frame(frame_ref, args);
@@ -97,7 +94,7 @@ impl Runtime {
     fn step_async_frame(&mut self, frame_ref: GcRef, first_args: &[JsValue]) {
         let saved_sp = self.shadow.sp();
         let frame_val = JsValue::from_object(frame_ref);
-        if self.shadow.push(frame_val).is_none() {
+        if self.try_root_push(frame_val).is_none() {
             return;
         }
         let loop_sp = self.shadow.sp();
@@ -141,8 +138,8 @@ impl Runtime {
                         _ => JsValue::UNDEFINED,
                     };
                     if !reject.is_undefined()
-                        && self.shadow.push(exc).is_some()
-                        && self.shadow.push(reject).is_some()
+                        && self.try_root_push(exc).is_some()
+                        && self.try_root_push(reject).is_some()
                     {
                         let _ = self.call_value(reject, JsValue::UNDEFINED, &[exc]);
                     }
@@ -172,15 +169,15 @@ impl Runtime {
                         };
                     if !did_yield {
                         if !resolve.is_undefined()
-                            && self.shadow.push(out_val).is_some()
-                            && self.shadow.push(resolve).is_some()
+                            && self.try_root_push(out_val).is_some()
+                            && self.try_root_push(resolve).is_some()
                         {
                             let _ = self.call_value(resolve, JsValue::UNDEFINED, &[out_val]);
                         }
                         break;
                     }
                     // ES2019 `Await(out_val)`: `PromiseResolve(%Promise%, out_val)` + `PerformPromiseThen`.
-                    if self.shadow.push(out_val).is_none() {
+                    if self.try_root_push(out_val).is_none() {
                         break;
                     }
                     let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
@@ -251,22 +248,19 @@ impl Runtime {
         value: JsValue,
     ) -> JsResult<JsValue> {
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(this_arg).is_none() || self.shadow.push(value).is_none() {
+        if self.root_push_all(&[this_arg, value]).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let promise_ref = self.alloc_promise(self.intrinsics.promise_proto);
         let promise_val = JsValue::from_object(promise_ref);
-        if self.shadow.push(promise_val).is_none() {
+        if self.root_push(promise_val).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let (resolve, reject) = self.create_resolving_functions(promise_ref);
-        if self.shadow.push(resolve).is_none() || self.shadow.push(reject).is_none() {
+        if self.root_push_all(&[resolve, reject]).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
 
@@ -312,11 +306,11 @@ impl Runtime {
     /// and resolves it with `{ value, done }`.
     fn resolve_async_gen_request(&mut self, req: AsyncGenRequest, value: JsValue, done: bool) {
         let mut rt = self.shadow_scope();
-        if rt.shadow.push(req.resolve).is_none() || rt.shadow.push(value).is_none() {
+        if rt.try_root_push(req.resolve).is_none() || rt.try_root_push(value).is_none() {
             return;
         }
         if let Ok(iter_res) = rt.alloc_iter_result(value, done)
-            && rt.shadow.push(iter_res).is_some()
+            && rt.try_root_push(iter_res).is_some()
         {
             let _ = rt.call_value(req.resolve, JsValue::UNDEFINED, &[iter_res]);
         }
@@ -325,7 +319,7 @@ impl Runtime {
     /// Roots a popped `AsyncGenRequest`'s `reject` and `reason` across `call_value`.
     fn reject_async_gen_request(&mut self, req: AsyncGenRequest, reason: JsValue) {
         let mut rt = self.shadow_scope();
-        if rt.shadow.push(req.reject).is_none() || rt.shadow.push(reason).is_none() {
+        if rt.try_root_push(req.reject).is_none() || rt.try_root_push(reason).is_none() {
             return;
         }
         let _ = rt.call_value(req.reject, JsValue::UNDEFINED, &[reason]);
@@ -335,7 +329,7 @@ impl Runtime {
     fn async_generator_resume_next(&mut self, gen_ref: GcRef) {
         let saved_sp = self.shadow.sp();
         let gen_val = JsValue::from_object(gen_ref);
-        if self.shadow.push(gen_val).is_none() {
+        if self.try_root_push(gen_val).is_none() {
             return;
         }
         let loop_sp = self.shadow.sp();
@@ -417,8 +411,8 @@ impl Runtime {
     /// Returns `true` if awaiting asynchronously, or `false` if rejected synchronously.
     fn async_generator_await_return(&mut self, gen_ref: GcRef, ret_val: JsValue) -> bool {
         let mut rt = self.shadow_scope();
-        if rt.shadow.push(JsValue::from_object(gen_ref)).is_none()
-            || rt.shadow.push(ret_val).is_none()
+        if rt.try_root_push(JsValue::from_object(gen_ref)).is_none()
+            || rt.try_root_push(ret_val).is_none()
         {
             return false;
         }
@@ -486,7 +480,8 @@ impl Runtime {
         val: JsValue,
     ) {
         let mut rt = self.shadow_scope();
-        if rt.shadow.push(JsValue::from_object(gen_ref)).is_none() || rt.shadow.push(val).is_none()
+        if rt.try_root_push(JsValue::from_object(gen_ref)).is_none()
+            || rt.try_root_push(val).is_none()
         {
             return;
         }
@@ -538,7 +533,7 @@ impl Runtime {
     fn step_async_generator(&mut self, gen_ref: GcRef) -> bool {
         let saved_sp = self.shadow.sp();
         let gen_val = JsValue::from_object(gen_ref);
-        if self.shadow.push(gen_val).is_none() {
+        if self.try_root_push(gen_val).is_none() {
             return false;
         }
         let loop_sp = self.shadow.sp();
@@ -589,7 +584,7 @@ impl Runtime {
                             }
                             _ => break false,
                         };
-                    if self.shadow.push(out_val).is_none() {
+                    if self.try_root_push(out_val).is_none() {
                         break false;
                     }
                     if !did_yield {
@@ -691,10 +686,7 @@ impl Runtime {
     /// ECMA-262 7.4.1 `GetIterator(obj, async)`.
     pub fn get_async_iterator(&mut self, obj: JsValue) -> JsResult<(JsValue, JsValue)> {
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(obj).is_none() {
-            self.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        self.root_push(obj)?;
         let method = match self.get_method(obj, SYM_WK_ASYNC_ITERATOR) {
             Ok(m) => m,
             Err(JsThrow) => {
@@ -715,9 +707,8 @@ impl Runtime {
                 self.throw_type_error("Async iterator must be an object");
                 return Err(JsThrow);
             }
-            if self.shadow.push(iter).is_none() {
+            if self.root_push(iter).is_err() {
                 self.shadow.pop_to(saved_sp);
-                self.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
             let next_fn = self.get_property_sym(iter, SYM_NEXT);
@@ -750,9 +741,8 @@ impl Runtime {
             self.throw_type_error("Iterator must be an object");
             return Err(JsThrow);
         }
-        if self.shadow.push(sync_iter).is_none() {
+        if self.root_push(sync_iter).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let sync_next = match self.get_property_sym(sync_iter, SYM_NEXT) {
@@ -762,15 +752,13 @@ impl Runtime {
                 return Err(JsThrow);
             }
         };
-        if self.shadow.push(sync_next).is_none() {
+        if self.root_push(sync_next).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let async_iter = self.create_async_from_sync_iterator(sync_iter, sync_next);
-        if self.shadow.push(async_iter).is_none() {
+        if self.root_push(async_iter).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let next_fn = self.get_property_sym(async_iter, SYM_NEXT);
@@ -945,7 +933,7 @@ impl Runtime {
                 }
                 let err = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
-                if rt.shadow.push(err).is_some() {
+                if rt.try_root_push(err).is_some() {
                     if !done {
                         let _ = rt.iterator_close(sync_iter, true);
                         rt.pending_exception = JsValue::UNDEFINED;

@@ -15,12 +15,22 @@ compile_error!("shoken targets x86-64-v3 Linux hosts only");
 use std::sync::{Arc, OnceLock};
 
 pub mod aot;
+#[doc(hidden)]
 pub mod binary;
-pub mod cache;
+pub(crate) mod cache;
 pub mod component;
+#[doc(hidden)]
 pub mod types;
-pub mod validate;
+pub(crate) mod validate;
 pub mod wit;
+
+/// Guest-facing `sho.ring_enter` ABI opcodes, flags, status codes, and wire
+/// layouts re-exported from the single-source-of-truth `sho-abi` crate.
+pub mod abi {
+    pub use crate::kernel::MAX_DOMAIN_INFLIGHT_IO_BYTES;
+    pub use sho_abi::ring::*;
+    pub use sho_abi::session;
+}
 
 pub(crate) mod compile;
 pub(crate) mod cranelift;
@@ -34,75 +44,30 @@ pub(crate) mod runtime;
 pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
+pub(crate) mod vm_abi;
 pub(crate) mod wx_arena;
 pub(crate) mod x64;
 
 pub use binary::{
-    ArrayType, CatchClause, CompositeType, DecodeConfig, DecodeError, ExportKind, FieldType,
-    FuncType, GcInstr, GlobalType, HeapType, Limits, MemType, PackedType, RecGroup, RefType,
-    SimdInstr, StorageType, StructType, SubType, TableDef, TableType, TagType, ValType,
+    DecodeConfig, DecodeError, GlobalType, HeapType, Limits, MemType, RefType, TableType, ValType,
 };
 pub use cache::{CodeCache, CodeCacheKey};
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
-pub use gc::{DEFAULT_MAX_GC_BYTES, DEFAULT_MAX_GC_OBJECTS, GcRef, I31};
+pub use gc::{GcRef, I31};
 pub use ipc::{
-    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DEFAULT_MAX_OPEN_FDS, DomainId,
-    NetAddrRule, NetPolicy, ProcPolicy, Rights, ServiceHandler,
+    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, NetAddrRule, NetPolicy,
+    ProcPolicy, Rights, ServiceHandler,
 };
 pub use kernel::{
-    CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, CompletionRing,
-    Cqe, CqeResult, DEFAULT_MAX_DYNAMIC_CODE_BYTES, DEFAULT_MAX_DYNAMIC_INSTANCES,
-    DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES, DEFAULT_MAX_DYNAMIC_MODULE_BYTES,
-    DEFAULT_MAX_DYNAMIC_MODULES, DEFAULT_MAX_SUB_FIBERS, DEFAULT_SUB_FIBER_STACK_BYTES,
-    DomainHandle, DomainOutcome, DomainSpec, DomainStats, FIBER_STATUS_FINISHED,
-    FIBER_STATUS_YIELDED, FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE,
-    FS_OPEN_DIRECTORY, FS_OPEN_EXCL, FS_OPEN_NOFOLLOW, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE,
-    FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_UTIME_NOW, FS_UTIME_OMIT,
-    FS_WRITE_APPEND, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
-    IO_POLL_RDHUP, IPC_CALL_DRAIN_REPLY, Kernel, LogSink, MAX_DOMAIN_INFLIGHT_IO_BYTES,
-    MAX_IO_CHUNK_BYTES, MAX_MODULE_CALL_ARGS, MAX_RANDOM_BYTES, MODULE_CALL_TAG_EXTERNREF,
-    MODULE_CALL_TAG_F32, MODULE_CALL_TAG_F64, MODULE_CALL_TAG_FUNCREF, MODULE_CALL_TAG_I32,
-    MODULE_CALL_TAG_I64, MODULE_COMPILE_OPTIMIZE, MODULE_INSTANTIATE_NO_ENV, NET_ACCEPT_MULTISHOT,
-    NET_AF_INET, NET_AF_INET6, NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_BROADCAST, NET_OPT_IP_TTL,
-    NET_OPT_IPV6_UNICAST_HOPS, NET_OPT_IPV6_V6ONLY, NET_OPT_KEEPALIVE, NET_OPT_NODELAY,
-    NET_OPT_RCVBUF, NET_OPT_REUSEADDR, NET_OPT_REUSEPORT, NET_OPT_SNDBUF, NET_OPT_SO_ERROR,
-    NET_OPT_TCP_KEEPCNT, NET_OPT_TCP_KEEPIDLE, NET_OPT_TCP_KEEPINTVL, NET_RECV_NONBLOCK,
-    NET_SEND_NONBLOCK, NET_SHUT_RD, NET_SHUT_RDWR, NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM,
-    NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL,
-    OP_CLOCK_NOW, OP_DNS_RESOLVE, OP_FS_FSYNC, OP_FS_LINK, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ,
-    OP_FS_READDIR, OP_FS_READLINK, OP_FS_RENAME, OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE,
-    OP_FS_UNLINK, OP_FS_UTIMENS, OP_FS_WRITE, OP_IO_CLOSE, OP_IO_POLL, OP_IPC_CALL, OP_IPC_RECV,
-    OP_IPC_SEND, OP_LOG, OP_MODULE_CALL, OP_MODULE_COMPILE, OP_MODULE_INSTANTIATE,
-    OP_MODULE_UNLOAD, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV,
-    OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL,
-    OP_PROC_SPAWN, OP_PROC_WAIT, OP_RANDOM_BYTES, OP_TIMEOUT, OP_WASM_CTL, PROC_INFO_ARGV,
-    PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO, PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_PIPE_STDERR,
-    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, PrecompiledModule, RING_EBUFFER_TOO_SMALL,
-    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT,
-    RING_EPERM, RING_ETRAP, RING_MORE, RING_OK, RingError, Sqe, WASM_CTL_EXTERNREF_LIVE_IDS,
-    WASM_CTL_FIBER_DROP, WASM_CTL_FIBER_RESUME, WASM_CTL_FIBER_SPAWN, WASM_CTL_FIBER_YIELD,
-    WASM_CTL_FUNC_SIG, WASM_CTL_GLOBAL_GET, WASM_CTL_GLOBAL_NEW, WASM_CTL_GLOBAL_SET,
-    WASM_CTL_INSTANTIATE, WASM_CTL_LOAD_PRECOMPILED, WASM_CTL_MEM_GROW, WASM_CTL_MEM_NEW,
-    WASM_CTL_MEM_READ, WASM_CTL_MEM_SIZE, WASM_CTL_MEM_WRITE, WASM_CTL_OPTIMIZE_MODULE,
-    WASM_CTL_OPTIMIZE_MODULE_ASYNC, WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW, WASM_CTL_TABLE_NEW,
-    WASM_CTL_TABLE_SET, WASM_CTL_TABLE_SIZE,
+    CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, DomainStats, Kernel,
+    LogSink, PrecompiledModule, RingError, Sqe,
 };
-pub use memory::{CodeArena, CodeOffset, MemoryError};
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
-    HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, RawVal,
-    Store, TableHandle, TagHandle, Val,
+    HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, Store,
+    TableHandle, TagHandle, Val,
 };
 pub use trap::Trap;
-pub use types::{
-    CanonArrayType, CanonCompositeType, CanonFieldType, CanonFuncType, CanonHeapType,
-    CanonRecGroup, CanonRefType, CanonStorageType, CanonStructType, CanonSubType, CanonValType,
-    CanonicalTypeEntry, CanonicalTypeId, CompositeKind, TypeRegistry, TypeRegistryError,
-};
-pub use wx_arena::{
-    WX_DEFAULT_MAX_RETAINED_FREE_SLABS, WX_DEFAULT_RECLAIM_BATCH_PAGES, WX_MAX_POOLED_BYTES,
-    WX_SLAB_BYTES, WxArenaConfig, WxArenaPool, WxArenaStats, WxPageState,
-};
 
 /// Reusable WebAssembly compilation engine holding decode/compile limits and
 /// an optional authenticated [`CodeCache`] for Cranelift Tier-2 artifacts.
@@ -159,14 +124,6 @@ impl Engine {
         Module::from_bytes_optimized_with_cache(wasm, self.config, self.code_cache.as_deref())
     }
 
-    /// JIT-compiles a pre-validated WebAssembly module.
-    pub fn compile_validated(
-        &self,
-        module: validate::ValidatedModule,
-    ) -> Result<Arc<Module>, CompileError> {
-        Module::compile_with_config(module, self.config)
-    }
-
     /// Loads an AOT-compiled static module emitted by [`aot::emit_builtin`].
     ///
     /// # Safety
@@ -180,25 +137,13 @@ impl Engine {
     }
 }
 
-/// Returns a diagnostic snapshot of the process-wide strict single-mapping W^X
-/// 2 MiB slab pool (fragmentation, VMA run count, syscall counters, quarantines).
-pub fn wx_arena_stats() -> WxArenaStats {
-    wx_arena::global_wx_pool().stats()
-}
-
-/// Reclaims all retired pages in the process-wide W^X slab pool via coalesced
-/// `mprotect(RW)` transitions and unmaps excess idle slabs.
-pub fn wx_arena_reclaim_retired() {
-    wx_arena::global_wx_pool().reclaim_retired();
-}
-
 /// Returns the crate version string.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
 /// Returns the cached host OS virtual memory page size in bytes.
-pub fn host_page_size() -> usize {
+pub(crate) fn host_page_size() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns a

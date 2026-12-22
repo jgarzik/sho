@@ -4,10 +4,10 @@
 //! `String.prototype.{match, matchAll, replace, replaceAll, search, split}`.
 
 use crate::builtins::{
-    alloc_rooted_empty_array, define_data, define_method, define_to_string_tag, link_ctor_proto,
-    push_array_elem,
+    alloc_rooted_empty_array, define_to_string_tag, install_global_ctor, install_method,
+    install_methods, install_sym_getter, install_sym_method, push_array_elem,
 };
-use crate::gc::{JsObject, NativeFn, ObjectKind, PropertyAttrs, RegExpStringIterData};
+use crate::gc::{JsObject, ObjectKind, PropertyAttrs, RegExpFn, RegExpStringIterData};
 use crate::intern::{
     SYM_CONSTRUCTOR, SYM_DOT_ALL, SYM_EXEC, SYM_FLAGS, SYM_GLOBAL, SYM_GROUPS, SYM_HAS_INDICES,
     SYM_IGNORE_CASE, SYM_INDEX, SYM_INDICES, SYM_INPUT, SYM_LAST_INDEX, SYM_LENGTH, SYM_MULTILINE,
@@ -27,127 +27,93 @@ use crate::value::{JsResult, JsThrow, JsValue, to_integer_or_infinity, to_uint32
 pub fn install_regexp_builtins(rt: &mut Runtime) {
     let global = rt.global_obj;
     let re_proto = rt.intrinsics.regexp_proto;
-    let re_ctor = rt.alloc_native_fn("RegExp", NativeFn::RegExpCtor, 2, true);
+    let re_ctor = install_global_ctor(rt, global, RegExpFn::Ctor, re_proto);
     rt.intrinsics.regexp_ctor = re_ctor;
-    link_ctor_proto(rt, re_ctor, re_proto);
-    define_method(rt, re_ctor, "escape", NativeFn::RegExpEscape, 1);
+    install_method(rt, re_ctor, RegExpFn::Escape);
+    install_sym_getter(rt, re_ctor, SYM_WK_SPECIES, RegExpFn::Species);
 
-    // `RegExp[Symbol.species]` getter
-    let species_getter =
-        rt.alloc_native_fn("get [Symbol.species]", NativeFn::RegExpSpecies, 0, false);
-    rt.define_own_accessor_property(
-        re_ctor,
-        SYM_WK_SPECIES,
-        JsValue::from_object(species_getter),
-        JsValue::UNDEFINED,
-        PropertyAttrs::accessor(false, true),
+    install_methods(
+        rt,
+        re_proto,
+        &[
+            RegExpFn::ProtoExec,
+            RegExpFn::ProtoTest,
+            RegExpFn::ProtoToString,
+        ],
     );
 
-    // `RegExp.prototype` methods
-    define_method(rt, re_proto, "exec", NativeFn::RegExpProtoExec, 1);
-    define_method(rt, re_proto, "test", NativeFn::RegExpProtoTest, 1);
-    define_method(rt, re_proto, "toString", NativeFn::RegExpProtoToString, 0);
-
-    // `RegExp.prototype` getters
-    for (sym, getter_name, func) in [
-        (SYM_SOURCE, "get source", NativeFn::RegExpProtoSource),
-        (SYM_FLAGS, "get flags", NativeFn::RegExpProtoFlags),
-        (
-            SYM_HAS_INDICES,
-            "get hasIndices",
-            NativeFn::RegExpProtoHasIndices,
-        ),
-        (SYM_GLOBAL, "get global", NativeFn::RegExpProtoGlobal),
-        (
-            SYM_IGNORE_CASE,
-            "get ignoreCase",
-            NativeFn::RegExpProtoIgnoreCase,
-        ),
-        (
-            SYM_MULTILINE,
-            "get multiline",
-            NativeFn::RegExpProtoMultiline,
-        ),
-        (SYM_DOT_ALL, "get dotAll", NativeFn::RegExpProtoDotAll),
-        (SYM_UNICODE, "get unicode", NativeFn::RegExpProtoUnicode),
-        (
-            SYM_UNICODE_SETS,
-            "get unicodeSets",
-            NativeFn::RegExpProtoUnicodeSets,
-        ),
-        (SYM_STICKY, "get sticky", NativeFn::RegExpProtoSticky),
+    for (sym, func) in [
+        (SYM_SOURCE, RegExpFn::ProtoSource),
+        (SYM_FLAGS, RegExpFn::ProtoFlags),
+        (SYM_HAS_INDICES, RegExpFn::ProtoHasIndices),
+        (SYM_GLOBAL, RegExpFn::ProtoGlobal),
+        (SYM_IGNORE_CASE, RegExpFn::ProtoIgnoreCase),
+        (SYM_MULTILINE, RegExpFn::ProtoMultiline),
+        (SYM_DOT_ALL, RegExpFn::ProtoDotAll),
+        (SYM_UNICODE, RegExpFn::ProtoUnicode),
+        (SYM_UNICODE_SETS, RegExpFn::ProtoUnicodeSets),
+        (SYM_STICKY, RegExpFn::ProtoSticky),
     ] {
-        let g = rt.alloc_native_fn(getter_name, func, 0, false);
-        rt.define_own_accessor_property(
-            re_proto,
-            sym,
-            JsValue::from_object(g),
-            JsValue::UNDEFINED,
-            PropertyAttrs::accessor(false, true),
-        );
+        install_sym_getter(rt, re_proto, sym, func);
     }
 
-    // `RegExp.prototype` well-known Symbol hooks
-    for (sym, fn_name, func, arity) in [
-        (
-            SYM_WK_MATCH,
-            "[Symbol.match]",
-            NativeFn::RegExpProtoMatch,
-            1,
-        ),
-        (
-            SYM_WK_MATCH_ALL,
-            "[Symbol.matchAll]",
-            NativeFn::RegExpProtoMatchAll,
-            1,
-        ),
-        (
-            SYM_WK_REPLACE,
-            "[Symbol.replace]",
-            NativeFn::RegExpProtoReplace,
-            2,
-        ),
-        (
-            SYM_WK_SEARCH,
-            "[Symbol.search]",
-            NativeFn::RegExpProtoSearch,
-            1,
-        ),
-        (
-            SYM_WK_SPLIT,
-            "[Symbol.split]",
-            NativeFn::RegExpProtoSplit,
-            2,
-        ),
+    for (sym, func) in [
+        (SYM_WK_MATCH, RegExpFn::ProtoMatch),
+        (SYM_WK_MATCH_ALL, RegExpFn::ProtoMatchAll),
+        (SYM_WK_REPLACE, RegExpFn::ProtoReplace),
+        (SYM_WK_SEARCH, RegExpFn::ProtoSearch),
+        (SYM_WK_SPLIT, RegExpFn::ProtoSplit),
     ] {
-        let f = rt.alloc_native_fn(fn_name, func, arity, false);
-        rt.define_own_data_property(
-            re_proto,
-            sym,
-            JsValue::from_object(f),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
+        install_sym_method(rt, re_proto, sym, func, PropertyAttrs::METHOD_DEFAULT);
     }
 
-    // `%RegExpStringIteratorPrototype%`
     let iter_proto = rt.intrinsics.regexp_string_iterator_proto;
-    define_method(
-        rt,
-        iter_proto,
-        "next",
-        NativeFn::RegExpStringIterProtoNext,
-        0,
-    );
+    install_method(rt, iter_proto, RegExpFn::StringIterProtoNext);
     define_to_string_tag(rt, iter_proto, "RegExp String Iterator");
+}
 
-    // Global `RegExp`
-    define_data(
-        rt,
-        global,
-        "RegExp",
-        JsValue::from_object(re_ctor),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
+pub fn call_regexp_native(
+    rt: &mut Runtime,
+    func: RegExpFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
+        RegExpFn::Ctor => regexp_ctor(rt, arg(0), arg(1), is_construct),
+        RegExpFn::Escape => regexp_escape(rt, arg(0)),
+        RegExpFn::Species => Ok(this_arg),
+        RegExpFn::ProtoExec => regexp_proto_exec(rt, this_arg, arg(0)),
+        RegExpFn::ProtoTest => regexp_proto_test(rt, this_arg, arg(0)),
+        RegExpFn::ProtoToString => regexp_proto_to_string(rt, this_arg),
+        RegExpFn::ProtoSource => regexp_proto_source(rt, this_arg),
+        RegExpFn::ProtoFlags => regexp_proto_flags(rt, this_arg),
+        RegExpFn::ProtoHasIndices => regexp_flag_getter(rt, this_arg, FLAG_HAS_INDICES),
+        RegExpFn::ProtoGlobal => regexp_flag_getter(rt, this_arg, FLAG_GLOBAL),
+        RegExpFn::ProtoIgnoreCase => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_IGNORE_CASE)
+        }
+        RegExpFn::ProtoMultiline => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_MULTILINE)
+        }
+        RegExpFn::ProtoDotAll => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_DOT_ALL)
+        }
+        RegExpFn::ProtoUnicode => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_UNICODE)
+        }
+        RegExpFn::ProtoUnicodeSets => {
+            regexp_flag_getter(rt, this_arg, crate::regexp_bridge::FLAG_UNICODE_SETS)
+        }
+        RegExpFn::ProtoSticky => regexp_flag_getter(rt, this_arg, FLAG_STICKY),
+        RegExpFn::ProtoMatch => regexp_proto_match(rt, this_arg, arg(0)),
+        RegExpFn::ProtoMatchAll => regexp_proto_match_all(rt, this_arg, arg(0)),
+        RegExpFn::ProtoReplace => regexp_proto_replace(rt, this_arg, arg(0), arg(1)),
+        RegExpFn::ProtoSearch => regexp_proto_search(rt, this_arg, arg(0)),
+        RegExpFn::ProtoSplit => regexp_proto_split(rt, this_arg, arg(0), arg(1)),
+        RegExpFn::StringIterProtoNext => regexp_string_iter_next(rt, this_arg),
+    }
 }
 
 #[inline]
@@ -200,35 +166,23 @@ pub fn regexp_ctor(
         (p, f)
     } else if pattern_is_regexp {
         let p_val = rt.get_property_sym(pattern, SYM_SOURCE)?;
-        let saved = rt.shadow.sp();
         rt.root_push(p_val)?;
         let f_val = if flags.is_undefined() {
-            let r = rt.get_property_sym(pattern, SYM_FLAGS);
-            if r.is_err() {
-                rt.shadow.pop_to(saved);
-                return Err(JsThrow);
-            }
-            r?
+            rt.get_property_sym(pattern, SYM_FLAGS)?
         } else {
             flags
         };
-        let p_res = if p_val.is_undefined() {
-            Ok(String::new())
+        let p = if p_val.is_undefined() {
+            String::new()
         } else {
-            rt.to_string_rust(p_val)
+            rt.to_string_rust(p_val)?
         };
-        let f_res = match p_res {
-            Ok(p) => {
-                if f_val.is_undefined() {
-                    Ok((p, String::new()))
-                } else {
-                    rt.to_string_rust(f_val).map(|f| (p, f))
-                }
-            }
-            Err(e) => Err(e),
+        let f = if f_val.is_undefined() {
+            String::new()
+        } else {
+            rt.to_string_rust(f_val)?
         };
-        rt.shadow.pop_to(saved);
-        f_res?
+        (p, f)
     } else {
         let p = if pattern.is_undefined() {
             String::new()
@@ -343,8 +297,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
         .as_string_ref()
         .expect("regexp_builtin_exec expects string");
 
-    let saved_sp = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         rt.root_push(s_val)?;
         let length = rt.heap.get_string(s_ref).utf16_len() as u64;
         let last_index_val = rt.get_property_sym(rx_val, SYM_LAST_INDEX)?;
@@ -403,7 +356,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
             )?;
         }
 
-        let (_, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
+        let (arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
         rt.define_own_data_property(
             arr_ref,
             SYM_INDEX,
@@ -454,7 +407,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
 
         // `indices` array (`MakeIndicesArray` for ES2022 `d` flag)
         if has_indices {
-            let (_, ind_val, ind_ref) = alloc_rooted_empty_array(rt)?;
+            let (ind_val, ind_ref) = alloc_rooted_empty_array(rt)?;
             for &(gs, ge) in &groups {
                 let pair_val = if gs < 0 || ge < 0 {
                     JsValue::UNDEFINED
@@ -496,9 +449,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
         }
 
         Ok(arr_val)
-    })();
-    rt.shadow.pop_to(saved_sp);
-    res
+    })
 }
 
 /// ECMA-262 22.2.5.2.1 `RegExpExec(R, S)`.
@@ -552,11 +503,9 @@ pub fn regexp_proto_test(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) -> 
         let s = rt.to_js_string(arg0)?;
         rt.alloc_string(s)
     };
-    let saved = rt.shadow.sp();
     rt.root_push(s_val)?;
-    let res = regexp_exec(rt, this_arg, s_val);
-    rt.shadow.pop_to(saved);
-    Ok(JsValue::from_bool(!res?.is_null()))
+    let res = regexp_exec(rt, this_arg, s_val)?;
+    Ok(JsValue::from_bool(!res.is_null()))
 }
 
 /// `RegExp.prototype[Symbol.match](string)` (ECMA-262 22.2.5.6).
@@ -566,8 +515,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
         return Err(JsThrow);
     }
     let s_str = rt.to_js_string(arg0)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
         rt.root_push(s_val)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
@@ -579,7 +527,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
         let full_unicode = flags_str.contains('u') || flags_str.contains('v');
         rt.set_property_sym(this_arg, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
 
-        let (_, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+        let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
         let mut count = 0usize;
         loop {
             let result = regexp_exec(rt, this_arg, s_val)?;
@@ -624,9 +572,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
                 )?;
             }
         }
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `RegExp.prototype[Symbol.matchAll](string)` (ECMA-262 22.2.5.7).
@@ -640,8 +586,7 @@ pub fn regexp_proto_match_all(
         return Err(JsThrow);
     }
     let s_str = rt.to_js_string(arg0)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str);
         rt.root_push(s_val)?;
         let species = rt.species_constructor(this_arg, rt.intrinsics.regexp_ctor)?;
@@ -677,9 +622,7 @@ pub fn regexp_proto_match_all(
         });
         let iter_ref = rt.heap.alloc_object(obj);
         Ok(JsValue::from_object(iter_ref))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `%RegExpStringIteratorPrototype%.next()` (ECMA-262 22.2.7.2.1).
@@ -702,8 +645,7 @@ pub fn regexp_string_iter_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<
     }
     let rx_val = JsValue::from_object(data.regexp);
     let s_val = JsValue::from_string(data.string);
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let m = regexp_exec(rt, rx_val, s_val)?;
         if m.is_null() {
             if let ObjectKind::RegExpStringIterator(d) = &mut rt.heap.get_object_mut(iter_ref).kind
@@ -737,9 +679,7 @@ pub fn regexp_string_iter_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<
             d.done = true;
         }
         rt.alloc_iter_result(m, false)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `RegExp.prototype[Symbol.search](string)` (ECMA-262 22.2.5.11).
@@ -753,8 +693,7 @@ pub fn regexp_proto_search(
         return Err(JsThrow);
     }
     let s_str = rt.to_js_string(arg0)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str);
         rt.root_push(s_val)?;
         let prev_li = rt.get_property_sym(this_arg, SYM_LAST_INDEX)?;
@@ -774,9 +713,7 @@ pub fn regexp_proto_search(
         } else {
             rt.get_property_sym(result, SYM_INDEX)
         }
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `RegExp.prototype[Symbol.replace](string, replaceValue)` (ECMA-262 22.2.5.10).
@@ -799,8 +736,7 @@ pub fn regexp_proto_replace(
         JsString::empty()
     };
 
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
         rt.root_push(s_val)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
@@ -816,7 +752,7 @@ pub fn regexp_proto_replace(
 
         // Root collected matches in a single GC-traced array (1 shadow slot) so
         // strings with >16,384 matches never exhaust SHADOW_STACK_CAPACITY.
-        let (_, _results_val, results_ref) = alloc_rooted_empty_array(rt)?;
+        let (_results_val, results_ref) = alloc_rooted_empty_array(rt)?;
         let mut results_count = 0usize;
         loop {
             let result = regexp_exec(rt, this_arg, s_val)?;
@@ -854,8 +790,7 @@ pub fn regexp_proto_replace(
                 ObjectKind::Array(elems) => elems.get_val(r_idx).unwrap_or(JsValue::UNDEFINED),
                 _ => JsValue::UNDEFINED,
             };
-            let iter_sp = rt.shadow.sp();
-            let step_res = (|| -> JsResult<()> {
+            let step_res = rt.with_shadow_scope(|rt| -> JsResult<()> {
                 let len_val = rt.get_property_sym(result, SYM_LENGTH)?;
                 let n_captures = (to_length_u64(rt, len_val)? as usize).saturating_sub(1);
                 let m0_val = rt.get_property_val(result, JsValue::from_i32(0))?;
@@ -934,8 +869,7 @@ pub fn regexp_proto_replace(
                     next_source_pos = position + match_length;
                 }
                 Ok(())
-            })();
-            rt.shadow.pop_to(iter_sp);
+            });
             step_res?;
         }
         if next_source_pos < length_s {
@@ -944,9 +878,7 @@ pub fn regexp_proto_replace(
                 .push_units_to(&mut accumulated);
         }
         Ok(rt.alloc_string(JsString::from_utf16(accumulated)))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `RegExp.prototype[Symbol.split](string, limit)` (ECMA-262 22.2.5.13).
@@ -961,8 +893,7 @@ pub fn regexp_proto_split(
         return Err(JsThrow);
     }
     let s_str = rt.to_js_string(arg0)?;
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
         rt.root_push(s_val)?;
         let species = rt.species_constructor(this_arg, rt.intrinsics.regexp_ctor)?;
@@ -980,7 +911,7 @@ pub fn regexp_proto_split(
         let splitter = rt.construct_value(species, &[this_arg, new_flags_val])?;
         rt.root_push(splitter)?;
 
-        let (_, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+        let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
         let lim = if arg1.is_undefined() {
             u32::MAX
         } else {
@@ -1072,9 +1003,7 @@ pub fn regexp_proto_split(
         let tail = rt.alloc_string(s_str.slice_u16(p, size));
         push_array_elem(rt, out_ref, tail);
         Ok(out_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// ECMA-262 22.1.3.18.1 `GetSubstitution(matched, str, position, captures, namedCaptures, replacementTemplate)`.
@@ -1222,8 +1151,7 @@ pub fn string_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
     } else {
         rt.to_string_rust(arg0)?
     };
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
         rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "", None)?;
@@ -1231,9 +1159,7 @@ pub fn string_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
         rt.root_push(rx_val)?;
         let match_fn = rt.get_property_sym(rx_val, SYM_WK_MATCH)?;
         rt.call_value(match_fn, rx_val, &[s_val])
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `String.prototype.matchAll(regexp)` (ECMA-262 22.1.3.13).
@@ -1255,8 +1181,7 @@ pub fn string_proto_match_all(
     } else {
         rt.to_string_rust(arg0)?
     };
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
         rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "g", None)?;
@@ -1264,9 +1189,7 @@ pub fn string_proto_match_all(
         rt.root_push(rx_val)?;
         let match_all_fn = rt.get_property_sym(rx_val, SYM_WK_MATCH_ALL)?;
         rt.call_value(match_all_fn, rx_val, &[s_val])
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `String.prototype.search(regexp)` (ECMA-262 22.1.3.20).
@@ -1287,8 +1210,7 @@ pub fn string_proto_search(
     } else {
         rt.to_string_rust(arg0)?
     };
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
         rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "", None)?;
@@ -1296,9 +1218,7 @@ pub fn string_proto_search(
         rt.root_push(rx_val)?;
         let search_fn = rt.get_property_sym(rx_val, SYM_WK_SEARCH)?;
         rt.call_value(search_fn, rx_val, &[s_val])
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `String.prototype.replace(searchValue, replaceValue)` (ECMA-262 22.1.3.18).
@@ -1326,8 +1246,7 @@ pub fn string_proto_replace(
         return Ok(rt.alloc_string(s));
     };
     let replacement = if functional {
-        let saved = rt.shadow.sp();
-        let res = (|| -> JsResult<JsString> {
+        let res = rt.with_shadow_scope(|rt| -> JsResult<JsString> {
             let mv = rt.alloc_string(search_str.clone());
             rt.root_push(mv)?;
             let sv = rt.alloc_string(s.clone());
@@ -1338,8 +1257,7 @@ pub fn string_proto_replace(
                 &[mv, JsValue::from_number(pos as f64), sv],
             )?;
             rt.to_js_string(rv)
-        })();
-        rt.shadow.pop_to(saved);
+        });
         res?
     } else {
         get_substitution(
@@ -1399,8 +1317,7 @@ pub fn string_proto_replace_all(
         };
     }
 
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s.clone());
         rt.root_push(s_val)?;
         let search_val = rt.alloc_string(search_str.clone());
@@ -1434,9 +1351,7 @@ pub fn string_proto_replace_all(
             s.slice_u16(end_of_last, s_len).push_units_to(&mut out);
         }
         Ok(rt.alloc_string(JsString::from_utf16(out)))
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 /// `String.prototype.split(separator, limit)` (ECMA-262 22.1.3.23).
@@ -1459,15 +1374,13 @@ pub fn string_proto_split(
         to_uint32(rt.to_number(arg1)?)
     };
     let r = rt.to_js_string(arg0)?;
-    let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+    let (out_val, out_ref) = alloc_rooted_empty_array(rt)?;
     if lim == 0 {
-        rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
     if arg0.is_undefined() {
         let sv = rt.alloc_string(s);
         push_array_elem(rt, out_ref, sv);
-        rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
     let s_len = s.utf16_len();
@@ -1477,7 +1390,6 @@ pub fn string_proto_split(
             let sv = rt.alloc_string(s);
             push_array_elem(rt, out_ref, sv);
         }
-        rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
     if r_len == 0 {
@@ -1486,7 +1398,6 @@ pub fn string_proto_split(
             let sv = rt.alloc_string(s.slice_u16(i, i + 1));
             push_array_elem(rt, out_ref, sv);
         }
-        rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
     let mut len_a = 0u32;
@@ -1497,7 +1408,6 @@ pub fn string_proto_split(
         push_array_elem(rt, out_ref, sv);
         len_a += 1;
         if len_a == lim {
-            rt.shadow.pop_to(saved_sp);
             return Ok(out_val);
         }
         p = pos + r_len;
@@ -1505,7 +1415,6 @@ pub fn string_proto_split(
     }
     let tail = rt.alloc_string(s.slice_u16(p, s_len));
     push_array_elem(rt, out_ref, tail);
-    rt.shadow.pop_to(saved_sp);
     Ok(out_val)
 }
 

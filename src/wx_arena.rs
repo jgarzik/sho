@@ -75,6 +75,7 @@ pub enum WxPageState {
     Quarantined,
 }
 
+#[cfg(test)]
 impl WxPageState {
     #[inline]
     fn hw_prot_class(self) -> u8 {
@@ -88,8 +89,9 @@ impl WxPageState {
 
 /// Diagnostic snapshot of a [`WxArenaPool`] tracking fragmentation, VMA runs,
 /// syscall counts, and fail-closed quarantines.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WxArenaStats {
+pub(crate) struct WxArenaStats {
     pub total_slabs: usize,
     pub free_slabs: usize,
     pub quarantined_slabs: usize,
@@ -133,10 +135,12 @@ pub(crate) struct WxSlab {
     page_size: usize,
 }
 
-// SAFETY: Concurrent access to disjoint page ranges inside `region` is
-// serialized by the `WxPageState` state machine (`Writable` / `Reclaiming`
-// exclusive leases; `Executable` immutable reads).
+// SAFETY: Disjoint page leases inside `region` are exclusively owned by at
+// most one `WxSlabSlice` while writable/reclaiming (`WxPageState`) and shared
+// only as immutable executable code once published W^X.
 unsafe impl Send for WxSlab {}
+// SAFETY: Page transitions (`Writable` -> `Executable` -> `Reclaiming`) are
+// serialized by `WxArenaPool`'s mutex; executable pages are read-only once published.
 unsafe impl Sync for WxSlab {}
 
 impl WxSlab {
@@ -300,6 +304,7 @@ impl SlabMeta {
         runs
     }
 
+    #[cfg(test)]
     fn vma_run_count(&self) -> usize {
         let mut runs = 0usize;
         let mut prev: Option<u8> = None;
@@ -431,6 +436,7 @@ impl WxArenaPoolInner {
                 if res.is_err() {
                     // Fail closed: best-effort remove all permissions so pages can
                     // neither execute nor be written.
+                    // SAFETY: `start..start+len` lies inside `slab` and holds retired pages being quarantined.
                     let _ = unsafe { slab.protect_pages(start, len, Prot::None) };
                     outcomes.push((slab_id, start, len, false));
                 } else {
@@ -472,6 +478,7 @@ impl WxArenaPoolInner {
         drop(to_unmap);
     }
 
+    #[cfg(test)]
     fn reclaim_all_retired(&self) {
         let leases = {
             let mut st = self.lock_state();
@@ -639,6 +646,7 @@ impl WxArenaPoolInner {
             }
             Err(err) => {
                 // Fail closed: best-effort PROT_NONE and quarantine permanently.
+                // SAFETY: `page_start..page_start+page_count` lies inside `slab` and failed publication.
                 let _ = unsafe { slab.protect_pages(page_start, page_count, Prot::None) };
                 let mut st = self.lock_state();
                 st.mprotect_failures += 1;
@@ -902,13 +910,15 @@ impl WxArenaPool {
 
     /// Reclaims all `Retired` pages across all slabs via coalesced `mprotect(RW)`
     /// transitions and unmaps excess completely-free slabs.
-    pub fn reclaim_retired(&self) {
+    #[cfg(test)]
+    pub(crate) fn reclaim_retired(&self) {
         self.inner.reclaim_all_retired();
     }
 
     /// Explicitly unmaps completely-free slabs beyond `max_keep` (useful under
     /// memory pressure).
-    pub fn trim_free_slabs(&self, max_keep: usize) {
+    #[cfg(test)]
+    pub(crate) fn trim_free_slabs(&self, max_keep: usize) {
         let to_unmap = {
             let mut st = self.inner.lock_state();
             st.take_excess_free_slabs(max_keep)
@@ -918,7 +928,8 @@ impl WxArenaPool {
 
     /// Returns a point-in-time diagnostic snapshot of slab/page states,
     /// fragmentation, estimated VMA runs, and syscall counts.
-    pub fn stats(&self) -> WxArenaStats {
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> WxArenaStats {
         let st = self.inner.lock_state();
         let mut stats = WxArenaStats {
             total_slabs: st.slabs.len(),
@@ -994,6 +1005,7 @@ mod tests {
             arenas.push(pool.publish(&code).expect("publish"));
         }
         for (i, a) in arenas.iter().enumerate() {
+            // SAFETY: Test published valid `extern "C" fn() -> u32` x86-64 machine code at offset 0.
             let f: extern "C" fn() -> u32 = unsafe { a.fn_ptr(CodeOffset(0)) };
             assert_eq!(f(), 100 + i as u32);
         }
@@ -1054,6 +1066,7 @@ mod tests {
         let arenas = pool.publish_batch(&slices).expect("batch publish");
         assert_eq!(arenas.len(), 32);
         for (i, a) in arenas.iter().enumerate() {
+            // SAFETY: Test published valid `extern "C" fn() -> u32` x86-64 machine code at offset 0.
             let f: extern "C" fn() -> u32 = unsafe { a.fn_ptr(CodeOffset(0)) };
             assert_eq!(f(), i as u32);
         }
@@ -1069,6 +1082,7 @@ mod tests {
         let survivor = arenas.into_iter().last().unwrap();
         assert_eq!(pool.stats().pages_executable, 1);
         assert_eq!(pool.stats().pages_retired, 0);
+        // SAFETY: `survivor` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
         let f: extern "C" fn() -> u32 = unsafe { survivor.fn_ptr(CodeOffset(0)) };
         assert_eq!(f(), 31);
 
@@ -1108,6 +1122,7 @@ mod tests {
         let huge = vec![0xc3u8; 9 * ps];
         let big = pool.publish(&huge).expect("dedicated publish");
         assert_eq!(pool.stats().dedicated_allocs, 1);
+        // SAFETY: `big` owns live executable `extern "C" fn()` NOP-sled + `ret` machine code at offset 0.
         let f: extern "C" fn() = unsafe { big.fn_ptr(CodeOffset(0)) };
         f();
     }
@@ -1132,6 +1147,7 @@ mod tests {
 
         // Subsequent publish succeeds on fresh Free pages (never touches quarantined page).
         let ok_arena = pool.publish(&code).expect("publish after quarantine");
+        // SAFETY: `ok_arena` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
         let f: extern "C" fn() -> u32 = unsafe { ok_arena.fn_ptr(CodeOffset(0)) };
         assert_eq!(f(), 77);
 
@@ -1161,6 +1177,7 @@ mod tests {
                         let expected = tid * 1000 + iter;
                         let code = emit_const_fn(expected);
                         let arena = p.publish(&code).expect("concurrent publish");
+                        // SAFETY: `arena` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
                         let f: extern "C" fn() -> u32 = unsafe { arena.fn_ptr(CodeOffset(0)) };
                         assert_eq!(f(), expected);
                     }
@@ -1247,6 +1264,7 @@ mod tests {
                     for iter in 0..500u32 {
                         let c = emit_const_fn(tid * 1000 + iter);
                         let a = p.publish(&c).expect("conc");
+                        // SAFETY: `a` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
                         let f: extern "C" fn() -> u32 = unsafe { a.fn_ptr(CodeOffset(0)) };
                         assert_eq!(f(), tid * 1000 + iter);
                     }
@@ -1266,6 +1284,7 @@ mod tests {
         for i in 0..10_000u32 {
             let a = churn_pool.publish(&code).expect("churn");
             if i % 1000 == 0 {
+                // SAFETY: `a` owns live executable `extern "C" fn() -> u32` machine code at offset 0.
                 let f: extern "C" fn() -> u32 = unsafe { a.fn_ptr(CodeOffset(0)) };
                 assert_eq!(f(), 42);
             }

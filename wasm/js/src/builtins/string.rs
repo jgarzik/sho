@@ -1,22 +1,107 @@
 //! `String`, `StringIterator`, and URI encoding/decoding built-in dispatch.
 
-use crate::gc::{BuiltinIterator, IterKind, JsObject, NativeFn, ObjectKind, PropertyAttrs};
-use crate::intern::SYM_LENGTH;
+use crate::gc::{BuiltinIterator, IterKind, JsObject, ObjectKind, PropertyAttrs, StringFn};
+use crate::intern::{SYM_LENGTH, SYM_WK_ITERATOR};
 use crate::runtime::Runtime;
-use crate::value::{JsResult, JsThrow, JsValue, to_int32, to_integer_or_infinity};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_int32, to_integer_or_infinity};
 
 use super::array::bounded_alloc_len;
+use super::{install_global_ctor, install_method_alias, install_methods, install_sym_method};
+
+pub(super) fn install_global_uri_fns(rt: &mut Runtime, global: GcRef) {
+    install_methods(
+        rt,
+        global,
+        &[
+            StringFn::EncodeURI,
+            StringFn::EncodeURIComponent,
+            StringFn::DecodeURI,
+            StringFn::DecodeURIComponent,
+        ],
+    );
+}
+
+pub(super) fn install_string_builtins(rt: &mut Runtime, global: GcRef) {
+    let str_proto = rt.intrinsics.string_proto;
+    let str_ctor = install_global_ctor(rt, global, StringFn::Ctor, str_proto);
+    install_methods(
+        rt,
+        str_ctor,
+        &[
+            StringFn::FromCharCode,
+            StringFn::FromCodePoint,
+            StringFn::Raw,
+        ],
+    );
+    install_methods(
+        rt,
+        str_proto,
+        &[
+            StringFn::ProtoCharAt,
+            StringFn::ProtoCharCodeAt,
+            StringFn::ProtoCodePointAt,
+            StringFn::ProtoConcat,
+            StringFn::ProtoSlice,
+            StringFn::ProtoSubstring,
+            StringFn::ProtoIndexOf,
+            StringFn::ProtoLastIndexOf,
+            StringFn::ProtoIncludes,
+            StringFn::ProtoStartsWith,
+            StringFn::ProtoEndsWith,
+            StringFn::ProtoMatch,
+            StringFn::ProtoMatchAll,
+            StringFn::ProtoSearch,
+            StringFn::ProtoSplit,
+            StringFn::ProtoTrim,
+            StringFn::ProtoTrimStart,
+            StringFn::ProtoTrimEnd,
+            StringFn::ProtoToUpperCase,
+            StringFn::ProtoToLowerCase,
+            StringFn::ProtoRepeat,
+            StringFn::ProtoReplace,
+            StringFn::ProtoReplaceAll,
+            StringFn::ProtoPadStart,
+            StringFn::ProtoPadEnd,
+            StringFn::ProtoAt,
+            StringFn::ProtoIsWellFormed,
+            StringFn::ProtoToWellFormed,
+            StringFn::ProtoToString,
+        ],
+    );
+    install_method_alias(
+        rt,
+        str_proto,
+        "toLocaleLowerCase",
+        StringFn::ProtoToLowerCase,
+        0,
+    );
+    install_method_alias(
+        rt,
+        str_proto,
+        "toLocaleUpperCase",
+        StringFn::ProtoToUpperCase,
+        0,
+    );
+    install_method_alias(rt, str_proto, "valueOf", StringFn::ProtoToString, 0);
+    install_sym_method(
+        rt,
+        str_proto,
+        SYM_WK_ITERATOR,
+        StringFn::ProtoIterator,
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+}
 
 pub(super) fn call_string_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: StringFn,
     this_arg: JsValue,
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
-        NativeFn::StringCtor => {
+        StringFn::Ctor => {
             let s = if args.is_empty() {
                 crate::js_string::JsString::empty()
             } else if !is_construct && let Some(sym_id) = arg(0).as_symbol_id() {
@@ -41,35 +126,28 @@ pub(super) fn call_string_native(
                 Ok(sv)
             }
         }
-        NativeFn::StringFromCharCode => {
+        StringFn::FromCharCode => {
             let mut units = Vec::with_capacity(args.len());
             for &a in args {
                 units.push((to_int32(rt.to_number(a)?) & 0xffff) as u16);
             }
             Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(units)))
         }
-        NativeFn::StringRaw => {
+        StringFn::Raw => {
             let template = arg(0);
             if template.is_nullish() {
                 rt.throw_type_error("Cannot convert undefined or null to object");
                 return Err(JsThrow);
             }
-            let saved = rt.shadow.sp();
-            let res = (|| -> JsResult<JsValue> {
-                if rt.shadow.push(template).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(template)?;
                 let sym_raw = rt.interner.intern("raw");
                 let raw = rt.get_property_sym(template, sym_raw)?;
                 if raw.is_nullish() {
                     rt.throw_type_error("Cannot convert undefined or null to object");
                     return Err(JsThrow);
                 }
-                if rt.shadow.push(raw).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(raw)?;
                 let len_v = rt.get_property_sym(raw, SYM_LENGTH)?;
                 let len_f = to_integer_or_infinity(rt.to_number(len_v)?);
                 if len_f <= 0.0 {
@@ -91,11 +169,9 @@ pub(super) fn call_string_native(
                     }
                 }
                 Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(out)))
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
-        NativeFn::StringFromCodePoint => {
+        StringFn::FromCodePoint => {
             let mut units = Vec::with_capacity(args.len());
             for &a in args {
                 let n = rt.to_number(a)?;
@@ -114,61 +190,39 @@ pub(super) fn call_string_native(
             }
             Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(units)))
         }
-        NativeFn::StringProtoCharAt => {
+        StringFn::ProtoCharAt => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let idx_res = rt.to_number(arg(0));
+            rt.root_push(s_val)?;
+            let n = rt.to_number(arg(0))?;
             let s_ref = s_val.as_string_ref().unwrap();
-            let out = match idx_res {
-                Ok(n) => {
-                    let idx = to_integer_or_infinity(n);
-                    let ch = if idx >= 0.0 && idx.is_finite() {
-                        rt.heap
-                            .get_string(s_ref)
-                            .code_unit_at(idx as usize)
-                            .map(crate::js_string::JsString::from_code_unit)
-                    } else {
-                        None
-                    };
-                    Ok(rt.alloc_string(ch.unwrap_or_else(crate::js_string::JsString::empty)))
-                }
-                Err(JsThrow) => Err(JsThrow),
+            let idx = to_integer_or_infinity(n);
+            let ch = if idx >= 0.0 && idx.is_finite() {
+                rt.heap
+                    .get_string(s_ref)
+                    .code_unit_at(idx as usize)
+                    .map(crate::js_string::JsString::from_code_unit)
+            } else {
+                None
             };
-            rt.shadow.pop_to(saved_sp);
-            out
+            Ok(rt.alloc_string(ch.unwrap_or_else(crate::js_string::JsString::empty)))
         }
-        NativeFn::StringProtoCharCodeAt => {
+        StringFn::ProtoCharCodeAt => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let idx_res = rt.to_number(arg(0));
+            rt.root_push(s_val)?;
+            let n = rt.to_number(arg(0))?;
             let s_ref = s_val.as_string_ref().unwrap();
-            let out = match idx_res {
-                Ok(n) => {
-                    let idx = to_integer_or_infinity(n);
-                    let code = if idx >= 0.0 && idx.is_finite() {
-                        rt.heap
-                            .get_string(s_ref)
-                            .code_unit_at(idx as usize)
-                            .map(f64::from)
-                    } else {
-                        None
-                    };
-                    Ok(JsValue::from_number(code.unwrap_or(f64::NAN)))
-                }
-                Err(JsThrow) => Err(JsThrow),
+            let idx = to_integer_or_infinity(n);
+            let code = if idx >= 0.0 && idx.is_finite() {
+                rt.heap
+                    .get_string(s_ref)
+                    .code_unit_at(idx as usize)
+                    .map(f64::from)
+            } else {
+                None
             };
-            rt.shadow.pop_to(saved_sp);
-            out
+            Ok(JsValue::from_number(code.unwrap_or(f64::NAN)))
         }
-        NativeFn::StringProtoConcat => {
+        StringFn::ProtoConcat => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("String.prototype.concat called on null or undefined");
                 return Err(JsThrow);
@@ -180,302 +234,216 @@ pub(super) fn call_string_native(
             }
             Ok(rt.alloc_string(cur))
         }
-        NativeFn::StringProtoCodePointAt => {
+        StringFn::ProtoCodePointAt => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("String.prototype.codePointAt called on null or undefined");
                 return Err(JsThrow);
             }
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let idx_res = rt.to_number(arg(0));
+            rt.root_push(s_val)?;
+            let n = rt.to_number(arg(0))?;
             let s_ref = s_val.as_string_ref().unwrap();
-            let out = match idx_res {
-                Ok(n) => {
-                    let idx = to_integer_or_infinity(n);
-                    let cp = if idx >= 0.0 && idx.is_finite() {
-                        rt.heap.get_string(s_ref).code_point_at(idx as usize)
-                    } else {
-                        None
-                    };
-                    Ok(match cp {
-                        Some(c) => JsValue::from_number(f64::from(c)),
-                        None => JsValue::UNDEFINED,
-                    })
-                }
-                Err(JsThrow) => Err(JsThrow),
+            let idx = to_integer_or_infinity(n);
+            let cp = if idx >= 0.0 && idx.is_finite() {
+                rt.heap.get_string(s_ref).code_point_at(idx as usize)
+            } else {
+                None
             };
-            rt.shadow.pop_to(saved_sp);
-            out
+            Ok(match cp {
+                Some(c) => JsValue::from_number(f64::from(c)),
+                None => JsValue::UNDEFINED,
+            })
         }
-        NativeFn::StringProtoSlice => {
+        StringFn::ProtoSlice => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let res = (|| {
-                let s_ref = s_val.as_string_ref().unwrap();
-                let len = rt.heap.get_string(s_ref).utf16_len() as isize;
-                let start = if arg(0).is_undefined() {
-                    0
-                } else {
-                    to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-                };
-                let end = if arg(1).is_undefined() {
-                    len
-                } else {
-                    to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-                };
-                let a = normalize_idx(start, len);
-                let b = normalize_idx(end, len);
-                let slice_str = rt.heap.get_string(s_ref).slice_u16(a, b);
-                Ok(rt.alloc_string(slice_str))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(s_val)?;
+            let s_ref = s_val.as_string_ref().unwrap();
+            let len = rt.heap.get_string(s_ref).utf16_len() as isize;
+            let start = if arg(0).is_undefined() {
+                0
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
+            };
+            let end = if arg(1).is_undefined() {
+                len
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
+            };
+            let a = normalize_idx(start, len);
+            let b = normalize_idx(end, len);
+            let slice_str = rt.heap.get_string(s_ref).slice_u16(a, b);
+            Ok(rt.alloc_string(slice_str))
         }
-        NativeFn::StringProtoSubstring => {
+        StringFn::ProtoSubstring => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let res = (|| {
-                let s_ref = s_val.as_string_ref().unwrap();
-                let ulen = rt.heap.get_string(s_ref).utf16_len();
-                let clamp = |v: f64| -> usize {
-                    let i = to_integer_or_infinity(v);
-                    if i <= 0.0 {
-                        0
-                    } else if i >= ulen as f64 {
-                        ulen
-                    } else {
-                        i as usize
-                    }
-                };
-                let a = if arg(0).is_undefined() {
+            rt.root_push(s_val)?;
+            let s_ref = s_val.as_string_ref().unwrap();
+            let ulen = rt.heap.get_string(s_ref).utf16_len();
+            let clamp = |v: f64| -> usize {
+                let i = to_integer_or_infinity(v);
+                if i <= 0.0 {
                     0
-                } else {
-                    clamp(rt.to_number(arg(0))?)
-                };
-                let b = if arg(1).is_undefined() {
+                } else if i >= ulen as f64 {
                     ulen
                 } else {
-                    clamp(rt.to_number(arg(1))?)
-                };
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                let sub = rt.heap.get_string(s_ref).slice_u16(lo, hi);
-                Ok(rt.alloc_string(sub))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
-        }
-        NativeFn::StringProtoIndexOf => {
-            let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
+                    i as usize
                 }
-                let from_raw = if args.len() > 1 {
-                    rt.to_number(arg(1))?
-                } else {
-                    0.0
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let slen = s.utf16_len();
-                let start = if from_raw.is_nan() || from_raw <= 0.0 {
-                    0
-                } else if from_raw >= slen as f64 {
-                    slen
-                } else {
-                    from_raw as usize
-                };
-                let pos = s.index_of_u16(pat, start);
-                Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            };
+            let a = if arg(0).is_undefined() {
+                0
+            } else {
+                clamp(rt.to_number(arg(0))?)
+            };
+            let b = if arg(1).is_undefined() {
+                ulen
+            } else {
+                clamp(rt.to_number(arg(1))?)
+            };
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let sub = rt.heap.get_string(s_ref).slice_u16(lo, hi);
+            Ok(rt.alloc_string(sub))
         }
-        NativeFn::StringProtoLastIndexOf => {
+        StringFn::ProtoIndexOf => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
-                let from_num = if args.len() > 1 {
-                    Some(rt.to_number(arg(1))?)
-                } else {
-                    None
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let slen = s.utf16_len();
-                let max_pos = match from_num {
-                    Some(n) if !n.is_nan() => (n.max(0.0) as usize).min(slen),
-                    _ => slen,
-                };
-                let pos = s.last_index_of_u16(pat, max_pos);
-                Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(s_val)?;
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let from_raw = if args.len() > 1 {
+                rt.to_number(arg(1))?
+            } else {
+                0.0
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let slen = s.utf16_len();
+            let start = if from_raw.is_nan() || from_raw <= 0.0 {
+                0
+            } else if from_raw >= slen as f64 {
+                slen
+            } else {
+                from_raw as usize
+            };
+            let pos = s.index_of_u16(pat, start);
+            Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
         }
-        NativeFn::StringProtoIncludes => {
+        StringFn::ProtoLastIndexOf => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
-                let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
-                    to_integer_or_infinity(rt.to_number(arg(1))?)
-                } else {
-                    0.0
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let slen = s.utf16_len();
-                let start = if pos_raw <= 0.0 {
-                    0
-                } else if pos_raw >= slen as f64 {
-                    slen
-                } else {
-                    pos_raw as usize
-                };
-                Ok(JsValue::from_bool(s.index_of_u16(pat, start).is_some()))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(s_val)?;
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let from_num = if args.len() > 1 {
+                Some(rt.to_number(arg(1))?)
+            } else {
+                None
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let slen = s.utf16_len();
+            let max_pos = match from_num {
+                Some(n) if !n.is_nan() => (n.max(0.0) as usize).min(slen),
+                _ => slen,
+            };
+            let pos = s.last_index_of_u16(pat, max_pos);
+            Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
         }
-        NativeFn::StringProtoStartsWith => {
+        StringFn::ProtoIncludes => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
-                let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
-                    to_integer_or_infinity(rt.to_number(arg(1))?)
-                } else {
-                    0.0
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let slen = s.utf16_len();
-                let start = if pos_raw <= 0.0 {
-                    0
-                } else if pos_raw >= slen as f64 {
-                    slen
-                } else {
-                    pos_raw as usize
-                };
-                Ok(JsValue::from_bool(s.starts_with_u16(pat, start)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(s_val)?;
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                to_integer_or_infinity(rt.to_number(arg(1))?)
+            } else {
+                0.0
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let slen = s.utf16_len();
+            let start = if pos_raw <= 0.0 {
+                0
+            } else if pos_raw >= slen as f64 {
+                slen
+            } else {
+                pos_raw as usize
+            };
+            Ok(JsValue::from_bool(s.index_of_u16(pat, start).is_some()))
         }
-        NativeFn::StringProtoEndsWith => {
+        StringFn::ProtoStartsWith => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
-            let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(s_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let res = (|| {
-                let pat_val = coerce_to_string_val(rt, arg(0))?;
-                if rt.shadow.push(pat_val).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
-                let slen = rt
-                    .heap
-                    .get_string(s_val.as_string_ref().unwrap())
-                    .utf16_len();
-                let end_raw = if args.len() > 1 && !arg(1).is_undefined() {
-                    to_integer_or_infinity(rt.to_number(arg(1))?)
-                } else {
-                    slen as f64
-                };
-                let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
-                let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                let end_pos = if end_raw <= 0.0 {
-                    0
-                } else if end_raw >= slen as f64 {
-                    slen
-                } else {
-                    end_raw as usize
-                };
-                Ok(JsValue::from_bool(s.ends_with_u16(pat, end_pos)))
-            })();
-            rt.shadow.pop_to(saved_sp);
-            res
+            rt.root_push(s_val)?;
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                to_integer_or_infinity(rt.to_number(arg(1))?)
+            } else {
+                0.0
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let slen = s.utf16_len();
+            let start = if pos_raw <= 0.0 {
+                0
+            } else if pos_raw >= slen as f64 {
+                slen
+            } else {
+                pos_raw as usize
+            };
+            Ok(JsValue::from_bool(s.starts_with_u16(pat, start)))
         }
-        NativeFn::StringProtoMatch => {
-            crate::regexp_builtins::string_proto_match(rt, this_arg, arg(0))
+        StringFn::ProtoEndsWith => {
+            let s_val = coerce_to_string_val(rt, this_arg)?;
+            rt.root_push(s_val)?;
+            let pat_val = coerce_to_string_val(rt, arg(0))?;
+            rt.root_push(pat_val)?;
+            let slen = rt
+                .heap
+                .get_string(s_val.as_string_ref().unwrap())
+                .utf16_len();
+            let end_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                to_integer_or_infinity(rt.to_number(arg(1))?)
+            } else {
+                slen as f64
+            };
+            let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
+            let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
+            let end_pos = if end_raw <= 0.0 {
+                0
+            } else if end_raw >= slen as f64 {
+                slen
+            } else {
+                end_raw as usize
+            };
+            Ok(JsValue::from_bool(s.ends_with_u16(pat, end_pos)))
         }
-        NativeFn::StringProtoMatchAll => {
+        StringFn::ProtoMatch => crate::regexp_builtins::string_proto_match(rt, this_arg, arg(0)),
+        StringFn::ProtoMatchAll => {
             crate::regexp_builtins::string_proto_match_all(rt, this_arg, arg(0))
         }
-        NativeFn::StringProtoSearch => {
-            crate::regexp_builtins::string_proto_search(rt, this_arg, arg(0))
-        }
-        NativeFn::StringProtoSplit => {
+        StringFn::ProtoSearch => crate::regexp_builtins::string_proto_search(rt, this_arg, arg(0)),
+        StringFn::ProtoSplit => {
             crate::regexp_builtins::string_proto_split(rt, this_arg, arg(0), arg(1))
         }
-        NativeFn::StringProtoTrim => {
+        StringFn::ProtoTrim => {
             let s = rt.to_string_rust(this_arg)?;
             Ok(rt.alloc_string(s.trim().to_owned()))
         }
-        NativeFn::StringProtoTrimStart => {
+        StringFn::ProtoTrimStart => {
             let s = rt.to_string_rust(this_arg)?;
             Ok(rt.alloc_string(s.trim_start().to_owned()))
         }
-        NativeFn::StringProtoTrimEnd => {
+        StringFn::ProtoTrimEnd => {
             let s = rt.to_string_rust(this_arg)?;
             Ok(rt.alloc_string(s.trim_end().to_owned()))
         }
-        NativeFn::StringProtoToUpperCase => {
+        StringFn::ProtoToUpperCase => {
             let s = rt.to_string_rust(this_arg)?;
             Ok(rt.alloc_string(s.to_uppercase()))
         }
-        NativeFn::StringProtoToLowerCase => {
+        StringFn::ProtoToLowerCase => {
             let s = rt.to_string_rust(this_arg)?;
             Ok(rt.alloc_string(s.to_lowercase()))
         }
-        NativeFn::StringProtoRepeat => {
+        StringFn::ProtoRepeat => {
             let s = rt.to_string_rust(this_arg)?;
             let n = to_integer_or_infinity(rt.to_number(arg(0))?);
             if n < 0.0 || !n.is_finite() || n > 1_000_000.0 {
@@ -484,13 +452,13 @@ pub(super) fn call_string_native(
             }
             Ok(rt.alloc_string(s.repeat(n as usize)))
         }
-        NativeFn::StringProtoReplace => {
+        StringFn::ProtoReplace => {
             crate::regexp_builtins::string_proto_replace(rt, this_arg, arg(0), arg(1))
         }
-        NativeFn::StringProtoReplaceAll => {
+        StringFn::ProtoReplaceAll => {
             crate::regexp_builtins::string_proto_replace_all(rt, this_arg, arg(0), arg(1))
         }
-        NativeFn::StringProtoPadStart => {
+        StringFn::ProtoPadStart => {
             let s = rt.to_string_rust(this_arg)?;
             let target_f = to_integer_or_infinity(rt.to_number(arg(0))?);
             let target = bounded_alloc_len(rt, target_f)?;
@@ -510,7 +478,7 @@ pub(super) fn call_string_native(
             let prefix: String = pad.chars().cycle().take(needed).collect();
             Ok(rt.alloc_string(format!("{prefix}{s}")))
         }
-        NativeFn::StringProtoPadEnd => {
+        StringFn::ProtoPadEnd => {
             let s = rt.to_string_rust(this_arg)?;
             let target_f = to_integer_or_infinity(rt.to_number(arg(0))?);
             let target = bounded_alloc_len(rt, target_f)?;
@@ -530,7 +498,7 @@ pub(super) fn call_string_native(
             let suffix: String = pad.chars().cycle().take(needed).collect();
             Ok(rt.alloc_string(format!("{s}{suffix}")))
         }
-        NativeFn::StringProtoToString => {
+        StringFn::ProtoToString => {
             if let Some(s_ref) = this_arg.as_string_ref() {
                 return Ok(JsValue::from_string(s_ref));
             }
@@ -543,7 +511,7 @@ pub(super) fn call_string_native(
             rt.throw_type_error("String.prototype.toString requires a String");
             Err(JsThrow)
         }
-        NativeFn::StringProtoIterator => {
+        StringFn::ProtoIterator => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("Cannot convert undefined or null to object");
                 return Err(JsThrow);
@@ -558,12 +526,12 @@ pub(super) fn call_string_native(
             });
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
-        NativeFn::StringIterProtoNext => string_iterator_next(rt, this_arg),
-        NativeFn::EncodeURI => uri_encode(rt, arg(0), true),
-        NativeFn::EncodeURIComponent => uri_encode(rt, arg(0), false),
-        NativeFn::DecodeURI => uri_decode(rt, arg(0), true),
-        NativeFn::DecodeURIComponent => uri_decode(rt, arg(0), false),
-        NativeFn::StringProtoAt => {
+        StringFn::IterProtoNext => string_iterator_next(rt, this_arg),
+        StringFn::EncodeURI => uri_encode(rt, arg(0), true),
+        StringFn::EncodeURIComponent => uri_encode(rt, arg(0), false),
+        StringFn::DecodeURI => uri_decode(rt, arg(0), true),
+        StringFn::DecodeURIComponent => uri_decode(rt, arg(0), false),
+        StringFn::ProtoAt => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("String.prototype.at called on null or undefined");
                 return Err(JsThrow);
@@ -578,7 +546,7 @@ pub(super) fn call_string_native(
             let cu = s.code_unit_at(k as usize).unwrap_or(0);
             Ok(rt.alloc_string(crate::js_string::JsString::from_code_unit(cu)))
         }
-        NativeFn::StringProtoIsWellFormed => {
+        StringFn::ProtoIsWellFormed => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("String.prototype.isWellFormed called on null or undefined");
                 return Err(JsThrow);
@@ -587,7 +555,7 @@ pub(super) fn call_string_native(
             let units = s.to_utf16_vec();
             Ok(JsValue::from_bool(is_utf16_well_formed(&units)))
         }
-        NativeFn::StringProtoToWellFormed => {
+        StringFn::ProtoToWellFormed => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("String.prototype.toWellFormed called on null or undefined");
                 return Err(JsThrow);
@@ -597,22 +565,6 @@ pub(super) fn call_string_native(
             let fixed = to_utf16_well_formed(&units);
             Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(fixed)))
         }
-        NativeFn::StringProtoLocaleCompare => {
-            if this_arg.is_nullish() {
-                rt.throw_type_error("String.prototype.localeCompare called on null or undefined");
-                return Err(JsThrow);
-            }
-            let a = rt.to_js_string(this_arg)?.to_utf16_vec();
-            let b = rt.to_js_string(arg(0))?.to_utf16_vec();
-            let ord = match a.cmp(&b) {
-                std::cmp::Ordering::Less => -1.0,
-                std::cmp::Ordering::Equal => 0.0,
-                std::cmp::Ordering::Greater => 1.0,
-            };
-            Ok(JsValue::from_number(ord))
-        }
-
-        _ => unreachable!("unexpected NativeFn in string"),
     }
 }
 

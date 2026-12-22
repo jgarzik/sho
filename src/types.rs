@@ -695,6 +695,19 @@ impl TypeRegistry {
         None
     }
 
+    /// Returns `true` if a canonical storage type can hold a GC heap handle
+    /// (either `Any`-hierarchy or `Extern`-hierarchy via `extern.convert_any`).
+    #[inline]
+    pub(crate) fn storage_may_hold_gc_ref(&self, storage: CanonStorageType) -> bool {
+        match storage {
+            CanonStorageType::Val(CanonValType::Ref(rt)) => matches!(
+                self.top_heap_type(rt.heap),
+                Some(CanonHeapType::Any | CanonHeapType::Extern)
+            ),
+            _ => false,
+        }
+    }
+
     /// Core 3.0 heap-type subtyping (`sub <: sup`).
     pub fn is_subtype_heap(&self, sub: CanonHeapType, sup: CanonHeapType) -> bool {
         if sub == sup {

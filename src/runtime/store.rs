@@ -1,22 +1,34 @@
-use super::*;
-
-/// Atomically reserves `bytes` from `counter` without exceeding `limit`.
-#[inline]
-pub(crate) fn try_reserve_code_bytes(counter: &AtomicUsize, limit: usize, bytes: usize) -> bool {
-    let mut cur = counter.load(Ordering::Relaxed);
-    loop {
-        let Some(next) = cur.checked_add(bytes) else {
-            return false;
-        };
-        if next > limit {
-            return false;
-        }
-        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(observed) => cur = observed,
-        }
-    }
-}
+use super::abi::{
+    ExnTable, FuncEntity, FuncKind, GlobalEntity, InstanceState, MemoryEntity, TagEntity,
+    next_store_id,
+};
+use super::instantiate::{validate_memory_limits, validate_table_limits};
+use super::tier::{TierManager, TierStats};
+use super::{
+    ExnRef, ExternVal, FuncHandle, FuncTableEntry, GlobalHandle, HostCallback, HostCaller,
+    HostError, Imports, IndirectDispatchEntry, InstanceConfig, InstanceId, LinkError,
+    MIN_CALL_ARGS_SLOTS, MIN_CALL_RETS_SLOTS, MemoryHandle, MemoryView, NULL_REF, RawVal,
+    ResolvedFunc, StoreRuntime, Table, TableHandle, TagHandle, Val, ValSlot, VmCtx,
+};
+use crate::binary::{ExportKind, FuncType, GlobalType, HeapType, MemType, TableType, ValType};
+use crate::cache::CodeCache;
+use crate::compile::CompiledModule;
+use crate::cranelift::OsrEntry;
+use crate::fiber::{FiberStack, StackBounds, fiber_switch};
+use crate::gc::{GcHeap, GcObjKind, GcRef, decode_i31, storage_may_hold_gc_ref};
+use crate::memory::{LinearMemory, MemoryError};
+use crate::trap::{
+    CodeRange, MemSlab, Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack,
+    enter_jit_fn, enter_jit_ret_addr,
+};
+use crate::types::{
+    CanonFuncType, CanonHeapType, CanonRefType, CanonStorageType, CanonValType, CanonicalTypeId,
+    TypeRegistry,
+};
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Snapshot of fiber-local execution state saved across cooperative sub-fiber
 /// switches (`WASM_CTL_FIBER_*`) so traps, guard-page stack bounds, and WasmGC
@@ -81,22 +93,12 @@ pub struct Store {
     pub(super) owned_stack: Option<FiberStack>,
     pub(super) on_external_fiber: bool,
     pub(super) stack_bytes: usize,
-    pub(super) osr_enabled: bool,
-    pub(super) osr_fuel_threshold: u64,
-    pub(super) osr_mailbox: Arc<OsrMailbox>,
-    pub(super) osr_state_buf: Vec<u64>,
-    pub(super) osr_entries_count: u64,
-    pub(super) osr_code_arenas: Vec<Arc<OsrEntry>>,
-    /// Cumulative mapped W^X code bytes (shared with `DomainDynamicCodeState`
-    /// when hosted inside a `Kernel` domain so OSR and dynamic compiles draw
-    /// from one strict `max_code_bytes` budget).
-    pub(super) shared_code_bytes: Arc<AtomicUsize>,
-    pub(super) max_osr_code_bytes: usize,
+    pub(super) tier: TierManager,
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
-        self.osr_mailbox.cancelled.store(true, Ordering::Release);
+        self.tier.cancel();
     }
 }
 
@@ -134,8 +136,6 @@ impl Store {
             funcs_len: 0,
             gc_safepoint_rbp: 0,
             gc_safepoint_pc: 0,
-            bg_ready_flag: ptr::null(),
-            bg_drain_hook: None,
         });
         Self {
             id: next_store_id(),
@@ -171,14 +171,7 @@ impl Store {
             owned_stack: None,
             on_external_fiber: false,
             stack_bytes: config.stack_bytes,
-            osr_enabled: config.background_osr,
-            osr_fuel_threshold: config.osr_fuel_threshold.max(1),
-            osr_mailbox: Arc::new(OsrMailbox::new()),
-            osr_state_buf: Vec::new(),
-            osr_entries_count: 0,
-            osr_code_arenas: Vec::new(),
-            shared_code_bytes: Arc::new(AtomicUsize::new(0)),
-            max_osr_code_bytes: DEFAULT_MAX_OSR_CODE_BYTES,
+            tier: TierManager::new(config.background_osr, config.osr_fuel_threshold),
         }
     }
 
@@ -422,356 +415,13 @@ impl Store {
         if !self.code_ranges.contains(&code_range) {
             self.code_ranges.push(code_range);
         }
-        self.osr_code_arenas.push(Arc::clone(entry));
+        self.tier.osr_code_arenas.push(Arc::clone(entry));
         self.sync_runtime_pointers();
-    }
-
-    /// Drains any completed background OSR entries and auto-upgraded multi-function
-    /// modules into live instance state, enforcing `max_osr_code_bytes`.
-    pub(super) fn drain_osr_mailbox(&mut self) {
-        if !self.osr_mailbox.has_ready.load(Ordering::Acquire) {
-            return;
-        }
-        let items = self.osr_mailbox.take_ready();
-        for item in items {
-            match item {
-                OsrJobResult::Osr {
-                    inst_idx,
-                    func_idx,
-                    loop_pc,
-                    entry,
-                    elapsed_ns,
-                    mapped_bytes,
-                    finished_job,
-                } => {
-                    if inst_idx >= self.instances.len() {
-                        continue;
-                    }
-                    if finished_job {
-                        self.instances[inst_idx].osr_in_flight = false;
-                        if entry.is_none() && self.instances[inst_idx].compiled.fuel_in_r13() {
-                            self.instances[inst_idx].osr_module_upgrade_requested = false;
-                        }
-                    }
-                    let Some(osr_entry) = entry else {
-                        self.instances[inst_idx]
-                            .osr_sites_state
-                            .insert((func_idx, loop_pc), OsrSiteState::Ineligible);
-                        continue;
-                    };
-                    if !try_reserve_code_bytes(
-                        &self.shared_code_bytes,
-                        self.max_osr_code_bytes,
-                        mapped_bytes,
-                    ) {
-                        self.instances[inst_idx]
-                            .osr_sites_state
-                            .insert((func_idx, loop_pc), OsrSiteState::Ineligible);
-                        continue;
-                    }
-                    self.register_osr_entry(&osr_entry);
-                    if debug_tierup() {
-                        eprintln!(
-                            "shoken[tierup]: installed OSR entry inst={inst_idx} fn={func_idx} loop_pc={loop_pc} x64={}B time={:.2}ms",
-                            osr_entry.code_len(),
-                            elapsed_ns as f64 / 1e6
-                        );
-                    }
-                    self.instances[inst_idx]
-                        .osr_sites_state
-                        .insert((func_idx, loop_pc), OsrSiteState::Ready(osr_entry));
-                }
-                OsrJobResult::ModuleUpgrade {
-                    inst_idx,
-                    module,
-                    elapsed_ns,
-                    mapped_bytes,
-                } => {
-                    if inst_idx >= self.instances.len() {
-                        continue;
-                    }
-                    self.instances[inst_idx].osr_in_flight = false;
-                    let Some(module) = module else {
-                        continue;
-                    };
-                    if !self.instances[inst_idx].compiled.fuel_in_r13() {
-                        continue;
-                    }
-                    if !try_reserve_code_bytes(
-                        &self.shared_code_bytes,
-                        self.max_osr_code_bytes,
-                        mapped_bytes,
-                    ) {
-                        continue;
-                    }
-                    let inst_id = InstanceId {
-                        store_id: self.id,
-                        id: inst_idx as u32,
-                    };
-                    if self
-                        .upgrade_instance_code(inst_id, Arc::clone(&module))
-                        .is_ok()
-                    {
-                        if debug_tierup() {
-                            eprintln!(
-                                "shoken[tierup]: auto-upgraded hot T1 module inst={inst_idx} x64={}B time={:.2}ms",
-                                module.code_len(),
-                                elapsed_ns as f64 / 1e6
-                            );
-                        }
-                    } else {
-                        self.shared_code_bytes
-                            .fetch_sub(mapped_bytes, Ordering::AcqRel);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Evaluates hot-loop OSR state at a T1 loop fuel refill.
-    ///
-    /// - If a compiled [`OsrEntry`] for `(inst_idx, func_idx, loop_pc)` is ready,
-    ///   snapshots the T1 frame's locals and operand stack into `self.osr_state_buf`
-    ///   and returns `Some((bridge_fn, state_ptr))` for immediate transition.
-    /// - Otherwise, accumulates fuel toward `osr_fuel_threshold` and enqueues a
-    ///   targeted background OSR compile once reached.
-    ///
-    /// # Safety
-    /// `frame_rbp` must be the active T1 frame pointer for `inst_idx` at `site_id`,
-    /// with `live_r14` and `live_r15` holding any pinned locals.
-    pub(super) unsafe fn prepare_osr_transition(
-        &mut self,
-        inst_idx: usize,
-        site_id: u32,
-        frame_rbp: u64,
-        live_r14: u64,
-        live_r15: u64,
-        fuel_grant: u64,
-    ) -> Option<(
-        unsafe extern "C" fn(*mut VmCtx, *const u64) -> u64,
-        *const u64,
-    )> {
-        if !self.osr_enabled {
-            return None;
-        }
-        self.drain_osr_mailbox();
-
-        let inst = self.instances.get_mut(inst_idx)?;
-        let site = *inst
-            .t1_osr_module
-            .as_ref()?
-            .osr_sites()
-            .get(site_id as usize)?;
-        let key = (site.func_idx, site.loop_pc);
-
-        if let Some(state) = inst.osr_sites_state.get(&key) {
-            return match state {
-                OsrSiteState::Ready(entry) => {
-                    let bridge_fn = entry.bridge_fn();
-                    let num_locals = site.num_locals as usize;
-                    let stack_height = site.stack_height as usize;
-                    let total_slots = num_locals + stack_height;
-                    self.osr_state_buf.clear();
-                    self.osr_state_buf.reserve(total_slots);
-                    for i in 0..num_locals {
-                        let val = if (i as u32) == site.pinned_r14 {
-                            live_r14
-                        } else if (i as u32) == site.pinned_r15 {
-                            live_r15
-                        } else {
-                            let off = site.local_base_off - (i as i32) * 8;
-                            // SAFETY: T1 prologue allocated 8-byte slot at `rbp + off`.
-                            unsafe {
-                                *(frame_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
-                            }
-                        };
-                        self.osr_state_buf.push(val);
-                    }
-                    for s in 0..stack_height {
-                        let off = site.local_base_off - ((num_locals + s) as i32) * 8;
-                        // SAFETY: `flush_all()` spilled stack slot `s` to `rbp + off`.
-                        let val = unsafe {
-                            *(frame_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
-                        };
-                        self.osr_state_buf.push(val);
-                    }
-                    self.osr_entries_count = self.osr_entries_count.saturating_add(1);
-                    if debug_tierup() {
-                        eprintln!(
-                            "shoken[tierup]: OSR enter inst={inst_idx} fn={} loop_pc={} locals={num_locals} stack={stack_height}",
-                            site.func_idx, site.loop_pc
-                        );
-                    }
-                    debug_assert_ne!(self.osr_state_buf.as_ptr() as usize, 0);
-                    Some((bridge_fn, self.osr_state_buf.as_ptr()))
-                }
-                OsrSiteState::Compiling | OsrSiteState::Ineligible => None,
-            };
-        }
-
-        inst.t1_loop_fuel = inst.t1_loop_fuel.saturating_add(fuel_grant);
-        if inst.t1_loop_fuel < self.osr_fuel_threshold || inst.osr_in_flight {
-            return None;
-        }
-        let used_bytes = self.shared_code_bytes.load(Ordering::Acquire);
-        let rem_bytes = self.max_osr_code_bytes.saturating_sub(used_bytes);
-        if rem_bytes < OSR_CODE_PAGE_BYTES {
-            inst.osr_sites_state.insert(key, OsrSiteState::Ineligible);
-            return None;
-        }
-        let Some(validated) = inst
-            .t1_osr_module
-            .as_ref()
-            .and_then(|m| m.validated())
-            .cloned()
-        else {
-            inst.osr_sites_state.insert(key, OsrSiteState::Ineligible);
-            return None;
-        };
-        if !self.osr_mailbox.try_reserve_slot() {
-            return None;
-        }
-        let want_module_upgrade = inst.compiled.fuel_in_r13()
-            && !inst.osr_module_upgrade_requested
-            && validated.module().codes.len() > 1;
-        if want_module_upgrade {
-            inst.osr_module_upgrade_requested = true;
-        }
-        inst.osr_in_flight = true;
-        inst.osr_sites_state.insert(key, OsrSiteState::Compiling);
-
-        let mailbox = Arc::clone(&self.osr_mailbox);
-        let func_idx = site.func_idx;
-        let loop_pc = site.loop_pc;
-        let submitted = submit_bg_compile(move || {
-            if mailbox.cancelled.load(Ordering::Acquire) {
-                mailbox.cancel_slot();
-                return;
-            }
-            let t0 = Instant::now();
-            let osr_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compile_osr_entry(&validated, func_idx, loop_pc, rem_bytes)
-            }));
-            let (entry, mapped_bytes) = match osr_res {
-                Ok(Ok(Some(e))) => {
-                    let mapped = e
-                        .arena()
-                        .end()
-                        .saturating_sub(e.arena().base() as usize)
-                        .max(OSR_CODE_PAGE_BYTES);
-                    (Some(e), mapped)
-                }
-                _ => (None, 0),
-            };
-            let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            let do_mod_upgrade = want_module_upgrade
-                && entry.is_some()
-                && !mailbox.cancelled.load(Ordering::Acquire)
-                && rem_bytes > mapped_bytes;
-            // Publish the targeted OSR entry FIRST so the hot loop promotes immediately
-            // without waiting for cold sibling functions in the module.
-            mailbox.push_result(
-                OsrJobResult::Osr {
-                    inst_idx,
-                    func_idx,
-                    loop_pc,
-                    entry,
-                    elapsed_ns,
-                    mapped_bytes,
-                    finished_job: !do_mod_upgrade,
-                },
-                !do_mod_upgrade,
-            );
-            if do_mod_upgrade {
-                let t1 = Instant::now();
-                let mod_rem = rem_bytes.saturating_sub(mapped_bytes);
-                let cfg = CompileConfig {
-                    max_code_bytes: mod_rem,
-                    ..CompileConfig::default()
-                };
-                let mod_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    CompiledModule::compile_cranelift_only_with_cache(validated, cfg, None, None)
-                }));
-                match mod_res {
-                    Ok(Ok(Some(module))) => {
-                        let mod_elapsed = t1.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                        let mod_mapped = module
-                            .arena()
-                            .end()
-                            .saturating_sub(module.arena().base() as usize)
-                            .max(OSR_CODE_PAGE_BYTES);
-                        mailbox.push_result(
-                            OsrJobResult::ModuleUpgrade {
-                                inst_idx,
-                                module: Some(module),
-                                elapsed_ns: mod_elapsed,
-                                mapped_bytes: mod_mapped,
-                            },
-                            true,
-                        );
-                    }
-                    _ => {
-                        mailbox.push_result(
-                            OsrJobResult::ModuleUpgrade {
-                                inst_idx,
-                                module: None,
-                                elapsed_ns: 0,
-                                mapped_bytes: 0,
-                            },
-                            true,
-                        );
-                    }
-                }
-            }
-        });
-        if !submitted {
-            self.osr_mailbox.cancel_slot();
-            if let Some(inst) = self.instances.get_mut(inst_idx) {
-                inst.osr_in_flight = false;
-                inst.osr_sites_state.remove(&key);
-                if want_module_upgrade {
-                    inst.osr_module_upgrade_requested = false;
-                }
-            }
-        } else if debug_tierup() {
-            eprintln!(
-                "shoken[tierup]: queued OSR inst={inst_idx} fn={func_idx} loop_pc={loop_pc} mod_upgrade={want_module_upgrade}"
-            );
-        }
-        None
-    }
-
-    /// Returns `true` if `inst` is already backed by Cranelift Tier-2 code.
-    #[inline]
-    pub(crate) fn instance_is_optimized(&self, inst: InstanceId) -> bool {
-        inst.store_id == self.id
-            && self
-                .instances
-                .get(inst.id as usize)
-                .is_some_and(|st| !st.compiled.fuel_in_r13())
-    }
-
-    /// Returns the currently active [`CompiledModule`] backing `inst`.
-    #[inline]
-    pub(crate) fn instance_compiled(&self, inst: InstanceId) -> Option<Arc<CompiledModule>> {
-        if inst.store_id != self.id {
-            return None;
-        }
-        self.instances
-            .get(inst.id as usize)
-            .map(|st| Arc::clone(&st.compiled))
     }
 
     /// Returns total mid-loop OSR transitions performed by this store.
     pub fn osr_entries(&self) -> u64 {
-        self.osr_entries_count
-    }
-
-    /// Binds this store's OSR / auto-upgrade code accounting to the domain's
-    /// shared dynamic-code byte counter and cumulative limit.
-    pub(crate) fn set_shared_code_budget(&mut self, counter: Arc<AtomicUsize>, limit: usize) {
-        self.shared_code_bytes = counter;
-        self.max_osr_code_bytes = limit;
+        self.tier.stats.osr_entries
     }
 
     /// Binary-searches live and retired compiled arenas for `pc` (`[start, end]`).
@@ -877,12 +527,17 @@ impl Store {
                 });
             if let Some(offsets) = found_offsets {
                 for off in offsets {
+                    // SAFETY: `cur_rbp` is a live JIT frame pointer and `off` is a compiler-emitted
+                    // stack-map offset for a rooted `RawVal` slot inside that frame.
                     let raw_bits =
                         unsafe { *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64) };
                     self.gc.mark_raw(RawVal(raw_bits));
                 }
             }
+            // SAFETY: SysV x86-64 JIT frame chain stores saved caller `rbp` at `[cur_rbp]`
+            // and return PC at `[cur_rbp + 8]`.
             let prev_rbp = unsafe { *(cur_rbp as *const u64) };
+            // SAFETY: Return address slot sits immediately above saved `rbp` in the live JIT frame.
             let prev_ret_pc = unsafe { *(cur_rbp.wrapping_add(8) as *const u64) };
             cur_rbp = prev_rbp;
             cur_ret_pc = prev_ret_pc;
@@ -1668,20 +1323,9 @@ impl Store {
             return Vec::new();
         };
         let mut out = Vec::new();
-        match state.compiled.backing() {
-            CompiledBacking::Dynamic(d) => {
-                for exp in &d.validated.module().exports {
-                    if let Some(ev) = self.export(inst, &exp.name) {
-                        out.push((exp.name.clone(), ev));
-                    }
-                }
-            }
-            CompiledBacking::Static(s) => {
-                for exp in s.exports {
-                    if let Some(ev) = self.export(inst, exp.name) {
-                        out.push((exp.name.to_owned(), ev));
-                    }
-                }
+        for name in state.compiled.export_names() {
+            if let Some(ev) = self.export(inst, name) {
+                out.push((name.to_owned(), ev));
             }
         }
         out
@@ -2421,15 +2065,16 @@ impl Instance {
         self.store.store_rt.yield_user_data = user_data;
     }
 
-    /// Installs the lock-free background Tier-2 readiness flag and safepoint
-    /// drain callback checked on fuel refills (used by scheduler).
-    pub(crate) fn set_bg_drain_hook(
+    /// Configures cumulative W^X code quota, module size limit, and optional
+    /// persistent code cache on this instance's store [`TierManager`].
+    pub(crate) fn configure_tiering(
         &mut self,
-        ready_flag: *const AtomicBool,
-        hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
+        max_module_bytes: usize,
+        max_code_bytes: usize,
+        code_cache: Option<Arc<dyn CodeCache>>,
     ) {
-        self.store.store_rt.bg_ready_flag = ready_flag;
-        self.store.store_rt.bg_drain_hook = hook;
+        self.store
+            .configure_tiering(max_module_bytes, max_code_bytes, code_cache);
     }
 
     /// Returns a raw pointer to this instance's [`TrapFrame`].
@@ -2457,9 +2102,9 @@ impl Instance {
         self.store.osr_entries()
     }
 
-    /// Binds OSR / auto-upgrade code accounting to a shared domain byte counter.
-    pub(crate) fn set_shared_code_budget(&mut self, counter: Arc<AtomicUsize>, limit: usize) {
-        self.store.set_shared_code_budget(counter, limit);
+    /// Returns cumulative Tier-2 and OSR statistics for this instance's store.
+    pub(crate) fn tier_stats(&self) -> TierStats {
+        self.store.tier_stats()
     }
 
     /// Reads linear memory `idx` bytes.
@@ -2595,6 +2240,7 @@ pub(super) struct DirectCallArgs {
 extern "C" fn direct_call_fiber_entry(arg: *mut u8) -> ! {
     // SAFETY: `arg` points to `DirectCallArgs` pinned on the caller's stack while suspended.
     let state = unsafe { &mut *arg.cast::<DirectCallArgs>() };
+    // SAFETY: `enter_jit_fn()` is the validated JIT trampoline and all `state` pointers are live on the caller stack.
     state.code = unsafe {
         (enter_jit_fn())(
             state.trap_frame,

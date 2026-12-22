@@ -1,6 +1,7 @@
 //! ES6 NamedEvaluation, destructuring pattern binding, and property-key lowering.
 
 use crate::ast::{AssignTarget, Expr, MemberProp, Pattern, PropKey};
+use crate::error::{CompileError, CompileResult};
 use crate::value::TAG_UNDEFINED;
 
 use super::capture::is_anonymous_fn_def;
@@ -16,7 +17,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         expr: &Expr,
         dst: u32,
         name: &str,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if is_anonymous_fn_def(expr) {
             let sym = self.mc.intern_sym(name);
             self.compile_expr_named_sym(expr, dst, sym)
@@ -30,10 +31,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         expr: &Expr,
         dst: u32,
         sym: SymRef,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         self.compile_expr(expr, dst)?;
         if is_anonymous_fn_def(expr) {
-            let f = self.mc.import_fn("js_rt_set_fn_name", 3, false);
+            let f = self.mc.import_rt(crate::rt_abi::RtFn::SetFnName);
             self.body.local_get(P_RT);
             self.emit_abs_slot(dst);
             self.emit_sym_ref(sym);
@@ -47,7 +48,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         effective: u32,
         default: &Expr,
         name_hint: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if self.is_suspendable() {
             let eval_bb = self.new_gen_block();
             let join_bb = self.new_gen_block();
@@ -95,7 +96,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         pat: &Pattern,
         val_slot: u32,
         is_init: bool,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         match pat {
             Pattern::Ident(name) => {
                 if is_init {
@@ -143,7 +144,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                         MemberProp::Private(_) => {
                             let ps = key_or_priv.unwrap();
-                            let f = self.mc.import_fn("js_rt_private_set", 4, true);
+                            let f = self.mc.import_rt(crate::rt_abi::RtFn::PrivateSet);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(obj_slot);
                             self.emit_abs_slot(ps);
@@ -168,7 +169,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let next_slot = self.alloc_slot();
                 let elem_slot = self.alloc_slot();
 
-                let f_open = self.mc.import_fn("js_rt_iter_open", 4, true);
+                let f_open = self.mc.import_rt(crate::rt_abi::RtFn::IterOpen);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(val_slot);
                 self.emit_abs_slot(iter_slot);
@@ -185,7 +186,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         unwind_pc: unwind_bb,
                     });
 
-                    let f_step = self.mc.import_fn("js_rt_iter_step", 4, true);
+                    let f_step = self.mc.import_rt(crate::rt_abi::RtFn::IterStep);
                     for opt_pat in elems {
                         self.emit_store_undefined(elem_slot);
                         self.emit_slot_i32_get(open_slot);
@@ -221,8 +222,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                     }
                     if let Some(rest_pat) = rest {
-                        let f_new_arr = self.mc.import_fn("js_rt_new_array", 2, false);
-                        let f_drain = self.mc.import_fn("js_rt_iter_drain", 4, true);
+                        let f_new_arr = self.mc.import_rt(crate::rt_abi::RtFn::NewArray);
+                        let f_drain = self.mc.import_rt(crate::rt_abi::RtFn::IterDrain);
                         self.emit_slot_i32_get(open_slot);
                         self.body.if_void();
                         self.wasm_depth += 1;
@@ -264,7 +265,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     wasm_depth: unwind_depth,
                 });
 
-                let f_step = self.mc.import_fn("js_rt_iter_step", 4, true);
+                let f_step = self.mc.import_rt(crate::rt_abi::RtFn::IterStep);
                 for opt_pat in elems {
                     self.emit_store_undefined(elem_slot);
                     self.body.local_get(l_iter_open);
@@ -302,8 +303,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                 }
                 if let Some(rest_pat) = rest {
-                    let f_new_arr = self.mc.import_fn("js_rt_new_array", 2, false);
-                    let f_drain = self.mc.import_fn("js_rt_iter_drain", 4, true);
+                    let f_new_arr = self.mc.import_rt(crate::rt_abi::RtFn::NewArray);
+                    let f_drain = self.mc.import_rt(crate::rt_abi::RtFn::IterDrain);
                     self.body.local_get(l_iter_open);
                     self.body.if_void();
                     self.wasm_depth += 1;
@@ -333,7 +334,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Pattern::Object { props, rest } => {
-                let f_req = self.mc.import_fn("js_rt_require_object_coercible", 2, true);
+                let f_req = self
+                    .mc
+                    .import_rt(crate::rt_abi::RtFn::RequireObjectCoercible);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(val_slot);
                 self.body.call(f_req);
@@ -341,7 +344,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
                 let excl_slot = if rest.is_some() {
                     let s = self.alloc_slot();
-                    let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
+                    let f_new = self.mc.import_rt(crate::rt_abi::RtFn::NewArray);
                     self.body.local_get(P_RT);
                     self.emit_abs_slot(s);
                     self.body.call(f_new);
@@ -354,13 +357,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 for (k, sub) in props {
                     self.compile_prop_key_to_slot(k, key_slot)?;
                     if let Some(es) = excl_slot {
-                        let f_push = self.mc.import_fn("js_rt_array_push", 3, false);
+                        let f_push = self.mc.import_rt(crate::rt_abi::RtFn::ArrayPush);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(es);
                         self.emit_abs_slot(key_slot);
                         self.body.call(f_push);
                     }
-                    let f_get = self.mc.import_fn("js_rt_get_elem", 4, true);
+                    let f_get = self.mc.import_rt(crate::rt_abi::RtFn::GetElem);
                     self.body.local_get(P_RT);
                     self.emit_abs_slot(val_slot);
                     self.emit_abs_slot(key_slot);
@@ -371,7 +374,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 if let (Some(rest_pat), Some(es)) = (rest, excl_slot) {
                     let rest_slot = self.alloc_slot();
-                    let f_rest = self.mc.import_fn("js_rt_object_rest", 4, true);
+                    let f_rest = self.mc.import_rt(crate::rt_abi::RtFn::ObjectRest);
                     self.body.local_get(P_RT);
                     self.emit_abs_slot(val_slot);
                     self.emit_abs_slot(es);
@@ -389,7 +392,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         key: &PropKey,
         dst: u32,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         match key {
             PropKey::Ident(s) => {
                 self.emit_const_str(s, dst);
@@ -405,14 +408,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             PropKey::Computed(e) => {
                 self.compile_expr(e, dst)?;
-                let f = self.mc.import_fn("js_rt_to_property_key", 2, true);
+                let f = self.mc.import_rt(crate::rt_abi::RtFn::ToPropertyKey);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(dst);
                 self.body.call(f);
                 self.emit_check_throw();
                 Ok(())
             }
-            PropKey::Private(s) => Err(format!("SyntaxError: unexpected private name `{s}`")),
+            PropKey::Private(s) => Err(CompileError::syntax(format!(
+                "unexpected private name `{s}`"
+            ))),
         }
     }
 }

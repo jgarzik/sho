@@ -1,4 +1,17 @@
-use super::*;
+use super::{
+    ALLOC_REGS, ARG_REGS, CatchKind, CompileError, CtrlEntry, CtrlKind, FRAME_OFF_MEM0,
+    FRAME_OFF_R14, FRAME_OFF_R15, FRAME_OFF_VMCTX, FUEL, FuncCompiler, IntBinOp, MEM0, MemLoadKind,
+    OsrLoopSite, PendingCatchClause, PendingStackMap, PendingTryTable, TryTableState, VMCTX, VSlot,
+    check_compile_budget, emit_call_helper, reg_bit,
+};
+use crate::binary::{BlockType, CatchClause, Instr, MemArg, RefType, StorageType, ValType};
+use crate::gc::storage_may_hold_gc_ref;
+use crate::runtime::{MemoryView, NULL_REF, RuntimeHelpers, StoreRuntime, VmCtx};
+use crate::trap::TrapCode;
+use crate::types::CanonStorageType;
+use crate::x64::{Cc, Label, Reg, RoundMode, Xmm};
+use std::collections::HashMap;
+use std::mem::offset_of;
 
 impl<'a> FuncCompiler<'a> {
     #[inline]

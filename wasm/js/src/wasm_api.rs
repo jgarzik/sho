@@ -1,7 +1,11 @@
 //! WebAssembly JavaScript Interface (`WebAssembly` global API) backed natively
 //! by `sho.ring_enter` (`OP_MODULE_COMPILE` / `OP_MODULE_INSTANTIATE` / `OP_MODULE_UNLOAD`).
 
-use crate::gc::{ArrayBufferData, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
+use crate::builtins::{
+    define_data, define_to_string_tag, install_accessor, install_method, install_method_alias,
+    install_methods, link_ctor_proto,
+};
+use crate::gc::{ArrayBufferData, JsFunction, JsObject, ObjectKind, PropertyAttrs, WasmFn};
 use crate::host::{
     HostModuleCallError, HostModuleVal, HostWasmExport, HostWasmImport, HostWasmImportKind,
     decode_host_module_val, encode_host_module_val, host_module_call, host_module_compile,
@@ -11,7 +15,7 @@ use crate::host::{
     host_wasm_table_get, host_wasm_table_grow, host_wasm_table_new, host_wasm_table_set,
     host_wasm_table_size,
 };
-use crate::intern::{SYM_LENGTH, SYM_NAME, SYM_VALUE, SYM_WK_TO_STRING_TAG};
+use crate::intern::{SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_VALUE};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_int32};
 
@@ -120,80 +124,45 @@ pub fn install_webassembly(rt: &mut Runtime) {
     let wasm_obj = rt.alloc_object_with_proto(Some(obj_proto));
     // Attach to `global` immediately so `wasm_obj` is strongly reachable before any
     // subsequent allocations, even if called outside a `GcInhibitGuard`.
-    let sym_wasm = rt.interner.intern("WebAssembly");
-    rt.define_own_data_property(
+    define_data(
+        rt,
         global,
-        sym_wasm,
+        "WebAssembly",
         JsValue::from_object(wasm_obj),
         PropertyAttrs::METHOD_DEFAULT,
     );
-
-    let tag = rt.alloc_string("WebAssembly");
-    rt.define_own_data_property(
-        wasm_obj,
-        SYM_WK_TO_STRING_TAG,
-        tag,
-        PropertyAttrs::new(false, false, true),
-    );
+    define_to_string_tag(rt, wasm_obj, "WebAssembly");
 
     // Static methods on `WebAssembly`
-    for (name, func, arity) in [
-        ("validate", NativeFn::WasmValidate, 1),
-        ("compile", NativeFn::WasmCompile, 1),
-        ("instantiate", NativeFn::WasmInstantiate, 1),
-    ] {
-        let f = rt.alloc_native_fn(name, func, arity, false);
-        let sym = rt.interner.intern(name);
-        rt.define_own_data_property(
-            wasm_obj,
-            sym,
-            JsValue::from_object(f),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
-    }
+    install_methods(
+        rt,
+        wasm_obj,
+        &[WasmFn::Validate, WasmFn::Compile, WasmFn::Instantiate],
+    );
 
     // Error subclasses: CompileError, LinkError, RuntimeError
-    for (name, proto, ctor_fn) in [
+    for (proto, ctor_fn) in [
         (
-            "CompileError",
             rt.intrinsics.wasm_compile_error_proto,
-            NativeFn::WasmCompileErrorCtor,
+            WasmFn::CompileErrorCtor,
         ),
+        (rt.intrinsics.wasm_link_error_proto, WasmFn::LinkErrorCtor),
         (
-            "LinkError",
-            rt.intrinsics.wasm_link_error_proto,
-            NativeFn::WasmLinkErrorCtor,
-        ),
-        (
-            "RuntimeError",
             rt.intrinsics.wasm_runtime_error_proto,
-            NativeFn::WasmRuntimeErrorCtor,
+            WasmFn::RuntimeErrorCtor,
         ),
     ] {
-        let ctor = rt.alloc_native_fn(name, ctor_fn, 1, true);
-        let sym_proto = rt.interner.intern("prototype");
-        let sym_ctor = rt.interner.intern("constructor");
-        let sym_msg = rt.interner.intern("message");
-        rt.define_own_data_property(
-            ctor,
-            sym_proto,
-            JsValue::from_object(proto),
-            PropertyAttrs::new(false, false, false),
-        );
-        rt.define_own_data_property(
-            proto,
-            sym_ctor,
-            JsValue::from_object(ctor),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
+        let name = ctor_fn.meta().name;
+        let ctor = rt.alloc_native_builtin(ctor_fn);
+        link_ctor_proto(rt, ctor, proto);
         let n_val = rt.alloc_string(name);
         rt.define_own_data_property(proto, SYM_NAME, n_val, PropertyAttrs::METHOD_DEFAULT);
         let empty = rt.alloc_string("");
-        rt.define_own_data_property(proto, sym_msg, empty, PropertyAttrs::METHOD_DEFAULT);
-        let sym_name = rt.interner.intern(name);
-        rt.define_own_data_property(
+        rt.define_own_data_property(proto, SYM_MESSAGE, empty, PropertyAttrs::METHOD_DEFAULT);
+        define_data(
+            rt,
             wasm_obj,
-            sym_name,
+            name,
             JsValue::from_object(ctor),
             PropertyAttrs::METHOD_DEFAULT,
         );
@@ -201,48 +170,42 @@ pub fn install_webassembly(rt: &mut Runtime) {
 
     // `WebAssembly.Module`
     let mod_proto = rt.intrinsics.wasm_module_proto;
-    let mod_ctor = rt.alloc_native_fn("Module", NativeFn::WasmModuleCtor, 1, true);
+    let mod_ctor = rt.alloc_native_builtin(WasmFn::ModuleCtor);
     link_proto(rt, mod_ctor, mod_proto, "WebAssembly.Module");
-    for (name, func, arity) in [
-        ("exports", NativeFn::WasmModuleExports, 1),
-        ("imports", NativeFn::WasmModuleImports, 1),
-        ("customSections", NativeFn::WasmModuleCustomSections, 2),
-    ] {
-        let f = rt.alloc_native_fn(name, func, arity, false);
-        let sym = rt.interner.intern(name);
-        rt.define_own_data_property(
-            mod_ctor,
-            sym,
-            JsValue::from_object(f),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
-    }
-    let sym_mod = rt.interner.intern("Module");
-    rt.define_own_data_property(
+    install_methods(
+        rt,
+        mod_ctor,
+        &[
+            WasmFn::ModuleExports,
+            WasmFn::ModuleImports,
+            WasmFn::ModuleCustomSections,
+        ],
+    );
+    define_data(
+        rt,
         wasm_obj,
-        sym_mod,
+        "Module",
         JsValue::from_object(mod_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
     // `WebAssembly.Instance`
     let inst_proto = rt.intrinsics.wasm_instance_proto;
-    let inst_ctor = rt.alloc_native_fn("Instance", NativeFn::WasmInstanceCtor, 1, true);
+    let inst_ctor = rt.alloc_native_builtin(WasmFn::InstanceCtor);
     link_proto(rt, inst_ctor, inst_proto, "WebAssembly.Instance");
-    let sym_inst = rt.interner.intern("Instance");
-    rt.define_own_data_property(
+    define_data(
+        rt,
         wasm_obj,
-        sym_inst,
+        "Instance",
         JsValue::from_object(inst_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
     // `WebAssembly.Memory`
     let mem_proto = rt.intrinsics.wasm_memory_proto;
-    let mem_ctor = rt.alloc_native_fn("Memory", NativeFn::WasmMemoryCtor, 1, true);
+    let mem_ctor = rt.alloc_native_builtin(WasmFn::MemoryCtor);
     link_proto(rt, mem_ctor, mem_proto, "WebAssembly.Memory");
-    let mem_buf_get =
-        rt.alloc_native_fn("get buffer", NativeFn::WasmMemoryProtoGetBuffer, 0, false);
+    let mem_buf_get = rt.alloc_native_builtin(WasmFn::MemoryProtoGetBuffer);
     let sym_buf = rt.interner.intern("buffer");
     rt.define_own_accessor_property(
         mem_proto,
@@ -251,27 +214,20 @@ pub fn install_webassembly(rt: &mut Runtime) {
         JsValue::UNDEFINED,
         PropertyAttrs::accessor(true, true),
     );
-    let mem_grow = rt.alloc_native_fn("grow", NativeFn::WasmMemoryProtoGrow, 1, false);
-    let sym_grow = rt.interner.intern("grow");
-    rt.define_own_data_property(
-        mem_proto,
-        sym_grow,
-        JsValue::from_object(mem_grow),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-    let sym_mem = rt.interner.intern("Memory");
-    rt.define_own_data_property(
+    install_method(rt, mem_proto, WasmFn::MemoryProtoGrow);
+    define_data(
+        rt,
         wasm_obj,
-        sym_mem,
+        "Memory",
         JsValue::from_object(mem_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
     // `WebAssembly.Table`
     let tbl_proto = rt.intrinsics.wasm_table_proto;
-    let tbl_ctor = rt.alloc_native_fn("Table", NativeFn::WasmTableCtor, 1, true);
+    let tbl_ctor = rt.alloc_native_builtin(WasmFn::TableCtor);
     link_proto(rt, tbl_ctor, tbl_proto, "WebAssembly.Table");
-    let tbl_len_get = rt.alloc_native_fn("get length", NativeFn::WasmTableProtoGetLength, 0, false);
+    let tbl_len_get = rt.alloc_native_builtin(WasmFn::TableProtoGetLength);
     rt.define_own_accessor_property(
         tbl_proto,
         SYM_LENGTH,
@@ -279,80 +235,100 @@ pub fn install_webassembly(rt: &mut Runtime) {
         JsValue::UNDEFINED,
         PropertyAttrs::accessor(true, true),
     );
-    for (name, func, arity) in [
-        ("get", NativeFn::WasmTableProtoGet, 1),
-        ("set", NativeFn::WasmTableProtoSet, 1),
-        ("grow", NativeFn::WasmTableProtoGrow, 1),
-    ] {
-        let f = rt.alloc_native_fn(name, func, arity, false);
-        let sym = rt.interner.intern(name);
-        rt.define_own_data_property(
-            tbl_proto,
-            sym,
-            JsValue::from_object(f),
-            PropertyAttrs::METHOD_DEFAULT,
-        );
-    }
-    let sym_tbl = rt.interner.intern("Table");
-    rt.define_own_data_property(
+    install_methods(
+        rt,
+        tbl_proto,
+        &[
+            WasmFn::TableProtoGet,
+            WasmFn::TableProtoSet,
+            WasmFn::TableProtoGrow,
+        ],
+    );
+    define_data(
+        rt,
         wasm_obj,
-        sym_tbl,
+        "Table",
         JsValue::from_object(tbl_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
     // `WebAssembly.Global`
     let glb_proto = rt.intrinsics.wasm_global_proto;
-    let glb_ctor = rt.alloc_native_fn("Global", NativeFn::WasmGlobalCtor, 1, true);
+    let glb_ctor = rt.alloc_native_builtin(WasmFn::GlobalCtor);
     link_proto(rt, glb_ctor, glb_proto, "WebAssembly.Global");
-    let glb_get = rt.alloc_native_fn("get value", NativeFn::WasmGlobalProtoGetValue, 0, false);
-    let glb_set = rt.alloc_native_fn("set value", NativeFn::WasmGlobalProtoSetValue, 1, false);
-    rt.define_own_accessor_property(
+    install_accessor(
+        rt,
         glb_proto,
         SYM_VALUE,
-        JsValue::from_object(glb_get),
-        JsValue::from_object(glb_set),
+        WasmFn::GlobalProtoGetValue,
+        WasmFn::GlobalProtoSetValue,
         PropertyAttrs::accessor(true, true),
     );
-    let glb_valof = rt.alloc_native_fn("valueOf", NativeFn::WasmGlobalProtoGetValue, 0, false);
-    let sym_valof = rt.interner.intern("valueOf");
-    rt.define_own_data_property(
-        glb_proto,
-        sym_valof,
-        JsValue::from_object(glb_valof),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-    let sym_glb = rt.interner.intern("Global");
-    rt.define_own_data_property(
+    install_method_alias(rt, glb_proto, "valueOf", WasmFn::GlobalProtoGetValue, 0);
+    define_data(
+        rt,
         wasm_obj,
-        sym_glb,
+        "Global",
         JsValue::from_object(glb_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 }
 
+pub fn call_wasm_native(
+    rt: &mut Runtime,
+    func: WasmFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
+        WasmFn::Validate => wasm_validate(rt, arg(0)),
+        WasmFn::Compile => wasm_compile(rt, arg(0)),
+        WasmFn::Instantiate => wasm_instantiate(rt, arg(0), arg(1)),
+        WasmFn::CompileErrorCtor => wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_compile_error_proto,
+            "CompileError",
+            arg(0),
+            arg(1),
+        ),
+        WasmFn::LinkErrorCtor => wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_link_error_proto,
+            "LinkError",
+            arg(0),
+            arg(1),
+        ),
+        WasmFn::RuntimeErrorCtor => wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_runtime_error_proto,
+            "RuntimeError",
+            arg(0),
+            arg(1),
+        ),
+        WasmFn::ModuleCtor => wasm_module_ctor(rt, is_construct, arg(0)),
+        WasmFn::ModuleExports => wasm_module_exports(rt, arg(0)),
+        WasmFn::ModuleImports => wasm_module_imports(rt, arg(0)),
+        WasmFn::ModuleCustomSections => wasm_module_custom_sections(rt, arg(0), arg(1)),
+        WasmFn::InstanceCtor => wasm_instance_ctor(rt, is_construct, arg(0), arg(1)),
+        WasmFn::MemoryCtor => wasm_memory_ctor(rt, is_construct, arg(0)),
+        WasmFn::MemoryProtoGetBuffer => wasm_memory_get_buffer(rt, this_arg),
+        WasmFn::MemoryProtoGrow => wasm_memory_grow(rt, this_arg, arg(0)),
+        WasmFn::TableCtor => wasm_table_ctor(rt, is_construct, arg(0), args.get(1).copied()),
+        WasmFn::TableProtoGetLength => wasm_table_get_length(rt, this_arg),
+        WasmFn::TableProtoGet => wasm_table_get(rt, this_arg, arg(0)),
+        WasmFn::TableProtoSet => wasm_table_set(rt, this_arg, arg(0), args.get(1).copied()),
+        WasmFn::TableProtoGrow => wasm_table_grow(rt, this_arg, arg(0), args.get(1).copied()),
+        WasmFn::GlobalCtor => wasm_global_ctor(rt, is_construct, arg(0), args.get(1).copied()),
+        WasmFn::GlobalProtoGetValue => wasm_global_get_value(rt, this_arg),
+        WasmFn::GlobalProtoSetValue => wasm_global_set_value(rt, this_arg, arg(0)),
+    }
+}
+
 fn link_proto(rt: &mut Runtime, ctor: GcRef, proto: GcRef, tag: &str) {
-    let sym_proto = rt.interner.intern("prototype");
-    let sym_ctor = rt.interner.intern("constructor");
-    rt.define_own_data_property(
-        ctor,
-        sym_proto,
-        JsValue::from_object(proto),
-        PropertyAttrs::new(false, false, false),
-    );
-    rt.define_own_data_property(
-        proto,
-        sym_ctor,
-        JsValue::from_object(ctor),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-    let tag_val = rt.alloc_string(tag);
-    rt.define_own_data_property(
-        proto,
-        SYM_WK_TO_STRING_TAG,
-        tag_val,
-        PropertyAttrs::new(false, false, true),
-    );
+    link_ctor_proto(rt, ctor, proto);
+    define_to_string_tag(rt, proto, tag);
 }
 
 fn throw_wasm_error(rt: &mut Runtime, proto: GcRef, name: &str, msg: &str) -> JsThrow {
@@ -373,7 +349,7 @@ pub fn wasm_error_ctor(
     msg_arg: JsValue,
     options_arg: JsValue,
 ) -> JsResult<JsValue> {
-    crate::es_modern::make_error_instance(rt, proto, name, msg_arg, options_arg)
+    crate::builtins::make_error_instance(rt, proto, name, msg_arg, options_arg)
 }
 
 /// Extracts raw bytes from an `ArrayBuffer`, `TypedArray`, or `DataView` (`BufferSource`).
@@ -901,10 +877,9 @@ fn parse_wasm_metadata(bytes: &[u8]) -> ParsedWasmMetadata {
 }
 
 fn compile_wasm_module_obj(rt: &mut Runtime, bytes: &[u8]) -> JsResult<GcRef> {
-    const RING_ELIMIT: i32 = -4;
     let mod_id = match host_module_compile(bytes) {
         Ok(id) => id,
-        Err(RING_ELIMIT) => {
+        Err(sho_abi::ring::RING_ELIMIT) => {
             // Reclaim unreachable `WebAssembly.Module` handles via GC (`OP_MODULE_UNLOAD`)
             // and retry once before surfacing `CompileError`.
             rt.gc_collect();
@@ -1097,7 +1072,7 @@ fn sync_single_memory_from_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()
             Some(d) => d,
             None => {
                 let saved = rt.shadow.sp();
-                if rt.shadow.push(JsValue::from_object(mem_ref)).is_some() {
+                if rt.try_root_push(JsValue::from_object(mem_ref)).is_some() {
                     rt.gc_collect();
                     rt.shadow.pop_to(saved);
                 }
@@ -1251,6 +1226,8 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
     let Some((cb_fn, sig)) = rt.wasm_import_callbacks.get(&cb_id).cloned() else {
         return -1;
     };
+    // SAFETY: `shoken` invoked this JS import trampoline with `buf_ptr` and
+    // `buf_len` pointing to an initialized buffer in guest linear memory.
     let wire_in: Vec<u8> = unsafe {
         std::slice::from_raw_parts(buf_ptr as usize as *const u8, buf_len as usize).to_vec()
     };
@@ -1286,14 +1263,14 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
     }
 
     let saved = rt.shadow.sp();
-    if rt.shadow.push(cb_fn).is_none() {
+    if rt.try_root_push(cb_fn).is_none() {
         rt.wasm_externref_pins.truncate(arg_pins_base);
         return -1;
     }
     let mut js_args = Vec::with_capacity(argc);
     for hv in raw_args {
         let jv = unmarshal_wasm_val(rt, hv);
-        if rt.shadow.push(jv).is_none() {
+        if rt.try_root_push(jv).is_none() {
             rt.wasm_externref_pins.truncate(arg_pins_base);
             rt.shadow.pop_to(saved);
             return -1;
@@ -1315,7 +1292,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
             return -1;
         }
     };
-    if rt.shadow.push(ret_val).is_none() {
+    if rt.try_root_push(ret_val).is_none() {
         sync_all_wasm_memories_to_host(rt);
         rt.shadow.pop_to(saved);
         return -1;
@@ -1336,7 +1313,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
                     return -1;
                 }
             };
-            if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+            if rt.try_root_push(iter).is_none() || rt.try_root_push(next_fn).is_none() {
                 sync_all_wasm_memories_to_host(rt);
                 rt.throw_range_error("Maximum call stack size exceeded");
                 rt.wasm_import_threw = true;
@@ -1350,7 +1327,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
                 match rt.iterator_step(iter, next_fn) {
                     Ok(Some(item)) => {
                         let item_sp = rt.shadow.sp();
-                        if rt.shadow.push(item).is_none() {
+                        if rt.try_root_push(item).is_none() {
                             rt.throw_range_error("Maximum call stack size exceeded");
                             let _ = rt.iterator_close(iter, true);
                             res = Err(JsThrow);
@@ -1429,14 +1406,7 @@ fn instantiate_wasm_module_obj(
         return Err(JsThrow);
     }
 
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(JsValue::from_object(mod_ref)).is_none()
-        || rt.shadow.push(import_obj).is_none()
-    {
-        rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[JsValue::from_object(mod_ref), import_obj])?;
 
     let mut added_cb_ids: Vec<u32> = Vec::new();
     let mut callback_vals: Vec<JsValue> = Vec::new();
@@ -1467,10 +1437,7 @@ fn instantiate_wasm_module_obj(
                     {
                         let table_slot = w.table_slot;
                         imported_deps.push(r);
-                        if rt.shadow.push(val).is_none() {
-                            rt.throw_range_error("Maximum call stack size exceeded");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(val)?;
                         HostWasmImportKind::FuncSlot(table_slot)
                     } else if rt.is_callable(val) {
                         let Some(sig) = imp.sig.clone() else {
@@ -1484,10 +1451,7 @@ fn instantiate_wasm_module_obj(
                                 ),
                             ));
                         };
-                        if rt.shadow.push(val).is_none() {
-                            rt.throw_range_error("Maximum call stack size exceeded");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(val)?;
                         let cb_id = rt.next_wasm_cb_id;
                         rt.next_wasm_cb_id = rt.next_wasm_cb_id.wrapping_add(1).max(1);
                         rt.wasm_import_callbacks.insert(cb_id, (val, sig));
@@ -1544,10 +1508,7 @@ fn instantiate_wasm_module_obj(
                     };
                     if is_funcref {
                         shared_ref_containers.push(r);
-                        if rt.shadow.push(val).is_none() {
-                            rt.throw_range_error("Maximum call stack size exceeded");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(val)?;
                     }
                     HostWasmImportKind::Table(hid)
                 }
@@ -1569,10 +1530,7 @@ fn instantiate_wasm_module_obj(
                         let is_funcref = g.val_type == WasmValType::FuncRef;
                         if is_funcref {
                             shared_ref_containers.push(r);
-                            if rt.shadow.push(val).is_none() {
-                                rt.throw_range_error("Maximum call stack size exceeded");
-                                return Err(JsThrow);
-                            }
+                            rt.root_push(val)?;
                         }
                         HostWasmImportKind::Global(hid)
                     } else if !imp.mutable
@@ -1658,7 +1616,6 @@ fn instantiate_wasm_module_obj(
             let _ = host_wasm_res_free(3, hid);
         }
         rt.wasm_externref_pins.truncate(saved_pins);
-        rt.shadow.pop_to(saved);
         return Err(e);
     }
 
@@ -1678,7 +1635,6 @@ fn instantiate_wasm_module_obj(
                 for cb_id in added_cb_ids {
                     rt.wasm_import_callbacks.remove(&cb_id);
                 }
-                rt.shadow.pop_to(saved);
                 return Err(e);
             }
             exps
@@ -1690,7 +1646,6 @@ fn instantiate_wasm_module_obj(
             for hid in temp_host_globals {
                 let _ = host_wasm_res_free(3, hid);
             }
-            rt.shadow.pop_to(saved);
             if import_threw {
                 return Err(JsThrow);
             }
@@ -1708,7 +1663,6 @@ fn instantiate_wasm_module_obj(
             for hid in temp_host_globals {
                 let _ = host_wasm_res_free(3, hid);
             }
-            rt.shadow.pop_to(saved);
             return Err(throw_wasm_error(
                 rt,
                 rt.intrinsics.wasm_link_error_proto,
@@ -1726,18 +1680,10 @@ fn instantiate_wasm_module_obj(
         callbacks: callback_vals,
         deps: imported_deps,
     }));
-    if rt.shadow.push(JsValue::from_object(inst_ref)).is_none() {
-        rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(JsValue::from_object(inst_ref))?;
 
     let exports_obj = rt.alloc_object_with_proto(None);
-    if rt.shadow.push(JsValue::from_object(exports_obj)).is_none() {
-        rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(JsValue::from_object(exports_obj))?;
 
     for (i, exp) in exports_meta.iter().enumerate() {
         let Some(&he) = host_exports.get(i) else {
@@ -1785,13 +1731,7 @@ fn instantiate_wasm_module_obj(
                 JsValue::from_object(fn_ref)
             }
             ("memory", HostWasmExport::Memory(hid)) => {
-                let mem_ref = match wrap_host_memory(rt, hid, exp.maximum) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        rt.shadow.pop_to(saved);
-                        return Err(e);
-                    }
-                };
+                let mem_ref = wrap_host_memory(rt, hid, exp.maximum)?;
                 JsValue::from_object(mem_ref)
             }
             ("table", HostWasmExport::Table(hid)) => {
@@ -1843,7 +1783,6 @@ fn instantiate_wasm_module_obj(
         JsValue::from_object(exports_obj),
         PropertyAttrs::new(false, true, false),
     );
-    rt.shadow.pop_to(saved);
     Ok(inst_ref)
 }
 
@@ -1852,14 +1791,13 @@ fn instantiate_wasm_module_obj(
 // ---------------------------------------------------------------------------
 
 pub fn wasm_validate(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
-    const RING_ELIMIT: i32 = -4;
     let bytes = extract_buffer_source(rt, bytes_val)?;
     match host_module_compile(&bytes) {
         Ok(id) => {
             let _ = host_module_unload(id);
             Ok(JsValue::TRUE)
         }
-        Err(RING_ELIMIT) => {
+        Err(sho_abi::ring::RING_ELIMIT) => {
             rt.gc_collect();
             match host_module_compile(&bytes) {
                 Ok(id) => {
@@ -1890,11 +1828,7 @@ pub fn wasm_module_ctor(
 pub fn wasm_compile(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
     let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let prom_val = JsValue::from_object(prom_ref);
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(prom_val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(prom_val)?;
     let res =
         extract_buffer_source(rt, bytes_val).and_then(|bytes| compile_wasm_module_obj(rt, &bytes));
     match res {
@@ -1905,7 +1839,6 @@ pub fn wasm_compile(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
             rt.reject_promise(prom_ref, exc);
         }
     }
-    rt.shadow.pop_to(saved);
     Ok(prom_val)
 }
 
@@ -1934,12 +1867,7 @@ pub fn wasm_instantiate(
 ) -> JsResult<JsValue> {
     let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let prom_val = JsValue::from_object(prom_ref);
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(prom_val).is_none() || rt.shadow.push(import_obj).is_none() {
-        rt.shadow.pop_to(saved);
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push_all(&[prom_val, import_obj])?;
 
     let is_mod = first_arg
         .as_object_ref()
@@ -1951,15 +1879,9 @@ pub fn wasm_instantiate(
     } else {
         extract_buffer_source(rt, first_arg).and_then(|bytes| {
             let mod_ref = compile_wasm_module_obj(rt, &bytes)?;
-            if rt.shadow.push(JsValue::from_object(mod_ref)).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(JsValue::from_object(mod_ref))?;
             let inst_ref = instantiate_wasm_module_obj(rt, mod_ref, import_obj)?;
-            if rt.shadow.push(JsValue::from_object(inst_ref)).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(JsValue::from_object(inst_ref))?;
             let pair = rt.alloc_ordinary_object();
             let pair_ref = pair.as_object_ref().unwrap();
             let sym_m = rt.interner.intern("module");
@@ -1988,7 +1910,6 @@ pub fn wasm_instantiate(
             rt.reject_promise(prom_ref, exc);
         }
     }
-    rt.shadow.pop_to(saved);
     Ok(prom_val)
 }
 
@@ -2002,11 +1923,7 @@ pub fn wasm_module_exports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
     };
     let arr = rt.alloc_array(Vec::with_capacity(exports.len()));
     let arr_ref = arr.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(arr).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(arr)?;
     let sym_kind = rt.interner.intern("kind");
     for e in exports {
         let o = rt.alloc_ordinary_object();
@@ -2020,7 +1937,6 @@ pub fn wasm_module_exports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
         let k = rt.alloc_string(e.kind);
         rt.define_own_data_property(oref, sym_kind, k, PropertyAttrs::DATA_DEFAULT);
     }
-    rt.shadow.pop_to(saved);
     Ok(arr)
 }
 
@@ -2034,11 +1950,7 @@ pub fn wasm_module_imports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
     };
     let arr = rt.alloc_array(Vec::with_capacity(imports.len()));
     let arr_ref = arr.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(arr).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(arr)?;
     let sym_mod = rt.interner.intern("module");
     let sym_kind = rt.interner.intern("kind");
     for imp in imports {
@@ -2054,7 +1966,6 @@ pub fn wasm_module_imports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
         let k = rt.alloc_string(imp.kind);
         rt.define_own_data_property(oref, sym_kind, k, PropertyAttrs::DATA_DEFAULT);
     }
-    rt.shadow.pop_to(saved);
     Ok(arr)
 }
 
@@ -2073,11 +1984,7 @@ pub fn wasm_module_custom_sections(
     let target = rt.to_string_rust(name_val)?;
     let arr = rt.alloc_array(Vec::new());
     let arr_ref = arr.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(arr).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(arr)?;
     for (name, data) in sections {
         if name == target {
             rt.maybe_gc();
@@ -2096,7 +2003,6 @@ pub fn wasm_module_custom_sections(
             }
         }
     }
-    rt.shadow.pop_to(saved);
     Ok(arr)
 }
 
@@ -2233,7 +2139,7 @@ pub fn wasm_memory_grow(
             };
         if !can_reserve {
             let saved = rt.shadow.sp();
-            if rt.shadow.push(JsValue::from_object(r)).is_some() {
+            if rt.try_root_push(JsValue::from_object(r)).is_some() {
                 rt.gc_collect();
                 rt.shadow.pop_to(saved);
             }
@@ -2395,17 +2301,12 @@ pub fn wasm_table_ctor(
         return Err(JsThrow);
     }
     let fill = coerce_wasm_ref_val(rt, element, init_elem)?;
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(fill).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(fill)?;
     let saved_pins = rt.wasm_externref_pins.len();
     let host_init = match marshal_js_val_for_wasm(rt, element, fill) {
         Ok(v) => v,
         Err(e) => {
             rt.wasm_externref_pins.truncate(saved_pins);
-            rt.shadow.pop_to(saved);
             return Err(e);
         }
     };
@@ -2418,14 +2319,7 @@ pub fn wasm_table_ctor(
         other => other,
     };
     rt.wasm_externref_pins.truncate(saved_pins);
-    let host_id =
-        match host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Table") {
-            Ok(id) => id,
-            Err(e) => {
-                rt.shadow.pop_to(saved);
-                return Err(e);
-            }
-        };
+    let host_id = host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Table")?;
     let mut linked_instances = Vec::new();
     if let Some(fr) = fill.as_object_ref()
         && let ObjectKind::Function(JsFunction::WasmExportFn(w)) = &rt.heap.get_object(fr).kind
@@ -2446,7 +2340,6 @@ pub fn wasm_table_ctor(
         linked_instances,
     }));
     let tbl_ref = rt.heap.alloc_object(tbl);
-    rt.shadow.pop_to(saved);
     if let Some(hid) = host_id {
         rt.wasm_host_tables.insert(hid, tbl_ref);
     }
@@ -2706,31 +2599,19 @@ pub fn wasm_global_ctor(
     let mut_v = rt.get_property_sym(desc, sym_mut)?;
     let mutable = rt.to_boolean(mut_v);
     let coerced = coerce_wasm_global_val(rt, val_type, init_val.filter(|v| !v.is_undefined()))?;
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(coerced).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(coerced)?;
     let saved_pins = rt.wasm_externref_pins.len();
     let host_init = match marshal_js_val_for_wasm(rt, val_type, coerced) {
         Ok(v) => v,
         Err(e) => {
             rt.wasm_externref_pins.truncate(saved_pins);
-            rt.shadow.pop_to(saved);
             return Err(e);
         }
     };
     let val_tag = val_type_to_wire_tag(val_type).unwrap_or(0);
     let host_id_res = host_wasm_global_new(val_tag, mutable, host_init);
     rt.wasm_externref_pins.truncate(saved_pins);
-    let host_id =
-        match host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Global") {
-            Ok(id) => id,
-            Err(e) => {
-                rt.shadow.pop_to(saved);
-                return Err(e);
-            }
-        };
+    let host_id = host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Global")?;
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.wasm_global_proto));
     obj.kind = ObjectKind::WasmGlobal(Box::new(WasmGlobalData {
         host_id,
@@ -2740,7 +2621,6 @@ pub fn wasm_global_ctor(
         linked_instances: Vec::new(),
     }));
     let g_ref = rt.heap.alloc_object(obj);
-    rt.shadow.pop_to(saved);
     if let Some(hid) = host_id {
         rt.wasm_host_globals.insert(hid, g_ref);
     }
@@ -2785,25 +2665,19 @@ pub fn wasm_global_set_value(
         return Err(JsThrow);
     }
     let coerced = coerce_wasm_global_val(rt, vt, Some(val))?;
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(coerced).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(coerced)?;
     if let Some(hid) = host_id {
         let saved_pins = rt.wasm_externref_pins.len();
         let hv = match marshal_js_val_for_wasm(rt, vt, coerced) {
             Ok(v) => v,
             Err(e) => {
                 rt.wasm_externref_pins.truncate(saved_pins);
-                rt.shadow.pop_to(saved);
                 return Err(e);
             }
         };
         let set_res = host_wasm_global_set(hid, hv);
         rt.wasm_externref_pins.truncate(saved_pins);
         if set_res.is_err() {
-            rt.shadow.pop_to(saved);
             rt.throw_type_error("Failed to update WebAssembly.Global value");
             return Err(JsThrow);
         }
@@ -2811,7 +2685,6 @@ pub fn wasm_global_set_value(
     if let ObjectKind::WasmGlobal(g) = &mut rt.heap.get_object_mut(r).kind {
         g.value = coerced;
     }
-    rt.shadow.pop_to(saved);
     Ok(JsValue::UNDEFINED)
 }
 
@@ -2836,7 +2709,7 @@ fn synthesize_funcref_wrapper(rt: &mut Runtime, slot: u32) -> JsValue {
     let arity = sig.params.len() as f64;
     let saved = rt.shadow.sp();
     if let Some(m) = mod_ref
-        && rt.shadow.push(JsValue::from_object(m)).is_none()
+        && rt.try_root_push(JsValue::from_object(m)).is_none()
     {
         return JsValue::NULL;
     }
@@ -2971,7 +2844,7 @@ pub fn call_wasm_export_fn(
             let arr = rt.alloc_array(Vec::with_capacity(n));
             let arr_ref = arr.as_object_ref().unwrap();
             let saved = rt.shadow.sp();
-            if rt.shadow.push(arr).is_none() {
+            if rt.try_root_push(arr).is_none() {
                 rt.wasm_externref_pins.truncate(saved_pins);
                 rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);

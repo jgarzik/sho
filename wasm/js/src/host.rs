@@ -3,178 +3,7 @@
 //! All kernel interactions (logging, bounded IPC, and capability-gated dynamic
 //! WebAssembly loading) flow through the single `sho.ring_enter` import.
 
-pub const OP_LOG: u16 = 1;
-pub const OP_IPC_SEND: u16 = 2;
-pub const OP_IPC_RECV: u16 = 3;
-pub const OP_TIMEOUT: u16 = 4;
-pub const OP_CANCEL: u16 = 5;
-#[cfg(target_arch = "wasm32")]
-const OP_MODULE_COMPILE: u16 = 6;
-#[cfg(target_arch = "wasm32")]
-const OP_MODULE_INSTANTIATE: u16 = 7;
-#[cfg(target_arch = "wasm32")]
-const OP_MODULE_UNLOAD: u16 = 8;
-pub const OP_CLOCK_NOW: u16 = 9;
-#[cfg(target_arch = "wasm32")]
-const OP_MODULE_CALL: u16 = 10;
-#[cfg(target_arch = "wasm32")]
-const OP_WASM_CTL: u16 = 11;
-pub const OP_RANDOM_BYTES: u16 = 12;
-pub const OP_IO_CLOSE: u16 = 13;
-pub const OP_FS_OPENAT: u16 = 14;
-pub const OP_FS_READ: u16 = 15;
-pub const OP_FS_WRITE: u16 = 16;
-pub const OP_FS_STAT: u16 = 17;
-pub const OP_FS_READDIR: u16 = 18;
-pub const OP_FS_MKDIR: u16 = 19;
-pub const OP_FS_RENAME: u16 = 20;
-pub const OP_FS_UNLINK: u16 = 21;
-pub const OP_FS_FSYNC: u16 = 22;
-pub const OP_NET_SOCKET: u16 = 23;
-pub const OP_NET_BIND: u16 = 24;
-pub const OP_NET_LISTEN: u16 = 25;
-pub const OP_NET_ACCEPT: u16 = 26;
-pub const OP_NET_CONNECT: u16 = 27;
-pub const OP_NET_SEND: u16 = 28;
-pub const OP_NET_RECV: u16 = 29;
-pub const OP_NET_SHUTDOWN: u16 = 30;
-pub const OP_NET_SOCKOPT: u16 = 31;
-pub const OP_DNS_RESOLVE: u16 = 32;
-pub const OP_PROC_INFO: u16 = 33;
-pub const OP_PROC_SPAWN: u16 = 34;
-pub const OP_PROC_WAIT: u16 = 35;
-pub const OP_PROC_KILL: u16 = 36;
-pub const OP_IPC_CALL: u16 = 37;
-pub const OP_IO_POLL: u16 = 38;
-pub const OP_FS_TRUNCATE: u16 = 39;
-pub const OP_FS_UTIMENS: u16 = 40;
-pub const OP_FS_LINK: u16 = 41;
-pub const OP_FS_SYMLINK: u16 = 42;
-pub const OP_FS_READLINK: u16 = 43;
-
-pub const CLOCK_REALTIME_NS: u16 = 1;
-pub const CLOCK_MONOTONIC_NS: u16 = 2;
-pub const CLOCK_REALTIME_RES: u16 = 3;
-pub const CLOCK_MONOTONIC_RES: u16 = 4;
-
-pub const IO_POLL_IN: u16 = 1 << 0;
-pub const IO_POLL_OUT: u16 = 1 << 1;
-pub const IO_POLL_ERR: u16 = 1 << 2;
-pub const IO_POLL_HUP: u16 = 1 << 3;
-pub const IO_POLL_RDHUP: u16 = 1 << 4;
-
-pub const IPC_CALL_DRAIN_REPLY: u16 = 1 << 0;
-
-pub const RING_OK: i32 = 0;
-pub const RING_MORE: i32 = 1;
-pub const RING_EPERM: i32 = -1;
-pub const RING_ECLOSED: i32 = -2;
-pub const RING_EFAULT: i32 = -3;
-pub const RING_ELIMIT: i32 = -4;
-pub const RING_EBUFFER_TOO_SMALL: i32 = -5;
-pub const RING_EINVAL: i32 = -6;
-pub const RING_ECANCELED: i32 = -7;
-pub const RING_ENOENT: i32 = -8;
-#[cfg(target_arch = "wasm32")]
-const RING_ETRAP: i32 = -9;
-pub const RING_EIO: i32 = -10;
-
-pub const FS_OPEN_READ: u16 = 1 << 0;
-pub const FS_OPEN_WRITE: u16 = 1 << 1;
-pub const FS_OPEN_CREATE: u16 = 1 << 2;
-pub const FS_OPEN_TRUNC: u16 = 1 << 3;
-pub const FS_OPEN_APPEND: u16 = 1 << 4;
-pub const FS_OPEN_EXCL: u16 = 1 << 5;
-pub const FS_OPEN_DIRECTORY: u16 = 1 << 6;
-pub const FS_OPEN_NOFOLLOW: u16 = 1 << 7;
-pub const FS_STAT_NOFOLLOW: u16 = 1 << 0;
-pub const FS_UNLINK_DIR: u16 = 1 << 0;
-pub const FS_FSYNC_DATA: u16 = 1 << 0;
-pub const FS_LINK_FOLLOW: u16 = 1 << 0;
-pub const FS_UTIME_NOW: i64 = 0x3fff_ffff;
-pub const FS_UTIME_OMIT: i64 = 0x3fff_fffe;
-pub const FS_STAT_RECORD_SIZE: usize = 88;
-pub const MAX_IO_CHUNK_BYTES: usize = 1024 * 1024;
-pub const MAX_RANDOM_BYTES: usize = 64 * 1024;
-
-pub const NET_AF_INET: u16 = 1;
-pub const NET_AF_INET6: u16 = 2;
-pub const NET_AF_UNIX: u16 = 3;
-pub const NET_SOCK_STREAM: u16 = 1 << 8;
-pub const NET_SOCK_DGRAM: u16 = 2 << 8;
-pub const NET_ACCEPT_MULTISHOT: u16 = 1 << 0;
-pub const NET_MSG_ADDR: u16 = 1 << 0;
-pub const NET_SEND_NONBLOCK: u16 = 1 << 1;
-pub const NET_SHUT_RD: u16 = 0;
-pub const NET_SHUT_WR: u16 = 1;
-pub const NET_SHUT_RDWR: u16 = 2;
-pub const NET_SOCKOPT_SET: u16 = 1;
-pub const NET_SOCKOPT_GET: u16 = 2;
-pub const NET_SOCKOPT_LOCAL_ADDR: u16 = 3;
-pub const NET_SOCKOPT_PEER_ADDR: u16 = 4;
-pub const NET_OPT_REUSEADDR: u64 = 1;
-pub const NET_OPT_NODELAY: u64 = 2;
-pub const NET_OPT_KEEPALIVE: u64 = 3;
-pub const NET_OPT_REUSEPORT: u64 = 4;
-pub const NET_OPT_RCVBUF: u64 = 5;
-pub const NET_OPT_SNDBUF: u64 = 6;
-pub const NET_OPT_IPV6_V6ONLY: u64 = 7;
-pub const NET_OPT_BROADCAST: u64 = 8;
-
-pub const PROC_INFO_ARGV: u16 = 1;
-pub const PROC_INFO_ENV: u16 = 2;
-pub const PROC_INFO_CWD: u16 = 3;
-pub const PROC_INFO_STDIO: u16 = 4;
-pub const PROC_SPAWN_PIPE_STDIN: u16 = 1 << 0;
-pub const PROC_SPAWN_PIPE_STDOUT: u16 = 1 << 1;
-pub const PROC_SPAWN_PIPE_STDERR: u16 = 1 << 2;
-pub const PROC_SPAWN_INHERIT_ENV: u16 = 1 << 3;
-
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_MEM_NEW: u16 = 1;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_MEM_GROW: u16 = 2;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_MEM_READ: u16 = 3;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_MEM_WRITE: u16 = 4;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_MEM_SIZE: u16 = 5;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_TABLE_NEW: u16 = 6;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_TABLE_GET: u16 = 7;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_TABLE_SET: u16 = 8;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_TABLE_GROW: u16 = 9;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_TABLE_SIZE: u16 = 10;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_GLOBAL_NEW: u16 = 11;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_GLOBAL_GET: u16 = 12;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_GLOBAL_SET: u16 = 13;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_FUNC_SIG: u16 = 14;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_EXTERNREF_LIVE_IDS: u16 = 15;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_INSTANTIATE: u16 = 16;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_RES_FREE: u16 = 17;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_LOAD_PRECOMPILED: u16 = 19;
-#[cfg(target_arch = "wasm32")]
-const WASM_CTL_OPTIMIZE_MODULE_ASYNC: u16 = 20;
-
-const MODULE_CALL_TAG_I32: u8 = 0;
-const MODULE_CALL_TAG_I64: u8 = 1;
-const MODULE_CALL_TAG_F32: u8 = 2;
-const MODULE_CALL_TAG_F64: u8 = 3;
-const MODULE_CALL_TAG_EXTERNREF: u8 = 4;
-const MODULE_CALL_TAG_FUNCREF: u8 = 5;
+pub use sho_abi::ring::*;
 
 /// Dynamically typed WebAssembly value exchanged across [`host_module_call`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -196,117 +25,40 @@ pub enum HostModuleCallError {
     Ring(i32),
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub struct GuestSqe {
-    pub opcode: u16,
-    pub flags: u16,
-    pub handle: u32,
-    pub ptr: u32,
-    pub len: u32,
-    pub arg: u64,
-    pub user_data: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub struct GuestCqe {
-    pub user_data: u64,
-    pub status: i32,
-    pub aux: u32,
-}
-
-#[cfg(target_arch = "wasm32")]
-#[link(wasm_import_module = "sho")]
-unsafe extern "C" {
-    fn ring_enter(sq_ptr: i32, sq_len: i32, cq_ptr: i32, cq_cap: i32, min_complete: i32) -> i32;
-}
-
 /// Submits a batch of `sqes` and reaps up to `cqes.len()` completions (blocking
 /// until at least `min_complete` CQEs are ready or no pending SQEs remain).
-#[cfg(target_arch = "wasm32")]
+#[inline]
 pub fn host_ring_enter(sqes: &[GuestSqe], cqes: &mut [GuestCqe], min_complete: usize) -> i32 {
-    let sq_ptr = if sqes.is_empty() {
-        0
-    } else {
-        sqes.as_ptr() as i32
-    };
-    let cq_ptr = if cqes.is_empty() {
-        0
-    } else {
-        cqes.as_mut_ptr() as i32
-    };
-    unsafe {
-        ring_enter(
-            sq_ptr,
-            sqes.len() as i32,
-            cq_ptr,
-            cqes.len() as i32,
-            min_complete as i32,
-        )
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn host_ring_enter(_sqes: &[GuestSqe], _cqes: &mut [GuestCqe], _min_complete: usize) -> i32 {
-    RING_ECLOSED
-}
-
-/// Tag bit distinguishing synchronous one-shot `host_ring_submit_one` SQEs
-/// from async event-loop `user_data` IDs (`1..`).
-const SYNC_USER_DATA_BIT: u64 = 1u64 << 63;
-
-thread_local! {
-    static NEXT_SYNC_UD: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
-    static STASHED_CQES: std::cell::RefCell<std::collections::VecDeque<GuestCqe>> =
-        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    sho_guest::ring::ring_enter(sqes, cqes, min_complete)
 }
 
 /// Stashes async event-loop CQEs so they are dispatched cleanly on the next
 /// event-loop turn instead of re-entering JS callbacks synchronously.
+#[inline]
 pub fn host_stash_cqes(cqes: &[GuestCqe]) {
-    if cqes.is_empty() {
-        return;
-    }
-    STASHED_CQES.with(|q| {
-        q.borrow_mut().extend(cqes.iter().copied());
-    });
+    sho_guest::ring::stash_cqes(cqes);
 }
 
 /// Pushes undispatched async CQEs back onto the front of the stash queue in
 /// their original FIFO order so they are delivered before any newer CQEs
 /// stashed during an earlier callback.
+#[inline]
 pub fn host_unstash_cqes_front(cqes: &[GuestCqe]) {
-    if cqes.is_empty() {
-        return;
-    }
-    STASHED_CQES.with(|q| {
-        let mut q = q.borrow_mut();
-        for &cqe in cqes.iter().rev() {
-            q.push_front(cqe);
-        }
-    });
+    sho_guest::ring::unstash_cqes_front(cqes);
 }
 
 /// Drains any async event-loop CQEs stashed while synchronous ring calls were
 /// waiting for their own completions.
+#[inline]
 pub fn host_drain_stashed_cqes(out: &mut Vec<GuestCqe>) {
-    STASHED_CQES.with(|q| {
-        let mut q = q.borrow_mut();
-        while let Some(cqe) = q.pop_front() {
-            out.push(cqe);
-        }
-    });
+    sho_guest::ring::drain_stashed_cqes(out);
 }
 
 /// Allocates a unique synchronous `user_data` tag (with `SYNC_USER_DATA_BIT` set)
 /// guaranteed not to collide with async event-loop `user_data` IDs.
+#[inline]
 pub fn host_next_sync_ud() -> u64 {
-    NEXT_SYNC_UD.with(|c| {
-        let n = c.get();
-        c.set(n.wrapping_add(1).max(1));
-        SYNC_USER_DATA_BIT | n
-    })
+    sho_guest::ring::next_sync_ud()
 }
 
 /// Synchronously submits a batch of `OP_TIMEOUT` / `OP_IO_POLL` SQEs, waits for
@@ -403,48 +155,9 @@ pub fn host_poll_sync(sqes_in: &[GuestSqe]) -> Vec<(usize, GuestCqe)> {
 /// Submits a single synchronous `GuestSqe` with a unique tagged `user_data`
 /// and waits until its matching CQE arrives, stashing any unrelated async CQEs
 /// for the event loop so concurrent sockets/timers/FS ops never lose events.
-pub fn host_ring_submit_one(mut sqe: GuestSqe) -> GuestCqe {
-    let ud = host_next_sync_ud();
-    sqe.user_data = ud;
-    let mut cqes = [GuestCqe::default(); 16];
-    let mut submitted = false;
-    loop {
-        let rc = if !submitted {
-            submitted = true;
-            host_ring_enter(&[sqe], &mut cqes, 1)
-        } else {
-            host_ring_enter(&[], &mut cqes, 1)
-        };
-        if rc < 0 {
-            return GuestCqe {
-                user_data: ud,
-                status: rc,
-                aux: 0,
-            };
-        }
-        let n = (rc as usize).min(cqes.len());
-        if n == 0 {
-            return GuestCqe {
-                user_data: ud,
-                status: RING_ECLOSED,
-                aux: 0,
-            };
-        }
-        let mut matched: Option<GuestCqe> = None;
-        STASHED_CQES.with(|q| {
-            let mut q = q.borrow_mut();
-            for &cqe in &cqes[..n] {
-                if matched.is_none() && cqe.user_data == ud {
-                    matched = Some(cqe);
-                } else {
-                    q.push_back(cqe);
-                }
-            }
-        });
-        if let Some(cqe) = matched {
-            return cqe;
-        }
-    }
+#[inline]
+pub fn host_ring_submit_one(sqe: GuestSqe) -> GuestCqe {
+    sho_guest::ring::ring_submit_one_sync(sqe)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -502,14 +215,7 @@ pub fn host_log(_msg: &str) {}
 
 #[cfg(target_arch = "wasm32")]
 pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
-    ring_submit_one(GuestSqe {
-        opcode: OP_IPC_SEND,
-        handle: handle as u32,
-        ptr: data.as_ptr() as u32,
-        len: data.len() as u32,
-        ..GuestSqe::default()
-    })
-    .status
+    sho_guest::ring::ipc_send(handle as u32, data)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -522,52 +228,7 @@ pub fn host_ipc_send(_handle: i32, _data: &[u8]) -> i32 {
 /// `IPC_CALL_DRAIN_REPLY` on `RING_EBUFFER_TOO_SMALL` (`-5`).
 #[cfg(target_arch = "wasm32")]
 pub fn host_ipc_call(handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32 {
-    const MAX_SVC_GROW_BYTES: usize = 16 * 1024 * 1024;
-    if resp.len() < 64 * 1024 {
-        resp.resize(64 * 1024, 0);
-    }
-    let arg = ((resp.len() as u64) << 32) | (resp.as_mut_ptr() as u32 as u64);
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_IPC_CALL,
-        flags: 0,
-        handle,
-        ptr: req.as_ptr() as u32,
-        len: req.len() as u32,
-        arg,
-        user_data: 0,
-    });
-    if cqe.status == RING_EBUFFER_TOO_SMALL {
-        let needed = cqe.aux as usize;
-        if needed == 0 || needed > MAX_SVC_GROW_BYTES {
-            // Explicitly discard the oversized buffered reply (`resp_cap == 0`)
-            // so the service endpoint never remains wedged.
-            let _ = ring_submit_one(GuestSqe {
-                opcode: OP_IPC_CALL,
-                flags: IPC_CALL_DRAIN_REPLY,
-                handle,
-                ptr: 0,
-                len: 0,
-                arg: 0,
-                user_data: 0,
-            });
-            return RING_EBUFFER_TOO_SMALL;
-        }
-        if resp.len() < needed {
-            resp.resize(needed, 0);
-        }
-        let drain_arg = ((resp.len() as u64) << 32) | (resp.as_mut_ptr() as u32 as u64);
-        return ring_submit_one(GuestSqe {
-            opcode: OP_IPC_CALL,
-            flags: IPC_CALL_DRAIN_REPLY,
-            handle,
-            ptr: 0,
-            len: 0,
-            arg: drain_arg,
-            user_data: 0,
-        })
-        .status;
-    }
-    cqe.status
+    sho_guest::ring::ipc_call(handle, req, resp, 16 * 1024 * 1024)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -579,28 +240,7 @@ pub fn host_ipc_call(_handle: u32, _req: &[u8], _resp: &mut Vec<u8>) -> i32 {
 /// on `RING_EBUFFER_TOO_SMALL` (`-5`) using the exact required length reported in `cqe.aux`.
 #[cfg(target_arch = "wasm32")]
 pub fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
-    const MAX_RECV_GROW_BYTES: usize = 16 * 1024 * 1024;
-    if buf.is_empty() {
-        buf.resize(4096, 0);
-    }
-    loop {
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_IPC_RECV,
-            handle: handle as u32,
-            ptr: buf.as_mut_ptr() as u32,
-            len: buf.len() as u32,
-            ..GuestSqe::default()
-        });
-        if cqe.status == -5 {
-            let needed = cqe.aux as usize;
-            if needed == 0 || needed > MAX_RECV_GROW_BYTES || needed <= buf.len() {
-                return -5;
-            }
-            buf.resize(needed, 0);
-            continue;
-        }
-        return cqe.status;
-    }
+    sho_guest::ring::ipc_recv(handle as u32, buf, 16 * 1024 * 1024)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1631,6 +1271,8 @@ pub unsafe fn call_compiled_fast(
 ) -> u64 {
     match arity {
         0 => {
+            // SAFETY: Caller guarantees `fast_table_slot` is a live `CompiledJsFast0`
+            // entry in `__indirect_function_table` (or 0, yielding `None`).
             let Some(f): Option<CompiledJsFast0> =
                 (unsafe { std::mem::transmute(fast_table_slot as usize) })
             else {
@@ -1639,6 +1281,8 @@ pub unsafe fn call_compiled_fast(
             f(rt_ptr, env_ref, this_bits)
         }
         1 => {
+            // SAFETY: Caller guarantees `fast_table_slot` is a live `CompiledJsFast1`
+            // entry in `__indirect_function_table` (or 0, yielding `None`).
             let Some(f): Option<CompiledJsFast1> =
                 (unsafe { std::mem::transmute(fast_table_slot as usize) })
             else {
@@ -1647,6 +1291,8 @@ pub unsafe fn call_compiled_fast(
             f(rt_ptr, env_ref, this_bits, a0)
         }
         2 => {
+            // SAFETY: Caller guarantees `fast_table_slot` is a live `CompiledJsFast2`
+            // entry in `__indirect_function_table` (or 0, yielding `None`).
             let Some(f): Option<CompiledJsFast2> =
                 (unsafe { std::mem::transmute(fast_table_slot as usize) })
             else {
@@ -1655,6 +1301,8 @@ pub unsafe fn call_compiled_fast(
             f(rt_ptr, env_ref, this_bits, a0, a1)
         }
         3 => {
+            // SAFETY: Caller guarantees `fast_table_slot` is a live `CompiledJsFast3`
+            // entry in `__indirect_function_table` (or 0, yielding `None`).
             let Some(f): Option<CompiledJsFast3> =
                 (unsafe { std::mem::transmute(fast_table_slot as usize) })
             else {

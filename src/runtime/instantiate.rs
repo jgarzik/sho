@@ -1,8 +1,571 @@
-use super::*;
+use super::abi::{FuncKind, GlobalEntity, InstanceState, MemoryEntity, RUNTIME_HELPERS, TagEntity};
+use super::val::ImportEntry;
+use super::{
+    ExternVal, FuncTableEntry, HostCallback, Imports, IndirectDispatchEntry, InstanceId, LinkError,
+    MemoryView, RawVal, ResolvedFunc, Store, Table, TableView, ValSlot, VmCtx,
+};
+use crate::aot::{StaticGlobal, StaticImport, StaticImportDesc, StaticModuleData, StaticTable};
+use crate::binary::{
+    DataMode, ElemItems, ElemMode, FuncType, GcInstr, GlobalDef, GlobalType, Import, ImportDesc,
+    Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemType, RefType, SimdInstr, TableDef,
+    TableType, TagType, ValType,
+};
+use crate::compile::{CompiledBacking, CompiledModule, DynamicCompiledData};
+use crate::gc::{GcArrayData, GcHeap, encode_i31, storage_may_hold_gc_ref};
+use crate::memory::{LinearMemory, MemoryError};
+use crate::trap::{MemSlab, Trap, install_signal_handler};
+use crate::types::{CanonFuncType, CanonStorageType, CanonValType, CanonicalTypeId, TypeRegistry};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
 
 enum PendingFuncImport {
     Existing(u32),
     NewHost(FuncType, CanonicalTypeId, CanonFuncType, HostCallback),
+}
+
+#[derive(Clone, Copy)]
+enum LinkBacking<'a> {
+    Dynamic(&'a DynamicCompiledData),
+    Static(&'static StaticModuleData),
+}
+
+#[derive(Clone, Copy)]
+struct LinkImport<'a> {
+    module: &'a str,
+    name: &'a str,
+    desc: ImportDesc,
+}
+
+enum LinkImportIter<'a> {
+    Dynamic(std::slice::Iter<'a, Import>),
+    Static(std::slice::Iter<'static, StaticImport>),
+}
+
+impl<'a> Iterator for LinkImportIter<'a> {
+    type Item = LinkImport<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Dynamic(it) => it.next().map(|imp| LinkImport {
+                module: &imp.module,
+                name: &imp.name,
+                desc: imp.desc,
+            }),
+            Self::Static(it) => it.next().map(|imp| LinkImport {
+                module: imp.module,
+                name: imp.name,
+                desc: match imp.desc {
+                    StaticImportDesc::Func(idx) => ImportDesc::Func(idx),
+                    StaticImportDesc::Memory(mt) => ImportDesc::Memory(mt),
+                    StaticImportDesc::Table(tt) => ImportDesc::Table(tt),
+                },
+            }),
+        }
+    }
+}
+
+enum TableTypeIter<'a> {
+    Dynamic(std::slice::Iter<'a, TableDef>),
+    Static(std::slice::Iter<'static, StaticTable>),
+}
+
+impl Iterator for TableTypeIter<'_> {
+    type Item = TableType;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Dynamic(it) => it.next().map(|td| td.ty),
+            Self::Static(it) => it.next().map(|td| td.ty),
+        }
+    }
+}
+
+enum GlobalTypeIter<'a> {
+    Dynamic(std::slice::Iter<'a, GlobalDef>),
+    Static(std::slice::Iter<'static, StaticGlobal>),
+}
+
+impl Iterator for GlobalTypeIter<'_> {
+    type Item = GlobalType;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Dynamic(it) => it.next().map(|g| g.ty),
+            Self::Static(it) => it.next().map(|g| GlobalType {
+                val_type: g.val_type,
+                mutable: g.mutable,
+            }),
+        }
+    }
+}
+
+enum TagTypeIdxIter<'a> {
+    Dynamic(std::slice::Iter<'a, TagType>),
+    Static(std::slice::Iter<'static, u32>),
+}
+
+impl Iterator for TagTypeIdxIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Dynamic(it) => it.next().map(|t| t.type_idx),
+            Self::Static(it) => it.next().copied(),
+        }
+    }
+}
+
+struct InitPrepareCtx<'a> {
+    store_type_ids: &'a [CanonicalTypeId],
+    imported_globals: &'a [u32],
+    imported_tables: &'a [u32],
+    imported_mems: &'a [u32],
+    predicted_func_addrs: &'a [u32],
+    local_table_count: usize,
+    new_memories: &'a [Box<MemoryEntity>],
+}
+
+struct PreparedInits {
+    global_vals: Vec<ValSlot>,
+    table_inits: Vec<RawVal>,
+    elem_segments: Vec<Option<Cow<'static, [RawVal]>>>,
+    active_elems: Vec<(usize, u64, Cow<'static, [RawVal]>)>,
+    data_segments: Vec<Option<Cow<'static, [u8]>>>,
+    active_data: Vec<(usize, u64, Cow<'static, [u8]>)>,
+}
+
+/// Borrowed uniform view over dynamic JIT and compiled-in AOT module linking
+/// metadata, collapsing all static-vs-dynamic branches in
+/// [`Store::instantiate_unstarted`] into a single linear pipeline.
+#[derive(Clone, Copy)]
+struct ModuleLinkView<'a> {
+    backing: LinkBacking<'a>,
+}
+
+impl<'a> ModuleLinkView<'a> {
+    #[inline]
+    fn new(compiled: &'a CompiledModule) -> Self {
+        let backing = match compiled.backing() {
+            CompiledBacking::Dynamic(d) => LinkBacking::Dynamic(d),
+            CompiledBacking::Static(s) => LinkBacking::Static(s),
+        };
+        Self { backing }
+    }
+
+    fn register_types(&self, types: &mut TypeRegistry) -> Result<Vec<CanonicalTypeId>, LinkError> {
+        match self.backing {
+            LinkBacking::Dynamic(d) => {
+                let rec_groups = d.validated.module().ensure_rec_groups();
+                types
+                    .register_rec_groups(&rec_groups)
+                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))
+            }
+            LinkBacking::Static(s) => {
+                let mut ids = Vec::with_capacity(s.types.len());
+                for st in s.types {
+                    let ft = FuncType {
+                        params: st.params.to_vec(),
+                        results: st.results.to_vec(),
+                    };
+                    let cid = types
+                        .register_func_type(&ft)
+                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+                    ids.push(cid);
+                }
+                Ok(ids)
+            }
+        }
+    }
+
+    #[inline]
+    fn imports(&self) -> LinkImportIter<'a> {
+        match self.backing {
+            LinkBacking::Dynamic(d) => LinkImportIter::Dynamic(d.validated.module().imports.iter()),
+            LinkBacking::Static(s) => LinkImportIter::Static(s.imports.iter()),
+        }
+    }
+
+    #[inline]
+    fn memories(&self) -> &'a [MemType] {
+        match self.backing {
+            LinkBacking::Dynamic(d) => &d.validated.module().memories,
+            LinkBacking::Static(s) => s.memories,
+        }
+    }
+
+    #[inline]
+    fn local_table_count(&self) -> usize {
+        match self.backing {
+            LinkBacking::Dynamic(d) => d.validated.module().tables.len(),
+            LinkBacking::Static(s) => s.tables.len(),
+        }
+    }
+
+    #[inline]
+    fn table_types(&self) -> TableTypeIter<'a> {
+        match self.backing {
+            LinkBacking::Dynamic(d) => TableTypeIter::Dynamic(d.validated.module().tables.iter()),
+            LinkBacking::Static(s) => TableTypeIter::Static(s.tables.iter()),
+        }
+    }
+
+    #[inline]
+    fn func_types(&self) -> &'a [u32] {
+        match self.backing {
+            LinkBacking::Dynamic(d) => d.validated.func_types(),
+            LinkBacking::Static(s) => s.func_types,
+        }
+    }
+
+    #[inline]
+    fn global_types(&self) -> GlobalTypeIter<'a> {
+        match self.backing {
+            LinkBacking::Dynamic(d) => GlobalTypeIter::Dynamic(d.validated.module().globals.iter()),
+            LinkBacking::Static(s) => GlobalTypeIter::Static(s.globals.iter()),
+        }
+    }
+
+    #[inline]
+    fn tag_type_indices(&self) -> TagTypeIdxIter<'a> {
+        match self.backing {
+            LinkBacking::Dynamic(d) => TagTypeIdxIter::Dynamic(d.validated.module().tags.iter()),
+            LinkBacking::Static(s) => TagTypeIdxIter::Static(s.tags.iter()),
+        }
+    }
+
+    #[inline]
+    fn type_params(&self, type_idx: u32) -> &'a [ValType] {
+        match self.backing {
+            LinkBacking::Dynamic(d) => d
+                .validated
+                .module()
+                .func_type(type_idx)
+                .expect("validated tag is func")
+                .params
+                .as_slice(),
+            LinkBacking::Static(s) => s.types[type_idx as usize].params,
+        }
+    }
+
+    fn call_slot_bounds(&self) -> (usize, usize) {
+        match self.backing {
+            LinkBacking::Dynamic(d) => {
+                let module = d.validated.module();
+                let max_struct_fields = module
+                    .types
+                    .iter()
+                    .filter_map(|t| t.as_struct().map(|st| st.fields.len()))
+                    .max()
+                    .unwrap_or(0);
+                let max_array_fixed = module
+                    .codes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(local_i, b)| {
+                        let max_s = d.validated.func_layouts()[local_i].max_stack();
+                        b.body.iter().filter_map(move |i| match *i {
+                            Instr::Gc(GcInstr::ArrayNewFixed { len, .. }) => {
+                                Some((len as usize).min(max_s))
+                            }
+                            _ => None,
+                        })
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let max_params = module
+                    .types
+                    .iter()
+                    .filter_map(|t| t.as_func().map(|ft| ft.params.len()))
+                    .max()
+                    .unwrap_or(0)
+                    .max(max_struct_fields)
+                    .max(max_array_fixed)
+                    .max(6);
+                let max_results = module
+                    .types
+                    .iter()
+                    .filter_map(|t| t.as_func().map(|ft| ft.results.len()))
+                    .max()
+                    .unwrap_or(0)
+                    .max(4);
+                (max_params, max_results)
+            }
+            LinkBacking::Static(s) => (s.max_params, s.max_results),
+        }
+    }
+
+    fn prepare_inits(
+        &self,
+        store: &mut Store,
+        ctx: &InitPrepareCtx<'_>,
+    ) -> Result<PreparedInits, LinkError> {
+        let mut predicted_table_ids: Vec<u32> =
+            Vec::with_capacity(ctx.imported_tables.len() + ctx.local_table_count);
+        predicted_table_ids.extend_from_slice(ctx.imported_tables);
+        let base_table_addr = store.tables.len() as u32;
+        for i in 0..ctx.local_table_count {
+            predicted_table_ids.push(base_table_addr + i as u32);
+        }
+
+        let mut predicted_memory_ids: Vec<u32> =
+            Vec::with_capacity(ctx.imported_mems.len() + ctx.new_memories.len());
+        predicted_memory_ids.extend_from_slice(ctx.imported_mems);
+        let base_mem_addr = store.memories.len() as u32;
+        for i in 0..ctx.new_memories.len() {
+            predicted_memory_ids.push(base_mem_addr + i as u32);
+        }
+
+        match self.backing {
+            LinkBacking::Dynamic(d) => {
+                let module = d.validated.module();
+                let mut init_global_vals: Vec<ValSlot> =
+                    Vec::with_capacity(ctx.imported_globals.len() + module.globals.len());
+                for &addr in ctx.imported_globals {
+                    init_global_vals.push(store.globals[addr as usize].val);
+                }
+
+                let mut global_vals = Vec::with_capacity(module.globals.len());
+                for g in &module.globals {
+                    let val = store.eval_const_expr_with_gc_retry(
+                        &g.init,
+                        &init_global_vals,
+                        ctx.predicted_func_addrs,
+                        ctx.store_type_ids,
+                    )?;
+                    store.active_temp_roots.push(val.as_raw());
+                    init_global_vals.push(val);
+                    global_vals.push(val);
+                }
+
+                let mut table_inits = Vec::with_capacity(module.tables.len());
+                for td in &module.tables {
+                    let init_val = match &td.init {
+                        Some(expr) => {
+                            let raw = store
+                                .eval_const_expr_with_gc_retry(
+                                    expr,
+                                    &init_global_vals[..ctx.imported_globals.len()],
+                                    ctx.predicted_func_addrs,
+                                    ctx.store_type_ids,
+                                )?
+                                .as_raw();
+                            store.active_temp_roots.push(raw);
+                            raw
+                        }
+                        None => RawVal::NULL_REF,
+                    };
+                    table_inits.push(init_val);
+                }
+
+                let mut elem_segments = Vec::with_capacity(module.elements.len());
+                let mut active_elems = Vec::new();
+                for seg in &module.elements {
+                    let values: Vec<RawVal> = match &seg.items {
+                        ElemItems::FuncIndices(idxs) => idxs
+                            .iter()
+                            .map(|&i| RawVal(u64::from(ctx.predicted_func_addrs[i as usize])))
+                            .collect(),
+                        ElemItems::Exprs(exprs) => {
+                            let mut vals = Vec::with_capacity(exprs.len());
+                            for e in exprs {
+                                let raw = store
+                                    .eval_const_expr_with_gc_retry(
+                                        e,
+                                        &init_global_vals,
+                                        ctx.predicted_func_addrs,
+                                        ctx.store_type_ids,
+                                    )?
+                                    .as_raw();
+                                store.active_temp_roots.push(raw);
+                                vals.push(raw);
+                            }
+                            vals
+                        }
+                    };
+                    match &seg.mode {
+                        ElemMode::Active { table_idx, offset } => {
+                            let t_idx = *table_idx as usize;
+                            let t_addr = predicted_table_ids[t_idx] as usize;
+                            let raw_off = store
+                                .eval_const_expr_with_gc_retry(
+                                    offset,
+                                    &init_global_vals,
+                                    ctx.predicted_func_addrs,
+                                    ctx.store_type_ids,
+                                )?
+                                .as_u64();
+                            let is_64 = if t_idx < ctx.imported_tables.len() {
+                                store.tables[t_addr].is_64
+                            } else {
+                                module.tables[t_idx - ctx.imported_tables.len()]
+                                    .ty
+                                    .limits
+                                    .is_64
+                            };
+                            let off = if is_64 {
+                                raw_off
+                            } else {
+                                u64::from(raw_off as u32)
+                            };
+                            active_elems.push((t_addr, off, Cow::Owned(values)));
+                            elem_segments.push(None);
+                        }
+                        ElemMode::Passive => elem_segments.push(Some(Cow::Owned(values))),
+                        ElemMode::Declarative => elem_segments.push(None),
+                    }
+                }
+
+                let mut data_segments = Vec::with_capacity(module.data.len());
+                let mut active_data = Vec::new();
+                for seg in &module.data {
+                    match &seg.mode {
+                        DataMode::Active { mem_idx, offset } => {
+                            let m_idx = *mem_idx as usize;
+                            let m_addr = predicted_memory_ids[m_idx] as usize;
+                            let raw_off = store
+                                .eval_const_expr_with_gc_retry(
+                                    offset,
+                                    &init_global_vals,
+                                    ctx.predicted_func_addrs,
+                                    ctx.store_type_ids,
+                                )?
+                                .as_u64();
+                            let is_64 = if m_idx < ctx.imported_mems.len() {
+                                store.memories[m_addr].is_64
+                            } else {
+                                ctx.new_memories[m_idx - ctx.imported_mems.len()].is_64
+                            };
+                            let off = if is_64 {
+                                raw_off
+                            } else {
+                                u64::from(raw_off as u32)
+                            };
+                            active_data.push((m_addr, off, Cow::Owned(seg.data.clone())));
+                            data_segments.push(None);
+                        }
+                        DataMode::Passive => {
+                            data_segments.push(Some(Cow::Owned(seg.data.clone())));
+                        }
+                    }
+                }
+
+                Ok(PreparedInits {
+                    global_vals,
+                    table_inits,
+                    elem_segments,
+                    active_elems,
+                    data_segments,
+                    active_data,
+                })
+            }
+            LinkBacking::Static(s) => {
+                let is_identity_funcs = ctx
+                    .predicted_func_addrs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &a)| a == i as u32);
+                let remap_funcref = |raw: RawVal| -> RawVal {
+                    if raw.is_null_ref() || is_identity_funcs {
+                        raw
+                    } else if let Some(&addr) = ctx.predicted_func_addrs.get(raw.as_u64() as usize)
+                    {
+                        RawVal(u64::from(addr))
+                    } else {
+                        raw
+                    }
+                };
+
+                let global_vals = s
+                    .globals
+                    .iter()
+                    .map(|g| {
+                        if g.val_type == ValType::FUNCREF {
+                            ValSlot::from_raw(remap_funcref(g.init.as_raw()))
+                        } else {
+                            g.init
+                        }
+                    })
+                    .collect();
+
+                let table_inits = s
+                    .tables
+                    .iter()
+                    .map(|td| {
+                        if td.ty.elem_type == RefType::FUNCREF {
+                            remap_funcref(td.init)
+                        } else {
+                            td.init
+                        }
+                    })
+                    .collect();
+
+                let active_elems = s
+                    .active_elems
+                    .iter()
+                    .map(|seg| {
+                        let t_idx = seg.table_idx as usize;
+                        let t_addr = predicted_table_ids[t_idx] as usize;
+                        let is_func = if t_idx < ctx.imported_tables.len() {
+                            store.tables[t_addr].elem_type == RefType::FUNCREF
+                        } else {
+                            s.tables[t_idx - ctx.imported_tables.len()].ty.elem_type
+                                == RefType::FUNCREF
+                        };
+                        let values = if is_func && !is_identity_funcs {
+                            Cow::Owned(seg.values.iter().map(|&v| remap_funcref(v)).collect())
+                        } else {
+                            Cow::Borrowed(seg.values)
+                        };
+                        (t_addr, seg.offset, values)
+                    })
+                    .collect();
+
+                let elem_segments = s
+                    .passive_elems
+                    .iter()
+                    .map(|opt| {
+                        opt.map(|vals| {
+                            if is_identity_funcs {
+                                Cow::Borrowed(vals)
+                            } else {
+                                Cow::Owned(vals.iter().map(|&v| remap_funcref(v)).collect())
+                            }
+                        })
+                    })
+                    .collect();
+
+                let active_data = s
+                    .active_data
+                    .iter()
+                    .map(|seg| {
+                        let m_addr = predicted_memory_ids[seg.mem_idx as usize] as usize;
+                        (m_addr, seg.offset, Cow::Borrowed(s.data_slice(seg.range)))
+                    })
+                    .collect();
+
+                let data_segments = s
+                    .passive_data
+                    .iter()
+                    .map(|opt| opt.map(|r| Cow::Borrowed(s.data_slice(r))))
+                    .collect();
+
+                Ok(PreparedInits {
+                    global_vals,
+                    table_inits,
+                    elem_segments,
+                    active_elems,
+                    data_segments,
+                    active_data,
+                })
+            }
+        }
+    }
 }
 
 impl Store {
@@ -192,33 +755,12 @@ impl Store {
         imports: &Imports,
     ) -> Result<InstanceId, LinkError> {
         install_signal_handler().map_err(LinkError::Memory)?;
+        let link = ModuleLinkView::new(&compiled);
 
         // Register this module's iso-recursive type groups in the store's
         // canonical `TypeRegistry` so Phase 1 linking enforces exact Core 3.0
         // cross-module structural equivalence and subtyping.
-        let store_type_ids: Vec<CanonicalTypeId> = match compiled.backing() {
-            CompiledBacking::Dynamic(d) => {
-                let rec_groups = d.validated.module().ensure_rec_groups();
-                self.types
-                    .register_rec_groups(&rec_groups)
-                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?
-            }
-            CompiledBacking::Static(s) => {
-                let mut ids = Vec::with_capacity(s.types.len());
-                for st in s.types {
-                    let ft = FuncType {
-                        params: st.params.to_vec(),
-                        results: st.results.to_vec(),
-                    };
-                    let cid = self
-                        .types
-                        .register_func_type(&ft)
-                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-                    ids.push(cid);
-                }
-                ids
-            }
-        };
+        let store_type_ids = link.register_types(&mut self.types)?;
 
         // Phase 1: Validate & resolve all imports BEFORE mutating the store.
         let mut pending_funcs: Vec<PendingFuncImport> = Vec::new();
@@ -227,100 +769,57 @@ impl Store {
         let mut imported_globals: Vec<u32> = Vec::new();
         let mut imported_tags: Vec<u32> = Vec::new();
 
-        match compiled.backing() {
-            CompiledBacking::Dynamic(d) => {
-                let module = d.validated.module();
-                for (imp_idx, imp) in module.imports.iter().enumerate() {
-                    let Some(entry) = imports.get_entry_at(imp_idx, &imp.module, &imp.name) else {
-                        return Err(LinkError::MissingImport {
-                            module: imp.module.clone(),
-                            name: imp.name.clone(),
-                        });
-                    };
-                    match imp.desc {
-                        ImportDesc::Func(ty_idx) => {
-                            let expected_cid = store_type_ids[ty_idx as usize];
-                            pending_funcs.push(self.resolve_func_import(
-                                entry,
-                                expected_cid,
-                                &imp.module,
-                                &imp.name,
-                            )?);
-                        }
-                        ImportDesc::Memory(expected_mt) => {
-                            imported_mems.push(self.resolve_memory_import(
-                                entry,
-                                expected_mt,
-                                &imp.module,
-                                &imp.name,
-                            )?);
-                        }
-                        ImportDesc::Table(expected_tt) => {
-                            imported_tables.push(self.resolve_table_import(
-                                entry,
-                                expected_tt,
-                                &store_type_ids,
-                                &imp.module,
-                                &imp.name,
-                            )?);
-                        }
-                        ImportDesc::Global(expected_gt) => {
-                            imported_globals.push(self.resolve_global_import(
-                                entry,
-                                expected_gt,
-                                &store_type_ids,
-                                &imp.module,
-                                &imp.name,
-                            )?);
-                        }
-                        ImportDesc::Tag(expected_tag) => {
-                            let expected_cid = store_type_ids[expected_tag.type_idx as usize];
-                            imported_tags.push(self.resolve_tag_import(
-                                entry,
-                                expected_cid,
-                                &imp.module,
-                                &imp.name,
-                            )?);
-                        }
-                    }
+        for (imp_idx, imp) in link.imports().enumerate() {
+            let Some(entry) = imports.get_entry_at(imp_idx, imp.module, imp.name) else {
+                return Err(LinkError::MissingImport {
+                    module: imp.module.to_owned(),
+                    name: imp.name.to_owned(),
+                });
+            };
+            match imp.desc {
+                ImportDesc::Func(ty_idx) => {
+                    let expected_cid = store_type_ids[ty_idx as usize];
+                    pending_funcs.push(self.resolve_func_import(
+                        entry,
+                        expected_cid,
+                        imp.module,
+                        imp.name,
+                    )?);
                 }
-            }
-            CompiledBacking::Static(s) => {
-                for (imp_idx, imp) in s.imports.iter().enumerate() {
-                    let Some(entry) = imports.get_entry_at(imp_idx, imp.module, imp.name) else {
-                        return Err(LinkError::MissingImport {
-                            module: imp.module.to_owned(),
-                            name: imp.name.to_owned(),
-                        });
-                    };
-                    match imp.desc {
-                        crate::aot::StaticImportDesc::Func(type_idx) => {
-                            let expected_cid = store_type_ids[type_idx as usize];
-                            pending_funcs.push(self.resolve_func_import(
-                                entry,
-                                expected_cid,
-                                imp.module,
-                                imp.name,
-                            )?);
-                        }
-                        crate::aot::StaticImportDesc::Memory(expected_mt) => {
-                            imported_mems.push(self.resolve_memory_import(
-                                entry,
-                                expected_mt,
-                                imp.module,
-                                imp.name,
-                            )?);
-                        }
-                        crate::aot::StaticImportDesc::Table(expected_tt) => {
-                            imported_tables.push(self.resolve_table_import(
-                                entry,
-                                expected_tt,
-                                &store_type_ids,
-                                imp.module,
-                                imp.name,
-                            )?);
-                        }
-                    }
+                ImportDesc::Memory(expected_mt) => {
+                    imported_mems.push(self.resolve_memory_import(
+                        entry,
+                        expected_mt,
+                        imp.module,
+                        imp.name,
+                    )?);
+                }
+                ImportDesc::Table(expected_tt) => {
+                    imported_tables.push(self.resolve_table_import(
+                        entry,
+                        expected_tt,
+                        &store_type_ids,
+                        imp.module,
+                        imp.name,
+                    )?);
+                }
+                ImportDesc::Global(expected_gt) => {
+                    imported_globals.push(self.resolve_global_import(
+                        entry,
+                        expected_gt,
+                        &store_type_ids,
+                        imp.module,
+                        imp.name,
+                    )?);
+                }
+                ImportDesc::Tag(expected_tag) => {
+                    let expected_cid = store_type_ids[expected_tag.type_idx as usize];
+                    imported_tags.push(self.resolve_tag_import(
+                        entry,
+                        expected_cid,
+                        imp.module,
+                        imp.name,
+                    )?);
                 }
             }
         }
@@ -328,44 +827,22 @@ impl Store {
         // Phase 2: Pre-check memory and table aggregate limits and perform ALL
         // fallible allocations (memories + table buffers) BEFORE mutating `self`
         // so Phase 3 is completely infallible.
-        let mut local_table_specs: Vec<(usize, bool)> = Vec::new();
-        let (local_mem_types, local_table_count, local_table_min_sum) = match compiled.backing() {
-            CompiledBacking::Dynamic(d) => {
-                let m = d.validated.module();
-                let mut sum: u32 = 0;
-                local_table_specs.reserve_exact(m.tables.len());
-                for td in &m.tables {
-                    let min = u32::try_from(td.ty.limits.min)
-                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-                    sum = sum
-                        .checked_add(min)
-                        .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-                    let canon_elem = self
-                        .types
-                        .resolve_ref_type(td.ty.elem_type, &store_type_ids)
-                        .expect("validated table elem type");
-                    local_table_specs.push((min as usize, self.is_func_ref_table(canon_elem)));
-                }
-                (m.memories.as_slice(), m.tables.len(), sum)
-            }
-            CompiledBacking::Static(s) => {
-                let mut sum: u32 = 0;
-                local_table_specs.reserve_exact(s.tables.len());
-                for td in s.tables {
-                    let min = u32::try_from(td.ty.limits.min)
-                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-                    sum = sum
-                        .checked_add(min)
-                        .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-                    let canon_elem = self
-                        .types
-                        .resolve_ref_type(td.ty.elem_type, &store_type_ids)
-                        .expect("static table elem type");
-                    local_table_specs.push((min as usize, self.is_func_ref_table(canon_elem)));
-                }
-                (s.memories, s.tables.len(), sum)
-            }
-        };
+        let local_mem_types = link.memories();
+        let local_table_count = link.local_table_count();
+        let mut local_table_specs: Vec<(usize, bool)> = Vec::with_capacity(local_table_count);
+        let mut local_table_min_sum: u32 = 0;
+        for ty in link.table_types() {
+            let min = u32::try_from(ty.limits.min)
+                .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+            local_table_min_sum = local_table_min_sum
+                .checked_add(min)
+                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+            let canon_elem = self
+                .types
+                .resolve_ref_type(ty.elem_type, &store_type_ids)
+                .expect("validated table elem type");
+            local_table_specs.push((min as usize, self.is_func_ref_table(canon_elem)));
+        }
 
         if imported_mems.len() + local_mem_types.len() > self.max_memories_per_instance {
             return Err(LinkError::Memory(MemoryError::LimitExceeded));
@@ -427,11 +904,10 @@ impl Store {
             }));
         }
 
-        // Phase 2b (fallible): Pre-evaluate all dynamic constant expressions
-        // (globals, tables, elem segments, active elem/data offsets) BEFORE
-        // mutating `self.funcs`/`self.memories`/`self.globals`/`self.tables`
-        // or allocating `VmCtx`, so `GcQuotaExceeded` leaves `Store` untouched
-        // with zero dangling `vmctx_ptr`s.
+        // Phase 2b (fallible): Pre-evaluate all module initializers (globals,
+        // tables, elem segments, active elem/data offsets) BEFORE mutating
+        // `self.funcs`/`self.memories`/`self.globals`/`self.tables` or
+        // allocating `VmCtx`, so `GcQuotaExceeded` leaves `Store` untouched.
         let num_imported_funcs = pending_funcs.len();
         let total_module_funcs = compiled.func_ptrs().len();
         let mut predicted_func_addrs: Vec<u32> = Vec::with_capacity(total_module_funcs);
@@ -452,182 +928,24 @@ impl Store {
             }
         }
 
-        struct PreparedDynamicInits {
-            global_vals: Vec<ValSlot>,
-            table_inits: Vec<RawVal>,
-            elem_segments: Vec<Option<Cow<'static, [RawVal]>>>,
-            active_elems: Vec<(usize, u64, Vec<RawVal>)>,
-            data_segments: Vec<Option<Cow<'static, [u8]>>>,
-            active_data: Vec<(usize, u64, Cow<'static, [u8]>)>,
-        }
-
         let temp_root_base = self.active_temp_roots.len();
-        let prepared_dynamic: Option<PreparedDynamicInits> = match compiled.backing() {
-            CompiledBacking::Dynamic(d) => {
-                let module = d.validated.module();
-                let mut init_global_vals: Vec<ValSlot> =
-                    Vec::with_capacity(imported_globals.len() + module.globals.len());
-                for &addr in &imported_globals {
-                    init_global_vals.push(self.globals[addr as usize].val);
-                }
-
-                let mut predicted_table_ids: Vec<u32> =
-                    Vec::with_capacity(imported_tables.len() + local_table_count);
-                predicted_table_ids.extend_from_slice(&imported_tables);
-                let base_table_addr = self.tables.len() as u32;
-                for i in 0..local_table_count {
-                    predicted_table_ids.push(base_table_addr + i as u32);
-                }
-
-                let mut predicted_memory_ids: Vec<u32> =
-                    Vec::with_capacity(imported_mems.len() + new_memories.len());
-                predicted_memory_ids.extend_from_slice(&imported_mems);
-                let base_mem_addr = self.memories.len() as u32;
-                for i in 0..new_memories.len() {
-                    predicted_memory_ids.push(base_mem_addr + i as u32);
-                }
-
-                let eval_res = (|| -> Result<PreparedDynamicInits, LinkError> {
-                    let mut global_vals = Vec::with_capacity(module.globals.len());
-                    for g in &module.globals {
-                        let val = self.eval_const_expr_with_gc_retry(
-                            &g.init,
-                            &init_global_vals,
-                            &predicted_func_addrs,
-                            &store_type_ids,
-                        )?;
-                        self.active_temp_roots.push(val.as_raw());
-                        init_global_vals.push(val);
-                        global_vals.push(val);
-                    }
-
-                    let mut table_inits = Vec::with_capacity(module.tables.len());
-                    for td in &module.tables {
-                        let init_val = match &td.init {
-                            Some(expr) => {
-                                let raw = self
-                                    .eval_const_expr_with_gc_retry(
-                                        expr,
-                                        &init_global_vals[..imported_globals.len()],
-                                        &predicted_func_addrs,
-                                        &store_type_ids,
-                                    )?
-                                    .as_raw();
-                                self.active_temp_roots.push(raw);
-                                raw
-                            }
-                            None => RawVal::NULL_REF,
-                        };
-                        table_inits.push(init_val);
-                    }
-
-                    let mut elem_segments = Vec::with_capacity(module.elements.len());
-                    let mut active_elems = Vec::new();
-                    for seg in &module.elements {
-                        let values: Vec<RawVal> = match &seg.items {
-                            ElemItems::FuncIndices(idxs) => idxs
-                                .iter()
-                                .map(|&i| RawVal(u64::from(predicted_func_addrs[i as usize])))
-                                .collect(),
-                            ElemItems::Exprs(exprs) => {
-                                let mut vals = Vec::with_capacity(exprs.len());
-                                for e in exprs {
-                                    let raw = self
-                                        .eval_const_expr_with_gc_retry(
-                                            e,
-                                            &init_global_vals,
-                                            &predicted_func_addrs,
-                                            &store_type_ids,
-                                        )?
-                                        .as_raw();
-                                    self.active_temp_roots.push(raw);
-                                    vals.push(raw);
-                                }
-                                vals
-                            }
-                        };
-                        match &seg.mode {
-                            ElemMode::Active { table_idx, offset } => {
-                                let t_idx = *table_idx as usize;
-                                let t_addr = predicted_table_ids[t_idx] as usize;
-                                let raw_off = self
-                                    .eval_const_expr_with_gc_retry(
-                                        offset,
-                                        &init_global_vals,
-                                        &predicted_func_addrs,
-                                        &store_type_ids,
-                                    )?
-                                    .as_u64();
-                                let is_64 = if t_idx < imported_tables.len() {
-                                    self.tables[t_addr].is_64
-                                } else {
-                                    module.tables[t_idx - imported_tables.len()].ty.limits.is_64
-                                };
-                                let off = if is_64 {
-                                    raw_off
-                                } else {
-                                    u64::from(raw_off as u32)
-                                };
-                                active_elems.push((t_addr, off, values));
-                                elem_segments.push(None);
-                            }
-                            ElemMode::Passive => elem_segments.push(Some(Cow::Owned(values))),
-                            ElemMode::Declarative => elem_segments.push(None),
-                        }
-                    }
-
-                    let mut data_segments = Vec::with_capacity(module.data.len());
-                    let mut active_data = Vec::new();
-                    for seg in &module.data {
-                        match &seg.mode {
-                            DataMode::Active { mem_idx, offset } => {
-                                let m_idx = *mem_idx as usize;
-                                let m_addr = predicted_memory_ids[m_idx] as usize;
-                                let raw_off = self
-                                    .eval_const_expr_with_gc_retry(
-                                        offset,
-                                        &init_global_vals,
-                                        &predicted_func_addrs,
-                                        &store_type_ids,
-                                    )?
-                                    .as_u64();
-                                let is_64 = if m_idx < imported_mems.len() {
-                                    self.memories[m_addr].is_64
-                                } else {
-                                    new_memories[m_idx - imported_mems.len()].is_64
-                                };
-                                let off = if is_64 {
-                                    raw_off
-                                } else {
-                                    u64::from(raw_off as u32)
-                                };
-                                active_data.push((m_addr, off, Cow::Owned(seg.data.clone())));
-                                data_segments.push(None);
-                            }
-                            DataMode::Passive => {
-                                data_segments.push(Some(Cow::Owned(seg.data.clone())));
-                            }
-                        }
-                    }
-
-                    Ok(PreparedDynamicInits {
-                        global_vals,
-                        table_inits,
-                        elem_segments,
-                        active_elems,
-                        data_segments,
-                        active_data,
-                    })
-                })();
-                match eval_res {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        self.active_temp_roots.truncate(temp_root_base);
-                        return Err(e);
-                    }
-                }
+        let prepared = match link.prepare_inits(
+            self,
+            &InitPrepareCtx {
+                store_type_ids: &store_type_ids,
+                imported_globals: &imported_globals,
+                imported_tables: &imported_tables,
+                imported_mems: &imported_mems,
+                predicted_func_addrs: &predicted_func_addrs,
+                local_table_count,
+                new_memories: &new_memories,
+            },
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.active_temp_roots.truncate(temp_root_base);
+                return Err(e);
             }
-            CompiledBacking::Static(_) => None,
         };
 
         // Phase 2c (fallible, pre-commit): Pre-validate active segment bounds in
@@ -640,86 +958,42 @@ impl Store {
             let base_mems = self.memories.len();
             let mut hit_imported_write = false;
 
-            if let Some(ref prepared) = prepared_dynamic {
-                for (t_addr, off, values) in &prepared.active_elems {
-                    let is_imported = *t_addr < base_tables;
-                    let table_len = if is_imported {
-                        self.tables[*t_addr].elems().len()
+            for (t_addr, off, values) in &prepared.active_elems {
+                let is_imported = *t_addr < base_tables;
+                let table_len = if is_imported {
+                    self.tables[*t_addr].elems().len()
+                } else {
+                    local_table_specs[*t_addr - base_tables].0
+                };
+                let ok = usize::try_from(*off)
+                    .ok()
+                    .and_then(|o| o.checked_add(values.len()))
+                    .is_some_and(|end| end <= table_len);
+                if !ok {
+                    return Err(LinkError::Trap(Trap::UndefinedElement));
+                }
+                if is_imported && !values.is_empty() {
+                    hit_imported_write = true;
+                    break;
+                }
+            }
+            if !hit_imported_write {
+                for (m_addr, off, data) in &prepared.active_data {
+                    let is_imported = *m_addr < base_mems;
+                    let mem_len = if is_imported {
+                        self.memories[*m_addr].mem.byte_len()
                     } else {
-                        local_table_specs[*t_addr - base_tables].0
+                        new_memories[*m_addr - base_mems].mem.byte_len()
                     };
                     let ok = usize::try_from(*off)
                         .ok()
-                        .and_then(|o| o.checked_add(values.len()))
-                        .is_some_and(|end| end <= table_len);
+                        .and_then(|o| o.checked_add(data.len()))
+                        .is_some_and(|end| end <= mem_len);
                     if !ok {
-                        return Err(LinkError::Trap(Trap::UndefinedElement));
+                        return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
                     }
-                    if is_imported && !values.is_empty() {
-                        hit_imported_write = true;
+                    if is_imported && !data.is_empty() {
                         break;
-                    }
-                }
-                if !hit_imported_write {
-                    for (m_addr, off, data) in &prepared.active_data {
-                        let is_imported = *m_addr < base_mems;
-                        let mem_len = if is_imported {
-                            self.memories[*m_addr].mem.byte_len()
-                        } else {
-                            new_memories[*m_addr - base_mems].mem.byte_len()
-                        };
-                        let ok = usize::try_from(*off)
-                            .ok()
-                            .and_then(|o| o.checked_add(data.len()))
-                            .is_some_and(|end| end <= mem_len);
-                        if !ok {
-                            return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
-                        }
-                        if is_imported && !data.is_empty() {
-                            break;
-                        }
-                    }
-                }
-            } else if let CompiledBacking::Static(s) = compiled.backing() {
-                for seg in s.active_elems {
-                    let t_idx = seg.table_idx as usize;
-                    let is_imported = t_idx < imported_tables.len();
-                    let table_len = if is_imported {
-                        self.tables[imported_tables[t_idx] as usize].elems().len()
-                    } else {
-                        local_table_specs[t_idx - imported_tables.len()].0
-                    };
-                    let ok = usize::try_from(seg.offset)
-                        .ok()
-                        .and_then(|o| o.checked_add(seg.values.len()))
-                        .is_some_and(|end| end <= table_len);
-                    if !ok {
-                        return Err(LinkError::Trap(Trap::UndefinedElement));
-                    }
-                    if is_imported && !seg.values.is_empty() {
-                        hit_imported_write = true;
-                        break;
-                    }
-                }
-                if !hit_imported_write {
-                    for seg in s.active_data {
-                        let m_idx = seg.mem_idx as usize;
-                        let is_imported = m_idx < imported_mems.len();
-                        let mem_len = if is_imported {
-                            self.memories[imported_mems[m_idx] as usize].mem.byte_len()
-                        } else {
-                            new_memories[m_idx - imported_mems.len()].mem.byte_len()
-                        };
-                        let ok = usize::try_from(seg.offset)
-                            .ok()
-                            .and_then(|o| o.checked_add(seg.range.len))
-                            .is_some_and(|end| end <= mem_len);
-                        if !ok {
-                            return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
-                        }
-                        if is_imported && seg.range.len != 0 {
-                            break;
-                        }
                     }
                 }
             }
@@ -810,11 +1084,9 @@ impl Store {
         // Register all locally defined functions in `self.funcs`.
         let func_ptrs = compiled.func_ptrs();
         let clif_deltas = compiled.clif_deltas();
+        let func_types = link.func_types();
         for (local_idx, &entry_ptr) in func_ptrs.iter().enumerate().skip(num_imported_funcs) {
-            let mod_type_idx = match compiled.backing() {
-                CompiledBacking::Dynamic(d) => d.validated.func_types()[local_idx],
-                CompiledBacking::Static(s) => s.func_types[local_idx],
-            };
+            let mod_type_idx = func_types[local_idx];
             let cid = store_type_ids[mod_type_idx as usize];
             let canon_ty = self
                 .types
@@ -852,293 +1124,95 @@ impl Store {
         // Register this module's code arena in `self.code_ranges` and sorted `self.code_modules`.
         self.register_code_module(&compiled);
 
-        // Commit pre-evaluated globals, allocate local tables, and attach segments.
+        // Commit pre-evaluated globals, tags, local tables, and segments uniformly.
         debug_assert_eq!(func_addrs, predicted_func_addrs);
-        let mut global_ids: Vec<u32> = Vec::with_capacity(imported_globals.len() + 8);
+        let mut global_ids: Vec<u32> =
+            Vec::with_capacity(imported_globals.len() + prepared.global_vals.len());
         global_ids.extend_from_slice(&imported_globals);
+        for (ty, val) in link.global_types().zip(prepared.global_vals) {
+            let canon_val_type = self
+                .types
+                .resolve_val_type(ty.val_type, &store_type_ids)
+                .expect("validated global val type");
+            let addr = self.globals.len() as u32;
+            self.globals.push(Box::new(GlobalEntity {
+                val,
+                ty,
+                canon_val_type,
+                released: false,
+            }));
+            global_ids.push(addr);
+        }
+
+        type TagParamPair = (Arc<[ValType]>, Box<[CanonValType]>);
+        let mut tag_ids: Vec<u32> = Vec::with_capacity(imported_tags.len() + 4);
+        tag_ids.extend_from_slice(&imported_tags);
+        let mut shared_tag_params: HashMap<u32, TagParamPair> = HashMap::new();
+        for type_idx in link.tag_type_indices() {
+            let (params, canon_params) = shared_tag_params
+                .entry(type_idx)
+                .or_insert_with(|| {
+                    let cid = store_type_ids[type_idx as usize];
+                    let cparams = self
+                        .types
+                        .get(cid)
+                        .and_then(|e| e.as_func())
+                        .expect("validated tag is func")
+                        .params
+                        .clone();
+                    (Arc::from(link.type_params(type_idx)), cparams)
+                })
+                .clone();
+            let canon_type_id = store_type_ids[type_idx as usize];
+            let addr = self.tags.len() as u32;
+            self.tags.push(TagEntity {
+                canon_type_id,
+                is_standalone_host: false,
+                params,
+                canon_params,
+            });
+            tag_ids.push(addr);
+        }
 
         let mut table_ids: Vec<u32> = Vec::with_capacity(imported_tables.len() + local_table_count);
         table_ids.extend_from_slice(&imported_tables);
-        let mut tag_ids: Vec<u32> = Vec::with_capacity(imported_tags.len() + 4);
-        tag_ids.extend_from_slice(&imported_tags);
-
-        let mut active_elems_to_apply: Vec<(usize, u64, Vec<RawVal>)> = Vec::new();
-        let mut active_data_to_apply: Vec<(usize, u64, Cow<'static, [u8]>)> = Vec::new();
-        let elem_segments: Vec<Option<Cow<'static, [RawVal]>>>;
-        let data_segments: Vec<Option<Cow<'static, [u8]>>>;
-        let max_params: usize;
-        let max_results: usize;
-
         let mut new_table_bufs = new_table_bufs.into_iter();
-        match compiled.backing() {
-            CompiledBacking::Dynamic(d) => {
-                let module = d.validated.module();
-                let prepared = prepared_dynamic.expect("prepared dynamic inits");
-
-                for (g, val) in module.globals.iter().zip(prepared.global_vals) {
-                    let canon_val_type = self
-                        .types
-                        .resolve_val_type(g.ty.val_type, &store_type_ids)
-                        .expect("validated global val type");
-                    let addr = self.globals.len() as u32;
-                    self.globals.push(Box::new(GlobalEntity {
-                        val,
-                        ty: g.ty,
-                        canon_val_type,
-                        released: false,
-                    }));
-                    global_ids.push(addr);
-                }
-
-                type TagParamPair = (Arc<[ValType]>, Box<[CanonValType]>);
-                let mut shared_tag_params: HashMap<u32, TagParamPair> = HashMap::new();
-                for tt in &module.tags {
-                    let (params, canon_params) = shared_tag_params
-                        .entry(tt.type_idx)
-                        .or_insert_with(|| {
-                            let cid = store_type_ids[tt.type_idx as usize];
-                            let cparams = self
-                                .types
-                                .get(cid)
-                                .and_then(|e| e.as_func())
-                                .expect("validated tag is func")
-                                .params
-                                .clone();
-                            let vparams = Arc::from(
-                                module
-                                    .func_type(tt.type_idx)
-                                    .expect("validated tag is func")
-                                    .params
-                                    .clone()
-                                    .into_boxed_slice(),
-                            );
-                            (vparams, cparams)
-                        })
-                        .clone();
-                    let canon_type_id = store_type_ids[tt.type_idx as usize];
-                    let addr = self.tags.len() as u32;
-                    self.tags.push(TagEntity {
-                        canon_type_id,
-                        is_standalone_host: false,
-                        params,
-                        canon_params,
-                    });
-                    tag_ids.push(addr);
-                }
-
-                for (td, init_val) in module.tables.iter().zip(prepared.table_inits) {
-                    let canon_elem_type = self
-                        .types
-                        .resolve_ref_type(td.ty.elem_type, &store_type_ids)
-                        .expect("validated table elem type");
-                    let len = td.ty.limits.min as usize;
-                    let (mut elems, mut dispatch, has_dispatch) = new_table_bufs
-                        .next()
-                        .expect("pre-allocated local table buffer");
-                    elems.resize(len, init_val);
-                    if has_dispatch {
-                        let ent =
-                            IndirectDispatchEntry::from_func_table(&self.func_entries, init_val);
-                        dispatch.resize(len, ent);
-                    }
-                    let addr = self.tables.len() as u32;
-                    self.tables.push(Table::new(
-                        td.ty.elem_type,
-                        canon_elem_type,
-                        td.ty.limits.is_64,
-                        td.ty.limits.max,
-                        elems,
-                        has_dispatch,
-                        dispatch,
-                    ));
-                    table_ids.push(addr);
-                }
-                self.total_table_elements = new_total_tab_elems;
-
-                active_elems_to_apply = prepared.active_elems;
-                elem_segments = prepared.elem_segments;
-                active_data_to_apply = prepared.active_data;
-                data_segments = prepared.data_segments;
-                // All pre-evaluated GC objects are now rooted in globals/tables/elem_segments.
-                self.active_temp_roots.truncate(temp_root_base);
-
-                let max_struct_fields = module
-                    .types
-                    .iter()
-                    .filter_map(|t| t.as_struct().map(|st| st.fields.len()))
-                    .max()
-                    .unwrap_or(0);
-                let max_array_fixed = module
-                    .codes
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(local_i, b)| {
-                        let max_s = d.validated.func_layouts()[local_i].max_stack();
-                        b.body.iter().filter_map(move |i| match *i {
-                            Instr::Gc(GcInstr::ArrayNewFixed { len, .. }) => {
-                                Some((len as usize).min(max_s))
-                            }
-                            _ => None,
-                        })
-                    })
-                    .max()
-                    .unwrap_or(0);
-                max_params = module
-                    .types
-                    .iter()
-                    .filter_map(|t| t.as_func().map(|ft| ft.params.len()))
-                    .max()
-                    .unwrap_or(0)
-                    .max(max_struct_fields)
-                    .max(max_array_fixed)
-                    .max(6);
-                max_results = module
-                    .types
-                    .iter()
-                    .filter_map(|t| t.as_func().map(|ft| ft.results.len()))
-                    .max()
-                    .unwrap_or(0)
-                    .max(4);
+        for (ty, init_val) in link.table_types().zip(prepared.table_inits) {
+            let canon_elem_type = self
+                .types
+                .resolve_ref_type(ty.elem_type, &store_type_ids)
+                .expect("validated table elem type");
+            let len = ty.limits.min as usize;
+            let (mut elems, mut dispatch, has_dispatch) = new_table_bufs
+                .next()
+                .expect("pre-allocated local table buffer");
+            elems.resize(len, init_val);
+            if has_dispatch {
+                let ent = IndirectDispatchEntry::from_func_table(&self.func_entries, init_val);
+                dispatch.resize(len, ent);
             }
-            CompiledBacking::Static(s) => {
-                let is_identity_funcs = func_addrs.iter().enumerate().all(|(i, &a)| a == i as u32);
-                let remap_funcref = |raw: RawVal| -> RawVal {
-                    if raw.is_null_ref() || is_identity_funcs {
-                        raw
-                    } else if let Some(&addr) = func_addrs.get(raw.as_u64() as usize) {
-                        RawVal(u64::from(addr))
-                    } else {
-                        raw
-                    }
-                };
-
-                for g in s.globals {
-                    let val = if g.val_type == ValType::FUNCREF {
-                        ValSlot::from_raw(remap_funcref(g.init.as_raw()))
-                    } else {
-                        g.init
-                    };
-                    let canon_val_type = self
-                        .types
-                        .resolve_val_type(g.val_type, &store_type_ids)
-                        .expect("static global val type");
-                    let addr = self.globals.len() as u32;
-                    self.globals.push(Box::new(GlobalEntity {
-                        val,
-                        ty: GlobalType {
-                            val_type: g.val_type,
-                            mutable: g.mutable,
-                        },
-                        canon_val_type,
-                        released: false,
-                    }));
-                    global_ids.push(addr);
-                }
-
-                type TagParamPair = (Arc<[ValType]>, Box<[CanonValType]>);
-                let mut shared_tag_params: HashMap<u32, TagParamPair> = HashMap::new();
-                for &ty_idx in s.tags {
-                    let (params, canon_params) = shared_tag_params
-                        .entry(ty_idx)
-                        .or_insert_with(|| {
-                            let cid = store_type_ids[ty_idx as usize];
-                            let cparams = self
-                                .types
-                                .get(cid)
-                                .and_then(|e| e.as_func())
-                                .expect("static tag is func")
-                                .params
-                                .clone();
-                            (Arc::from(s.types[ty_idx as usize].params), cparams)
-                        })
-                        .clone();
-                    let canon_type_id = store_type_ids[ty_idx as usize];
-                    let addr = self.tags.len() as u32;
-                    self.tags.push(TagEntity {
-                        canon_type_id,
-                        is_standalone_host: false,
-                        params,
-                        canon_params,
-                    });
-                    tag_ids.push(addr);
-                }
-
-                for td in s.tables {
-                    let init_val = if td.ty.elem_type == RefType::FUNCREF {
-                        remap_funcref(td.init)
-                    } else {
-                        td.init
-                    };
-                    let canon_elem_type = self
-                        .types
-                        .resolve_ref_type(td.ty.elem_type, &store_type_ids)
-                        .expect("static table elem type");
-                    let len = td.ty.limits.min as usize;
-                    let (mut elems, mut dispatch, has_dispatch) = new_table_bufs
-                        .next()
-                        .expect("pre-allocated local table buffer");
-                    elems.resize(len, init_val);
-                    if has_dispatch {
-                        let ent =
-                            IndirectDispatchEntry::from_func_table(&self.func_entries, init_val);
-                        dispatch.resize(len, ent);
-                    }
-                    let addr = self.tables.len() as u32;
-                    self.tables.push(Table::new(
-                        td.ty.elem_type,
-                        canon_elem_type,
-                        td.ty.limits.is_64,
-                        td.ty.limits.max,
-                        elems,
-                        has_dispatch,
-                        dispatch,
-                    ));
-                    table_ids.push(addr);
-                }
-                self.total_table_elements = new_total_tab_elems;
-
-                for seg in s.active_elems {
-                    let t_addr = table_ids[seg.table_idx as usize] as usize;
-                    let is_func = self.tables[t_addr].elem_type == RefType::FUNCREF;
-                    let values: Vec<RawVal> = if is_func && !is_identity_funcs {
-                        seg.values.iter().map(|&v| remap_funcref(v)).collect()
-                    } else {
-                        seg.values.to_vec()
-                    };
-                    active_elems_to_apply.push((t_addr, seg.offset, values));
-                }
-                elem_segments = s
-                    .passive_elems
-                    .iter()
-                    .map(|opt| {
-                        opt.map(|vals| {
-                            if is_identity_funcs {
-                                Cow::Borrowed(vals)
-                            } else {
-                                Cow::Owned(vals.iter().map(|&v| remap_funcref(v)).collect())
-                            }
-                        })
-                    })
-                    .collect();
-
-                for seg in s.active_data {
-                    let m_addr = memory_ids[seg.mem_idx as usize] as usize;
-                    active_data_to_apply.push((
-                        m_addr,
-                        seg.offset,
-                        Cow::Borrowed(s.data_slice(seg.range)),
-                    ));
-                }
-                data_segments = s
-                    .passive_data
-                    .iter()
-                    .map(|opt| opt.map(|r| Cow::Borrowed(s.data_slice(r))))
-                    .collect();
-
-                max_params = s.max_params;
-                max_results = s.max_results;
-            }
+            let addr = self.tables.len() as u32;
+            self.tables.push(Table::new(
+                ty.elem_type,
+                canon_elem_type,
+                ty.limits.is_64,
+                ty.limits.max,
+                elems,
+                has_dispatch,
+                dispatch,
+            ));
+            table_ids.push(addr);
         }
+        self.total_table_elements = new_total_tab_elems;
+
+        let active_elems_to_apply = prepared.active_elems;
+        let elem_segments = prepared.elem_segments;
+        let active_data_to_apply = prepared.active_data;
+        let data_segments = prepared.data_segments;
+        // All pre-evaluated GC objects are now rooted in globals/tables/elem_segments.
+        self.active_temp_roots.truncate(temp_root_base);
+
+        let (max_params, max_results) = link.call_slot_bounds();
 
         if self.call_args.len() < max_params {
             self.call_args.resize(max_params, ValSlot::ZERO);
@@ -1182,6 +1256,7 @@ impl Store {
         self.instances.push(InstanceState {
             ctx: vmctx,
             compiled,
+            tier_module_id: None,
             t1_osr_module,
             t1_loop_fuel: 0,
             osr_sites_state: HashMap::new(),

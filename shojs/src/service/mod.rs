@@ -40,36 +40,8 @@ const MAX_TLS_SESSIONS: usize = 512;
 /// Maximum concurrent streaming zlib sessions per domain.
 const MAX_ZLIB_SESSIONS: usize = 256;
 
-// Service request opcodes (u16 LE header).
-pub(crate) const SVC_ZLIB_OP: u16 = 1;
-pub(crate) const SVC_CRYPTO_HASH: u16 = 2;
-pub(crate) const SVC_CRYPTO_HMAC: u16 = 3;
-pub(crate) const SVC_CRYPTO_PBKDF2: u16 = 4;
-pub(crate) const SVC_CRYPTO_HKDF: u16 = 5;
-pub(crate) const SVC_CRYPTO_SCRYPT: u16 = 6;
-pub(crate) const SVC_CRYPTO_CIPHER: u16 = 7;
-pub(crate) const SVC_CRYPTO_KEYGEN: u16 = 8;
-pub(crate) const SVC_CRYPTO_SIGN: u16 = 9;
-pub(crate) const SVC_CRYPTO_VERIFY: u16 = 10;
-pub(crate) const SVC_CRYPTO_DH: u16 = 11;
-pub(crate) const SVC_ZLIB_OPEN: u16 = 12;
-pub(crate) const SVC_ZLIB_FEED: u16 = 13;
-pub(crate) const SVC_ZLIB_CLOSE: u16 = 14;
-pub(crate) const SVC_TLS_CLIENT_NEW: u16 = 20;
-pub(crate) const SVC_TLS_SERVER_NEW: u16 = 21;
-pub(crate) const SVC_TLS_FEED: u16 = 22;
-pub(crate) const SVC_TLS_CLOSE: u16 = 23;
-pub(crate) const SVC_WORKER_SPAWN: u16 = 30;
-pub(crate) const SVC_WORKER_POST: u16 = 31;
-pub(crate) const SVC_WORKER_TERMINATE: u16 = 32;
-pub(crate) const SVC_OS_INFO: u16 = 40;
-pub(crate) const SVC_CHDIR: u16 = 41;
-pub(crate) const SVC_REALPATH: u16 = 42;
-
-// Async event tags emitted on the parent domain's `evt_tx` channel.
-pub(crate) const EVT_WORKER_MSG: u8 = 1;
-pub(crate) const EVT_WORKER_EXIT: u8 = 2;
-pub(crate) const EVT_WORKER_ERR: u8 = 3;
+// Service request opcodes and async worker event tags from shared `sho-abi`.
+pub(crate) use sho_abi::broker::*;
 
 /// Typed host service error converted into an error IPC frame at the broker boundary.
 #[derive(Debug)]

@@ -43,8 +43,8 @@ use svc::{
     b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op, b_zlib_open,
 };
 use vm::{
-    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_resolve_module,
-    b_set_node_hooks, b_vm_run_in_context, b_vm_run_in_this_context,
+    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_node_manifest,
+    b_resolve_module, b_set_node_hooks, b_vm_run_in_context, b_vm_run_in_this_context,
 };
 
 use crate::ext::{HostClassOps, HostPropDescriptor, HostPropResult};
@@ -54,13 +54,12 @@ use crate::gc::{
 use crate::host::{
     CLOCK_MONOTONIC_NS, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
     IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, OP_FS_READ, OP_IO_POLL, OP_TIMEOUT, RING_EBUFFER_TOO_SMALL,
-    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT,
-    RING_EPERM, RING_MORE, host_clock_now_ms, host_clock_read_u64, host_poll_sync,
-    host_ring_submit_one,
+    RING_ECANCELED, RING_ECLOSED, RING_EINVAL, RING_EIO, RING_ENOENT, RING_EPERM, RING_MORE,
+    host_clock_now_ms, host_clock_read_u64, host_poll_sync, host_ring_submit_one,
 };
 use crate::node::{
-    EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, ImmediateEntry, PendingAsyncOp, SVC_CHDIR,
-    StatRecord, arm_ipc_recv_with_size, normalize_posix_path,
+    EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, PendingAsyncOp, SVC_CHDIR, StatRecord,
+    arm_ipc_recv_with_size, normalize_posix_path,
 };
 use crate::runtime::{Runtime, TimerEntry};
 use crate::typed_array::typed_array_live_len;
@@ -82,10 +81,8 @@ pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsV
 /// `Buffer.prototype` when initialized, avoiding an extra JS `new Buffer(...)`
 /// wrapper allocation.
 pub(crate) fn alloc_buffer(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
-    let proto = rt
-        .node
-        .as_ref()
-        .and_then(|n| n.roots.get("bufferProto").copied())
+    let proto = crate::node::node_state(rt)
+        .and_then(|n| n.root("bufferProto"))
         .and_then(|v| v.as_object_ref())
         .unwrap_or(rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()]);
     alloc_u8_with_proto(rt, data, proto)
@@ -103,10 +100,7 @@ fn alloc_u8_with_proto(rt: &mut Runtime, data: Vec<u8>, proto: GcRef) -> JsResul
     }));
     let ab_ref = rt.heap.alloc_object(ab_obj);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(JsValue::from_object(ab_ref)).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(JsValue::from_object(ab_ref))?;
     let mut ta_obj = JsObject::new_ordinary(Some(proto));
     ta_obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
         buffer: ab_ref,
@@ -312,49 +306,7 @@ pub(super) fn cqe_err(cqe: GuestCqe) -> i32 {
 }
 
 pub(crate) fn ring_status_to_code(status: i32) -> (&'static str, &'static str) {
-    match status {
-        // Negative `sho.ring_enter` status codes
-        RING_ENOENT => ("ENOENT", "no such file or directory"),
-        RING_EPERM => ("EACCES", "permission denied"),
-        RING_EINVAL => ("EINVAL", "invalid argument"),
-        RING_ECLOSED => ("EBADF", "bad file descriptor"),
-        RING_ECANCELED => ("ECANCELED", "operation canceled"),
-        RING_ELIMIT => ("EMFILE", "resource limit exceeded"),
-        RING_EFAULT => ("EFAULT", "bad address"),
-        RING_EBUFFER_TOO_SMALL => ("ERANGE", "buffer too small"),
-        RING_EIO => ("EIO", "i/o error"),
-        // Positive Linux errnos returned by `cqe_err` / `cqe_to_errno` / `NodeState::fs_*`
-        1 => ("EPERM", "operation not permitted"),
-        2 => ("ENOENT", "no such file or directory"),
-        4 => ("EINTR", "interrupted system call"),
-        5 => ("EIO", "i/o error"),
-        9 => ("EBADF", "bad file descriptor"),
-        11 => ("EAGAIN", "resource temporarily unavailable"),
-        12 => ("ENOMEM", "not enough memory"),
-        13 => ("EACCES", "permission denied"),
-        14 => ("EFAULT", "bad address"),
-        17 => ("EEXIST", "file already exists"),
-        18 => ("EXDEV", "cross-device link not permitted"),
-        20 => ("ENOTDIR", "not a directory"),
-        21 => ("EISDIR", "illegal operation on a directory"),
-        22 => ("EINVAL", "invalid argument"),
-        24 => ("EMFILE", "too many open files"),
-        28 => ("ENOSPC", "no space left on device"),
-        32 => ("EPIPE", "broken pipe"),
-        36 => ("ENAMETOOLONG", "name too long"),
-        39 => ("ENOTEMPTY", "directory not empty"),
-        40 => ("ELOOP", "too many symbolic links encountered"),
-        98 => ("EADDRINUSE", "address already in use"),
-        99 => ("EADDRNOTAVAIL", "address not available"),
-        103 => ("ECONNABORTED", "software caused connection abort"),
-        104 => ("ECONNRESET", "connection reset by peer"),
-        107 => ("ENOTCONN", "socket is not connected"),
-        110 => ("ETIMEDOUT", "connection timed out"),
-        111 => ("ECONNREFUSED", "connection refused"),
-        113 => ("EHOSTUNREACH", "host is unreachable"),
-        125 => ("ECANCELED", "operation canceled"),
-        _ => ("EIO", "i/o error"),
-    }
+    crate::node::manifest::lookup_ring_errno(status)
 }
 
 pub(super) fn make_sys_error(
@@ -371,10 +323,7 @@ pub(super) fn make_sys_error(
     let err_val = rt.alloc_error(rt.intrinsics.error_proto, "Error", &msg);
     let err_ref = err_val.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(err_val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(err_val)?;
     let sym_code = rt.interner.intern("code");
     let code_val = rt.alloc_string(code.to_owned());
     rt.define_own_data_property(err_ref, sym_code, code_val, PropertyAttrs::DATA_DEFAULT);
@@ -421,19 +370,14 @@ pub(super) fn set_prop(rt: &mut Runtime, obj: GcRef, name: &str, val: JsValue) {
 }
 
 pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<JsValue> {
-    let proto = rt
-        .node
-        .as_ref()
-        .and_then(|n| n.roots.get("statsProto").copied())
+    let proto = crate::node::node_state(rt)
+        .and_then(|n| n.root("statsProto"))
         .and_then(|v| v.as_object_ref())
         .unwrap_or(rt.intrinsics.object_proto);
     let r = rt.alloc_object_with_proto(Some(proto));
     let obj = JsValue::from_object(r);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(obj).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(obj)?;
     let atime_ms = (st.atime_sec as f64) * 1000.0 + f64::from(st.atime_nsec) / 1e6;
     let mtime_ms = (st.mtime_sec as f64) * 1000.0 + f64::from(st.mtime_nsec) / 1e6;
     let btime_ms = if st.btime_sec > 0 {
@@ -443,37 +387,38 @@ pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<Js
     };
     // Reuse a cached hidden-class shape for all 14 Stats fields so every
     // statSync/fstatSync fills slots directly with zero interning/transitions.
-    let stats_shape = if let Some(cached) = rt.node.as_ref().and_then(|n| n.stats_shape) {
-        cached
-    } else {
-        let mut s = crate::gc::ShapeTable::EMPTY;
-        for name in [
-            "dev",
-            "ino",
-            "mode",
-            "nlink",
-            "uid",
-            "gid",
-            "rdev",
-            "size",
-            "blksize",
-            "blocks",
-            "atimeMs",
-            "mtimeMs",
-            "ctimeMs",
-            "birthtimeMs",
-        ] {
-            let sym = rt.interner.intern(name);
-            let (next, _) = rt
-                .shapes
-                .transition_add(s, sym, PropertyAttrs::DATA_DEFAULT);
-            s = next;
-        }
-        if let Some(node) = rt.node.as_mut() {
-            node.stats_shape = Some(s);
-        }
-        s
-    };
+    let stats_shape =
+        if let Some(cached) = crate::node::node_state(rt).and_then(|n| n.stats_shape()) {
+            cached
+        } else {
+            let mut s = crate::gc::ShapeTable::EMPTY;
+            for name in [
+                "dev",
+                "ino",
+                "mode",
+                "nlink",
+                "uid",
+                "gid",
+                "rdev",
+                "size",
+                "blksize",
+                "blocks",
+                "atimeMs",
+                "mtimeMs",
+                "ctimeMs",
+                "birthtimeMs",
+            ] {
+                let sym = rt.interner.intern(name);
+                let (next, _) = rt
+                    .shapes
+                    .transition_add(s, sym, PropertyAttrs::DATA_DEFAULT);
+                s = next;
+            }
+            if let Some(node) = crate::node::node_state_mut(rt) {
+                node.set_stats_shape(s);
+            }
+            s
+        };
     let o = rt.heap.get_object_mut(r);
     o.shape = stats_shape;
     o.slots.resize(14, JsValue::UNDEFINED);
@@ -531,7 +476,7 @@ pub(super) fn arg_bool(rt: &Runtime, args: &[JsValue], idx: usize) -> bool {
 }
 
 pub(super) fn resolve_abs_path(rt: &Runtime, raw: &str) -> String {
-    let cwd = rt.node.as_ref().map_or("/", |n| n.cwd.as_str());
+    let cwd = crate::node::node_state(rt).map_or("/", |n| n.cwd());
     if raw.starts_with('/') {
         normalize_posix_path(raw)
     } else if cwd == "/" {
@@ -546,7 +491,7 @@ pub(super) fn resolve_cap_for_js(
     raw: &str,
     syscall: &str,
 ) -> JsResult<(u32, String, String)> {
-    let res = match rt.node.as_ref() {
+    let res = match crate::node::node_state(&*rt) {
         Some(node) => node.resolve_dir_cap(raw),
         None => Err(RING_EPERM),
     };
@@ -570,10 +515,7 @@ fn env_hook_get(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let val = rt.node.as_mut().and_then(|n| {
-        n.ensure_env();
-        n.env.get(&k).cloned()
-    });
+    let val = crate::node::node_state_mut(rt).and_then(|n| n.env().get(&k).cloned());
     match val {
         Some(v) => Ok(HostPropResult::Handled(rt.alloc_string(v))),
         None => Ok(HostPropResult::NotHandled),
@@ -593,9 +535,8 @@ fn env_hook_set(
         return Ok(HostPropResult::NotHandled);
     };
     let v = rt.to_string_rust(value)?;
-    if let Some(node) = rt.node.as_mut() {
-        node.ensure_env();
-        node.env.insert(k, v);
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.env_mut().insert(k, v);
     }
     Ok(HostPropResult::Handled(true))
 }
@@ -609,10 +550,7 @@ fn env_hook_has(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let present = rt.node.as_mut().is_some_and(|n| {
-        n.ensure_env();
-        n.env.contains_key(&k)
-    });
+    let present = crate::node::node_state_mut(rt).is_some_and(|n| n.env().contains_key(&k));
     if present {
         Ok(HostPropResult::Handled(true))
     } else {
@@ -630,9 +568,8 @@ fn env_hook_delete(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    if let Some(node) = rt.node.as_mut() {
-        node.ensure_env();
-        node.env.remove(&k);
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.env_mut().remove(&k);
     }
     Ok(HostPropResult::Handled(true))
 }
@@ -646,10 +583,7 @@ fn env_hook_get_own_property(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let val = rt.node.as_mut().and_then(|n| {
-        n.ensure_env();
-        n.env.get(&k).cloned()
-    });
+    let val = crate::node::node_state_mut(rt).and_then(|n| n.env().get(&k).cloned());
     match val {
         Some(v) => {
             let s = rt.alloc_string(v);
@@ -665,13 +599,8 @@ fn env_hook_get_own_property(
 }
 
 fn env_hook_own_keys(rt: &mut Runtime, _obj: GcRef, _payload: u64) -> JsResult<Vec<SymId>> {
-    let keys: Vec<String> = rt
-        .node
-        .as_mut()
-        .map(|n| {
-            n.ensure_env();
-            n.env.keys().cloned().collect()
-        })
+    let keys: Vec<String> = crate::node::node_state_mut(rt)
+        .map(|n| n.env().keys().cloned().collect())
         .unwrap_or_default();
     Ok(keys.iter().map(|k| rt.interner.intern(k)).collect())
 }
@@ -685,11 +614,11 @@ pub(super) fn invoke_js_cb(rt: &mut Runtime, cb: JsValue, args: &[JsValue]) -> J
         return Ok(());
     }
     let saved = rt.shadow.sp();
-    if rt.shadow.push(cb).is_none() {
+    if rt.try_root_push(cb).is_none() {
         return Ok(());
     }
     for &a in args {
-        if rt.shadow.push(a).is_none() {
+        if rt.try_root_push(a).is_none() {
             rt.shadow.pop_to(saved);
             return Ok(());
         }
@@ -707,7 +636,7 @@ pub(super) fn on_async_status_cb(
 ) -> JsResult<()> {
     if !op.buf.is_empty() {
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_send_buf(buf);
         }
     }
@@ -727,7 +656,7 @@ pub(super) fn on_async_read_cb(
 ) -> JsResult<()> {
     if cqe.status < 0 {
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         return invoke_js_cb(
@@ -743,7 +672,7 @@ pub(super) fn on_async_read_cb(
     let n = (cqe.status as usize).min(op.buf.len());
     let data = if n == 0 {
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         Vec::new()
@@ -757,7 +686,7 @@ pub(super) fn on_async_read_cb(
         // bytes so we don't pin a 64 KiB ArrayBuffer, and recycle `op.buf` to the pool!
         let out = op.buf[..n].to_vec();
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         out
@@ -853,7 +782,7 @@ pub(super) fn on_async_dns_cb(
         pos += step;
         let rec = rt.alloc_ordinary_object();
         let rec_ref = rec.as_object_ref().unwrap();
-        if rt.shadow.push(rec).is_none() {
+        if rt.try_root_push(rec).is_none() {
             break;
         }
         let s = rt.alloc_string(addr);
@@ -878,33 +807,31 @@ pub(super) fn on_worker_evt_ipc(
     op: &mut PendingAsyncOp,
 ) -> JsResult<()> {
     let handle = op.tag as u32;
-    let is_parent_rx = rt
-        .node
-        .as_ref()
-        .is_some_and(|n| n.boot.parent_rx != 0 && n.boot.parent_rx == handle);
+    let is_parent_rx = crate::node::node_state(rt)
+        .is_some_and(|n| n.boot().parent_rx != 0 && n.boot().parent_rx == handle);
     if is_parent_rx {
-        if let Some(n) = rt.node.as_mut() {
-            n.parent_rx_ud = None;
+        if let Some(n) = crate::node::node_state_mut(rt) {
+            n.set_parent_rx_ud(None);
         }
-    } else if let Some(n) = rt.node.as_mut() {
-        n.evt_rx_ud = None;
+    } else if let Some(n) = crate::node::node_state_mut(rt) {
+        n.set_evt_rx_ud(None);
     }
 
     let rearm = |rt: &mut Runtime, buf_size: usize| {
-        if let Some(node) = rt.node.as_ref() {
+        if let Some(node) = crate::node::node_state(rt) {
             let keep_refed = if is_parent_rx {
-                node.parent_port_refed
+                node.parent_port_refed()
             } else {
-                node.active_refed_workers > 0
+                node.active_refed_workers() > 0
             };
             if keep_refed || !is_parent_rx {
                 let new_ud =
                     arm_ipc_recv_with_size(rt, handle, keep_refed, buf_size, on_worker_evt_ipc);
-                if let Some(node) = rt.node.as_mut() {
+                if let Some(node) = crate::node::node_state_mut(rt) {
                     if is_parent_rx {
-                        node.parent_rx_ud = Some(new_ud);
+                        node.set_parent_rx_ud(Some(new_ud));
                     } else {
-                        node.evt_rx_ud = Some(new_ud);
+                        node.set_evt_rx_ud(Some(new_ud));
                     }
                 }
             }
@@ -930,10 +857,8 @@ pub(super) fn on_worker_evt_ipc(
     // Re-arm BEFORE dispatching so nested worker calls stay live.
     rearm(rt, 64 * 1024);
 
-    let handler = rt
-        .node
-        .as_ref()
-        .and_then(|n| n.roots.get("workerEventHandler").copied())
+    let handler = crate::node::node_state(rt)
+        .and_then(|n| n.root("workerEventHandler"))
         .unwrap_or(JsValue::UNDEFINED);
     if !rt.is_callable(handler) {
         return Ok(());
@@ -1001,16 +926,12 @@ fn b_boot_config(
     _args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let Some(boot) = rt.node.as_ref().map(|n| n.boot.clone()) else {
+    let Some(boot) = crate::node::node_state(rt).map(|n| n.boot().clone()) else {
         return Ok(JsValue::UNDEFINED);
     };
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(obj).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(obj)?;
     let mode_s = rt.alloc_string(boot.mode);
     set_prop(rt, r, "mode", mode_s);
     let entry_v = match boot.entry_path {
@@ -1031,7 +952,7 @@ fn b_boot_config(
         JsValue::from_bool(boot.worker_id == 0),
     );
     set_prop(rt, r, "printResult", JsValue::from_bool(boot.print_result));
-    let stdin_h = rt.node.as_ref().map_or(0, |n| n.stdin_handle);
+    let stdin_h = crate::node::node_state(rt).map_or(0, |n| n.stdin_handle());
     set_prop(
         rt,
         r,
@@ -1047,7 +968,7 @@ fn b_boot_config(
     let mut cond_vals = Vec::with_capacity(boot.conditions.len());
     for c in &boot.conditions {
         let s = rt.alloc_string(c.clone());
-        let _ = rt.shadow.push(s);
+        rt.root_push(s)?;
         cond_vals.push(s);
     }
     let conds = rt.alloc_array(cond_vals);
@@ -1056,53 +977,37 @@ fn b_boot_config(
     let mut preload_vals = Vec::with_capacity(boot.preloads.len());
     for p in &boot.preloads {
         let s = rt.alloc_string(p.clone());
-        let _ = rt.shadow.push(s);
+        rt.root_push(s)?;
         preload_vals.push(s);
     }
     let preloads = rt.alloc_array(preload_vals);
     set_prop(rt, r, "preloads", preloads);
 
-    rt.shadow.pop_to(saved);
     Ok(obj)
 }
 
 fn b_argv(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
-    let argv = rt
-        .node
-        .as_mut()
-        .map(|n| {
-            n.ensure_argv();
-            n.argv.clone()
-        })
+    let argv = crate::node::node_state_mut(rt)
+        .map(|n| n.argv().to_vec())
         .unwrap_or_default();
-    let saved = rt.shadow.sp();
     let mut vals = Vec::with_capacity(argv.len());
     for a in argv {
         let s = rt.alloc_string(a);
-        if rt.shadow.push(s).is_none() {
-            rt.shadow.pop_to(saved);
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(s)?;
         vals.push(s);
     }
-    let arr = rt.alloc_array(vals);
-    rt.shadow.pop_to(saved);
-    Ok(arr)
+    Ok(rt.alloc_array(vals))
 }
 
 fn b_cwd(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
-    let cwd = rt
-        .node
-        .as_ref()
-        .map_or_else(|| "/".to_owned(), |n| n.cwd.clone());
+    let cwd = crate::node::node_state(rt).map_or_else(|| "/".to_owned(), |n| n.cwd().to_owned());
     Ok(rt.alloc_string(cwd))
 }
 
 fn b_chdir(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let target = arg_str(rt, args, 0)?;
     let abs = resolve_abs_path(rt, &target);
-    let st_res = match rt.node.as_ref() {
+    let st_res = match crate::node::node_state(&*rt) {
         Some(node) => node.fs_stat_sync(&abs, false),
         None => Err(RING_EPERM),
     };
@@ -1113,11 +1018,11 @@ fn b_chdir(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsRes
     if !st.is_dir() {
         return Err(throw_sys_error(rt, RING_EINVAL, "chdir", Some(&target)));
     }
-    if let Some(node) = rt.node.as_ref() {
+    if let Some(node) = crate::node::node_state(&*rt) {
         let _ = node.service_call(SVC_CHDIR, abs.as_bytes());
     }
-    if let Some(node) = rt.node.as_mut() {
-        node.cwd = abs;
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.set_cwd(abs);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1148,10 +1053,10 @@ fn b_exit(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResu
     // Flush any queued nonblocking async I/O SQEs (e.g. `socket.write('bye')`
     // immediately before `process.exit(0)`) before tearing down the event loop.
     crate::node::flush_queued_sqes_nonblocking(rt);
-    if let Some(node) = rt.node.as_mut() {
-        node.exit_code = Some(code);
-        node.exited = true;
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.set_exit_code(Some(code));
     }
+    rt.request_exit();
     rt.pending_exception = JsValue::UNDEFINED;
     Err(JsThrow)
 }
@@ -1163,13 +1068,13 @@ fn b_set_exit_code(
     _: bool,
 ) -> JsResult<JsValue> {
     if args.first().is_none_or(|v| v.is_undefined()) {
-        if let Some(node) = rt.node.as_mut() {
-            node.exit_code = None;
+        if let Some(node) = crate::node::node_state_mut(rt) {
+            node.set_exit_code(None);
         }
     } else {
         let code = arg_f64(rt, args, 0, 0.0)? as i32;
-        if let Some(node) = rt.node.as_mut() {
-            node.exit_code = Some(code);
+        if let Some(node) = crate::node::node_state_mut(rt) {
+            node.set_exit_code(Some(code));
         }
     }
     Ok(JsValue::UNDEFINED)
@@ -1181,7 +1086,7 @@ fn b_get_exit_code(
     _args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    match rt.node.as_ref().and_then(|n| n.exit_code) {
+    match crate::node::node_state(rt).and_then(|n| n.exit_code()) {
         Some(c) => Ok(JsValue::from_i32(c)),
         None => Ok(JsValue::UNDEFINED),
     }
@@ -1190,7 +1095,7 @@ fn b_get_exit_code(
 fn b_write_stdio(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 1)?;
     let bytes = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    if let Some(node) = rt.node.as_ref() {
+    if let Some(node) = crate::node::node_state(&*rt) {
         node.write_stdio(fd == 2, &bytes);
     } else {
         crate::host::host_log(&String::from_utf8_lossy(&bytes));
@@ -1205,7 +1110,7 @@ fn b_read_stdin_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let max_bytes = (arg_u32(rt, args, 0, 65536)? as usize).clamp(1, MAX_IO_CHUNK_BYTES);
-    let handle = rt.node.as_ref().map_or(0, |n| n.stdin_handle);
+    let handle = crate::node::node_state(rt).map_or(0, |n| n.stdin_handle());
     if handle == 0 {
         return alloc_uint8_array(rt, Vec::new());
     }
@@ -1254,9 +1159,7 @@ fn b_stdio_handles(
     _args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let (h0, h1, h2) = rt.node.as_ref().map_or((0, 0, 0), |n| {
-        (n.stdin_handle, n.stdout_handle, n.stderr_handle)
-    });
+    let (h0, h1, h2) = crate::node::node_state(rt).map_or((0, 0, 0), |n| n.stdio_handles());
     Ok(rt.alloc_array(vec![
         JsValue::from_number(f64::from(h0)),
         JsValue::from_number(f64::from(h1)),
@@ -1354,7 +1257,7 @@ fn b_wasi_poll_oneoff(
 
 fn b_perf_now(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let now = host_clock_now_ms() as f64;
-    let origin = rt.node.as_ref().map_or(now, |n| n.boot_ms);
+    let origin = crate::node::node_state(rt).map_or(now, |n| n.boot_ms());
     Ok(JsValue::from_number((now - origin).max(0.0)))
 }
 
@@ -1364,7 +1267,7 @@ fn b_time_origin(
     _args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let origin = rt.node.as_ref().map_or(0.0, |n| n.boot_ms);
+    let origin = crate::node::node_state(rt).map_or(0.0, |n| n.boot_ms());
     Ok(JsValue::from_number(origin))
 }
 
@@ -1379,8 +1282,8 @@ fn b_next_tick(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
     } else {
         Vec::new()
     };
-    if let Some(node) = rt.node.as_mut() {
-        node.next_tick_queue.push_back((cb, rest));
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.push_next_tick(cb, rest);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1479,19 +1382,7 @@ fn b_set_immediate(
     } else {
         Vec::new()
     };
-    let id = if let Some(node) = rt.node.as_mut() {
-        let id = node.next_immediate_id;
-        node.next_immediate_id = node.next_immediate_id.wrapping_add(1).max(1);
-        node.immediate_queue.push_back(ImmediateEntry {
-            id,
-            callback: cb,
-            args: cb_args,
-            refed: true,
-        });
-        id
-    } else {
-        0
-    };
+    let id = crate::node::node_state_mut(rt).map_or(0, |n| n.schedule_immediate(cb, cb_args));
     Ok(JsValue::from_number(f64::from(id)))
 }
 
@@ -1502,8 +1393,8 @@ fn b_clear_immediate(
     _: bool,
 ) -> JsResult<JsValue> {
     let id = arg_u32(rt, args, 0, 0)?;
-    if let Some(node) = rt.node.as_mut() {
-        node.immediate_queue.retain(|e| e.id != id);
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.clear_immediate(id);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1516,12 +1407,8 @@ fn b_set_immediate_ref(
 ) -> JsResult<JsValue> {
     let id = arg_u32(rt, args, 0, 0)?;
     let refed = arg_bool(rt, args, 1);
-    if let Some(node) = rt.node.as_mut() {
-        for e in &mut node.immediate_queue {
-            if e.id == id {
-                e.refed = refed;
-            }
-        }
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.set_immediate_ref(id, refed);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1554,13 +1441,11 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    if rt.shadow.push(obj).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(obj)?;
 
     // Boot / Process / Timers / Stdio
     register_binding_fn(rt, r, "bootConfig", b_boot_config, 0);
+    register_binding_fn(rt, r, "nodeManifest", b_node_manifest, 0);
     register_binding_fn(rt, r, "argv", b_argv, 0);
     register_binding_fn(rt, r, "cwd", b_cwd, 0);
     register_binding_fn(rt, r, "chdir", b_chdir, 1);

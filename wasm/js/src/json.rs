@@ -90,10 +90,7 @@ fn stringify_into(
     out: &mut String,
 ) -> JsResult<bool> {
     let saved_sp = rt.shadow.sp();
-    if rt.shadow.push(val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(val)?;
     // Call `toJSON()` if present on an object.
     if let Some(obj_ref) = val.as_object_ref() {
         let to_json = match rt.get_property_sym(val, SYM_TO_JSON) {
@@ -459,7 +456,7 @@ impl<'a> JsonParser<'a> {
     fn parse_array_inner(&mut self, rt: &mut Runtime) -> Result<JsValue, String> {
         let mut rt = rt.shadow_scope();
         let arr_val = rt.alloc_array(Vec::new());
-        if rt.shadow.push(arr_val).is_none() {
+        if rt.try_root_push(arr_val).is_none() {
             return Err("Shadow stack overflow during JSON.parse".to_owned());
         }
         self.skip_ws();
@@ -498,7 +495,7 @@ impl<'a> JsonParser<'a> {
     fn parse_object_inner(&mut self, rt: &mut Runtime) -> Result<JsValue, String> {
         let mut rt = rt.shadow_scope();
         let obj_val = rt.alloc_ordinary_object();
-        if rt.shadow.push(obj_val).is_none() {
+        if rt.try_root_push(obj_val).is_none() {
             return Err("Shadow stack overflow during JSON.parse".to_owned());
         }
         self.skip_ws();

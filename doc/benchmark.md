@@ -129,15 +129,6 @@ keep-alive pooling, `HttpAtomCache` + `b.httpCollectHeaders`, single-listener
 | HTTPS/1.1 fresh-conn 200 reqs (TLS handshake) | 306.00 | 230.13 | 0.75x |
 | **Geomean (14 cases)** | — | — | **0.81x** |
 
-Compared against the pre-tuning baseline on the same host, `HTTPS/1.1
-keep-alive` improved `34.4x` (`3339 ms` -> `97 ms`), `TLS echo ping-pong`
-improved `2.78x` (`103 ms` -> `37 ms`, cutting context switches from `26,224`
-to `21`), `TLS loopback bulk` improved `1.51x` (`83 ms` -> `55 ms`), `HTTPS/1.1
-fresh-conn` improved `1.42x` (`436 ms` -> `306 ms`), `HTTP/1.1 keep-alive`
-improved `1.32x` (`83 ms` -> `63 ms`), `TCP echo ping-pong` improved `1.15x`
-(`23 ms` -> `20 ms`), and cold startup (`scripts/bench_vs_node.py`) dropped
-from `4.31 ms` to `3.91 ms` (`4.97x` faster than Node `19.42 ms`).
-
 ### Cold CLI and steady JS
 
 | Benchmark | Cold `sho` | Cold `node/sho` | Steady `sho` | Steady `node/sho` | Dyn x64 |
@@ -209,6 +200,3 @@ x86-64-v3 Linux host:
 | `wasm_recursive_fib_24` | 0.126 ms | 0.079 ms | 0.63x | 799 B |
 | `wasm_mem_sum_100k` | 0.027 ms | 0.022 ms | 0.82x | 607 B |
 | `wasm_call_indirect_100k` | 0.476 ms | 0.020 ms | 0.04x | 1,215 B |
-
-Open optimization hypotheses targeting the remaining steady-state gap live in
-[roadmap.md](roadmap.md).

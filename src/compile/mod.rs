@@ -4,26 +4,18 @@
 //! code using [`crate::x64::Asm`] and publishes it into an immutable W^X
 //! [`CodeArena`]. There is no bytecode interpreter layer.
 
-use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
 
 use crate::aot::{AOT_ABI_VERSION, StaticModuleData};
 use crate::binary::{
-    BlockType, CatchClause, DecodeConfig, ExportKind, FuncType, GcInstr, Instr, MemArg, RefType,
-    SimdInstr, StorageType, ValType, decode_module_with_config,
+    BlockType, DecodeConfig, ExportKind, FuncType, Instr, ValType, decode_module_with_config,
 };
-use crate::gc::{TAG_I31, storage_may_hold_gc_ref};
 use crate::memory::{CodeArena, CodeOffset, MemoryError};
-use crate::runtime::{
-    FuncTableEntry, IndirectDispatchEntry, MemoryView, NULL_REF, ResolvedFunc, RuntimeHelpers,
-    StoreRuntime, TableView, ValSlot, VmCtx, encode_heap_type_imm,
-};
-use crate::simd::{SimdBinOp, SimdShiftOp, SimdUnOp};
-use crate::trap::{TrapCode, TrapSite};
-use crate::types::CanonStorageType;
+use crate::runtime::{FuncTableEntry, ResolvedFunc, RuntimeHelpers, StoreRuntime, ValSlot, VmCtx};
+use crate::trap::TrapSite;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
-use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
+use crate::x64::{Asm, AsmError, Cc, Label, Reg, Xmm};
 
 pub(crate) use perfmap::debug_tierup;
 use perfmap::emit_perfmap_for_module;
@@ -219,9 +211,61 @@ pub(crate) struct DynamicCompiledData {
     pub osr_sites: Vec<OsrLoopSite>,
 }
 
+/// Borrowed unified view over compiled code metadata shared by both
+/// runtime-JIT (`Dynamic`) and compiled-in AOT (`Static`) module backings,
+/// collapsing repeated `CompiledBacking` branches into a single projection.
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleCodeMeta<'a> {
+    pub func_offsets: &'a [CodeOffset],
+    pub func_ptrs: &'a [*const u8],
+    pub clif_deltas: &'a [i32],
+    pub traps: &'a [TrapSite],
+    pub osr_sites: &'a [OsrLoopSite],
+    pub fuel_in_r13: bool,
+    pub try_tables: &'a [TryTableEntry],
+    pub try_spans: &'a [TrySpan],
+    pub catch_clauses: &'a [CompiledCatchClause],
+    pub stack_maps: &'a [StackMapEntry],
+    pub stack_map_offsets: &'a [i32],
+}
+
 pub(crate) enum CompiledBacking {
     Dynamic(Box<DynamicCompiledData>),
     Static(&'static StaticModuleData),
+}
+
+impl CompiledBacking {
+    #[inline]
+    pub(crate) fn code_meta(&self) -> ModuleCodeMeta<'_> {
+        match self {
+            CompiledBacking::Dynamic(d) => ModuleCodeMeta {
+                func_offsets: &d.func_offsets,
+                func_ptrs: &d.func_ptrs,
+                clif_deltas: &d.clif_deltas,
+                traps: &d.traps,
+                osr_sites: &d.osr_sites,
+                fuel_in_r13: d.fuel_in_r13,
+                try_tables: &d.try_tables,
+                try_spans: &d.try_spans,
+                catch_clauses: &d.catch_clauses,
+                stack_maps: &d.stack_maps,
+                stack_map_offsets: &d.stack_map_offsets,
+            },
+            CompiledBacking::Static(s) => ModuleCodeMeta {
+                func_offsets: &[],
+                func_ptrs: s.func_ptrs(),
+                clif_deltas: s.clif_deltas,
+                traps: s.traps,
+                osr_sites: &[],
+                fuel_in_r13: s.fuel_in_r13,
+                try_tables: s.try_tables,
+                try_spans: s.try_spans,
+                catch_clauses: s.catch_clauses,
+                stack_maps: s.stack_maps,
+                stack_map_offsets: s.stack_map_offsets,
+            },
+        }
+    }
 }
 
 /// Immutable compiled WebAssembly module shareable across domains and SMP cores.
@@ -233,10 +277,9 @@ pub(crate) enum CompiledBacking {
 /// or offsets after compilation:
 ///
 /// ```compile_fail
-/// use shoken::binary::Module as AstModule;
-/// use shoken::validate::validate_module;
-/// use shoken::Module;
-/// let compiled = Module::compile(validate_module(AstModule::default()).unwrap()).unwrap();
+/// use shoken::Engine;
+/// let wasm: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+/// let compiled = Engine::new().compile(wasm).unwrap();
 /// let _ = compiled.func_offsets;
 /// ```
 pub struct CompiledModule {
@@ -247,6 +290,7 @@ pub struct CompiledModule {
 // SAFETY: `arena` is immutable RX (`Mmap` or `'static` ELF `.text`) and
 // `func_ptrs` points exclusively into `arena`.
 unsafe impl Send for CompiledModule {}
+// SAFETY: `CompiledModule` is immutable after construction and its backing code is read-only.
 unsafe impl Sync for CompiledModule {}
 
 impl CompiledModule {
@@ -285,62 +329,51 @@ impl CompiledModule {
         &self.arena
     }
 
+    /// Returns a unified borrowed view over compiled code tables for both
+    /// dynamic JIT and static AOT backings.
+    #[inline]
+    pub(crate) fn code_meta(&self) -> ModuleCodeMeta<'_> {
+        self.backing.code_meta()
+    }
+
     /// Returns byte offsets inside [`Self::arena`] for dynamically compiled modules.
     #[inline]
     pub fn func_offsets(&self) -> &[CodeOffset] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.func_offsets,
-            CompiledBacking::Static(_) => &[],
-        }
+        self.code_meta().func_offsets
     }
 
     /// Returns precomputed executable entry pointers for all functions
     /// (imports followed by locals).
     #[inline]
     pub fn func_ptrs(&self) -> &[*const u8] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.func_ptrs,
-            CompiledBacking::Static(s) => s.func_ptrs(),
-        }
+        self.code_meta().func_ptrs
     }
 
     /// Returns signed byte deltas from each function's T1-ABI entry point to its
     /// native Cranelift `CallConv::Tail` body (`0` for T1 / imports).
     #[inline]
     pub(crate) fn clif_deltas(&self) -> &[i32] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.clif_deltas,
-            CompiledBacking::Static(s) => s.clif_deltas,
-        }
+        self.code_meta().clif_deltas
     }
 
     /// Returns the sorted PC-indexed `ud2` trap table for Cranelift code.
     #[inline]
     pub(crate) fn traps(&self) -> &[TrapSite] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.traps,
-            CompiledBacking::Static(s) => s.traps,
-        }
+        self.code_meta().traps
     }
 
     /// Returns baseline T1 loop OSR site descriptors (empty for Cranelift/AOT
     /// and non-Cranelift-eligible modules).
     #[inline]
     pub(crate) fn osr_sites(&self) -> &[OsrLoopSite] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.osr_sites,
-            CompiledBacking::Static(_) => &[],
-        }
+        self.code_meta().osr_sites
     }
 
     /// Returns `true` if this module pins live fuel in `r13` (baseline T1),
     /// or `false` if fuel lives authoritatively in `StoreRuntime.fuel_remaining` (Cranelift).
     #[inline]
     pub(crate) fn fuel_in_r13(&self) -> bool {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => d.fuel_in_r13,
-            CompiledBacking::Static(s) => s.fuel_in_r13,
-        }
+        self.code_meta().fuel_in_r13
     }
 
     /// Returns the total emitted x86-64 machine-code length in bytes.
@@ -409,6 +442,30 @@ impl CompiledModule {
         match &self.backing {
             CompiledBacking::Dynamic(d) => d.validated.module().exports.len(),
             CompiledBacking::Static(s) => s.exports.len(),
+        }
+    }
+
+    /// Iterates over all declared export names in module order (dynamic or static).
+    pub(crate) fn export_names(&self) -> impl Iterator<Item = &str> {
+        enum ExportNamesIter<'a> {
+            Dynamic(std::slice::Iter<'a, crate::binary::Export>),
+            Static(std::slice::Iter<'static, crate::aot::StaticExport>),
+        }
+        impl<'a> Iterator for ExportNamesIter<'a> {
+            type Item = &'a str;
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                match self {
+                    Self::Dynamic(it) => it.next().map(|e| e.name.as_str()),
+                    Self::Static(it) => it.next().map(|e| e.name),
+                }
+            }
+        }
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => {
+                ExportNamesIter::Dynamic(d.validated.module().exports.iter())
+            }
+            CompiledBacking::Static(s) => ExportNamesIter::Static(s.exports.iter()),
         }
     }
 
@@ -531,46 +588,31 @@ impl CompiledModule {
     /// Returns the PC-indexed `try_table` entries (ordered innermost first).
     #[inline]
     pub(crate) fn try_tables(&self) -> &[TryTableEntry] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.try_tables,
-            CompiledBacking::Static(s) => s.try_tables,
-        }
+        self.code_meta().try_tables
     }
 
     /// Returns the sorted disjoint PC spans pointing to innermost `try_table` entries.
     #[inline]
     pub(crate) fn try_spans(&self) -> &[TrySpan] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.try_spans,
-            CompiledBacking::Static(s) => s.try_spans,
-        }
+        self.code_meta().try_spans
     }
 
     /// Returns the flat catch clause table indexed by [`TryTableEntry`].
     #[inline]
     pub(crate) fn catch_clauses(&self) -> &[CompiledCatchClause] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.catch_clauses,
-            CompiledBacking::Static(s) => s.catch_clauses,
-        }
+        self.code_meta().catch_clauses
     }
 
     /// Returns the sorted PC-indexed WasmGC stack map table.
     #[inline]
     pub(crate) fn stack_maps(&self) -> &[StackMapEntry] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.stack_maps,
-            CompiledBacking::Static(s) => s.stack_maps,
-        }
+        self.code_meta().stack_maps
     }
 
     /// Returns the flat `rbp`-relative slot offset table indexed by [`StackMapEntry`].
     #[inline]
     pub(crate) fn stack_map_offsets(&self) -> &[i32] {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => &d.stack_map_offsets,
-            CompiledBacking::Static(s) => s.stack_map_offsets,
-        }
+        self.code_meta().stack_map_offsets
     }
 
     /// Looks up the live GC-traceable `rbp`-relative frame slot offsets for a
@@ -1508,6 +1550,8 @@ struct FuncCompiler<'a> {
 mod calls;
 mod func;
 mod gc;
+#[cfg(test)]
+mod ops_tests;
 mod perfmap;
 mod scalar;
 mod simd;

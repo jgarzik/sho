@@ -11,7 +11,12 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# On `wasm32-unknown-unknown`, `shomado_css.wasm` has zero Cargo dependencies and
+[dependencies]
+sho-abi = { path = "../abi" }
+sho-guest = { path = "../guest" }
+
+# On `wasm32-unknown-unknown`, `shomado_css.wasm` has zero external Cargo
+# dependencies (only the internal `#![no_std]` `sho-abi` contract crate) and
 # imports `"dom"::*` directly from the peer `shomado_dom.wasm` module via `shoken`'s
 # same-`Store` library linking. Native host unit tests use `shomado-dom` directly
 # with `&Dom` (`DomRead`) and zero `thread_local!` state.

@@ -2,26 +2,28 @@
 //! Core 3.0 MVP instructions, traps, conversions, memory, tables, and control
 //! flow on the x86-64-v3 JIT engine.
 
-use shoken::binary::{
-    BlockType, ElemItems, ElemMode, ElemSegment, Export, ExportKind, FuncBody, FuncType, GlobalDef,
-    GlobalType, Instr, Limits, MemArg, MemType, Module as AstModule, RefType, TableType, ValType,
+use crate::binary::{
+    BlockType, DecodeConfig, ElemItems, ElemMode, ElemSegment, Export, ExportKind, FuncBody,
+    FuncType, GlobalDef, GlobalType, Instr, Limits, MemArg, MemType, Module as AstModule, RefType,
+    TableType, ValType,
 };
-use shoken::validate::validate_module;
-use shoken::{DomainSpec, Engine, Imports, Instance, InstanceConfig, Kernel, LinkError, Trap, Val};
+use crate::compile::CompiledModule;
+use crate::validate::validate_module_with_config;
+use crate::{DomainSpec, Imports, Instance, InstanceConfig, Kernel, LinkError, Trap, Val};
 
 fn instantiate(module: AstModule) -> Box<Instance> {
     instantiate_with_cfg(module, InstanceConfig::default())
 }
 
 fn instantiate_with_cfg(module: AstModule, cfg: InstanceConfig) -> Box<Instance> {
-    let vm = validate_module(module).expect("valid module");
-    let compiled = Engine::new().compile_validated(vm).expect("compile module");
+    let vm = validate_module_with_config(module, DecodeConfig::default()).expect("valid module");
+    let compiled = CompiledModule::compile(vm).expect("compile module");
     Instance::instantiate(compiled, &Imports::new(), cfg).expect("instantiate module")
 }
 
 fn single_fn(sig: FuncType, locals: Vec<ValType>, body: Vec<Instr>) -> Box<Instance> {
     let mut m = AstModule::default();
-    m.types.push(shoken::binary::SubType::func(sig));
+    m.types.push(crate::binary::SubType::func(sig));
     m.functions.push(0);
     m.exports.push(Export {
         name: "f".to_owned(),
@@ -1478,11 +1480,11 @@ fn memory_all_load_store_widths_offsets_grow_cap_and_overlap_copy() {
             max: Some(2),
         },
     });
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![],
         results: vec![ValType::I64],
     }));
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     }));
@@ -1643,17 +1645,17 @@ fn memory_all_load_store_widths_offsets_grow_cap_and_overlap_copy() {
 fn tables_references_return_call_indirect_and_externref() {
     let mut m = AstModule::default();
     // type 0: (i32, i32) -> i32
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![ValType::I32, ValType::I32],
         results: vec![ValType::I32],
     }));
     // type 1: (externref) -> externref
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![ValType::EXTERNREF],
         results: vec![ValType::EXTERNREF],
     }));
     // type 2: () -> i32
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![],
         results: vec![ValType::I32],
     }));
@@ -1766,7 +1768,7 @@ fn tables_references_return_call_indirect_and_externref() {
             Instr::RefFunc(0),
             Instr::I32Const(1),
             Instr::TableFill(0),
-            Instr::RefNull(shoken::binary::HeapType::Func),
+            Instr::RefNull(crate::binary::HeapType::Func),
             Instr::I32Const(10), // exceeds max=4 -> returns -1
             Instr::TableGrow(0),
             Instr::End,
@@ -1796,22 +1798,22 @@ fn tables_references_return_call_indirect_and_externref() {
 fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe() {
     let mut m = AstModule::default();
     // type 0: () -> () (start func)
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![],
         results: vec![],
     }));
     // type 1: 8 i32 params -> 3 i32 results (exercises call_args spill >6 and call_rets >1)
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![ValType::I32; 8],
         results: vec![ValType::I32; 3],
     }));
     // type 2: (i32) -> (i32) (loop with param + br_if + select + global)
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     }));
     // type 3: block signature (i32) -> (i32) for multi-value loop param
-    m.types.push(shoken::binary::SubType::func(FuncType {
+    m.types.push(crate::binary::SubType::func(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     }));
@@ -1925,7 +1927,7 @@ fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe()
     // Large-frame (> 8 KiB) recursive function proves prologue stack probing
     // always hits the fiber PROT_NONE guard slab cleanly!
     let mut big = AstModule::default();
-    big.types.push(shoken::binary::SubType::func(FuncType {
+    big.types.push(crate::binary::SubType::func(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     }));
@@ -1947,9 +1949,9 @@ fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe()
             Instr::End,
         ],
     });
-    let compiled = Engine::new()
-        .compile_validated(validate_module(big).unwrap())
-        .unwrap();
+    let compiled =
+        CompiledModule::compile(validate_module_with_config(big, DecodeConfig::default()).unwrap())
+            .unwrap();
     let kernel = Kernel::new(1);
     let mut spec = DomainSpec::new(compiled, "deep");
     spec.args = vec![Val::I32(0)];

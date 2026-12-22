@@ -1,0 +1,10 @@
+[package]
+name = "sho-guest"
+version = "0.1.0"
+edition = "2024"
+description = "Shared guest-side ring client, staging ABI, generational arena, and DOM peer client for shomado WASM modules"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+sho-abi = { path = "../abi" }

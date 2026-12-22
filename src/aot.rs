@@ -21,14 +21,14 @@ pub use crate::compile::{CatchKind, CompiledCatchClause, StackMapEntry, TrySpan,
 use crate::compile::{CompileConfig, CompileError, PicCompilation, compile_to_pic};
 use crate::cranelift::can_compile_with_cranelift;
 use crate::gc::{TAG_GC_OBJ, TAG_HOST_EXTERN, TAG_I31, TAG_MASK};
-pub use crate::runtime::ValSlot;
 use crate::runtime::{
-    FuncTableEntry, IndirectDispatchEntry, MemoryView, RawVal, ResolvedFunc, RuntimeHelpers,
-    StoreRuntime, TableView, VmCtx, eval_const_expr_slot,
+    FuncTableEntry, IndirectDispatchEntry, MemoryView, ResolvedFunc, RuntimeHelpers, StoreRuntime,
+    TableView, VmCtx, eval_const_expr_slot,
 };
 use crate::trap::TrapCode;
 pub use crate::trap::TrapSite;
 use crate::validate::{ValidatedModule, validate_module_with_config};
+pub use crate::vm_abi::{RawVal, ValSlot};
 
 /// Compile-time ABI fingerprint verified when constructing a [`crate::compile::CompiledModule`]
 /// from [`StaticModuleData`], ensuring build-time PIC codegen matches the exact
@@ -359,6 +359,7 @@ pub struct StaticModuleData {
 // SAFETY: `code_start` points to an immutable `'static` ELF `.text` section and
 // `func_ptrs_ptr` points to a linker-relocated immutable `.data.rel.ro` table.
 unsafe impl Send for StaticModuleData {}
+// SAFETY: `StaticModuleData` contains only immutable `'static` slices and function pointers.
 unsafe impl Sync for StaticModuleData {}
 
 impl StaticModuleData {
@@ -763,7 +764,7 @@ fn emit_metadata_tables(
     for (td, init) in module.tables.iter().zip(folded.folded_tables.iter()) {
         writeln!(
             src,
-            "    ::shoken::aot::StaticTable {{ ty: ::shoken::binary::TableType {{ elem_type: {}, limits: ::shoken::binary::Limits {{ is_64: {}, min: {}u64, max: {:?} }} }}, init: ::shoken::RawVal({:#x}u64) }},",
+            "    ::shoken::aot::StaticTable {{ ty: ::shoken::binary::TableType {{ elem_type: {}, limits: ::shoken::binary::Limits {{ is_64: {}, min: {}u64, max: {:?} }} }}, init: ::shoken::aot::RawVal({:#x}u64) }},",
             fmt_ref_type(td.ty.elem_type),
             td.ty.limits.is_64,
             td.ty.limits.min,
@@ -902,7 +903,7 @@ fn emit_metadata_tables(
         )
         .unwrap();
         for v in vals {
-            write!(src, "::shoken::RawVal({:#x}u64), ", v.as_u64()).unwrap();
+            write!(src, "::shoken::aot::RawVal({:#x}u64), ", v.as_u64()).unwrap();
         }
         writeln!(src, "] }},").unwrap();
     }
@@ -910,7 +911,7 @@ fn emit_metadata_tables(
 
     writeln!(
         src,
-        "static PASSIVE_ELEMS: &[Option<&'static [::shoken::RawVal]>] = &["
+        "static PASSIVE_ELEMS: &[Option<&'static [::shoken::aot::RawVal]>] = &["
     )
     .unwrap();
     for opt in &folded.passive_elems {
@@ -919,7 +920,7 @@ fn emit_metadata_tables(
             Some(vals) => {
                 write!(src, "    Some(&[").unwrap();
                 for v in vals {
-                    write!(src, "::shoken::RawVal({:#x}u64), ", v.as_u64()).unwrap();
+                    write!(src, "::shoken::aot::RawVal({:#x}u64), ", v.as_u64()).unwrap();
                 }
                 writeln!(src, "]),").unwrap();
             }
@@ -1029,6 +1030,11 @@ fn emit_static_module_descriptor(
     writeln!(
         src,
         "        // SAFETY: Generated `.text` and `.data.rel.ro` symbols are linked into this binary."
+    )
+    .unwrap();
+    writeln!(
+        src,
+        "        // SAFETY: `STATIC_MODULE` was emitted by `shoken::aot::emit_builtin` with matching ABI."
     )
     .unwrap();
     writeln!(
@@ -1413,6 +1419,7 @@ mod tests {
             max_results: 4,
         }));
 
+        // SAFETY: `static_data` is a freshly constructed valid `StaticCompiledData` fixture.
         let compiled =
             unsafe { CompiledModule::from_static(static_data) }.expect("valid static module");
         assert!(compiled.is_static());
@@ -1457,6 +1464,7 @@ mod tests {
             max_results: 4,
         }));
         assert!(matches!(
+            // SAFETY: `bad_data` is a valid `'static` descriptor intentionally testing ABI mismatch.
             unsafe { CompiledModule::from_static(bad_data) },
             Err(CompileError::AbiVersionMismatch { .. })
         ));

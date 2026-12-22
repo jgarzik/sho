@@ -1,12 +1,26 @@
 use super::*;
+use crate::binary::ValType;
 use crate::binary::{
     BlockType, Export, ExportKind, FuncBody, FuncType, Import, ImportDesc, Instr, Limits, MemArg,
     MemType, Module,
 };
-use crate::validate::validate_module;
+use crate::compile::{CompileConfig, CompiledModule};
+use crate::ipc::{CapTable, ChannelError, Rights};
+use crate::runtime::{Imports, Instance, InstanceConfig, LinkError, Val};
+use crate::trap::{Trap, TrapCode};
+use crate::validate::validate_module_with_config;
+use sho_abi::ring::RING_EIO;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn compile(m: Module) -> Arc<CompiledModule> {
-    CompiledModule::compile(validate_module(m).unwrap()).unwrap()
+    CompiledModule::compile(
+        validate_module_with_config(m, crate::binary::DecodeConfig::default()).unwrap(),
+    )
+    .unwrap()
 }
 
 fn ma(offset: u64) -> MemArg {
@@ -4368,8 +4382,8 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
     use std::os::fd::FromRawFd;
 
     let mut fds = [-1i32; 2];
-    // SAFETY: valid 2-element fd array for Unix stream socketpair.
     assert_eq!(
+        // SAFETY: `fds` is a valid 2-element `i32` array writable by `socketpair`.
         unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
@@ -4382,6 +4396,7 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
     );
     // Shrink socket send buffer so backpressure triggers reliably in a few writes.
     let sndbuf: libc::c_int = 8192;
+    // SAFETY: `fds[0]` is a valid socket fd and `sndbuf` is a live `c_int`.
     unsafe {
         libc::setsockopt(
             fds[0],
@@ -4391,7 +4406,9 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+    // SAFETY: `socketpair` succeeded above and returned two fresh valid fds.
     let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh peer socket fd returned by `socketpair`.
     let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
     let kernel = Kernel::new(2);
@@ -4477,6 +4494,7 @@ fn net_send_nonblock_and_backpressure_fallback_preserve_order() {
     let mut got = Vec::with_capacity(65536);
     let mut tmp = [0u8; 4096];
     while got.len() < 65536 {
+        // SAFETY: `peer_fd` is a valid open socket and `tmp` is a writable stack buffer.
         let n = unsafe {
             libc::recv(
                 peer_fd.as_raw_fd(),
@@ -4502,6 +4520,7 @@ fn net_send_fast_path_charges_fuel_before_transmitting_bytes() {
 
     let mut fds = [-1i32; 2];
     assert_eq!(
+        // SAFETY: `fds` is a valid 2-element `i32` array writable by `socketpair`.
         unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
@@ -4512,7 +4531,9 @@ fn net_send_fast_path_charges_fuel_before_transmitting_bytes() {
         },
         0
     );
+    // SAFETY: `socketpair` succeeded above and returned two fresh valid fds.
     let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh peer socket fd returned by `socketpair`.
     let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
     let kernel = Kernel::new(1);
@@ -4548,6 +4569,7 @@ fn net_send_fast_path_charges_fuel_before_transmitting_bytes() {
 
     // Verify zero bytes were transmitted onto the peer socket before the trap.
     let mut buf = [0u8; 64];
+    // SAFETY: `peer_fd` is a valid open socket and `buf` is a writable 64-byte stack buffer.
     let n = unsafe {
         libc::recv(
             peer_fd.as_raw_fd(),
@@ -4568,6 +4590,7 @@ fn clock_now_ns_monotonic_res_and_io_poll_rights_and_readiness() {
 
     let mut fds = [-1i32; 2];
     assert_eq!(
+        // SAFETY: `fds` is a valid 2-element `i32` array writable by `socketpair`.
         unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
@@ -4578,7 +4601,9 @@ fn clock_now_ns_monotonic_res_and_io_poll_rights_and_readiness() {
         },
         0
     );
+    // SAFETY: `socketpair` succeeded above and returned two fresh valid fds.
     let guest_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh peer socket fd returned by `socketpair`.
     let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
     let kernel = Kernel::new(2);
@@ -4655,6 +4680,7 @@ fn clock_now_ns_monotonic_res_and_io_poll_rights_and_readiness() {
     let dom = kernel.spawn(spec).unwrap();
     std::thread::sleep(Duration::from_millis(10));
     let byte = *b"x";
+    // SAFETY: `peer_fd` is a valid open socket and `byte` is a readable 1-byte stack buffer.
     let n = unsafe {
         libc::send(
             peer_fd.as_raw_fd(),
@@ -5339,4 +5365,169 @@ fn cooperative_sub_fibers_handle_stack_overflow_fuel_exhaustion_and_nesting() {
     fspec.config.fuel_budget = 2_000;
     let fout = kernel.spawn(fspec).unwrap().join();
     assert_eq!(fout.result, Err(Trap::OutOfFuel));
+}
+
+#[test]
+fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
+    use crate::binary::{
+        Export, ExportKind, FuncBody, FuncType, Import, ImportDesc, Instr, Limits, MemArg, MemType,
+        Module as AstModule, SubType,
+    };
+
+    let mut m = AstModule::default();
+    m.types.push(SubType::func(FuncType {
+        params: vec![
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        results: vec![ValType::I32],
+    }));
+    m.types.push(SubType::func(FuncType {
+        params: vec![ValType::I32, ValType::I64],
+        results: vec![ValType::I32, ValType::I32],
+    }));
+    m.imports.push(Import {
+        module: "sho".to_owned(),
+        name: "ring_enter".to_owned(),
+        desc: ImportDesc::Func(0),
+    });
+    m.memories.push(MemType {
+        limits: Limits {
+            is_64: false,
+            min: 1,
+            max: Some(1),
+        },
+    });
+    m.functions.push(1);
+    m.exports.push(Export {
+        name: "race".to_owned(),
+        kind: ExportKind::Func,
+        index: 1,
+    });
+    let ma = |offset: u64| MemArg {
+        align: 0,
+        offset,
+        mem_idx: 0,
+    };
+    let body = vec![
+        Instr::I32Const(64),
+        Instr::I32Const(i32::from(OP_IPC_RECV)),
+        Instr::I32Store(ma(0)),
+        Instr::I32Const(64),
+        Instr::LocalGet(0),
+        Instr::I32Store(ma(4)),
+        Instr::I32Const(64),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(8)),
+        Instr::I32Const(64),
+        Instr::I32Const(16),
+        Instr::I32Store(ma(12)),
+        Instr::I32Const(64),
+        Instr::I64Const(0),
+        Instr::I64Store(ma(16)),
+        Instr::I32Const(64),
+        Instr::I64Const(1),
+        Instr::I64Store(ma(24)),
+        Instr::I32Const(96),
+        Instr::I32Const(i32::from(OP_TIMEOUT)),
+        Instr::I32Store(ma(0)),
+        Instr::I32Const(96),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(4)),
+        Instr::I32Const(96),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(8)),
+        Instr::I32Const(96),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(12)),
+        Instr::I32Const(96),
+        Instr::LocalGet(1),
+        Instr::I64Store(ma(16)),
+        Instr::I32Const(96),
+        Instr::I64Const(2),
+        Instr::I64Store(ma(24)),
+        Instr::I32Const(64),
+        Instr::I32Const(2),
+        Instr::I32Const(256),
+        Instr::I32Const(2),
+        Instr::I32Const(1),
+        Instr::Call(0),
+        Instr::Drop,
+        Instr::I32Const(256),
+        Instr::I32Load(ma(0)),
+        Instr::LocalSet(2),
+        Instr::I32Const(64),
+        Instr::I32Const(i32::from(OP_CANCEL)),
+        Instr::I32Store(ma(0)),
+        Instr::I32Const(64),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(4)),
+        Instr::I32Const(64),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(8)),
+        Instr::I32Const(64),
+        Instr::I32Const(0),
+        Instr::I32Store(ma(12)),
+        Instr::I32Const(64),
+        Instr::I32Const(3),
+        Instr::LocalGet(2),
+        Instr::I32Sub,
+        Instr::I64ExtendI32U,
+        Instr::I64Store(ma(16)),
+        Instr::I32Const(64),
+        Instr::I64Const(3),
+        Instr::I64Store(ma(24)),
+        Instr::I32Const(64),
+        Instr::I32Const(1),
+        Instr::I32Const(320),
+        Instr::I32Const(4),
+        Instr::I32Const(1),
+        Instr::Call(0),
+        Instr::Drop,
+        Instr::LocalGet(2),
+        Instr::I32Const(320),
+        Instr::I32Load(ma(8)),
+        Instr::End,
+    ];
+    m.codes.push(FuncBody {
+        locals: vec![ValType::I32],
+        body,
+    });
+    let compiled = compile(m);
+
+    let kernel = Kernel::new(4);
+    let mut handles = Vec::new();
+    let mut senders = Vec::new();
+    for i in 0..32u32 {
+        let (tx, rx) = kernel.create_channel(2, 64);
+        let mut caps = CapTable::new();
+        let h_rx = caps.insert(rx).unwrap();
+        let mut spec = DomainSpec::new(Arc::clone(&compiled), "race");
+        spec.caps = caps;
+        let timeout_ns: i64 = if i % 2 == 0 { 1_000_000 } else { 50_000_000 };
+        spec.args = vec![Val::I32(h_rx.raw() as i32), Val::I64(timeout_ns)];
+        handles.push((i, kernel.spawn(spec).unwrap()));
+        if i % 2 == 1 {
+            tx.send_host(b"msg".to_vec()).unwrap();
+        }
+        senders.push(tx);
+    }
+
+    for (i, h) in handles {
+        let out = h.join();
+        let Ok(vals) = out.result else {
+            panic!("domain {i} trapped: {:?}", out.result);
+        };
+        let winner = vals[0].as_i32().unwrap();
+        let cancel_st = vals[1].as_i32().unwrap();
+        assert!(winner == 1 || winner == 2, "invalid winner {winner}");
+        assert!(
+            cancel_st == RING_ECANCELED || cancel_st == RING_OK || cancel_st == RING_ENOENT,
+            "unexpected cancel status {cancel_st}"
+        );
+    }
+    drop(senders);
 }

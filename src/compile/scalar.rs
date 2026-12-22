@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    CtrlEntry, CtrlKind, FuncCompiler, FusedBranch, IntBinOp, VMCTX, VSlot, emit_call_helper,
+    reg_bit,
+};
+use crate::binary::Instr;
+use crate::trap::TrapCode;
+use crate::x64::{Asm, Cc, Reg, Xmm};
 
 impl<'a> FuncCompiler<'a> {
     /// Checks whether the next instruction is a fusible `BrIf` (arity 0) or `If`.

@@ -265,3 +265,163 @@ fn es_module_mjs_files_and_input_type_module() {
         "expected timer error on stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn framed_session_reply_distinguishes_value_starting_with_error_prefix() {
+    // A legitimate JS return value beginning with `"Error: "` must exit 0 and
+    // print on stdout rather than being misclassified as a guest exception.
+    let out = run_shojs(&["-p", "'Error: not actually an exception'"], None);
+    assert!(
+        out.status.success(),
+        "expected exit 0, got status={:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "Error: not actually an exception\n"
+    );
+}
+
+#[test]
+fn bundle_retry_after_stack_overflow() {
+    // Trigger a RangeError while lazily loading the `crypto` Node bundle deep
+    // on the call stack, catch it, and verify a retry succeeds cleanly.
+    let src = r#"
+        let firstErr = null;
+        function deep(n) {
+            if (n === 0) return require("crypto");
+            try { return deep(n - 1); }
+            catch (e) {
+                if (firstErr === null && e instanceof RangeError) firstErr = e.name;
+                throw e;
+            }
+        }
+        for (let d = 120; d <= 140 && !firstErr; d++) {
+            try { deep(d); } catch (e) {
+                if (e instanceof RangeError) firstErr = e.name;
+            }
+        }
+        const c = require("crypto");
+        console.log(firstErr, typeof c.createHash);
+    "#;
+    let out = run_shojs(&["-e", src], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "RangeError function\n"
+    );
+}
+
+#[test]
+fn nul_prefixed_script_fails_with_syntax_error() {
+    // Leading NUL + control tag bytes must be framed as REQ_EVAL_SCRIPT so
+    // the guest never mistakes script source for a session control command.
+    let out = run_shojs(&[], Some(b"\0\x01junk that never runs"));
+    assert!(
+        !out.status.success(),
+        "NUL-prefixed script must not silently succeed: stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SyntaxError"),
+        "expected SyntaxError on stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn bundle_retry_keeps_published_closures_live() {
+    // Regression #6: fail web_core halfway through via a one-shot throw in
+    // Object.defineProperty('structuredClone') after URL is already published,
+    // call new URL(), retry via structuredClone, and call new URL() again.
+    // Must never unload the live AOT module or trap.
+    let src = r#"
+        void process.version;
+        const origDef = Object.defineProperty;
+        let threw = false;
+        Object.defineProperty = function(o, k, d) {
+            if (!threw && o === globalThis && k === "structuredClone") {
+                threw = true;
+                throw new Error("boom");
+            }
+            return origDef.call(this, o, k, d);
+        };
+        let caught = null;
+        try { void globalThis.URL; } catch (e) { caught = e.message; }
+        Object.defineProperty = origDef;
+        const u1 = new URL("https://example.com/a").pathname;
+        const sc = structuredClone({ x: 42 }).x;
+        const u2 = new URL("https://example.com/b").pathname;
+        console.log(caught, u1, sc, u2);
+    "#;
+    let out = run_shojs(&["-e", src], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "boom /a 42 /b\n");
+}
+
+#[test]
+fn globals_retry_after_stack_overflow() {
+    // P2: trigger a RangeError during initial GLOBALS_JS load (deep on the
+    // call stack before any Node global has been touched), catch it, and verify
+    // subsequent require('path'), process, Buffer, setTimeout, and URL all work.
+    let src = r#"
+        function deep(n) {
+            if (n === 0) return require("path").sep;
+            const r = deep(n - 1);
+            return r;
+        }
+        let firstErr = null;
+        for (let d = 115; d <= 145 && !firstErr; d++) {
+            try { deep(d); } catch (e) {
+                if (e instanceof RangeError) firstErr = e.name;
+            }
+        }
+        const joined = require("path").join("a", "b");
+        console.log(
+            firstErr,
+            joined,
+            typeof process.version,
+            typeof Buffer.from,
+            typeof setTimeout,
+            new URL("https://example.com/ok").pathname
+        );
+    "#;
+    let out = run_shojs(&["-e", src], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "RangeError a/b string function function /ok\n"
+    );
+}
+
+#[test]
+fn large_script_above_128kib_fits_framed_channel() {
+    // Regression test: scripts > 128 KiB framed with REQ_EVAL_SCRIPT (+2 bytes)
+    // must size the input IPC channel from the encoded frame length.
+    let mut src = String::with_capacity(140 * 1024);
+    src.push_str("// ");
+    for _ in 0..(135 * 1024) {
+        src.push('a');
+    }
+    src.push_str("\nconsole.log(12345);\n");
+    let out = run_shojs(&[], Some(src.as_bytes()));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "12345\n");
+}

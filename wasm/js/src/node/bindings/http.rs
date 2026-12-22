@@ -14,84 +14,10 @@ use super::{
     throw_msg_error,
 };
 
-const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_SAFE_INT_U64: u64 = 9_007_199_254_740_991; // 2^53 - 1
-
-/// RFC 9110 `tchar`: token characters allowed in HTTP field names and methods.
-#[inline]
-const fn is_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
-}
-
-#[inline]
-fn find_crlf(hay: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    while i + 1 < hay.len() {
-        let rel = hay[i..hay.len() - 1].iter().position(|&b| b == b'\r')?;
-        i += rel;
-        if hay[i + 1] == b'\n' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-#[inline]
-fn find_crlf_crlf(hay: &[u8]) -> Option<usize> {
-    if hay.len() < 4 {
-        return None;
-    }
-    let limit = hay.len() - 4;
-    let mut i = 0;
-    while i <= limit {
-        let rel = hay[i..=limit].iter().position(|&b| b == b'\r')?;
-        i += rel;
-        if hay[i + 1] == b'\n' && hay[i + 2] == b'\r' && hay[i + 3] == b'\n' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-#[inline]
-fn trim_ows(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b == b' ' || b == b'\t' {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b == b' ' || b == b'\t' {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
+use sho_http::{
+    ByteSpan, HeadParseOpts, MAX_HTTP_HEADER_BYTES, MAX_SAFE_INT_U64, decode_chunked_incremental,
+    has_conn_token as has_conn_token_bytes, is_tchar, parse_head, trim_ows,
+};
 
 #[inline]
 fn bytes_to_latin1_string(b: &[u8]) -> String {
@@ -101,54 +27,6 @@ fn bytes_to_latin1_string(b: &[u8]) -> String {
     } else {
         b.iter().map(|&c| char::from(c)).collect()
     }
-}
-
-#[inline]
-fn has_conn_token_bytes(hdr: &[u8], token_lower: &[u8]) -> bool {
-    for part in hdr.split(|&b| b == b',') {
-        let t = trim_ows(part);
-        if t.len() == token_lower.len()
-            && t.iter()
-                .zip(token_lower)
-                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn parse_strict_content_length_bytes(b: &[u8]) -> Option<u64> {
-    let t = trim_ows(b);
-    if t.is_empty() {
-        return None;
-    }
-    let mut acc: u64 = 0;
-    for &c in t {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
-        if acc > MAX_SAFE_INT_U64 {
-            return None;
-        }
-    }
-    Some(acc)
-}
-
-fn parse_http_version(b: &[u8]) -> Option<&[u8]> {
-    let rest = b.strip_prefix(b"HTTP/")?;
-    let dot = rest.iter().position(|&c| c == b'.')?;
-    let major = &rest[..dot];
-    let minor = &rest[dot + 1..];
-    if major.is_empty()
-        || minor.is_empty()
-        || !major.iter().all(u8::is_ascii_digit)
-        || !minor.iter().all(u8::is_ascii_digit)
-    {
-        return None;
-    }
-    Some(rest)
 }
 
 fn validate_header_value_val(rt: &mut Runtime, name: &str, val: JsValue) -> JsResult<()> {
@@ -177,7 +55,7 @@ fn validate_header_value_val(rt: &mut Runtime, name: &str, val: JsValue) -> JsRe
 /// on the ASCII fast path.
 #[inline]
 fn alloc_latin1_js_string(rt: &mut Runtime, bytes: &[u8]) -> JsValue {
-    if let Some(atoms) = rt.node.as_ref().and_then(|n| n.http_atoms.as_ref())
+    if let Some(atoms) = crate::node::node_state(rt).and_then(|n| n.http_atoms())
         && let Some(cached) = atoms.lookup_str(bytes)
     {
         return cached;
@@ -195,7 +73,7 @@ fn alloc_latin1_js_string(rt: &mut Runtime, bytes: &[u8]) -> JsValue {
 /// for names up to 64 bytes (using cached common header `SymId`s first).
 #[inline]
 fn intern_lowercase_header(rt: &mut Runtime, key_b: &[u8]) -> crate::value::SymId {
-    if let Some(atoms) = rt.node.as_ref().and_then(|n| n.http_atoms.as_ref())
+    if let Some(atoms) = crate::node::node_state(rt).and_then(|n| n.http_atoms())
         && let Some(sym) = atoms.lookup_header_sym(key_b)
     {
         return sym;
@@ -218,10 +96,10 @@ fn intern_lowercase_header(rt: &mut Runtime, key_b: &[u8]) -> crate::value::SymI
 }
 
 fn ensure_http_atoms(rt: &mut Runtime) {
-    if rt.node.as_ref().is_some_and(|n| n.http_atoms.is_none()) {
+    if crate::node::node_state(rt).is_some_and(|n| n.http_atoms().is_none()) {
         let cache = Box::new(crate::node::HttpAtomCache::init(rt));
-        if let Some(node) = rt.node.as_mut() {
-            node.http_atoms = Some(cache);
+        if let Some(node) = crate::node::node_state_mut(rt) {
+            node.set_http_atoms(cache);
         }
     }
 }
@@ -364,9 +242,8 @@ pub(super) fn b_http_collect_headers(
     let arr_ref = arr_val.as_object_ref().expect("array");
     for (key_sym, val) in dedup {
         let cached_ks = rt.interner.try_get(key_sym).and_then(|s| {
-            rt.node
-                .as_ref()
-                .and_then(|n| n.http_atoms.as_ref())
+            crate::node::node_state(&rt)
+                .and_then(|n| n.http_atoms())
                 .and_then(|a| a.lookup_str(s.as_bytes()))
         });
         let ks = if let Some(v) = cached_ks {
@@ -447,10 +324,7 @@ pub(super) fn b_http_validate_header(
             } {
                 i += 1;
                 let saved_sp = rt.shadow.sp();
-                if rt.shadow.push(item).is_none() {
-                    rt.throw_range_error("Shadow stack overflow");
-                    return Err(JsThrow);
-                }
+                rt.root_push(item)?;
                 let res = validate_header_value_val(rt, &name, item);
                 rt.shadow.pop_to(saved_sp);
                 res?;
@@ -476,10 +350,7 @@ pub(super) fn b_http_validate_header(
         } {
             i += 1;
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(item).is_none() {
-                rt.throw_range_error("Shadow stack overflow");
-                return Err(JsThrow);
-            }
+            rt.root_push(item)?;
             let res = validate_header_value_val(rt, &name, item);
             rt.shadow.pop_to(saved_sp);
             res?;
@@ -514,9 +385,8 @@ pub(super) fn b_http_parse_head(
         return Ok(JsValue::NULL);
     }
 
-    // Phase 1: zero-copy parse storing byte-offset spans `(start, end)` relative
-    // to `head_bytes` — zero per-header Rust `String` heap allocations.
-    type ByteSpan = (u32, u32);
+    // Phase 1: zero-copy parse delegated to shared `sho_http::parse_head`, then
+    // merge duplicate header spans for Node's `req.headers` / `res.headers`.
     enum HeaderSpan {
         Single(usize),
         Joined(Vec<usize>),
@@ -543,171 +413,31 @@ pub(super) fn b_http_parse_head(
 
     let parsed: Result<Option<ParsedHead>, &'static str> = (|| {
         let data = js_buf_slice(rt, bref, base + offset, base_end);
-        let scan_lim = data.len().min(MAX_HTTP_HEADER_BYTES + 4);
-        let Some(sep) = find_crlf_crlf(&data[..scan_lim]) else {
-            if data.len() > MAX_HTTP_HEADER_BYTES {
-                return Err("HTTP headers too large");
-            }
+        let opts = HeadParseOpts {
+            is_response,
+            max_header_bytes: MAX_HTTP_HEADER_BYTES,
+            max_headers: 2_000,
+            max_content_length: MAX_SAFE_INT_U64,
+            strict_wasi: false,
+        };
+        let Some(p) = parse_head(data, opts).map_err(|e| e.message())? else {
             return Ok(None);
         };
-        if sep > MAX_HTTP_HEADER_BYTES {
-            return Err("HTTP headers too large");
-        }
+        let sep = p.head_len;
         let head_bytes = &data[..sep];
-        let base_ptr = head_bytes.as_ptr() as usize;
-        let to_span = |slice: &[u8]| -> ByteSpan {
-            let start = (slice.as_ptr() as usize - base_ptr) as u32;
-            (start, start + slice.len() as u32)
-        };
-
-        let first_end = find_crlf(head_bytes).unwrap_or(head_bytes.len());
-        let first_line = &head_bytes[..first_end];
-        if first_line.iter().any(|&b| b == b'\r' || b == b'\n') {
-            return Err("Malformed HTTP start line");
-        }
-
-        let (http_version, method, url, status_code, status_message, is_http_11) = if is_response {
-            let sp1 = first_line
-                .iter()
-                .position(|&b| b == b' ' || b == b'\t')
-                .ok_or("Malformed HTTP response line")?;
-            let ver =
-                parse_http_version(&first_line[..sp1]).ok_or("Malformed HTTP response line")?;
-            let mut rest = &first_line[sp1..];
-            while rest.first().is_some_and(|&b| b == b' ' || b == b'\t') {
-                rest = &rest[1..];
-            }
-            if rest.len() < 3 || !rest[..3].iter().all(u8::is_ascii_digit) {
-                return Err("Malformed HTTP response line");
-            }
-            let code = i32::from(rest[0] - b'0') * 100
-                + i32::from(rest[1] - b'0') * 10
-                + i32::from(rest[2] - b'0');
-            let after_code = &rest[3..];
-            let msg = if after_code.is_empty() {
-                None
-            } else if after_code[0] == b' ' || after_code[0] == b'\t' {
-                let mut m = after_code;
-                while m.first().is_some_and(|&b| b == b' ' || b == b'\t') {
-                    m = &m[1..];
-                }
-                if m.is_empty() { None } else { Some(to_span(m)) }
-            } else {
-                return Err("Malformed HTTP response line");
-            };
-            (to_span(ver), None, None, code, msg, ver == b"1.1")
-        } else {
-            let sp1 = first_line
-                .iter()
-                .position(|&b| b == b' ' || b == b'\t')
-                .ok_or("Malformed HTTP request line")?;
-            let meth = &first_line[..sp1];
-            if meth.is_empty() || !meth.iter().copied().all(is_tchar) {
-                return Err("Malformed HTTP request line");
-            }
-            let mut rest = &first_line[sp1..];
-            while rest.first().is_some_and(|&b| b == b' ' || b == b'\t') {
-                rest = &rest[1..];
-            }
-            let sp2 = rest
-                .iter()
-                .position(|&b| b == b' ' || b == b'\t')
-                .ok_or("Malformed HTTP request line")?;
-            let target = &rest[..sp2];
-            if target.is_empty() {
-                return Err("Malformed HTTP request line");
-            }
-            let mut ver_part = &rest[sp2..];
-            while ver_part.first().is_some_and(|&b| b == b' ' || b == b'\t') {
-                ver_part = &ver_part[1..];
-            }
-            let ver = parse_http_version(ver_part).ok_or("Malformed HTTP request line")?;
-            (
-                to_span(ver),
-                Some(to_span(meth)),
-                Some(to_span(target)),
-                0,
-                None,
-                ver == b"1.1",
-            )
-        };
-
-        const MAX_HTTP_HEADERS: usize = 2_000;
-        let mut raw_pairs: Vec<(ByteSpan, ByteSpan)> = Vec::with_capacity(8);
-        let mut merged_headers: Vec<(ByteSpan, HeaderSpan)> = Vec::with_capacity(8);
-        // Lazy O(1) header dedup map promoted only when a message carries >= 32
-        // unique headers, keeping common requests zero-alloc and preventing O(N^2) DoS.
+        let raw_pairs = p.headers;
+        let mut merged_headers: Vec<(ByteSpan, HeaderSpan)> = Vec::with_capacity(raw_pairs.len());
         let mut header_index: Option<crate::fxhash::FxHashMap<String, usize>> = None;
-        let mut has_te = false;
-        let mut chunked = false;
-        let mut chunked_count: usize = 0;
-        let mut seen_cl: Option<&[u8]> = None;
-        let mut conn_close = false;
-        let mut conn_keep_alive = false;
+        let mut seen_cl = false;
 
-        let mut pos = if first_end + 2 <= head_bytes.len() {
-            first_end + 2
-        } else {
-            head_bytes.len()
-        };
-        while pos < head_bytes.len() {
-            if raw_pairs.len() >= MAX_HTTP_HEADERS {
-                return Err("Too many HTTP headers");
-            }
-            let line_end = find_crlf(&head_bytes[pos..]).map_or(head_bytes.len(), |r| pos + r);
-            let line = &head_bytes[pos..line_end];
-            pos = if line_end + 2 <= head_bytes.len() {
-                line_end + 2
-            } else {
-                head_bytes.len()
-            };
-            if line.iter().any(|&b| b == b'\r' || b == b'\n') {
-                return Err("Invalid bare CR or LF in HTTP header");
-            }
-            let Some(colon) = line.iter().position(|&b| b == b':') else {
-                return Err("Malformed HTTP header line");
-            };
-            let key_b = &line[..colon];
-            if key_b.is_empty() || !key_b.iter().copied().all(is_tchar) {
-                return Err("Invalid HTTP header name");
-            }
-            let val_b = trim_ows(&line[colon + 1..]);
-            let key_span = to_span(key_b);
-            let val_span = to_span(val_b);
-
+        for (raw_idx, &(key_span, _)) in raw_pairs.iter().enumerate() {
+            let key_b = &head_bytes[key_span.0 as usize..key_span.1 as usize];
             if key_b.eq_ignore_ascii_case(b"content-length") {
-                if let Some(prev) = seen_cl {
-                    if prev != val_b {
-                        return Err("Conflicting duplicate Content-Length headers");
-                    }
-                    raw_pairs.push((key_span, val_span));
+                if seen_cl {
                     continue;
                 }
-                seen_cl = Some(val_b);
-            } else if key_b.eq_ignore_ascii_case(b"transfer-encoding") {
-                has_te = true;
-                let mut last_tok: Option<&[u8]> = None;
-                for part in val_b.split(|&b| b == b',') {
-                    let t = trim_ows(part);
-                    if !t.is_empty() {
-                        if t.eq_ignore_ascii_case(b"chunked") {
-                            chunked_count += 1;
-                        }
-                        last_tok = Some(t);
-                    }
-                }
-                chunked = last_tok.is_some_and(|t| t.eq_ignore_ascii_case(b"chunked"));
-            } else if key_b.eq_ignore_ascii_case(b"connection") {
-                if has_conn_token_bytes(val_b, b"close") {
-                    conn_close = true;
-                }
-                if has_conn_token_bytes(val_b, b"keep-alive") {
-                    conn_keep_alive = true;
-                }
+                seen_cl = true;
             }
-
-            let raw_idx = raw_pairs.len();
-            raw_pairs.push((key_span, val_span));
             let is_set_cookie = key_b.eq_ignore_ascii_case(b"set-cookie");
             if header_index.is_none() && merged_headers.len() >= 32 {
                 let mut idx_map = crate::fxhash::FxHashMap::default();
@@ -758,24 +488,6 @@ pub(super) fn b_http_parse_head(
             }
         }
 
-        if !is_response && has_te && (seen_cl.is_some() || !chunked || chunked_count > 1) {
-            return Err("Invalid or conflicting Transfer-Encoding header");
-        }
-        let content_length = if !has_te {
-            if let Some(cl_b) = seen_cl {
-                Some(parse_strict_content_length_bytes(cl_b).ok_or("Invalid Content-Length")?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let keep_alive = if is_http_11 {
-            !conn_close
-        } else {
-            conn_keep_alive
-        };
-
         if sep <= head_stack.len() {
             head_stack[..sep].copy_from_slice(head_bytes);
         } else {
@@ -783,18 +495,18 @@ pub(super) fn b_http_parse_head(
         }
 
         Ok(Some(ParsedHead {
-            head_end: offset + sep + 4,
+            head_end: offset + p.body_offset,
             head_len: sep,
-            http_version,
-            method,
-            url,
-            status_code,
-            status_message,
+            http_version: p.http_version,
+            method: p.method,
+            url: p.target,
+            status_code: i32::from(p.status_code),
+            status_message: p.status_message,
             raw_pairs,
             merged_headers,
-            chunked,
-            content_length,
-            keep_alive,
+            chunked: p.chunked,
+            content_length: p.content_length,
+            keep_alive: p.keep_alive,
         }))
     })();
 
@@ -857,6 +569,7 @@ pub(super) fn b_http_parse_head(
                     }
                     let b = slice_span(parsed.raw_pairs[raw_idx].1);
                     if b.is_ascii() {
+                        // SAFETY: `b.is_ascii()` guarantees every byte is valid UTF-8.
                         joined.push_str(unsafe { std::str::from_utf8_unchecked(b) });
                     } else {
                         for &c in b {
@@ -918,34 +631,35 @@ pub(super) fn b_http_parse_head(
         None => JsValue::NULL,
     };
 
-    let head_shape = if let Some(cached) = rt.node.as_ref().and_then(|n| n.http_head_shape) {
-        cached
-    } else {
-        let mut s = crate::gc::ShapeTable::EMPTY;
-        for name in [
-            "headEnd",
-            "httpVersion",
-            "method",
-            "url",
-            "statusCode",
-            "statusMessage",
-            "headers",
-            "rawHeaders",
-            "chunked",
-            "contentLength",
-            "keepAlive",
-        ] {
-            let sym = rt.interner.intern(name);
-            let (next, _) =
-                rt.shapes
-                    .transition_add(s, sym, crate::gc::PropertyAttrs::DATA_DEFAULT);
-            s = next;
-        }
-        if let Some(node) = rt.node.as_mut() {
-            node.http_head_shape = Some(s);
-        }
-        s
-    };
+    let head_shape =
+        if let Some(cached) = crate::node::node_state(&rt).and_then(|n| n.http_head_shape()) {
+            cached
+        } else {
+            let mut s = crate::gc::ShapeTable::EMPTY;
+            for name in [
+                "headEnd",
+                "httpVersion",
+                "method",
+                "url",
+                "statusCode",
+                "statusMessage",
+                "headers",
+                "rawHeaders",
+                "chunked",
+                "contentLength",
+                "keepAlive",
+            ] {
+                let sym = rt.interner.intern(name);
+                let (next, _) =
+                    rt.shapes
+                        .transition_add(s, sym, crate::gc::PropertyAttrs::DATA_DEFAULT);
+                s = next;
+            }
+            if let Some(node) = crate::node::node_state_mut(&mut rt) {
+                node.set_http_head_shape(s);
+            }
+            s
+        };
     let o = rt.heap.get_object_mut(res_ref);
     o.shape = head_shape;
     o.slots.resize(11, JsValue::UNDEFINED);
@@ -1001,101 +715,13 @@ pub(super) fn b_http_parse_chunked(
         return Ok(o);
     }
 
-    let decoded: Result<(bool, usize, Vec<u8>), &'static str> = (|| {
+    let decoded = {
         let data = js_buf_slice(rt, bref, base + offset, base_end);
-        let mut pos = 0usize;
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let mut total_bytes = 0usize;
-        let mut done = false;
-
-        while let Some(rel_crlf) = find_crlf(&data[pos..]) {
-            if rel_crlf > MAX_HTTP_HEADER_BYTES {
-                return Err("Chunk header too large");
-            }
-            let crlf = pos + rel_crlf;
-            let raw_size = &data[pos..crlf];
-            if raw_size.iter().any(|&b| b == b'\r' || b == b'\n') {
-                return Err("Invalid chunked encoding size");
-            }
-            let before_ext = raw_size
-                .iter()
-                .position(|&b| b == b';')
-                .map_or(raw_size, |semi| &raw_size[..semi]);
-            let hex_b = trim_ows(before_ext);
-            if hex_b.is_empty() {
-                return Err("Invalid chunked encoding size");
-            }
-            let mut size_u64: u64 = 0;
-            for &c in hex_b {
-                let d = match c {
-                    b'0'..=b'9' => u64::from(c - b'0'),
-                    b'a'..=b'f' => u64::from(c - b'a' + 10),
-                    b'A'..=b'F' => u64::from(c - b'A' + 10),
-                    _ => return Err("Invalid chunked encoding size"),
-                };
-                size_u64 = size_u64
-                    .checked_mul(16)
-                    .and_then(|v| v.checked_add(d))
-                    .ok_or("Invalid chunked encoding size")?;
-                if size_u64 > MAX_SAFE_INT_U64 {
-                    return Err("Invalid chunked encoding size");
-                }
-            }
-            if size_u64 == 0 {
-                let after_zero = crlf + 2;
-                if after_zero + 2 > data.len() {
-                    break;
-                }
-                if data[after_zero] == b'\r' && data[after_zero + 1] == b'\n' {
-                    pos = after_zero + 2;
-                    done = true;
-                    break;
-                }
-                let scan_lim = (data.len() - after_zero).min(MAX_HTTP_HEADER_BYTES + 4);
-                let Some(end_rel) = find_crlf_crlf(&data[after_zero..after_zero + scan_lim]) else {
-                    if data.len() - after_zero > MAX_HTTP_HEADER_BYTES {
-                        return Err("Chunk trailers too large");
-                    }
-                    break;
-                };
-                if end_rel > MAX_HTTP_HEADER_BYTES {
-                    return Err("Chunk trailers too large");
-                }
-                pos = after_zero + end_rel + 4;
-                done = true;
-                break;
-            }
-            let Ok(size) = usize::try_from(size_u64) else {
-                return Err("Invalid chunked encoding size");
-            };
-            let data_start = crlf + 2;
-            let Some(after_chunk) = data_start.checked_add(size).and_then(|v| v.checked_add(2))
-            else {
-                return Err("Invalid chunked encoding size");
-            };
-            if after_chunk > data.len() {
-                break;
-            }
-            if data[data_start + size] != b'\r' || data[data_start + size + 1] != b'\n' {
-                return Err("Missing CRLF after chunk payload");
-            }
-            ranges.push((data_start, size));
-            total_bytes = total_bytes.saturating_add(size);
-            pos = after_chunk;
-        }
-        if !done && find_crlf(&data[pos..]).is_none() && data.len() - pos > MAX_HTTP_HEADER_BYTES {
-            return Err("Chunk header too large");
-        }
-
-        let mut out = Vec::with_capacity(total_bytes);
-        for (start, len) in ranges {
-            out.extend_from_slice(&data[start..start + len]);
-        }
-        Ok((done, pos, out))
-    })();
+        decode_chunked_incremental(data, MAX_HTTP_HEADER_BYTES, None).map_err(|e| e.message())
+    };
 
     let (done, consumed, out) = match decoded {
-        Ok(v) => v,
+        Ok(slice) => (slice.done, slice.consumed, slice.data),
         Err(msg) => return Err(throw_msg_error(rt, msg)),
     };
 
@@ -1334,9 +960,8 @@ pub(super) fn b_http_format_head(
                 }
             }
             let saved_sp = rt.shadow.sp();
-            if rt.shadow.push(k_val).is_none() || rt.shadow.push(v_val).is_none() {
+            if rt.root_push_all(&[k_val, v_val]).is_err() {
                 rt.shadow.pop_to(saved_sp);
-                rt.throw_range_error("Shadow stack overflow");
                 return Err(JsThrow);
             }
             let res: JsResult<()> = (|| {
@@ -1350,10 +975,7 @@ pub(super) fn b_http_format_head(
                     } {
                         j += 1;
                         let item_sp = rt.shadow.sp();
-                        if rt.shadow.push(item).is_none() {
-                            rt.throw_range_error("Shadow stack overflow");
-                            return Err(JsThrow);
-                        }
+                        rt.root_push(item)?;
                         let r = (|| {
                             let name_start = out.len();
                             push_http_latin1_val(rt, &mut out, k_val)?;

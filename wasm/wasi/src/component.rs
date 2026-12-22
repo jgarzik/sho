@@ -8,19 +8,23 @@ use crate::async_abi::{
     AsyncLiftedTarget, AsyncState, BLOCKED, CallerResultSink, GuestIoBuf, SUBTASK_RETURNED,
     YIELD_TAG_SYNC_FUTURE_READ, YIELD_TAG_SYNC_FUTURE_WRITE, YIELD_TAG_SYNC_STREAM_READ,
     YIELD_TAG_SYNC_STREAM_WRITE, YIELD_TAG_SYNC_SUBTASK_CANCEL, YIELD_TAG_SYNC_SUBTASK_WAIT,
-    YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, lower_error_context_debug_message, pack_subtask_start,
+    YIELD_TAG_WAIT_SET, YIELD_TAG_YIELD, pack_subtask_start,
 };
 use crate::canon::{
     BorrowGuard, CanonVal, LiftCtx, LowerCtx, MAX_FLAT_ASYNC_PARAMS, ResolvedFuncType,
-    ResolvedType, cabi_alloc, flatten_params, lift_async_lowered_call_args,
-    lift_lifted_call_result, lift_lowered_call_args, lift_task_return_value,
-    lower_lifted_call_params, lower_lowered_call_result, read_cabi_string_budgeted,
-    resolve_func_type, resolve_val_type, size_align, store_flat_result_to_mem,
+    ResolvedType, flatten_params, lift_async_lowered_call_args, lift_lifted_call_result,
+    lift_lowered_call_args, lift_task_return_value, lower_lifted_call_params,
+    lower_lowered_call_result, lower_value_to_mem, read_cabi_string_budgeted, resolve_func_type,
+    resolve_val_type, size_align, store_flat_result_to_mem, ty_string,
     unpack_async_indirect_params_to_flat, validate_and_borrow_resources, validate_return_resource,
-    write_cabi_bytes, write_cabi_string,
 };
 use crate::core_scan::scan_core_module;
-use crate::host::{CoreVal, guest_mem_write, module_call, module_compile, proc_stdio_handles};
+use crate::host::CoreVal;
+use crate::host::{guest_mem_write, module_call, module_compile, proc_stdio_handles};
+use crate::host_abi::{
+    HostCallCtx, HostInterface, ResolvedHostOp, WasiHostOp, WasiVersion, req_u32,
+    strip_interface_version, validate_host_core_arity,
+};
 use crate::plan::{
     DecodedPlan, HostResourceKind, PlanAliasTarget, PlanCanon, PlanCompInstance, PlanComponent,
     PlanCoreInstance, PlanInstanceDecl, PlanItem, PlanSort, PlanType, PlanValType, StringEncoding,
@@ -33,56 +37,6 @@ use crate::wasi_core::dispatch_wasi_core;
 pub const COMPONENT_CB_BASE: u32 = 1024;
 
 const MAX_SCOPES: usize = 256;
-
-/// Strips `@semver` suffix from a WIT interface name (e.g., `"wasi:cli/stdout@0.2.3"` -> `"wasi:cli/stdout"`).
-pub fn strip_interface_version(iface: &str) -> &str {
-    iface.split('@').next().unwrap_or(iface)
-}
-
-fn map_host_resource(iface: &str, name: &str) -> Option<HostResourceKind> {
-    match (strip_interface_version(iface), name) {
-        ("wasi:io/error", "error") => Some(HostResourceKind::IoError),
-        ("wasi:io/poll", "pollable") => Some(HostResourceKind::Pollable),
-        ("wasi:io/streams", "input-stream") => Some(HostResourceKind::InputStream),
-        ("wasi:io/streams", "output-stream") => Some(HostResourceKind::OutputStream),
-        ("wasi:filesystem/types", "descriptor") => Some(HostResourceKind::Descriptor),
-        ("wasi:filesystem/types", "directory-entry-stream") => {
-            Some(HostResourceKind::DirectoryEntryStream)
-        }
-        ("wasi:sockets/network", "network") => Some(HostResourceKind::Network),
-        ("wasi:sockets/tcp", "tcp-socket") | ("wasi:sockets/types", "tcp-socket") => {
-            Some(HostResourceKind::TcpSocket)
-        }
-        ("wasi:sockets/udp", "udp-socket") | ("wasi:sockets/types", "udp-socket") => {
-            Some(HostResourceKind::UdpSocket)
-        }
-        ("wasi:sockets/udp", "incoming-datagram-stream") => {
-            Some(HostResourceKind::IncomingDatagramStream)
-        }
-        ("wasi:sockets/udp", "outgoing-datagram-stream") => {
-            Some(HostResourceKind::OutgoingDatagramStream)
-        }
-        ("wasi:sockets/ip-name-lookup", "resolve-address-stream") => {
-            Some(HostResourceKind::ResolveAddressStream)
-        }
-        ("wasi:http/types", "fields") => Some(HostResourceKind::HttpFields),
-        ("wasi:http/types", "incoming-request") => Some(HostResourceKind::HttpIncomingRequest),
-        ("wasi:http/types", "outgoing-request") => Some(HostResourceKind::HttpOutgoingRequest),
-        ("wasi:http/types", "request-options") => Some(HostResourceKind::HttpRequestOptions),
-        ("wasi:http/types", "response-outparam") => Some(HostResourceKind::HttpResponseOutparam),
-        ("wasi:http/types", "incoming-response") => Some(HostResourceKind::HttpIncomingResponse),
-        ("wasi:http/types", "outgoing-response") => Some(HostResourceKind::HttpOutgoingResponse),
-        ("wasi:http/types", "incoming-body") => Some(HostResourceKind::HttpIncomingBody),
-        ("wasi:http/types", "outgoing-body") => Some(HostResourceKind::HttpOutgoingBody),
-        ("wasi:http/types", "future-trailers") => Some(HostResourceKind::HttpFutureTrailers),
-        ("wasi:http/types", "future-incoming-response") => {
-            Some(HostResourceKind::HttpFutureIncomingResponse)
-        }
-        ("wasi:http/types", "request") => Some(HostResourceKind::HttpRequest),
-        ("wasi:http/types", "response") => Some(HostResourceKind::HttpResponse),
-        _ => None,
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 enum CoreExternVal {
@@ -122,8 +76,7 @@ struct LiftedFunc {
 #[derive(Clone, Debug)]
 enum CompFunc {
     Host {
-        interface: String,
-        name: String,
+        op: ResolvedHostOp,
         sig: Option<ResolvedFuncType>,
     },
     Lifted(Box<LiftedFunc>),
@@ -132,7 +85,8 @@ enum CompFunc {
 #[derive(Clone, Debug)]
 enum CompInstanceVal {
     HostInterface {
-        name: String,
+        iface: HostInterface,
+        version: WasiVersion,
         func_sigs: BTreeMap<String, ResolvedFuncType>,
         type_exports: BTreeMap<String, PlanType>,
     },
@@ -155,8 +109,7 @@ enum BoundExtern {
 #[derive(Clone, Debug)]
 enum LoweredAction {
     HostCall {
-        interface: String,
-        name: String,
+        op: ResolvedHostOp,
         sig: Option<ResolvedFuncType>,
         mem_id: Option<u32>,
         realloc_slot: Option<u32>,
@@ -392,113 +345,13 @@ pub enum DispatchStep {
         rep: u32,
     },
     CrossCall(Box<PreparedCrossCall>),
-    WriteBytesRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
+    /// Generic Canonical ABI retptr lowering executed outside `ACTIVE`'s `RefCell`
+    /// borrow so `cabi_realloc` can re-enter cleanly.
+    LowerCanon {
+        lower: LowerCtx,
+        ty: ResolvedType,
+        val: CanonVal,
         retptr: u32,
-        bytes: Vec<u8>,
-    },
-    WriteOkBytesRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        bytes: Vec<u8>,
-    },
-    WriteStringRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        text: String,
-    },
-    WriteOptionStringRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        text: Option<String>,
-    },
-    WriteStringListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        items: Vec<String>,
-    },
-    WriteStringPairListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        pairs: Vec<(String, String)>,
-    },
-    WriteU32ListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        items: Vec<u32>,
-    },
-    WritePreopensRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        items: Vec<(u32, String)>,
-    },
-    WriteOkStringRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        text: String,
-    },
-    WriteFsReadRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        bytes: Vec<u8>,
-        eof: bool,
-    },
-    WriteDirEntryRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        entry: Option<(u8, String)>,
-    },
-    WriteDatagramsRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        datagrams: Vec<(Vec<u8>, [u8; 32])>,
-    },
-    WriteBytesListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        items: Vec<Vec<u8>>,
-    },
-    WriteHeaderEntriesRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        entries: Vec<(String, Vec<u8>)>,
-    },
-    WriteVariantStringRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        encoding: StringEncoding,
-        prefix: Vec<u8>,
-        text: String,
-    },
-    ErrorContextDebugMessage {
-        mem_id: u32,
-        realloc: Option<u32>,
-        encoding: StringEncoding,
-        retptr: u32,
-        msg: String,
     },
     /// Yield from a stackful sub-fiber back to the cooperative async scheduler.
     FiberYieldWait {
@@ -537,26 +390,34 @@ pub enum DispatchStep {
         result_ty: Option<ResolvedType>,
         caller_retptr: Option<u32>,
     },
-    WriteOkRawListRetptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        align: u32,
-        elem_count: u32,
-        raw: Vec<u8>,
-    },
-    WriteUdpRecv03Retptr {
-        mem_id: u32,
-        realloc: Option<u32>,
-        retptr: u32,
-        addr: [u8; 32],
-        data: Vec<u8>,
-    },
     /// Executes inner deferred write outside `ACTIVE` and returns `SUBTASK_RETURNED`.
     AsyncSubtaskReturned(Box<DispatchStep>),
     /// Directly returns a packed async subtask status/handle (`SUBTASK_RETURNED`
     /// or `pack_subtask_start(SUBTASK_STARTED, h)`) from a host call.
     AsyncSubtaskStatus(u32),
+}
+
+impl DispatchStep {
+    /// Constructs a generic Canonical ABI memory-lowering step.
+    pub fn lower_canon(
+        mem_id: u32,
+        realloc_slot: Option<u32>,
+        encoding: StringEncoding,
+        retptr: u32,
+        ty: ResolvedType,
+        val: CanonVal,
+    ) -> Self {
+        Self::LowerCanon {
+            lower: LowerCtx {
+                mem_id: Some(mem_id),
+                realloc_slot,
+                encoding,
+            },
+            ty,
+            val,
+            retptr,
+        }
+    }
 }
 
 pub struct ComponentRuntime {
@@ -981,7 +842,9 @@ impl ComponentRuntime {
                         let ty = if let Some(eq_idx) = desc_idx {
                             resolve_type_for_transfer(&local_types, eq_idx)
                                 .unwrap_or(PlanType::Component)
-                        } else if let Some(kind) = map_host_resource(iface, &member) {
+                        } else if let Some(kind) =
+                            HostInterface::parse(iface).0.host_resource_kind(&member)
+                        {
                             PlanType::HostResource(kind)
                         } else {
                             let type_id = self.next_resource_type_id;
@@ -1035,8 +898,7 @@ impl ComponentRuntime {
                     }
                 });
                 self.scopes[scope_idx].comp_funcs.push(CompFunc::Host {
-                    interface: String::new(),
-                    name: name.to_owned(),
+                    op: ResolvedHostOp::resolve(HostInterface::Unknown, WasiVersion::V02, name),
                     sig,
                 });
             }
@@ -1059,10 +921,12 @@ impl ComponentRuntime {
                     Some(ty_idx) => self.resolve_host_instance_type(scope_idx, name, ty_idx),
                     None => (BTreeMap::new(), BTreeMap::new()),
                 };
+                let (iface, version) = HostInterface::parse(name);
                 self.scopes[scope_idx]
                     .comp_instances
                     .push(CompInstanceVal::HostInterface {
-                        name: name.to_owned(),
+                        iface,
+                        version,
                         func_sigs,
                         type_exports,
                     });
@@ -1138,27 +1002,27 @@ impl ComponentRuntime {
                     (
                         PlanSort::Func,
                         CompInstanceVal::HostInterface {
-                            name: iface,
+                            iface,
+                            version,
                             func_sigs,
                             ..
                         },
                     ) => {
                         let sig = func_sigs.get(&name).cloned();
                         self.scopes[scope_idx].comp_funcs.push(CompFunc::Host {
-                            interface: iface,
-                            name,
+                            op: ResolvedHostOp::resolve(iface, version, &name),
                             sig,
                         });
                     }
                     (
                         PlanSort::Type,
                         CompInstanceVal::HostInterface {
-                            name: iface,
+                            iface,
                             type_exports,
                             ..
                         },
                     ) => {
-                        let ty = if let Some(kind) = map_host_resource(&iface, &name) {
+                        let ty = if let Some(kind) = iface.host_resource_kind(&name) {
                             PlanType::HostResource(kind)
                         } else if let Some(exported) = type_exports.get(&name) {
                             exported.clone()
@@ -1363,13 +1227,8 @@ impl ComponentRuntime {
                 let mem_id = resolve_mem(scope, opts.memory);
                 let realloc_slot = resolve_fn(scope, opts.realloc);
                 let action = match cf {
-                    CompFunc::Host {
-                        interface,
-                        name,
-                        sig,
-                    } => LoweredAction::HostCall {
-                        interface,
-                        name,
+                    CompFunc::Host { op, sig } => LoweredAction::HostCall {
+                        op,
                         sig,
                         mem_id,
                         realloc_slot,
@@ -1939,7 +1798,7 @@ impl ComponentRuntime {
         };
         match action {
             LoweredAction::ResourceNew { type_id, dtor_slot } => {
-                let rep = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let rep = req_u32(args, 0)?;
                 self.resources
                     .insert(HostResource::Guest {
                         type_id,
@@ -1949,7 +1808,7 @@ impl ComponentRuntime {
                     .map(|h| DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
             }
             LoweredAction::ResourceDrop { type_id } => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 let dropped = self.resources.drop_resource_matching(
                     h,
                     |r| matches!(r, HostResource::Guest { type_id: t, .. } if *t == type_id),
@@ -1966,7 +1825,7 @@ impl ComponentRuntime {
                 }
             }
             LoweredAction::HostResourceDrop(kind) => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 if let Some(dropped) = self
                     .resources
                     .drop_resource_matching(h, |r| r.matches_host_kind(kind))?
@@ -1976,7 +1835,7 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::ResourceRep { type_id } => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 match self.resources.get(h) {
                     Some(HostResource::Guest {
                         type_id: t, rep, ..
@@ -2175,8 +2034,8 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::SubtaskCancel { is_async } => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let (res, borrows) = self.async_state.subtask_cancel(h, is_async)?;
+                let h = req_u32(args, 0)?;
+                let (res, borrows) = self.async_state.subtask_cancel(h)?;
                 if !borrows.is_empty() {
                     self.release_borrows(&borrows);
                 }
@@ -2220,7 +2079,7 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(vec![CoreVal::I32(v as i32)]))
             }
             LoweredAction::ContextSet { slot } => {
-                let v = args.first().map_or(0u32, |x| x.as_i32() as u32);
+                let v = req_u32(args, 0)?;
                 self.async_state.context_set(slot, v)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
@@ -2236,7 +2095,7 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(vec![CoreVal::I32(0)]))
             }
             LoweredAction::SubtaskDrop => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 self.async_state.subtask_drop(h)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
@@ -2251,9 +2110,9 @@ impl ComponentRuntime {
                 encoding,
                 is_async,
             } => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
-                let len = args.get(2).map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
+                let ptr = req_u32(args, 1)?;
+                let len = req_u32(args, 2)?;
                 let res = self.async_state.stream_read(
                     h,
                     GuestIoBuf {
@@ -2290,9 +2149,9 @@ impl ComponentRuntime {
                 encoding,
                 is_async,
             } => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
-                let len = args.get(2).map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
+                let ptr = req_u32(args, 1)?;
+                let len = req_u32(args, 2)?;
                 let res = self.async_state.stream_write(
                     h,
                     GuestIoBuf {
@@ -2323,22 +2182,22 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
             }
             LoweredAction::StreamCancelRead => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 let res = self.async_state.stream_cancel_read(h)?;
                 Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
             }
             LoweredAction::StreamCancelWrite => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 let res = self.async_state.stream_cancel_write(h)?;
                 Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
             }
             LoweredAction::StreamDropReadable => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 self.async_state.stream_drop_readable(h)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::StreamDropWritable => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 self.async_state
                     .stream_drop_writable(h, &mut self.resources)?;
                 Ok(DispatchStep::Done(Vec::new()))
@@ -2355,8 +2214,8 @@ impl ComponentRuntime {
                 encoding,
                 is_async,
             } => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
+                let ptr = req_u32(args, 1)?;
                 let res = self.async_state.future_read_typed(
                     h,
                     GuestIoBuf {
@@ -2393,8 +2252,8 @@ impl ComponentRuntime {
                 encoding,
                 is_async,
             } => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let ptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
+                let ptr = req_u32(args, 1)?;
                 let res = self.async_state.future_write(
                     h,
                     GuestIoBuf {
@@ -2425,29 +2284,29 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
             }
             LoweredAction::FutureCancelRead => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 let res = self.async_state.future_cancel_read(h)?;
                 Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
             }
             LoweredAction::FutureCancelWrite => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 let res = self.async_state.future_cancel_write(h)?;
                 Ok(DispatchStep::Done(vec![CoreVal::I32(res as i32)]))
             }
             LoweredAction::FutureDropReadable => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 self.async_state.future_drop_readable(h)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::FutureDropWritable => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 self.async_state.future_drop_writable(h)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::ErrorContextNew { mem_id, encoding } => {
                 let mem = mem_id.ok_or_else(|| "error-context.new requires memory".to_owned())?;
-                let ptr = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let len = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let ptr = req_u32(args, 0)?;
+                let len = req_u32(args, 1)?;
                 let mut budget = 64 * 1024usize;
                 let msg = read_cabi_string_budgeted(mem, encoding, ptr, len, &mut budget)?;
                 let h = self.async_state.error_context_new(msg)?;
@@ -2460,22 +2319,23 @@ impl ComponentRuntime {
             } => {
                 let mem = mem_id
                     .ok_or_else(|| "error-context.debug-message requires memory".to_owned())?;
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
+                let retptr = req_u32(args, 1)?;
                 if !retptr.is_multiple_of(4) {
                     return Err("misaligned retptr in error-context.debug-message".to_owned());
                 }
                 let msg = self.async_state.error_context_message(h)?.to_owned();
-                Ok(DispatchStep::ErrorContextDebugMessage {
-                    mem_id: mem,
-                    realloc: realloc_slot,
+                Ok(DispatchStep::lower_canon(
+                    mem,
+                    realloc_slot,
                     encoding,
                     retptr,
-                    msg,
-                })
+                    ty_string(),
+                    CanonVal::String(msg),
+                ))
             }
             LoweredAction::ErrorContextDrop => {
-                let h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let h = req_u32(args, 0)?;
                 self.async_state.error_context_drop(h)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
@@ -2484,8 +2344,8 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
             }
             LoweredAction::WaitableSetWait { mem_id } => {
-                let ws_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let ws_h = req_u32(args, 0)?;
+                let retptr = req_u32(args, 1)?;
                 if !retptr.is_multiple_of(4) {
                     return Err("misaligned retptr in waitable-set.wait".to_owned());
                 }
@@ -2513,8 +2373,8 @@ impl ComponentRuntime {
                 })
             }
             LoweredAction::WaitableSetPoll { mem_id } => {
-                let ws_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let retptr = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let ws_h = req_u32(args, 0)?;
+                let retptr = req_u32(args, 1)?;
                 if !retptr.is_multiple_of(4) {
                     return Err("misaligned retptr in waitable-set.poll".to_owned());
                 }
@@ -2534,13 +2394,13 @@ impl ComponentRuntime {
                 })
             }
             LoweredAction::WaitableSetDrop => {
-                let ws_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
+                let ws_h = req_u32(args, 0)?;
                 self.async_state.waitable_set_drop(ws_h)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::WaitableJoin => {
-                let waitable_h = args.first().map_or(0u32, |v| v.as_i32() as u32);
-                let ws_h = args.get(1).map_or(0u32, |v| v.as_i32() as u32);
+                let waitable_h = req_u32(args, 0)?;
+                let ws_h = req_u32(args, 1)?;
                 self.async_state.waitable_join(waitable_h, ws_h)?;
                 Ok(DispatchStep::Done(Vec::new()))
             }
@@ -2553,17 +2413,16 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::HostCall {
-                interface,
-                name,
+                op,
                 sig,
                 mem_id,
                 realloc_slot,
                 encoding,
                 is_async,
             } => {
-                // For `canon lower ... async`, Canonical ABI spills params into
-                // a single indirect tuple pointer above `MAX_FLAT_ASYNC_PARAMS = 4`,
-                // and ALWAYS passes a trailing `retptr` whenever `sig.result` is Some.
+                if let Some(ref s) = sig {
+                    validate_host_core_arity(s, is_async, args.len(), || op.display_label())?;
+                }
                 let mut unpacked_buf: Option<Vec<CoreVal>> = None;
                 let mut async_retptr: Option<u32> = None;
                 if is_async && let Some(ref s) = sig {
@@ -2574,16 +2433,14 @@ impl ComponentRuntime {
                         } else {
                             1
                         };
-                        let rp = args
-                            .get(rp_idx)
-                            .ok_or_else(|| {
-                                format!("missing async retptr for `{interface}::{name}`")
-                            })?
-                            .as_i32() as u32;
+                        let rp = req_u32(args, rp_idx).map_err(|_| {
+                            format!("missing async retptr for `{}`", op.display_label())
+                        })?;
                         let (_, ralign) = size_align(rty)?;
                         if !rp.is_multiple_of(ralign) {
                             return Err(format!(
-                                "misaligned async retptr for `{interface}::{name}`"
+                                "misaligned async retptr for `{}`",
+                                op.display_label()
                             ));
                         }
                         Some(rp)
@@ -2592,86 +2449,35 @@ impl ComponentRuntime {
                     };
                     async_retptr = retptr;
                     if flat_param_len > MAX_FLAT_ASYNC_PARAMS {
-                        let params_ptr = args
-                            .first()
-                            .ok_or_else(|| {
-                                format!(
-                                    "missing indirect async params ptr for `{interface}::{name}`"
-                                )
-                            })?
-                            .as_i32() as u32;
+                        let params_ptr = req_u32(args, 0).map_err(|_| {
+                            format!(
+                                "missing indirect async params ptr for `{}`",
+                                op.display_label()
+                            )
+                        })?;
                         unpacked_buf = Some(unpack_async_indirect_params_to_flat(
                             mem_id, &s.params, params_ptr, retptr,
                         )?);
                     }
                 }
                 let call_args: &[CoreVal] = unpacked_buf.as_deref().unwrap_or(args);
-
-                let clean_iface = strip_interface_version(&interface);
-                let step = if crate::wasi03::is_wasi_03_interface(&interface) {
-                    if clean_iface.starts_with("wasi:http/") {
-                        crate::http03::dispatch_wasi_http_03(
-                            self,
-                            clean_iface,
-                            &name,
-                            mem_id,
-                            realloc_slot,
-                            encoding,
-                            is_async,
-                            call_args,
-                        )?
-                    } else {
-                        crate::wasi03::dispatch_wasi_03(
-                            self,
-                            clean_iface,
-                            &name,
-                            mem_id,
-                            realloc_slot,
-                            encoding,
-                            is_async,
-                            call_args,
-                        )?
+                let host_op = match op {
+                    ResolvedHostOp::Supported(host_op) => host_op,
+                    ResolvedHostOp::Unsupported(label) => {
+                        return Err(format!("unsupported WASI host operation `{label}`"));
                     }
-                } else if clean_iface.starts_with("wasi:filesystem/") {
-                    crate::fs::dispatch_wasi_filesystem(
-                        self,
-                        clean_iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        call_args,
-                    )?
-                } else if clean_iface.starts_with("wasi:sockets/") {
-                    crate::sockets::dispatch_wasi_sockets(
-                        self,
-                        clean_iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        call_args,
-                    )?
-                } else if clean_iface.starts_with("wasi:http/") {
-                    crate::http::dispatch_wasi_http(
-                        self,
-                        clean_iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        call_args,
-                    )?
-                } else {
-                    dispatch_wasi_core(
-                        self,
-                        clean_iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        call_args,
-                    )?
+                };
+                let ctx = HostCallCtx::new(mem_id, realloc_slot, encoding, is_async, call_args);
+
+                let step = match host_op {
+                    WasiHostOp::Core(op) => dispatch_wasi_core(self, op, ctx)?,
+                    WasiHostOp::Fs(op) => crate::fs::dispatch_wasi_filesystem(self, op, ctx)?,
+                    WasiHostOp::Sockets(op) => {
+                        crate::sockets::dispatch_wasi_sockets(self, op, ctx)?
+                    }
+                    WasiHostOp::Http(op) => crate::http::dispatch_wasi_http(self, op, ctx)?,
+                    WasiHostOp::Wasi03(op) => crate::wasi03::dispatch_wasi_03(self, op, ctx)?,
+                    WasiHostOp::Http03(op) => crate::http03::dispatch_wasi_http_03(self, op, ctx)?,
                 };
 
                 if !is_async {
@@ -2836,373 +2642,13 @@ pub fn finish_dispatch_step(step: DispatchStep) -> Result<Vec<CoreVal>, String> 
         DispatchStep::CrossCall(_) => {
             unreachable!("DispatchStep::CrossCall is handled directly by the callback dispatcher")
         }
-        DispatchStep::WriteBytesRetptr {
-            mem_id,
-            realloc,
+        DispatchStep::LowerCanon {
+            lower,
+            ty,
+            val,
             retptr,
-            bytes,
         } => {
-            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&p.to_le_bytes());
-            ret[4..8].copy_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteOkBytesRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            bytes,
-        } => {
-            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
-            let mut ret = [0u8; 12];
-            ret[0] = 0; // Ok
-            ret[4..8].copy_from_slice(&p.to_le_bytes());
-            ret[8..12].copy_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            text,
-        } => {
-            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&p.to_le_bytes());
-            ret[4..8].copy_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteOptionStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            text,
-        } => {
-            let mut ret = [0u8; 12];
-            if let Some(s) = text {
-                let (p, l) = write_cabi_string(mem_id, realloc, encoding, &s)?;
-                ret[0] = 1; // Some
-                ret[4..8].copy_from_slice(&p.to_le_bytes());
-                ret[8..12].copy_from_slice(&l.to_le_bytes());
-            }
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteStringListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            items,
-        } => {
-            let mut pairs = Vec::with_capacity(items.len() * 8);
-            for s in &items {
-                let (p, l) = write_cabi_string(mem_id, realloc, encoding, s)?;
-                pairs.extend_from_slice(&p.to_le_bytes());
-                pairs.extend_from_slice(&l.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, pairs.len() as u32)?;
-            if !pairs.is_empty() && !guest_mem_write(mem_id, list_ptr, &pairs) {
-                return Err("guest memory write fault".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteStringPairListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            pairs,
-        } => {
-            let mut tuples = Vec::with_capacity(pairs.len() * 16);
-            for (k, v) in &pairs {
-                let (kp, kl) = write_cabi_string(mem_id, realloc, encoding, k)?;
-                let (vp, vl) = write_cabi_string(mem_id, realloc, encoding, v)?;
-                tuples.extend_from_slice(&kp.to_le_bytes());
-                tuples.extend_from_slice(&kl.to_le_bytes());
-                tuples.extend_from_slice(&vp.to_le_bytes());
-                tuples.extend_from_slice(&vl.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
-            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
-                return Err("guest memory write fault".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(pairs.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteU32ListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            items,
-        } => {
-            let mut out_bytes = Vec::with_capacity(items.len() * 4);
-            for idx in &items {
-                out_bytes.extend_from_slice(&idx.to_le_bytes());
-            }
-            let out_ptr = cabi_alloc(realloc, 4, out_bytes.len() as u32)?;
-            if !out_bytes.is_empty() && !guest_mem_write(mem_id, out_ptr, &out_bytes) {
-                return Err("guest memory write fault in poll".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&out_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WritePreopensRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            items,
-        } => {
-            let mut tuples = Vec::with_capacity(items.len() * 12);
-            for (h, path) in &items {
-                let (p, l) = write_cabi_string(mem_id, realloc, encoding, path)?;
-                tuples.extend_from_slice(&h.to_le_bytes());
-                tuples.extend_from_slice(&p.to_le_bytes());
-                tuples.extend_from_slice(&l.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
-            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
-                return Err("guest memory write fault in get-directories".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteOkStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            text,
-        } => {
-            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
-            let mut ret = [0u8; 12];
-            ret[0] = 0; // Ok
-            ret[4..8].copy_from_slice(&p.to_le_bytes());
-            ret[8..12].copy_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteFsReadRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            bytes,
-            eof,
-        } => {
-            let (p, l) = write_cabi_bytes(mem_id, realloc, &bytes)?;
-            let mut ret = [0u8; 16];
-            ret[0] = 0; // Ok
-            ret[4..8].copy_from_slice(&p.to_le_bytes());
-            ret[8..12].copy_from_slice(&l.to_le_bytes());
-            ret[12] = u8::from(eof);
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteDirEntryRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            entry,
-        } => {
-            let mut ret = [0u8; 20];
-            ret[0] = 0; // Ok
-            if let Some((dtype, name)) = entry {
-                let (p, l) = write_cabi_string(mem_id, realloc, encoding, &name)?;
-                ret[4] = 1; // Some
-                ret[8] = dtype;
-                ret[12..16].copy_from_slice(&p.to_le_bytes());
-                ret[16..20].copy_from_slice(&l.to_le_bytes());
-            }
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteDatagramsRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            datagrams,
-        } => {
-            let mut items = Vec::with_capacity(datagrams.len() * 40);
-            for (data, addr) in &datagrams {
-                let (p, l) = write_cabi_bytes(mem_id, realloc, data)?;
-                items.extend_from_slice(&p.to_le_bytes());
-                items.extend_from_slice(&l.to_le_bytes());
-                items.extend_from_slice(addr);
-            }
-            let list_ptr = cabi_alloc(realloc, 4, items.len() as u32)?;
-            if !items.is_empty() && !guest_mem_write(mem_id, list_ptr, &items) {
-                return Err("guest memory write fault in udp receive".to_owned());
-            }
-            let mut ret = [0u8; 12];
-            ret[0] = 0; // Ok
-            ret[4..8].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[8..12].copy_from_slice(&(datagrams.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteBytesListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            items,
-        } => {
-            let mut pairs = Vec::with_capacity(items.len() * 8);
-            for b in &items {
-                let (p, l) = write_cabi_bytes(mem_id, realloc, b)?;
-                pairs.extend_from_slice(&p.to_le_bytes());
-                pairs.extend_from_slice(&l.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, pairs.len() as u32)?;
-            if !pairs.is_empty() && !guest_mem_write(mem_id, list_ptr, &pairs) {
-                return Err("guest memory write fault in bytes list".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(items.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteHeaderEntriesRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            entries,
-        } => {
-            let mut tuples = Vec::with_capacity(entries.len() * 16);
-            for (k, v) in &entries {
-                let (kp, kl) = write_cabi_string(mem_id, realloc, encoding, k)?;
-                let (vp, vl) = write_cabi_bytes(mem_id, realloc, v)?;
-                tuples.extend_from_slice(&kp.to_le_bytes());
-                tuples.extend_from_slice(&kl.to_le_bytes());
-                tuples.extend_from_slice(&vp.to_le_bytes());
-                tuples.extend_from_slice(&vl.to_le_bytes());
-            }
-            let list_ptr = cabi_alloc(realloc, 4, tuples.len() as u32)?;
-            if !tuples.is_empty() && !guest_mem_write(mem_id, list_ptr, &tuples) {
-                return Err("guest memory write fault in header entries".to_owned());
-            }
-            let mut ret = [0u8; 8];
-            ret[0..4].copy_from_slice(&list_ptr.to_le_bytes());
-            ret[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &ret) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteVariantStringRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            encoding,
-            mut prefix,
-            text,
-        } => {
-            let (p, l) = write_cabi_string(mem_id, realloc, encoding, &text)?;
-            prefix.extend_from_slice(&p.to_le_bytes());
-            prefix.extend_from_slice(&l.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &prefix) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::ErrorContextDebugMessage {
-            mem_id,
-            realloc,
-            encoding,
-            retptr,
-            msg,
-        } => {
-            lower_error_context_debug_message(mem_id, realloc, encoding, retptr, &msg)?;
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteOkRawListRetptr {
-            mem_id,
-            realloc,
-            retptr,
-            align,
-            elem_count,
-            raw,
-        } => {
-            let list_ptr = cabi_alloc(realloc, align, raw.len() as u32)?;
-            if !raw.is_empty() && !guest_mem_write(mem_id, list_ptr, &raw) {
-                return Err("guest memory write fault in list retptr".to_owned());
-            }
-            let mut out = [0u8; 12];
-            out[0] = 0;
-            out[4..8].copy_from_slice(&list_ptr.to_le_bytes());
-            out[8..12].copy_from_slice(&elem_count.to_le_bytes());
-            if !guest_mem_write(mem_id, retptr, &out) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        DispatchStep::WriteUdpRecv03Retptr {
-            mem_id,
-            realloc,
-            retptr,
-            addr,
-            data,
-        } => {
-            let ptr = cabi_alloc(realloc, 1, data.len() as u32)?;
-            if !data.is_empty() && !guest_mem_write(mem_id, ptr, &data) {
-                return Err("guest memory write fault in udp.receive".to_owned());
-            }
-            let mut out = [0u8; 44];
-            out[0] = 0;
-            out[4..8].copy_from_slice(&ptr.to_le_bytes());
-            out[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            out[12..44].copy_from_slice(&addr);
-            if !guest_mem_write(mem_id, retptr, &out) {
-                return Err("guest memory write fault at retptr".to_owned());
-            }
+            lower_value_to_mem(lower, &ty, &val, retptr, 0)?;
             Ok(Vec::new())
         }
         DispatchStep::AsyncSubtaskReturned(inner) => {

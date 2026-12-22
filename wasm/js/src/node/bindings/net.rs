@@ -121,11 +121,10 @@ fn arg_port(rt: &mut Runtime, args: &[JsValue], idx: usize) -> JsResult<u16> {
             &format!("Port should be >= 0 and < 65536. Received {n}."),
         );
         if let Some(r) = err.as_object_ref() {
-            let saved = rt.shadow.sp();
-            let _ = rt.shadow.push(err);
+            let mut rt = rt.shadow_scope();
+            rt.root_push(err)?;
             let code = rt.alloc_string("ERR_SOCKET_BAD_PORT".to_owned());
-            set_prop(rt, r, "code", code);
-            rt.shadow.pop_to(saved);
+            set_prop(&mut rt, r, "code", code);
         }
         rt.pending_exception = err;
         return Err(JsThrow);
@@ -229,8 +228,7 @@ pub(super) fn b_net_addr(
     };
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(obj).is_none() {
+    if rt.try_root_push(obj).is_none() {
         return Ok(JsValue::NULL);
     }
     let s_addr = rt.alloc_string(addr);
@@ -238,7 +236,6 @@ pub(super) fn b_net_addr(
     let s_fam = rt.alloc_string(fam.to_owned());
     set_prop(rt, r, "family", s_fam);
     set_prop(rt, r, "port", JsValue::from_i32(i32::from(port)));
-    rt.shadow.pop_to(saved);
     Ok(obj)
 }
 
@@ -351,9 +348,7 @@ pub(super) fn b_net_recv(
     let refed = args
         .get(3)
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
-    let mut buf = rt
-        .node
-        .as_mut()
+    let mut buf = crate::node::node_state_mut(&mut *rt)
         .map_or_else(|| vec![0u8; max_len], |n| n.take_read_buf(max_len));
     let ptr = buf.as_mut_ptr() as u32;
     let len = buf.len() as u32;
@@ -393,9 +388,7 @@ pub(super) fn b_net_send(
     let buf_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let buf = if let Some((bref, base, base_end)) = borrow_js_bytes(rt, buf_val) {
         let needed = base_end - base;
-        let mut pooled = rt
-            .node
-            .as_mut()
+        let mut pooled = crate::node::node_state_mut(&mut *rt)
             .map_or_else(|| Vec::with_capacity(needed), |n| n.take_send_buf(needed));
         pooled.extend_from_slice(js_buf_slice(rt, bref, base, base_end));
         pooled
@@ -505,27 +498,8 @@ pub(super) fn b_io_cancel(
     if ud == 0 {
         return Ok(JsValue::UNDEFINED);
     }
-    if let Some(node) = rt.node.as_mut() {
-        // Fast path: if the SQE is still queued and has not been submitted to
-        // the host yet, drop it locally with zero ring syscall.
-        if let Some(pos) = node.queued_sqes.iter().position(|s| s.user_data == ud) {
-            node.queued_sqes.remove(pos);
-            if let Some(op) = node.async_ops.remove(&ud) {
-                node.recycle_read_buf(op.buf);
-            }
-            return Ok(JsValue::UNDEFINED);
-        }
-        // Already submitted to host: disarm the JS callback and unref the op
-        // WITHOUT dropping `op.buf` yet so any in-flight kernel `io_uring`
-        // completion cannot write into freed linear memory; `dispatch_async_cqe`
-        // reclaims `op` once the terminal CQE arrives.
-        if let Some(op) = node.async_ops.get_mut(&ud) {
-            op.refed = false;
-            op.multishot = false;
-            op.js_cb = JsValue::UNDEFINED;
-            op.js_aux = JsValue::UNDEFINED;
-            op.js_extra = JsValue::UNDEFINED;
-        }
+    if crate::node::node_state_mut(rt).is_some_and(|n| n.cancel_async_op(ud)) {
+        return Ok(JsValue::UNDEFINED);
     }
     queue_fire_and_forget_sqe(
         rt,
@@ -546,10 +520,8 @@ pub(super) fn b_io_set_ref(
 ) -> JsResult<JsValue> {
     let ud = arg_f64(rt, args, 0, 0.0)? as u64;
     let refed = arg_bool(rt, args, 1);
-    if let Some(node) = rt.node.as_mut()
-        && let Some(op) = node.async_ops.get_mut(&ud)
-    {
-        op.refed = refed;
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.set_async_op_ref(ud, refed);
     }
     Ok(JsValue::UNDEFINED)
 }

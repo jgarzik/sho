@@ -12,13 +12,13 @@ use crate::{
     NodeId, NodeKind, Point, ReadKey, RecordKey, Result,
 };
 
+use sho_guest::staging::Staging;
+
 #[derive(Default)]
 struct Guest {
     dom: Dom,
     next_tracked: NodeId,
-    input: [Vec<u8>; 2],
-    output: Vec<u8>,
-    last_error: String,
+    staging: Staging<2>,
 }
 
 thread_local! {
@@ -27,135 +27,34 @@ thread_local! {
 
 impl Guest {
     fn staged_str(&self, slot: usize) -> Result<&str> {
-        let buf = self.input.get(slot).ok_or(DomError::Invalid)?;
-        std::str::from_utf8(buf).map_err(|_| DomError::Invalid)
+        self.staging.staged_str(slot)
     }
 }
 
 fn run(f: impl FnOnce(&mut Guest) -> Result<i64>) -> i64 {
     GUEST.with_borrow_mut(|g| match f(g) {
         Ok(v) => {
-            g.last_error.clear();
+            g.staging.clear_error();
             v
         }
-        Err(e) => {
-            g.last_error.clear();
-            g.last_error.push_str(e.message());
-            e as i64
-        }
+        Err(e) => g.staging.set_error(e, e.message()),
     })
 }
 
-/// Clears input staging buffer `slot` (`0` or `1`) and optionally reserves `cap` bytes.
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_stage_reset(slot: i32, cap: i32) -> i64 {
-    run(|g| {
-        let want = usize::try_from(cap).map_err(|_| DomError::Invalid)?;
-        if want > MAX_BYTES {
-            return Err(DomError::Limit);
-        }
-        let slot_idx = usize::try_from(slot).map_err(|_| DomError::Invalid)?;
-        let buf = g.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
-        buf.clear();
-        if want > 0 && buf.capacity() < want {
-            buf.try_reserve(want - buf.len())
-                .map_err(|_| DomError::Limit)?;
-        }
-        Ok(0)
-    })
-}
-
-/// Appends `len` little-endian bytes (`1..=8`) from `word` to staging `slot`.
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_push_u64(slot: i32, word: i64, len: i32) -> i64 {
-    run(|g| {
-        if !(1..=8).contains(&len) {
-            return Err(DomError::Invalid);
-        }
-        let bytes = word.to_le_bytes();
-        let chunk = &bytes[..len as usize];
-        let slot_idx = usize::try_from(slot).map_err(|_| DomError::Invalid)?;
-        let input = g.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
-        if input
-            .len()
-            .checked_add(chunk.len())
-            .is_none_or(|n| n > MAX_BYTES)
-        {
-            return Err(DomError::Limit);
-        }
-        input.extend_from_slice(chunk);
-        Ok(0)
-    })
-}
-
-/// Convenience byte staging: `byte == -1` clears `slot`, otherwise pushes `0..=255`.
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_stage(slot: i32, byte: i32) -> i64 {
-    run(|g| {
-        let slot_idx = usize::try_from(slot).map_err(|_| DomError::Invalid)?;
-        let buf = g.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
-        if byte == -1 {
-            buf.clear();
-            return Ok(0);
-        }
-        if buf.len() >= MAX_BYTES {
-            return Err(DomError::Limit);
-        }
-        let b = u8::try_from(byte).map_err(|_| DomError::Invalid)?;
-        buf.push(b);
-        Ok(0)
-    })
-}
-
-/// Reads up to 8 little-endian bytes starting at `offset` from the last output buffer.
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_pull_u64(offset: i32) -> i64 {
-    GUEST.with_borrow(|g| {
-        let Ok(off) = usize::try_from(offset) else {
-            return 0;
-        };
-        let Some(slice) = g.output.get(off..) else {
-            return 0;
-        };
-        let mut word = [0u8; 8];
-        let take = slice.len().min(8);
-        word[..take].copy_from_slice(&slice[..take]);
-        i64::from_le_bytes(word)
-    })
-}
-
-/// Reads a single byte at `index` from the last output buffer.
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_byte(index: i32) -> i64 {
-    run(|g| {
-        let idx = usize::try_from(index).map_err(|_| DomError::Invalid)?;
-        let b = *g.output.get(idx).ok_or(DomError::Invalid)?;
-        Ok(i64::from(b))
-    })
-}
-
-/// Returns the byte length of the last output buffer.
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_read_len() -> i64 {
-    GUEST.with_borrow(|g| g.output.len() as i64)
-}
-
-/// Returns the UTF-8 byte length of the last error diagnostic message.
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_last_error_len() -> i64 {
-    GUEST.with_borrow(|g| g.last_error.len() as i64)
-}
-
-/// Reads byte `index` of the last error diagnostic message, or `-1` if out of range.
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_last_error_byte(index: i32) -> i64 {
-    GUEST.with_borrow(|g| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| g.last_error.as_bytes().get(i))
-            .map_or(-1, |&b| i64::from(b))
-    })
-}
+sho_guest::define_staging_exports!(
+    multi_slot,
+    guest = GUEST,
+    field = staging,
+    max_bytes = MAX_BYTES,
+    stage_reset = dom_stage_reset,
+    push_u64 = dom_push_u64,
+    pull_u64 = dom_pull_u64,
+    stage = dom_stage,
+    byte = dom_byte,
+    read_len = dom_read_len,
+    last_error_len = dom_last_error_len,
+    last_error_byte = dom_last_error_byte,
+);
 
 /// Creates a detached node of `kind` and `ns` initialized from staging slot 0.
 #[unsafe(no_mangle)]
@@ -344,8 +243,8 @@ pub extern "C" fn dom_read(node: NodeId, key: i32) -> i64 {
             }
             _ => return Err(DomError::Invalid),
         };
-        g.output = out;
-        Ok(g.output.len() as i64)
+        g.staging.output = out;
+        Ok(g.staging.output.len() as i64)
     })
 }
 
@@ -392,8 +291,8 @@ pub extern "C" fn dom_record(node: NodeId, key: i32, index: i32) -> i64 {
                     &rec.old
                 };
                 let bytes = field.as_ref().ok_or(DomError::Missing)?.as_bytes().to_vec();
-                g.output = bytes;
-                Ok(g.output.len() as i64)
+                g.staging.output = bytes;
+                Ok(g.staging.output.len() as i64)
             }
             RecordKey::Count | RecordKey::Pop => unreachable!(),
         }
@@ -523,7 +422,7 @@ pub extern "C" fn dom_reaction(pop: i32) -> NodeId {
 pub extern "C" fn dom_decode_utf16(slot: i32) -> i64 {
     run(|g| {
         let slot_idx = usize::try_from(slot).map_err(|_| DomError::Invalid)?;
-        let input = g.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
+        let input = g.staging.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
         if !input.len().is_multiple_of(2) {
             return Err(DomError::Invalid);
         }
@@ -551,11 +450,11 @@ pub extern "C" fn dom_decode_utf16(slot: i32) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_encode_utf16() -> i64 {
     run(|g| {
-        let s = std::str::from_utf8(&g.output).map_err(|_| DomError::Invalid)?;
+        let s = std::str::from_utf8(&g.staging.output).map_err(|_| DomError::Invalid)?;
         if s.len() > MAX_BYTES / 2 && s.encode_utf16().count() > MAX_BYTES / 2 {
             return Err(DomError::Limit);
         }
-        g.output = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        Ok((g.output.len() / 2) as i64)
+        g.staging.output = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        Ok((g.staging.output.len() / 2) as i64)
     })
 }

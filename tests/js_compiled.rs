@@ -2,152 +2,15 @@
 //! running natively on `shoken`'s x86-64-v3 microkernel via capability-gated
 //! dynamic WebAssembly loading (`sho.ring_enter`).
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+mod common;
 
-use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+use std::sync::Arc;
 
-fn js_wasm_module() -> Arc<Module> {
-    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(JS_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/js");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/js");
-        assert!(
-            output.status.success(),
-            "building wasm/js failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_js.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read shomado_js.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_js.wasm")
-    }))
-}
+use common::{eval_js_batch as eval_batch, eval_js_one as eval_one, js_domain_spec};
+use shoken::{CapTable, InstanceConfig, Kernel, Val};
 
-fn regexp_wasm_module() -> Arc<Module> {
-    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(REGEXP_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/regexp");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/regexp");
-        assert!(
-            output.status.success(),
-            "building wasm/regexp failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read shomado_regexp.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_regexp.wasm")
-    }))
-}
-
-fn unicode_wasm_module() -> Arc<Module> {
-    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(UNICODE_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/unicode");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/unicode");
-        assert!(
-            output.status.success(),
-            "building wasm/unicode failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read shomado_unicode.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_unicode.wasm")
-    }))
-}
-
-fn eval_batch(scripts: &[&str]) -> Vec<String> {
-    let kernel = Kernel::new(1);
-    let compiled = js_wasm_module();
-    let (in_tx, in_rx) = kernel.create_channel(scripts.len().max(1) + 1, 256 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(scripts.len().max(1) + 1, 256 * 1024);
-
-    let mut caps = CapTable::new();
-    caps.set_allow_log(true);
-    caps.set_allow_code_load(true);
-    let h_in = caps.insert(in_rx).unwrap();
-    let h_out = caps.insert(out_tx).unwrap();
-
-    let mut spec = DomainSpec::new(compiled, "eval_ipc")
-        .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module());
-    spec.caps = caps;
-    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
-    spec.config = InstanceConfig {
-        max_memory_pages: 1024,
-        ..InstanceConfig::default()
-    };
-
-    let handle = kernel.spawn(spec).unwrap();
-    for s in scripts {
-        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
-    }
-    drop(in_tx);
-
-    let outcome = handle.join();
-    assert_eq!(
-        outcome.result,
-        Ok(vec![Val::I32(0)]),
-        "domain trapped: {:?}",
-        outcome.result
-    );
-    let mut replies = Vec::new();
-    while let Ok(msg) = out_rx.recv_host() {
-        replies.push(String::from_utf8(msg).unwrap());
-    }
-    replies
-}
-
-fn eval_one(script: &str) -> String {
-    eval_batch(&[script]).into_iter().next().unwrap()
+fn js_wasm_module() -> Arc<shoken::Module> {
+    common::js_module()
 }
 
 #[test]
@@ -471,9 +334,7 @@ fn es_recursion_limit_and_default_deny_code_load() {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec = DomainSpec::new(compiled, "eval_ipc")
-        .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module());
+    let mut spec = js_domain_spec(compiled);
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
 
@@ -483,7 +344,7 @@ fn es_recursion_limit_and_default_deny_code_load() {
 
     let outcome = handle.join();
     assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
-    let reply = String::from_utf8(out_rx.recv_host().unwrap()).unwrap();
+    let reply = common::decode_session_reply_text(&out_rx.recv_host().unwrap());
     assert!(
         reply.starts_with("Error: RangeError:"),
         "expected capability denial error, got: {reply}"
@@ -2868,64 +2729,83 @@ fn host_timers_and_event_loop_over_op_timeout() {
 
 #[test]
 fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
-    let replies = eval_batch(&[
-        // Register virtual module graph over IPC control envelope:
-        "\0MOD\n/counter.mjs\nexport let count = 1;\nexport function inc() { count += 10; return count; }\nexport default 99;\n",
-        "\0MOD\n/barrel.mjs\nexport { count as total, inc } from './counter.mjs';\nexport * from './counter.mjs';\nexport * as counterNs from './counter.mjs';\n",
+    let replies = common::eval_js_frames(&[
+        // Register virtual module graph over framed session protocol:
+        common::encode_register_module(
+            "/counter.mjs",
+            "export let count = 1;\nexport function inc() { count += 10; return count; }\nexport default 99;\n",
+        ),
+        common::encode_register_module(
+            "/barrel.mjs",
+            "export { count as total, inc } from './counter.mjs';\nexport * from './counter.mjs';\nexport * as counterNs from './counter.mjs';\n",
+        ),
         // Mutual recursion across cyclic modules (a.mjs <-> b.mjs):
-        "\0MOD\n/cyc_a.mjs\nimport { isOdd } from './cyc_b.mjs';\nexport function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\nexport const tagA = 'A:' + isOdd(3);\n",
-        "\0MOD\n/cyc_b.mjs\nimport { isEven } from './cyc_a.mjs';\nexport function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\nexport const tagB = 'B:' + isEven(4);\n",
-        "\0MOD\n/bad_link.mjs\nimport { nope } from './counter.mjs';\nexport const x = nope;\n",
-        "\0MOD\n/app/leaf.mjs\nexport const leafVal = 777;\n",
-        "\0MOD\n/app/caller.mjs\n\
-        export function loadLeafLater() {\n\
-            return new Promise((resolve) => {\n\
-                setTimeout(() => import('./leaf.mjs').then(ns => resolve(ns.leafVal)), 1);\n\
-            });\n\
-        }\n\
-        export async function loadLeafAsync() {\n\
-            await 0;\n\
-            const ns = await import('./leaf.mjs');\n\
-            return ns.leafVal;\n\
-        }\n",
+        common::encode_register_module(
+            "/cyc_a.mjs",
+            "import { isOdd } from './cyc_b.mjs';\nexport function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\nexport const tagA = 'A:' + isOdd(3);\n",
+        ),
+        common::encode_register_module(
+            "/cyc_b.mjs",
+            "import { isEven } from './cyc_a.mjs';\nexport function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\nexport const tagB = 'B:' + isEven(4);\n",
+        ),
+        common::encode_register_module(
+            "/bad_link.mjs",
+            "import { nope } from './counter.mjs';\nexport const x = nope;\n",
+        ),
+        common::encode_register_module("/app/leaf.mjs", "export const leafVal = 777;\n"),
+        common::encode_register_module(
+            "/app/caller.mjs",
+            "export function loadLeafLater() {\n\
+                return new Promise((resolve) => {\n\
+                    setTimeout(() => import('./leaf.mjs').then(ns => resolve(ns.leafVal)), 1);\n\
+                });\n\
+            }\n\
+            export async function loadLeafAsync() {\n\
+                await 0;\n\
+                const ns = await import('./leaf.mjs');\n\
+                return ns.leafVal;\n\
+            }\n",
+        ),
         // Entry module testing live bindings, frozen namespace, immutable import error, import.meta, cycles, direct eval, failed-link retry, and async/timer dynamic import():
-        "\0MOD\n/main.mjs\n\
-        import defVal, { count, inc } from './counter.mjs';\n\
-        import * as barrel from './barrel.mjs';\n\
-        import { tagA, isEven } from './cyc_a.mjs';\n\
-        import { tagB } from './cyc_b.mjs';\n\
-        import { loadLeafLater, loadLeafAsync } from './app/caller.mjs';\n\
-        const modLocal = 5;\n\
-        const before = [defVal, count, barrel.total, barrel.counterNs.count];\n\
-        inc();\n\
-        const after = [count, barrel.total, barrel.counterNs.count];\n\
-        let mutImportErr = false;\n\
-        try { count = 0; } catch (e) { mutImportErr = e instanceof TypeError; }\n\
-        const nsOk =\n\
-            Object.getPrototypeOf(barrel) === null &&\n\
-            barrel[Symbol.toStringTag] === 'Module' &&\n\
-            Object.isFrozen(barrel) &&\n\
-            !('default' in barrel);\n\
-        const metaOk = import.meta.url === '/main.mjs';\n\
-        const cycOk = tagA === 'A:true' && tagB === 'B:true' && isEven(10) === true;\n\
-        const evalOk = eval('modLocal + count + barrel.total') === 27;\n\
-        globalThis.__modOut = { before, after, mutImportErr, nsOk, metaOk, cycOk, evalOk };\n\
-        import('./counter.mjs').then(ns => {\n\
-            globalThis.__modOut.dynOk = ns.default === 99 && ns.count === 11 && ns[Symbol.toStringTag] === 'Module';\n\
-        });\n\
-        import('./does_not_exist.mjs').catch(e => {\n\
-            globalThis.__modOut.dynErr = e instanceof SyntaxError;\n\
-        });\n\
-        import('./bad_link.mjs').catch(e1 => {\n\
-            return import('./bad_link.mjs').catch(e2 => {\n\
-                globalThis.__modOut.badLinkRetryOk = (e1 instanceof SyntaxError) && (e2 instanceof SyntaxError);\n\
+        common::encode_register_module(
+            "/main.mjs",
+            "import defVal, { count, inc } from './counter.mjs';\n\
+            import * as barrel from './barrel.mjs';\n\
+            import { tagA, isEven } from './cyc_a.mjs';\n\
+            import { tagB } from './cyc_b.mjs';\n\
+            import { loadLeafLater, loadLeafAsync } from './app/caller.mjs';\n\
+            const modLocal = 5;\n\
+            const before = [defVal, count, barrel.total, barrel.counterNs.count];\n\
+            inc();\n\
+            const after = [count, barrel.total, barrel.counterNs.count];\n\
+            let mutImportErr = false;\n\
+            try { count = 0; } catch (e) { mutImportErr = e instanceof TypeError; }\n\
+            const nsOk =\n\
+                Object.getPrototypeOf(barrel) === null &&\n\
+                barrel[Symbol.toStringTag] === 'Module' &&\n\
+                Object.isFrozen(barrel) &&\n\
+                !('default' in barrel);\n\
+            const metaOk = import.meta.url === '/main.mjs';\n\
+            const cycOk = tagA === 'A:true' && tagB === 'B:true' && isEven(10) === true;\n\
+            const evalOk = eval('modLocal + count + barrel.total') === 27;\n\
+            globalThis.__modOut = { before, after, mutImportErr, nsOk, metaOk, cycOk, evalOk };\n\
+            import('./counter.mjs').then(ns => {\n\
+                globalThis.__modOut.dynOk = ns.default === 99 && ns.count === 11 && ns[Symbol.toStringTag] === 'Module';\n\
             });\n\
-        });\n\
-        Promise.all([loadLeafLater(), loadLeafAsync()]).then(([v1, v2]) => {\n\
-            globalThis.__modOut.lexDynOk = (v1 === 777 && v2 === 777);\n\
-        });\n",
-        "\0RUN_MOD\n/main.mjs",
-        "JSON.stringify(globalThis.__modOut)",
+            import('./does_not_exist.mjs').catch(e => {\n\
+                globalThis.__modOut.dynErr = e instanceof SyntaxError;\n\
+            });\n\
+            import('./bad_link.mjs').catch(e1 => {\n\
+                return import('./bad_link.mjs').catch(e2 => {\n\
+                    globalThis.__modOut.badLinkRetryOk = (e1 instanceof SyntaxError) && (e2 instanceof SyntaxError);\n\
+                });\n\
+            });\n\
+            Promise.all([loadLeafLater(), loadLeafAsync()]).then(([v1, v2]) => {\n\
+                globalThis.__modOut.lexDynOk = (v1 === 777 && v2 === 777);\n\
+            });\n",
+        ),
+        common::encode_run_module("/main.mjs"),
+        b"JSON.stringify(globalThis.__modOut)".to_vec(),
     ]);
     assert_eq!(replies[8], "undefined");
     assert_eq!(
@@ -2936,9 +2816,12 @@ fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
 
 #[test]
 fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
-    let replies = eval_batch(&[
-        "\0MOD\n/secret.mjs\nlet secret = 100;\nexport function addSecret(x) { secret += x; return secret; }\nexport const label = 'realm-mod';\nexport const obj = { leak: true };\n",
-        r#"
+    let replies = common::eval_js_frames(&[
+        common::encode_register_module(
+            "/secret.mjs",
+            "let secret = 100;\nexport function addSecret(x) { secret += x; return secret; }\nexport const label = 'realm-mod';\nexport const obj = { leak: true };\n",
+        ),
+        br#"
         // 1. Isolation: separate globalThis and distinct intrinsics
         globalThis.outerVar = "parent";
         const r = new ShadowRealm();
@@ -3002,8 +2885,8 @@ fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
         ]).then(([v1, v2, v3, v4]) => {
             globalThis.__srRes.impOk = v1 === 123 && v2 === "realm-mod" && v3 === true && v4 === true;
         });
-        "#,
-        "JSON.stringify(globalThis.__srRes)",
+        "#.to_vec(),
+        b"JSON.stringify(globalThis.__srRes)".to_vec(),
     ]);
     assert_eq!(
         replies[2],
@@ -4113,7 +3996,7 @@ fn fresh_eyes_review_regressions() {
 }
 
 #[test]
-fn external_review_updates_regressions() {
+fn js_runtime_semantics_and_edge_case_regressions() {
     let replies = eval_batch(&[
         r#"
         function throwsType(fn, Ctor) {
@@ -4426,7 +4309,7 @@ fn array_prototype_generic_array_like_methods() {
 }
 
 #[test]
-fn array_prototype_external_review_regressions() {
+fn array_prototype_edge_case_regressions() {
     let reply = eval_one(
         r#"
         // #1: Real arrays over 1,000,000 elements work in slice/indexOf/includes/concat.
@@ -5146,7 +5029,7 @@ fn webassembly_import_object_shared_resources_and_gc_refs() {
 }
 
 #[test]
-fn external_review_22_findings_gc_wasm_and_js_regressions() {
+fn gc_wasm_and_js_memory_safety_regressions() {
     let mod_111 = wat_js_array(
         r#"(module
             (import "env" "tbl" (table 2 funcref))
@@ -5473,7 +5356,7 @@ fn external_review_22_findings_gc_wasm_and_js_regressions() {
 }
 
 #[test]
-fn external_review_finding_5_fatal_import_callback_trap_terminates_domain() {
+fn fatal_import_callback_trap_terminates_domain() {
     let bytes_js = wat_js_array(
         r#"(module
             (import "env" "boom" (func $boom))
@@ -5492,9 +5375,7 @@ fn external_review_finding_5_fatal_import_callback_trap_terminates_domain() {
     let h_in = caps.insert(in_rx).expect("insert rx");
     let h_out = caps.insert(out_tx).expect("insert tx");
 
-    let mut spec = DomainSpec::new(js_wasm_module(), "eval_ipc")
-        .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module());
+    let mut spec = js_domain_spec(js_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
@@ -5541,12 +5422,12 @@ fn wasm_unicode_and_regexp_abi_parity_handles_and_bounds() {
 
     let mut store = Store::new(InstanceConfig::default());
     let u_inst = store
-        .instantiate(unicode_wasm_module(), &Imports::new())
+        .instantiate(common::unicode_module(), &Imports::new())
         .expect("instantiate shomado_unicode.wasm");
     let mut rx_imports = Imports::new();
     rx_imports.add_instance("unicode", &store, u_inst);
     let rx_inst = store
-        .instantiate(regexp_wasm_module(), &rx_imports)
+        .instantiate(common::regexp_module(), &rx_imports)
         .expect("instantiate shomado_regexp.wasm");
 
     let call_u = |store: &mut Store, name: &str, args: &[Val]| -> Vec<Val> {

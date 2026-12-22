@@ -6,8 +6,19 @@
 //! domain's `Store`, fuel budget, and cancellation flag while isolating
 //! `TrapFrame` recovery registers, `StackBounds`, and WasmGC `active_jit_chains`.
 
-use super::*;
+use super::dynamic::{DomainDynamicCodeState, decode_wire_val, encode_wire_val};
+use super::io_ctx::read_guest_u32s;
+use super::ring::validate_guest_range;
+use super::{
+    FIBER_STATUS_FINISHED, FIBER_STATUS_YIELDED, GuestCqe, GuestSqe, MAX_MODULE_CALL_ARGS,
+    RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_ETRAP,
+};
+use crate::fiber::{FiberStack, fiber_switch};
+use crate::ipc::lock_unpoisoned;
 use crate::runtime::{FiberExecSnapshot, Store};
+use crate::runtime::{HostCaller, Val};
+use crate::trap::{Trap, TrapCode};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SubFiberState {
@@ -83,7 +94,9 @@ unsafe fn run_sub_fiber_body(sf_ptr: *mut SubFiberExec) {
         let ret_count = (*sf_ptr).ret_count;
         (store_ptr, func_addr, args, ret_count)
     };
+    // SAFETY: `store_ptr` is the live domain `Store` exclusively owned by this worker fiber.
     let res = unsafe { (*store_ptr).exec_sub_fiber_func(func_addr, &args, ret_count) };
+    // SAFETY: `sf_ptr` points to the heap-boxed `SubFiber` exclusively accessed by this active sub-fiber.
     unsafe {
         (*sf_ptr).outcome = Some(res);
         (*sf_ptr).state = SubFiberState::Finished;
@@ -131,9 +144,9 @@ pub(super) fn handle_wasm_ctl_fiber_spawn(
     let (max_fibers, live_fibers, stack_bytes) = {
         let dc = lock_unpoisoned(dynamic_code);
         (
-            dc.max_sub_fibers,
-            dc.sub_fibers.len(),
-            dc.sub_fiber_stack_bytes,
+            dc.fibers.max_fibers,
+            dc.fibers.fibers.len(),
+            dc.fibers.stack_bytes,
         )
     };
     if live_fibers >= max_fibers {
@@ -236,12 +249,12 @@ pub(super) fn handle_wasm_ctl_fiber_spawn(
 
     let fiber_id = {
         let mut dc = lock_unpoisoned(dynamic_code);
-        if dc.sub_fibers.len() >= dc.max_sub_fibers || dc.next_fiber_id == u32::MAX {
+        if dc.fibers.fibers.len() >= dc.fibers.max_fibers || dc.fibers.next_fiber_id == u32::MAX {
             return err(RING_ELIMIT, 0);
         }
-        let id = dc.next_fiber_id;
-        dc.next_fiber_id += 1;
-        dc.sub_fibers.insert(id, sf);
+        let id = dc.fibers.next_fiber_id;
+        dc.fibers.next_fiber_id += 1;
+        dc.fibers.fibers.insert(id, sf);
         id
     };
 
@@ -263,11 +276,11 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
 
     let (sf_ptr, initial_state, ret_count, parent_key) = {
         let mut dc = lock_unpoisoned(dynamic_code);
-        let parent_key = dc.active_sub_fibers.last().copied().unwrap_or(0);
-        let Some(sf_raw) = dc.sub_fibers.get(&fiber_id).map(RawSubFiberExec::as_ptr) else {
+        let parent_key = dc.fibers.active_stack.last().copied().unwrap_or(0);
+        let Some(sf_raw) = dc.fibers.fibers.get(&fiber_id).map(RawSubFiberExec::as_ptr) else {
             return err(RING_ENOENT, 0);
         };
-        // SAFETY: Domain runs single-threaded; `sf_raw` is pinned in `dc.sub_fibers`.
+        // SAFETY: Domain runs single-threaded; `sf_raw` is pinned in `dc.fibers.fibers`.
         let (state, ret_count) = unsafe { ((*sf_raw).state, (*sf_raw).ret_count) };
         if !matches!(state, SubFiberState::Ready | SubFiberState::Suspended) {
             return err(RING_EINVAL, 0);
@@ -283,18 +296,22 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
             Ok(w) => w,
             Err(st) => return err(st, 0),
         };
+        // SAFETY: `sf_raw` is pinned in `dc.fibers.fibers`, verified `Ready` or `Suspended`
+        // above, and the domain executes single-threaded with no concurrent sub-fiber access.
         unsafe {
             (*sf_raw).state = SubFiberState::Running;
             (*sf_raw).resume_payload = resume_payload;
         }
-        dc.active_sub_fibers.push(fiber_id);
+        dc.fibers.active_stack.push(fiber_id);
         (sf_raw, state, ret_count, parent_key)
     };
 
     let parent_snap = caller.snapshot_fiber_ctx();
     caller.suspend_active_jit_chain(parent_key);
+    // SAFETY: `sf_ptr` is the live `SubFiber` being resumed exclusively on this worker thread.
     let shadow_sp_saved = unsafe { (*sf_ptr).shadow_sp_global }.map(|g| {
         let prev = caller.read_i32_global_raw(g);
+        // SAFETY: `sf_ptr` is exclusively accessed by this resume transition before switching stacks.
         let child_sp = unsafe { (*sf_ptr).shadow_sp_val };
         caller.write_i32_global_raw(g, child_sp);
         (g, prev)
@@ -302,13 +319,14 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
 
     match initial_state {
         SubFiberState::Ready => {
-            // SAFETY: `sf_ptr` is heap-pinned in `dc.sub_fibers` and exclusively
+            // SAFETY: `sf_ptr` is heap-pinned in `dc.fibers.fibers` and exclusively
             // owned by this resume call while in `SubFiberState::Running`.
             let bounds = unsafe { (*sf_ptr).stack.bounds() };
             caller.enter_fresh_sub_fiber_ctx(bounds);
             caller.resume_active_jit_chain(fiber_id);
         }
         SubFiberState::Suspended => {
+            // SAFETY: `sf_ptr` is exclusively owned by this resume transition on the worker thread.
             let child_snap = unsafe { (*sf_ptr).saved_ctx.take() }
                 .expect("suspended sub-fiber must hold saved context");
             caller.restore_fiber_ctx(child_snap);
@@ -330,7 +348,7 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
 
     {
         let mut dc = lock_unpoisoned(dynamic_code);
-        let popped = dc.active_sub_fibers.pop();
+        let popped = dc.fibers.active_stack.pop();
         debug_assert_eq!(popped, Some(fiber_id));
     }
 
@@ -344,6 +362,7 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
     let post_state = unsafe { (*sf_ptr).state };
     match post_state {
         SubFiberState::Suspended => {
+            // SAFETY: Child sub-fiber has yielded back to this parent and is not running.
             let y = unsafe { (*sf_ptr).yield_payload };
             if let Err(st) = write_u32_quad(caller, sqe.ptr, y) {
                 return err(st, 0);
@@ -352,6 +371,7 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
         }
         SubFiberState::Finished => {
             caller.drop_suspended_jit_chain(fiber_id);
+            // SAFETY: Child sub-fiber has finished and is no longer executing.
             let outcome = unsafe { (*sf_ptr).outcome.take() }
                 .unwrap_or_else(|| Err(Trap::HostError("missing sub-fiber outcome".to_owned())));
             match outcome {
@@ -411,15 +431,16 @@ pub(super) fn handle_wasm_ctl_fiber_yield(
 
     let (fiber_id, sf_ptr, already_aborting) = {
         let dc = lock_unpoisoned(dynamic_code);
-        let Some(&fid) = dc.active_sub_fibers.last() else {
+        let Some(&fid) = dc.fibers.active_stack.last() else {
             return err(RING_EINVAL, 0);
         };
-        let Some(sf_raw) = dc.sub_fibers.get(&fid).map(RawSubFiberExec::as_ptr) else {
+        let Some(sf_raw) = dc.fibers.fibers.get(&fid).map(RawSubFiberExec::as_ptr) else {
             return err(RING_ENOENT, 0);
         };
         // SAFETY: `sf_raw` is pinned and uniquely running on this worker.
         let aborting = unsafe { (*sf_raw).aborting };
         if !aborting {
+            // SAFETY: `sf_raw` is the active sub-fiber currently executing on this worker thread.
             unsafe {
                 (*sf_raw).yield_payload = yield_payload;
                 (*sf_raw).state = SubFiberState::Suspended;
@@ -435,8 +456,10 @@ pub(super) fn handle_wasm_ctl_fiber_yield(
 
     let child_snap = caller.snapshot_fiber_ctx();
     caller.suspend_active_jit_chain(fiber_id);
+    // SAFETY: `sf_ptr` is exclusively accessed by this active sub-fiber before yielding.
     if let Some(g) = unsafe { (*sf_ptr).shadow_sp_global } {
         let sp_now = caller.read_i32_global_raw(g);
+        // SAFETY: `sf_ptr` is exclusively accessed by this active sub-fiber before yielding.
         unsafe { (*sf_ptr).shadow_sp_val = sp_now };
     }
     // SAFETY: `sf_ptr` is exclusively accessed by this active sub-fiber.
@@ -446,12 +469,14 @@ pub(super) fn handle_wasm_ctl_fiber_yield(
     }
 
     // Resumed! Check whether we were woken solely to unwind on drop/teardown.
+    // SAFETY: Parent resumed this sub-fiber and transferred exclusive access back to us.
     let aborting = unsafe { (*sf_ptr).aborting };
     if aborting {
         caller.set_pending_trap(TrapCode::Cancelled);
         return Err(Trap::Cancelled);
     }
 
+    // SAFETY: Parent wrote `resume_payload` before resuming this sub-fiber.
     let resume_payload = unsafe { (*sf_ptr).resume_payload };
     if let Err(st) = write_u32_quad(caller, sqe.ptr, resume_payload) {
         return err(st, 0);
@@ -467,18 +492,21 @@ fn unwind_suspended_sub_fiber_on_store(
 ) {
     let parent_key = {
         let mut dc = lock_unpoisoned(dynamic_code);
-        let pk = dc.active_sub_fibers.last().copied().unwrap_or(0);
-        dc.active_sub_fibers.push(fiber_id);
+        let pk = dc.fibers.active_stack.last().copied().unwrap_or(0);
+        dc.fibers.active_stack.push(fiber_id);
         pk
     };
     let parent_snap = store.snapshot_fiber_ctx();
     store.suspend_active_jit_chain(parent_key);
+    // SAFETY: `sf_ptr` is a suspended sub-fiber being aborted exclusively on this worker thread.
     let shadow_sp_saved = unsafe { (*sf_ptr).shadow_sp_global }.map(|g| {
         let prev = store.read_i32_global_raw(g);
+        // SAFETY: `sf_ptr` is exclusively accessed during abort unwind setup.
         let child_sp = unsafe { (*sf_ptr).shadow_sp_val };
         store.write_i32_global_raw(g, child_sp);
         (g, prev)
     });
+    // SAFETY: `sf_ptr` is suspended and exclusively accessed during abort unwind.
     let child_snap =
         unsafe { (*sf_ptr).saved_ctx.take() }.expect("suspended sub-fiber must hold saved context");
     store.restore_fiber_ctx(child_snap);
@@ -501,7 +529,7 @@ fn unwind_suspended_sub_fiber_on_store(
     }
     {
         let mut dc = lock_unpoisoned(dynamic_code);
-        let popped = dc.active_sub_fibers.pop();
+        let popped = dc.fibers.active_stack.pop();
         debug_assert_eq!(popped, Some(fiber_id));
     }
     store.drop_suspended_jit_chain(fiber_id);
@@ -521,10 +549,10 @@ pub(super) fn handle_wasm_ctl_fiber_drop(
     let fiber_id = sqe.handle;
     let (needs_unwind, sf_ptr) = {
         let dc = lock_unpoisoned(dynamic_code);
-        let Some(sf_raw) = dc.sub_fibers.get(&fiber_id).map(RawSubFiberExec::as_ptr) else {
+        let Some(sf_raw) = dc.fibers.fibers.get(&fiber_id).map(RawSubFiberExec::as_ptr) else {
             return err(RING_ENOENT, 0);
         };
-        // SAFETY: `sf_raw` is pinned in `dc.sub_fibers` on this single worker.
+        // SAFETY: `sf_raw` is pinned in `dc.fibers.fibers` on this single worker.
         let state = unsafe { (*sf_raw).state };
         if state == SubFiberState::Running {
             return err(RING_EINVAL, 0);
@@ -539,7 +567,10 @@ pub(super) fn handle_wasm_ctl_fiber_drop(
         caller.drop_suspended_jit_chain(fiber_id);
     }
 
-    let _ = lock_unpoisoned(dynamic_code).sub_fibers.remove(&fiber_id);
+    let _ = lock_unpoisoned(dynamic_code)
+        .fibers
+        .fibers
+        .remove(&fiber_id);
     Ok(GuestCqe::ok(sqe.user_data, 0))
 }
 
@@ -553,18 +584,20 @@ pub(super) fn abort_all_sub_fibers(
         let next = {
             let mut dc = lock_unpoisoned(dynamic_code);
             let suspended_id = dc
-                .sub_fibers
+                .fibers
+                .fibers
                 .iter()
+                // SAFETY: `sub_fibers` mutex is held on the domain's single worker thread; reading `state` cannot race.
                 .find(|(_, sf)| unsafe { (*sf.as_ptr()).state } == SubFiberState::Suspended)
                 .map(|(&id, _)| id);
             match suspended_id {
                 Some(id) => {
-                    let sf_ptr = dc.sub_fibers[&id].as_ptr();
+                    let sf_ptr = dc.fibers.fibers[&id].as_ptr();
                     Some((id, sf_ptr))
                 }
                 None => {
-                    dc.sub_fibers.clear();
-                    dc.active_sub_fibers.clear();
+                    dc.fibers.fibers.clear();
+                    dc.fibers.active_stack.clear();
                     None
                 }
             }
@@ -573,6 +606,6 @@ pub(super) fn abort_all_sub_fibers(
             break;
         };
         unwind_suspended_sub_fiber_on_store(store, dynamic_code, fid, sf_ptr);
-        let _ = lock_unpoisoned(dynamic_code).sub_fibers.remove(&fid);
+        let _ = lock_unpoisoned(dynamic_code).fibers.fibers.remove(&fid);
     }
 }

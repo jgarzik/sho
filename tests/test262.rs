@@ -1,17 +1,16 @@
 //! Hash-locked upstream TC39 Test262 compliance runner executing official
 //! ECMAScript tests on `wasm/js`'s compiled JS-to-WASM engine inside `sho`.
 
+mod common;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use shoken::{
-    CapTable, ChannelEndpoint, DomainHandle, DomainSpec, Engine, InstanceConfig, Kernel, Module,
-    Val,
-};
+use shoken::{CapTable, ChannelEndpoint, DomainHandle, InstanceConfig, Kernel, Module, Val};
 
 /// Test262 flags that require host/runtime modes outside this single-realm runner.
 const UNSUPPORTED_FLAGS: &[&str] = &["CanBlockIsFalse", "CanBlockIsTrue", "non-deterministic"];
@@ -160,99 +159,7 @@ const MIN_PASS_RATE_PCT: usize = 90;
 const WORKER_BATCH_LIMIT: usize = 50;
 
 fn js_wasm_module() -> Arc<Module> {
-    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(JS_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/js");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/js");
-        assert!(
-            output.status.success(),
-            "building wasm/js failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_js.wasm");
-        let bytes = fs::read(&wasm_path).expect("read shomado_js.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_js.wasm")
-    }))
-}
-
-fn regexp_wasm_module() -> Arc<Module> {
-    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(REGEXP_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/regexp");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/regexp");
-        assert!(
-            output.status.success(),
-            "building wasm/regexp failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
-        let bytes = fs::read(&wasm_path).expect("read shomado_regexp.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_regexp.wasm")
-    }))
-}
-
-fn unicode_wasm_module() -> Arc<Module> {
-    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
-    Arc::clone(UNICODE_MOD.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let wasm_dir = root.join("wasm/unicode");
-        let manifest = wasm_dir.join("Cargo.toml");
-        let output = Command::new("cargo")
-            .current_dir(&wasm_dir)
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--locked",
-            ])
-            .output()
-            .expect("build wasm/unicode");
-        assert!(
-            output.status.success(),
-            "building wasm/unicode failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
-        let bytes = fs::read(&wasm_path).expect("read shomado_unicode.wasm");
-        Engine::new()
-            .compile(&bytes)
-            .expect("compile shomado_unicode.wasm")
-    }))
+    common::js_module()
 }
 
 fn ensure_test262_dir() -> PathBuf {
@@ -517,9 +424,7 @@ impl WorkerDomain {
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
 
-        let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
-            .with_linked_module("unicode", unicode_wasm_module())
-            .with_linked_module("regexp", regexp_wasm_module());
+        let mut spec = common::js_domain_spec(Arc::clone(js_mod));
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         spec.max_dynamic_modules = 1024;
@@ -555,7 +460,7 @@ impl WorkerDomain {
             .out_rx
             .recv_blocking()
             .map_err(|e| format!("ipc recv: {e:?}"))?;
-        Ok(String::from_utf8_lossy(&reply).into_owned())
+        Ok(common::decode_session_reply_text(&reply))
     }
 
     fn shutdown(self) -> Result<(), String> {
@@ -650,16 +555,18 @@ fn execute_test_messages(
 ) -> Result<(), String> {
     if do_reset {
         let cmd = if t.needs_262 {
-            b"\0RESET_TEST262\n".as_slice()
+            shoken::abi::session::frame_header(shoken::abi::session::REQ_RESET_TEST262)
         } else {
-            b"\0RESET\n".as_slice()
+            shoken::abi::session::frame_header(shoken::abi::session::REQ_RESET)
         };
-        let r = dom.round_trip(cmd)?;
+        let r = dom.round_trip(&cmd)?;
         if r != "ok" {
             return Err(format!("reset failed: {r}"));
         }
     } else if t.needs_262 {
-        let r = dom.round_trip(b"\0TEST262_HOST\n")?;
+        let r = dom.round_trip(&shoken::abi::session::frame_header(
+            shoken::abi::session::REQ_TEST262_HOST,
+        ))?;
         if r != "ok" {
             return Err(format!("$262 install failed: {r}"));
         }
@@ -700,15 +607,15 @@ fn execute_test_messages(
     }
 
     for (spec, src) in &t.module_fixtures {
-        let msg = format!("\0MOD\n{spec}\n{src}");
-        let reply = dom.round_trip(msg.as_bytes())?;
+        let msg = common::encode_register_module(spec, src);
+        let reply = dom.round_trip(&msg)?;
         if reply != "ok" {
             return Err(format!("module fixture register failed ({spec}): {reply}"));
         }
     }
     if !is_module && !t.module_fixtures.is_empty() {
-        let base_msg = format!("\0BASE\n/{}\n", t.rel);
-        let reply = dom.round_trip(base_msg.as_bytes())?;
+        let base_msg = common::encode_set_base(&format!("/{}", t.rel));
+        let reply = dom.round_trip(&base_msg)?;
         if reply != "ok" {
             return Err(format!("script base register failed: {reply}"));
         }
@@ -716,13 +623,13 @@ fn execute_test_messages(
 
     let test_reply = if is_module {
         let entry_spec = format!("/{}", t.rel);
-        let reg = format!("\0MOD\n{entry_spec}\n{}", t.src);
-        let r = dom.round_trip(reg.as_bytes())?;
+        let reg = common::encode_register_module(&entry_spec, &t.src);
+        let r = dom.round_trip(&reg)?;
         if r != "ok" {
             return Err(format!("module entry register failed: {r}"));
         }
-        let run = format!("\0RUN_MOD\n{entry_spec}");
-        dom.round_trip(run.as_bytes())?
+        let run = common::encode_run_module(&entry_spec);
+        dom.round_trip(&run)?
     } else {
         let test_code = if t.fm.flags.iter().any(|f| f == "onlyStrict") {
             format!("\"use strict\";\n{}", t.src)

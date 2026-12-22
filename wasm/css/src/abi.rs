@@ -15,15 +15,15 @@ use crate::sheet::{MAX_SHEET_BYTES, Origin, Sheet};
 /// Maximum concurrent active stylesheets inside one guest instance.
 const MAX_SHEETS: usize = 128;
 
+use sho_guest::staging::Staging;
+
 #[derive(Default)]
 struct Guest {
     sheets: BTreeMap<NodeId, Sheet>,
     links: BTreeMap<NodeId, Vec<(NodeId, Origin)>>,
     dirty: BTreeSet<NodeId>,
     next_id: NodeId,
-    input: Vec<u8>,
-    output: Vec<u8>,
-    last_error: String,
+    staging: Staging<1>,
 }
 
 thread_local! {
@@ -32,17 +32,15 @@ thread_local! {
 
 impl Guest {
     fn set_error(&mut self, err: DomError, detail: &'static str) -> i64 {
-        self.last_error.clear();
-        self.last_error.push_str(detail);
-        err as i64
+        self.staging.set_error(err, detail)
     }
 
     fn clear_error(&mut self) {
-        self.last_error.clear();
+        self.staging.clear_error();
     }
 
     fn staged_str(&self) -> PeerResult<&str> {
-        std::str::from_utf8(&self.input).map_err(|_| DomError::Invalid)
+        self.staging.staged_str(0)
     }
 
     fn sheet_mut(&mut self, id: NodeId) -> PeerResult<&mut Sheet> {
@@ -81,108 +79,20 @@ fn run(detail: &'static str, f: impl FnOnce(&mut Guest) -> PeerResult<i64>) -> i
     })
 }
 
-/// Resets the staged input buffer and reserves `cap_bytes` (up to 1 MiB).
-#[unsafe(no_mangle)]
-pub extern "C" fn css_stage_reset(cap_bytes: i32) -> i64 {
-    run("invalid or oversized css stage capacity", |g| {
-        let cap = usize::try_from(cap_bytes).map_err(|_| DomError::Invalid)?;
-        if cap > MAX_SHEET_BYTES {
-            return Err(DomError::Limit);
-        }
-        g.input.clear();
-        if g.input.capacity() < cap {
-            g.input.reserve(cap - g.input.len());
-        }
-        Ok(0)
-    })
-}
-
-/// Appends `len` bytes (`1..=8`) from little-endian `word` to the staged input buffer.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_push_u64(word: i64, len: i32) -> i64 {
-    run("invalid css_push_u64 length or buffer limit", |g| {
-        if !(1..=8).contains(&len) {
-            return Err(DomError::Invalid);
-        }
-        let count = len as usize;
-        if g.input.len().saturating_add(count) > MAX_SHEET_BYTES {
-            return Err(DomError::Limit);
-        }
-        let bytes = word.to_le_bytes();
-        g.input.extend_from_slice(&bytes[..count]);
-        Ok(0)
-    })
-}
-
-/// Reads up to 8 bytes starting at byte `offset` from the output buffer as a
-/// zero-padded little-endian `i64`. Returns `0` when `offset` is out of range.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_pull_u64(offset: i32) -> i64 {
-    GUEST.with_borrow(|g| {
-        let Ok(off) = usize::try_from(offset) else {
-            return 0;
-        };
-        if off >= g.output.len() {
-            return 0;
-        }
-        let mut word = [0u8; 8];
-        let avail = (g.output.len() - off).min(8);
-        word[..avail].copy_from_slice(&g.output[off..off + avail]);
-        i64::from_le_bytes(word)
-    })
-}
-
-/// Single-byte input staging convenience export (`b == -1` clears the buffer).
-#[unsafe(no_mangle)]
-pub extern "C" fn css_stage(b: i32) -> i64 {
-    run("invalid css_stage byte or buffer limit", |g| {
-        if b == -1 {
-            g.input.clear();
-            return Ok(0);
-        }
-        if g.input.len() >= MAX_SHEET_BYTES {
-            return Err(DomError::Limit);
-        }
-        let byte = u8::try_from(b).map_err(|_| DomError::Invalid)?;
-        g.input.push(byte);
-        Ok(0)
-    })
-}
-
-/// Single-byte output read convenience export (`-5` if out of bounds).
-#[unsafe(no_mangle)]
-pub extern "C" fn css_byte(index: i32) -> i64 {
-    run("css_byte index out of range", |g| {
-        let idx = usize::try_from(index).map_err(|_| DomError::Invalid)?;
-        g.output
-            .get(idx)
-            .map(|&b| i64::from(b))
-            .ok_or(DomError::Invalid)
-    })
-}
-
-/// Returns the byte length of the current output buffer.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_read_len() -> i64 {
-    GUEST.with_borrow(|g| g.output.len() as i64)
-}
-
-/// Returns the byte length of the last diagnostic error message.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_last_error_len() -> i64 {
-    GUEST.with_borrow(|g| g.last_error.len() as i64)
-}
-
-/// Returns byte `index` of the last diagnostic error message, or `-1`.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_last_error_byte(index: i32) -> i64 {
-    GUEST.with_borrow(|g| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| g.last_error.as_bytes().get(i))
-            .map_or(-1, |&x| i64::from(x))
-    })
-}
+sho_guest::define_staging_exports!(
+    single_slot,
+    guest = GUEST,
+    field = staging,
+    max_bytes = MAX_SHEET_BYTES,
+    stage_reset = css_stage_reset,
+    push_u64 = css_push_u64,
+    pull_u64 = css_pull_u64,
+    stage = css_stage,
+    byte = css_byte,
+    read_len = css_read_len,
+    last_error_len = css_last_error_len,
+    last_error_byte = css_last_error_byte,
+);
 
 /// Parses staged CSS text into a new stylesheet handle.
 #[unsafe(no_mangle)]
@@ -268,7 +178,7 @@ pub extern "C" fn css_rule(handle: NodeId, index: i32) -> i64 {
             .as_bytes()
             .to_vec();
         let len = bytes.len() as i64;
-        g.output = bytes;
+        g.staging.output = bytes;
         Ok(len)
     })
 }
@@ -318,7 +228,7 @@ pub extern "C" fn css_get(handle: NodeId, node: NodeId) -> i64 {
         let dom = WasmDom;
         let bytes = g.sheet_mut(handle)?.get(&dom, node, &key)?.into_bytes();
         let len = bytes.len() as i64;
-        g.output = bytes;
+        g.staging.output = bytes;
         Ok(len)
     })
 }

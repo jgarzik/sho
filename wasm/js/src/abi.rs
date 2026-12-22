@@ -1093,9 +1093,9 @@ pub extern "C" fn js_rt_promise_then_fast(
         // which may invoke user `Symbol.species` / subclass constructors and GC.
         let saved_sp = rt.shadow.sp();
         let p_val = JsValue::from_object(p_ref);
-        if rt.shadow.push(p_val).is_none()
-            || rt.shadow.push(on_ful).is_none()
-            || rt.shadow.push(on_rej).is_none()
+        if rt.try_root_push(p_val).is_none()
+            || rt.try_root_push(on_ful).is_none()
+            || rt.try_root_push(on_rej).is_none()
         {
             rt.shadow.pop_to(saved_sp);
             rt.throw_range_error("Maximum call stack size exceeded");
@@ -1103,7 +1103,7 @@ pub extern "C" fn js_rt_promise_then_fast(
         }
         let res = crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::PromiseProtoThen,
+            crate::gc::NativeFn::Promise(crate::gc::PromiseFn::ProtoThen),
             p_val,
             &[on_ful, on_rej],
             false,
@@ -1144,7 +1144,7 @@ pub extern "C" fn js_rt_array_push_intrinsic(
         }
         match crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::ArrayProtoPush,
+            crate::gc::NativeFn::Array(crate::gc::ArrayFn::ProtoPush),
             arr,
             &[val],
             false,
@@ -1167,7 +1167,7 @@ pub extern "C" fn js_rt_str_char_code_at(rt_ptr: u32, s_slot: u32, idx_slot: u32
         let idx = rt.shadow.get(idx_slot as usize);
         match crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::StringProtoCharCodeAt,
+            crate::gc::NativeFn::String(crate::gc::StringFn::ProtoCharCodeAt),
             s,
             &[idx],
             false,
@@ -1216,7 +1216,7 @@ pub extern "C" fn js_rt_str_slice(
         }
         match crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::StringProtoSlice,
+            crate::gc::NativeFn::String(crate::gc::StringFn::ProtoSlice),
             s,
             &[start, end],
             false,
@@ -1250,7 +1250,7 @@ pub extern "C" fn js_rt_str_index_of(rt_ptr: u32, s_slot: u32, needle_slot: u32,
         }
         match crate::builtins::call_native(
             rt,
-            crate::gc::NativeFn::StringProtoIndexOf,
+            crate::gc::NativeFn::String(crate::gc::StringFn::ProtoIndexOf),
             s,
             &[needle],
             false,
@@ -1273,9 +1273,8 @@ fn append_iterable_into_rooted_array(
 ) -> JsResult<()> {
     let saved_sp = rt.shadow.sp();
     let (iter, next_fn) = rt.get_iterator(iter_val)?;
-    if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+    if rt.root_push_all(&[iter, next_fn]).is_err() {
         rt.shadow.pop_to(saved_sp);
-        rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
     let mut count = 0usize;
@@ -2016,7 +2015,7 @@ pub extern "C" fn js_rt_get_super_prop(
             return 1;
         };
         let saved_sp = rt.shadow.sp();
-        if rt.shadow.push(sup_proto).is_none() {
+        if rt.try_root_push(sup_proto).is_none() {
             rt.throw_range_error("Maximum call stack size exceeded");
             return 1;
         }
@@ -2571,10 +2570,7 @@ pub extern "C" fn js_rt_gen_delegate_step(
                     rt.throw_type_error("Iterator result is not an object");
                     return Err(JsThrow);
                 }
-                if rt.shadow.push(res).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
+                rt.root_push(res)?;
                 let done_v = rt.get_property_sym(res, SYM_DONE)?;
                 if rt.to_boolean(done_v) {
                     let val = rt.get_property_sym(res, SYM_VALUE)?;
@@ -2594,10 +2590,7 @@ pub extern "C" fn js_rt_gen_delegate_step(
                         rt.throw_type_error("Iterator result is not an object");
                         return Err(JsThrow);
                     }
-                    if rt.shadow.push(res).is_none() {
-                        rt.throw_range_error("Maximum call stack size exceeded");
-                        return Err(JsThrow);
-                    }
+                    rt.root_push(res)?;
                     let done_v = rt.get_property_sym(res, SYM_DONE)?;
                     if rt.to_boolean(done_v) {
                         let val = rt.get_property_sym(res, SYM_VALUE)?;
@@ -2622,10 +2615,7 @@ pub extern "C" fn js_rt_gen_delegate_step(
                 rt.throw_type_error("Iterator result is not an object");
                 return Err(JsThrow);
             }
-            if rt.shadow.push(res).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root_push(res)?;
             let done_v = rt.get_property_sym(res, SYM_DONE)?;
             if rt.to_boolean(done_v) {
                 let val = rt.get_property_sym(res, SYM_VALUE)?;
@@ -3387,14 +3377,60 @@ pub fn runtime_direct_eval_hook(
     crate::compiler::eval_direct_source(rt, src, cur_env, caller_strict, this_val)
 }
 
-/// Guest WASM entrypoint invoked by `shoken` domains (`shojs` and integration tests).
-///
-/// Loops reading UTF-8 JavaScript source messages from `in_handle`, compiling
-/// each script directly to WebAssembly, loading it dynamically through
-/// `sho.ring_enter`, executing natively on `shoken`'s x86-64-v3 backend, and
-/// replying with the formatted result or `"Error: ..."` on `out_handle`.
+fn send_reply_value(out_handle: i32, body: &str) {
+    let mut frame = Vec::with_capacity(2 + body.len());
+    frame.extend_from_slice(&sho_abi::session::frame_header(
+        sho_abi::session::REPLY_VALUE,
+    ));
+    frame.extend_from_slice(body.as_bytes());
+    let _ = host_ipc_send(out_handle, &frame);
+}
+
+fn send_reply_error(out_handle: i32, body: &str) {
+    let mut frame = Vec::with_capacity(2 + body.len());
+    frame.extend_from_slice(&sho_abi::session::frame_header(
+        sho_abi::session::REPLY_ERROR,
+    ));
+    frame.extend_from_slice(body.as_bytes());
+    let _ = host_ipc_send(out_handle, &frame);
+}
+
+fn send_reply_exit(out_handle: i32, code: i32, body: &str) {
+    let mut frame = Vec::with_capacity(6 + body.len());
+    frame.extend_from_slice(&sho_abi::session::exit_reply_header(code));
+    frame.extend_from_slice(body.as_bytes());
+    let _ = host_ipc_send(out_handle, &frame);
+}
+
+fn send_exception_or_exit(rt: &mut Runtime, out_handle: i32, drain_loop_on_error: bool) {
+    if rt.is_exiting() {
+        let code = rt.host_exit_code().unwrap_or(0);
+        rt.pending_exception = JsValue::UNDEFINED;
+        send_reply_exit(out_handle, code, "undefined");
+        return;
+    }
+    let exc = rt.pending_exception;
+    rt.pending_exception = JsValue::UNDEFINED;
+    let saved_sp = rt.shadow.sp();
+    let pushed = rt.try_root_push(exc).is_some();
+    if drain_loop_on_error {
+        let _ = rt.run_event_loop();
+        rt.pending_exception = JsValue::UNDEFINED;
+    }
+    let msg = format!("Error: {}", rt.format_display(exc));
+    if pushed {
+        rt.shadow.pop_to(saved_sp);
+    }
+    send_reply_error(out_handle, &msg);
+}
+
+/// Framed IPC evaluation loop speaking [`sho_abi::session`]: receives UTF-8
+/// scripts or framed control requests on `in_handle`, and sends structured
+/// `Value` / `Error` / `Exit` replies on `out_handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
+    use sho_abi::session::{SessionReq, decode_req};
+
     let mut rt = Box::new(Runtime::new());
     rt.eval_compiler = Some(runtime_eval_hook);
     rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
@@ -3406,217 +3442,110 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
             // Peer closed input channel cleanly -> shutdown domain.
             return 0;
         }
-        let script = match std::str::from_utf8(&buf[..n as usize]) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = host_ipc_send(out_handle, b"Error: invalid UTF-8 script");
+        let req = match decode_req(&buf[..n as usize]) {
+            Ok(req) => req,
+            Err(msg) => {
+                send_reply_error(out_handle, &format!("Error: {msg}"));
                 continue;
             }
         };
 
-        // Control envelopes:
-        // - `\0RESET\n` / `\0RESET_TEST262\n`: drop & recreate a clean `Runtime`
-        //   inside this worker domain (unloading prior dynamic modules).
-        // - `\0TEST262_HOST\n`: install the opt-in `$262` host object.
-        // - `\0MOD\n<specifier>\n<source>`: register an ES module source.
-        // - `\0RUN_MOD\n<specifier>`: link and evaluate an ES module entrypoint.
-        if script == "\0LAZY_FORCE\n" {
-            rt.lazy_parse_config = crate::parser::LazyParseConfig::FORCE_ALL;
-            let _ = host_ipc_send(out_handle, b"ok");
-            continue;
-        }
-        if script == "\0LAZY_DISABLE\n" {
-            rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
-            let _ = host_ipc_send(out_handle, b"ok");
-            continue;
-        }
-        if script == "\0RESET\n" || script == "\0RESET_TEST262\n" {
-            let install_262 = script == "\0RESET_TEST262\n";
-            drop(rt);
-            rt = Box::new(Runtime::new());
-            rt.eval_compiler = Some(runtime_eval_hook);
-            rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
-            if install_262 {
-                crate::builtins::install_test262_host(&mut rt);
+        match req {
+            SessionReq::LazyForce => {
+                rt.lazy_parse_config = crate::parser::LazyParseConfig::FORCE_ALL;
+                send_reply_value(out_handle, "ok");
             }
-            let _ = host_ipc_send(out_handle, b"ok");
-            continue;
-        }
-        if script == "\0TEST262_HOST\n" {
-            crate::builtins::install_test262_host(&mut rt);
-            let _ = host_ipc_send(out_handle, b"ok");
-            continue;
-        }
-        if let Some(rest) = script.strip_prefix("\0NODE_HOST\n") {
-            let boot = crate::node::NodeBootConfig::parse(rest);
-            let reply = match crate::node::install_node_host(&mut rt, boot) {
-                Ok(()) => "ok".to_owned(),
+            SessionReq::LazyDisable => {
+                rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+                send_reply_value(out_handle, "ok");
+            }
+            SessionReq::Reset { test262 } => {
+                drop(rt);
+                rt = Box::new(Runtime::new());
+                rt.eval_compiler = Some(runtime_eval_hook);
+                rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
+                if test262 {
+                    crate::builtins::install_test262_host(&mut rt);
+                }
+                send_reply_value(out_handle, "ok");
+            }
+            SessionReq::Test262Host => {
+                crate::builtins::install_test262_host(&mut rt);
+                send_reply_value(out_handle, "ok");
+            }
+            SessionReq::NodeHost(payload) => match crate::node::boot_node_host(&mut rt, payload) {
+                Ok(()) => send_reply_value(out_handle, "ok"),
                 Err(JsThrow) => {
                     if rt.is_exiting() {
-                        let code = rt.node.as_ref().and_then(|n| n.exit_code).unwrap_or(0);
-                        format!("\0EXIT{code}")
+                        send_reply_exit(out_handle, rt.host_exit_code().unwrap_or(0), "");
                     } else {
-                        let exc = rt.pending_exception;
-                        rt.pending_exception = JsValue::UNDEFINED;
-                        format!("Error: {}", rt.format_display(exc))
+                        send_exception_or_exit(&mut rt, out_handle, false);
                     }
                 }
-            };
-            let _ = host_ipc_send(out_handle, reply.as_bytes());
-            continue;
-        }
-        if let Some(rest) = script.strip_prefix("\0BASE\n") {
-            let spec = rest.trim();
-            rt.script_base_spec = if spec.is_empty() {
-                None
-            } else {
-                Some(spec.to_owned())
-            };
-            let _ = host_ipc_send(out_handle, b"ok");
-            continue;
-        }
-        if let Some(rest) = script.strip_prefix("\0MOD\n") {
-            let reply = if let Some((spec, src)) = rest.split_once('\n') {
-                let clean = if rt.node.is_some() {
-                    crate::node::strip_shebang(src)
+            },
+            SessionReq::SetBase(raw) => {
+                let spec = raw.trim();
+                rt.script_base_spec = if spec.is_empty() {
+                    None
                 } else {
-                    src
+                    Some(spec.to_owned())
                 };
+                send_reply_value(out_handle, "ok");
+            }
+            SessionReq::RegisterModule { spec, source } => {
+                let clean = rt.preprocess_source(source);
                 rt.module_sources.insert(spec.to_owned(), clean.to_owned());
-                "ok".to_owned()
-            } else {
-                "Error: malformed module registration envelope".to_owned()
-            };
-            let _ = host_ipc_send(out_handle, reply.as_bytes());
-            continue;
-        }
-        if let Some(entry_spec) = script.strip_prefix("\0RUN_MOD\n") {
-            let reply = match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim()) {
-                Ok(_ns) => match rt.run_event_loop() {
-                    Ok(()) => {
-                        if let Some(code) = rt.node.as_ref().and_then(|n| n.exit_code) {
-                            format!("\0EXIT{code}\nundefined")
-                        } else {
-                            "undefined".to_owned()
+                send_reply_value(out_handle, "ok");
+            }
+            SessionReq::RunModule(entry_spec) => {
+                match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim()) {
+                    Ok(_ns) => match rt.run_event_loop() {
+                        Ok(()) => {
+                            if let Some(code) = rt.host_exit_code() {
+                                send_reply_exit(out_handle, code, "undefined");
+                            } else {
+                                send_reply_value(out_handle, "undefined");
+                            }
                         }
+                        Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
+                    },
+                    Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, true),
+                }
+            }
+            SessionReq::EvalScript(script) => {
+                let exec_src = rt.preprocess_source(script);
+                let eval_res = if let Some(run_entry) = rt.host_hooks.on_run_script_entry {
+                    match run_entry(&mut rt, exec_src) {
+                        Ok(Some(v)) => Ok(v),
+                        Ok(None) => eval_script_source(&mut rt, exec_src, false),
+                        Err(JsThrow) => Err(JsThrow),
                     }
-                    Err(JsThrow) => {
-                        if let Some(code) = rt
-                            .node
-                            .as_ref()
-                            .filter(|n| n.exited)
-                            .map(|n| n.exit_code.unwrap_or(0))
-                        {
-                            rt.pending_exception = JsValue::UNDEFINED;
-                            format!("\0EXIT{code}\nundefined")
-                        } else {
-                            let exc = rt.pending_exception;
-                            rt.pending_exception = JsValue::UNDEFINED;
-                            format!("Error: {}", rt.format_display(exc))
-                        }
-                    }
-                },
-                Err(JsThrow) => {
-                    if let Some(code) = rt
-                        .node
-                        .as_ref()
-                        .filter(|n| n.exited)
-                        .map(|n| n.exit_code.unwrap_or(0))
-                    {
-                        rt.pending_exception = JsValue::UNDEFINED;
-                        format!("\0EXIT{code}\nundefined")
-                    } else {
-                        let exc = rt.pending_exception;
-                        rt.pending_exception = JsValue::UNDEFINED;
+                } else {
+                    eval_script_source(&mut rt, exec_src, false)
+                };
+                match eval_res {
+                    Ok(val) => {
                         let saved_sp = rt.shadow.sp();
-                        let pushed = rt.shadow.push(exc).is_some();
-                        let _ = rt.run_event_loop();
-                        rt.pending_exception = JsValue::UNDEFINED;
-                        let s = format!("Error: {}", rt.format_display(exc));
+                        let pushed = rt.try_root_push(val).is_some();
+                        match rt.run_event_loop() {
+                            Ok(()) => {
+                                let formatted = rt.format_display(val);
+                                if let Some(code) = rt.host_exit_code() {
+                                    send_reply_exit(out_handle, code, &formatted);
+                                } else {
+                                    send_reply_value(out_handle, &formatted);
+                                }
+                            }
+                            Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
+                        }
                         if pushed {
                             rt.shadow.pop_to(saved_sp);
                         }
-                        s
                     }
+                    Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, true),
                 }
-            };
-            let _ = host_ipc_send(out_handle, reply.as_bytes());
-            continue;
+            }
         }
-
-        let exec_src = if rt.node.is_some() {
-            crate::node::strip_shebang(script)
-        } else {
-            script
-        };
-        let eval_res = if rt.node.is_some() {
-            match crate::node::try_run_cjs_entry(&mut rt, exec_src) {
-                Ok(Some(v)) => Ok(v),
-                Ok(None) => eval_script_source(&mut rt, exec_src, false),
-                Err(JsThrow) => Err(JsThrow),
-            }
-        } else {
-            eval_script_source(&mut rt, exec_src, false)
-        };
-        let reply = match eval_res {
-            Ok(val) => {
-                let saved_sp = rt.shadow.sp();
-                let pushed = rt.shadow.push(val).is_some();
-                let s = match rt.run_event_loop() {
-                    Ok(()) => {
-                        let formatted = rt.format_display(val);
-                        if let Some(code) = rt.node.as_ref().and_then(|n| n.exit_code) {
-                            format!("\0EXIT{code}\n{formatted}")
-                        } else {
-                            formatted
-                        }
-                    }
-                    Err(JsThrow) => {
-                        if let Some(code) = rt
-                            .node
-                            .as_ref()
-                            .filter(|n| n.exited)
-                            .map(|n| n.exit_code.unwrap_or(0))
-                        {
-                            rt.pending_exception = JsValue::UNDEFINED;
-                            format!("\0EXIT{code}\nundefined")
-                        } else {
-                            let exc = rt.pending_exception;
-                            rt.pending_exception = JsValue::UNDEFINED;
-                            format!("Error: {}", rt.format_display(exc))
-                        }
-                    }
-                };
-                if pushed {
-                    rt.shadow.pop_to(saved_sp);
-                }
-                s
-            }
-            Err(JsThrow) => {
-                if let Some(code) = rt
-                    .node
-                    .as_ref()
-                    .filter(|n| n.exited)
-                    .map(|n| n.exit_code.unwrap_or(0))
-                {
-                    rt.pending_exception = JsValue::UNDEFINED;
-                    format!("\0EXIT{code}\nundefined")
-                } else {
-                    let exc = rt.pending_exception;
-                    rt.pending_exception = JsValue::UNDEFINED;
-                    let saved_sp = rt.shadow.sp();
-                    let pushed = rt.shadow.push(exc).is_some();
-                    let _ = rt.run_event_loop();
-                    rt.pending_exception = JsValue::UNDEFINED;
-                    let s = format!("Error: {}", rt.format_display(exc));
-                    if pushed {
-                        rt.shadow.pop_to(saved_sp);
-                    }
-                    s
-                }
-            }
-        };
-        let _ = host_ipc_send(out_handle, reply.as_bytes());
     }
 }
 

@@ -30,7 +30,22 @@ Rules that are easy to miss:
   never act as a no-op.
 - Always delete dead code. Never hide obsolete code behind conditional
   compilation.
+- Enforce repository architecture guardrails (checked in CI):
+  - Shared wire contracts live in `wasm/abi` (`sho-abi`) and `wasm/http`
+    (`sho-http`); never duplicate ring, broker, SHCP, DOM, or HTTP/1.1
+    constants/parsers across crates.
+  - Zero `use super::*` in non-test code; use explicit minimal imports.
+  - Zero raw `.shadow.push(` calls outside `wasm/js/src/gc/` and
+    `wasm/js/src/runtime/mod.rs`; use `Runtime::root_push` / `ShadowScope`.
+  - Every `unsafe` block and `unsafe impl` must carry an accurate
+    `// SAFETY:` comment (`-D clippy::undocumented_unsafe_blocks`).
+  - Keep non-generated, non-test source files focused and ideally under
+    2,000 lines; document new abstractions in `DESIGN.md` or `doc/` before
+    adding features over ~1,000 lines.
 - Every semantic change carries a unit or integration test run by
-  `cargo test --workspace`.
+  `cargo test --workspace`. Name tests after the behavior or subsystem
+  invariant under test (never after review rounds, phases, tracks, or dates),
+  keep regression tests next to their owning subsystem, and share guest WASM
+  builders via `tests/common/mod.rs`.
 - Commit sequentially to `updates`; never amend commits; never create
   changelog files.

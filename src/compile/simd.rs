@@ -1,4 +1,9 @@
-use super::*;
+use super::{FuncCompiler, emit_call_helper};
+use crate::binary::SimdInstr;
+use crate::runtime::RuntimeHelpers;
+use crate::simd::{SimdBinOp, SimdShiftOp, SimdUnOp};
+use crate::x64::{Asm, Cc, Reg, RoundMode, Xmm};
+use std::mem::offset_of;
 
 impl<'a> FuncCompiler<'a> {
     // -----------------------------------------------------------------------

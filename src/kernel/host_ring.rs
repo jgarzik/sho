@@ -1,4 +1,16 @@
-use super::*;
+use super::abi::{HOST_CANCEL_TAG, HOST_TIMER_TAG_BASE, HOST_WAKE_TAG};
+use super::{DomainHandle, DomainOutcome};
+use crate::ipc::{
+    ChannelEndpoint, ChannelError, ChannelTransport, DomainId, Rights, WakeFn,
+    alloc_host_waiter_id, lock_unpoisoned,
+};
+use crate::uring::{IoUring, KernelTimespec, send_msg_ring_wakeup};
+use std::collections::VecDeque;
+use std::fmt;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::sync::Arc;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Host `CompletionRing` API (`io_uring`-backed)

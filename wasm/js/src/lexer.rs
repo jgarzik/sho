@@ -1,6 +1,7 @@
 //! ES6+ lexical analyzer with Automatic Semicolon Insertion (ASI) line-break
 //! tracking and template-literal interpolation support.
 
+use crate::error::{CompileError, CompileResult};
 use crate::js_string::JsString;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +135,7 @@ pub struct Token {
     pub end: u32,
 }
 
-pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+pub fn tokenize(src: &str) -> CompileResult<Vec<Token>> {
     let mut lexer = Lexer::new(src);
     lexer.lex_all()
 }
@@ -202,7 +203,7 @@ impl<'a> Lexer<'a> {
         Some(ch)
     }
 
-    fn lex_all(&mut self) -> Result<Vec<Token>, String> {
+    fn lex_all(&mut self) -> CompileResult<Vec<Token>> {
         let mut tokens = Vec::with_capacity(self.src.len() / 4 + 8);
         // Allow UTF-8 BOM at byte 0.
         if self.src.starts_with('\u{FEFF}') {
@@ -284,7 +285,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_regexp(&mut self) -> Result<TokenKind, String> {
+    fn lex_regexp(&mut self) -> CompileResult<TokenKind> {
         self.pos += 1; // opening '/'
         let mut pattern = String::new();
         let mut in_class = false;
@@ -292,18 +293,20 @@ impl<'a> Lexer<'a> {
         while let Some(ch) = self.bump_char() {
             match ch {
                 '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
-                    return Err("SyntaxError: unterminated regular expression literal".to_owned());
+                    return Err(CompileError::syntax(
+                        "unterminated regular expression literal",
+                    ));
                 }
                 '\\' => {
                     let Some(esc) = self.bump_char() else {
-                        return Err(
-                            "SyntaxError: unterminated regular expression literal".to_owned()
-                        );
+                        return Err(CompileError::syntax(
+                            "unterminated regular expression literal",
+                        ));
                     };
                     if matches!(esc, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                        return Err(
-                            "SyntaxError: unterminated regular expression literal".to_owned()
-                        );
+                        return Err(CompileError::syntax(
+                            "unterminated regular expression literal",
+                        ));
                     }
                     pattern.push('\\');
                     pattern.push(esc);
@@ -324,14 +327,16 @@ impl<'a> Lexer<'a> {
             }
         }
         if !closed {
-            return Err("SyntaxError: unterminated regular expression literal".to_owned());
+            return Err(CompileError::syntax(
+                "unterminated regular expression literal",
+            ));
         }
         let mut flags = String::new();
         while let Some(ch) = self.peek_char() {
             if ch == '\\' {
-                return Err(
-                    "SyntaxError: invalid Unicode escape in regular expression flags".to_owned(),
-                );
+                return Err(CompileError::syntax(
+                    "invalid Unicode escape in regular expression flags".to_owned(),
+                ));
             }
             if is_ident_continue_char(ch) {
                 self.pos += ch.len_utf8();
@@ -476,7 +481,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn skip_ws_and_comments(&mut self) -> Result<bool, String> {
+    fn skip_ws_and_comments(&mut self) -> CompileResult<bool> {
         let mut saw_newline = false;
         loop {
             let Some(ch) = self.peek_char() else {
@@ -517,7 +522,7 @@ impl<'a> Lexer<'a> {
                             self.pos += c.len_utf8();
                         }
                         if !closed {
-                            return Err("SyntaxError: unterminated block comment".to_owned());
+                            return Err(CompileError::syntax("unterminated block comment"));
                         }
                     } else {
                         return Ok(saw_newline);
@@ -528,7 +533,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_string(&mut self, quote: u8) -> Result<TokenKind, String> {
+    fn lex_string(&mut self, quote: u8) -> CompileResult<TokenKind> {
         self.pos += 1; // opening quote
         let mut out: Vec<u16> = Vec::new();
         while let Some(ch) = self.bump_char() {
@@ -536,7 +541,7 @@ impl<'a> Lexer<'a> {
                 return Ok(TokenKind::Str(JsString::from_utf16(out)));
             }
             if ch == '\n' || ch == '\r' {
-                return Err("SyntaxError: unterminated string literal".to_owned());
+                return Err(CompileError::syntax("unterminated string literal"));
             }
             if ch == '\\' {
                 self.lex_escape_into_u16(&mut out, false)?;
@@ -544,10 +549,10 @@ impl<'a> Lexer<'a> {
                 push_char_u16(&mut out, ch);
             }
         }
-        Err("SyntaxError: unterminated string literal".to_owned())
+        Err(CompileError::syntax("unterminated string literal"))
     }
 
-    fn lex_template_chunk(&mut self, is_start: bool) -> Result<TokenKind, String> {
+    fn lex_template_chunk(&mut self, is_start: bool) -> CompileResult<TokenKind> {
         self.pos += 1; // skip opening `` ` `` or closing `}`
         let mut cooked: Option<Vec<u16>> = Some(Vec::new());
         let mut raw: Vec<u16> = Vec::new();
@@ -603,7 +608,7 @@ impl<'a> Lexer<'a> {
                                 push_char_u16(&mut raw, next_ch);
                             }
                         } else {
-                            return Err("SyntaxError: unterminated template literal".to_owned());
+                            return Err(CompileError::syntax("unterminated template literal"));
                         }
                     }
                 } else if let Some(next_ch) = self.bump_char() {
@@ -616,7 +621,7 @@ impl<'a> Lexer<'a> {
                         push_char_u16(&mut raw, next_ch);
                     }
                 } else {
-                    return Err("SyntaxError: unterminated template literal".to_owned());
+                    return Err(CompileError::syntax("unterminated template literal"));
                 }
             } else {
                 if let Some(ref mut cu) = cooked {
@@ -625,12 +630,12 @@ impl<'a> Lexer<'a> {
                 push_char_u16(&mut raw, ch);
             }
         }
-        Err("SyntaxError: unterminated template literal".to_owned())
+        Err(CompileError::syntax("unterminated template literal"))
     }
 
-    fn lex_escape_into_u16(&mut self, out: &mut Vec<u16>, in_template: bool) -> Result<(), String> {
+    fn lex_escape_into_u16(&mut self, out: &mut Vec<u16>, in_template: bool) -> CompileResult<()> {
         let Some(esc) = self.bump_char() else {
-            return Err("SyntaxError: unterminated escape sequence".to_owned());
+            return Err(CompileError::syntax("unterminated escape sequence"));
         };
         match esc {
             'n' => out.push(u16::from(b'\n')),
@@ -641,15 +646,16 @@ impl<'a> Lexer<'a> {
             'v' => out.push(0x0b),
             '0' => {
                 if self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return Err("SyntaxError: octal escape sequences are not allowed".to_owned());
+                    return Err(CompileError::syntax(
+                        "octal escape sequences are not allowed",
+                    ));
                 }
                 out.push(0);
             }
             '1'..='9' if in_template => {
-                return Err(
-                    "SyntaxError: octal escape sequences are not allowed in template literals"
-                        .to_owned(),
-                );
+                return Err(CompileError::syntax(
+                    "octal escape sequences are not allowed in template literals".to_owned(),
+                ));
             }
             '\'' => out.push(u16::from(b'\'')),
             '"' => out.push(u16::from(b'"')),
@@ -674,7 +680,7 @@ impl<'a> Lexer<'a> {
                         if b == b'}' {
                             self.pos += 1;
                             if count == 0 || code > 0x10_FFFF {
-                                return Err("SyntaxError: invalid unicode escape".to_owned());
+                                return Err(CompileError::syntax("invalid unicode escape"));
                             }
                             if code <= 0xFFFF {
                                 out.push(code as u16);
@@ -687,15 +693,15 @@ impl<'a> Lexer<'a> {
                         }
                         let d = (b as char)
                             .to_digit(16)
-                            .ok_or_else(|| "SyntaxError: invalid unicode escape".to_owned())?;
+                            .ok_or_else(|| CompileError::syntax("invalid unicode escape"))?;
                         code = code
                             .checked_mul(16)
                             .and_then(|c| c.checked_add(d))
-                            .ok_or_else(|| "SyntaxError: unicode escape overflow".to_owned())?;
+                            .ok_or_else(|| CompileError::syntax("unicode escape overflow"))?;
                         self.pos += 1;
                         count += 1;
                     }
-                    return Err("SyntaxError: unterminated unicode escape".to_owned());
+                    return Err(CompileError::syntax("unterminated unicode escape"));
                 }
                 let unit = self.read_hex_digits(4)?;
                 out.push(unit as u16);
@@ -705,14 +711,14 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn read_hex_digits(&mut self, n: usize) -> Result<u32, String> {
+    fn read_hex_digits(&mut self, n: usize) -> CompileResult<u32> {
         let mut v = 0u32;
         for _ in 0..n {
             let Some(b) = self.peek() else {
-                return Err("SyntaxError: incomplete hex escape".to_owned());
+                return Err(CompileError::syntax("incomplete hex escape"));
             };
             let Some(d) = (b as char).to_digit(16) else {
-                return Err("SyntaxError: invalid hex escape".to_owned());
+                return Err(CompileError::syntax("invalid hex escape"));
             };
             self.pos += 1;
             v = (v << 4) | d;
@@ -720,7 +726,7 @@ impl<'a> Lexer<'a> {
         Ok(v)
     }
 
-    fn lex_number(&mut self) -> Result<TokenKind, String> {
+    fn lex_number(&mut self) -> CompileResult<TokenKind> {
         let start = self.pos;
         if self.peek() == Some(b'0') {
             match self.peek_at(1) {
@@ -774,21 +780,23 @@ impl<'a> Lexer<'a> {
                 }
             }
             if self.pos == exp_start {
-                return Err("SyntaxError: missing exponent digits".to_owned());
+                return Err(CompileError::syntax("missing exponent digits"));
             }
         }
         let raw = &self.src[start..self.pos];
         if raw.contains('_') && (raw.starts_with('_') || raw.ends_with('_') || raw.contains("__")) {
-            return Err("SyntaxError: invalid numeric separator".to_owned());
+            return Err(CompileError::syntax("invalid numeric separator"));
         }
         if self.peek() == Some(b'n') {
             self.pos += 1;
             if has_dot || has_exp {
-                return Err("SyntaxError: invalid BigInt literal".to_owned());
+                return Err(CompileError::syntax("invalid BigInt literal"));
             }
             let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
             if cleaned.len() > 1 && cleaned.starts_with('0') {
-                return Err("SyntaxError: legacy octal BigInt literal not allowed".to_owned());
+                return Err(CompileError::syntax(
+                    "legacy octal BigInt literal not allowed",
+                ));
             }
             return Ok(TokenKind::BigInt(cleaned));
         }
@@ -796,17 +804,17 @@ impl<'a> Lexer<'a> {
             let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
             let val: f64 = cleaned
                 .parse()
-                .map_err(|_| format!("SyntaxError: invalid number literal `{raw}`"))?;
+                .map_err(|_| CompileError::syntax(format!("invalid number literal `{raw}`")))?;
             Ok(TokenKind::Number(val))
         } else {
             let val: f64 = raw
                 .parse()
-                .map_err(|_| format!("SyntaxError: invalid number literal `{raw}`"))?;
+                .map_err(|_| CompileError::syntax(format!("invalid number literal `{raw}`")))?;
             Ok(TokenKind::Number(val))
         }
     }
 
-    fn lex_radix_int(&mut self, radix: u32) -> Result<TokenKind, String> {
+    fn lex_radix_int(&mut self, radix: u32) -> CompileResult<TokenKind> {
         let prefix = match radix {
             16 => "0x",
             2 => "0b",
@@ -829,11 +837,11 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         if digits == 0 {
-            return Err("SyntaxError: expected digits after radix prefix".to_owned());
+            return Err(CompileError::syntax("expected digits after radix prefix"));
         }
         let raw_digits = &self.src[digits_start..self.pos];
         if raw_digits.starts_with('_') || raw_digits.ends_with('_') || raw_digits.contains("__") {
-            return Err("SyntaxError: invalid numeric separator".to_owned());
+            return Err(CompileError::syntax("invalid numeric separator"));
         }
         if self.peek() == Some(b'n') {
             self.pos += 1;
@@ -849,10 +857,12 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Number(acc))
     }
 
-    fn lex_ident_escape(&mut self) -> Result<char, String> {
+    fn lex_ident_escape(&mut self) -> CompileResult<char> {
         self.pos += 1; // consume '\'
         if self.peek() != Some(b'u') {
-            return Err("SyntaxError: invalid Unicode escape sequence in identifier".to_owned());
+            return Err(CompileError::syntax(
+                "invalid Unicode escape sequence in identifier",
+            ));
         }
         self.pos += 1; // consume 'u'
         let cp = if self.peek() == Some(b'{') {
@@ -868,33 +878,33 @@ impl<'a> Lexer<'a> {
                     b'0'..=b'9' => u32::from(b - b'0'),
                     b'a'..=b'f' => u32::from(b - b'a' + 10),
                     b'A'..=b'F' => u32::from(b - b'A' + 10),
-                    _ => return Err("SyntaxError: invalid hex digit in Unicode escape".to_owned()),
+                    _ => return Err(CompileError::syntax("invalid hex digit in Unicode escape")),
                 };
                 self.pos += 1;
                 digits += 1;
                 val = val
                     .checked_mul(16)
                     .and_then(|v| v.checked_add(d))
-                    .ok_or_else(|| "SyntaxError: Unicode escape out of range".to_owned())?;
+                    .ok_or_else(|| CompileError::syntax("Unicode escape out of range"))?;
                 if val > 0x10_FFFF {
-                    return Err("SyntaxError: Unicode escape out of range".to_owned());
+                    return Err(CompileError::syntax("Unicode escape out of range"));
                 }
             }
             if digits == 0 {
-                return Err("SyntaxError: empty Unicode escape".to_owned());
+                return Err(CompileError::syntax("empty Unicode escape"));
             }
             val
         } else {
             let mut val: u32 = 0;
             for _ in 0..4 {
                 let Some(b) = self.peek() else {
-                    return Err("SyntaxError: incomplete Unicode escape".to_owned());
+                    return Err(CompileError::syntax("incomplete Unicode escape"));
                 };
                 let d = match b {
                     b'0'..=b'9' => u32::from(b - b'0'),
                     b'a'..=b'f' => u32::from(b - b'a' + 10),
                     b'A'..=b'F' => u32::from(b - b'A' + 10),
-                    _ => return Err("SyntaxError: invalid hex digit in Unicode escape".to_owned()),
+                    _ => return Err(CompileError::syntax("invalid hex digit in Unicode escape")),
                 };
                 self.pos += 1;
                 val = (val << 4) | d;
@@ -902,34 +912,34 @@ impl<'a> Lexer<'a> {
             val
         };
         char::from_u32(cp)
-            .ok_or_else(|| "SyntaxError: invalid Unicode code point in identifier".to_owned())
+            .ok_or_else(|| CompileError::syntax("invalid Unicode code point in identifier"))
     }
 
-    fn lex_private_ident(&mut self) -> Result<TokenKind, String> {
+    fn lex_private_ident(&mut self) -> CompileResult<TokenKind> {
         self.pos += 1; // consume '#'
         let mut word = String::from("#");
         let first = if self.peek() == Some(b'\\') {
             self.lex_ident_escape()?
         } else {
             let Some(c) = self.peek_char() else {
-                return Err("SyntaxError: unexpected end of input after `#`".to_owned());
+                return Err(CompileError::syntax("unexpected end of input after `#`"));
             };
             self.pos += c.len_utf8();
             c
         };
         if !is_ident_start_char(first) {
-            return Err(format!(
-                "SyntaxError: invalid private identifier start `{first}`"
-            ));
+            return Err(CompileError::syntax(format!(
+                "invalid private identifier start `{first}`"
+            )));
         }
         word.push(first);
         while let Some(ch) = self.peek_char() {
             if ch == '\\' {
                 let esc = self.lex_ident_escape()?;
                 if !is_ident_continue_char(esc) {
-                    return Err(format!(
-                        "SyntaxError: invalid private identifier character `{esc}`"
-                    ));
+                    return Err(CompileError::syntax(format!(
+                        "invalid private identifier character `{esc}`"
+                    )));
                 }
                 word.push(esc);
             } else if is_ident_continue_char(ch) {
@@ -942,7 +952,7 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::PrivateIdent(word))
     }
 
-    fn lex_ident_or_keyword(&mut self) -> Result<(TokenKind, bool), String> {
+    fn lex_ident_or_keyword(&mut self) -> CompileResult<(TokenKind, bool)> {
         let mut word = String::new();
         let mut has_escape = false;
         let first = if self.peek() == Some(b'\\') {
@@ -950,13 +960,15 @@ impl<'a> Lexer<'a> {
             self.lex_ident_escape()?
         } else {
             let Some(c) = self.peek_char() else {
-                return Err("SyntaxError: unexpected end of input".to_owned());
+                return Err(CompileError::syntax("unexpected end of input"));
             };
             self.pos += c.len_utf8();
             c
         };
         if !is_ident_start_char(first) {
-            return Err(format!("SyntaxError: unexpected character `{first}`"));
+            return Err(CompileError::syntax(format!(
+                "unexpected character `{first}`"
+            )));
         }
         word.push(first);
         while let Some(ch) = self.peek_char() {
@@ -964,7 +976,9 @@ impl<'a> Lexer<'a> {
                 has_escape = true;
                 let esc = self.lex_ident_escape()?;
                 if !is_ident_continue_char(esc) {
-                    return Err(format!("SyntaxError: invalid identifier character `{esc}`"));
+                    return Err(CompileError::syntax(format!(
+                        "invalid identifier character `{esc}`"
+                    )));
                 }
                 word.push(esc);
             } else if is_ident_continue_char(ch) {
@@ -1018,7 +1032,7 @@ impl<'a> Lexer<'a> {
         Ok((kind, false))
     }
 
-    fn lex_punct(&mut self) -> Result<TokenKind, String> {
+    fn lex_punct(&mut self) -> CompileResult<TokenKind> {
         let b0 = self.bytes[self.pos];
         let b1 = self.peek_at(1).unwrap_or(0);
         let b2 = self.peek_at(2).unwrap_or(0);
@@ -1192,7 +1206,10 @@ impl<'a> Lexer<'a> {
             b'~' => TokenKind::Tilde,
             b'!' => TokenKind::Bang,
             _ => {
-                return Err(format!("SyntaxError: unexpected token `{}`", b0 as char));
+                return Err(CompileError::syntax(format!(
+                    "unexpected token `{}`",
+                    b0 as char
+                )));
             }
         };
         Ok(kind)
@@ -1218,6 +1235,8 @@ fn is_ident_start_char(ch: char) -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // SAFETY: `u_is_id_start` is a pure scalar `shomado-unicode` WASM import;
+        // every Rust `char` fits in `0..=0x10_FFFF`, well within positive `i32`.
         unsafe { u_is_id_start(ch as u32 as i32) != 0 }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1256,6 +1275,8 @@ fn is_ident_continue_char(ch: char) -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // SAFETY: `u_is_id_continue` is a pure scalar `shomado-unicode` WASM import;
+        // every Rust `char` fits in `0..=0x10_FFFF`, well within positive `i32`.
         unsafe { u_is_id_continue(ch as u32 as i32) != 0 }
     }
     #[cfg(not(target_arch = "wasm32"))]

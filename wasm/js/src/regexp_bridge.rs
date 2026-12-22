@@ -81,6 +81,7 @@ fn stage_str_utf16(which: i32, s: &str) -> Result<(), RegExpBridgeError> {
         let bytes = s.as_bytes();
         let cap = i32::try_from(bytes.len())
             .map_err(|_| RegExpBridgeError::LimitExceeded("RegExp input too large".to_owned()))?;
+        // SAFETY: `rx_buf_reset` is a pure scalar `shomado-regexp` WASM staging import.
         let rc = unsafe { rx_buf_reset(which, cap) };
         if rc < 0 {
             return Err(RegExpBridgeError::LimitExceeded(
@@ -92,6 +93,7 @@ fn stage_str_utf16(which: i32, s: &str) -> Result<(), RegExpBridgeError> {
             for (i, &b) in chunk.iter().enumerate() {
                 word |= u64::from(b) << (i * 16);
             }
+            // SAFETY: `rx_buf_write_u64` is a scalar `shomado-regexp` staging import (`chunk.len() <= 4`).
             let rc = unsafe { rx_buf_write_u64(which, word as i64, chunk.len() as i32) };
             if rc < 0 {
                 return Err(RegExpBridgeError::LimitExceeded(
@@ -104,6 +106,7 @@ fn stage_str_utf16(which: i32, s: &str) -> Result<(), RegExpBridgeError> {
 
     let cap = i32::try_from(s.len())
         .map_err(|_| RegExpBridgeError::LimitExceeded("RegExp input too large".to_owned()))?;
+    // SAFETY: `rx_buf_reset` is a pure scalar `shomado-regexp` WASM staging import.
     let rc = unsafe { rx_buf_reset(which, cap) };
     if rc < 0 {
         return Err(RegExpBridgeError::LimitExceeded(
@@ -116,6 +119,7 @@ fn stage_str_utf16(which: i32, s: &str) -> Result<(), RegExpBridgeError> {
         word |= u64::from(u) << ((count as u32) * 16);
         count += 1;
         if count == 4 {
+            // SAFETY: `rx_buf_write_u64` is a scalar `shomado-regexp` staging import (`count == 4`).
             let rc = unsafe { rx_buf_write_u64(which, word as i64, 4) };
             if rc < 0 {
                 return Err(RegExpBridgeError::LimitExceeded(
@@ -127,6 +131,7 @@ fn stage_str_utf16(which: i32, s: &str) -> Result<(), RegExpBridgeError> {
         }
     }
     if count > 0 {
+        // SAFETY: `rx_buf_write_u64` is a scalar `shomado-regexp` staging import (`count` in `1..=3`).
         let rc = unsafe { rx_buf_write_u64(which, word as i64, count) };
         if rc < 0 {
             return Err(RegExpBridgeError::LimitExceeded(
@@ -141,6 +146,7 @@ fn stage_str_utf16(which: i32, s: &str) -> Result<(), RegExpBridgeError> {
 fn stage_u16_slice(which: i32, units: &[u16]) -> Result<(), RegExpBridgeError> {
     let cap = i32::try_from(units.len())
         .map_err(|_| RegExpBridgeError::LimitExceeded("RegExp input too large".to_owned()))?;
+    // SAFETY: `rx_buf_reset` is a pure scalar `shomado-regexp` WASM staging import.
     let rc = unsafe { rx_buf_reset(which, cap) };
     if rc < 0 {
         return Err(RegExpBridgeError::LimitExceeded(
@@ -152,6 +158,7 @@ fn stage_u16_slice(which: i32, units: &[u16]) -> Result<(), RegExpBridgeError> {
         for (i, &u) in chunk.iter().enumerate() {
             word |= u64::from(u) << (i * 16);
         }
+        // SAFETY: `rx_buf_write_u64` is a scalar `shomado-regexp` staging import (`chunk.len() <= 4`).
         let rc = unsafe { rx_buf_write_u64(which, word as i64, chunk.len() as i32) };
         if rc < 0 {
             return Err(RegExpBridgeError::LimitExceeded(
@@ -172,10 +179,12 @@ fn stage_js_string(which: i32, s: &crate::js_string::JsString) -> Result<(), Reg
 
 #[cfg(target_arch = "wasm32")]
 fn read_last_error() -> String {
+    // SAFETY: `rx_error_len` is a pure scalar `shomado-regexp` WASM import.
     let len = unsafe { rx_error_len() }.max(0) as usize;
     let mut bytes = Vec::with_capacity(len);
     let mut off = 0usize;
     while off < len {
+        // SAFETY: `rx_error_u64` is a scalar `shomado-regexp` import reading within `0..len`.
         let word = unsafe { rx_error_u64(off as i32) } as u64;
         let chunk = word.to_le_bytes();
         let take = (len - off).min(8);
@@ -208,6 +217,7 @@ pub fn validate(pattern: &str, flags: &str) -> Result<(), String> {
             RegExpBridgeError::Syntax(m) => format!("SyntaxError: {m}"),
             RegExpBridgeError::InvalidHandle => "RangeError: invalid RegExp handle".to_owned(),
         })?;
+        // SAFETY: Pattern and flags were staged above; `rx_compile` is a scalar WASM import.
         let h = unsafe { rx_compile() };
         if h <= 0 {
             let err = decode_abi_error(h as i32);
@@ -219,6 +229,7 @@ pub fn validate(pattern: &str, flags: &str) -> Result<(), String> {
                 }
             }
         } else {
+            // SAFETY: `h > 0` is a freshly allocated handle returned by `rx_compile`.
             unsafe {
                 let _ = rx_free(h);
             }
@@ -255,21 +266,28 @@ impl RegExpEngine {
         {
             stage_str_utf16(0, pattern)?;
             stage_str_utf16(1, flags)?;
+            // SAFETY: Pattern and flags were staged above; `rx_compile` is a scalar WASM import.
             let handle = unsafe { rx_compile() };
             if handle <= 0 {
                 return Err(decode_abi_error(handle as i32));
             }
+            // SAFETY: `handle > 0` is a live handle returned by `rx_compile` above.
             let flags_bits = unsafe { rx_flags(handle) }.max(0) as u8;
+            // SAFETY: `handle > 0` is a live handle returned by `rx_compile` above.
             let total_groups = unsafe { rx_group_count(handle) }.max(1) as u16;
             let capture_count = total_groups - 1;
+            // SAFETY: `handle > 0` is a live handle returned by `rx_compile` above.
             let named_count = unsafe { rx_named_group_count(handle) }.max(0);
             let mut named_groups = Vec::with_capacity(named_count as usize);
             for nth in 0..named_count {
+                // SAFETY: `handle` is live and `nth` is in `0..named_count`.
                 let group_idx = unsafe { rx_named_group_index(handle, nth) } as u16;
+                // SAFETY: `handle` is live and `nth` is in `0..named_count`.
                 let name_len = unsafe { rx_named_group_name_len(handle, nth) }.max(0) as usize;
                 let mut bytes = Vec::with_capacity(name_len);
                 let mut off = 0usize;
                 while off < name_len {
+                    // SAFETY: `handle` is live, `nth` is in `0..named_count`, and `off < name_len`.
                     let word = unsafe { rx_named_group_name_u64(handle, nth, off as i32) } as u64;
                     let chunk = word.to_le_bytes();
                     let take = (name_len - off).min(8);
@@ -320,6 +338,7 @@ impl RegExpEngine {
         if handle <= 0 {
             return;
         }
+        // SAFETY: `rx_free` validates generational handles and rejects stale IDs safely.
         #[cfg(target_arch = "wasm32")]
         unsafe {
             let _ = rx_free(handle);
@@ -335,6 +354,7 @@ impl RegExpEngine {
     pub fn live_count(&self) -> usize {
         #[cfg(target_arch = "wasm32")]
         {
+            // SAFETY: `rx_live_count` is a pure scalar `shomado-regexp` query import.
             unsafe { rx_live_count() }.max(0) as usize
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -359,6 +379,7 @@ impl RegExpEngine {
             let start = i32::try_from(start_utf16).map_err(|_| {
                 RegExpBridgeError::LimitExceeded("RegExp start offset overflow".to_owned())
             })?;
+            // SAFETY: Input was staged in buffer 2; `rx_exec` validates `handle` and `start`.
             let matched = unsafe { rx_exec(handle, start, i32::from(sticky_override)) };
             if matched == 0 {
                 return Ok(None);
@@ -368,7 +389,9 @@ impl RegExpEngine {
             }
             let mut groups = Vec::with_capacity(group_count);
             for i in 0..group_count {
+                // SAFETY: `rx_exec` succeeded above; `i` is in `0..group_count`.
                 let s = unsafe { rx_group_start(i as i32) };
+                // SAFETY: `rx_exec` succeeded above; `i` is in `0..group_count`.
                 let e = unsafe { rx_group_end(i as i32) };
                 groups.push((s, e));
             }

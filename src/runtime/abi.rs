@@ -1,4 +1,34 @@
-use super::*;
+use super::helpers::{
+    rt_call_host, rt_data_drop, rt_elem_drop, rt_f32_convert_i64_u, rt_f32_max, rt_f32_min,
+    rt_f64_convert_i64_u, rt_f64_max, rt_f64_min, rt_fuel_check, rt_i32_trunc_f32_s,
+    rt_i32_trunc_f32_u, rt_i32_trunc_f64_s, rt_i32_trunc_f64_u, rt_i32_trunc_sat_f32_s,
+    rt_i32_trunc_sat_f32_u, rt_i32_trunc_sat_f64_s, rt_i32_trunc_sat_f64_u, rt_i64_trunc_f32_s,
+    rt_i64_trunc_f32_u, rt_i64_trunc_f64_s, rt_i64_trunc_f64_u, rt_i64_trunc_sat_f32_s,
+    rt_i64_trunc_sat_f32_u, rt_i64_trunc_sat_f64_s, rt_i64_trunc_sat_f64_u, rt_loop_fuel_check,
+    rt_memory_copy, rt_memory_fill, rt_memory_grow, rt_memory_init, rt_memory_size,
+    rt_resolve_indirect, rt_table_copy, rt_table_fill, rt_table_get, rt_table_grow, rt_table_init,
+    rt_table_set, rt_table_size, rt_throw, rt_throw_ref, rt_trap,
+};
+use super::tier::OsrSiteState;
+use super::{
+    HostCallback, RawVal, Store, ValSlot, rt_gc_array_copy, rt_gc_array_fill, rt_gc_array_get,
+    rt_gc_array_get_s, rt_gc_array_get_u, rt_gc_array_init_data, rt_gc_array_init_elem,
+    rt_gc_array_len, rt_gc_array_new, rt_gc_array_new_data, rt_gc_array_new_default,
+    rt_gc_array_new_elem, rt_gc_array_new_fixed, rt_gc_array_set, rt_gc_ref_test, rt_gc_struct_get,
+    rt_gc_struct_get_s, rt_gc_struct_get_u, rt_gc_struct_new, rt_gc_struct_new_default,
+    rt_gc_struct_set, rt_resolve_call_ref,
+};
+use crate::binary::{FuncType, GlobalType, RefType, ValType};
+use crate::compile::CompiledModule;
+use crate::memory::{LinearMemory, MemoryError};
+use crate::simd::{rt_simd_binary, rt_simd_shift, rt_simd_unary};
+use crate::trap::TrapFrame;
+use crate::types::{CanonFuncType, CanonRefType, CanonValType, CanonicalTypeId};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// ABI-stable 32-byte direct dispatch entry stored in a parallel per-table
 /// array ([`TableView::dispatch_ptr`]) for single-hop `call_indirect` dispatch.
@@ -549,16 +579,12 @@ pub(crate) struct StoreRuntime {
     pub gc_safepoint_rbp: u64,
     /// Active GC safepoint return PC set by JIT via PIC `lea [rip + after_call]`.
     pub gc_safepoint_pc: u64,
-    /// Optional lock-free flag polled at fuel refills to install completed
-    /// background Tier-2 / OSR compilations without locking on the cold path.
-    pub bg_ready_flag: *const AtomicBool,
-    /// Optional safepoint callback invoked when `bg_ready_flag` is set.
-    pub bg_drain_hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
 }
 
 impl StoreRuntime {
     #[inline]
     pub(super) fn is_cancelled(&self) -> bool {
+        // SAFETY: When non-null, `self.cancelled` points to the owning `Domain`'s live `AtomicBool`.
         !self.cancelled.is_null() && unsafe { (*self.cancelled).load(Ordering::Acquire) }
     }
 }
@@ -583,6 +609,7 @@ impl VmCtx {
     /// `ctx` must point to a live [`VmCtx`] whose owning [`Store`] has no conflicting `&mut`.
     #[inline]
     pub(super) unsafe fn store<'a>(ctx: *mut Self) -> &'a Store {
+        // SAFETY: Caller guarantees `ctx` and its owning `Store` pointer are live and valid.
         unsafe { &*(*(*ctx).store_rt).store }
     }
 
@@ -590,6 +617,7 @@ impl VmCtx {
     /// `ctx` must point to a live [`VmCtx`] with exclusive access to its owning [`Store`].
     #[inline]
     pub(super) unsafe fn store_mut<'a>(ctx: *mut Self) -> &'a mut Store {
+        // SAFETY: Caller guarantees `ctx` is valid and holds exclusive access to `Store`.
         unsafe { &mut *(*(*ctx).store_rt).store }
     }
 }
@@ -713,92 +741,13 @@ pub(super) fn next_store_id() -> u64 {
     id
 }
 
-pub(super) const MAX_STORE_INFLIGHT_OSR: usize = 4;
-pub(super) const DEFAULT_MAX_OSR_CODE_BYTES: usize = 16 * 1024 * 1024;
-pub(super) const OSR_CODE_PAGE_BYTES: usize = 4096;
-
-pub(super) enum OsrSiteState {
-    Compiling,
-    Ready(Arc<OsrEntry>),
-    Ineligible,
-}
-
-pub(super) enum OsrJobResult {
-    Osr {
-        inst_idx: usize,
-        func_idx: u32,
-        loop_pc: u32,
-        entry: Option<Arc<OsrEntry>>,
-        elapsed_ns: u64,
-        mapped_bytes: usize,
-        finished_job: bool,
-    },
-    ModuleUpgrade {
-        inst_idx: usize,
-        module: Option<Arc<CompiledModule>>,
-        elapsed_ns: u64,
-        mapped_bytes: usize,
-    },
-}
-
-#[derive(Default)]
-pub(super) struct OsrMailboxInner {
-    pub(super) ready: VecDeque<OsrJobResult>,
-    pub(super) in_flight: usize,
-}
-
-pub(super) struct OsrMailbox {
-    pub(super) has_ready: AtomicBool,
-    pub(super) cancelled: AtomicBool,
-    pub(super) inner: Mutex<OsrMailboxInner>,
-}
-
-impl OsrMailbox {
-    pub(super) fn new() -> Self {
-        Self {
-            has_ready: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            inner: Mutex::new(OsrMailboxInner::default()),
-        }
-    }
-
-    pub(super) fn try_reserve_slot(&self) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.in_flight >= MAX_STORE_INFLIGHT_OSR {
-            return false;
-        }
-        g.in_flight += 1;
-        true
-    }
-
-    pub(super) fn push_result(&self, res: OsrJobResult, release_slot: bool) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if release_slot {
-            g.in_flight = g.in_flight.saturating_sub(1);
-        }
-        if !self.cancelled.load(Ordering::Acquire) {
-            g.ready.push_back(res);
-            self.has_ready.store(true, Ordering::Release);
-        }
-    }
-
-    pub(super) fn cancel_slot(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.in_flight = g.in_flight.saturating_sub(1);
-    }
-
-    pub(super) fn take_ready(&self) -> Vec<OsrJobResult> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let drained: Vec<OsrJobResult> = g.ready.drain(..).collect();
-        self.has_ready.store(false, Ordering::Release);
-        drained
-    }
-}
-
 pub(super) struct InstanceState {
     /// Declared first so `ctx` drops before the backing slices it points to.
     pub(super) ctx: Box<VmCtx>,
     pub(super) compiled: Arc<CompiledModule>,
+    /// Dynamic module ID owning this instance inside [`super::tier::TierManager`],
+    /// if instantiated from a registered dynamic module.
+    pub(super) tier_module_id: Option<u32>,
     /// Preserved baseline T1 module when instantiated with `osr_sites`, kept
     /// alive even after `upgrade_instance_code` replaces `compiled` so active
     /// T1 frames can still look up their `OsrLoopSite` descriptors.

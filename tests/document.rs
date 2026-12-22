@@ -2,58 +2,36 @@
 //! golden, and P0/P1 hardening tests for the standalone `wasm/{dom,html,css}`
 //! guest modules running inside a shared `shoken::Store`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use Val::{I32, I64};
-use shoken::{Engine, Imports, InstanceConfig, InstanceId, Module, Store, Val};
+use shoken::{Imports, InstanceConfig, InstanceId, Module, Store, Val};
 
 fn repo_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn build_guest(name: &str) -> Arc<Module> {
-    let dir = repo_root().join("wasm").join(name);
-    let status = Command::new("cargo")
-        .current_dir(&dir)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-unknown-unknown",
-        ])
-        .status()
-        .expect("spawn cargo build for guest");
-    assert!(status.success(), "guest build failed for wasm/{name}");
-    let wasm_path = dir.join(format!(
-        "target/wasm32-unknown-unknown/release/shomado_{name}.wasm"
-    ));
-    let bytes = std::fs::read(&wasm_path).expect("read compiled guest wasm");
-    Engine::new().compile(&bytes).expect("compile guest wasm")
+    common::repo_root()
 }
 
 fn dom_module() -> Arc<Module> {
-    static MODULE: OnceLock<Arc<Module>> = OnceLock::new();
-    MODULE.get_or_init(|| build_guest("dom")).clone()
+    common::dom_module()
 }
 
 fn html_instance(store: &mut Store, dom: InstanceId) -> InstanceId {
-    static MODULE: OnceLock<Arc<Module>> = OnceLock::new();
     let mut imports = Imports::new();
     imports.add_instance("dom", store, dom);
     store
-        .instantiate(MODULE.get_or_init(|| build_guest("html")).clone(), &imports)
+        .instantiate(common::html_module(), &imports)
         .expect("instantiate shomado_html")
 }
 
 fn css_instance(store: &mut Store, dom: InstanceId) -> InstanceId {
-    static MODULE: OnceLock<Arc<Module>> = OnceLock::new();
     let mut imports = Imports::new();
     imports.add_instance("dom", store, dom);
     store
-        .instantiate(MODULE.get_or_init(|| build_guest("css")).clone(), &imports)
+        .instantiate(common::css_module(), &imports)
         .expect("instantiate shomado_css")
 }
 
@@ -763,7 +741,7 @@ fn document_engine_hardening_regressions() {
 }
 
 #[test]
-fn dom_wasm_exports_and_external_review_regressions() {
+fn dom_wasm_exports_and_boundary_regressions() {
     let mut s = Store::new(InstanceConfig::default());
     let d = s.instantiate(dom_module(), &Imports::new()).unwrap();
     let h = html_instance(&mut s, d);

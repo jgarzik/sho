@@ -77,9 +77,16 @@
     isCharacterDevice() { return this._type === 2; }
   }
 
+  const abi = internal.manifest.abi;
   const fsConstants = {
     F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
-    O_RDONLY: 1, O_WRONLY: 2, O_RDWR: 3, O_CREAT: 4, O_TRUNC: 8, O_APPEND: 16, O_EXCL: 32,
+    O_RDONLY: abi.FS_OPEN_READ,
+    O_WRONLY: abi.FS_OPEN_WRITE,
+    O_RDWR: abi.FS_OPEN_READ | abi.FS_OPEN_WRITE,
+    O_CREAT: abi.FS_OPEN_CREATE,
+    O_TRUNC: abi.FS_OPEN_TRUNC,
+    O_APPEND: abi.FS_OPEN_APPEND,
+    O_EXCL: abi.FS_OPEN_EXCL,
     COPYFILE_EXCL: 1,
   };
 

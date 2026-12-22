@@ -394,9 +394,8 @@ impl Runtime {
                         .and_then(|c| c.get)
                     {
                         let saved = self.shadow.sp();
-                        if self.shadow.push(val).is_none() || self.shadow.push(receiver).is_none() {
+                        if self.root_push_all(&[val, receiver]).is_err() {
                             self.shadow.pop_to(saved);
-                            self.throw_range_error("Maximum call stack size exceeded");
                             return Err(JsThrow);
                         }
                         let hook_res = get_fn(self, obj_ref, data.payload, key, receiver);
@@ -471,11 +470,11 @@ impl Runtime {
                     .and_then(|c| c.get)
             {
                 let saved = self.shadow.sp();
-                if self.shadow.push(JsValue::from_object(obj_ref)).is_none()
-                    || self.shadow.push(receiver).is_none()
+                if self
+                    .root_push_all(&[JsValue::from_object(obj_ref), receiver])
+                    .is_err()
                 {
                     self.shadow.pop_to(saved);
-                    self.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
                 let hook_res = get_fn(self, obj_ref, data.payload, key, receiver);
@@ -651,12 +650,8 @@ impl Runtime {
                 .and_then(|c| c.set)
         {
             let saved = self.shadow.sp();
-            if self.shadow.push(val).is_none()
-                || self.shadow.push(new_val).is_none()
-                || self.shadow.push(receiver).is_none()
-            {
+            if self.root_push_all(&[val, new_val, receiver]).is_err() {
                 self.shadow.pop_to(saved);
-                self.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
             let hook_res = set_fn(self, obj_ref, data.payload, key, new_val, receiver, strict);
@@ -845,12 +840,11 @@ impl Runtime {
                     .and_then(|c| c.set)
             {
                 let saved = self.shadow.sp();
-                if self.shadow.push(JsValue::from_object(proto_ref)).is_none()
-                    || self.shadow.push(new_val).is_none()
-                    || self.shadow.push(receiver).is_none()
+                if self
+                    .root_push_all(&[JsValue::from_object(proto_ref), new_val, receiver])
+                    .is_err()
                 {
                     self.shadow.pop_to(saved);
-                    self.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
                 let hook_res = set_fn(
@@ -1240,10 +1234,7 @@ impl Runtime {
                 .and_then(|c| c.delete)
         {
             let saved = self.shadow.sp();
-            if self.shadow.push(val).is_none() {
-                self.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            self.root_push(val)?;
             let hook_res = del_fn(self, obj_ref, data.payload, key, strict);
             self.shadow.pop_to(saved);
             match hook_res? {
@@ -1399,10 +1390,7 @@ impl Runtime {
     /// Allocates an ECMA-262 iterator result object `{ value, done }`.
     pub fn alloc_iter_result(&mut self, value: JsValue, done: bool) -> JsResult<JsValue> {
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(value).is_none() {
-            self.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        self.root_push(value)?;
         let res = self.alloc_ordinary_object();
         let res_ref = res.as_object_ref().unwrap();
         self.define_own_data_property(res_ref, SYM_VALUE, value, PropertyAttrs::DATA_DEFAULT);
@@ -1419,10 +1407,7 @@ impl Runtime {
     /// ECMA-262 `GetIterator(obj)` returning `(iterator, nextMethod)`.
     pub fn get_iterator(&mut self, iterable: JsValue) -> JsResult<(JsValue, JsValue)> {
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(iterable).is_none() {
-            self.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        self.root_push(iterable)?;
         let method = match self.get_method(iterable, SYM_WK_ITERATOR) {
             Ok(Some(m)) => m,
             Ok(None) => {
@@ -1447,9 +1432,8 @@ impl Runtime {
         method: JsValue,
     ) -> JsResult<(JsValue, JsValue)> {
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(iterable).is_none() || self.shadow.push(method).is_none() {
+        if self.root_push_all(&[iterable, method]).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let iter = match self.call_value(method, iterable, &[]) {
@@ -1464,9 +1448,8 @@ impl Runtime {
             self.throw_type_error("Result of the Symbol.iterator method is not an object");
             return Err(JsThrow);
         }
-        if self.shadow.push(iter).is_none() {
+        if self.root_push(iter).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let next_method = match self.get_property_sym(iter, SYM_NEXT) {
@@ -1495,77 +1478,45 @@ impl Runtime {
             && matches!(
                 self.heap.get_object(fn_ref).kind,
                 ObjectKind::Function(JsFunction::Native {
-                    func: crate::gc::NativeFn::GeneratorProtoNext,
+                    func: crate::gc::NativeFn::FunctionSymbol(
+                        crate::gc::FunctionSymbolFn::GeneratorProtoNext
+                    ),
                     ..
                 })
             )
             && matches!(self.heap.get_object(gen_ref).kind, ObjectKind::Generator(_))
         {
-            let saved_sp = self.shadow.sp();
-            if self.shadow.push(iter).is_none() {
-                self.shadow.pop_to(saved_sp);
-                self.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let step = self.resume_generator_step(
+            let mut rt = self.shadow_scope();
+            rt.root(iter)?;
+            let step = rt.resume_generator_step(
                 gen_ref,
                 iter,
                 crate::gc::GenResumeKind::Next,
                 JsValue::UNDEFINED,
-            );
-            match step {
-                Err(JsThrow) => {
-                    self.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-                Ok(super::GenStepOutcome::Yielded(v)) => {
-                    self.shadow.pop_to(saved_sp);
-                    return Ok(Some(v));
-                }
-                Ok(super::GenStepOutcome::Done(_)) => {
-                    self.shadow.pop_to(saved_sp);
-                    return Ok(None);
-                }
-                Ok(super::GenStepOutcome::RawResult(result)) => {
+            )?;
+            return match step {
+                super::GenStepOutcome::Yielded(v) => Ok(Some(v)),
+                super::GenStepOutcome::Done(_) => Ok(None),
+                super::GenStepOutcome::RawResult(result) => {
                     // `yield*` delegated a raw inner iterator result object;
                     // inspect `.done` and `.value` via full property semantics.
                     if !result.is_object() {
-                        self.shadow.pop_to(saved_sp);
-                        self.throw_type_error("Iterator result is not an object");
+                        rt.throw_type_error("Iterator result is not an object");
                         return Err(JsThrow);
                     }
-                    if self.shadow.push(result).is_none() {
-                        self.shadow.pop_to(saved_sp);
-                        self.throw_range_error("Maximum call stack size exceeded");
-                        return Err(JsThrow);
+                    rt.root(result)?;
+                    let done_val = rt.get_property_sym(result, SYM_DONE)?;
+                    if rt.to_boolean(done_val) {
+                        Ok(None)
+                    } else {
+                        Ok(Some(rt.get_property_sym(result, SYM_VALUE)?))
                     }
-                    let done_val = match self.get_property_sym(result, SYM_DONE) {
-                        Ok(v) => v,
-                        Err(JsThrow) => {
-                            self.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    if self.to_boolean(done_val) {
-                        self.shadow.pop_to(saved_sp);
-                        return Ok(None);
-                    }
-                    let value = match self.get_property_sym(result, SYM_VALUE) {
-                        Ok(v) => v,
-                        Err(JsThrow) => {
-                            self.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    self.shadow.pop_to(saved_sp);
-                    return Ok(Some(value));
                 }
-            }
+            };
         }
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(iter).is_none() || self.shadow.push(next_method).is_none() {
+        if self.root_push_all(&[iter, next_method]).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let result = match self.call_value(next_method, iter, &[]) {
@@ -1580,9 +1531,8 @@ impl Runtime {
             self.throw_type_error("Iterator result is not an object");
             return Err(JsThrow);
         }
-        if self.shadow.push(result).is_none() {
+        if self.root_push(result).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let done_val = match self.get_property_sym(result, SYM_DONE) {
@@ -1614,7 +1564,7 @@ impl Runtime {
     pub fn iterator_close(&mut self, iter: JsValue, is_abrupt_throw: bool) -> JsResult<()> {
         let saved_sp = self.shadow.sp();
         let saved_exc = self.pending_exception;
-        if self.shadow.push(iter).is_none() || self.shadow.push(saved_exc).is_none() {
+        if self.try_root_push(iter).is_none() || self.try_root_push(saved_exc).is_none() {
             self.shadow.pop_to(saved_sp);
             if is_abrupt_throw {
                 self.pending_exception = saved_exc;
@@ -1708,9 +1658,8 @@ impl Runtime {
             return Err(JsThrow);
         };
         let saved_sp = self.shadow.sp();
-        if self.shadow.push(lhs).is_none() || self.shadow.push(rhs).is_none() {
+        if self.root_push_all(&[lhs, rhs]).is_err() {
             self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let handler = match self.get_method(rhs, SYM_WK_HAS_INSTANCE) {
@@ -1808,10 +1757,7 @@ impl Runtime {
                     .and_then(|c| c.own_keys)
                 {
                     let saved = self.shadow.sp();
-                    if self.shadow.push(JsValue::from_object(obj_ref)).is_none() {
-                        self.throw_range_error("Maximum call stack size exceeded");
-                        return Err(JsThrow);
-                    }
+                    self.root_push(JsValue::from_object(obj_ref))?;
                     let res = own_keys_fn(self, obj_ref, data.payload);
                     self.shadow.pop_to(saved);
                     host_own_keys = res?;
@@ -1942,10 +1888,7 @@ impl Runtime {
                     .and_then(|c| c.own_keys)
                 {
                     let saved = self.shadow.sp();
-                    if self.shadow.push(JsValue::from_object(obj_ref)).is_none() {
-                        self.throw_range_error("Maximum call stack size exceeded");
-                        return Err(JsThrow);
-                    }
+                    self.root_push(JsValue::from_object(obj_ref))?;
                     let res = own_keys_fn(self, obj_ref, data.payload);
                     self.shadow.pop_to(saved);
                     host_syms = res?;
@@ -2070,10 +2013,7 @@ impl Runtime {
                     .and_then(|c| c.own_keys)
                 {
                     let saved = self.shadow.sp();
-                    if self.shadow.push(JsValue::from_object(obj_ref)).is_none() {
-                        self.throw_range_error("Maximum call stack size exceeded");
-                        return Err(JsThrow);
-                    }
+                    self.root_push(JsValue::from_object(obj_ref))?;
                     let res = own_keys_fn(self, obj_ref, data.payload);
                     self.shadow.pop_to(saved);
                     host_syms = res?;
@@ -2389,10 +2329,7 @@ impl Runtime {
             } else {
                 JsValue::UNDEFINED
             };
-            if self.shadow.push(getter).is_none() {
-                self.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            self.root_push(getter)?;
             let setter = if has_set {
                 let s = match self.get_property_sym(desc, SYM_SET) {
                     Ok(v) => v,
@@ -2736,7 +2673,7 @@ impl Runtime {
             return JsValue::UNDEFINED;
         }
         let saved_sp = self.shadow.sp();
-        let pushed = self.shadow.push(slot).is_some();
+        let pushed = self.try_root_push(slot).is_some();
         let d = self.alloc_ordinary_object();
         let dr = d.as_object_ref().unwrap();
         if let Some(acc_ref) = slot.as_accessor_ref() {

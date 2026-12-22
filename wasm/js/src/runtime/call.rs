@@ -1,0 +1,938 @@
+//! Function invocation, constructor dispatch, compiled-WASM trampolines,
+//! lazy delazification, and tail/fast-ABI call helpers.
+
+use std::collections::VecDeque;
+
+use crate::builtins;
+use crate::gc::{
+    AsyncGenState, AsyncGeneratorData, GenResumeKind, GenStatus, GeneratorData, JsFunction,
+    JsObject, ObjectKind, PromiseFinallyThunkData, PropertyAttrs, SuspendKind,
+};
+use crate::intern::{SYM_PROTOTYPE, SYM_THEN};
+use crate::runtime::{MAX_CALL_DEPTH, Runtime};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue};
+
+impl Runtime {
+    // -----------------------------------------------------------------------
+    // Function Call & Construct
+    // -----------------------------------------------------------------------
+
+    /// Returns `true` when the host has requested an immediate exit and the
+    /// current execution must unwind without running catch/finally/microtasks.
+    #[inline]
+    pub fn is_exiting(&self) -> bool {
+        self.exiting
+    }
+
+    /// Compiles a lazily pre-parsed function on first invocation (or reuses a
+    /// live compilation already triggered by a sibling closure) and patches
+    /// `fn_ref`'s [`CompiledFnData`] in place.
+    pub fn ensure_compiled_fn(
+        &mut self,
+        fn_ref: GcRef,
+        cf: crate::gc::CompiledFnData,
+    ) -> JsResult<crate::gc::CompiledFnData> {
+        if !cf.is_lazy() {
+            return Ok(cf);
+        }
+        let parent_script_id = cf.script_id;
+        let lazy_idx = cf.table_slot;
+
+        // Fast cache hit if a sibling closure already compiled this lazy entry
+        // and its child dynamic module is still live (ABA-checked via `mod_id`).
+        let cached = self
+            .scripts
+            .get(parent_script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.lazy_funcs.get(lazy_idx as usize))
+            .and_then(|e| e.compiled)
+            .filter(|c| {
+                self.scripts
+                    .get(c.child_script_id as usize)
+                    .and_then(|s| s.as_ref())
+                    .is_some_and(|s| s.mod_id == c.mod_id)
+            });
+
+        let compiled = if let Some(c) = cached {
+            c
+        } else {
+            let Some(hook) = self.delazify_compiler else {
+                self.throw_type_error("Lazy function compiler is not configured");
+                return Err(JsThrow);
+            };
+            // Pin `fn_ref` and `parent_script_id` across compilation/GC retry.
+            let saved_sp = self.shadow.sp();
+            self.root_push(JsValue::from_object(fn_ref))?;
+            self.active_scripts.push(parent_script_id);
+            let res = hook(self, parent_script_id, lazy_idx);
+            self.active_scripts.pop();
+            self.shadow.pop_to(saved_sp);
+            res?
+        };
+
+        let mut patched = cf;
+        patched.script_id = compiled.child_script_id;
+        patched.table_slot = compiled.table_slot;
+        patched.fast_table_slot = compiled.fast_table_slot;
+        patched.fast_arity = compiled.fast_arity;
+        patched.flags &= !crate::gc::CompiledFnData::FLAG_LAZY;
+        if compiled.has_direct_eval {
+            patched.flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
+        }
+        if let ObjectKind::Function(JsFunction::Compiled(slot)) =
+            &mut self.heap.get_object_mut(fn_ref).kind
+        {
+            *slot = patched;
+        }
+        Ok(patched)
+    }
+
+    pub fn call_value(
+        &mut self,
+        callee: JsValue,
+        this_arg: JsValue,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        if self.is_exiting() {
+            self.pending_exception = JsValue::UNDEFINED;
+            return Err(JsThrow);
+        }
+        let Some(fn_ref) = callee.as_object_ref() else {
+            self.throw_type_error("Value is not a function");
+            return Err(JsThrow);
+        };
+        if let ObjectKind::Proxy(p) = &self.heap.get_object(fn_ref).kind {
+            if !p.is_callable {
+                self.throw_type_error("Proxy target is not callable");
+                return Err(JsThrow);
+            }
+            if self.call_depth >= MAX_CALL_DEPTH {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            self.call_depth += 1;
+            let res = crate::proxy::proxy_call(self, fn_ref, this_arg, args);
+            self.call_depth -= 1;
+            return res;
+        }
+        // Direct register-ABI fast path for compiled JS callbacks invoked from
+        // native builtins (e.g. `Array.prototype.{map,filter,forEach,reduce}`,
+        // `Promise` microtask reactions) once Tier-2 promotion has completed.
+        #[cfg(target_arch = "wasm32")]
+        if self.fast_call_disabled == 0
+            && self.call_depth < MAX_CALL_DEPTH
+            && let ObjectKind::Function(JsFunction::Compiled(cf)) =
+                &self.heap.get_object(fn_ref).kind
+            && cf.fast_table_slot != u32::MAX
+            && cf.fast_arity <= 3
+        {
+            let script_id = cf.script_id;
+            let fast_table_slot = cf.fast_table_slot;
+            let fast_arity = cf.fast_arity;
+            let env_raw = cf.env_raw;
+            let saved_sp = self.shadow.sp();
+            self.root_push(callee)?;
+            let a0 = args
+                .first()
+                .copied()
+                .unwrap_or(JsValue::UNDEFINED)
+                .to_bits();
+            let a1 = args.get(1).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
+            let a2 = args.get(2).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
+            self.active_scripts.push(script_id);
+            self.call_depth += 1;
+            let rt_ptr = self as *mut Runtime as usize as u32;
+            // SAFETY: `fast_table_slot` was produced by the compiler for `fast_arity`,
+            // `script_id` is pinned on `active_scripts`, `callee` is rooted on
+            // `shadow`, and `rt_ptr` points to this live `Runtime`.
+            let raw = unsafe {
+                crate::host::call_compiled_fast(
+                    fast_table_slot,
+                    fast_arity,
+                    rt_ptr,
+                    env_raw,
+                    this_arg.to_bits(),
+                    a0,
+                    a1,
+                    a2,
+                )
+            };
+            self.call_depth -= 1;
+            self.active_scripts.pop();
+            self.shadow.pop_to(saved_sp);
+            if raw == crate::value::V_EMPTY {
+                return Err(JsThrow);
+            }
+            return Ok(JsValue::from_bits(raw));
+        }
+        let func = match &self.heap.get_object(fn_ref).kind {
+            ObjectKind::Function(f) => f.clone(),
+            _ => {
+                self.throw_type_error("Object is not a function");
+                return Err(JsThrow);
+            }
+        };
+        if self.call_depth >= MAX_CALL_DEPTH {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let call_saved_sp = self.shadow.sp();
+        let _callee_slot = self.root_push(callee)?;
+        let Ok(this_slot) = self.root_push(this_arg) else {
+            self.shadow.pop_to(call_saved_sp);
+            return Err(JsThrow);
+        };
+        let args_base = self.shadow.sp();
+        for &a in args {
+            if self.root_push(a).is_err() {
+                self.shadow.pop_to(call_saved_sp);
+                return Err(JsThrow);
+            }
+        }
+        self.call_depth += 1;
+        let res = (|| -> JsResult<JsValue> {
+            match func {
+                JsFunction::Native { func, .. } => {
+                    builtins::call_native(self, func, this_arg, args, false)
+                }
+                JsFunction::HostExt { fn_id, .. } => {
+                    if let Some(&cb) = self.host_fns.get(fn_id.0 as usize) {
+                        cb(self, this_arg, args, false)
+                    } else {
+                        self.throw_type_error("Invalid host extension function");
+                        Err(JsThrow)
+                    }
+                }
+                JsFunction::Bound(b) => {
+                    let mut combined = Vec::with_capacity(b.bound_args.len() + args.len());
+                    combined.extend_from_slice(&b.bound_args);
+                    combined.extend_from_slice(args);
+                    self.call_value(JsValue::from_object(b.target), b.bound_this, &combined)
+                }
+                JsFunction::Compiled(cf) => {
+                    let cf = if cf.is_lazy() {
+                        self.ensure_compiled_fn(fn_ref, cf)?
+                    } else {
+                        cf
+                    };
+                    let script_id = cf.script_id;
+                    let table_slot = cf.table_slot;
+                    let env = cf.env();
+                    let is_arrow = cf.is_arrow();
+                    let is_strict = cf.is_strict();
+                    let is_generator = cf.is_generator();
+                    let is_async = cf.is_async();
+                    let effective_this = if !is_strict && !is_arrow && !this_arg.is_object() {
+                        self.bind_sloppy_this(this_arg)
+                    } else {
+                        this_arg
+                    };
+                    let pushed_nt = !is_arrow;
+                    if pushed_nt {
+                        self.new_target_stack.push(JsValue::UNDEFINED);
+                    }
+                    let call_res = if is_async && !is_generator {
+                        self.start_async_function(script_id, table_slot, env, effective_this, args)
+                    } else if is_async && is_generator {
+                        let env_rooted = env
+                            .is_none_or(|e| self.try_root_push(JsValue::from_env(e)).is_some())
+                            && self.try_root_push(effective_this).is_some();
+                        if !env_rooted {
+                            self.throw_range_error("Maximum call stack size exceeded");
+                            Err(JsThrow)
+                        } else {
+                            match self.get_property_sym(callee, SYM_PROTOTYPE) {
+                                Ok(proto_val) => {
+                                    let gen_proto = proto_val
+                                        .as_object_ref()
+                                        .unwrap_or(self.intrinsics.async_generator_proto);
+                                    let mut obj = JsObject::new_ordinary(Some(gen_proto));
+                                    obj.kind =
+                                        ObjectKind::AsyncGenerator(Box::new(AsyncGeneratorData {
+                                            frame: GeneratorData {
+                                                script_id,
+                                                table_slot,
+                                                status: GenStatus::Executing,
+                                                pc: 0,
+                                                saved_env: env,
+                                                saved_slots: Vec::new(),
+                                                this_val: effective_this,
+                                                args: Vec::new(),
+                                                outer_env: env,
+                                                resume_kind: GenResumeKind::Next,
+                                                resume_val: JsValue::UNDEFINED,
+                                                yield_val: JsValue::UNDEFINED,
+                                                did_yield: false,
+                                                suspend_kind: SuspendKind::InitialStart,
+                                            },
+                                            state: AsyncGenState::Executing,
+                                            queue: VecDeque::new(),
+                                        }));
+                                    let gen_ref = self.heap.alloc_object(obj);
+                                    let gen_val = JsValue::from_object(gen_ref);
+                                    if self.try_root_push(gen_val).is_none() {
+                                        self.throw_range_error("Maximum call stack size exceeded");
+                                        Err(JsThrow)
+                                    } else {
+                                        // ECMA-262 15.6.4: evaluate formal parameters synchronously before SuspendedStart.
+                                        match self.invoke_compiled(
+                                            script_id, table_slot, gen_val, args, env,
+                                        ) {
+                                            Err(JsThrow) => Err(JsThrow),
+                                            Ok(_) => {
+                                                if let ObjectKind::AsyncGenerator(ag) =
+                                                    &mut self.heap.get_object_mut(gen_ref).kind
+                                                {
+                                                    ag.state = AsyncGenState::SuspendedStart;
+                                                    ag.frame.status = GenStatus::SuspendedStart;
+                                                    ag.frame.did_yield = false;
+                                                    ag.frame.yield_val = JsValue::UNDEFINED;
+                                                }
+                                                Ok(gen_val)
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(JsThrow) => Err(JsThrow),
+                            }
+                        }
+                    } else if is_generator {
+                        let env_rooted = env
+                            .is_none_or(|e| self.try_root_push(JsValue::from_env(e)).is_some())
+                            && self.try_root_push(effective_this).is_some();
+                        if !env_rooted {
+                            self.throw_range_error("Maximum call stack size exceeded");
+                            Err(JsThrow)
+                        } else {
+                            match self.get_property_sym(callee, SYM_PROTOTYPE) {
+                                Ok(proto_val) => {
+                                    let gen_proto = proto_val
+                                        .as_object_ref()
+                                        .unwrap_or(self.intrinsics.generator_proto);
+                                    let mut obj = JsObject::new_ordinary(Some(gen_proto));
+                                    obj.kind = ObjectKind::Generator(Box::new(GeneratorData {
+                                        script_id,
+                                        table_slot,
+                                        status: GenStatus::Executing,
+                                        pc: 0,
+                                        saved_env: env,
+                                        saved_slots: Vec::new(),
+                                        this_val: effective_this,
+                                        args: Vec::new(),
+                                        outer_env: env,
+                                        resume_kind: GenResumeKind::Next,
+                                        resume_val: JsValue::UNDEFINED,
+                                        yield_val: JsValue::UNDEFINED,
+                                        did_yield: false,
+                                        suspend_kind: SuspendKind::InitialStart,
+                                    }));
+                                    let gen_ref = self.heap.alloc_object(obj);
+                                    let gen_val = JsValue::from_object(gen_ref);
+                                    if self.try_root_push(gen_val).is_none() {
+                                        self.throw_range_error("Maximum call stack size exceeded");
+                                        Err(JsThrow)
+                                    } else {
+                                        // ECMA-262 15.5.4: evaluate formal parameters synchronously before SuspendedStart.
+                                        match self.invoke_compiled(
+                                            script_id, table_slot, gen_val, args, env,
+                                        ) {
+                                            Err(JsThrow) => Err(JsThrow),
+                                            Ok(_) => {
+                                                if let ObjectKind::Generator(g) =
+                                                    &mut self.heap.get_object_mut(gen_ref).kind
+                                                {
+                                                    g.status = GenStatus::SuspendedStart;
+                                                    g.did_yield = false;
+                                                    g.yield_val = JsValue::UNDEFINED;
+                                                }
+                                                Ok(gen_val)
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(JsThrow) => Err(JsThrow),
+                            }
+                        }
+                    } else {
+                        if !is_strict && !is_arrow && !this_arg.is_object() {
+                            self.shadow.set(this_slot, effective_this);
+                        }
+                        self.invoke_compiled_rooted(
+                            script_id,
+                            table_slot,
+                            this_slot as u32,
+                            args_base as u32,
+                            args.len() as u32,
+                            env,
+                        )
+                    };
+                    if pushed_nt {
+                        self.new_target_stack.pop();
+                    }
+                    call_res
+                }
+                JsFunction::PromiseResolve {
+                    promise,
+                    cell,
+                    is_reject,
+                } => {
+                    let already = match self.heap.get_object(cell).kind {
+                        ObjectKind::BoolCell(b) => b,
+                        _ => true,
+                    };
+                    if !already {
+                        if let ObjectKind::BoolCell(b) = &mut self.heap.get_object_mut(cell).kind {
+                            *b = true;
+                        }
+                        let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                        if is_reject {
+                            self.reject_promise(promise, val);
+                        } else {
+                            self.resolve_promise(promise, val);
+                        }
+                    }
+                    Ok(JsValue::UNDEFINED)
+                }
+                JsFunction::PromiseAllElement(d) => {
+                    let crate::gc::PromiseAllElementData {
+                        values,
+                        remaining_cell,
+                        index,
+                        resolve,
+                        already_called,
+                        mode,
+                    } = *d;
+                    let called = match self.heap.get_object(already_called).kind {
+                        ObjectKind::BoolCell(b) => b,
+                        _ => true,
+                    };
+                    if called {
+                        Ok(JsValue::UNDEFINED)
+                    } else {
+                        if let ObjectKind::BoolCell(b) =
+                            &mut self.heap.get_object_mut(already_called).kind
+                        {
+                            *b = true;
+                        }
+                        let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                        let stored_val = match mode {
+                            crate::gc::PromiseCombinatorMode::All
+                            | crate::gc::PromiseCombinatorMode::AnyReject => val,
+                            crate::gc::PromiseCombinatorMode::AllSettledFulfill => {
+                                let mut rt = self.inhibit_gc();
+                                let entry = rt.alloc_ordinary_object();
+                                let entry_ref = entry.as_object_ref().unwrap();
+                                let sym_status = rt.interner.intern("status");
+                                let sym_value = rt.interner.intern("value");
+                                let st = rt.alloc_string("fulfilled");
+                                rt.define_own_data_property(
+                                    entry_ref,
+                                    sym_status,
+                                    st,
+                                    PropertyAttrs::DATA_DEFAULT,
+                                );
+                                rt.define_own_data_property(
+                                    entry_ref,
+                                    sym_value,
+                                    val,
+                                    PropertyAttrs::DATA_DEFAULT,
+                                );
+                                entry
+                            }
+                            crate::gc::PromiseCombinatorMode::AllSettledReject => {
+                                let mut rt = self.inhibit_gc();
+                                let entry = rt.alloc_ordinary_object();
+                                let entry_ref = entry.as_object_ref().unwrap();
+                                let sym_status = rt.interner.intern("status");
+                                let sym_reason = rt.interner.intern("reason");
+                                let st = rt.alloc_string("rejected");
+                                rt.define_own_data_property(
+                                    entry_ref,
+                                    sym_status,
+                                    st,
+                                    PropertyAttrs::DATA_DEFAULT,
+                                );
+                                rt.define_own_data_property(
+                                    entry_ref,
+                                    sym_reason,
+                                    val,
+                                    PropertyAttrs::DATA_DEFAULT,
+                                );
+                                entry
+                            }
+                        };
+                        if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(values).kind
+                        {
+                            if index >= elems.len() {
+                                elems.resize(index + 1, JsValue::UNDEFINED);
+                            }
+                            elems.set_val(index, stored_val);
+                        }
+                        let rem = match &mut self.heap.get_object_mut(remaining_cell).kind {
+                            ObjectKind::PromiseAllCounter(c) => {
+                                *c = c.saturating_sub(1);
+                                *c
+                            }
+                            _ => 1,
+                        };
+                        if rem == 0 {
+                            let out_arg = if mode == crate::gc::PromiseCombinatorMode::AnyReject {
+                                self.alloc_aggregate_error(
+                                    JsValue::from_object(values),
+                                    "All promises were rejected",
+                                )
+                            } else {
+                                JsValue::from_object(values)
+                            };
+                            self.call_value(resolve, JsValue::UNDEFINED, &[out_arg])
+                                .map(|_| JsValue::UNDEFINED)
+                        } else {
+                            Ok(JsValue::UNDEFINED)
+                        }
+                    }
+                }
+                JsFunction::PromiseFinallyThunk(d) => {
+                    let PromiseFinallyThunkData {
+                        on_finally,
+                        ctor,
+                        is_throw,
+                    } = *d;
+                    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    if self.try_root_push(on_finally).is_none()
+                        || self.try_root_push(ctor).is_none()
+                    {
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        Err(JsThrow)
+                    } else {
+                        match self.call_value(on_finally, JsValue::UNDEFINED, &[]) {
+                            Err(JsThrow) => Err(JsThrow),
+                            Ok(fin_res) => {
+                                if self.try_root_push(fin_res).is_none() {
+                                    self.throw_range_error("Maximum call stack size exceeded");
+                                    Err(JsThrow)
+                                } else {
+                                    match self.promise_resolve_ctor(ctor, fin_res) {
+                                        Err(JsThrow) => Err(JsThrow),
+                                        Ok(resolved) => {
+                                            if self.try_root_push(resolved).is_none() {
+                                                self.throw_range_error(
+                                                    "Maximum call stack size exceeded",
+                                                );
+                                                Err(JsThrow)
+                                            } else {
+                                                let thunk =
+                                                    self.alloc_promise_value_thunk(val, is_throw);
+                                                let thunk_val = JsValue::from_object(thunk);
+                                                if self.try_root_push(thunk_val).is_none() {
+                                                    self.throw_range_error(
+                                                        "Maximum call stack size exceeded",
+                                                    );
+                                                    Err(JsThrow)
+                                                } else {
+                                                    match self.get_property_sym(resolved, SYM_THEN)
+                                                    {
+                                                        Err(JsThrow) => Err(JsThrow),
+                                                        Ok(then_fn) => self.call_value(
+                                                            then_fn,
+                                                            resolved,
+                                                            &[thunk_val],
+                                                        ),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                JsFunction::PromiseValueThunk { value, is_throw } => {
+                    if is_throw {
+                        self.pending_exception = value;
+                        Err(JsThrow)
+                    } else {
+                        Ok(value)
+                    }
+                }
+                JsFunction::PromiseCapabilityExecutor { cap_arr } => {
+                    let res_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    let rej_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+                    let already_set = match &self.heap.get_object(cap_arr).kind {
+                        ObjectKind::Array(e) => {
+                            !e.get_val(0).unwrap_or(JsValue::UNDEFINED).is_undefined()
+                                || !e.get_val(1).unwrap_or(JsValue::UNDEFINED).is_undefined()
+                        }
+                        _ => true,
+                    };
+                    if already_set {
+                        self.throw_type_error("Promise capability executor already called");
+                        Err(JsThrow)
+                    } else {
+                        if let ObjectKind::Array(e) = &mut self.heap.get_object_mut(cap_arr).kind {
+                            e.set_val(0, res_arg);
+                            e.set_val(1, rej_arg);
+                        }
+                        Ok(JsValue::UNDEFINED)
+                    }
+                }
+                JsFunction::AsyncResume { frame, is_throw } => {
+                    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    self.resume_async_frame(frame, is_throw, val);
+                    Ok(JsValue::UNDEFINED)
+                }
+                JsFunction::AsyncGenAwaitResume { gen_ref, is_throw } => {
+                    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    self.resume_async_generator_await(gen_ref, is_throw, val);
+                    Ok(JsValue::UNDEFINED)
+                }
+                JsFunction::AsyncGenAwaitReturnResume { gen_ref, is_throw } => {
+                    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    self.complete_async_generator_await_return(gen_ref, is_throw, val);
+                    Ok(JsValue::UNDEFINED)
+                }
+                JsFunction::AsyncFromSyncContinuation { done } => {
+                    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    self.alloc_iter_result(val, done)
+                }
+                JsFunction::AsyncFromSyncCloseOnReject { sync_iter } => {
+                    let err = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    self.pending_exception = err;
+                    let _ = self.iterator_close(sync_iter, true);
+                    self.pending_exception = err;
+                    Err(JsThrow)
+                }
+                JsFunction::ProxyRevoke { proxy } => {
+                    if let ObjectKind::Proxy(p) = &mut self.heap.get_object_mut(proxy).kind {
+                        p.target = None;
+                        p.handler = None;
+                    }
+                    Ok(JsValue::UNDEFINED)
+                }
+                JsFunction::ModuleGetter { env, slot } => {
+                    let val = self.heap.get_env(env).slots[slot as usize];
+                    if val.is_empty() {
+                        self.throw_reference_error(
+                            "Cannot access uninitialized module binding before initialization",
+                        );
+                        Err(JsThrow)
+                    } else {
+                        Ok(val)
+                    }
+                }
+                JsFunction::WrappedRealmFn {
+                    realm_obj,
+                    realm_id,
+                    export_slot,
+                } => crate::shadow_realm::call_wrapped_child_fn(
+                    self,
+                    realm_obj,
+                    realm_id,
+                    export_slot,
+                    args,
+                ),
+                JsFunction::ParentRealmFn { export_slot } => {
+                    crate::shadow_realm::call_wrapped_parent_fn(self, export_slot, args)
+                }
+                JsFunction::WasmExportFn(w) => {
+                    crate::wasm_api::call_wasm_export_fn(self, w.table_slot, &w.sig, args)
+                }
+            }
+        })();
+        self.shadow.pop_to(call_saved_sp);
+        self.call_depth -= 1;
+        res
+    }
+
+    pub fn construct_value(&mut self, callee: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+        self.construct_value_with_new_target(callee, args, callee)
+    }
+
+    pub fn construct_value_with_new_target(
+        &mut self,
+        callee: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> JsResult<JsValue> {
+        let Some(fn_ref) = callee.as_object_ref() else {
+            self.throw_type_error("Value is not a constructor");
+            return Err(JsThrow);
+        };
+        if let ObjectKind::Proxy(p) = &self.heap.get_object(fn_ref).kind {
+            if !p.is_constructor {
+                self.throw_type_error("Proxy target is not a constructor");
+                return Err(JsThrow);
+            }
+            if self.call_depth >= MAX_CALL_DEPTH {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            self.call_depth += 1;
+            let res = crate::proxy::proxy_construct(self, fn_ref, args, new_target);
+            self.call_depth -= 1;
+            return res;
+        }
+        let func = match &self.heap.get_object(fn_ref).kind {
+            ObjectKind::Function(f) => f.clone(),
+            _ => {
+                self.throw_type_error("Object is not a constructor");
+                return Err(JsThrow);
+            }
+        };
+        if self.call_depth >= MAX_CALL_DEPTH {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let ctor_saved_sp = self.shadow.sp();
+        let mut root_ok =
+            self.try_root_push(callee).is_some() && self.try_root_push(new_target).is_some();
+        for &a in args {
+            root_ok = root_ok && self.try_root_push(a).is_some();
+        }
+        if !root_ok {
+            self.shadow.pop_to(ctor_saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        self.call_depth += 1;
+        let res = (|| -> JsResult<JsValue> {
+            match func {
+                JsFunction::Native {
+                    func,
+                    is_constructor,
+                    ..
+                } => {
+                    if !is_constructor {
+                        self.throw_type_error("Function is not a constructor");
+                        Err(JsThrow)
+                    } else {
+                        let pushed_nt = new_target.to_bits() != callee.to_bits();
+                        if pushed_nt {
+                            self.new_target_stack.push(new_target);
+                            self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
+                        }
+                        let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
+                        if pushed_nt {
+                            self.new_target_stack.pop();
+                            self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
+                        }
+                        // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`),
+                        // propagating any abrupt completion from reading `newTarget.prototype`.
+                        // Root `v` on `self.shadow` across the `prototype` property lookup (popped by `ctor_saved_sp`).
+                        if let Ok(v) = res {
+                            if pushed_nt && let Some(obj_ref) = v.as_object_ref() {
+                                if self.try_root_push(v).is_none() {
+                                    self.throw_range_error("Maximum call stack size exceeded");
+                                    Err(JsThrow)
+                                } else {
+                                    match self.get_property_sym(new_target, SYM_PROTOTYPE) {
+                                        Ok(nt_proto) => {
+                                            if let Some(p_ref) = nt_proto.as_object_ref() {
+                                                self.set_object_proto(obj_ref, Some(p_ref));
+                                            }
+                                            Ok(v)
+                                        }
+                                        Err(JsThrow) => Err(JsThrow),
+                                    }
+                                }
+                            } else {
+                                Ok(v)
+                            }
+                        } else {
+                            res
+                        }
+                    }
+                }
+                JsFunction::HostExt {
+                    fn_id,
+                    is_constructor,
+                    ..
+                } => {
+                    if !is_constructor {
+                        self.throw_type_error("Host function is not a constructor");
+                        Err(JsThrow)
+                    } else if let Some(&cb) = self.host_fns.get(fn_id.0 as usize) {
+                        let custom_nt = new_target.to_bits() != callee.to_bits();
+                        self.new_target_stack.push(new_target);
+                        self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
+                        let res = cb(self, JsValue::UNDEFINED, args, true);
+                        self.new_target_stack.pop();
+                        self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
+                        if let Ok(v) = res {
+                            if custom_nt && let Some(obj_ref) = v.as_object_ref() {
+                                if self.try_root_push(v).is_none() {
+                                    self.throw_range_error("Maximum call stack size exceeded");
+                                    Err(JsThrow)
+                                } else {
+                                    match self.get_property_sym(new_target, SYM_PROTOTYPE) {
+                                        Ok(nt_proto) => {
+                                            if let Some(p_ref) = nt_proto.as_object_ref() {
+                                                self.set_object_proto(obj_ref, Some(p_ref));
+                                            }
+                                            Ok(v)
+                                        }
+                                        Err(JsThrow) => Err(JsThrow),
+                                    }
+                                }
+                            } else {
+                                Ok(v)
+                            }
+                        } else {
+                            res
+                        }
+                    } else {
+                        self.throw_type_error("Invalid host extension constructor");
+                        Err(JsThrow)
+                    }
+                }
+                JsFunction::Bound(b) => {
+                    let mut combined = Vec::with_capacity(b.bound_args.len() + args.len());
+                    combined.extend_from_slice(&b.bound_args);
+                    combined.extend_from_slice(args);
+                    let target_val = JsValue::from_object(b.target);
+                    let next_nt = if new_target.to_bits() == callee.to_bits() {
+                        target_val
+                    } else {
+                        new_target
+                    };
+                    self.construct_value_with_new_target(target_val, &combined, next_nt)
+                }
+                JsFunction::Compiled(cf) => {
+                    let cf = if cf.is_lazy() {
+                        self.ensure_compiled_fn(fn_ref, cf)?
+                    } else {
+                        cf
+                    };
+                    self.construct_compiled(
+                        new_target,
+                        cf.script_id,
+                        cf.table_slot,
+                        cf.env(),
+                        cf.is_constructor(),
+                        args,
+                    )
+                }
+                JsFunction::PromiseResolve { .. }
+                | JsFunction::PromiseAllElement(_)
+                | JsFunction::PromiseFinallyThunk(_)
+                | JsFunction::PromiseValueThunk { .. }
+                | JsFunction::PromiseCapabilityExecutor { .. }
+                | JsFunction::AsyncResume { .. }
+                | JsFunction::AsyncGenAwaitResume { .. }
+                | JsFunction::AsyncGenAwaitReturnResume { .. }
+                | JsFunction::AsyncFromSyncContinuation { .. }
+                | JsFunction::AsyncFromSyncCloseOnReject { .. }
+                | JsFunction::ProxyRevoke { .. }
+                | JsFunction::ModuleGetter { .. }
+                | JsFunction::WrappedRealmFn { .. }
+                | JsFunction::ParentRealmFn { .. }
+                | JsFunction::WasmExportFn(_) => {
+                    self.throw_type_error("Function is not a constructor");
+                    Err(JsThrow)
+                }
+            }
+        })();
+        self.shadow.pop_to(ctor_saved_sp);
+        self.call_depth -= 1;
+        res
+    }
+
+    fn construct_compiled(
+        &mut self,
+        callee: JsValue,
+        script_id: u32,
+        table_slot: u32,
+        env: Option<GcRef>,
+        is_constructor: bool,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        if !is_constructor {
+            self.throw_type_error("Function is not a constructor");
+            return Err(JsThrow);
+        }
+        let saved_sp = self.shadow.sp();
+        // Root `args` across the `prototype` property lookup and instance allocation.
+        for &a in args {
+            if self.root_push(a).is_err() {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        }
+        let proto_val = match self.get_property_sym(callee, SYM_PROTOTYPE) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        let proto_ref = proto_val
+            .as_object_ref()
+            .unwrap_or(self.intrinsics.object_proto);
+        let instance = JsValue::from_object(self.alloc_object_with_proto(Some(proto_ref)));
+        let Ok(inst_slot) = self.root_push(instance) else {
+            self.shadow.pop_to(saved_sp);
+            return Err(JsThrow);
+        };
+        let args_base = self.shadow.sp() as u32;
+        for &a in args {
+            if self.root_push(a).is_err() {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        }
+        self.new_target_stack.push(callee);
+        self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
+        let ret = self.invoke_compiled_rooted(
+            script_id,
+            table_slot,
+            inst_slot as u32,
+            args_base,
+            args.len() as u32,
+            env,
+        );
+        self.new_target_stack.pop();
+        self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
+        let final_this = self.shadow.get(inst_slot);
+        self.shadow.pop_to(saved_sp);
+        match ret {
+            Ok(v) if v.is_object() => Ok(v),
+            Ok(_) => Ok(final_this),
+            Err(JsThrow) => Err(JsThrow),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gc::{JsEnv, JsFunction, JsObject};
+    use crate::runtime::Runtime;
+    use crate::value::JsValue;
+
+    #[test]
+    fn call_depth_unwinds_on_early_errors() {
+        let mut rt = Runtime::new();
+        let env = rt.heap.alloc_env(JsEnv::new(None, vec![JsValue::EMPTY]));
+        let getter = rt.heap.alloc_object(JsObject::new_function(
+            Some(rt.intrinsics.function_proto),
+            JsFunction::ModuleGetter { env, slot: 0 },
+        ));
+        let getter_val = JsValue::from_object(getter);
+
+        // 250 TDZ errors exceed MAX_CALL_DEPTH (192); call_depth & shadow stack
+        // must unwind on every error so subsequent calls keep working.
+        for _ in 0..250 {
+            let err = rt.call_value(getter_val, JsValue::UNDEFINED, &[]);
+            assert!(err.is_err());
+            rt.pending_exception = JsValue::UNDEFINED;
+        }
+        assert_eq!(rt.call_depth, 0);
+        assert_eq!(rt.shadow.sp(), 0);
+
+        // Now initialize slot 0 and verify a normal call succeeds.
+        rt.heap.get_env_mut(env).slots[0] = JsValue::from_i32(42);
+        let got = rt
+            .call_value(getter_val, JsValue::UNDEFINED, &[])
+            .expect("call after TDZ errors should succeed");
+        assert_eq!(got.as_int(), Some(42));
+    }
+}

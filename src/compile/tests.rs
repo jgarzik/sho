@@ -1,11 +1,18 @@
 use super::*;
+use crate::binary::{BlockType, CatchClause, FuncType, Instr, MemArg, ValType};
 use crate::binary::{
     DataMode, DataSegment, ElemItems, ElemMode, ElemSegment, Export, ExportKind, FuncBody,
     GlobalDef, GlobalType, Import, ImportDesc, Limits, MemType, Module, RefType, TableType,
 };
 use crate::runtime::{Imports, Instance, InstanceConfig, LinkError, Val};
 use crate::trap::Trap;
-use crate::validate::validate_module;
+use crate::validate::{ValidatedModule, validate_module_with_config};
+use crate::x64::{Asm, AsmError};
+use std::sync::Arc;
+
+fn validate_module(module: Module) -> Result<ValidatedModule, crate::validate::ValidateError> {
+    validate_module_with_config(module, crate::binary::DecodeConfig::default())
+}
 
 fn run_module(module: Module, imports: &Imports, cfg: InstanceConfig) -> Box<Instance> {
     let vm = validate_module(module).expect("valid module");

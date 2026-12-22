@@ -11,8 +11,14 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+sho-abi = { path = "../abi" }
+sho-guest = { path = "../guest" }
+sho-http = { path = "../http" }
+
 [features]
 precompile = []
+gc-stress = []
 
 [[bin]]
 name = "precompile_node_bundles"

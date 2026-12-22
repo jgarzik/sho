@@ -3,12 +3,13 @@
 
 use crate::bigint::JsBigInt;
 use crate::builtins::{
-    alloc_rooted_empty_array, define_data, define_method, define_to_string_tag, link_ctor_proto,
-    push_array_elem,
+    alloc_rooted_empty_array, define_data, define_to_string_tag, install_getter,
+    install_global_ctor, install_method, install_method_alias, install_methods, install_sym_getter,
+    link_ctor_proto, push_array_elem,
 };
 use crate::gc::{
     ArrayBufferData, BuiltinIterator, DataViewData, IterKind, JsObject, NativeFn, ObjectKind,
-    PropertyAttrs, SharedArrayBufferData, TypedArrayData, TypedArrayKind,
+    PropertyAttrs, SharedArrayBufferData, TypedArrayData, TypedArrayFn, TypedArrayKind,
 };
 use crate::intern::{SYM_LENGTH, SYM_WK_ITERATOR, SYM_WK_SPECIES, SYM_WK_TO_STRING_TAG};
 use crate::runtime::Runtime;
@@ -185,149 +186,66 @@ pub fn data_view_live_byte_len(heap: &crate::gc::Heap, dv: DataViewData) -> Opti
     }
 }
 
-fn define_getter(rt: &mut Runtime, obj: GcRef, name: &str, func: NativeFn) {
-    let sym = rt.interner.intern(name);
-    let getter = rt.alloc_native_fn(&format!("get {name}"), func, 0, false);
-    rt.define_own_accessor_property(
-        obj,
-        sym,
-        JsValue::from_object(getter),
-        JsValue::UNDEFINED,
-        PropertyAttrs::accessor(false, true),
-    );
-}
-
-fn define_sym_getter(
-    rt: &mut Runtime,
-    obj: GcRef,
-    sym: crate::value::SymId,
-    fn_name: &str,
-    func: NativeFn,
-) {
-    let getter = rt.alloc_native_fn(fn_name, func, 0, false);
-    rt.define_own_accessor_property(
-        obj,
-        sym,
-        JsValue::from_object(getter),
-        JsValue::UNDEFINED,
-        PropertyAttrs::accessor(false, true),
-    );
-}
-
-/// Installs `ArrayBuffer`, `DataView`, `%TypedArray%`, and all 11 concrete TypedArrays.
+/// Installs `ArrayBuffer`, `DataView`, `%TypedArray%`, and all 12 concrete TypedArrays.
 pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
     // 1. `ArrayBuffer`
     let ab_proto = rt.intrinsics.array_buffer_proto;
-    let ab_ctor = rt.alloc_native_fn("ArrayBuffer", NativeFn::ArrayBufferCtor, 1, true);
-    link_ctor_proto(rt, ab_ctor, ab_proto);
-    define_method(rt, ab_ctor, "isView", NativeFn::ArrayBufferIsView, 1);
-    define_sym_getter(
+    let ab_ctor = install_global_ctor(rt, global, TypedArrayFn::ArrayBufferCtor, ab_proto);
+    install_method(rt, ab_ctor, TypedArrayFn::ArrayBufferIsView);
+    install_sym_getter(
         rt,
         ab_ctor,
         SYM_WK_SPECIES,
-        "get [Symbol.species]",
-        NativeFn::ArrayBufferSpecies,
+        TypedArrayFn::ArrayBufferSpecies,
     );
-    define_getter(
+    for (prop, func) in [
+        ("byteLength", TypedArrayFn::ArrayBufferProtoByteLength),
+        ("maxByteLength", TypedArrayFn::ArrayBufferProtoMaxByteLength),
+        ("resizable", TypedArrayFn::ArrayBufferProtoResizable),
+        ("detached", TypedArrayFn::ArrayBufferProtoDetached),
+    ] {
+        install_getter(rt, ab_proto, prop, func);
+    }
+    install_methods(
         rt,
         ab_proto,
-        "byteLength",
-        NativeFn::ArrayBufferProtoByteLength,
+        &[
+            TypedArrayFn::ArrayBufferProtoResize,
+            TypedArrayFn::ArrayBufferProtoTransfer,
+            TypedArrayFn::ArrayBufferProtoTransferToFixedLength,
+            TypedArrayFn::ArrayBufferProtoSlice,
+        ],
     );
-    define_getter(
-        rt,
-        ab_proto,
-        "maxByteLength",
-        NativeFn::ArrayBufferProtoMaxByteLength,
-    );
-    define_getter(
-        rt,
-        ab_proto,
-        "resizable",
-        NativeFn::ArrayBufferProtoResizable,
-    );
-    define_getter(rt, ab_proto, "detached", NativeFn::ArrayBufferProtoDetached);
-    define_method(rt, ab_proto, "resize", NativeFn::ArrayBufferProtoResize, 1);
-    define_method(
-        rt,
-        ab_proto,
-        "transfer",
-        NativeFn::ArrayBufferProtoTransfer,
-        0,
-    );
-    define_method(
-        rt,
-        ab_proto,
-        "transferToFixedLength",
-        NativeFn::ArrayBufferProtoTransferToFixedLength,
-        0,
-    );
-    define_method(rt, ab_proto, "slice", NativeFn::ArrayBufferProtoSlice, 2);
     define_to_string_tag(rt, ab_proto, "ArrayBuffer");
-    define_data(
-        rt,
-        global,
-        "ArrayBuffer",
-        JsValue::from_object(ab_ctor),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
 
     // 1b. `SharedArrayBuffer`
     let sab_proto = rt.intrinsics.shared_array_buffer_proto;
-    let sab_ctor = rt.alloc_native_fn(
-        "SharedArrayBuffer",
-        NativeFn::SharedArrayBufferCtor,
-        1,
-        true,
-    );
-    link_ctor_proto(rt, sab_ctor, sab_proto);
-    define_sym_getter(
+    let sab_ctor = install_global_ctor(rt, global, TypedArrayFn::SharedArrayBufferCtor, sab_proto);
+    install_sym_getter(
         rt,
         sab_ctor,
         SYM_WK_SPECIES,
-        "get [Symbol.species]",
-        NativeFn::ArrayBufferSpecies,
+        TypedArrayFn::ArrayBufferSpecies,
     );
-    define_getter(
+    for (prop, func) in [
+        ("byteLength", TypedArrayFn::SharedArrayBufferProtoByteLength),
+        (
+            "maxByteLength",
+            TypedArrayFn::SharedArrayBufferProtoMaxByteLength,
+        ),
+        ("growable", TypedArrayFn::SharedArrayBufferProtoGrowable),
+    ] {
+        install_getter(rt, sab_proto, prop, func);
+    }
+    install_methods(
         rt,
         sab_proto,
-        "byteLength",
-        NativeFn::SharedArrayBufferProtoByteLength,
-    );
-    define_getter(
-        rt,
-        sab_proto,
-        "maxByteLength",
-        NativeFn::SharedArrayBufferProtoMaxByteLength,
-    );
-    define_getter(
-        rt,
-        sab_proto,
-        "growable",
-        NativeFn::SharedArrayBufferProtoGrowable,
-    );
-    define_method(
-        rt,
-        sab_proto,
-        "grow",
-        NativeFn::SharedArrayBufferProtoGrow,
-        1,
-    );
-    define_method(
-        rt,
-        sab_proto,
-        "slice",
-        NativeFn::SharedArrayBufferProtoSlice,
-        2,
+        &[
+            TypedArrayFn::SharedArrayBufferProtoGrow,
+            TypedArrayFn::SharedArrayBufferProtoSlice,
+        ],
     );
     define_to_string_tag(rt, sab_proto, "SharedArrayBuffer");
-    define_data(
-        rt,
-        global,
-        "SharedArrayBuffer",
-        JsValue::from_object(sab_ctor),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
 
     // 1c. `Atomics` namespace
     let atomics_obj = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
@@ -338,146 +256,129 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
         JsValue::from_object(atomics_obj),
         PropertyAttrs::METHOD_DEFAULT,
     );
-    for (name, func, arity) in [
-        ("load", NativeFn::AtomicsLoad, 2),
-        ("store", NativeFn::AtomicsStore, 3),
-        ("add", NativeFn::AtomicsAdd, 3),
-        ("sub", NativeFn::AtomicsSub, 3),
-        ("and", NativeFn::AtomicsAnd, 3),
-        ("or", NativeFn::AtomicsOr, 3),
-        ("xor", NativeFn::AtomicsXor, 3),
-        ("exchange", NativeFn::AtomicsExchange, 3),
-        ("compareExchange", NativeFn::AtomicsCompareExchange, 4),
-        ("isLockFree", NativeFn::AtomicsIsLockFree, 1),
-        ("pause", NativeFn::AtomicsPause, 0),
-        ("wait", NativeFn::AtomicsWait, 4),
-        ("waitAsync", NativeFn::AtomicsWaitAsync, 4),
-        ("notify", NativeFn::AtomicsNotify, 3),
-    ] {
-        define_method(rt, atomics_obj, name, func, arity);
-    }
+    install_methods(
+        rt,
+        atomics_obj,
+        &[
+            TypedArrayFn::AtomicsLoad,
+            TypedArrayFn::AtomicsStore,
+            TypedArrayFn::AtomicsAdd,
+            TypedArrayFn::AtomicsSub,
+            TypedArrayFn::AtomicsAnd,
+            TypedArrayFn::AtomicsOr,
+            TypedArrayFn::AtomicsXor,
+            TypedArrayFn::AtomicsExchange,
+            TypedArrayFn::AtomicsCompareExchange,
+            TypedArrayFn::AtomicsIsLockFree,
+            TypedArrayFn::AtomicsPause,
+            TypedArrayFn::AtomicsWait,
+            TypedArrayFn::AtomicsWaitAsync,
+            TypedArrayFn::AtomicsNotify,
+        ],
+    );
     define_to_string_tag(rt, atomics_obj, "Atomics");
 
     // 2. `DataView`
     let dv_proto = rt.intrinsics.data_view_proto;
-    let dv_ctor = rt.alloc_native_fn("DataView", NativeFn::DataViewCtor, 1, true);
-    link_ctor_proto(rt, dv_ctor, dv_proto);
-    define_getter(rt, dv_proto, "buffer", NativeFn::DataViewProtoBuffer);
-    define_getter(
-        rt,
-        dv_proto,
-        "byteLength",
-        NativeFn::DataViewProtoByteLength,
-    );
-    define_getter(
-        rt,
-        dv_proto,
-        "byteOffset",
-        NativeFn::DataViewProtoByteOffset,
-    );
-    for (name, func, arity) in [
-        ("getInt8", NativeFn::DataViewGetInt8, 1),
-        ("getUint8", NativeFn::DataViewGetUint8, 1),
-        ("getInt16", NativeFn::DataViewGetInt16, 1),
-        ("getUint16", NativeFn::DataViewGetUint16, 1),
-        ("getInt32", NativeFn::DataViewGetInt32, 1),
-        ("getUint32", NativeFn::DataViewGetUint32, 1),
-        ("getFloat16", NativeFn::DataViewGetFloat16, 1),
-        ("getFloat32", NativeFn::DataViewGetFloat32, 1),
-        ("getFloat64", NativeFn::DataViewGetFloat64, 1),
-        ("getBigInt64", NativeFn::DataViewGetBigInt64, 1),
-        ("getBigUint64", NativeFn::DataViewGetBigUint64, 1),
-        ("setInt8", NativeFn::DataViewSetInt8, 2),
-        ("setUint8", NativeFn::DataViewSetUint8, 2),
-        ("setInt16", NativeFn::DataViewSetInt16, 2),
-        ("setUint16", NativeFn::DataViewSetUint16, 2),
-        ("setInt32", NativeFn::DataViewSetInt32, 2),
-        ("setUint32", NativeFn::DataViewSetUint32, 2),
-        ("setFloat16", NativeFn::DataViewSetFloat16, 2),
-        ("setFloat32", NativeFn::DataViewSetFloat32, 2),
-        ("setFloat64", NativeFn::DataViewSetFloat64, 2),
-        ("setBigInt64", NativeFn::DataViewSetBigInt64, 2),
-        ("setBigUint64", NativeFn::DataViewSetBigUint64, 2),
+    install_global_ctor(rt, global, TypedArrayFn::DataViewCtor, dv_proto);
+    for (prop, func) in [
+        ("buffer", TypedArrayFn::DataViewProtoBuffer),
+        ("byteLength", TypedArrayFn::DataViewProtoByteLength),
+        ("byteOffset", TypedArrayFn::DataViewProtoByteOffset),
     ] {
-        define_method(rt, dv_proto, name, func, arity);
+        install_getter(rt, dv_proto, prop, func);
     }
-    define_to_string_tag(rt, dv_proto, "DataView");
-    define_data(
+    install_methods(
         rt,
-        global,
-        "DataView",
-        JsValue::from_object(dv_ctor),
-        PropertyAttrs::METHOD_DEFAULT,
+        dv_proto,
+        &[
+            TypedArrayFn::DataViewGetInt8,
+            TypedArrayFn::DataViewGetUint8,
+            TypedArrayFn::DataViewGetInt16,
+            TypedArrayFn::DataViewGetUint16,
+            TypedArrayFn::DataViewGetInt32,
+            TypedArrayFn::DataViewGetUint32,
+            TypedArrayFn::DataViewGetFloat16,
+            TypedArrayFn::DataViewGetFloat32,
+            TypedArrayFn::DataViewGetFloat64,
+            TypedArrayFn::DataViewGetBigInt64,
+            TypedArrayFn::DataViewGetBigUint64,
+            TypedArrayFn::DataViewSetInt8,
+            TypedArrayFn::DataViewSetUint8,
+            TypedArrayFn::DataViewSetInt16,
+            TypedArrayFn::DataViewSetUint16,
+            TypedArrayFn::DataViewSetInt32,
+            TypedArrayFn::DataViewSetUint32,
+            TypedArrayFn::DataViewSetFloat16,
+            TypedArrayFn::DataViewSetFloat32,
+            TypedArrayFn::DataViewSetFloat64,
+            TypedArrayFn::DataViewSetBigInt64,
+            TypedArrayFn::DataViewSetBigUint64,
+        ],
     );
+    define_to_string_tag(rt, dv_proto, "DataView");
 
     // 3. `%TypedArray%` intrinsic & `%TypedArray%.prototype`
     let ta_proto = rt.intrinsics.typed_array_proto;
-    let ta_ctor = rt.alloc_native_fn("TypedArray", NativeFn::TypedArrayBaseCtor, 0, true);
+    let ta_ctor = rt.alloc_native_builtin(TypedArrayFn::BaseCtor);
     link_ctor_proto(rt, ta_ctor, ta_proto);
-    define_method(rt, ta_ctor, "from", NativeFn::TypedArrayFrom, 1);
-    define_method(rt, ta_ctor, "of", NativeFn::TypedArrayOf, 0);
-    define_sym_getter(
+    install_methods(rt, ta_ctor, &[TypedArrayFn::From, TypedArrayFn::Of]);
+    install_sym_getter(
         rt,
         ta_ctor,
         SYM_WK_SPECIES,
-        "get [Symbol.species]",
-        NativeFn::ArrayBufferSpecies,
+        TypedArrayFn::ArrayBufferSpecies,
     );
-    define_getter(rt, ta_proto, "buffer", NativeFn::TypedArrayProtoBuffer);
-    define_getter(
-        rt,
-        ta_proto,
-        "byteLength",
-        NativeFn::TypedArrayProtoByteLength,
-    );
-    define_getter(
-        rt,
-        ta_proto,
-        "byteOffset",
-        NativeFn::TypedArrayProtoByteOffset,
-    );
-    define_getter(rt, ta_proto, "length", NativeFn::TypedArrayProtoLength);
-    define_sym_getter(
+    for (prop, func) in [
+        ("buffer", TypedArrayFn::ProtoBuffer),
+        ("byteLength", TypedArrayFn::ProtoByteLength),
+        ("byteOffset", TypedArrayFn::ProtoByteOffset),
+        ("length", TypedArrayFn::ProtoLength),
+    ] {
+        install_getter(rt, ta_proto, prop, func);
+    }
+    install_sym_getter(
         rt,
         ta_proto,
         SYM_WK_TO_STRING_TAG,
-        "get [Symbol.toStringTag]",
-        NativeFn::TypedArrayProtoToStringTag,
+        TypedArrayFn::ProtoToStringTag,
     );
-    for (name, func, arity) in [
-        ("set", NativeFn::TypedArrayProtoSet, 1),
-        ("subarray", NativeFn::TypedArrayProtoSubarray, 2),
-        ("slice", NativeFn::TypedArrayProtoSlice, 2),
-        ("fill", NativeFn::TypedArrayProtoFill, 1),
-        ("copyWithin", NativeFn::TypedArrayProtoCopyWithin, 2),
-        ("map", NativeFn::TypedArrayProtoMap, 1),
-        ("filter", NativeFn::TypedArrayProtoFilter, 1),
-        ("forEach", NativeFn::TypedArrayProtoForEach, 1),
-        ("reduce", NativeFn::TypedArrayProtoReduce, 1),
-        ("reduceRight", NativeFn::TypedArrayProtoReduceRight, 1),
-        ("find", NativeFn::TypedArrayProtoFind, 1),
-        ("findIndex", NativeFn::TypedArrayProtoFindIndex, 1),
-        ("findLast", NativeFn::TypedArrayProtoFindLast, 1),
-        ("findLastIndex", NativeFn::TypedArrayProtoFindLastIndex, 1),
-        ("every", NativeFn::TypedArrayProtoEvery, 1),
-        ("some", NativeFn::TypedArrayProtoSome, 1),
-        ("includes", NativeFn::TypedArrayProtoIncludes, 1),
-        ("indexOf", NativeFn::TypedArrayProtoIndexOf, 1),
-        ("lastIndexOf", NativeFn::TypedArrayProtoLastIndexOf, 1),
-        ("join", NativeFn::TypedArrayProtoJoin, 1),
-        ("toString", NativeFn::TypedArrayProtoJoin, 0),
-        ("reverse", NativeFn::TypedArrayProtoReverse, 0),
-        ("toReversed", NativeFn::TypedArrayProtoToReversed, 0),
-        ("sort", NativeFn::TypedArrayProtoSort, 1),
-        ("toSorted", NativeFn::TypedArrayProtoToSorted, 1),
-        ("with", NativeFn::TypedArrayProtoWith, 2),
-        ("at", NativeFn::TypedArrayProtoAt, 1),
-        ("keys", NativeFn::TypedArrayProtoKeys, 0),
-        ("entries", NativeFn::TypedArrayProtoEntries, 0),
-    ] {
-        define_method(rt, ta_proto, name, func, arity);
-    }
-    let ta_values_fn = rt.alloc_native_fn("values", NativeFn::TypedArrayProtoValues, 0, false);
+    install_methods(
+        rt,
+        ta_proto,
+        &[
+            TypedArrayFn::ProtoSet,
+            TypedArrayFn::ProtoSubarray,
+            TypedArrayFn::ProtoSlice,
+            TypedArrayFn::ProtoFill,
+            TypedArrayFn::ProtoCopyWithin,
+            TypedArrayFn::ProtoMap,
+            TypedArrayFn::ProtoFilter,
+            TypedArrayFn::ProtoForEach,
+            TypedArrayFn::ProtoReduce,
+            TypedArrayFn::ProtoReduceRight,
+            TypedArrayFn::ProtoFind,
+            TypedArrayFn::ProtoFindIndex,
+            TypedArrayFn::ProtoFindLast,
+            TypedArrayFn::ProtoFindLastIndex,
+            TypedArrayFn::ProtoEvery,
+            TypedArrayFn::ProtoSome,
+            TypedArrayFn::ProtoIncludes,
+            TypedArrayFn::ProtoIndexOf,
+            TypedArrayFn::ProtoLastIndexOf,
+            TypedArrayFn::ProtoJoin,
+            TypedArrayFn::ProtoReverse,
+            TypedArrayFn::ProtoToReversed,
+            TypedArrayFn::ProtoSort,
+            TypedArrayFn::ProtoToSorted,
+            TypedArrayFn::ProtoWith,
+            TypedArrayFn::ProtoAt,
+            TypedArrayFn::ProtoKeys,
+            TypedArrayFn::ProtoEntries,
+        ],
+    );
+    install_method_alias(rt, ta_proto, "toString", TypedArrayFn::ProtoJoin, 0);
+    let ta_values_fn = rt.alloc_native_builtin(TypedArrayFn::ProtoValues);
     define_data(
         rt,
         ta_proto,
@@ -1106,11 +1007,10 @@ fn construct_typed_array(
     }
 
     // Case C: iterable or array-like object
-    let saved = rt.shadow.sp();
-    let res = (|| -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
         rt.root_push(first)?;
         let iter_method = rt.get_method(first, SYM_WK_ITERATOR)?;
-        let (_, items_val, items_ref) = alloc_rooted_empty_array(rt)?;
+        let (items_val, items_ref) = alloc_rooted_empty_array(rt)?;
         if let Some(m) = iter_method {
             rt.root_push(m)?;
             let iter = rt.call_value(m, first, &[])?;
@@ -1154,9 +1054,7 @@ fn construct_typed_array(
             write_typed_array_elem(rt, ta_ref, i, v)?;
         }
         Ok(ta_val)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    })
 }
 
 fn create_ta_iterator(rt: &mut Runtime, this_arg: JsValue, kind: IterKind) -> JsResult<JsValue> {
@@ -1174,9 +1072,18 @@ fn create_ta_iterator(rt: &mut Runtime, this_arg: JsValue, kind: IterKind) -> Js
 // Native function dispatcher
 // ---------------------------------------------------------------------------
 
+pub fn call_typed_array_ctor(
+    rt: &mut Runtime,
+    kind: TypedArrayKind,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    construct_typed_array(rt, kind, args, is_construct)
+}
+
 pub fn call_typed_array_native(
     rt: &mut Runtime,
-    func: NativeFn,
+    func: TypedArrayFn,
     this_arg: JsValue,
     args: &[JsValue],
     is_construct: bool,
@@ -1184,7 +1091,7 @@ pub fn call_typed_array_native(
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
         // ---- ArrayBuffer ----
-        NativeFn::ArrayBufferCtor => {
+        TypedArrayFn::ArrayBufferCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor ArrayBuffer requires 'new'");
                 return Err(JsThrow);
@@ -1205,7 +1112,7 @@ pub fn call_typed_array_native(
             let ab = alloc_array_buffer_with_max(rt, len, max_len, resizable)?;
             Ok(JsValue::from_object(ab))
         }
-        NativeFn::ArrayBufferIsView => {
+        TypedArrayFn::ArrayBufferIsView => {
             let is_view = arg(0).as_object_ref().is_some_and(|r| {
                 matches!(
                     rt.heap.get_object(r).kind,
@@ -1214,8 +1121,8 @@ pub fn call_typed_array_native(
             });
             Ok(JsValue::from_bool(is_view))
         }
-        NativeFn::ArrayBufferSpecies => Ok(this_arg),
-        NativeFn::ArrayBufferProtoByteLength => {
+        TypedArrayFn::ArrayBufferSpecies => Ok(this_arg),
+        TypedArrayFn::ArrayBufferProtoByteLength => {
             let ab_ref = require_array_buffer(rt, this_arg)?;
             let len = match &rt.heap.get_object(ab_ref).kind {
                 ObjectKind::ArrayBuffer(ab) if !ab.detached => ab.data.len(),
@@ -1223,7 +1130,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(len as f64))
         }
-        NativeFn::ArrayBufferProtoMaxByteLength => {
+        TypedArrayFn::ArrayBufferProtoMaxByteLength => {
             let ab_ref = require_array_buffer(rt, this_arg)?;
             let len = match &rt.heap.get_object(ab_ref).kind {
                 ObjectKind::ArrayBuffer(ab) if !ab.detached => ab.max_byte_length,
@@ -1231,7 +1138,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(len as f64))
         }
-        NativeFn::ArrayBufferProtoResizable => {
+        TypedArrayFn::ArrayBufferProtoResizable => {
             let ab_ref = require_array_buffer(rt, this_arg)?;
             let res = match &rt.heap.get_object(ab_ref).kind {
                 ObjectKind::ArrayBuffer(ab) => ab.resizable,
@@ -1239,7 +1146,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_bool(res))
         }
-        NativeFn::ArrayBufferProtoDetached => {
+        TypedArrayFn::ArrayBufferProtoDetached => {
             let ab_ref = require_array_buffer(rt, this_arg)?;
             let det = match &rt.heap.get_object(ab_ref).kind {
                 ObjectKind::ArrayBuffer(ab) => ab.detached,
@@ -1247,7 +1154,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_bool(det))
         }
-        NativeFn::ArrayBufferProtoResize => {
+        TypedArrayFn::ArrayBufferProtoResize => {
             let ab_ref = require_array_buffer(rt, this_arg)?;
             let resizable = match &rt.heap.get_object(ab_ref).kind {
                 ObjectKind::ArrayBuffer(ab) => ab.resizable,
@@ -1274,8 +1181,9 @@ pub fn call_typed_array_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::ArrayBufferProtoTransfer | NativeFn::ArrayBufferProtoTransferToFixedLength => {
-            let preserve_resizability = matches!(func, NativeFn::ArrayBufferProtoTransfer);
+        TypedArrayFn::ArrayBufferProtoTransfer
+        | TypedArrayFn::ArrayBufferProtoTransferToFixedLength => {
+            let preserve_resizability = matches!(func, TypedArrayFn::ArrayBufferProtoTransfer);
             let ab_ref = require_array_buffer(rt, this_arg)?;
             let new_len_opt = if arg(0).is_undefined() {
                 None
@@ -1333,7 +1241,7 @@ pub fn call_typed_array_native(
             }));
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
-        NativeFn::ArrayBufferProtoSlice => {
+        TypedArrayFn::ArrayBufferProtoSlice => {
             let ab_ref = require_array_buffer(rt, this_arg)?;
             let len = match &rt.heap.get_object(ab_ref).kind {
                 ObjectKind::ArrayBuffer(ab) => {
@@ -1381,7 +1289,7 @@ pub fn call_typed_array_native(
         }
 
         // ---- DataView ----
-        NativeFn::DataViewCtor => {
+        TypedArrayFn::DataViewCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor DataView requires 'new'");
                 return Err(JsThrow);
@@ -1426,11 +1334,11 @@ pub fn call_typed_array_native(
             }));
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
-        NativeFn::DataViewProtoBuffer => {
+        TypedArrayFn::DataViewProtoBuffer => {
             let dv = require_data_view(rt, this_arg)?;
             Ok(JsValue::from_object(dv.buffer))
         }
-        NativeFn::DataViewProtoByteLength => {
+        TypedArrayFn::DataViewProtoByteLength => {
             let dv = require_data_view(rt, this_arg)?;
             let Some(live_len) = data_view_live_byte_len(&rt.heap, dv) else {
                 rt.throw_type_error("DataView buffer is detached or out of bounds");
@@ -1438,7 +1346,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(live_len as f64))
         }
-        NativeFn::DataViewProtoByteOffset => {
+        TypedArrayFn::DataViewProtoByteOffset => {
             let dv = require_data_view(rt, this_arg)?;
             if data_view_live_byte_len(&rt.heap, dv).is_none() {
                 rt.throw_type_error("DataView buffer is detached or out of bounds");
@@ -1446,15 +1354,15 @@ pub fn call_typed_array_native(
             }
             Ok(JsValue::from_number(dv.byte_offset as f64))
         }
-        NativeFn::DataViewGetInt8 => {
+        TypedArrayFn::DataViewGetInt8 => {
             let b = dv_read_bytes(rt, this_arg, arg(0), 1)?;
             Ok(JsValue::from_i32(i32::from(b[0] as i8)))
         }
-        NativeFn::DataViewGetUint8 => {
+        TypedArrayFn::DataViewGetUint8 => {
             let b = dv_read_bytes(rt, this_arg, arg(0), 1)?;
             Ok(JsValue::from_i32(i32::from(b[0])))
         }
-        NativeFn::DataViewGetInt16 => {
+        TypedArrayFn::DataViewGetInt16 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 2)?;
             let v = if le {
@@ -1464,7 +1372,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_i32(i32::from(v)))
         }
-        NativeFn::DataViewGetUint16 => {
+        TypedArrayFn::DataViewGetUint16 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 2)?;
             let v = if le {
@@ -1474,7 +1382,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_i32(i32::from(v)))
         }
-        NativeFn::DataViewGetInt32 => {
+        TypedArrayFn::DataViewGetInt32 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 4)?;
             let v = if le {
@@ -1484,7 +1392,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_i32(v))
         }
-        NativeFn::DataViewGetUint32 => {
+        TypedArrayFn::DataViewGetUint32 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 4)?;
             let v = if le {
@@ -1494,7 +1402,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(f64::from(v)))
         }
-        NativeFn::DataViewGetFloat16 => {
+        TypedArrayFn::DataViewGetFloat16 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 2)?;
             let bits = if le {
@@ -1504,7 +1412,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(f16_bits_to_f64(bits)))
         }
-        NativeFn::DataViewGetFloat32 => {
+        TypedArrayFn::DataViewGetFloat32 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 4)?;
             let v = if le {
@@ -1514,7 +1422,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(f64::from(v)))
         }
-        NativeFn::DataViewGetFloat64 => {
+        TypedArrayFn::DataViewGetFloat64 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 8)?;
             let v = if le {
@@ -1524,7 +1432,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(v))
         }
-        NativeFn::DataViewGetBigInt64 => {
+        TypedArrayFn::DataViewGetBigInt64 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 8)?;
             let v = if le {
@@ -1534,7 +1442,7 @@ pub fn call_typed_array_native(
             };
             Ok(rt.alloc_bigint(JsBigInt::from_i64(v)))
         }
-        NativeFn::DataViewGetBigUint64 => {
+        TypedArrayFn::DataViewGetBigUint64 => {
             let le = rt.to_boolean(arg(1));
             let b = dv_read_bytes(rt, this_arg, arg(0), 8)?;
             let v = if le {
@@ -1544,39 +1452,39 @@ pub fn call_typed_array_native(
             };
             Ok(rt.alloc_bigint(JsBigInt::from_u64(v)))
         }
-        NativeFn::DataViewSetInt8 => {
+        TypedArrayFn::DataViewSetInt8 => {
             let v = (to_int32(rt.to_number(arg(1))?) as i8) as u8;
             dv_write_bytes(rt, this_arg, arg(0), &[v])
         }
-        NativeFn::DataViewSetUint8 => {
+        TypedArrayFn::DataViewSetUint8 => {
             let v = to_uint32(rt.to_number(arg(1))?) as u8;
             dv_write_bytes(rt, this_arg, arg(0), &[v])
         }
-        NativeFn::DataViewSetInt16 => {
+        TypedArrayFn::DataViewSetInt16 => {
             let v = to_int32(rt.to_number(arg(1))?) as i16;
             let le = rt.to_boolean(arg(2));
             let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
-        NativeFn::DataViewSetUint16 => {
+        TypedArrayFn::DataViewSetUint16 => {
             let v = to_uint32(rt.to_number(arg(1))?) as u16;
             let le = rt.to_boolean(arg(2));
             let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
-        NativeFn::DataViewSetInt32 => {
+        TypedArrayFn::DataViewSetInt32 => {
             let v = to_int32(rt.to_number(arg(1))?);
             let le = rt.to_boolean(arg(2));
             let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
-        NativeFn::DataViewSetUint32 => {
+        TypedArrayFn::DataViewSetUint32 => {
             let v = to_uint32(rt.to_number(arg(1))?);
             let le = rt.to_boolean(arg(2));
             let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
-        NativeFn::DataViewSetFloat16 => {
+        TypedArrayFn::DataViewSetFloat16 => {
             let bits = f64_to_f16_bits(rt.to_number(arg(1))?);
             let le = rt.to_boolean(arg(2));
             let bytes = if le {
@@ -1586,26 +1494,26 @@ pub fn call_typed_array_native(
             };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
-        NativeFn::DataViewSetFloat32 => {
+        TypedArrayFn::DataViewSetFloat32 => {
             let v = rt.to_number(arg(1))? as f32;
             let le = rt.to_boolean(arg(2));
             let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
-        NativeFn::DataViewSetFloat64 => {
+        TypedArrayFn::DataViewSetFloat64 => {
             let v = rt.to_number(arg(1))?;
             let le = rt.to_boolean(arg(2));
             let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
-        NativeFn::DataViewSetBigInt64 => {
+        TypedArrayFn::DataViewSetBigInt64 => {
             let bi = rt.to_bigint(arg(1))?;
             let v = bi.to_i64_wrapping();
             let le = rt.to_boolean(arg(2));
             let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
-        NativeFn::DataViewSetBigUint64 => {
+        TypedArrayFn::DataViewSetBigUint64 => {
             let bi = rt.to_bigint(arg(1))?;
             let v = bi.to_u64_wrapping();
             let le = rt.to_boolean(arg(2));
@@ -1614,12 +1522,11 @@ pub fn call_typed_array_native(
         }
 
         // ---- TypedArray constructors & statics ----
-        NativeFn::TypedArrayBaseCtor => {
+        TypedArrayFn::BaseCtor => {
             rt.throw_type_error("Abstract class TypedArray not directly constructable");
             Err(JsThrow)
         }
-        NativeFn::TypedArrayCtor(kind) => construct_typed_array(rt, kind, args, is_construct),
-        NativeFn::TypedArrayOf => {
+        TypedArrayFn::Of => {
             if !rt.is_constructor(this_arg) {
                 rt.throw_type_error("TypedArray.of requires a constructor");
                 return Err(JsThrow);
@@ -1627,18 +1534,16 @@ pub fn call_typed_array_native(
             let len_v = JsValue::from_number(args.len() as f64);
             let out = rt.construct_value(this_arg, &[len_v])?;
             let (out_ref, _) = require_typed_array(rt, out)?;
-            let saved = rt.shadow.sp();
-            rt.root_push(out)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(out)?;
+
                 for (i, &v) in args.iter().enumerate() {
                     write_typed_array_elem(rt, out_ref, i, v)?;
                 }
                 Ok(out)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
-        NativeFn::TypedArrayFrom => {
+        TypedArrayFn::From => {
             if !rt.is_constructor(this_arg) {
                 rt.throw_type_error("TypedArray.from requires a constructor");
                 return Err(JsThrow);
@@ -1651,11 +1556,10 @@ pub fn call_typed_array_native(
                 rt.throw_type_error("TypedArray.from mapFn is not callable");
                 return Err(JsThrow);
             }
-            let saved = rt.shadow.sp();
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
                 rt.root_push(this_arg)?;
                 rt.root_push(src)?;
-                let (_, _, items_ref) = alloc_rooted_empty_array(rt)?;
+                let (_, items_ref) = alloc_rooted_empty_array(rt)?;
                 if let Some(m) = rt.get_method(src, SYM_WK_ITERATOR)? {
                     let iter = rt.call_value(m, src, &[])?;
                     rt.root_push(iter)?;
@@ -1693,24 +1597,22 @@ pub fn call_typed_array_native(
                     write_typed_array_elem(rt, out_ref, i, val)?;
                 }
                 Ok(out)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
 
         // ---- TypedArray.prototype accessors ----
-        NativeFn::TypedArrayProtoBuffer => {
+        TypedArrayFn::ProtoBuffer => {
             let (_, ta) = require_typed_array_raw(rt, this_arg)?;
             Ok(JsValue::from_object(ta.buffer))
         }
-        NativeFn::TypedArrayProtoByteLength => {
+        TypedArrayFn::ProtoByteLength => {
             let (_, ta) = require_typed_array_raw(rt, this_arg)?;
             let live_len = typed_array_effective_len(&rt.heap, ta);
             Ok(JsValue::from_number(
                 (live_len * ta.kind.elem_size()) as f64,
             ))
         }
-        NativeFn::TypedArrayProtoByteOffset => {
+        TypedArrayFn::ProtoByteOffset => {
             let (_, ta) = require_typed_array_raw(rt, this_arg)?;
             let off = if typed_array_live_len(&rt.heap, ta).is_some() {
                 ta.byte_offset
@@ -1719,12 +1621,12 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(off as f64))
         }
-        NativeFn::TypedArrayProtoLength => {
+        TypedArrayFn::ProtoLength => {
             let (_, ta) = require_typed_array_raw(rt, this_arg)?;
             let live_len = typed_array_effective_len(&rt.heap, ta);
             Ok(JsValue::from_number(live_len as f64))
         }
-        NativeFn::TypedArrayProtoToStringTag => {
+        TypedArrayFn::ProtoToStringTag => {
             if let Some(r) = this_arg.as_object_ref()
                 && let ObjectKind::TypedArray(ta) = &rt.heap.get_object(r).kind
             {
@@ -1734,7 +1636,7 @@ pub fn call_typed_array_native(
         }
 
         // ---- TypedArray.prototype methods ----
-        NativeFn::TypedArrayProtoSet => {
+        TypedArrayFn::ProtoSet => {
             let (dst_ref, dst_ta) = require_typed_array(rt, this_arg)?;
             let offset_f = if args.len() >= 2 && !args[1].is_undefined() {
                 to_integer_or_infinity(rt.to_number(args[1])?)
@@ -1831,7 +1733,7 @@ pub fn call_typed_array_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::TypedArrayProtoSubarray => {
+        TypedArrayFn::ProtoSubarray => {
             let (_, ta) = require_typed_array_raw(rt, this_arg)?;
             let live_len = typed_array_effective_len(&rt.heap, ta) as isize;
             let start = if arg(0).is_undefined() {
@@ -1853,7 +1755,7 @@ pub fn call_typed_array_native(
             let sub = alloc_typed_array_ex(rt, ta.kind, ta.buffer, new_off, new_len, auto_length);
             Ok(JsValue::from_object(sub))
         }
-        NativeFn::TypedArrayProtoSlice => {
+        TypedArrayFn::ProtoSlice => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let len = ta.length as isize;
             let start = if arg(0).is_undefined() {
@@ -1873,19 +1775,17 @@ pub fn call_typed_array_native(
             let ab = alloc_array_buffer(rt, count * elem_size)?;
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, count);
             let out_val = JsValue::from_object(out_ref);
-            let saved = rt.shadow.sp();
-            rt.root_push(out_val)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(out_val)?;
+
                 for i in 0..count {
                     let v = read_typed_array_elem(rt, ta_ref, begin + i);
                     write_typed_array_elem(rt, out_ref, i, v)?;
                 }
                 Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
-        NativeFn::TypedArrayProtoFill => {
+        TypedArrayFn::ProtoFill => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let len = ta.length as isize;
             let val = arg(0);
@@ -1906,7 +1806,7 @@ pub fn call_typed_array_native(
             }
             Ok(this_arg)
         }
-        NativeFn::TypedArrayProtoCopyWithin => {
+        TypedArrayFn::ProtoCopyWithin => {
             let (_, ta) = require_typed_array(rt, this_arg)?;
             let Some(init_len) = typed_array_live_len(&rt.heap, ta) else {
                 rt.throw_type_error("TypedArray buffer is detached or out of bounds");
@@ -1947,7 +1847,7 @@ pub fn call_typed_array_native(
             }
             Ok(this_arg)
         }
-        NativeFn::TypedArrayProtoMap => {
+        TypedArrayFn::ProtoMap => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -1958,9 +1858,9 @@ pub fn call_typed_array_native(
             let ab = alloc_array_buffer(rt, ta.length * ta.kind.elem_size())?;
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
-            let saved = rt.shadow.sp();
-            rt.root_push(out_val)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(out_val)?;
+
                 for i in 0..ta.length {
                     let v = read_typed_array_elem(rt, ta_ref, i);
                     let mapped =
@@ -1968,11 +1868,9 @@ pub fn call_typed_array_native(
                     write_typed_array_elem(rt, out_ref, i, mapped)?;
                 }
                 Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
-        NativeFn::TypedArrayProtoFilter => {
+        TypedArrayFn::ProtoFilter => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -1980,37 +1878,33 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             let cb_this = arg(1);
-            let (saved, _, kept_ref) = alloc_rooted_empty_array(rt)?;
-            let res = (|| -> JsResult<JsValue> {
-                for i in 0..ta.length {
-                    let v = read_typed_array_elem(rt, ta_ref, i);
-                    let keep =
-                        rt.call_value(cb, cb_this, &[v, JsValue::from_number(i as f64), this_arg])?;
-                    if rt.to_boolean(keep) {
-                        push_array_elem(rt, kept_ref, v);
-                    }
+            let (_, kept_ref) = alloc_rooted_empty_array(rt)?;
+            for i in 0..ta.length {
+                let v = read_typed_array_elem(rt, ta_ref, i);
+                let keep =
+                    rt.call_value(cb, cb_this, &[v, JsValue::from_number(i as f64), this_arg])?;
+                if rt.to_boolean(keep) {
+                    push_array_elem(rt, kept_ref, v);
                 }
-                let klen = match &rt.heap.get_object(kept_ref).kind {
-                    ObjectKind::Array(e) => e.len(),
-                    _ => 0,
+            }
+            let klen = match &rt.heap.get_object(kept_ref).kind {
+                ObjectKind::Array(e) => e.len(),
+                _ => 0,
+            };
+            let ab = alloc_array_buffer(rt, klen * ta.kind.elem_size())?;
+            let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, klen);
+            let out_val = JsValue::from_object(out_ref);
+            rt.root_push(out_val)?;
+            for i in 0..klen {
+                let v = match &rt.heap.get_object(kept_ref).kind {
+                    ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
+                    _ => JsValue::UNDEFINED,
                 };
-                let ab = alloc_array_buffer(rt, klen * ta.kind.elem_size())?;
-                let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, klen);
-                let out_val = JsValue::from_object(out_ref);
-                rt.root_push(out_val)?;
-                for i in 0..klen {
-                    let v = match &rt.heap.get_object(kept_ref).kind {
-                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    write_typed_array_elem(rt, out_ref, i, v)?;
-                }
-                Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+                write_typed_array_elem(rt, out_ref, i, v)?;
+            }
+            Ok(out_val)
         }
-        NativeFn::TypedArrayProtoForEach => {
+        TypedArrayFn::ProtoForEach => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -2024,20 +1918,20 @@ pub fn call_typed_array_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::TypedArrayProtoReduce | NativeFn::TypedArrayProtoReduceRight => {
+        TypedArrayFn::ProtoReduce | TypedArrayFn::ProtoReduceRight => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
                 rt.throw_type_error("TypedArray reduce callback is not a function");
                 return Err(JsThrow);
             }
-            let right = func == NativeFn::TypedArrayProtoReduceRight;
+            let right = func == TypedArrayFn::ProtoReduceRight;
             let has_init = args.len() >= 2;
             if ta.length == 0 && !has_init {
                 rt.throw_type_error("Reduce of empty typed array with no initial value");
                 return Err(JsThrow);
             }
-            let saved = rt.shadow.sp();
+            let acc_slot = rt.shadow.sp();
             let mut acc = if has_init {
                 args[1]
             } else if right {
@@ -2046,36 +1940,32 @@ pub fn call_typed_array_native(
                 read_typed_array_elem(rt, ta_ref, 0)
             };
             rt.root_push(acc)?;
-            let res = (|| -> JsResult<JsValue> {
-                if right {
-                    let end = if has_init { ta.length } else { ta.length - 1 };
-                    for i in (0..end).rev() {
-                        let v = read_typed_array_elem(rt, ta_ref, i);
-                        acc = rt.call_value(
-                            cb,
-                            JsValue::UNDEFINED,
-                            &[acc, v, JsValue::from_number(i as f64), this_arg],
-                        )?;
-                        rt.shadow.set(saved, acc);
-                    }
-                } else {
-                    let start = usize::from(!has_init);
-                    for i in start..ta.length {
-                        let v = read_typed_array_elem(rt, ta_ref, i);
-                        acc = rt.call_value(
-                            cb,
-                            JsValue::UNDEFINED,
-                            &[acc, v, JsValue::from_number(i as f64), this_arg],
-                        )?;
-                        rt.shadow.set(saved, acc);
-                    }
+            if right {
+                let end = if has_init { ta.length } else { ta.length - 1 };
+                for i in (0..end).rev() {
+                    let v = read_typed_array_elem(rt, ta_ref, i);
+                    acc = rt.call_value(
+                        cb,
+                        JsValue::UNDEFINED,
+                        &[acc, v, JsValue::from_number(i as f64), this_arg],
+                    )?;
+                    rt.shadow.set(acc_slot, acc);
                 }
-                Ok(acc)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            } else {
+                let start = usize::from(!has_init);
+                for i in start..ta.length {
+                    let v = read_typed_array_elem(rt, ta_ref, i);
+                    acc = rt.call_value(
+                        cb,
+                        JsValue::UNDEFINED,
+                        &[acc, v, JsValue::from_number(i as f64), this_arg],
+                    )?;
+                    rt.shadow.set(acc_slot, acc);
+                }
+            }
+            Ok(acc)
         }
-        NativeFn::TypedArrayProtoFind | NativeFn::TypedArrayProtoFindIndex => {
+        TypedArrayFn::ProtoFind | TypedArrayFn::ProtoFindIndex => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -2088,20 +1978,20 @@ pub fn call_typed_array_native(
                 let ok =
                     rt.call_value(cb, cb_this, &[v, JsValue::from_number(i as f64), this_arg])?;
                 if rt.to_boolean(ok) {
-                    return Ok(if func == NativeFn::TypedArrayProtoFind {
+                    return Ok(if func == TypedArrayFn::ProtoFind {
                         v
                     } else {
                         JsValue::from_number(i as f64)
                     });
                 }
             }
-            Ok(if func == NativeFn::TypedArrayProtoFind {
+            Ok(if func == TypedArrayFn::ProtoFind {
                 JsValue::UNDEFINED
             } else {
                 JsValue::from_i32(-1)
             })
         }
-        NativeFn::TypedArrayProtoEvery | NativeFn::TypedArrayProtoSome => {
+        TypedArrayFn::ProtoEvery | TypedArrayFn::ProtoSome => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -2109,7 +1999,7 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             let cb_this = arg(1);
-            let is_every = func == NativeFn::TypedArrayProtoEvery;
+            let is_every = func == TypedArrayFn::ProtoEvery;
             for i in 0..ta.length {
                 let v = read_typed_array_elem(rt, ta_ref, i);
                 let res_v =
@@ -2124,7 +2014,7 @@ pub fn call_typed_array_native(
             }
             Ok(JsValue::from_bool(is_every))
         }
-        NativeFn::TypedArrayProtoIncludes | NativeFn::TypedArrayProtoIndexOf => {
+        TypedArrayFn::ProtoIncludes | TypedArrayFn::ProtoIndexOf => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let search = arg(0);
             let from = if args.len() >= 2 && !args[1].is_undefined() {
@@ -2135,7 +2025,7 @@ pub fn call_typed_array_native(
             } else {
                 0
             };
-            let is_inc = func == NativeFn::TypedArrayProtoIncludes;
+            let is_inc = func == TypedArrayFn::ProtoIncludes;
             for i in from..ta.length {
                 let v = read_typed_array_elem(rt, ta_ref, i);
                 let eq = if is_inc {
@@ -2157,7 +2047,7 @@ pub fn call_typed_array_native(
                 JsValue::from_i32(-1)
             })
         }
-        NativeFn::TypedArrayProtoLastIndexOf => {
+        TypedArrayFn::ProtoLastIndexOf => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             if ta.length == 0 {
                 return Ok(JsValue::from_i32(-1));
@@ -2185,7 +2075,7 @@ pub fn call_typed_array_native(
             }
             Ok(JsValue::from_i32(-1))
         }
-        NativeFn::TypedArrayProtoJoin => {
+        TypedArrayFn::ProtoJoin => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let sep = if arg(0).is_undefined() {
                 ",".to_owned()
@@ -2199,7 +2089,7 @@ pub fn call_typed_array_native(
             }
             Ok(rt.alloc_string(parts.join(&sep)))
         }
-        NativeFn::TypedArrayProtoReverse => {
+        TypedArrayFn::ProtoReverse => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let half = ta.length / 2;
             for i in 0..half {
@@ -2211,7 +2101,7 @@ pub fn call_typed_array_native(
             }
             Ok(this_arg)
         }
-        NativeFn::TypedArrayProtoSort => {
+        TypedArrayFn::ProtoSort => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let cmp_fn = arg(0);
             if !cmp_fn.is_undefined() && !rt.is_callable(cmp_fn) {
@@ -2301,58 +2191,26 @@ pub fn call_typed_array_native(
             }
 
             // Custom JS comparator: root a single snapshot Array (O(1) shadow-stack slots).
-            let (saved, snap_val, snap_ref) = alloc_rooted_empty_array(rt)?;
-            let _ = snap_val;
+            let (_snap_val, snap_ref) = alloc_rooted_empty_array(rt)?;
             for i in 0..ta.length {
                 let v = read_typed_array_elem(rt, ta_ref, i);
                 if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(snap_ref).kind {
                     elems.push(v);
                 }
             }
-            let res = (|| -> JsResult<()> {
-                let n = ta.length;
-                for i in 1..n {
-                    let key = match &rt.heap.get_object(snap_ref).kind {
-                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    let mut j = i;
-                    while j > 0 {
-                        let prev = match &rt.heap.get_object(snap_ref).kind {
-                            ObjectKind::Array(e) => e.get_val(j - 1).unwrap_or(JsValue::UNDEFINED),
-                            _ => JsValue::UNDEFINED,
-                        };
-                        let ord_v = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[prev, key])?;
-                        let ord = rt.to_number(ord_v)?;
-                        if ord > 0.0 {
-                            if let ObjectKind::Array(e) = &mut rt.heap.get_object_mut(snap_ref).kind
-                            {
-                                e.set_val(j, prev);
-                            }
-                            j -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if let ObjectKind::Array(e) = &mut rt.heap.get_object_mut(snap_ref).kind {
-                        e.set_val(j, key);
-                    }
-                }
-                for i in 0..n {
-                    let v = match &rt.heap.get_object(snap_ref).kind {
-                        ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    write_typed_array_elem(rt, ta_ref, i, v)?;
-                }
-                Ok(())
-            })();
-            rt.shadow.pop_to(saved);
-            res?;
+            let n = ta.length;
+            crate::builtins::array::sort_values_stable(rt, snap_ref, cmp_fn)?;
+            for i in 0..n {
+                let v = match &rt.heap.get_object(snap_ref).kind {
+                    ObjectKind::Array(e) => e.get_val(i).unwrap_or(JsValue::UNDEFINED),
+                    _ => JsValue::UNDEFINED,
+                };
+                write_typed_array_elem(rt, ta_ref, i, v)?;
+            }
             Ok(this_arg)
         }
-        NativeFn::TypedArrayProtoFindLast | NativeFn::TypedArrayProtoFindLastIndex => {
-            let is_index = matches!(func, NativeFn::TypedArrayProtoFindLastIndex);
+        TypedArrayFn::ProtoFindLast | TypedArrayFn::ProtoFindLastIndex => {
+            let is_index = matches!(func, TypedArrayFn::ProtoFindLastIndex);
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let cb = arg(0);
             if !rt.is_callable(cb) {
@@ -2384,25 +2242,23 @@ pub fn call_typed_array_native(
                 JsValue::UNDEFINED
             })
         }
-        NativeFn::TypedArrayProtoToReversed => {
+        TypedArrayFn::ProtoToReversed => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let elem_size = ta.kind.elem_size();
             let ab = alloc_array_buffer(rt, ta.length * elem_size)?;
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
-            let saved = rt.shadow.sp();
-            rt.root_push(out_val)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(out_val)?;
+
                 for i in 0..ta.length {
                     let v = read_typed_array_elem(rt, ta_ref, ta.length - 1 - i);
                     write_typed_array_elem(rt, out_ref, i, v)?;
                 }
                 Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
-        NativeFn::TypedArrayProtoToSorted => {
+        TypedArrayFn::ProtoToSorted => {
             let cmp_fn = arg(0);
             if !cmp_fn.is_undefined() && !rt.is_callable(cmp_fn) {
                 rt.throw_type_error("TypedArray.prototype.toSorted comparator must be a function");
@@ -2422,20 +2278,11 @@ pub fn call_typed_array_native(
             }
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
-            let saved = rt.shadow.sp();
             rt.root_push(out_val)?;
             let _ = ta_ref;
-            let res = call_typed_array_native(
-                rt,
-                NativeFn::TypedArrayProtoSort,
-                out_val,
-                &[cmp_fn],
-                false,
-            );
-            rt.shadow.pop_to(saved);
-            res
+            call_typed_array_native(rt, TypedArrayFn::ProtoSort, out_val, &[cmp_fn], false)
         }
-        NativeFn::TypedArrayProtoWith => {
+        TypedArrayFn::ProtoWith => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let rel = to_integer_or_infinity(rt.to_number(arg(0))?);
             let actual = if rel >= 0.0 {
@@ -2450,9 +2297,9 @@ pub fn call_typed_array_native(
             } else {
                 JsValue::from_number(rt.to_number(arg(1))?)
             };
-            let saved = rt.shadow.sp();
-            rt.root_push(coerced)?;
-            let res = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(coerced)?;
+
                 let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
                     rt.throw_type_error("TypedArray buffer is detached or out of bounds");
                     return Err(JsThrow);
@@ -2476,11 +2323,9 @@ pub fn call_typed_array_native(
                     write_typed_array_elem(rt, out_ref, i, v)?;
                 }
                 Ok(out_val)
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            })
         }
-        NativeFn::TypedArrayProtoAt => {
+        TypedArrayFn::ProtoAt => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let rel = to_integer_or_infinity(rt.to_number(arg(0))?);
             let k = if rel >= 0.0 {
@@ -2493,16 +2338,12 @@ pub fn call_typed_array_native(
             }
             Ok(read_typed_array_elem(rt, ta_ref, k as usize))
         }
-        NativeFn::TypedArrayProtoKeys => create_ta_iterator(rt, this_arg, IterKind::TypedArrayKeys),
-        NativeFn::TypedArrayProtoValues => {
-            create_ta_iterator(rt, this_arg, IterKind::TypedArrayValues)
-        }
-        NativeFn::TypedArrayProtoEntries => {
-            create_ta_iterator(rt, this_arg, IterKind::TypedArrayEntries)
-        }
+        TypedArrayFn::ProtoKeys => create_ta_iterator(rt, this_arg, IterKind::TypedArrayKeys),
+        TypedArrayFn::ProtoValues => create_ta_iterator(rt, this_arg, IterKind::TypedArrayValues),
+        TypedArrayFn::ProtoEntries => create_ta_iterator(rt, this_arg, IterKind::TypedArrayEntries),
 
         // ---- SharedArrayBuffer ----
-        NativeFn::SharedArrayBufferCtor => {
+        TypedArrayFn::SharedArrayBufferCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor SharedArrayBuffer requires 'new'");
                 return Err(JsThrow);
@@ -2524,7 +2365,7 @@ pub fn call_typed_array_native(
             let sab = alloc_shared_array_buffer(rt, byte_len, max_byte_len, growable)?;
             Ok(JsValue::from_object(sab))
         }
-        NativeFn::SharedArrayBufferProtoByteLength => {
+        TypedArrayFn::SharedArrayBufferProtoByteLength => {
             let sab_ref = require_shared_array_buffer(rt, this_arg)?;
             let len = match &rt.heap.get_object(sab_ref).kind {
                 ObjectKind::SharedArrayBuffer(sab) => sab.data.len(),
@@ -2532,7 +2373,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(len as f64))
         }
-        NativeFn::SharedArrayBufferProtoMaxByteLength => {
+        TypedArrayFn::SharedArrayBufferProtoMaxByteLength => {
             let sab_ref = require_shared_array_buffer(rt, this_arg)?;
             let len = match &rt.heap.get_object(sab_ref).kind {
                 ObjectKind::SharedArrayBuffer(sab) => sab.max_byte_length,
@@ -2540,7 +2381,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_number(len as f64))
         }
-        NativeFn::SharedArrayBufferProtoGrowable => {
+        TypedArrayFn::SharedArrayBufferProtoGrowable => {
             let sab_ref = require_shared_array_buffer(rt, this_arg)?;
             let g = match &rt.heap.get_object(sab_ref).kind {
                 ObjectKind::SharedArrayBuffer(sab) => sab.growable,
@@ -2548,7 +2389,7 @@ pub fn call_typed_array_native(
             };
             Ok(JsValue::from_bool(g))
         }
-        NativeFn::SharedArrayBufferProtoGrow => {
+        TypedArrayFn::SharedArrayBufferProtoGrow => {
             let sab_ref = require_shared_array_buffer(rt, this_arg)?;
             let (growable, max_len) = match &rt.heap.get_object(sab_ref).kind {
                 ObjectKind::SharedArrayBuffer(sab) => (sab.growable, sab.max_byte_length),
@@ -2573,7 +2414,7 @@ pub fn call_typed_array_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::SharedArrayBufferProtoSlice => {
+        TypedArrayFn::SharedArrayBufferProtoSlice => {
             let sab_ref = require_shared_array_buffer(rt, this_arg)?;
             let len = match &rt.heap.get_object(sab_ref).kind {
                 ObjectKind::SharedArrayBuffer(sab) => sab.data.len() as isize,
@@ -2666,7 +2507,7 @@ pub fn call_typed_array_native(
         }
 
         // ---- Atomics ----
-        NativeFn::AtomicsLoad => {
+        TypedArrayFn::AtomicsLoad => {
             let (_, ta) = validate_integer_typed_array(rt, arg(0))?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
             // Re-validate buffer after `ToIndex` in case user `valueOf()` detached it.
@@ -2676,7 +2517,7 @@ pub fn call_typed_array_native(
             };
             Ok(bits_to_atomic_jsval(rt, ta.kind, bits))
         }
-        NativeFn::AtomicsStore => {
+        TypedArrayFn::AtomicsStore => {
             let (_, ta) = validate_integer_typed_array(rt, arg(0))?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
             let val = arg(2);
@@ -2706,22 +2547,24 @@ pub fn call_typed_array_native(
             write_atomic_bits(rt, &ta, idx, bits)?;
             Ok(ret)
         }
-        NativeFn::AtomicsAdd
-        | NativeFn::AtomicsSub
-        | NativeFn::AtomicsAnd
-        | NativeFn::AtomicsOr
-        | NativeFn::AtomicsXor
-        | NativeFn::AtomicsExchange => atomics_read_modify_write(rt, func, arg(0), arg(1), arg(2)),
-        NativeFn::AtomicsCompareExchange => {
+        TypedArrayFn::AtomicsAdd
+        | TypedArrayFn::AtomicsSub
+        | TypedArrayFn::AtomicsAnd
+        | TypedArrayFn::AtomicsOr
+        | TypedArrayFn::AtomicsXor
+        | TypedArrayFn::AtomicsExchange => {
+            atomics_read_modify_write(rt, func, arg(0), arg(1), arg(2))
+        }
+        TypedArrayFn::AtomicsCompareExchange => {
             atomics_compare_exchange(rt, arg(0), arg(1), arg(2), arg(3))
         }
-        NativeFn::AtomicsIsLockFree => {
+        TypedArrayFn::AtomicsIsLockFree => {
             let n = to_integer_or_infinity(rt.to_number(arg(0))?);
             Ok(JsValue::from_bool(
                 matches!(n as i64, 1 | 2 | 4 | 8) && n.fract() == 0.0,
             ))
         }
-        NativeFn::AtomicsPause => {
+        TypedArrayFn::AtomicsPause => {
             let v = arg(0);
             if !v.is_undefined() {
                 let Some(n) = v.as_number() else {
@@ -2735,7 +2578,7 @@ pub fn call_typed_array_native(
             }
             Ok(JsValue::UNDEFINED)
         }
-        NativeFn::AtomicsNotify => {
+        TypedArrayFn::AtomicsNotify => {
             let (_, ta) = validate_waitable_typed_array(rt, arg(0), false)?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
             let count_arg = arg(2);
@@ -2772,8 +2615,7 @@ pub fn call_typed_array_native(
             }
             let woken_count = woken.len();
             if woken_count > 0 {
-                let saved = rt.shadow.sp();
-                let res = (|| -> JsResult<()> {
+                let res = rt.with_shadow_scope(|rt| -> JsResult<()> {
                     for w in &woken {
                         rt.root_push(w.resolve_fn)?;
                     }
@@ -2786,13 +2628,12 @@ pub fn call_typed_array_native(
                         let _ = rt.call_value(w.resolve_fn, JsValue::UNDEFINED, &[ok_str]);
                     }
                     Ok(())
-                })();
-                rt.shadow.pop_to(saved);
+                });
                 res?;
             }
             Ok(JsValue::from_number(woken_count as f64))
         }
-        NativeFn::AtomicsWait => {
+        TypedArrayFn::AtomicsWait => {
             let (_, ta) = validate_waitable_typed_array(rt, arg(0), true)?;
             let _idx = validate_atomic_access(rt, &ta, arg(1))?;
             if ta.kind == TypedArrayKind::BigInt64 {
@@ -2805,7 +2646,7 @@ pub fn call_typed_array_native(
             rt.throw_type_error("Atomics.wait cannot be called in this context");
             Err(JsThrow)
         }
-        NativeFn::AtomicsWaitAsync => {
+        TypedArrayFn::AtomicsWaitAsync => {
             let (ta_ref, ta) = validate_waitable_typed_array(rt, arg(0), true)?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
             // Per ECMA-262 DoWait, coerce both `value` and `timeout` before loading the element.
@@ -2840,9 +2681,9 @@ pub fn call_typed_array_native(
             };
             let res_obj = rt.alloc_ordinary_object();
             let res_ref = res_obj.as_object_ref().unwrap();
-            let saved = rt.shadow.sp();
-            rt.root_push(res_obj)?;
-            let out = (|| -> JsResult<JsValue> {
+            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                rt.root_push(res_obj)?;
+
                 let sym_async = rt.interner.intern("async");
                 let sym_value = rt.interner.intern("value");
                 if !equal {
@@ -2913,11 +2754,8 @@ pub fn call_typed_array_native(
                     PropertyAttrs::DATA_DEFAULT,
                 );
                 Ok(res_obj)
-            })();
-            rt.shadow.pop_to(saved);
-            out
+            })
         }
-        _ => unreachable!("unexpected NativeFn in call_typed_array_native"),
     }
 }
 
@@ -3073,7 +2911,7 @@ fn jsval_to_atomic_bits(rt: &mut Runtime, kind: TypedArrayKind, v: JsValue) -> J
 
 fn atomics_read_modify_write(
     rt: &mut Runtime,
-    op: NativeFn,
+    op: TypedArrayFn,
     ta_val: JsValue,
     idx_val: JsValue,
     rhs_val: JsValue,
@@ -3086,12 +2924,12 @@ fn atomics_read_modify_write(
         return Err(JsThrow);
     };
     let next = match op {
-        NativeFn::AtomicsAdd => old.wrapping_add(rhs),
-        NativeFn::AtomicsSub => old.wrapping_sub(rhs),
-        NativeFn::AtomicsAnd => old & rhs,
-        NativeFn::AtomicsOr => old | rhs,
-        NativeFn::AtomicsXor => old ^ rhs,
-        NativeFn::AtomicsExchange => rhs,
+        TypedArrayFn::AtomicsAdd => old.wrapping_add(rhs),
+        TypedArrayFn::AtomicsSub => old.wrapping_sub(rhs),
+        TypedArrayFn::AtomicsAnd => old & rhs,
+        TypedArrayFn::AtomicsOr => old | rhs,
+        TypedArrayFn::AtomicsXor => old ^ rhs,
+        TypedArrayFn::AtomicsExchange => rhs,
         _ => unreachable!(),
     };
     write_atomic_bits(rt, &ta, idx, next)?;

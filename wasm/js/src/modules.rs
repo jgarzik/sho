@@ -182,8 +182,8 @@ fn collect_var_names_in_stmt(stmt: &Stmt, out: &mut Vec<String>) {
 }
 
 fn resolve_spec(rt: &mut Runtime, referrer: Option<&str>, spec: &str) -> String {
-    if rt.node.is_some() {
-        crate::node::loader::resolve_node_esm_specifier(rt, referrer, spec)
+    if let Some(resolve) = rt.host_hooks.on_resolve_module {
+        resolve(rt, referrer, spec)
     } else {
         resolve_specifier(referrer, spec)
     }
@@ -227,8 +227,8 @@ fn parse_graph(
         return Ok(());
     }
     if !rt.module_sources.contains_key(spec)
-        && rt.node.is_some()
-        && crate::node::loader::load_node_esm_or_synthetic(rt, spec)?
+        && let Some(load) = rt.host_hooks.on_load_module
+        && load(rt, spec)?
     {
         return Ok(());
     }
@@ -238,9 +238,8 @@ fn parse_graph(
     };
     let prog = match parse_module_with_lazy(&src, rt.lazy_parse_config) {
         Ok(p) => p,
-        Err(msg) => {
-            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
-            rt.throw_syntax_error(clean);
+        Err(err) => {
+            rt.throw_compile_error(&err);
             return Err(JsThrow);
         }
     };
@@ -345,12 +344,9 @@ pub fn get_or_build_namespace(rt: &mut Runtime, spec: &str) -> JsResult<GcRef> {
     }
 
     let ns_ref = rt.alloc_object_with_proto(None);
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(JsValue::from_object(ns_ref)).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
-    let build_res = (|| -> JsResult<()> {
+    let build_res = rt.with_shadow_scope(|rt| -> JsResult<()> {
+        rt.root_push(JsValue::from_object(ns_ref))?;
+
         for (name, target) in entries {
             let sym = rt.interner.intern(&name);
             match target {
@@ -388,8 +384,7 @@ pub fn get_or_build_namespace(rt: &mut Runtime, spec: &str) -> JsResult<GcRef> {
         );
         rt.heap.get_object_mut(ns_ref).extensible = false;
         Ok(())
-    })();
-    rt.shadow.pop_to(saved);
+    });
     build_res?;
 
     if let Some(rec) = rt.module_records.get_mut(spec) {
@@ -672,26 +667,23 @@ fn link_new_modules_inner(
         // Root `env` and `meta_ref` across GC-triggering allocations until inserted into
         // `rt.module_records`.
         let saved = rt.shadow.sp();
-        if rt.shadow.push(JsValue::from_object(env)).is_none() {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root_push(JsValue::from_object(env))?;
         // Allocate `import.meta` (`{ url, filename, dirname }` in Node mode).
         let meta_ref = rt.alloc_object_with_proto(None);
-        if rt.shadow.push(JsValue::from_object(meta_ref)).is_none() {
+        if rt.root_push(JsValue::from_object(meta_ref)).is_err() {
             rt.shadow.pop_to(saved);
-            rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
         let url_sym = rt.interner.intern("url");
-        let url_str = if rt.node.is_some() && spec.starts_with('/') {
+        let use_file_urls = rt.host_hooks.import_meta_file_urls && spec.starts_with('/');
+        let url_str = if use_file_urls {
             path_to_file_url_string(spec)
         } else {
             spec.clone()
         };
         let url_val = rt.alloc_string(url_str);
         rt.define_own_data_property(meta_ref, url_sym, url_val, PropertyAttrs::DATA_DEFAULT);
-        if rt.node.is_some() && spec.starts_with('/') {
+        if use_file_urls {
             let fn_sym = rt.interner.intern("filename");
             let fn_val = rt.alloc_string(spec.clone());
             rt.define_own_data_property(meta_ref, fn_sym, fn_val, PropertyAttrs::DATA_DEFAULT);
@@ -965,10 +957,7 @@ pub fn dynamic_import(
     let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let promise_val = JsValue::from_object(promise_ref);
     let saved = rt.shadow.sp();
-    if rt.shadow.push(promise_val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    rt.root_push(promise_val)?;
     match evaluate_module_entry(rt, &resolved) {
         Ok(ns_ref) => {
             rt.fulfill_promise(promise_ref, JsValue::from_object(ns_ref));

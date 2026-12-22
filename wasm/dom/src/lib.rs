@@ -2,7 +2,7 @@
 //! `sho` (`shomado_dom.wasm`).
 //!
 //! Design invariants:
-//! - Positive `i64` node handles ([`NodeId`]) pack a 32-bit generation above a
+//! - Positive `i64` node handles ([`NodeId`]) pack a 31-bit non-zero generation above a
 //!   32-bit dense slot index (`(gen << 32) | idx`). Zero represents null/absent.
 //! - Detached subtrees remain live until explicitly released via [`Dom::free`].
 //! - All string names and attribute keys/values live in a dense `Send + Sync`
@@ -28,9 +28,7 @@ pub use pool::{AtomId, StringPool};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
-/// Generational 64-bit DOM node handle (`(generation << 32) | slot_index`).
-/// `0` denotes the absent/null node.
-pub type NodeId = i64;
+pub use sho_abi::dom::{DomError, NodeId};
 
 /// Maximum live nodes permitted in a single [`Dom`] store.
 pub const MAX_NODES: usize = 100_000;
@@ -57,36 +55,6 @@ pub const MAX_REACTIONS: usize = 16_384;
 pub const MAX_SLOT_CHANGES: usize = 4_096;
 /// Maximum recent revision-to-node entries retained for incremental restyling.
 pub const MAX_CHANGES: usize = 4_096;
-
-/// Negative status codes returned across the Core 1.0 WASM `dom_*` ABI.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[repr(i32)]
-pub enum DomError {
-    /// Handle was freed or never existed (generation mismatch).
-    Stale = -1,
-    /// Operation violates DOM tree hierarchy or cycle constraints.
-    Hierarchy = -2,
-    /// Resource cap (nodes, depth, bytes, attributes, or tracked handles) exceeded.
-    Limit = -3,
-    /// Requested child, attribute, observer, or queue entry does not exist.
-    Missing = -4,
-    /// Invalid node kind, key, offset, UTF-8/UTF-16 encoding, or argument.
-    Invalid = -5,
-}
-
-impl DomError {
-    /// Short human-readable diagnostic message exposed via `dom_last_error_*`.
-    #[inline]
-    pub const fn message(self) -> &'static str {
-        match self {
-            Self::Stale => "stale or freed DOM handle",
-            Self::Hierarchy => "DOM hierarchy constraint violated",
-            Self::Limit => "DOM resource limit exceeded",
-            Self::Missing => "DOM target or entry not found",
-            Self::Invalid => "invalid DOM argument or encoding",
-        }
-    }
-}
 
 /// Result alias for [`Dom`] operations.
 pub type Result<T> = std::result::Result<T, DomError>;

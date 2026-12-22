@@ -13,21 +13,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use shoken::{
-    CapTable, DomainSpec, Engine, FS_FSYNC_DATA, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY,
-    FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE,
-    FS_UNLINK_DIR, FS_WRITE_APPEND, Kernel, MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES,
-    NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6, NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_NODELAY,
-    NET_OPT_REUSEADDR, NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET,
-    NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, NetPolicy, OP_CANCEL,
-    OP_DNS_RESOLVE, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR,
-    OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK, OP_FS_WRITE, OP_IO_CLOSE, OP_IPC_SEND, OP_NET_ACCEPT,
-    OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN,
-    OP_NET_SOCKET, OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT,
-    OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
-    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, ProcPolicy, RING_ECANCELED, RING_EINVAL,
-    RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK, Rights, Val,
+use shoken::abi::{
+    FS_FSYNC_DATA, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_READ, FS_OPEN_TRUNC,
+    FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_WRITE_APPEND,
+    MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6,
+    NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_NODELAY, NET_OPT_REUSEADDR, NET_SHUT_WR, NET_SOCK_DGRAM,
+    NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR,
+    NET_SOCKOPT_SET, OP_CANCEL, OP_DNS_RESOLVE, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ,
+    OP_FS_READDIR, OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK, OP_FS_WRITE, OP_IO_CLOSE, OP_IPC_SEND,
+    OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND,
+    OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN,
+    OP_PROC_WAIT, OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV,
+    PROC_INFO_STDIO, PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, RING_ECANCELED, RING_EINVAL,
+    RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK,
 };
+use shoken::{CapTable, DomainSpec, Engine, Kernel, NetPolicy, ProcPolicy, Rights, Val};
 
 struct TempDir(PathBuf);
 
@@ -398,6 +398,7 @@ fn fs_async_read_on_pipe_supports_op_cancel_and_domain_teardown() {
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
     // SAFETY: Kernel returned two open fds.
     let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the fresh write end returned by `pipe2`.
     let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
     // Guest arms a blocking OP_FS_READ(ud=100) on empty pipe alongside a 10ms OP_TIMEOUT(ud=200),
@@ -1134,10 +1135,12 @@ fn proc_info_stdio_and_default_deny_random_bytes() {
     let mut out_fds = [0i32; 2];
     // SAFETY: Valid 2-element fd arrays for `pipe2`.
     assert_eq!(
+        // SAFETY: `in_fds` is a valid 2-element `i32` array writable by `pipe2`.
         unsafe { libc::pipe2(in_fds.as_mut_ptr(), libc::O_CLOEXEC) },
         0
     );
     assert_eq!(
+        // SAFETY: `out_fds` is a valid 2-element `i32` array writable by `pipe2`.
         unsafe { libc::pipe2(out_fds.as_mut_ptr(), libc::O_CLOEXEC) },
         0
     );
@@ -1148,6 +1151,7 @@ fn proc_info_stdio_and_default_deny_random_bytes() {
             OwnedFd::from_raw_fd(in_fds[1]),
         )
     };
+    // SAFETY: `out_fds` holds two fresh pipe descriptors returned by `pipe2`.
     let (out_r, out_w) = unsafe {
         (
             OwnedFd::from_raw_fd(out_fds[0]),
@@ -1158,6 +1162,7 @@ fn proc_info_stdio_and_default_deny_random_bytes() {
     // Pre-write "to-guest" into stdin pipe.
     let msg = b"to-guest";
     assert_eq!(
+        // SAFETY: `in_w` is an open pipe fd and `msg` is a valid readable slice.
         unsafe { libc::write(in_w.as_raw_fd(), msg.as_ptr().cast(), msg.len()) },
         8
     );
@@ -1177,6 +1182,7 @@ fn proc_info_stdio_and_default_deny_random_bytes() {
     assert_eq!(out2.result, Ok(vec![Val::I32(1)]));
 
     let mut got = [0u8; 32];
+    // SAFETY: `out_r` is an open pipe fd and `got` is a valid writable 32-byte buffer.
     let n = unsafe { libc::read(out_r.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
     assert_eq!(n, 10);
     assert_eq!(&got[..10], b"from-guest");
@@ -1639,7 +1645,7 @@ fn op_io_close_cancels_inflight_socket_recv_and_sends_fin() {
 }
 
 #[test]
-fn host_io_external_review_regressions() {
+fn host_io_edge_case_regressions() {
     let tmp = TempDir::new("ext-review");
     let readdir_dir = tmp.path().join("rd");
     fs::create_dir(&readdir_dir).unwrap();
@@ -1957,13 +1963,14 @@ fn solo_wait_cancel_fifo_nonblocking_and_sync_direct_aux_regressions() {
         "#
     );
     let mut pfds = [0i32; 2];
-    // SAFETY: Valid 2-element fd array for `pipe2`.
     assert_eq!(
+        // SAFETY: `pfds` is a valid 2-element `i32` array writable by `pipe2`.
         unsafe { libc::pipe2(pfds.as_mut_ptr(), libc::O_CLOEXEC) },
         0
     );
     // SAFETY: Kernel returned two open fds.
     let rfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[0]) };
+    // SAFETY: `pfds[1]` is the fresh write end returned by `pipe2`.
     let _wfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[1]) };
 
     let kernel = Kernel::new(1);
@@ -2083,7 +2090,7 @@ fn solo_wait_cancel_fifo_nonblocking_and_sync_direct_aux_regressions() {
 }
 
 #[test]
-fn external_review_2026_12_18_fifo_writer_and_async_stat_readdir_regressions() {
+fn host_io_fifo_writer_and_async_stat_readdir_regressions() {
     let tmp = TempDir::new("ext-rev-1218");
     std::fs::write(tmp.path().join("alpha.txt"), b"hello").unwrap();
     let fifo_path = tmp.path().join("reader_writer.fifo");
@@ -2232,7 +2239,7 @@ fn external_review_2026_12_18_fifo_writer_and_async_stat_readdir_regressions() {
 
 #[test]
 fn host_io_wasi_sockopts_and_nonblock_recv() {
-    use shoken::{
+    use shoken::abi::{
         NET_OPT_IP_TTL, NET_OPT_SO_ERROR, NET_OPT_TCP_KEEPCNT, NET_OPT_TCP_KEEPIDLE,
         NET_OPT_TCP_KEEPINTVL, NET_RECV_NONBLOCK, NET_SOCKOPT_GET, NET_SOCKOPT_SET, OP_NET_SOCKOPT,
     };

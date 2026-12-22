@@ -1,0 +1,10 @@
+[package]
+name = "sho-http"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency no_std+alloc RFC 9110/9112 HTTP/1.1 codec shared across shomado components"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["rlib"]

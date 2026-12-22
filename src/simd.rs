@@ -348,6 +348,7 @@ pub(crate) unsafe extern "C" fn rt_simd_binary(
     };
     // SAFETY: Caller guarantees `a_ptr` and `b_ptr` point to readable 16-byte slots.
     let a = unsafe { load_v128(a_ptr) };
+    // SAFETY: JIT caller guarantees `b_ptr` points to a readable 16-byte `v128` operand slot.
     let b = unsafe { load_v128(b_ptr) };
     let res = match op {
         SimdBinOp::F32x4Min => {

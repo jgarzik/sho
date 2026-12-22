@@ -11,6 +11,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+sho-abi = { path = "../abi" }
+sho-guest = { path = "../guest" }
+
 [profile.release]
 opt-level = "s"
 lto = true

@@ -1,4 +1,26 @@
-use super::*;
+use super::abi::{
+    DomainCompletion, LogBuffer, WORKER_CANCEL_TAG, WORKER_IO_TAG_BASE, WORKER_TIMER_TAG_BASE,
+    WORKER_WAKE_TAG,
+};
+use super::dynamic::DomainDynamicCodeState;
+use super::io_ctx::{BlockingPool, DomainRingState, WorkerIoCtx};
+use super::ring::register_kernel_abi;
+use super::subfiber::abort_all_sub_fibers;
+use super::{DomainHandle, DomainOutcome, DomainSpec};
+use crate::fiber::{FiberStack, fiber_switch};
+use crate::ipc::{CapTable, ChannelEndpoint, DomainId, WakeFn, lock_unpoisoned};
+use crate::runtime::{Instance, LinkError, Val, VmCtx};
+use crate::trap::{
+    Trap, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
+};
+use crate::uring::{IoUring, IoUringFd, KernelTimespec, send_msg_ring_wakeup};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Scheduler & worker `io_uring` engine
@@ -471,22 +493,6 @@ unsafe extern "C" fn kernel_fuel_yield_hook(_ctx: *mut VmCtx) {
     let _ = current_fiber_yield(YieldReason::Preempt);
 }
 
-unsafe extern "C" fn kernel_bg_drain_hook(ctx: *mut VmCtx) {
-    let dc = ACTIVE_FIBER.with(|cell| {
-        let borrow = cell.borrow();
-        let active = borrow.as_ref()?;
-        // SAFETY: `exec_ptr` is exclusively owned by this active fiber.
-        Some(Arc::clone(unsafe { &(*active.exec_ptr).dynamic_code }))
-    });
-    let Some(dynamic_code) = dc else {
-        return;
-    };
-    // SAFETY: `rt_fuel_check` invokes this hook only when no `&mut Store` or
-    // `&mut StoreRuntime` alias is live on the call stack.
-    let store = unsafe { &mut *(*(*ctx).store_rt).store };
-    drain_bg_tierup_on_store(store, &dynamic_code);
-}
-
 #[inline(never)]
 pub(super) unsafe fn run_fiber_body(exec_ptr: *mut DomainExec) {
     // SAFETY: Fiber exclusively owns `entry_export`, `args`, `instance`, `outcome`.
@@ -606,13 +612,11 @@ impl Kernel {
         let dynamic_code = Arc::new(Mutex::new(DomainDynamicCodeState::new(
             spec.max_dynamic_modules,
             spec.max_dynamic_module_bytes,
-            spec.max_dynamic_code_bytes,
             spec.max_dynamic_instances,
             spec.max_dynamic_instance_bytes,
             spec.max_sub_fibers,
             spec.sub_fiber_stack_bytes,
             spec.precompiled_modules,
-            spec.code_cache,
         )));
 
         for (mod_name, _) in &spec.linked_modules {
@@ -642,17 +646,13 @@ impl Kernel {
         };
         let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (bg_ready_ptr, shared_code_bytes) = {
-            let dc = lock_unpoisoned(&dynamic_code);
-            (
-                dc.bg_mailbox.ready_flag_ptr(),
-                Arc::clone(&dc.total_code_bytes),
-            )
-        };
         instance.set_stack_bounds(stack.bounds());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
-        instance.set_bg_drain_hook(bg_ready_ptr, Some(kernel_bg_drain_hook));
-        instance.set_shared_code_budget(shared_code_bytes, spec.max_dynamic_code_bytes);
+        instance.configure_tiering(
+            spec.max_dynamic_module_bytes,
+            spec.max_dynamic_code_bytes,
+            spec.code_cache,
+        );
         instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
         let trap_frame_ptr = instance.trap_frame_ptr();
 
@@ -852,8 +852,8 @@ pub(super) fn finish_domain(
     lock_unpoisoned(&exec.caps).close_all();
     let logs = std::mem::take(&mut lock_unpoisoned(&exec.logs).entries);
     let fuel_consumed = exec.instance.fuel_consumed();
-    let osr_entries = exec.instance.osr_entries();
-    let stats = lock_unpoisoned(&exec.dynamic_code).snapshot_stats(fuel_consumed, osr_entries);
+    let tier_stats = exec.instance.tier_stats();
+    let stats = lock_unpoisoned(&exec.dynamic_code).snapshot_stats(fuel_consumed, tier_stats);
     let outcome = DomainOutcome {
         result,
         logs,

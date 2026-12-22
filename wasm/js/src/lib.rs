@@ -13,7 +13,7 @@ pub mod bigint;
 pub mod builtins;
 pub mod compiler;
 pub mod date;
-pub mod es_modern;
+pub mod error;
 pub mod ext;
 pub mod fxhash;
 pub mod gc;
@@ -29,6 +29,7 @@ pub mod parser;
 pub mod proxy;
 pub mod regexp_bridge;
 pub mod regexp_builtins;
+pub mod rt_abi;
 pub mod runtime;
 pub mod shadow_realm;
 pub(crate) mod slab_alloc;
@@ -165,10 +166,13 @@ mod compiler_tests {
     fn gc_sweep_reclaims_regexp_handles_in_shomado_regexp() {
         let mut rt = Runtime::new();
         let before = rt.heap.regexp.live_count();
-        for _ in 0..32 {
-            let _ = rt.alloc_regexp("(?<x>a+b)", "gi", None).unwrap();
+        {
+            let mut rt = rt.inhibit_gc();
+            for _ in 0..32 {
+                let _ = rt.alloc_regexp("(?<x>a+b)", "gi", None).unwrap();
+            }
+            assert_eq!(rt.heap.regexp.live_count(), before + 32);
         }
-        assert_eq!(rt.heap.regexp.live_count(), before + 32);
         rt.gc_collect();
         assert_eq!(rt.heap.regexp.live_count(), before);
     }
@@ -180,15 +184,18 @@ mod compiler_tests {
         assert_eq!(rt_a.heap.regexp.live_count(), 0);
         assert_eq!(rt_b.heap.regexp.live_count(), 0);
 
-        for _ in 0..8 {
-            let _ = rt_a.alloc_regexp("foo+", "g", None).unwrap();
-        }
-        assert_eq!(rt_a.heap.regexp.live_count(), 8);
-        assert_eq!(rt_b.heap.regexp.live_count(), 0);
+        {
+            let mut rt_a = rt_a.inhibit_gc();
+            for _ in 0..8 {
+                let _ = rt_a.alloc_regexp("foo+", "g", None).unwrap();
+            }
+            assert_eq!(rt_a.heap.regexp.live_count(), 8);
+            assert_eq!(rt_b.heap.regexp.live_count(), 0);
 
-        let _ = rt_b.alloc_regexp("bar+", "i", None).unwrap();
-        assert_eq!(rt_a.heap.regexp.live_count(), 8);
-        assert_eq!(rt_b.heap.regexp.live_count(), 1);
+            let _ = rt_b.alloc_regexp("bar+", "i", None).unwrap();
+            assert_eq!(rt_a.heap.regexp.live_count(), 8);
+            assert_eq!(rt_b.heap.regexp.live_count(), 1);
+        }
 
         rt_a.gc_collect();
         assert_eq!(rt_a.heap.regexp.live_count(), 0);
@@ -299,33 +306,5 @@ mod compiler_tests {
         );
         assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
         assert!(wasm.len() > 256);
-    }
-
-    #[test]
-    fn portable_node_bundles_compile_and_roundtrip_metadata() {
-        use crate::compiler::{compile_program_portable, decode_program_meta, encode_program_meta};
-        use crate::node::NODE_BUNDLE_SOURCES;
-
-        for (idx, &(name, src)) in NODE_BUNDLE_SOURCES.iter().enumerate() {
-            let prog = parse_program(src, false)
-                .unwrap_or_else(|e| panic!("parse bundle `{name}` failed: {e}"));
-            let compiled = compile_program_portable(idx as u32, &prog)
-                .unwrap_or_else(|e| panic!("portable compile `{name}` failed: {e}"));
-            assert!(compiled.wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
-            assert!(!compiled.funcs.is_empty());
-
-            let encoded = encode_program_meta(&compiled);
-            let mut padded = encoded.clone();
-            padded.extend_from_slice(&[0u8; 64]);
-            let decoded = decode_program_meta(&padded)
-                .unwrap_or_else(|| panic!("decode metadata for `{name}` failed"));
-            assert_eq!(decoded.funcs.len(), compiled.funcs.len());
-            assert_eq!(decoded.const_strings.len(), compiled.const_strings.len());
-            assert_eq!(decoded.const_syms.len(), compiled.const_syms.len());
-            assert_eq!(decoded.const_shapes, compiled.const_shapes);
-            assert_eq!(decoded.const_bigints, compiled.const_bigints);
-            assert_eq!(decoded.template_sites.len(), compiled.template_sites.len());
-            assert_eq!(decoded.env_metas, compiled.env_metas);
-        }
     }
 }

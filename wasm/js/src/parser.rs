@@ -7,6 +7,7 @@ use crate::ast::{
     LazyFuncBody, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase,
     UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
+use crate::error::{CompileError, CompileResult, syntax_err};
 use crate::fxhash::FxHashSet;
 use crate::js_string::JsString;
 use crate::lexer::{Token, TokenKind, tokenize};
@@ -63,7 +64,7 @@ pub struct LazyFuncContext {
     pub allow_new_target: bool,
 }
 
-pub fn parse_program(src: &str, force_strict: bool) -> Result<Program, String> {
+pub fn parse_program(src: &str, force_strict: bool) -> CompileResult<Program> {
     parse_eval_program_with_lazy(src, force_strict, false, LazyParseConfig::DISABLED)
 }
 
@@ -71,7 +72,7 @@ pub fn parse_program_with_lazy(
     src: &str,
     force_strict: bool,
     lazy: LazyParseConfig,
-) -> Result<Program, String> {
+) -> CompileResult<Program> {
     parse_eval_program_with_lazy(src, force_strict, false, lazy)
 }
 
@@ -79,7 +80,7 @@ pub fn parse_eval_program(
     src: &str,
     force_strict: bool,
     allow_new_target: bool,
-) -> Result<Program, String> {
+) -> CompileResult<Program> {
     parse_eval_program_with_lazy(
         src,
         force_strict,
@@ -93,7 +94,7 @@ pub fn parse_eval_program_with_lazy(
     force_strict: bool,
     allow_new_target: bool,
     lazy: LazyParseConfig,
-) -> Result<Program, String> {
+) -> CompileResult<Program> {
     let tokens = tokenize(src)?;
     let mut parser = Parser::new(tokens, src.len(), 0, force_strict, false, lazy);
     if allow_new_target {
@@ -102,11 +103,11 @@ pub fn parse_eval_program_with_lazy(
     parser.parse_program()
 }
 
-pub fn parse_module(src: &str) -> Result<Program, String> {
+pub fn parse_module(src: &str) -> CompileResult<Program> {
     parse_module_with_lazy(src, LazyParseConfig::DISABLED)
 }
 
-pub fn parse_module_with_lazy(src: &str, lazy: LazyParseConfig) -> Result<Program, String> {
+pub fn parse_module_with_lazy(src: &str, lazy: LazyParseConfig) -> CompileResult<Program> {
     let tokens = tokenize(src)?;
     let mut parser = Parser::new(tokens, src.len(), 0, true, true, lazy);
     parser.parse_program()
@@ -123,12 +124,12 @@ pub fn parse_lazy_func_slice(
     body_end: u32,
     ctx: &LazyFuncContext,
     lazy: LazyParseConfig,
-) -> Result<FuncNode, String> {
+) -> CompileResult<FuncNode> {
     let ps = params_start as usize;
     let bs = body_start as usize;
     let be = body_end as usize;
     if ps > bs || bs > be || be > src.len() {
-        return Err("SyntaxError: invalid lazy function source span".to_owned());
+        return Err(syntax_err("invalid lazy function source span"));
     }
     let params_src = &src[ps..bs];
     let body_src = &src[bs..be];
@@ -156,13 +157,15 @@ pub fn parse_lazy_func_slice(
             p_parser.expect(&TokenKind::Arrow)?;
             (vec![Pattern::Ident(n)], None)
         } else {
-            return Err("SyntaxError: invalid lazy arrow parameter list".to_owned());
+            return Err(syntax_err("invalid lazy arrow parameter list"));
         }
     } else {
         p_parser.parse_param_list(ctx.is_async, ctx.is_generator)?
     };
     if !matches!(p_parser.cur_kind(), TokenKind::Eof) {
-        return Err("SyntaxError: unexpected trailing token in lazy parameter list".to_owned());
+        return Err(syntax_err(
+            "unexpected trailing token in lazy parameter list",
+        ));
     }
 
     // 2. Parse this function's own body eagerly (nested cold functions inside
@@ -188,7 +191,9 @@ pub fn parse_lazy_func_slice(
         params_start,
     )?;
     if !matches!(b_parser.cur_kind(), TokenKind::Eof) {
-        return Err("SyntaxError: unexpected trailing token in lazy function body".to_owned());
+        return Err(syntax_err(
+            "unexpected trailing token in lazy function body",
+        ));
     }
     validate_function_early_errors_with_lex(
         if ctx.is_method {
@@ -367,10 +372,10 @@ impl Parser {
             && !self.peek_tok(1).newline_before
     }
 
-    fn enter(&mut self) -> Result<(), String> {
+    fn enter(&mut self) -> CompileResult<()> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
-            return Err("SyntaxError: maximum nesting depth exceeded".to_owned());
+            return Err(syntax_err("maximum nesting depth exceeded"));
         }
         Ok(())
     }
@@ -403,16 +408,16 @@ impl Parser {
         tok
     }
 
-    fn expect(&mut self, expected: &TokenKind) -> Result<(), String> {
+    fn expect(&mut self, expected: &TokenKind) -> CompileResult<()> {
         if self.cur_kind() == expected {
             self.bump();
             Ok(())
         } else {
-            Err(format!(
-                "SyntaxError: unexpected token {:?}, expected {:?}",
+            Err(syntax_err(format!(
+                "unexpected token {:?}, expected {:?}",
                 self.cur_kind(),
                 expected
-            ))
+            )))
         }
     }
 
@@ -425,7 +430,7 @@ impl Parser {
         }
     }
 
-    fn eat_semi(&mut self) -> Result<(), String> {
+    fn eat_semi(&mut self) -> CompileResult<()> {
         if self.eat(&TokenKind::Semi) {
             return Ok(());
         }
@@ -434,13 +439,13 @@ impl Parser {
         {
             return Ok(());
         }
-        Err(format!(
-            "SyntaxError: expected `;`, found {:?}",
+        Err(syntax_err(format!(
+            "expected `;`, found {:?}",
             self.cur_kind()
-        ))
+        )))
     }
 
-    fn parse_program(&mut self) -> Result<Program, String> {
+    fn parse_program(&mut self) -> CompileResult<Program> {
         let mut body = Vec::new();
         let mut saw_strict = self.strict;
         let mut in_prologue = true;
@@ -489,22 +494,22 @@ impl Parser {
         })
     }
 
-    fn parse_binding_ident(&mut self) -> Result<String, String> {
+    fn parse_binding_ident(&mut self) -> CompileResult<String> {
         match self.cur_kind().clone() {
             TokenKind::Ident(s) => {
                 if self.strict && (s == "eval" || s == "arguments") {
-                    return Err(format!(
-                        "SyntaxError: Unexpected `{s}` binding in strict mode"
-                    ));
+                    return Err(syntax_err(format!(
+                        "Unexpected `{s}` binding in strict mode"
+                    )));
                 }
                 self.bump();
                 Ok(s)
             }
-            other => Err(format!("SyntaxError: expected identifier, found {other:?}")),
+            other => Err(syntax_err(format!("expected identifier, found {other:?}"))),
         }
     }
 
-    fn parse_module_export_name(&mut self) -> Result<String, String> {
+    fn parse_module_export_name(&mut self) -> CompileResult<String> {
         if let TokenKind::Str(s) = self.cur_kind().clone() {
             self.bump();
             return Ok(s.to_rust_string_lossy());
@@ -512,19 +517,19 @@ impl Parser {
         self.parse_prop_name_ident()
     }
 
-    fn expect_string_literal(&mut self) -> Result<String, String> {
+    fn expect_string_literal(&mut self) -> CompileResult<String> {
         match self.cur_kind().clone() {
             TokenKind::Str(s) => {
                 self.bump();
                 Ok(s.to_rust_string_lossy())
             }
-            other => Err(format!(
-                "SyntaxError: expected module specifier string, found {other:?}"
-            )),
+            other => Err(syntax_err(format!(
+                "expected module specifier string, found {other:?}"
+            ))),
         }
     }
 
-    fn parse_import_decl(&mut self) -> Result<Stmt, String> {
+    fn parse_import_decl(&mut self) -> CompileResult<Stmt> {
         self.bump(); // consume `import`
         // Side-effect import: `import "mod";`
         if matches!(self.cur_kind(), TokenKind::Str(_)) {
@@ -549,10 +554,10 @@ impl Parser {
         }
 
         if !self.is_contextual("from") {
-            return Err(format!(
-                "SyntaxError: expected `from` in import declaration, found {:?}",
+            return Err(syntax_err(format!(
+                "expected `from` in import declaration, found {:?}",
                 self.cur_kind()
-            ));
+            )));
         }
         self.bump(); // consume `from`
         let source = self.expect_string_literal()?;
@@ -563,10 +568,10 @@ impl Parser {
     fn parse_import_clause_tail(
         &mut self,
         specifiers: &mut Vec<ImportSpecifier>,
-    ) -> Result<(), String> {
+    ) -> CompileResult<()> {
         if self.eat(&TokenKind::Star) {
             if !self.is_contextual("as") {
-                return Err("SyntaxError: expected `as` after `*` in import".to_owned());
+                return Err(syntax_err("expected `as` after `*` in import"));
             }
             self.bump();
             let local = self.parse_binding_ident()?;
@@ -589,14 +594,14 @@ impl Parser {
             self.expect(&TokenKind::RBrace)?;
             Ok(())
         } else {
-            Err(format!(
-                "SyntaxError: unexpected token in import clause: {:?}",
+            Err(syntax_err(format!(
+                "unexpected token in import clause: {:?}",
                 self.cur_kind()
-            ))
+            )))
         }
     }
 
-    fn parse_export_decl(&mut self) -> Result<Stmt, String> {
+    fn parse_export_decl(&mut self) -> CompileResult<Stmt> {
         self.bump(); // consume `export`
         // `export * [as ns] from "mod";`
         if self.eat(&TokenKind::Star) {
@@ -607,7 +612,7 @@ impl Parser {
                 None
             };
             if !self.is_contextual("from") {
-                return Err("SyntaxError: expected `from` in `export *` declaration".to_owned());
+                return Err(syntax_err("expected `from` in `export *` declaration"));
             }
             self.bump();
             let source = self.expect_string_literal()?;
@@ -675,9 +680,9 @@ impl Parser {
             }
             TokenKind::Class => Stmt::ClassDecl(self.parse_class(true)?),
             other => {
-                return Err(format!(
-                    "SyntaxError: unexpected token after `export`: {other:?}"
-                ));
+                return Err(syntax_err(format!(
+                    "unexpected token after `export`: {other:?}"
+                )));
             }
         };
         Ok(Stmt::ExportNamed {
@@ -690,38 +695,36 @@ impl Parser {
     /// Parses a single `Statement` (ECMA-262: lexical `let`/`const`/`class`, and
     /// `function` in strict mode, are forbidden directly as single-statement bodies
     /// of `if`, `while`, `do`, `for`, or `label` without braces).
-    fn parse_single_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_single_stmt(&mut self) -> CompileResult<Stmt> {
         if self.is_async_function_ahead() {
-            return Err(
-                "SyntaxError: async function declaration cannot appear in a single-statement context"
-                    .to_owned(),
-            );
+            return Err(syntax_err(
+                "async function declaration cannot appear in a single-statement context".to_owned(),
+            ));
         }
         match self.cur_kind() {
             TokenKind::Let | TokenKind::Const | TokenKind::Class => {
-                return Err(
-                    "SyntaxError: lexical declaration cannot appear in a single-statement context"
-                        .to_owned(),
-                );
+                return Err(syntax_err(
+                    "lexical declaration cannot appear in a single-statement context".to_owned(),
+                ));
             }
             TokenKind::Function if self.strict || matches!(self.peek_kind(1), TokenKind::Star) => {
-                return Err(
-                    "SyntaxError: function or generator declaration cannot appear in a single-statement context"
+                return Err(syntax_err(
+                    "function or generator declaration cannot appear in a single-statement context"
                         .to_owned(),
-                );
+                ));
             }
             _ => {}
         }
         self.parse_stmt()
     }
-    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_stmt(&mut self) -> CompileResult<Stmt> {
         self.enter()?;
         let res = self.parse_stmt_inner();
         self.leave();
         res
     }
 
-    fn parse_if_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_if_stmt(&mut self) -> CompileResult<Stmt> {
         self.bump();
         self.expect(&TokenKind::LParen)?;
         let test = self.parse_expr()?;
@@ -735,7 +738,7 @@ impl Parser {
         Ok(Stmt::If { test, cons, alt })
     }
 
-    fn parse_while_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_while_stmt(&mut self) -> CompileResult<Stmt> {
         self.bump();
         self.expect(&TokenKind::LParen)?;
         let test = self.parse_expr()?;
@@ -749,7 +752,7 @@ impl Parser {
         })
     }
 
-    fn parse_do_while_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_do_while_stmt(&mut self) -> CompileResult<Stmt> {
         self.bump();
         self.loop_depth += 1;
         let body = self.parse_single_stmt();
@@ -766,7 +769,7 @@ impl Parser {
         })
     }
 
-    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
+    fn parse_stmt_inner(&mut self) -> CompileResult<Stmt> {
         match self.cur_kind().clone() {
             TokenKind::Semi => {
                 self.bump();
@@ -795,9 +798,7 @@ impl Parser {
             TokenKind::Class => Ok(Stmt::ClassDecl(self.parse_class(true)?)),
             TokenKind::Return => {
                 if self.in_function == 0 {
-                    return Err(
-                        "SyntaxError: illegal `return` statement outside function".to_owned()
-                    );
+                    return Err(syntax_err("illegal `return` statement outside function"));
                 }
                 self.bump();
                 let arg = if matches!(
@@ -815,7 +816,7 @@ impl Parser {
             TokenKind::Throw => {
                 self.bump();
                 if self.cur().newline_before {
-                    return Err("SyntaxError: illegal newline after `throw`".to_owned());
+                    return Err(syntax_err("illegal newline after `throw`"));
                 }
                 let expr = self.parse_expr()?;
                 self.eat_semi()?;
@@ -827,24 +828,21 @@ impl Parser {
                     && let TokenKind::Ident(name) = self.cur_kind().clone()
                 {
                     if self.in_async && name == "await" {
-                        return Err(
-                            "SyntaxError: `await` is not a valid label in an async function"
-                                .to_owned(),
-                        );
+                        return Err(syntax_err(
+                            "`await` is not a valid label in an async function".to_owned(),
+                        ));
                     }
                     if self.in_generator && name == "yield" {
-                        return Err(
-                            "SyntaxError: `yield` is not a valid label in a generator".to_owned()
-                        );
+                        return Err(syntax_err("`yield` is not a valid label in a generator"));
                     }
                     self.bump();
                     if !self.labels.iter().any(|(l, _)| l == &name) {
-                        return Err(format!("SyntaxError: undefined label `{name}`"));
+                        return Err(syntax_err(format!("undefined label `{name}`")));
                     }
                     Some(name)
                 } else {
                     if self.loop_depth == 0 && self.switch_depth == 0 {
-                        return Err("SyntaxError: illegal `break` statement".to_owned());
+                        return Err(syntax_err("illegal `break` statement"));
                     }
                     None
                 };
@@ -857,15 +855,12 @@ impl Parser {
                     && let TokenKind::Ident(name) = self.cur_kind().clone()
                 {
                     if self.in_async && name == "await" {
-                        return Err(
-                            "SyntaxError: `await` is not a valid label in an async function"
-                                .to_owned(),
-                        );
+                        return Err(syntax_err(
+                            "`await` is not a valid label in an async function".to_owned(),
+                        ));
                     }
                     if self.in_generator && name == "yield" {
-                        return Err(
-                            "SyntaxError: `yield` is not a valid label in a generator".to_owned()
-                        );
+                        return Err(syntax_err("`yield` is not a valid label in a generator"));
                     }
                     self.bump();
                     if !self
@@ -873,12 +868,12 @@ impl Parser {
                         .iter()
                         .any(|(l, is_loop)| l == &name && *is_loop)
                     {
-                        return Err(format!("SyntaxError: undefined loop label `{name}`"));
+                        return Err(syntax_err(format!("undefined loop label `{name}`")));
                     }
                     Some(name)
                 } else {
                     if self.loop_depth == 0 {
-                        return Err("SyntaxError: illegal `continue` statement".to_owned());
+                        return Err(syntax_err("illegal `continue` statement"));
                     }
                     None
                 };
@@ -887,14 +882,12 @@ impl Parser {
             }
             TokenKind::Ident(label) if matches!(self.peek_kind(1), TokenKind::Colon) => {
                 if self.in_async && label == "await" {
-                    return Err(
-                        "SyntaxError: `await` is not a valid label in an async function".to_owned(),
-                    );
+                    return Err(syntax_err(
+                        "`await` is not a valid label in an async function".to_owned(),
+                    ));
                 }
                 if self.in_generator && label == "yield" {
-                    return Err(
-                        "SyntaxError: `yield` is not a valid label in a generator".to_owned()
-                    );
+                    return Err(syntax_err("`yield` is not a valid label in a generator"));
                 }
                 self.bump();
                 self.bump(); // `:`
@@ -918,11 +911,11 @@ impl Parser {
         }
     }
 
-    fn parse_block_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_block_stmt(&mut self) -> CompileResult<Stmt> {
         Ok(Stmt::Block(self.parse_block_body()?))
     }
 
-    fn parse_block_body(&mut self) -> Result<Vec<Stmt>, String> {
+    fn parse_block_body(&mut self) -> CompileResult<Vec<Stmt>> {
         self.expect(&TokenKind::LBrace)?;
         let mut stmts = Vec::new();
         while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
@@ -932,7 +925,7 @@ impl Parser {
         Ok(stmts)
     }
 
-    fn parse_var_stmt(&mut self, kind: VarKind) -> Result<Stmt, String> {
+    fn parse_var_stmt(&mut self, kind: VarKind) -> CompileResult<Stmt> {
         self.bump(); // var/let/const
         let decls = self.parse_var_decls(kind, true)?;
         self.eat_semi()?;
@@ -943,7 +936,7 @@ impl Parser {
         &mut self,
         kind: VarKind,
         require_const_init: bool,
-    ) -> Result<Vec<VarDeclarator>, String> {
+    ) -> CompileResult<Vec<VarDeclarator>> {
         let mut decls = Vec::new();
         loop {
             let pat = self.parse_pattern()?;
@@ -951,9 +944,7 @@ impl Parser {
                 Some(self.parse_assign_expr()?)
             } else {
                 if kind == VarKind::Const && require_const_init {
-                    return Err(
-                        "SyntaxError: missing initializer in `const` declaration".to_owned()
-                    );
+                    return Err(syntax_err("missing initializer in `const` declaration"));
                 }
                 None
             };
@@ -965,27 +956,25 @@ impl Parser {
         Ok(decls)
     }
 
-    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+    fn parse_pattern(&mut self) -> CompileResult<Pattern> {
         self.enter()?;
         let res = self.parse_pattern_inner();
         self.leave();
         res
     }
 
-    fn parse_pattern_inner(&mut self) -> Result<Pattern, String> {
+    fn parse_pattern_inner(&mut self) -> CompileResult<Pattern> {
         match self.cur_kind().clone() {
             TokenKind::Ident(name) => {
                 if name == "await" && (self.in_async || self.in_async_params) {
-                    return Err(
-                        "SyntaxError: `await` is not a valid binding identifier in async context"
-                            .to_owned(),
-                    );
+                    return Err(syntax_err(
+                        "`await` is not a valid binding identifier in async context".to_owned(),
+                    ));
                 }
                 if name == "yield" && (self.in_generator || self.in_gen_params) {
-                    return Err(
-                        "SyntaxError: `yield` is not a valid binding identifier in generator context"
-                            .to_owned(),
-                    );
+                    return Err(syntax_err(
+                        "`yield` is not a valid binding identifier in generator context".to_owned(),
+                    ));
                 }
                 self.bump();
                 Ok(Pattern::Ident(name))
@@ -1028,9 +1017,7 @@ impl Parser {
                         self.parse_pattern_with_default()?
                     } else {
                         let PropKey::Ident(name) = &key else {
-                            return Err(
-                                "SyntaxError: expected `:` in object destructuring".to_owned()
-                            );
+                            return Err(syntax_err("expected `:` in object destructuring"));
                         };
                         let base = Pattern::Ident(name.clone());
                         if self.eat(&TokenKind::Assign) {
@@ -1051,13 +1038,13 @@ impl Parser {
                 self.expect(&TokenKind::RBrace)?;
                 Ok(Pattern::Object { props, rest })
             }
-            other => Err(format!(
-                "SyntaxError: expected binding identifier or pattern, found {other:?}"
-            )),
+            other => Err(syntax_err(format!(
+                "expected binding identifier or pattern, found {other:?}"
+            ))),
         }
     }
 
-    fn parse_pattern_with_default(&mut self) -> Result<Pattern, String> {
+    fn parse_pattern_with_default(&mut self) -> CompileResult<Pattern> {
         let pat = self.parse_pattern()?;
         if self.eat(&TokenKind::Assign) {
             let default = self.parse_assign_expr()?;
@@ -1070,7 +1057,7 @@ impl Parser {
         }
     }
 
-    fn parse_prop_key(&mut self) -> Result<PropKey, String> {
+    fn parse_prop_key(&mut self) -> CompileResult<PropKey> {
         match self.cur_kind().clone() {
             TokenKind::LBracket => {
                 self.bump();
@@ -1089,7 +1076,7 @@ impl Parser {
             TokenKind::BigInt(raw) => {
                 self.bump();
                 let bi = crate::bigint::JsBigInt::parse_literal(&raw)
-                    .ok_or_else(|| format!("SyntaxError: invalid BigInt literal `{raw}n`"))?;
+                    .ok_or_else(|| syntax_err(format!("invalid BigInt literal `{raw}n`")))?;
                 Ok(PropKey::Str(JsString::from(bi.to_radix_string(10))))
             }
             _ => {
@@ -1099,7 +1086,7 @@ impl Parser {
         }
     }
 
-    fn parse_prop_name_ident(&mut self) -> Result<String, String> {
+    fn parse_prop_name_ident(&mut self) -> CompileResult<String> {
         let tok = self.bump();
         let name = match tok.kind {
             TokenKind::Ident(s) => s,
@@ -1139,22 +1126,22 @@ impl Parser {
             TokenKind::Import => "import".to_owned(),
             TokenKind::Export => "export".to_owned(),
             other => {
-                return Err(format!(
-                    "SyntaxError: expected property name, found {other:?}"
-                ));
+                return Err(syntax_err(format!(
+                    "expected property name, found {other:?}"
+                )));
             }
         };
         Ok(name)
     }
 
-    fn parse_for_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_for_stmt(&mut self) -> CompileResult<Stmt> {
         self.bump();
         let is_await = if self.is_contextual("await") {
             if !self.in_async {
-                return Err(
-                    "SyntaxError: `for await...of` is only valid in async functions and async generators"
+                return Err(syntax_err(
+                    "`for await...of` is only valid in async functions and async generators"
                         .to_owned(),
-                );
+                ));
             }
             self.bump();
             true
@@ -1169,7 +1156,7 @@ impl Parser {
         let init = if self.eat(&TokenKind::Semi) {
             self.allow_in = saved_in;
             if is_await {
-                return Err("SyntaxError: `for await` requires `of`".to_owned());
+                return Err(syntax_err("`for await` requires `of`"));
             }
             None
         } else if matches!(
@@ -1187,11 +1174,11 @@ impl Parser {
             if matches!(self.cur_kind(), TokenKind::In) || self.is_contextual("of") {
                 let is_of = self.is_contextual("of");
                 if is_await && !is_of {
-                    return Err("SyntaxError: `for await` requires `of`, not `in`".to_owned());
+                    return Err(syntax_err("`for await` requires `of`, not `in`"));
                 }
                 self.bump();
                 if decls.len() != 1 || decls[0].init.is_some() {
-                    return Err("SyntaxError: invalid for-in/of left-hand side".to_owned());
+                    return Err(syntax_err("invalid for-in/of left-hand side"));
                 }
                 let pat = decls.into_iter().next().unwrap().pat;
                 let right = if is_of {
@@ -1219,10 +1206,10 @@ impl Parser {
                 });
             }
             if is_await {
-                return Err("SyntaxError: `for await` requires `of`".to_owned());
+                return Err(syntax_err("`for await` requires `of`"));
             }
             if kind == VarKind::Const && decls.iter().any(|d| d.init.is_none()) {
-                return Err("SyntaxError: missing initializer in `const` declaration".to_owned());
+                return Err(syntax_err("missing initializer in `const` declaration"));
             }
             self.expect(&TokenKind::Semi)?;
             Some(ForInit::Var(kind, decls))
@@ -1233,7 +1220,7 @@ impl Parser {
             if matches!(self.cur_kind(), TokenKind::In) || self.is_contextual("of") {
                 let is_of = self.is_contextual("of");
                 if is_await && !is_of {
-                    return Err("SyntaxError: `for await` requires `of`, not `in`".to_owned());
+                    return Err(syntax_err("`for await` requires `of`, not `in`"));
                 }
                 self.bump();
                 let target = expr_to_assign_target(expr)?;
@@ -1262,7 +1249,7 @@ impl Parser {
                 });
             }
             if is_await {
-                return Err("SyntaxError: `for await` requires `of`".to_owned());
+                return Err(syntax_err("`for await` requires `of`"));
             }
             self.expect(&TokenKind::Semi)?;
             Some(ForInit::Expr(expr))
@@ -1293,7 +1280,7 @@ impl Parser {
         })
     }
 
-    fn parse_switch_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_switch_stmt(&mut self) -> CompileResult<Stmt> {
         self.bump();
         self.expect(&TokenKind::LParen)?;
         let disc = self.parse_expr()?;
@@ -1310,17 +1297,17 @@ impl Parser {
             } else if self.eat(&TokenKind::Default) {
                 if has_default {
                     self.switch_depth -= 1;
-                    return Err("SyntaxError: multiple `default` clauses in switch".to_owned());
+                    return Err(syntax_err("multiple `default` clauses in switch"));
                 }
                 has_default = true;
                 self.expect(&TokenKind::Colon)?;
                 None
             } else {
                 self.switch_depth -= 1;
-                return Err(format!(
-                    "SyntaxError: expected `case` or `default`, found {:?}",
+                return Err(syntax_err(format!(
+                    "expected `case` or `default`, found {:?}",
                     self.cur_kind()
-                ));
+                )));
             };
             let mut body = Vec::new();
             while !matches!(
@@ -1336,7 +1323,7 @@ impl Parser {
         Ok(Stmt::Switch { disc, cases })
     }
 
-    fn parse_try_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_try_stmt(&mut self) -> CompileResult<Stmt> {
         self.bump();
         let body = self.parse_block_body()?;
         let catch = if self.eat(&TokenKind::Catch) {
@@ -1358,7 +1345,7 @@ impl Parser {
             None
         };
         if catch.is_none() && finally.is_none() {
-            return Err("SyntaxError: missing `catch` or `finally` after `try`".to_owned());
+            return Err(syntax_err("missing `catch` or `finally` after `try`"));
         }
         Ok(Stmt::Try {
             body,
@@ -1372,7 +1359,7 @@ impl Parser {
         require_name: bool,
         is_method: bool,
         is_async: bool,
-    ) -> Result<FuncNode, String> {
+    ) -> CompileResult<FuncNode> {
         let mut is_generator = false;
         if !is_method {
             self.expect(&TokenKind::Function)?;
@@ -1380,20 +1367,19 @@ impl Parser {
         }
         let name = if let TokenKind::Ident(n) = self.cur_kind().clone() {
             if n == "await" && (self.in_async || (is_async && !require_name)) {
-                return Err(
-                    "SyntaxError: `await` is not a valid function name in async context".to_owned(),
-                );
+                return Err(syntax_err(
+                    "`await` is not a valid function name in async context".to_owned(),
+                ));
             }
             if n == "yield" && (self.in_generator || (is_generator && !require_name)) {
-                return Err(
-                    "SyntaxError: `yield` is not a valid function name in generator context"
-                        .to_owned(),
-                );
+                return Err(syntax_err(
+                    "`yield` is not a valid function name in generator context".to_owned(),
+                ));
             }
             self.bump();
             Some(n)
         } else if require_name {
-            return Err("SyntaxError: expected function name".to_owned());
+            return Err(syntax_err("expected function name"));
         } else {
             None
         };
@@ -1403,7 +1389,7 @@ impl Parser {
         self.eager_next_func = false;
         self.in_method = is_method;
         self.in_derived_ctor = false;
-        let parsed: Result<_, String> = (|| {
+        let parsed: CompileResult<_> = (|| {
             let params_start = self.base_offset + self.cur().start;
             let (params, rest) = self.parse_param_list(is_async, is_generator)?;
             let pb = self.parse_func_body(
@@ -1443,11 +1429,7 @@ impl Parser {
         })
     }
 
-    fn parse_param_list(
-        &mut self,
-        is_async: bool,
-        is_generator: bool,
-    ) -> Result<ParamList, String> {
+    fn parse_param_list(&mut self, is_async: bool, is_generator: bool) -> CompileResult<ParamList> {
         let saved_gen = self.in_generator;
         let saved_async = self.in_async;
         let saved_async_params = self.in_async_params;
@@ -1491,13 +1473,13 @@ impl Parser {
         is_arrow: bool,
         allow_lazy: bool,
         params_start: u32,
-    ) -> Result<ParsedFuncBody, String> {
+    ) -> CompileResult<ParsedFuncBody> {
         if !matches!(self.cur_kind(), TokenKind::LBrace) {
-            return Err(format!(
-                "SyntaxError: unexpected token {:?}, expected {:?}",
+            return Err(syntax_err(format!(
+                "unexpected token {:?}, expected {:?}",
                 self.cur_kind(),
                 TokenKind::LBrace
-            ));
+            )));
         }
         let body_start = self.base_offset + self.cur().start;
         let do_preparse = self.should_preparse_body(allow_lazy);
@@ -1555,7 +1537,7 @@ impl Parser {
                     let s = self.parse_stmt()?;
                     harvest_top_lex_names(&s, &mut acc_ref.top_lex_names);
                     harvest_stmt_preparse(&s, is_arrow, acc_ref)?;
-                    Ok::<(), String>(())
+                    Ok::<(), CompileError>(())
                 });
                 if let Err(e) = res {
                     err = Some(e);
@@ -1627,13 +1609,13 @@ impl Parser {
         })
     }
 
-    fn parse_class(&mut self, require_name: bool) -> Result<ClassNode, String> {
+    fn parse_class(&mut self, require_name: bool) -> CompileResult<ClassNode> {
         self.expect(&TokenKind::Class)?;
         let name = if let TokenKind::Ident(n) = self.cur_kind().clone() {
             self.bump();
             Some(n)
         } else if require_name {
-            return Err("SyntaxError: expected class name".to_owned());
+            return Err(syntax_err("expected class name"));
         } else {
             None
         };
@@ -1677,7 +1659,7 @@ impl Parser {
                 self.allow_new_target = true;
                 self.loop_depth = 0;
                 self.switch_depth = 0;
-                let block_res = (|| -> Result<Vec<Stmt>, String> {
+                let block_res = (|| -> CompileResult<Vec<Stmt>> {
                     self.expect(&TokenKind::LBrace)?;
                     let mut stmts = Vec::new();
                     while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
@@ -1699,10 +1681,9 @@ impl Parser {
                 match block_res {
                     Ok(stmts) => {
                         if stmts_contain_bare_arguments(&stmts) {
-                            err = Some(
-                                "SyntaxError: `arguments` is not allowed in class static block"
-                                    .to_owned(),
-                            );
+                            err = Some(syntax_err(
+                                "`arguments` is not allowed in class static block",
+                            ));
                             break;
                         }
                         elems.push(ClassElem::StaticBlock(stmts));
@@ -1759,10 +1740,9 @@ impl Parser {
             let (key, is_private) = if let TokenKind::PrivateIdent(s) = self.cur_kind().clone() {
                 self.bump();
                 if s == "#constructor" {
-                    err = Some(
-                        "SyntaxError: class private member may not be named `#constructor`"
-                            .to_owned(),
-                    );
+                    err = Some(syntax_err(
+                        "class private member may not be named `#constructor`",
+                    ));
                     break;
                 }
                 (PropKey::Private(s), true)
@@ -1786,9 +1766,9 @@ impl Parser {
                     if let PropKey::Private(ref pname) = key
                         && priv_decls.insert(pname.clone(), (is_static, 0)).is_some()
                     {
-                        err = Some(format!(
-                            "SyntaxError: identifier `{pname}` has already been declared"
-                        ));
+                        err = Some(syntax_err(format!(
+                            "identifier `{pname}` has already been declared"
+                        )));
                         break;
                     }
                 } else {
@@ -1798,9 +1778,7 @@ impl Parser {
                         _ => false,
                     };
                     if is_ctor_name {
-                        err = Some(
-                            "SyntaxError: class field may not be named `constructor`".to_owned(),
-                        );
+                        err = Some(syntax_err("class field may not be named `constructor`"));
                         break;
                     }
                     let is_proto_name = is_static
@@ -1810,10 +1788,9 @@ impl Parser {
                             _ => false,
                         };
                     if is_proto_name {
-                        err = Some(
-                            "SyntaxError: classes may not have a static property named `prototype`"
-                                .to_owned(),
-                        );
+                        err = Some(syntax_err(
+                            "classes may not have a static property named `prototype`",
+                        ));
                         break;
                     }
                 }
@@ -1837,10 +1814,9 @@ impl Parser {
                     match init_res {
                         Ok(e) => {
                             if expr_contains_bare_arguments(&e) {
-                                err = Some(
-                                    "SyntaxError: `arguments` is not allowed in class field initializer"
-                                        .to_owned(),
-                                );
+                                err = Some(syntax_err(
+                                    "`arguments` is not allowed in class field initializer",
+                                ));
                                 break;
                             }
                             Some(e)
@@ -1878,9 +1854,9 @@ impl Parser {
                         let ok = prev_static == is_static
                             && ((prev_bits == 1 && bit == 2) || (prev_bits == 2 && bit == 1));
                         if !ok {
-                            err = Some(format!(
-                                "SyntaxError: identifier `{pname}` has already been declared"
-                            ));
+                            err = Some(syntax_err(format!(
+                                "identifier `{pname}` has already been declared"
+                            )));
                             break;
                         }
                         priv_decls.insert(pname.clone(), (is_static, prev_bits | bit));
@@ -1895,10 +1871,9 @@ impl Parser {
                     _ => false,
                 };
                 if is_proto_name {
-                    err = Some(
-                        "SyntaxError: classes may not have a static property named `prototype`"
-                            .to_owned(),
-                    );
+                    err = Some(syntax_err(
+                        "classes may not have a static property named `prototype`",
+                    ));
                     break;
                 }
             }
@@ -1911,14 +1886,14 @@ impl Parser {
                     _ => false,
                 };
             if is_ctor && kind != ClassElemKind::Method {
-                err = Some("SyntaxError: class constructor may not be an accessor".to_owned());
+                err = Some(syntax_err("class constructor may not be an accessor"));
                 break;
             }
             let saved_method = self.in_method;
             let saved_derived = self.in_derived_ctor;
             self.in_method = true;
             self.in_derived_ctor = is_ctor && super_class.is_some();
-            let method_res: Result<_, String> = (|| {
+            let method_res: CompileResult<_> = (|| {
                 let params_start = self.base_offset + self.cur().start;
                 let (params, rest) = self.parse_param_list(is_async, is_generator)?;
                 // Keep class constructors eager because `compile_class` may
@@ -1971,15 +1946,15 @@ impl Parser {
             };
             if is_ctor {
                 if constructor.is_some() {
-                    err = Some("SyntaxError: a class may only have one constructor".to_owned());
+                    err = Some(syntax_err("a class may only have one constructor"));
                     break;
                 }
                 if is_generator {
-                    err = Some("SyntaxError: class constructor may not be a generator".to_owned());
+                    err = Some(syntax_err("class constructor may not be a generator"));
                     break;
                 }
                 if is_async {
-                    err = Some("SyntaxError: class constructor may not be async".to_owned());
+                    err = Some(syntax_err("class constructor may not be async"));
                     break;
                 }
                 constructor = Some(func);
@@ -2010,7 +1985,7 @@ impl Parser {
     // Expressions
     // -----------------------------------------------------------------------
 
-    fn parse_expr(&mut self) -> Result<Expr, String> {
+    fn parse_expr(&mut self) -> CompileResult<Expr> {
         let first = self.parse_assign_expr()?;
         if !matches!(self.cur_kind(), TokenKind::Comma) {
             return Ok(first);
@@ -2022,20 +1997,20 @@ impl Parser {
         Ok(Expr::Sequence(list))
     }
 
-    fn parse_assign_expr(&mut self) -> Result<Expr, String> {
+    fn parse_assign_expr(&mut self) -> CompileResult<Expr> {
         self.enter()?;
         let res = self.parse_assign_expr_inner();
         self.leave();
         res
     }
 
-    fn parse_assign_expr_inner(&mut self) -> Result<Expr, String> {
+    fn parse_assign_expr_inner(&mut self) -> CompileResult<Expr> {
         // ES6 YieldExpression inside generator functions (and forbidden in generator params).
         if (self.in_generator || self.in_gen_params) && self.is_contextual("yield") {
             if self.in_gen_params {
-                return Err(
-                    "SyntaxError: `yield` expression not allowed in formal parameters".to_owned(),
-                );
+                return Err(syntax_err(
+                    "`yield` expression not allowed in formal parameters".to_owned(),
+                ));
             }
             self.bump();
             if !self.cur().newline_before && self.eat(&TokenKind::Star) {
@@ -2078,14 +2053,12 @@ impl Parser {
                 && !self.peek_tok(2).newline_before
             {
                 if name == "await" {
-                    return Err(
-                        "SyntaxError: `await` is not a valid async arrow parameter name".to_owned(),
-                    );
+                    return Err(syntax_err(
+                        "`await` is not a valid async arrow parameter name".to_owned(),
+                    ));
                 }
                 if (self.in_generator || self.in_gen_params) && name == "yield" {
-                    return Err(
-                        "SyntaxError: `yield` is not a valid parameter name here".to_owned()
-                    );
+                    return Err(syntax_err("`yield` is not a valid parameter name here"));
                 }
                 self.bump(); // async
                 let params_start = self.base_offset + self.cur().start;
@@ -2109,15 +2082,14 @@ impl Parser {
             && !self.peek_tok(1).newline_before
         {
             if (self.in_async || self.in_async_params) && name == "await" {
-                return Err(
-                    "SyntaxError: `await` is not a valid identifier in an async function"
-                        .to_owned(),
-                );
+                return Err(syntax_err(
+                    "`await` is not a valid identifier in an async function".to_owned(),
+                ));
             }
             if (self.in_generator || self.in_gen_params) && name == "yield" {
-                return Err(
-                    "SyntaxError: `yield` is not a valid identifier in a generator".to_owned(),
-                );
+                return Err(syntax_err(
+                    "`yield` is not a valid identifier in a generator".to_owned(),
+                ));
             }
             let params_start = self.base_offset + self.cur().start;
             self.bump();
@@ -2156,9 +2128,9 @@ impl Parser {
             self.bump();
             let target = expr_to_assign_target(left)?;
             if op != AssignOp::Assign && matches!(target, AssignTarget::Pattern(_)) {
-                return Err(
-                    "SyntaxError: destructuring target cannot use compound assignment".to_owned(),
-                );
+                return Err(syntax_err(
+                    "destructuring target cannot use compound assignment".to_owned(),
+                ));
             }
             let right = self.parse_assign_expr()?;
             Ok(Expr::Assign {
@@ -2197,7 +2169,7 @@ impl Parser {
         false
     }
 
-    fn try_parse_arrow_params(&mut self) -> Result<Option<ParamList>, String> {
+    fn try_parse_arrow_params(&mut self) -> CompileResult<Option<ParamList>> {
         if self.has_arrow_after_parens_at(self.pos) {
             // Arrow function parameters inherit enclosing async/generator restrictions
             // (so `await` cannot appear in default values of an arrow inside an async fn).
@@ -2216,7 +2188,7 @@ impl Parser {
         rest: Option<Box<Pattern>>,
         is_async: bool,
         params_start: u32,
-    ) -> Result<Expr, String> {
+    ) -> CompileResult<Expr> {
         let is_iife = self.eager_next_func;
         self.eager_next_func = false;
         let saved_gen = self.in_generator;
@@ -2293,7 +2265,7 @@ impl Parser {
         })))
     }
 
-    fn parse_cond_expr(&mut self) -> Result<Expr, String> {
+    fn parse_cond_expr(&mut self) -> CompileResult<Expr> {
         let test = self.parse_binary_expr(0)?;
         if self.eat(&TokenKind::Question) {
             let saved_in = self.allow_in;
@@ -2339,7 +2311,7 @@ impl Parser {
     }
 
     #[inline(never)]
-    fn parse_private_in_expr(&mut self) -> Result<Expr, String> {
+    fn parse_private_in_expr(&mut self) -> CompileResult<Expr> {
         let TokenKind::PrivateIdent(name) = self.bump().kind else {
             unreachable!()
         };
@@ -2351,7 +2323,7 @@ impl Parser {
         })
     }
 
-    fn parse_binary_expr(&mut self, min_prec: u8) -> Result<Expr, String> {
+    fn parse_binary_expr(&mut self, min_prec: u8) -> CompileResult<Expr> {
         // ES2022 ergonomic brand check: `#privateField in ShiftExpression` (relational prec 8).
         let mut lhs = if min_prec <= 8
             && self.allow_in
@@ -2370,18 +2342,16 @@ impl Parser {
             }
             if matches!(self.cur_kind(), TokenKind::Nullish) {
                 if saw_and_or {
-                    return Err(
-                        "SyntaxError: cannot mix `??` with `&&` or `||` without parentheses"
-                            .to_owned(),
-                    );
+                    return Err(syntax_err(
+                        "cannot mix `??` with `&&` or `||` without parentheses".to_owned(),
+                    ));
                 }
                 saw_nullish = true;
             } else if matches!(self.cur_kind(), TokenKind::And | TokenKind::Or) {
                 if saw_nullish {
-                    return Err(
-                        "SyntaxError: cannot mix `??` with `&&` or `||` without parentheses"
-                            .to_owned(),
-                    );
+                    return Err(syntax_err(
+                        "cannot mix `??` with `&&` or `||` without parentheses".to_owned(),
+                    ));
                 }
                 saw_and_or = true;
             }
@@ -2430,27 +2400,27 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_unary_expr(&mut self) -> Result<Expr, String> {
+    fn parse_unary_expr(&mut self) -> CompileResult<Expr> {
         self.enter()?;
         let res = self.parse_unary_expr_inner();
         self.leave();
         res
     }
 
-    fn parse_unary_expr_inner(&mut self) -> Result<Expr, String> {
+    fn parse_unary_expr_inner(&mut self) -> CompileResult<Expr> {
         // ES2017 AwaitExpression inside async functions (and forbidden in async params).
         if (self.in_async || self.in_async_params) && self.is_contextual("await") {
             if self.in_async_params {
-                return Err(
-                    "SyntaxError: `await` expression not allowed in formal parameters".to_owned(),
-                );
+                return Err(syntax_err(
+                    "`await` expression not allowed in formal parameters".to_owned(),
+                ));
             }
             self.bump();
             let arg = self.parse_unary_expr()?;
             if matches!(self.cur_kind(), TokenKind::StarStar) {
-                return Err(
-                    "SyntaxError: `await` operator cannot be the base of exponentiation".to_owned(),
-                );
+                return Err(syntax_err(
+                    "`await` operator cannot be the base of exponentiation".to_owned(),
+                ));
             }
             return Ok(Expr::Await(Box::new(arg)));
         }
@@ -2487,12 +2457,12 @@ impl Parser {
                     }
                 )
             {
-                return Err("SyntaxError: Private fields can not be deleted".to_owned());
+                return Err(syntax_err("Private fields can not be deleted"));
             }
             if matches!(self.cur_kind(), TokenKind::StarStar) {
-                return Err(
-                    "SyntaxError: unary operator cannot be the base of exponentiation".to_owned(),
-                );
+                return Err(syntax_err(
+                    "unary operator cannot be the base of exponentiation".to_owned(),
+                ));
             }
             return Ok(Expr::Unary(op, Box::new(arg)));
         }
@@ -2530,7 +2500,7 @@ impl Parser {
     }
 
     #[inline(never)]
-    fn parse_member_prop_after_dot(&mut self) -> Result<MemberProp, String> {
+    fn parse_member_prop_after_dot(&mut self) -> CompileResult<MemberProp> {
         if matches!(self.cur_kind(), TokenKind::PrivateIdent(_)) {
             let TokenKind::PrivateIdent(name) = self.bump().kind else {
                 unreachable!()
@@ -2541,18 +2511,16 @@ impl Parser {
         }
     }
 
-    fn parse_left_hand_side_expr(&mut self) -> Result<Expr, String> {
+    fn parse_left_hand_side_expr(&mut self) -> CompileResult<Expr> {
         let mut expr = if self.eat(&TokenKind::New) {
             if self.eat(&TokenKind::Dot) {
                 let escaped = self.cur().escaped_ident;
                 let name = self.parse_prop_name_ident()?;
                 if escaped || name != "target" {
-                    return Err(format!(
-                        "SyntaxError: unexpected meta property `new.{name}`"
-                    ));
+                    return Err(syntax_err(format!("unexpected meta property `new.{name}`")));
                 }
                 if self.in_function == 0 && !self.allow_new_target {
-                    return Err("SyntaxError: new.target expression is not allowed here".to_owned());
+                    return Err(syntax_err("new.target expression is not allowed here"));
                 }
                 Expr::NewTarget
             } else {
@@ -2562,12 +2530,12 @@ impl Parser {
             if self.eat(&TokenKind::Dot) {
                 let name = self.parse_prop_name_ident()?;
                 if name != "meta" {
-                    return Err(format!(
-                        "SyntaxError: unexpected meta property `import.{name}`"
-                    ));
+                    return Err(syntax_err(format!(
+                        "unexpected meta property `import.{name}`"
+                    )));
                 }
                 if !self.is_module {
-                    return Err("SyntaxError: Cannot use 'import.meta' outside a module".to_owned());
+                    return Err(syntax_err("Cannot use 'import.meta' outside a module"));
                 }
                 Expr::ImportMeta
             } else if self.eat(&TokenKind::LParen) {
@@ -2576,7 +2544,7 @@ impl Parser {
                 self.expect(&TokenKind::RParen)?;
                 Expr::DynamicImport(Box::new(spec))
             } else {
-                return Err("SyntaxError: Cannot use import statement outside a module".to_owned());
+                return Err(syntax_err("Cannot use import statement outside a module"));
             }
         } else {
             self.parse_primary_expr()?
@@ -2613,10 +2581,9 @@ impl Parser {
                 }
                 TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _) => {
                     if saw_optional {
-                        return Err(
-                            "SyntaxError: tagged template cannot be used with optional chain"
-                                .to_owned(),
-                        );
+                        return Err(syntax_err(
+                            "tagged template cannot be used with optional chain".to_owned(),
+                        ));
                     }
                     expr = self.parse_tagged_template(expr)?;
                 }
@@ -2642,10 +2609,9 @@ impl Parser {
                         self.cur_kind(),
                         TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _)
                     ) {
-                        return Err(
-                            "SyntaxError: tagged template cannot be used with optional chain"
-                                .to_owned(),
-                        );
+                        return Err(syntax_err(
+                            "tagged template cannot be used with optional chain".to_owned(),
+                        ));
                     } else {
                         let prop = self.parse_member_prop_after_dot()?;
                         expr = Expr::Member {
@@ -2661,7 +2627,7 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_tagged_template(&mut self, tag: Expr) -> Result<Expr, String> {
+    fn parse_tagged_template(&mut self, tag: Expr) -> CompileResult<Expr> {
         match self.bump().kind {
             TokenKind::TemplateNoSub(c, r) => Ok(Expr::TaggedTemplate {
                 tag: Box::new(tag),
@@ -2686,9 +2652,9 @@ impl Parser {
                             break;
                         }
                         other => {
-                            return Err(format!(
-                                "SyntaxError: expected template continuation, found {other:?}"
-                            ));
+                            return Err(syntax_err(format!(
+                                "expected template continuation, found {other:?}"
+                            )));
                         }
                     }
                 }
@@ -2699,24 +2665,22 @@ impl Parser {
                     exprs,
                 })
             }
-            other => Err(format!(
-                "SyntaxError: expected template literal, found {other:?}"
-            )),
+            other => Err(syntax_err(format!(
+                "expected template literal, found {other:?}"
+            ))),
         }
     }
 
-    fn parse_new_expr(&mut self) -> Result<Expr, String> {
+    fn parse_new_expr(&mut self) -> CompileResult<Expr> {
         let mut callee = if self.eat(&TokenKind::New) {
             if self.eat(&TokenKind::Dot) {
                 let escaped = self.cur().escaped_ident;
                 let name = self.parse_prop_name_ident()?;
                 if escaped || name != "target" {
-                    return Err(format!(
-                        "SyntaxError: unexpected meta property `new.{name}`"
-                    ));
+                    return Err(syntax_err(format!("unexpected meta property `new.{name}`")));
                 }
                 if self.in_function == 0 && !self.allow_new_target {
-                    return Err("SyntaxError: new.target expression is not allowed here".to_owned());
+                    return Err(syntax_err("new.target expression is not allowed here"));
                 }
                 Expr::NewTarget
             } else {
@@ -2763,7 +2727,7 @@ impl Parser {
         })
     }
 
-    fn parse_call_args(&mut self) -> Result<Vec<CallArg>, String> {
+    fn parse_call_args(&mut self) -> CompileResult<Vec<CallArg>> {
         self.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
         while !matches!(self.cur_kind(), TokenKind::RParen | TokenKind::Eof) {
@@ -2780,14 +2744,14 @@ impl Parser {
         Ok(args)
     }
 
-    fn parse_primary_expr(&mut self) -> Result<Expr, String> {
+    fn parse_primary_expr(&mut self) -> CompileResult<Expr> {
         self.enter()?;
         let res = self.parse_primary_expr_inner();
         self.leave();
         res
     }
 
-    fn parse_primary_expr_inner(&mut self) -> Result<Expr, String> {
+    fn parse_primary_expr_inner(&mut self) -> CompileResult<Expr> {
         match self.cur_kind().clone() {
             TokenKind::Null => {
                 self.bump();
@@ -2815,41 +2779,40 @@ impl Parser {
             }
             TokenKind::RegExp(pattern, flags) => {
                 self.bump();
-                crate::regexp_bridge::validate(&pattern, &flags)?;
+                crate::regexp_bridge::validate(&pattern, &flags).map_err(|msg| {
+                    syntax_err(msg.strip_prefix("SyntaxError: ").unwrap_or(&msg).to_owned())
+                })?;
                 Ok(Expr::RegExp { pattern, flags })
             }
             TokenKind::TemplateNoSub(cooked, _) => {
                 self.bump();
-                let s = cooked
-                    .ok_or_else(|| "SyntaxError: invalid escape sequence in template".to_owned())?;
+                let s = cooked.ok_or_else(|| syntax_err("invalid escape sequence in template"))?;
                 Ok(Expr::Str(s))
             }
             TokenKind::TemplateHead(head_c, _) => {
                 self.bump();
-                let head = head_c
-                    .ok_or_else(|| "SyntaxError: invalid escape sequence in template".to_owned())?;
+                let head =
+                    head_c.ok_or_else(|| syntax_err("invalid escape sequence in template"))?;
                 let mut quasis = vec![head];
                 let mut exprs = Vec::new();
                 loop {
                     exprs.push(self.parse_expr()?);
                     match self.bump().kind {
                         TokenKind::TemplateMiddle(mid_c, _) => {
-                            let mid = mid_c.ok_or_else(|| {
-                                "SyntaxError: invalid escape sequence in template".to_owned()
-                            })?;
+                            let mid = mid_c
+                                .ok_or_else(|| syntax_err("invalid escape sequence in template"))?;
                             quasis.push(mid);
                         }
                         TokenKind::TemplateTail(tail_c, _) => {
-                            let tail = tail_c.ok_or_else(|| {
-                                "SyntaxError: invalid escape sequence in template".to_owned()
-                            })?;
+                            let tail = tail_c
+                                .ok_or_else(|| syntax_err("invalid escape sequence in template"))?;
                             quasis.push(tail);
                             break;
                         }
                         other => {
-                            return Err(format!(
-                                "SyntaxError: expected template continuation, found {other:?}"
-                            ));
+                            return Err(syntax_err(format!(
+                                "expected template continuation, found {other:?}"
+                            )));
                         }
                     }
                 }
@@ -2863,39 +2826,35 @@ impl Parser {
                 self.bump();
                 if matches!(self.cur_kind(), TokenKind::LParen) {
                     if !self.in_derived_ctor {
-                        return Err(
-                            "SyntaxError: `super()` call is only allowed in derived class constructors"
+                        return Err(syntax_err(
+                            "`super()` call is only allowed in derived class constructors"
                                 .to_owned(),
-                        );
+                        ));
                     }
                     let args = self.parse_call_args()?;
                     Ok(Expr::SuperCall(args))
                 } else if self.eat(&TokenKind::Dot) {
                     if !self.in_method {
-                        return Err(
-                            "SyntaxError: `super` property access is only allowed in methods"
-                                .to_owned(),
-                        );
+                        return Err(syntax_err(
+                            "`super` property access is only allowed in methods".to_owned(),
+                        ));
                     }
                     if matches!(self.cur_kind(), TokenKind::PrivateIdent(_)) {
-                        return Err(
-                            "SyntaxError: Private fields cannot be accessed on `super`".to_owned()
-                        );
+                        return Err(syntax_err("Private fields cannot be accessed on `super`"));
                     }
                     let name = self.parse_prop_name_ident()?;
                     Ok(Expr::SuperMember(MemberProp::Named(name)))
                 } else if self.eat(&TokenKind::LBracket) {
                     if !self.in_method {
-                        return Err(
-                            "SyntaxError: `super` property access is only allowed in methods"
-                                .to_owned(),
-                        );
+                        return Err(syntax_err(
+                            "`super` property access is only allowed in methods".to_owned(),
+                        ));
                     }
                     let idx = self.parse_expr()?;
                     self.expect(&TokenKind::RBracket)?;
                     Ok(Expr::SuperMember(MemberProp::Computed(Box::new(idx))))
                 } else {
-                    Err("SyntaxError: unexpected `super`".to_owned())
+                    Err(syntax_err("unexpected `super`"))
                 }
             }
             TokenKind::Ident(_) if self.is_async_function_ahead() => {
@@ -2906,22 +2865,19 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 if self.cur().escaped_ident && is_reserved_word(&name) {
-                    return Err(format!(
-                        "SyntaxError: keyword `{name}` cannot contain escaped characters"
-                    ));
+                    return Err(syntax_err(format!(
+                        "keyword `{name}` cannot contain escaped characters"
+                    )));
                 }
                 if (self.in_async || self.in_async_params || self.in_static_block)
                     && name == "await"
                 {
-                    return Err(
-                        "SyntaxError: `await` is not allowed as an identifier here".to_owned()
-                    );
+                    return Err(syntax_err("`await` is not allowed as an identifier here"));
                 }
                 if (self.in_generator || self.in_gen_params) && name == "yield" {
-                    return Err(
-                        "SyntaxError: `yield` is not allowed as an identifier in a generator"
-                            .to_owned(),
-                    );
+                    return Err(syntax_err(
+                        "`yield` is not allowed as an identifier in a generator".to_owned(),
+                    ));
                 }
                 self.bump();
                 Ok(Expr::Ident(name))
@@ -2952,11 +2908,11 @@ impl Parser {
                 self.parse_function(false, false, false)?,
             ))),
             TokenKind::Class => Ok(Expr::Class(Box::new(self.parse_class(false)?))),
-            other => Err(format!("SyntaxError: unexpected token {other:?}")),
+            other => Err(syntax_err(format!("unexpected token {other:?}"))),
         }
     }
 
-    fn parse_array_literal(&mut self) -> Result<Expr, String> {
+    fn parse_array_literal(&mut self) -> CompileResult<Expr> {
         self.expect(&TokenKind::LBracket)?;
         let saved_in = self.allow_in;
         self.allow_in = true;
@@ -2987,7 +2943,7 @@ impl Parser {
         &mut self,
         is_async: bool,
         is_generator: bool,
-    ) -> Result<ParsedMethodBody, String> {
+    ) -> CompileResult<ParsedMethodBody> {
         let saved_method = self.in_method;
         let saved_derived = self.in_derived_ctor;
         self.in_method = true;
@@ -3020,7 +2976,7 @@ impl Parser {
         res
     }
 
-    fn parse_object_literal(&mut self) -> Result<Expr, String> {
+    fn parse_object_literal(&mut self) -> CompileResult<Expr> {
         self.expect(&TokenKind::LBrace)?;
         let saved_in = self.allow_in;
         self.allow_in = true;
@@ -3174,16 +3130,15 @@ impl Parser {
                     ));
                 } else if let PropKey::Ident(name) = key {
                     if (self.in_async || self.in_async_params) && name == "await" {
-                        return Err(
-                            "SyntaxError: `await` is not allowed as an identifier in an async function"
+                        return Err(syntax_err(
+                            "`await` is not allowed as an identifier in an async function"
                                 .to_owned(),
-                        );
+                        ));
                     }
                     if (self.in_generator || self.in_gen_params) && name == "yield" {
-                        return Err(
-                            "SyntaxError: `yield` is not allowed as an identifier in a generator"
-                                .to_owned(),
-                        );
+                        return Err(syntax_err(
+                            "`yield` is not allowed as an identifier in a generator".to_owned(),
+                        ));
                     }
                     if self.eat(&TokenKind::Assign) {
                         let default = self.parse_assign_expr()?;
@@ -3195,7 +3150,7 @@ impl Parser {
                         ));
                     }
                 } else {
-                    return Err("SyntaxError: expected `:` in object literal".to_owned());
+                    return Err(syntax_err("expected `:` in object literal"));
                 }
 
                 if !self.eat(&TokenKind::Comma) {
@@ -3210,75 +3165,81 @@ impl Parser {
     }
 }
 
-fn expr_to_update_target(expr: Expr) -> Result<AssignTarget, String> {
-    match expr {
-        Expr::Ident(name) => Ok(AssignTarget::Ident(name)),
+fn expr_to_update_target(mut expr: Expr) -> CompileResult<AssignTarget> {
+    match &mut expr {
+        Expr::Ident(name) => Ok(AssignTarget::Ident(core::mem::take(name))),
         Expr::Member {
             obj,
             prop,
             optional: false,
-        } => Ok(AssignTarget::Member { obj, prop }),
-        _ => Err("SyntaxError: invalid left-hand side expression in update".to_owned()),
+        } => Ok(AssignTarget::Member {
+            obj: core::mem::replace(obj, Box::new(Expr::Null)),
+            prop: core::mem::replace(prop, MemberProp::Named(String::new())),
+        }),
+        _ => Err(syntax_err("invalid left-hand side expression in update")),
     }
 }
 
-fn expr_to_assign_target(expr: Expr) -> Result<AssignTarget, String> {
-    match expr {
-        Expr::Ident(name) => Ok(AssignTarget::Ident(name)),
+fn expr_to_assign_target(mut expr: Expr) -> CompileResult<AssignTarget> {
+    match &mut expr {
+        Expr::Ident(name) => Ok(AssignTarget::Ident(core::mem::take(name))),
         Expr::Member {
             obj,
             prop,
             optional: false,
-        } => Ok(AssignTarget::Member { obj, prop }),
+        } => Ok(AssignTarget::Member {
+            obj: core::mem::replace(obj, Box::new(Expr::Null)),
+            prop: core::mem::replace(prop, MemberProp::Named(String::new())),
+        }),
         Expr::Array(_) | Expr::Object(_) => Ok(AssignTarget::Pattern(expr_to_pattern(expr)?)),
-        _ => Err("SyntaxError: invalid left-hand side in assignment".to_owned()),
+        _ => Err(syntax_err("invalid left-hand side in assignment")),
     }
 }
 
-fn expr_to_pattern(expr: Expr) -> Result<Pattern, String> {
-    match expr {
-        Expr::Ident(name) => Ok(Pattern::Ident(name)),
+fn expr_to_pattern(mut expr: Expr) -> CompileResult<Pattern> {
+    match &mut expr {
+        Expr::Ident(name) => Ok(Pattern::Ident(core::mem::take(name))),
         Expr::Member {
             obj,
             prop,
             optional: false,
-        } => Ok(Pattern::Member { obj, prop }),
-        Expr::Assign {
-            op: AssignOp::Assign,
-            left: AssignTarget::Ident(name),
-            right,
-        } => Ok(Pattern::Default {
-            pat: Box::new(Pattern::Ident(name)),
-            default: right,
+        } => Ok(Pattern::Member {
+            obj: core::mem::replace(obj, Box::new(Expr::Null)),
+            prop: core::mem::replace(prop, MemberProp::Named(String::new())),
         }),
         Expr::Assign {
             op: AssignOp::Assign,
-            left: AssignTarget::Member { obj, prop },
+            left,
             right,
-        } => Ok(Pattern::Default {
-            pat: Box::new(Pattern::Member { obj, prop }),
-            default: right,
-        }),
-        Expr::Assign {
-            op: AssignOp::Assign,
-            left: AssignTarget::Pattern(pat),
-            right,
-        } => Ok(Pattern::Default {
-            pat: Box::new(pat),
-            default: right,
-        }),
+        } => {
+            let pat = match left {
+                AssignTarget::Ident(name) => Pattern::Ident(core::mem::take(name)),
+                AssignTarget::Member { obj, prop } => Pattern::Member {
+                    obj: core::mem::replace(obj, Box::new(Expr::Null)),
+                    prop: core::mem::replace(prop, MemberProp::Named(String::new())),
+                },
+                AssignTarget::Pattern(pat) => {
+                    core::mem::replace(pat, Pattern::Ident(String::new()))
+                }
+            };
+            Ok(Pattern::Default {
+                pat: Box::new(pat),
+                default: core::mem::replace(right, Box::new(Expr::Null)),
+            })
+        }
         Expr::Array(items) => {
             let mut elems = Vec::new();
             let mut rest = None;
-            for (idx, item) in items.iter().enumerate() {
+            let n = items.len();
+            for (idx, item) in core::mem::take(items).into_iter().enumerate() {
                 match item {
                     ArrayElem::Hole => elems.push(None),
-                    ArrayElem::Expr(e) => elems.push(Some(expr_to_pattern(e.clone())?)),
+                    ArrayElem::Expr(e) => elems.push(Some(expr_to_pattern(e)?)),
                     ArrayElem::Spread(e) => {
-                        if idx + 1 != items.len() {
-                            return Err("SyntaxError: rest element must be last".to_owned());
+                        if idx + 1 != n {
+                            return Err(syntax_err("rest element must be last"));
                         }
-                        rest = Some(Box::new(expr_to_pattern(e.clone())?));
+                        rest = Some(Box::new(expr_to_pattern(e)?));
                     }
                 }
             }
@@ -3287,36 +3248,35 @@ fn expr_to_pattern(expr: Expr) -> Result<Pattern, String> {
         Expr::Object(items) => {
             let mut props = Vec::new();
             let mut rest = None;
-            for (idx, item) in items.iter().enumerate() {
+            let n = items.len();
+            for (idx, item) in core::mem::take(items).into_iter().enumerate() {
                 match item {
                     ObjProp::Prop(key, val) => {
-                        props.push((key.clone(), expr_to_pattern(val.clone())?));
+                        props.push((key, expr_to_pattern(val)?));
                     }
                     ObjProp::CoverInit(name, default) => {
                         props.push((
                             PropKey::Ident(name.clone()),
                             Pattern::Default {
-                                pat: Box::new(Pattern::Ident(name.clone())),
-                                default: Box::new(default.clone()),
+                                pat: Box::new(Pattern::Ident(name)),
+                                default: Box::new(default),
                             },
                         ));
                     }
                     ObjProp::Spread(e) => {
-                        if idx + 1 != items.len() {
-                            return Err("SyntaxError: rest property must be last".to_owned());
+                        if idx + 1 != n {
+                            return Err(syntax_err("rest property must be last"));
                         }
-                        rest = Some(Box::new(expr_to_pattern(e.clone())?));
+                        rest = Some(Box::new(expr_to_pattern(e)?));
                     }
                     _ => {
-                        return Err(
-                            "SyntaxError: invalid property in destructuring pattern".to_owned()
-                        );
+                        return Err(syntax_err("invalid property in destructuring pattern"));
                     }
                 }
             }
             Ok(Pattern::Object { props, rest })
         }
-        _ => Err("SyntaxError: invalid destructuring assignment target".to_owned()),
+        _ => Err(syntax_err("invalid destructuring assignment target")),
     }
 }
 
@@ -3396,18 +3356,17 @@ fn validate_function_early_errors_with_lex(
     is_arrow: bool,
     is_strict: bool,
     body_has_use_strict: bool,
-) -> Result<(), String> {
+) -> CompileResult<()> {
     let is_simple = rest.is_none() && params.iter().all(|p| matches!(p, Pattern::Ident(_)));
     if !is_simple && body_has_use_strict {
-        return Err(
-            "SyntaxError: illegal 'use strict' directive in function with non-simple parameter list"
-                .to_owned(),
-        );
+        return Err(syntax_err(
+            "illegal 'use strict' directive in function with non-simple parameter list".to_owned(),
+        ));
     }
     if is_strict && matches!(name, Some("eval" | "arguments")) {
-        return Err(
-            "SyntaxError: unexpected eval or arguments in strict mode function name".to_owned(),
-        );
+        return Err(syntax_err(
+            "unexpected eval or arguments in strict mode function name".to_owned(),
+        ));
     }
     let mut param_names = Vec::new();
     for p in params {
@@ -3419,9 +3378,9 @@ fn validate_function_early_errors_with_lex(
     if is_strict {
         for n in &param_names {
             if n == "eval" || n == "arguments" {
-                return Err(
-                    "SyntaxError: unexpected eval or arguments in strict mode parameter".to_owned(),
-                );
+                return Err(syntax_err(
+                    "unexpected eval or arguments in strict mode parameter".to_owned(),
+                ));
             }
         }
     }
@@ -3432,7 +3391,7 @@ fn validate_function_early_errors_with_lex(
         );
         for n in &param_names {
             if !seen.insert(n.as_str()) {
-                return Err(format!("SyntaxError: duplicate parameter name `{n}`"));
+                return Err(syntax_err(format!("duplicate parameter name `{n}`")));
             }
         }
     }
@@ -3445,14 +3404,14 @@ fn validate_function_early_errors_with_lex(
             crate::fxhash::FxHashSet::with_capacity_and_hasher(lex_names.len(), Default::default());
         for ln in &lex_names {
             if !seen_lex.insert(ln.as_str()) {
-                return Err(format!(
-                    "SyntaxError: Identifier '{ln}' has already been declared"
-                ));
+                return Err(syntax_err(format!(
+                    "Identifier '{ln}' has already been declared"
+                )));
             }
             if param_names.iter().any(|p| p == ln) {
-                return Err(format!(
-                    "SyntaxError: identifier `{ln}` has already been declared"
-                ));
+                return Err(syntax_err(format!(
+                    "identifier `{ln}` has already been declared"
+                )));
             }
         }
     }
@@ -3699,14 +3658,14 @@ fn expr_contains_bare_arguments(e: &Expr) -> bool {
     }
 }
 
-fn validate_stmts_private_names(stmts: &[Stmt], scopes: &[Vec<String>]) -> Result<(), String> {
+fn validate_stmts_private_names(stmts: &[Stmt], scopes: &[Vec<String>]) -> CompileResult<()> {
     for s in stmts {
         validate_stmt_private_names(s, scopes)?;
     }
     Ok(())
 }
 
-fn validate_stmt_private_names(stmt: &Stmt, scopes: &[Vec<String>]) -> Result<(), String> {
+fn validate_stmt_private_names(stmt: &Stmt, scopes: &[Vec<String>]) -> CompileResult<()> {
     match stmt {
         Stmt::Empty
         | Stmt::Break(_)
@@ -3824,7 +3783,7 @@ fn validate_stmt_private_names(stmt: &Stmt, scopes: &[Vec<String>]) -> Result<()
     }
 }
 
-fn validate_func_private_names(f: &FuncNode, scopes: &[Vec<String>]) -> Result<(), String> {
+fn validate_func_private_names(f: &FuncNode, scopes: &[Vec<String>]) -> CompileResult<()> {
     for p in &f.params {
         validate_pat_private_names(p, scopes)?;
     }
@@ -3840,7 +3799,7 @@ fn validate_func_private_names(f: &FuncNode, scopes: &[Vec<String>]) -> Result<(
     validate_stmts_private_names(&f.body, scopes)
 }
 
-fn validate_class_private_names(c: &ClassNode, scopes: &[Vec<String>]) -> Result<(), String> {
+fn validate_class_private_names(c: &ClassNode, scopes: &[Vec<String>]) -> CompileResult<()> {
     if let Some(sup) = &c.super_class {
         validate_expr_private_names(sup, scopes)?;
     }
@@ -3887,17 +3846,17 @@ fn validate_class_private_names(c: &ClassNode, scopes: &[Vec<String>]) -> Result
     Ok(())
 }
 
-fn check_private_name_in_scope(name: &str, scopes: &[Vec<String>]) -> Result<(), String> {
+fn check_private_name_in_scope(name: &str, scopes: &[Vec<String>]) -> CompileResult<()> {
     if scopes.iter().rev().any(|s| s.iter().any(|n| n == name)) {
         Ok(())
     } else {
-        Err(format!(
-            "SyntaxError: Private field `{name}` must be declared in an enclosing class"
-        ))
+        Err(syntax_err(format!(
+            "Private field `{name}` must be declared in an enclosing class"
+        )))
     }
 }
 
-fn validate_pat_private_names(p: &Pattern, scopes: &[Vec<String>]) -> Result<(), String> {
+fn validate_pat_private_names(p: &Pattern, scopes: &[Vec<String>]) -> CompileResult<()> {
     match p {
         Pattern::Ident(_) => Ok(()),
         Pattern::Member { obj, prop } => {
@@ -3906,9 +3865,9 @@ fn validate_pat_private_names(p: &Pattern, scopes: &[Vec<String>]) -> Result<(),
                 MemberProp::Computed(e) => validate_expr_private_names(e, scopes),
                 MemberProp::Private(name) => {
                     if !scopes.iter().any(|s| s.iter().any(|n| n == name)) {
-                        return Err(format!(
-                            "SyntaxError: private field '#{name}' must be declared in an enclosing class"
-                        ));
+                        return Err(syntax_err(format!(
+                            "private field '#{name}' must be declared in an enclosing class"
+                        )));
                     }
                     Ok(())
                 }
@@ -3943,7 +3902,7 @@ fn validate_pat_private_names(p: &Pattern, scopes: &[Vec<String>]) -> Result<(),
     }
 }
 
-fn validate_target_private_names(t: &AssignTarget, scopes: &[Vec<String>]) -> Result<(), String> {
+fn validate_target_private_names(t: &AssignTarget, scopes: &[Vec<String>]) -> CompileResult<()> {
     match t {
         AssignTarget::Ident(_) => Ok(()),
         AssignTarget::Member { obj, prop } => {
@@ -3958,132 +3917,113 @@ fn validate_target_private_names(t: &AssignTarget, scopes: &[Vec<String>]) -> Re
     }
 }
 
-fn validate_expr_private_names(e: &Expr, scopes: &[Vec<String>]) -> Result<(), String> {
-    match e {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::This
-        | Expr::NewTarget
-        | Expr::ImportMeta
-        | Expr::Ident(_) => Ok(()),
-        Expr::Function(f) | Expr::Arrow(f) => validate_func_private_names(f, scopes),
-        Expr::Class(c) => validate_class_private_names(c, scopes),
-        Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => {
-            validate_expr_private_names(a, scopes)
-        }
-        Expr::PrivateIn { name, rhs } => {
-            check_private_name_in_scope(name, scopes)?;
-            validate_expr_private_names(rhs, scopes)
-        }
-        Expr::Yield { arg, .. } => {
-            if let Some(a) = arg {
-                validate_expr_private_names(a, scopes)?;
+fn validate_expr_private_names(mut e: &Expr, scopes: &[Vec<String>]) -> CompileResult<()> {
+    loop {
+        match e {
+            Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => e = a,
+            Expr::PrivateIn { name, rhs } => {
+                check_private_name_in_scope(name, scopes)?;
+                e = rhs;
             }
-            Ok(())
-        }
-        Expr::Update { target, .. } => validate_target_private_names(target, scopes),
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
-            validate_expr_private_names(a, scopes)?;
-            validate_expr_private_names(b, scopes)
-        }
-        Expr::Assign { left, right, .. } => {
-            validate_target_private_names(left, scopes)?;
-            validate_expr_private_names(right, scopes)
-        }
-        Expr::Conditional { test, cons, alt } => {
-            validate_expr_private_names(test, scopes)?;
-            validate_expr_private_names(cons, scopes)?;
-            validate_expr_private_names(alt, scopes)
-        }
-        Expr::Sequence(es) => {
-            for x in es {
-                validate_expr_private_names(x, scopes)?;
+            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+                validate_expr_private_names(b, scopes)?;
+                e = a;
             }
-            Ok(())
-        }
-        Expr::Array(es) => {
-            for item in es {
-                if let ArrayElem::Expr(x) | ArrayElem::Spread(x) = item {
+            Expr::Assign { left, right, .. } => {
+                validate_target_private_names(left, scopes)?;
+                e = right;
+            }
+            Expr::Conditional { test, cons, alt } => {
+                validate_expr_private_names(test, scopes)?;
+                validate_expr_private_names(cons, scopes)?;
+                e = alt;
+            }
+            Expr::Member { obj, prop, .. } => {
+                match prop {
+                    MemberProp::Named(_) => {}
+                    MemberProp::Computed(x) => validate_expr_private_names(x, scopes)?,
+                    MemberProp::Private(name) => check_private_name_in_scope(name, scopes)?,
+                }
+                e = obj;
+            }
+            Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
                     validate_expr_private_names(x, scopes)?;
                 }
+                e = callee;
             }
-            Ok(())
-        }
-        Expr::Object(ps) => {
-            for p in ps {
-                match p {
-                    ObjProp::Prop(k, v) => {
-                        if let PropKey::Computed(x) = k {
-                            validate_expr_private_names(x, scopes)?;
-                        }
-                        validate_expr_private_names(v, scopes)?;
-                    }
-                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
-                        if let PropKey::Computed(x) = k {
-                            validate_expr_private_names(x, scopes)?;
-                        }
-                        validate_func_private_names(f, scopes)?;
-                    }
-                    ObjProp::Spread(v) | ObjProp::CoverInit(_, v) => {
-                        validate_expr_private_names(v, scopes)?;
-                    }
+            Expr::Yield { arg: Some(a), .. } | Expr::SuperMember(MemberProp::Computed(a)) => e = a,
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::This
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Ident(_)
+            | Expr::Yield { arg: None, .. }
+            | Expr::SuperMember(MemberProp::Named(_)) => return Ok(()),
+            Expr::Function(f) | Expr::Arrow(f) => return validate_func_private_names(f, scopes),
+            Expr::Class(c) => return validate_class_private_names(c, scopes),
+            Expr::Update { target, .. } => return validate_target_private_names(target, scopes),
+            Expr::Sequence(es) | Expr::Template { exprs: es, .. } => {
+                for x in es {
+                    validate_expr_private_names(x, scopes)?;
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::Template { exprs, .. } => {
-            for x in exprs {
-                validate_expr_private_names(x, scopes)?;
-            }
-            Ok(())
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            validate_expr_private_names(tag, scopes)?;
-            for x in exprs {
-                validate_expr_private_names(x, scopes)?;
-            }
-            Ok(())
-        }
-        Expr::Member { obj, prop, .. } => {
-            validate_expr_private_names(obj, scopes)?;
-            match prop {
-                MemberProp::Named(_) => Ok(()),
-                MemberProp::Computed(x) => validate_expr_private_names(x, scopes),
-                MemberProp::Private(name) => check_private_name_in_scope(name, scopes),
-            }
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            validate_expr_private_names(callee, scopes)?;
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
+            Expr::Array(es) => {
+                for item in es {
+                    if let ArrayElem::Expr(x) | ArrayElem::Spread(x) = item {
                         validate_expr_private_names(x, scopes)?;
                     }
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::SuperCall(args) => {
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
-                        validate_expr_private_names(x, scopes)?;
+            Expr::Object(ps) => {
+                for p in ps {
+                    match p {
+                        ObjProp::Prop(k, v) => {
+                            if let PropKey::Computed(x) = k {
+                                validate_expr_private_names(x, scopes)?;
+                            }
+                            validate_expr_private_names(v, scopes)?;
+                        }
+                        ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                            if let PropKey::Computed(x) = k {
+                                validate_expr_private_names(x, scopes)?;
+                            }
+                            validate_func_private_names(f, scopes)?;
+                        }
+                        ObjProp::Spread(v) | ObjProp::CoverInit(_, v) => {
+                            validate_expr_private_names(v, scopes)?;
+                        }
                     }
                 }
+                return Ok(());
             }
-            Ok(())
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                for x in exprs {
+                    validate_expr_private_names(x, scopes)?;
+                }
+                e = tag;
+            }
+            Expr::SuperCall(args) => {
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
+                    validate_expr_private_names(x, scopes)?;
+                }
+                return Ok(());
+            }
+            Expr::SuperMember(MemberProp::Private(name)) => {
+                return Err(syntax_err(format!(
+                    "Private field `{name}` cannot be accessed on `super`"
+                )));
+            }
         }
-        Expr::SuperMember(p) => match p {
-            MemberProp::Computed(x) => validate_expr_private_names(x, scopes),
-            MemberProp::Named(_) => Ok(()),
-            MemberProp::Private(name) => Err(format!(
-                "SyntaxError: Private field `{name}` cannot be accessed on `super`"
-            )),
-        },
     }
 }
 
@@ -4091,7 +4031,7 @@ fn harvest_stmt_preparse(
     stmt: &Stmt,
     track_arrow_this: bool,
     acc: &mut PreParseAccum,
-) -> Result<(), String> {
+) -> CompileResult<()> {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::ImportDecl { .. } => Ok(()),
         Stmt::Expr(e) | Stmt::Throw(e) => harvest_expr_preparse(e, track_arrow_this, acc),
@@ -4223,7 +4163,7 @@ fn harvest_func_preparse(
     f: &FuncNode,
     outer_arrow_this: bool,
     acc: &mut PreParseAccum,
-) -> Result<(), String> {
+) -> CompileResult<()> {
     let inner_arrow_this = f.is_arrow && outer_arrow_this;
     for p in &f.params {
         harvest_pat_preparse(p, inner_arrow_this, acc)?;
@@ -4271,7 +4211,7 @@ fn harvest_class_preparse(
     c: &ClassNode,
     track_arrow_this: bool,
     acc: &mut PreParseAccum,
-) -> Result<(), String> {
+) -> CompileResult<()> {
     if let Some(sup) = &c.super_class {
         harvest_expr_preparse(sup, track_arrow_this, acc)?;
     }
@@ -4337,7 +4277,7 @@ fn harvest_pat_preparse(
     p: &Pattern,
     track_arrow_this: bool,
     acc: &mut PreParseAccum,
-) -> Result<(), String> {
+) -> CompileResult<()> {
     match p {
         Pattern::Ident(n) => {
             acc.free_idents.insert(n.clone());
@@ -4386,7 +4326,7 @@ fn harvest_target_preparse(
     t: &AssignTarget,
     track_arrow_this: bool,
     acc: &mut PreParseAccum,
-) -> Result<(), String> {
+) -> CompileResult<()> {
     match t {
         AssignTarget::Ident(n) => {
             acc.free_idents.insert(n.clone());
@@ -4408,171 +4348,145 @@ fn harvest_target_preparse(
 }
 
 fn harvest_expr_preparse(
-    e: &Expr,
+    mut e: &Expr,
     track_arrow_this: bool,
     acc: &mut PreParseAccum,
-) -> Result<(), String> {
-    match e {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::NewTarget
-        | Expr::ImportMeta => Ok(()),
-        Expr::This => {
-            if track_arrow_this {
-                acc.arrow_uses_this = true;
+) -> CompileResult<()> {
+    loop {
+        match e {
+            Expr::DynamicImport(a)
+            | Expr::Unary(_, a)
+            | Expr::Await(a)
+            | Expr::Yield { arg: Some(a), .. }
+            | Expr::SuperMember(MemberProp::Computed(a)) => e = a,
+            Expr::PrivateIn { name, rhs } => {
+                acc.private_refs.insert(name.clone());
+                e = rhs;
             }
-            Ok(())
-        }
-        Expr::Ident(n) => {
-            if n == "arguments" {
-                acc.uses_arguments = true;
+            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+                harvest_expr_preparse(b, track_arrow_this, acc)?;
+                e = a;
             }
-            acc.free_idents.insert(n.clone());
-            Ok(())
-        }
-        Expr::Function(f) | Expr::Arrow(f) => harvest_func_preparse(f, track_arrow_this, acc),
-        Expr::Class(c) => harvest_class_preparse(c, track_arrow_this, acc),
-        Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => {
-            harvest_expr_preparse(a, track_arrow_this, acc)
-        }
-        Expr::PrivateIn { name, rhs } => {
-            acc.private_refs.insert(name.clone());
-            harvest_expr_preparse(rhs, track_arrow_this, acc)
-        }
-        Expr::Yield { arg, .. } => {
-            if let Some(a) = arg {
-                harvest_expr_preparse(a, track_arrow_this, acc)?;
+            Expr::Assign { left, right, .. } => {
+                harvest_target_preparse(left, track_arrow_this, acc)?;
+                e = right;
             }
-            Ok(())
-        }
-        Expr::Update { target, .. } => harvest_target_preparse(target, track_arrow_this, acc),
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
-            harvest_expr_preparse(a, track_arrow_this, acc)?;
-            harvest_expr_preparse(b, track_arrow_this, acc)
-        }
-        Expr::Assign { left, right, .. } => {
-            harvest_target_preparse(left, track_arrow_this, acc)?;
-            harvest_expr_preparse(right, track_arrow_this, acc)
-        }
-        Expr::Conditional { test, cons, alt } => {
-            harvest_expr_preparse(test, track_arrow_this, acc)?;
-            harvest_expr_preparse(cons, track_arrow_this, acc)?;
-            harvest_expr_preparse(alt, track_arrow_this, acc)
-        }
-        Expr::Sequence(es) => {
-            for x in es {
-                harvest_expr_preparse(x, track_arrow_this, acc)?;
+            Expr::Conditional { test, cons, alt } => {
+                harvest_expr_preparse(test, track_arrow_this, acc)?;
+                harvest_expr_preparse(cons, track_arrow_this, acc)?;
+                e = alt;
             }
-            Ok(())
-        }
-        Expr::Array(elems) => {
-            for el in elems {
-                match el {
-                    ArrayElem::Hole => {}
-                    ArrayElem::Expr(x) | ArrayElem::Spread(x) => {
+            Expr::Member { obj, prop, .. } => {
+                match prop {
+                    MemberProp::Computed(x) => harvest_expr_preparse(x, track_arrow_this, acc)?,
+                    MemberProp::Private(name) => {
+                        acc.private_refs.insert(name.clone());
+                    }
+                    MemberProp::Named(_) => {}
+                }
+                e = obj;
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                if !optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") {
+                    acc.has_direct_eval = true;
+                }
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
+                }
+                e = callee;
+            }
+            Expr::New { callee, args } => {
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
+                }
+                e = callee;
+            }
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Yield { arg: None, .. }
+            | Expr::SuperMember(_) => return Ok(()),
+            Expr::This => {
+                if track_arrow_this {
+                    acc.arrow_uses_this = true;
+                }
+                return Ok(());
+            }
+            Expr::Ident(n) => {
+                if n == "arguments" {
+                    acc.uses_arguments = true;
+                }
+                acc.free_idents.insert(n.clone());
+                return Ok(());
+            }
+            Expr::Function(f) | Expr::Arrow(f) => {
+                return harvest_func_preparse(f, track_arrow_this, acc);
+            }
+            Expr::Class(c) => return harvest_class_preparse(c, track_arrow_this, acc),
+            Expr::Update { target, .. } => {
+                return harvest_target_preparse(target, track_arrow_this, acc);
+            }
+            Expr::Sequence(es) | Expr::Template { exprs: es, .. } => {
+                for x in es {
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
+                }
+                return Ok(());
+            }
+            Expr::Array(elems) => {
+                for el in elems {
+                    if let ArrayElem::Expr(x) | ArrayElem::Spread(x) = el {
                         harvest_expr_preparse(x, track_arrow_this, acc)?;
                     }
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::Object(props) => {
-            for p in props {
-                match p {
-                    ObjProp::Prop(k, v) => {
-                        if let PropKey::Computed(x) = k {
-                            harvest_expr_preparse(x, track_arrow_this, acc)?;
+            Expr::Object(props) => {
+                for p in props {
+                    match p {
+                        ObjProp::Prop(k, v) => {
+                            if let PropKey::Computed(x) = k {
+                                harvest_expr_preparse(x, track_arrow_this, acc)?;
+                            }
+                            harvest_expr_preparse(v, track_arrow_this, acc)?;
                         }
-                        harvest_expr_preparse(v, track_arrow_this, acc)?;
-                    }
-                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
-                        if let PropKey::Computed(x) = k {
-                            harvest_expr_preparse(x, track_arrow_this, acc)?;
+                        ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                            if let PropKey::Computed(x) = k {
+                                harvest_expr_preparse(x, track_arrow_this, acc)?;
+                            }
+                            harvest_func_preparse(f, false, acc)?;
                         }
-                        harvest_func_preparse(f, false, acc)?;
-                    }
-                    ObjProp::Spread(x) => harvest_expr_preparse(x, track_arrow_this, acc)?,
-                    ObjProp::CoverInit(_, _) => {
-                        return Err(
-                            "SyntaxError: invalid shorthand property initializer".to_owned()
-                        );
+                        ObjProp::Spread(x) => harvest_expr_preparse(x, track_arrow_this, acc)?,
+                        ObjProp::CoverInit(_, _) => {
+                            return Err(syntax_err("invalid shorthand property initializer"));
+                        }
                     }
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::Template { exprs, .. } => {
-            for x in exprs {
-                harvest_expr_preparse(x, track_arrow_this, acc)?;
-            }
-            Ok(())
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            harvest_expr_preparse(tag, track_arrow_this, acc)?;
-            for x in exprs {
-                harvest_expr_preparse(x, track_arrow_this, acc)?;
-            }
-            Ok(())
-        }
-        Expr::Member { obj, prop, .. } => {
-            harvest_expr_preparse(obj, track_arrow_this, acc)?;
-            match prop {
-                MemberProp::Computed(x) => harvest_expr_preparse(x, track_arrow_this, acc),
-                MemberProp::Private(name) => {
-                    acc.private_refs.insert(name.clone());
-                    Ok(())
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                for x in exprs {
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
                 }
-                MemberProp::Named(_) => Ok(()),
+                e = tag;
             }
-        }
-        Expr::Call {
-            callee,
-            args,
-            optional,
-        } => {
-            if !optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") {
-                acc.has_direct_eval = true;
-            }
-            harvest_expr_preparse(callee, track_arrow_this, acc)?;
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
-                        harvest_expr_preparse(x, track_arrow_this, acc)?;
-                    }
+            Expr::SuperCall(args) => {
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::New { callee, args } => {
-            harvest_expr_preparse(callee, track_arrow_this, acc)?;
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
-                        harvest_expr_preparse(x, track_arrow_this, acc)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        Expr::SuperCall(args) => {
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
-                        harvest_expr_preparse(x, track_arrow_this, acc)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        Expr::SuperMember(p) => {
-            if let MemberProp::Computed(x) = p {
-                harvest_expr_preparse(x, track_arrow_this, acc)?;
-            }
-            Ok(())
         }
     }
 }

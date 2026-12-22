@@ -315,155 +315,158 @@ pub(super) fn collect_captures_in_target(
 }
 
 pub(super) fn collect_captures_in_expr(
-    expr: &Expr,
+    mut expr: &Expr,
     in_nested: bool,
     out: &mut HashSet<String>,
     arrow_this: &mut bool,
 ) {
-    match expr {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::ImportMeta => {}
-        Expr::DynamicImport(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
-        Expr::This => {
-            if in_nested {
-                *arrow_this = true;
+    loop {
+        match expr {
+            Expr::DynamicImport(e) | Expr::Unary(_, e) | Expr::Await(e) => expr = e,
+            Expr::Yield { arg: Some(e), .. } | Expr::SuperMember(MemberProp::Computed(e)) => {
+                if matches!(expr, Expr::SuperMember(_)) {
+                    out.insert("$super".to_owned());
+                    if in_nested {
+                        *arrow_this = true;
+                    }
+                }
+                expr = e;
             }
-        }
-        Expr::NewTarget => {
-            if in_nested {
-                out.insert("$new_target".to_owned());
+            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+                collect_captures_in_expr(b, in_nested, out, arrow_this);
+                expr = a;
             }
-        }
-        Expr::Ident(n) => {
-            if in_nested {
-                out.insert(n.clone());
-            }
-        }
-        Expr::Array(elems) => {
-            for el in elems {
-                match el {
-                    ArrayElem::Expr(e) | ArrayElem::Spread(e) => {
+            Expr::Member { obj, prop, .. } => {
+                match prop {
+                    MemberProp::Computed(e) => {
                         collect_captures_in_expr(e, in_nested, out, arrow_this);
                     }
-                    ArrayElem::Hole => {}
+                    MemberProp::Private(name) => {
+                        out.insert(format!("\0priv:{name}"));
+                    }
+                    MemberProp::Named(_) => {}
                 }
+                expr = obj;
             }
-        }
-        Expr::Object(props) => {
-            for p in props {
-                match p {
-                    ObjProp::Prop(k, v) => {
-                        if let PropKey::Computed(e) = k {
+            Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+                for a in args {
+                    let (CallArg::Expr(e) | CallArg::Spread(e)) = a;
+                    collect_captures_in_expr(e, in_nested, out, arrow_this);
+                }
+                expr = callee;
+            }
+            Expr::Assign { left, right, .. } => {
+                collect_captures_in_target(left, in_nested, out, arrow_this);
+                expr = right;
+            }
+            Expr::Conditional { test, cons, alt } => {
+                collect_captures_in_expr(test, in_nested, out, arrow_this);
+                collect_captures_in_expr(cons, in_nested, out, arrow_this);
+                expr = alt;
+            }
+            Expr::PrivateIn { name, rhs } => {
+                out.insert(format!("\0priv:{name}"));
+                expr = rhs;
+            }
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                for e in exprs {
+                    collect_captures_in_expr(e, in_nested, out, arrow_this);
+                }
+                expr = tag;
+            }
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::ImportMeta
+            | Expr::Yield { arg: None, .. } => return,
+            Expr::This => {
+                if in_nested {
+                    *arrow_this = true;
+                }
+                return;
+            }
+            Expr::NewTarget => {
+                if in_nested {
+                    out.insert("$new_target".to_owned());
+                }
+                return;
+            }
+            Expr::Ident(n) => {
+                if in_nested {
+                    out.insert(n.clone());
+                }
+                return;
+            }
+            Expr::Array(elems) => {
+                for el in elems {
+                    if let ArrayElem::Expr(e) | ArrayElem::Spread(e) = el {
+                        collect_captures_in_expr(e, in_nested, out, arrow_this);
+                    }
+                }
+                return;
+            }
+            Expr::Object(props) => {
+                for p in props {
+                    match p {
+                        ObjProp::Prop(k, v) => {
+                            if let PropKey::Computed(e) = k {
+                                collect_captures_in_expr(e, in_nested, out, arrow_this);
+                            }
+                            collect_captures_in_expr(v, in_nested, out, arrow_this);
+                        }
+                        ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                            if let PropKey::Computed(e) = k {
+                                collect_captures_in_expr(e, in_nested, out, arrow_this);
+                            }
+                            collect_captures_in_func(f, out, arrow_this);
+                        }
+                        ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
                             collect_captures_in_expr(e, in_nested, out, arrow_this);
                         }
-                        collect_captures_in_expr(v, in_nested, out, arrow_this);
-                    }
-                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
-                        if let PropKey::Computed(e) = k {
-                            collect_captures_in_expr(e, in_nested, out, arrow_this);
-                        }
-                        collect_captures_in_func(f, out, arrow_this);
-                    }
-                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
-                        collect_captures_in_expr(e, in_nested, out, arrow_this)
                     }
                 }
+                return;
             }
-        }
-        Expr::Template { exprs, .. } => {
-            for e in exprs {
-                collect_captures_in_expr(e, in_nested, out, arrow_this);
-            }
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            collect_captures_in_expr(tag, in_nested, out, arrow_this);
-            for e in exprs {
-                collect_captures_in_expr(e, in_nested, out, arrow_this);
-            }
-        }
-        Expr::Function(f) | Expr::Arrow(f) => collect_captures_in_func(f, out, arrow_this),
-        Expr::Class(c) => collect_captures_in_class(c, in_nested, out, arrow_this),
-        Expr::Unary(_, e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
-        Expr::Update { target, .. } => {
-            collect_captures_in_target(target, in_nested, out, arrow_this);
-        }
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
-            collect_captures_in_expr(a, in_nested, out, arrow_this);
-            collect_captures_in_expr(b, in_nested, out, arrow_this);
-        }
-        Expr::Assign { left, right, .. } => {
-            collect_captures_in_target(left, in_nested, out, arrow_this);
-            collect_captures_in_expr(right, in_nested, out, arrow_this);
-        }
-        Expr::Conditional { test, cons, alt } => {
-            collect_captures_in_expr(test, in_nested, out, arrow_this);
-            collect_captures_in_expr(cons, in_nested, out, arrow_this);
-            collect_captures_in_expr(alt, in_nested, out, arrow_this);
-        }
-        Expr::Sequence(list) => {
-            for e in list {
-                collect_captures_in_expr(e, in_nested, out, arrow_this);
-            }
-        }
-        Expr::Member { obj, prop, .. } => {
-            collect_captures_in_expr(obj, in_nested, out, arrow_this);
-            match prop {
-                MemberProp::Computed(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
-                MemberProp::Private(name) => {
-                    out.insert(format!("\0priv:{name}"));
+            Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+                for e in exprs {
+                    collect_captures_in_expr(e, in_nested, out, arrow_this);
                 }
-                MemberProp::Named(_) => {}
+                return;
             }
-        }
-        Expr::PrivateIn { name, rhs } => {
-            out.insert(format!("\0priv:{name}"));
-            collect_captures_in_expr(rhs, in_nested, out, arrow_this);
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            collect_captures_in_expr(callee, in_nested, out, arrow_this);
-            for a in args {
-                match a {
-                    CallArg::Expr(e) | CallArg::Spread(e) => {
-                        collect_captures_in_expr(e, in_nested, out, arrow_this);
-                    }
+            Expr::Function(f) | Expr::Arrow(f) => {
+                collect_captures_in_func(f, out, arrow_this);
+                return;
+            }
+            Expr::Class(c) => {
+                collect_captures_in_class(c, in_nested, out, arrow_this);
+                return;
+            }
+            Expr::Update { target, .. } => {
+                collect_captures_in_target(target, in_nested, out, arrow_this);
+                return;
+            }
+            Expr::SuperCall(args) => {
+                out.insert("$super".to_owned());
+                if in_nested {
+                    *arrow_this = true;
+                    out.insert("$new_target".to_owned());
                 }
-            }
-        }
-        Expr::SuperCall(args) => {
-            out.insert("$super".to_owned());
-            if in_nested {
-                *arrow_this = true;
-                out.insert("$new_target".to_owned());
-            }
-            for a in args {
-                match a {
-                    CallArg::Expr(e) | CallArg::Spread(e) => {
-                        collect_captures_in_expr(e, in_nested, out, arrow_this);
-                    }
+                for a in args {
+                    let (CallArg::Expr(e) | CallArg::Spread(e)) = a;
+                    collect_captures_in_expr(e, in_nested, out, arrow_this);
                 }
+                return;
             }
-        }
-        Expr::SuperMember(prop) => {
-            out.insert("$super".to_owned());
-            if in_nested {
-                *arrow_this = true;
+            Expr::SuperMember(_) => {
+                out.insert("$super".to_owned());
+                if in_nested {
+                    *arrow_this = true;
+                }
+                return;
             }
-            if let MemberProp::Computed(e) = prop {
-                collect_captures_in_expr(e, in_nested, out, arrow_this);
-            }
-        }
-        Expr::Yield { arg, .. } => {
-            if let Some(e) = arg {
-                collect_captures_in_expr(e, in_nested, out, arrow_this);
-            }
-        }
-        Expr::Await(e) => {
-            collect_captures_in_expr(e, in_nested, out, arrow_this);
         }
     }
 }
@@ -612,84 +615,108 @@ pub(super) fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
     }
 }
 
-pub(super) fn expr_references_ident(expr: &Expr, target: &str) -> bool {
-    match expr {
-        Expr::Ident(n) => n == target,
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::This
-        | Expr::NewTarget
-        | Expr::ImportMeta => false,
-        Expr::DynamicImport(e) => expr_references_ident(e, target),
-        Expr::Function(_) => false,
-        Expr::Arrow(f) => {
-            f.lazy
-                .as_ref()
-                .is_some_and(|l| l.free_idents.iter().any(|n| n == target))
-                || stmts_reference_ident(&f.body, target)
-        }
-        Expr::Class(c) => c
-            .super_class
-            .as_ref()
-            .is_some_and(|e| expr_references_ident(e, target)),
-        Expr::Array(es) => es.iter().any(|el| match el {
-            ArrayElem::Expr(e) | ArrayElem::Spread(e) => expr_references_ident(e, target),
-            ArrayElem::Hole => false,
-        }),
-        Expr::Object(ps) => ps.iter().any(|p| match p {
-            ObjProp::Prop(k, e) => {
-                matches!(k, PropKey::Computed(ke) if expr_references_ident(ke, target))
-                    || expr_references_ident(e, target)
+pub(super) fn expr_references_ident(mut expr: &Expr, target: &str) -> bool {
+    loop {
+        match expr {
+            Expr::DynamicImport(e)
+            | Expr::Unary(_, e)
+            | Expr::PrivateIn { rhs: e, .. }
+            | Expr::Await(e)
+            | Expr::Yield { arg: Some(e), .. }
+            | Expr::SuperMember(MemberProp::Computed(e)) => expr = e,
+            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+                if expr_references_ident(b, target) {
+                    return true;
+                }
+                expr = a;
             }
-            ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
-                matches!(k, PropKey::Computed(ke) if expr_references_ident(ke, target))
+            Expr::Member { obj, prop, .. } => {
+                if matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target)) {
+                    return true;
+                }
+                expr = obj;
             }
-            ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => expr_references_ident(e, target),
-        }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
-            exprs.iter().any(|e| expr_references_ident(e, target))
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            expr_references_ident(tag, target)
-                || exprs.iter().any(|e| expr_references_ident(e, target))
-        }
-        Expr::Unary(_, e) => expr_references_ident(e, target),
-        Expr::Update { target: t, .. } => assign_target_references_ident(t, target),
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
-            expr_references_ident(a, target) || expr_references_ident(b, target)
-        }
-        Expr::PrivateIn { rhs, .. } => expr_references_ident(rhs, target),
-        Expr::Assign { left, right, .. } => {
-            assign_target_references_ident(left, target) || expr_references_ident(right, target)
-        }
-        Expr::Conditional { test, cons, alt } => {
-            expr_references_ident(test, target)
-                || expr_references_ident(cons, target)
-                || expr_references_ident(alt, target)
-        }
-        Expr::Member { obj, prop, .. } => {
-            expr_references_ident(obj, target)
-                || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            expr_references_ident(callee, target)
-                || args.iter().any(|a| match a {
+            Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+                if args.iter().any(|a| match a {
                     CallArg::Expr(e) | CallArg::Spread(e) => expr_references_ident(e, target),
-                })
+                }) {
+                    return true;
+                }
+                expr = callee;
+            }
+            Expr::Assign { left, right, .. } => {
+                if assign_target_references_ident(left, target) {
+                    return true;
+                }
+                expr = right;
+            }
+            Expr::Conditional { test, cons, alt } => {
+                if expr_references_ident(test, target) || expr_references_ident(cons, target) {
+                    return true;
+                }
+                expr = alt;
+            }
+            Expr::Ident(n) => return n == target,
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::This
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Function(_)
+            | Expr::Yield { arg: None, .. }
+            | Expr::SuperMember(MemberProp::Named(_) | MemberProp::Private(_)) => return false,
+            Expr::Arrow(f) => {
+                return f
+                    .lazy
+                    .as_ref()
+                    .is_some_and(|l| l.free_idents.iter().any(|n| n == target))
+                    || stmts_reference_ident(&f.body, target);
+            }
+            Expr::Class(c) => {
+                return c
+                    .super_class
+                    .as_ref()
+                    .is_some_and(|e| expr_references_ident(e, target));
+            }
+            Expr::Array(es) => {
+                return es.iter().any(|el| {
+                    matches!(el, ArrayElem::Expr(e) | ArrayElem::Spread(e) if expr_references_ident(e, target))
+                });
+            }
+            Expr::Object(ps) => {
+                return ps.iter().any(|p| match p {
+                    ObjProp::Prop(k, e) => {
+                        matches!(k, PropKey::Computed(ke) if expr_references_ident(ke, target))
+                            || expr_references_ident(e, target)
+                    }
+                    ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
+                        matches!(k, PropKey::Computed(ke) if expr_references_ident(ke, target))
+                    }
+                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
+                        expr_references_ident(e, target)
+                    }
+                });
+            }
+            Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+                return exprs.iter().any(|e| expr_references_ident(e, target));
+            }
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                if exprs.iter().any(|e| expr_references_ident(e, target)) {
+                    return true;
+                }
+                expr = tag;
+            }
+            Expr::Update { target: t, .. } => return assign_target_references_ident(t, target),
+            Expr::SuperCall(args) => {
+                return args.iter().any(|a| match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => expr_references_ident(e, target),
+                });
+            }
         }
-        Expr::SuperCall(args) => args.iter().any(|a| match a {
-            CallArg::Expr(e) | CallArg::Spread(e) => expr_references_ident(e, target),
-        }),
-        Expr::SuperMember(MemberProp::Computed(e)) => expr_references_ident(e, target),
-        Expr::SuperMember(MemberProp::Named(_) | MemberProp::Private(_)) => false,
-        Expr::Yield { arg, .. } => arg
-            .as_deref()
-            .is_some_and(|e| expr_references_ident(e, target)),
-        Expr::Await(e) => expr_references_ident(e, target),
     }
 }
 
@@ -831,83 +858,110 @@ pub(super) fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
     }
 }
 
-pub(super) fn expr_has_direct_eval(expr: &Expr) -> bool {
-    match expr {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::This
-        | Expr::NewTarget
-        | Expr::ImportMeta
-        | Expr::Ident(_) => false,
-        Expr::DynamicImport(e) => expr_has_direct_eval(e),
-        Expr::Function(f) | Expr::Arrow(f) => func_has_direct_eval(f),
-        Expr::Class(c) => class_has_direct_eval(c),
-        Expr::Array(es) => es.iter().any(|el| match el {
-            ArrayElem::Expr(e) | ArrayElem::Spread(e) => expr_has_direct_eval(e),
-            ArrayElem::Hole => false,
-        }),
-        Expr::Object(ps) => ps.iter().any(|p| match p {
-            ObjProp::Prop(k, v) => {
-                matches!(k, PropKey::Computed(e) if expr_has_direct_eval(e))
-                    || expr_has_direct_eval(v)
+pub(super) fn expr_has_direct_eval(mut expr: &Expr) -> bool {
+    loop {
+        match expr {
+            Expr::DynamicImport(e)
+            | Expr::Unary(_, e)
+            | Expr::Await(e)
+            | Expr::PrivateIn { rhs: e, .. }
+            | Expr::Yield { arg: Some(e), .. }
+            | Expr::SuperMember(MemberProp::Computed(e)) => expr = e,
+            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+                if expr_has_direct_eval(b) {
+                    return true;
+                }
+                expr = a;
             }
-            ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
-                matches!(k, PropKey::Computed(e) if expr_has_direct_eval(e))
-                    || func_has_direct_eval(f)
+            Expr::Member { obj, prop, .. } => {
+                if matches!(prop, MemberProp::Computed(e) if expr_has_direct_eval(e)) {
+                    return true;
+                }
+                expr = obj;
             }
-            ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => expr_has_direct_eval(e),
-        }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
-            exprs.iter().any(expr_has_direct_eval)
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            expr_has_direct_eval(tag) || exprs.iter().any(expr_has_direct_eval)
-        }
-        Expr::Unary(_, e) | Expr::Await(e) => expr_has_direct_eval(e),
-        Expr::Update { target, .. } => target_has_direct_eval(target),
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
-            expr_has_direct_eval(a) || expr_has_direct_eval(b)
-        }
-        Expr::PrivateIn { rhs, .. } => expr_has_direct_eval(rhs),
-        Expr::Assign { left, right, .. } => {
-            target_has_direct_eval(left) || expr_has_direct_eval(right)
-        }
-        Expr::Conditional { test, cons, alt } => {
-            expr_has_direct_eval(test) || expr_has_direct_eval(cons) || expr_has_direct_eval(alt)
-        }
-        Expr::Member { obj, prop, .. } => {
-            expr_has_direct_eval(obj)
-                || matches!(prop, MemberProp::Computed(e) if expr_has_direct_eval(e))
-        }
-        Expr::Call {
-            callee,
-            args,
-            optional,
-        } => {
-            if !*optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") {
-                return true;
-            }
-            expr_has_direct_eval(callee)
-                || args.iter().any(|a| match a {
+            Expr::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                if !*optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") {
+                    return true;
+                }
+                if args.iter().any(|a| match a {
                     CallArg::Expr(e) | CallArg::Spread(e) => expr_has_direct_eval(e),
-                })
-        }
-        Expr::New { callee, args } => {
-            expr_has_direct_eval(callee)
-                || args.iter().any(|a| match a {
+                }) {
+                    return true;
+                }
+                expr = callee;
+            }
+            Expr::New { callee, args } => {
+                if args.iter().any(|a| match a {
                     CallArg::Expr(e) | CallArg::Spread(e) => expr_has_direct_eval(e),
-                })
+                }) {
+                    return true;
+                }
+                expr = callee;
+            }
+            Expr::Assign { left, right, .. } => {
+                if target_has_direct_eval(left) {
+                    return true;
+                }
+                expr = right;
+            }
+            Expr::Conditional { test, cons, alt } => {
+                if expr_has_direct_eval(test) || expr_has_direct_eval(cons) {
+                    return true;
+                }
+                expr = alt;
+            }
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                if exprs.iter().any(expr_has_direct_eval) {
+                    return true;
+                }
+                expr = tag;
+            }
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::This
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Ident(_)
+            | Expr::Yield { arg: None, .. }
+            | Expr::SuperMember(MemberProp::Named(_) | MemberProp::Private(_)) => return false,
+            Expr::Function(f) | Expr::Arrow(f) => return func_has_direct_eval(f),
+            Expr::Class(c) => return class_has_direct_eval(c),
+            Expr::Array(es) => {
+                return es.iter().any(|el| {
+                    matches!(el, ArrayElem::Expr(e) | ArrayElem::Spread(e) if expr_has_direct_eval(e))
+                });
+            }
+            Expr::Object(ps) => {
+                return ps.iter().any(|p| match p {
+                    ObjProp::Prop(k, v) => {
+                        matches!(k, PropKey::Computed(e) if expr_has_direct_eval(e))
+                            || expr_has_direct_eval(v)
+                    }
+                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                        matches!(k, PropKey::Computed(e) if expr_has_direct_eval(e))
+                            || func_has_direct_eval(f)
+                    }
+                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => expr_has_direct_eval(e),
+                });
+            }
+            Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+                return exprs.iter().any(expr_has_direct_eval);
+            }
+            Expr::Update { target, .. } => return target_has_direct_eval(target),
+            Expr::SuperCall(args) => {
+                return args.iter().any(|a| match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => expr_has_direct_eval(e),
+                });
+            }
         }
-        Expr::SuperCall(args) => args.iter().any(|a| match a {
-            CallArg::Expr(e) | CallArg::Spread(e) => expr_has_direct_eval(e),
-        }),
-        Expr::SuperMember(MemberProp::Computed(e)) => expr_has_direct_eval(e),
-        Expr::SuperMember(MemberProp::Named(_) | MemberProp::Private(_)) => false,
-        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_direct_eval),
     }
 }
 
@@ -1384,189 +1438,204 @@ fn analyze_fast_target(
 }
 
 fn analyze_fast_expr(
-    expr: &Expr,
+    mut expr: &Expr,
     unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
     in_arrow: bool,
     out: &mut FastFuncAnalysis,
 ) {
-    match expr {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::ImportMeta
-        | Expr::Ident(_) => {}
-        Expr::This => {
-            out.uses_this = true;
-            out.this_ref_count = out.this_ref_count.saturating_add(1);
-        }
-        Expr::NewTarget => out.uses_new_target_or_super = true,
-        Expr::SuperCall(args) => {
-            out.uses_new_target_or_super = true;
-            if !in_arrow {
-                out.has_calls = true;
+    loop {
+        match expr {
+            Expr::Unary(_, e) | Expr::PrivateIn { rhs: e, .. } => {
+                expr = e;
+                continue;
             }
-            for a in args {
-                match a {
-                    CallArg::Expr(e) | CallArg::Spread(e) => {
-                        analyze_fast_expr(e, unboxed_locals, in_arrow, out);
-                    }
+            Expr::DynamicImport(e) | Expr::Await(e) => {
+                if !in_arrow {
+                    out.has_calls = true;
                 }
+                expr = e;
+                continue;
             }
-        }
-        Expr::SuperMember(prop) => {
-            out.uses_new_target_or_super = true;
-            if let MemberProp::Computed(e) = prop {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                analyze_fast_expr(r, unboxed_locals, in_arrow, out);
+                expr = l;
+                continue;
             }
-        }
-        Expr::DynamicImport(e) | Expr::Await(e) => {
-            if !in_arrow {
-                out.has_calls = true;
-            }
-            analyze_fast_expr(e, unboxed_locals, in_arrow, out);
-        }
-        Expr::Yield { arg, .. } => {
-            if !in_arrow {
-                out.has_calls = true;
-            }
-            if let Some(e) = arg {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
-            }
-        }
-        Expr::Array(elems) => {
-            for e in elems {
-                match e {
-                    ArrayElem::Expr(x) | ArrayElem::Spread(x) => {
-                        analyze_fast_expr(x, unboxed_locals, in_arrow, out);
-                    }
-                    ArrayElem::Hole => {}
+            Expr::Member { obj, prop, .. } => {
+                if !in_arrow {
+                    out.member_access_count = out.member_access_count.saturating_add(1);
+                    out.sole_member_obj_is_this = out.member_access_count == 1
+                        && matches!(obj.as_ref(), Expr::This)
+                        && matches!(prop, MemberProp::Named(_));
                 }
+                if let MemberProp::Computed(e) = prop {
+                    analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                }
+                expr = obj;
+                continue;
             }
-        }
-        Expr::Object(props) => {
-            for p in props {
-                match p {
-                    ObjProp::Prop(k, v) => {
-                        analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
-                        analyze_fast_expr(v, unboxed_locals, in_arrow, out);
-                    }
-                    ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
-                        if !in_arrow {
-                            out.has_boxed_local_or_nested_fn = true;
+            Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+                if !in_arrow {
+                    out.has_calls = true;
+                }
+                for a in args {
+                    match a {
+                        CallArg::Expr(e) | CallArg::Spread(e) => {
+                            analyze_fast_expr(e, unboxed_locals, in_arrow, out);
                         }
-                        analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
-                    }
-                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
-                        analyze_fast_expr(e, unboxed_locals, in_arrow, out);
                     }
                 }
+                expr = callee;
+                continue;
             }
-        }
-        Expr::Template { exprs, .. } => {
-            for e in exprs {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::ImportMeta
+            | Expr::Ident(_) => {}
+            Expr::This => {
+                out.uses_this = true;
+                out.this_ref_count = out.this_ref_count.saturating_add(1);
             }
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            if !in_arrow {
-                out.has_calls = true;
-            }
-            analyze_fast_expr(tag, unboxed_locals, in_arrow, out);
-            for e in exprs {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
-            }
-        }
-        Expr::Function(_) => {
-            if !in_arrow {
-                out.has_boxed_local_or_nested_fn = true;
-            }
-        }
-        Expr::Arrow(f) => {
-            if !in_arrow {
-                out.has_boxed_local_or_nested_fn = true;
-            }
-            for p in &f.params {
-                analyze_fast_pattern(p, unboxed_locals, true, out);
-            }
-            if let Some(r) = &f.rest {
-                analyze_fast_pattern(r, unboxed_locals, true, out);
-            }
-            if let Some(lazy) = &f.lazy {
-                out.has_boxed_local_or_nested_fn = true;
-                if lazy.arrow_uses_this {
-                    out.uses_this = true;
+            Expr::NewTarget => out.uses_new_target_or_super = true,
+            Expr::SuperCall(args) => {
+                out.uses_new_target_or_super = true;
+                if !in_arrow {
+                    out.has_calls = true;
                 }
-            } else {
-                for s in &f.body {
-                    analyze_fast_stmt(s, unboxed_locals, true, out);
-                }
-            }
-        }
-        Expr::Class(c) => {
-            if !in_arrow {
-                out.has_boxed_local_or_nested_fn = true;
-            }
-            if let Some(sc) = &c.super_class {
-                analyze_fast_expr(sc, unboxed_locals, in_arrow, out);
-            }
-            for elem in &c.elems {
-                match elem {
-                    ClassElem::Method { key, .. } | ClassElem::Field { key, .. } => {
-                        analyze_fast_prop_key(key, unboxed_locals, in_arrow, out);
-                    }
-                    ClassElem::StaticBlock(_) => {}
-                }
-            }
-        }
-        Expr::Unary(_, e) => analyze_fast_expr(e, unboxed_locals, in_arrow, out),
-        Expr::Update { target, .. } => analyze_fast_target(target, unboxed_locals, in_arrow, out),
-        Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
-            analyze_fast_expr(l, unboxed_locals, in_arrow, out);
-            analyze_fast_expr(r, unboxed_locals, in_arrow, out);
-        }
-        Expr::PrivateIn { rhs, .. } => analyze_fast_expr(rhs, unboxed_locals, in_arrow, out),
-        Expr::Assign { left, right, .. } => {
-            analyze_fast_target(left, unboxed_locals, in_arrow, out);
-            analyze_fast_expr(right, unboxed_locals, in_arrow, out);
-        }
-        Expr::Conditional { test, cons, alt } => {
-            analyze_fast_expr(test, unboxed_locals, in_arrow, out);
-            analyze_fast_expr(cons, unboxed_locals, in_arrow, out);
-            analyze_fast_expr(alt, unboxed_locals, in_arrow, out);
-        }
-        Expr::Sequence(list) => {
-            for e in list {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
-            }
-        }
-        Expr::Member { obj, prop, .. } => {
-            if !in_arrow {
-                out.member_access_count = out.member_access_count.saturating_add(1);
-                out.sole_member_obj_is_this = out.member_access_count == 1
-                    && matches!(obj.as_ref(), Expr::This)
-                    && matches!(prop, MemberProp::Named(_));
-            }
-            analyze_fast_expr(obj, unboxed_locals, in_arrow, out);
-            if let MemberProp::Computed(e) = prop {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
-            }
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            if !in_arrow {
-                out.has_calls = true;
-            }
-            analyze_fast_expr(callee, unboxed_locals, in_arrow, out);
-            for a in args {
-                match a {
-                    CallArg::Expr(e) | CallArg::Spread(e) => {
-                        analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                for a in args {
+                    match a {
+                        CallArg::Expr(e) | CallArg::Spread(e) => {
+                            analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                        }
                     }
                 }
             }
+            Expr::SuperMember(prop) => {
+                out.uses_new_target_or_super = true;
+                if let MemberProp::Computed(e) = prop {
+                    expr = e;
+                    continue;
+                }
+            }
+            Expr::Yield { arg, .. } => {
+                if !in_arrow {
+                    out.has_calls = true;
+                }
+                if let Some(e) = arg {
+                    expr = e;
+                    continue;
+                }
+            }
+            Expr::Array(elems) => {
+                for e in elems {
+                    match e {
+                        ArrayElem::Expr(x) | ArrayElem::Spread(x) => {
+                            analyze_fast_expr(x, unboxed_locals, in_arrow, out);
+                        }
+                        ArrayElem::Hole => {}
+                    }
+                }
+            }
+            Expr::Object(props) => {
+                for p in props {
+                    match p {
+                        ObjProp::Prop(k, v) => {
+                            analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
+                            analyze_fast_expr(v, unboxed_locals, in_arrow, out);
+                        }
+                        ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
+                            if !in_arrow {
+                                out.has_boxed_local_or_nested_fn = true;
+                            }
+                            analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
+                        }
+                        ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
+                            analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                        }
+                    }
+                }
+            }
+            Expr::Template { exprs, .. } => {
+                for e in exprs {
+                    analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                }
+            }
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                if !in_arrow {
+                    out.has_calls = true;
+                }
+                analyze_fast_expr(tag, unboxed_locals, in_arrow, out);
+                for e in exprs {
+                    analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                }
+            }
+            Expr::Function(_) => {
+                if !in_arrow {
+                    out.has_boxed_local_or_nested_fn = true;
+                }
+            }
+            Expr::Arrow(f) => {
+                if !in_arrow {
+                    out.has_boxed_local_or_nested_fn = true;
+                }
+                for p in &f.params {
+                    analyze_fast_pattern(p, unboxed_locals, true, out);
+                }
+                if let Some(r) = &f.rest {
+                    analyze_fast_pattern(r, unboxed_locals, true, out);
+                }
+                if let Some(lazy) = &f.lazy {
+                    out.has_boxed_local_or_nested_fn = true;
+                    if lazy.arrow_uses_this {
+                        out.uses_this = true;
+                    }
+                } else {
+                    for s in &f.body {
+                        analyze_fast_stmt(s, unboxed_locals, true, out);
+                    }
+                }
+            }
+            Expr::Class(c) => {
+                if !in_arrow {
+                    out.has_boxed_local_or_nested_fn = true;
+                }
+                if let Some(sc) = &c.super_class {
+                    analyze_fast_expr(sc, unboxed_locals, in_arrow, out);
+                }
+                for elem in &c.elems {
+                    match elem {
+                        ClassElem::Method { key, .. } | ClassElem::Field { key, .. } => {
+                            analyze_fast_prop_key(key, unboxed_locals, in_arrow, out);
+                        }
+                        ClassElem::StaticBlock(_) => {}
+                    }
+                }
+            }
+            Expr::Update { target, .. } => {
+                analyze_fast_target(target, unboxed_locals, in_arrow, out)
+            }
+            Expr::Assign { left, right, .. } => {
+                analyze_fast_target(left, unboxed_locals, in_arrow, out);
+                expr = right;
+                continue;
+            }
+            Expr::Conditional { test, cons, alt } => {
+                analyze_fast_expr(test, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(cons, unboxed_locals, in_arrow, out);
+                expr = alt;
+                continue;
+            }
+            Expr::Sequence(list) => {
+                for e in list {
+                    analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                }
+            }
         }
+        return;
     }
 }
 
@@ -1811,114 +1880,113 @@ fn collect_mutated_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
     }
 }
 
-fn collect_mutated_in_expr(expr: &Expr, out: &mut HashSet<String>) {
-    match expr {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::This
-        | Expr::NewTarget
-        | Expr::ImportMeta
-        | Expr::Ident(_) => {}
-        Expr::DynamicImport(e)
-        | Expr::Await(e)
-        | Expr::Unary(_, e)
-        | Expr::PrivateIn { rhs: e, .. } => {
-            collect_mutated_in_expr(e, out);
-        }
-        Expr::Yield { arg, .. } => {
-            if let Some(e) = arg {
-                collect_mutated_in_expr(e, out);
+fn collect_mutated_in_expr(mut expr: &Expr, out: &mut HashSet<String>) {
+    loop {
+        match expr {
+            Expr::DynamicImport(e)
+            | Expr::Await(e)
+            | Expr::Unary(_, e)
+            | Expr::PrivateIn { rhs: e, .. }
+            | Expr::Yield { arg: Some(e), .. }
+            | Expr::SuperMember(MemberProp::Computed(e)) => expr = e,
+            Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                collect_mutated_in_expr(r, out);
+                expr = l;
             }
-        }
-        Expr::Array(elems) => {
-            for e in elems {
-                match e {
-                    ArrayElem::Expr(x) | ArrayElem::Spread(x) => collect_mutated_in_expr(x, out),
-                    ArrayElem::Hole => {}
+            Expr::Member { obj, prop, .. } => {
+                if let MemberProp::Computed(e) = prop {
+                    collect_mutated_in_expr(e, out);
                 }
+                expr = obj;
             }
-        }
-        Expr::Object(props) => {
-            for p in props {
-                match p {
-                    ObjProp::Prop(k, v) => {
-                        if let PropKey::Computed(e) = k {
+            Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+                for a in args {
+                    let (CallArg::Expr(e) | CallArg::Spread(e)) = a;
+                    collect_mutated_in_expr(e, out);
+                }
+                expr = callee;
+            }
+            Expr::Assign { left, right, .. } => {
+                collect_mutated_in_target(left, out);
+                expr = right;
+            }
+            Expr::Conditional { test, cons, alt } => {
+                collect_mutated_in_expr(test, out);
+                collect_mutated_in_expr(cons, out);
+                expr = alt;
+            }
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                for e in exprs {
+                    collect_mutated_in_expr(e, out);
+                }
+                expr = tag;
+            }
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::This
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Ident(_)
+            | Expr::Yield { arg: None, .. }
+            | Expr::SuperMember(_) => return,
+            Expr::Array(elems) => {
+                for e in elems {
+                    if let ArrayElem::Expr(x) | ArrayElem::Spread(x) = e {
+                        collect_mutated_in_expr(x, out);
+                    }
+                }
+                return;
+            }
+            Expr::Object(props) => {
+                for p in props {
+                    match p {
+                        ObjProp::Prop(k, v) => {
+                            if let PropKey::Computed(e) = k {
+                                collect_mutated_in_expr(e, out);
+                            }
+                            collect_mutated_in_expr(v, out);
+                        }
+                        ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                            if let PropKey::Computed(e) = k {
+                                collect_mutated_in_expr(e, out);
+                            }
+                            collect_mutated_in_func(f, out);
+                        }
+                        ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
                             collect_mutated_in_expr(e, out);
                         }
-                        collect_mutated_in_expr(v, out);
-                    }
-                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
-                        if let PropKey::Computed(e) = k {
-                            collect_mutated_in_expr(e, out);
-                        }
-                        collect_mutated_in_func(f, out);
-                    }
-                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
-                        collect_mutated_in_expr(e, out)
                     }
                 }
+                return;
             }
-        }
-        Expr::Template { exprs, .. } => {
-            for e in exprs {
-                collect_mutated_in_expr(e, out);
-            }
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            collect_mutated_in_expr(tag, out);
-            for e in exprs {
-                collect_mutated_in_expr(e, out);
-            }
-        }
-        Expr::Function(f) | Expr::Arrow(f) => collect_mutated_in_func(f, out),
-        Expr::Class(c) => collect_mutated_in_class(c, out),
-        Expr::Update { target, .. } => collect_mutated_in_target(target, out),
-        Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
-            collect_mutated_in_expr(l, out);
-            collect_mutated_in_expr(r, out);
-        }
-        Expr::Assign { left, right, .. } => {
-            collect_mutated_in_target(left, out);
-            collect_mutated_in_expr(right, out);
-        }
-        Expr::Conditional { test, cons, alt } => {
-            collect_mutated_in_expr(test, out);
-            collect_mutated_in_expr(cons, out);
-            collect_mutated_in_expr(alt, out);
-        }
-        Expr::Sequence(list) => {
-            for e in list {
-                collect_mutated_in_expr(e, out);
-            }
-        }
-        Expr::Member { obj, prop, .. } => {
-            collect_mutated_in_expr(obj, out);
-            if let MemberProp::Computed(e) = prop {
-                collect_mutated_in_expr(e, out);
-            }
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            collect_mutated_in_expr(callee, out);
-            for a in args {
-                match a {
-                    CallArg::Expr(e) | CallArg::Spread(e) => collect_mutated_in_expr(e, out),
+            Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+                for e in exprs {
+                    collect_mutated_in_expr(e, out);
                 }
+                return;
             }
-        }
-        Expr::SuperCall(args) => {
-            for a in args {
-                match a {
-                    CallArg::Expr(e) | CallArg::Spread(e) => collect_mutated_in_expr(e, out),
+            Expr::Function(f) | Expr::Arrow(f) => {
+                collect_mutated_in_func(f, out);
+                return;
+            }
+            Expr::Class(c) => {
+                collect_mutated_in_class(c, out);
+                return;
+            }
+            Expr::Update { target, .. } => {
+                collect_mutated_in_target(target, out);
+                return;
+            }
+            Expr::SuperCall(args) => {
+                for a in args {
+                    let (CallArg::Expr(e) | CallArg::Spread(e)) = a;
+                    collect_mutated_in_expr(e, out);
                 }
-            }
-        }
-        Expr::SuperMember(prop) => {
-            if let MemberProp::Computed(e) = prop {
-                collect_mutated_in_expr(e, out);
+                return;
             }
         }
     }

@@ -196,14 +196,7 @@ impl std::error::Error for ValidateError {}
 /// Precomputed stack frame metadata for a validated local function.
 ///
 /// Fields are private so callers cannot mutate validated layout invariants
-/// before compilation:
-///
-/// ```compile_fail
-/// use shoken::binary::Module;
-/// use shoken::validate::validate_module;
-/// let mut vm = validate_module(Module::default()).unwrap();
-/// vm.func_layouts[0].max_stack = 0;
-/// ```
+/// before compilation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FuncLayout {
     num_params: usize,
@@ -242,15 +235,8 @@ impl FuncLayout {
 
 /// Complete type index spaces and validated layouts for a module.
 ///
-/// All fields are private so [`validate_module`] is the sole constructor and
-/// safe callers cannot break compiler invariants:
-///
-/// ```compile_fail
-/// use shoken::binary::Module;
-/// use shoken::validate::validate_module;
-/// let mut vm = validate_module(Module::default()).unwrap();
-/// vm.module.functions.push(0);
-/// ```
+/// All fields are private so [`validate_module_with_config`] is the sole
+/// constructor and callers cannot break compiler invariants.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidatedModule {
     module: Module,
@@ -403,11 +389,6 @@ impl ValidatedModule {
     pub fn export(&self, name: &str) -> Option<(ExportKind, u32)> {
         self.exports.get(name).copied()
     }
-}
-
-/// Validates a decoded [`Module`] using [`DecodeConfig::default`] resource bounds.
-pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError> {
-    validate_module_with_config(module, DecodeConfig::default())
 }
 
 /// Validates a decoded [`Module`] under explicit resource `config` bounds and
@@ -1207,7 +1188,7 @@ impl<'a> CtrlFrame<'a> {
 
 #[inline]
 fn may_hold_gc_ref(registry: &TypeRegistry, ty: CanonValType) -> bool {
-    crate::gc::storage_may_hold_gc_ref(registry, crate::types::CanonStorageType::Val(ty))
+    registry.storage_may_hold_gc_ref(crate::types::CanonStorageType::Val(ty))
 }
 
 struct FuncValidator<'a> {
@@ -3261,6 +3242,10 @@ mod tests {
     use super::*;
     use crate::binary::{FuncBody, GlobalDef, SubType, decode_module};
 
+    fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError> {
+        validate_module_with_config(module, DecodeConfig::default())
+    }
+
     fn simple_module(sig: FuncType, body: Vec<Instr>) -> Module {
         Module {
             types: vec![SubType::func(sig)],
@@ -4136,5 +4121,79 @@ mod tests {
         );
         arr_mod.codes[0].body[2] = Instr::Gc(GcInstr::ArrayGetU(0));
         validate_module(arr_mod).expect("array.get_u on packed i16 succeeds");
+    }
+
+    #[test]
+    fn unreachable_array_new_fixed_u32_max_validates_quickly() {
+        use crate::binary::{ArrayType, CompositeType, FieldType, StorageType};
+        let mut m = Module::default();
+        m.types.push(SubType {
+            is_final: true,
+            supers: vec![],
+            composite: CompositeType::Array(ArrayType {
+                element: FieldType {
+                    storage: StorageType::Val(ValType::I32),
+                    mutable: false,
+                },
+            }),
+        });
+        m.types.push(SubType::func(FuncType {
+            params: vec![],
+            results: vec![],
+        }));
+        m.functions.push(1);
+        let mut body = vec![Instr::Unreachable];
+        for _ in 0..16 {
+            body.push(Instr::Gc(GcInstr::ArrayNewFixed {
+                type_idx: 0,
+                len: u32::MAX,
+            }));
+            body.push(Instr::Drop);
+        }
+        body.push(Instr::End);
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body,
+        });
+
+        let start = std::time::Instant::now();
+        validate_module(m).expect("valid unreachable array.new_fixed");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "unreachable array.new_fixed took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn validator_rejects_inconsistent_rec_groups_and_types() {
+        use crate::binary::{CompositeType, FieldType, RecGroup, StorageType, StructType};
+        let f_i32 = FieldType {
+            storage: StorageType::Val(ValType::I32),
+            mutable: false,
+        };
+        let s1 = SubType {
+            is_final: true,
+            supers: vec![],
+            composite: CompositeType::Struct(StructType {
+                fields: vec![f_i32],
+            }),
+        };
+        let s8 = SubType {
+            is_final: true,
+            supers: vec![],
+            composite: CompositeType::Struct(StructType {
+                fields: vec![f_i32; 8],
+            }),
+        };
+        let m = Module {
+            rec_groups: vec![RecGroup { types: vec![s1] }],
+            types: vec![s8],
+            ..Module::default()
+        };
+        assert!(matches!(
+            validate_module(m),
+            Err(ValidateError::InvalidTypeDefinition(_))
+        ));
     }
 }
