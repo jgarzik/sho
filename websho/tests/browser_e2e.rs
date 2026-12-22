@@ -1,0 +1,914 @@
+//! End-to-end integration tests for `websho`:
+//! - Local HTTP/1.1 test server with external `<link rel="stylesheet">`,
+//!   external `<script src>`, `defer` scripts, `Set-Cookie` (`HttpOnly` +
+//!   non-`HttpOnly`), `fetch()` with cookies, interactive `click()`,
+//!   `localStorage`, and `console.log` capture.
+//! - Default-deny sandbox enforcement (`file://` blocked by default, opt-in
+//!   `--allow-file`, `--fuel` cap on infinite loops, `--timeout-ms` cap).
+//! - Live RFC 6455 WebSocket + Protobuf v1 (`websho.v1`) remote control
+//!   session including real-time streamed `ConsoleEvent` frames.
+//! - One-shot `websho` CLI binary tests.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use prost::Message;
+use websho::page::{BrowserConfig, BrowserPage};
+use websho::protocol::{
+    BrowserEnvelope, BrowserRequest, ClickReq, CloseReq, EvalReq, GetComputedStyleReq,
+    GetCookiesReq, GetHtmlReq, GetStorageReq, NavigateReq, QuerySelectorReq, browser_envelope,
+    browser_event, browser_request, browser_response,
+};
+use websho::ws_server::{
+    WS_OP_BINARY, WS_OP_CONT, WS_OP_PING, WS_OP_PONG, WsAuthConfig, WsControlServer,
+    compute_ws_accept, read_ws_message, write_ws_frame, write_ws_frame_ex,
+};
+
+/// Minimal single-test local HTTP/1.1 server serving HTML, CSS, JS, and API routes.
+struct TestHttpServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TestHttpServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking listener");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        serve_http_connection(&mut stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for TestHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn serve_http_connection(stream: &mut TcpStream) {
+    let mut buf = [0u8; 8192];
+    let Ok(n) = stream.read(&mut buf) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req.lines().next().unwrap_or("");
+    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let cookie_hdr = req
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("cookie")
+                .then(|| v.trim().to_owned())
+        })
+        .unwrap_or_default();
+
+    let (status, content_type, extra_headers, body) = match path {
+        "/" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "Set-Cookie: sid=secret123; HttpOnly; Path=/\r\nSet-Cookie: theme=ocean; Path=/\r\n",
+            r#"<!doctype html>
+<html>
+<head>
+  <title>WebSho Demo</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/deferred.js" defer></script>
+</head>
+<body>
+  <h1 id="title">WebSho</h1>
+  <div id="count">0</div>
+  <button id="inc">Increment</button>
+  <div id="order"></div>
+  <script src="/app.js"></script>
+</body>
+</html>"#
+                .to_owned(),
+        ),
+        "/style.css" => (
+            "200 OK",
+            "text/css",
+            "",
+            "#title { color: rgb(12, 34, 56); }\n".to_owned(),
+        ),
+        "/app.js" => (
+            "200 OK",
+            "application/javascript",
+            "",
+            r#"
+window.__order = ["app"];
+let count = 0;
+document.getElementById("inc").addEventListener("click", () => {
+    count += 1;
+    document.getElementById("count").textContent = String(count);
+    console.log("clicked:" + count);
+});
+localStorage.setItem("booted", "yes");
+console.log("app ready");
+"#
+            .to_owned(),
+        ),
+        "/deferred.js" => (
+            "200 OK",
+            "application/javascript",
+            "",
+            r#"
+window.__order.push("defer");
+document.getElementById("order").textContent = window.__order.join(",");
+"#
+            .to_owned(),
+        ),
+        "/api/whoami" => (
+            "200 OK",
+            "application/json",
+            "",
+            format!("{{\"cookie\":\"{cookie_hdr}\"}}"),
+        ),
+        "/upload.txt" => (
+            "200 OK",
+            "text/plain; charset=utf-8",
+            "X-Content-Type-Options: nosniff\r\n",
+            "<script>window.__xss = 1;</script>plain upload".to_owned(),
+        ),
+        "/binary.bin" => {
+            let raw = [0x89u8, 0x50, 0x4E, 0x47, 0xFF, 0x00];
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/octet-stream\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                raw.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&raw);
+            let _ = stream.flush();
+            return;
+        }
+        "/latin1.html" => {
+            let body_bytes = b"<!doctype html><html><body><p id=lat>caf\xe9</p></body></html>";
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/html; charset=iso-8859-1\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(body_bytes);
+            let _ = stream.flush();
+            return;
+        }
+        "/mod-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            r#"<!doctype html>
+<html>
+<head>
+  <script type="module" src="/mod-entry.js"></script>
+</head>
+<body><div id="mod-out">init</div></body>
+</html>"#
+                .to_owned(),
+        ),
+        "/mod-entry.js" => (
+            "200 OK",
+            "application/javascript",
+            "",
+            r#"import { greeting } from "./mod-dep.js";
+document.getElementById("mod-out").textContent = greeting;
+"#
+                .to_owned(),
+        ),
+        "/mod-dep.js" => (
+            "200 OK",
+            "application/javascript",
+            "",
+            "export const greeting = 'esm-ok';\n".to_owned(),
+        ),
+        "/redirect-me" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            r#"<!doctype html><html><head><title>Before</title></head><body><script>window.location = "/landed";</script></body></html>"#
+                .to_owned(),
+        ),
+        "/landed" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            r#"<!doctype html><html><head><title>Landed</title></head><body><p id="dst">arrived</p></body></html>"#
+                .to_owned(),
+        ),
+        _ => ("404 Not Found", "text/plain", "", "not found".to_owned()),
+    };
+
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         {extra_headers}\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+#[test]
+fn browser_page_fetches_external_assets_cookies_fetch_api_and_click() {
+    let srv = TestHttpServer::start();
+    let mut page = BrowserPage::new(BrowserConfig::default()).expect("spawn BrowserPage");
+
+    let nav = page
+        .navigate(&format!("{}/", srv.base_url()))
+        .expect("navigate");
+    assert_eq!(nav.status, 200);
+    assert_eq!(nav.title, "WebSho Demo");
+
+    // External stylesheet applied via <link rel="stylesheet">.
+    assert_eq!(
+        page.get_computed_style("#title", "color")
+            .expect("computed color"),
+        "rgb(12, 34, 56)"
+    );
+
+    // Classic external script ran before deferred script.
+    assert_eq!(
+        page.eval("document.getElementById('order').textContent")
+            .expect("order"),
+        "app,defer"
+    );
+
+    // HttpOnly cookie is hidden from document.cookie, visible to fetch('/api/whoami')!
+    assert_eq!(page.get_cookies().expect("document.cookie"), "theme=ocean");
+    let fetch_res = page
+        .eval("let out = ''; fetch('/api/whoami').then(r => r.json()).then(d => { out = d.cookie; }); undefined;")
+        .expect("start fetch");
+    assert_eq!(fetch_res, "undefined");
+    let echoed_cookie = page.eval("out").expect("read fetch cookie");
+    assert!(
+        echoed_cookie.contains("sid=secret123") && echoed_cookie.contains("theme=ocean"),
+        "expected HttpOnly + normal cookie in fetch, got: {echoed_cookie}"
+    );
+
+    // Interactive click triggers event listener + DOM update + console capture.
+    assert!(page.click("#inc").expect("click 1"));
+    assert!(page.click("#inc").expect("click 2"));
+    assert_eq!(
+        page.eval("document.getElementById('count').textContent")
+            .expect("count"),
+        "2"
+    );
+    assert_eq!(
+        page.get_local_storage().expect("localStorage"),
+        r#"{"booted":"yes"}"#
+    );
+
+    let logs = page.console_logs();
+    assert!(
+        logs.iter()
+            .any(|(lvl, msg)| lvl == "log" && msg == "app ready"),
+        "missing app ready log: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|(lvl, msg)| lvl == "log" && msg == "clicked:2"),
+        "missing clicked:2 log: {logs:?}"
+    );
+    page.close();
+}
+
+#[test]
+fn sandbox_default_deny_file_urls_opt_in_file_and_fuel_cap() {
+    // 1. Default-deny blocks file:// URLs.
+    let mut page = BrowserPage::new(BrowserConfig::default()).expect("spawn page");
+    let err = page
+        .navigate("file:///etc/hosts")
+        .expect_err("file:// must be blocked by default");
+    assert!(err.contains("--allow-file"), "unexpected error: {err}");
+    page.close();
+
+    // 2. Opt-in allow_file permits loading a local HTML fixture.
+    let tmp_path = std::env::temp_dir().join(format!("websho_test_{}.html", std::process::id()));
+    std::fs::write(
+        &tmp_path,
+        "<!doctype html><html><head><title>Local</title></head><body><p id=p>FileOK</p></body></html>",
+    )
+    .expect("write temp html");
+    let file_url = format!("file://{}", tmp_path.display());
+
+    let mut file_page = BrowserPage::new(BrowserConfig {
+        allow_file: true,
+        ..BrowserConfig::default()
+    })
+    .expect("spawn allow_file page");
+    let nav = file_page.navigate(&file_url).expect("navigate file://");
+    assert_eq!(nav.title, "Local");
+    assert_eq!(
+        file_page
+            .eval("document.getElementById('p').textContent")
+            .expect("read p"),
+        "FileOK"
+    );
+    file_page.close();
+    let _ = std::fs::remove_file(&tmp_path);
+
+    // 3. Fuel budget stops an infinite JS loop deterministically.
+    let mut fuel_page = BrowserPage::new(BrowserConfig {
+        fuel: Some(50_000_000),
+        timeout_ms: 5_000,
+        ..BrowserConfig::default()
+    })
+    .expect("spawn fuel page");
+    let loop_err = fuel_page
+        .eval("while (true) {}")
+        .expect_err("infinite loop must trap OutOfFuel");
+    assert!(
+        loop_err.contains("OutOfFuel") || loop_err.contains("terminated"),
+        "unexpected fuel error: {loop_err}"
+    );
+}
+
+#[test]
+fn websocket_protobuf_v1_control_server_end_to_end() {
+    let http_srv = TestHttpServer::start();
+    let ws_srv = WsControlServer::bind("127.0.0.1:0", BrowserConfig::default())
+        .expect("bind ws control server");
+    let ws_addr = ws_srv.local_addr().expect("ws addr");
+
+    let srv_thread = thread::spawn(move || {
+        ws_srv.accept_one().expect("handle single ws session");
+    });
+
+    // Connect pure-Rust RFC 6455 client over TCP.
+    let mut client = TcpStream::connect(ws_addr).expect("connect ws");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set timeout");
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let handshake = format!(
+        "GET / HTTP/1.1\r\n\
+         Host: {ws_addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    client
+        .write_all(handshake.as_bytes())
+        .expect("send upgrade");
+    client.flush().expect("flush upgrade");
+
+    let mut hdr_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !hdr_buf.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).expect("read handshake");
+        hdr_buf.push(byte[0]);
+    }
+    let hdr_str = String::from_utf8_lossy(&hdr_buf);
+    assert!(
+        hdr_str.starts_with("HTTP/1.1 101"),
+        "bad upgrade: {hdr_str}"
+    );
+    assert!(hdr_str.contains(&compute_ws_accept(ws_key)));
+
+    let mut console_events: Vec<(String, String)> = Vec::new();
+    let mut rpc = |id: u64, cmd: browser_request::Command| -> websho::protocol::BrowserResponse {
+        let req = BrowserRequest {
+            id,
+            command: Some(cmd),
+        };
+        write_ws_frame(&mut client, WS_OP_BINARY, &req.encode_to_vec(), true).expect("write req");
+        loop {
+            let (op, payload) = read_ws_message(&mut client, false)
+                .expect("read ws msg")
+                .expect("expected frame");
+            assert_eq!(op, WS_OP_BINARY);
+            let env = BrowserEnvelope::decode(payload.as_slice()).expect("decode envelope");
+            match env.kind.expect("envelope kind") {
+                browser_envelope::Kind::Event(ev) => {
+                    if let Some(browser_event::Kind::Console(c)) = ev.kind {
+                        console_events.push((c.level, c.message));
+                    }
+                }
+                browser_envelope::Kind::Response(resp) => {
+                    assert_eq!(resp.id, id);
+                    assert!(
+                        resp.error.is_empty(),
+                        "RPC error on id {id}: {}",
+                        resp.error
+                    );
+                    return resp;
+                }
+            }
+        }
+    };
+
+    // 1. Navigate
+    let nav = rpc(
+        1,
+        browser_request::Command::Navigate(NavigateReq {
+            url: format!("{}/", http_srv.base_url()),
+        }),
+    );
+    match nav.result {
+        Some(browser_response::Result::Navigate(n)) => {
+            assert_eq!(n.status, 200);
+            assert_eq!(n.title, "WebSho Demo");
+        }
+        other => panic!("unexpected navigate resp: {other:?}"),
+    }
+
+    // 2. QuerySelector
+    let qs = rpc(
+        2,
+        browser_request::Command::QuerySelector(QuerySelectorReq {
+            selector: "#title".to_owned(),
+            all: false,
+        }),
+    );
+    match qs.result {
+        Some(browser_response::Result::QuerySelector(q)) => {
+            assert!(q.matches_json.contains("WebSho"));
+        }
+        other => panic!("unexpected qs resp: {other:?}"),
+    }
+
+    // 3. GetComputedStyle
+    let style = rpc(
+        3,
+        browser_request::Command::GetComputedStyle(GetComputedStyleReq {
+            selector: "#title".to_owned(),
+            property: "color".to_owned(),
+        }),
+    );
+    match style.result {
+        Some(browser_response::Result::GetComputedStyle(s)) => {
+            assert_eq!(s.value, "rgb(12, 34, 56)");
+        }
+        other => panic!("unexpected style resp: {other:?}"),
+    }
+
+    // 4. Click + Eval
+    let clk = rpc(
+        4,
+        browser_request::Command::Click(ClickReq {
+            selector: "#inc".to_owned(),
+        }),
+    );
+    assert!(matches!(
+        clk.result,
+        Some(browser_response::Result::Click(c)) if c.clicked
+    ));
+
+    let ev = rpc(
+        5,
+        browser_request::Command::Eval(EvalReq {
+            script: "document.getElementById('count').textContent".to_owned(),
+        }),
+    );
+    assert!(matches!(
+        ev.result,
+        Some(browser_response::Result::Eval(e)) if e.value == "1"
+    ));
+
+    // 5. GetCookies + GetStorage + GetHtml
+    let ck = rpc(6, browser_request::Command::GetCookies(GetCookiesReq {}));
+    assert!(matches!(
+        ck.result,
+        Some(browser_response::Result::GetCookies(c)) if c.cookies == "theme=ocean"
+    ));
+
+    let st = rpc(7, browser_request::Command::GetStorage(GetStorageReq {}));
+    assert!(matches!(
+        st.result,
+        Some(browser_response::Result::GetStorage(s)) if s.storage_json == r#"{"booted":"yes"}"#
+    ));
+
+    let html = rpc(
+        8,
+        browser_request::Command::GetHtml(GetHtmlReq {
+            selector: "#count".to_owned(),
+        }),
+    );
+    assert!(matches!(
+        html.result,
+        Some(browser_response::Result::GetHtml(h)) if h.html == r#"<div id="count">1</div>"#
+    ));
+
+    // 6. Close
+    let _ = rpc(9, browser_request::Command::Close(CloseReq {}));
+
+    // Verify live streamed ConsoleEvents arrived during Navigate and Click!
+    assert!(
+        console_events
+            .iter()
+            .any(|(lvl, msg)| lvl == "log" && msg == "app ready"),
+        "expected streamed app ready console event, got: {console_events:?}"
+    );
+    assert!(
+        console_events
+            .iter()
+            .any(|(lvl, msg)| lvl == "log" && msg == "clicked:1"),
+        "expected streamed clicked:1 console event, got: {console_events:?}"
+    );
+
+    srv_thread.join().expect("ws server thread exited cleanly");
+}
+
+#[test]
+fn websho_cli_binary_one_shot_and_sandbox_denial() {
+    let bin = env!("CARGO_BIN_EXE_websho");
+    let out = Command::new(bin)
+        .args([
+            "data:text/html,<!doctype html><html><head><title>CLI</title></head><body><p id=x>ok</p><script>document.getElementById('x').textContent='ran'</script></body></html>",
+            "--eval",
+            "document.getElementById('x').textContent",
+        ])
+        .output()
+        .expect("run websho bin");
+    assert!(
+        out.status.success(),
+        "websho CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ran");
+
+    let denied = Command::new(bin)
+        .args(["file:///etc/hosts", "--dump-dom"])
+        .output()
+        .expect("run websho denied");
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("--allow-file"));
+}
+
+#[test]
+fn cross_origin_session_storage_isolation_and_repeated_navigation_reclaims_dom() {
+    let mut page = BrowserPage::new(BrowserConfig::default()).expect("spawn page");
+    page.load_html("<!doctype html><p>A</p>", "https://origin-a.test/")
+        .expect("load A");
+    page.eval("sessionStorage.setItem('secret', 'only-a');")
+        .expect("set sessionStorage A");
+    assert_eq!(
+        page.eval("sessionStorage.getItem('secret')")
+            .expect("get A"),
+        "only-a"
+    );
+
+    // Navigating to a different origin isolates sessionStorage and frees previous DOM.
+    page.load_html("<!doctype html><p>B</p>", "https://origin-b.test/")
+        .expect("load B");
+    assert_eq!(
+        page.eval("String(sessionStorage.getItem('secret'))")
+            .expect("get B"),
+        "null"
+    );
+    page.close();
+}
+
+#[test]
+fn navigation_realm_isolation_plain_text_xss_set_cookie_strip_file_initiator_and_location() {
+    let srv = TestHttpServer::start();
+    let mut page = BrowserPage::new(BrowserConfig {
+        allow_file: true,
+        ..BrowserConfig::default()
+    })
+    .expect("spawn page");
+
+    // 1. Navigate to / twice: fresh JS realm means top-level `let count = 0` in /app.js
+    //    never throws SyntaxError on second load, and Set-Cookie is stripped from fetch headers.
+    page.navigate(&format!("{}/", srv.base_url()))
+        .expect("first nav");
+    page.eval("window.addEventListener('load', () => { window.__leaked = true; });")
+        .expect("register old listener");
+    page.navigate(&format!("{}/", srv.base_url()))
+        .expect("second nav in fresh realm");
+    assert_eq!(
+        page.eval("String(window.__leaked)").expect("check leak"),
+        "undefined"
+    );
+    assert_eq!(
+        page.eval("document.getElementById('order').textContent")
+            .expect("re-ran app.js"),
+        "app,defer"
+    );
+
+    // 2. Set-Cookie header must be stripped from fetch() Response.headers.
+    page.eval(
+        "let sc = 'unset'; fetch('/').then(r => { sc = String(r.headers.get('set-cookie')); });",
+    )
+    .expect("fetch /");
+    assert_eq!(page.eval("sc").expect("read sc"), "null");
+
+    // 3. Remote http:// page MUST NOT be able to fetch file:// even with --allow-file!
+    page.eval("let fileErr = ''; fetch('file:///etc/hosts').catch(e => { fileErr = String(e); });")
+        .expect("attempt file fetch");
+    let file_err = page.eval("fileErr").expect("read fileErr");
+    assert!(
+        file_err.contains("file://") || file_err.contains("fetch failed"),
+        "expected file:// subresource denial from http:// page, got: {file_err}"
+    );
+
+    // 4. Plain-text response must be wrapped in escaped <pre> and never execute <script>.
+    page.navigate(&format!("{}/upload.txt", srv.base_url()))
+        .expect("nav text/plain");
+    assert_eq!(
+        page.eval("String(window.__xss)").expect("no xss"),
+        "undefined"
+    );
+    assert!(
+        page.eval("document.querySelector('pre').textContent")
+            .expect("pre text")
+            .contains("<script>window.__xss = 1;</script>")
+    );
+
+    // 5. Binary ArrayBuffer fetch preserves exact raw bytes & iso-8859-1 HTML decodes properly.
+    page.navigate(&format!("{}/latin1.html", srv.base_url()))
+        .expect("nav latin1");
+    assert_eq!(
+        page.eval("document.getElementById('lat').textContent")
+            .expect("latin1 text"),
+        "café"
+    );
+    page.eval("let bytesHex = ''; fetch('/binary.bin').then(r => r.arrayBuffer()).then(b => { bytesHex = Array.from(new Uint8Array(b)).join(','); });")
+        .expect("fetch binary");
+    assert_eq!(
+        page.eval("bytesHex").expect("read binary bytes"),
+        "137,80,78,71,255,0"
+    );
+
+    // 6. <script type="module"> executes in defer order with real ES module imports.
+    page.navigate(&format!("{}/mod-page", srv.base_url()))
+        .expect("nav esm");
+    assert_eq!(
+        page.eval("document.getElementById('mod-out').textContent")
+            .expect("esm result"),
+        "esm-ok"
+    );
+
+    // 7. Assigning window.location = "/landed" performs a real navigation in a fresh realm.
+    let landed = page
+        .navigate(&format!("{}/redirect-me", srv.base_url()))
+        .expect("nav with window.location redirect");
+    assert_eq!(landed.title, "Landed");
+    assert!(landed.url.ends_with("/landed"));
+    assert_eq!(
+        page.eval("document.getElementById('dst').textContent")
+            .expect("dst"),
+        "arrived"
+    );
+    page.close();
+}
+
+#[test]
+fn cross_origin_redirect_drops_authorization_and_slow_drip_hits_overall_deadline() {
+    // Target server on origin B echoes whether Authorization header was sent.
+    let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target addr");
+    let target_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = target_listener.accept() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let has_auth = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
+            let body = if has_auth { "LEAKED" } else { "CLEAN" };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    // Origin A redirects to Origin B (different port -> different origin).
+    let redir_listener = TcpListener::bind("127.0.0.1:0").expect("bind redir");
+    let redir_addr = redir_listener.local_addr().expect("redir addr");
+    let redir_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = redir_listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut page = BrowserPage::new(BrowserConfig::default()).expect("spawn page");
+    page.load_html(
+        "<!doctype html><html><body></body></html>",
+        &format!("http://{redir_addr}/"),
+    )
+    .expect("load");
+    page.eval(&format!(
+        "let redirRes = ''; fetch('http://{redir_addr}/go', {{ headers: {{ Authorization: 'Bearer secret' }} }}).then(r => r.text()).then(t => {{ redirRes = t; }});"
+    ))
+    .expect("fetch redirect");
+    assert_eq!(page.eval("redirRes").expect("redirRes"), "CLEAN");
+    page.close();
+    let _ = redir_thread.join();
+    let _ = target_thread.join();
+
+    // Slow-drip server sends 1 byte every 120ms -> overall 350ms fetch deadline must abort cleanly!
+    let drip_listener = TcpListener::bind("127.0.0.1:0").expect("bind drip");
+    let drip_addr = drip_listener.local_addr().expect("drip addr");
+    let drip_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = drip_listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
+            for _ in 0..20 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+        }
+    });
+
+    let mut timed_page = BrowserPage::new(BrowserConfig {
+        timeout_ms: 350,
+        ..BrowserConfig::default()
+    })
+    .expect("spawn timed page");
+    let start = std::time::Instant::now();
+    let err = timed_page
+        .navigate(&format!("http://{drip_addr}/slow"))
+        .expect_err("slow-drip must hit overall deadline");
+    assert!(
+        err.to_ascii_lowercase().contains("timed out"),
+        "expected timeout error, got: {err}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "slow-drip took too long: {:?}",
+        start.elapsed()
+    );
+    timed_page.close();
+    let _ = drip_thread.join();
+}
+
+#[test]
+fn websocket_origin_rejection_auth_token_and_interleaved_ping_during_fragmentation() {
+    let auth = WsAuthConfig {
+        allowed_origins: vec!["https://trusted.local".to_owned()],
+        auth_token: Some("topsecret".to_owned()),
+    };
+    let ws_srv = WsControlServer::bind_with_auth("127.0.0.1:0", BrowserConfig::default(), auth)
+        .expect("bind authed ws");
+    let ws_addr = ws_srv.local_addr().expect("ws addr");
+
+    let srv_thread = thread::spawn(move || {
+        // 1. Disallowed Origin -> 403
+        assert!(ws_srv.accept_one().is_err());
+        // 2. Missing auth token -> 401
+        assert!(ws_srv.accept_one().is_err());
+        // 3. Valid token + no Origin -> 101 + fragmented request with interleaved Ping
+        ws_srv.accept_one().expect("valid session");
+    });
+
+    // Case 1: Cross-site browser Origin rejected with 403 Forbidden.
+    {
+        let mut c = TcpStream::connect(ws_addr).expect("connect 1");
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {ws_addr}\r\nOrigin: https://evil.example\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).expect("write 1");
+        let mut resp = [0u8; 256];
+        let n = c.read(&mut resp).expect("read 1");
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 403"));
+    }
+
+    // Case 2: Missing bearer token rejected with 401 Unauthorized.
+    {
+        let mut c = TcpStream::connect(ws_addr).expect("connect 2");
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {ws_addr}\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).expect("write 2");
+        let mut resp = [0u8; 256];
+        let n = c.read(&mut resp).expect("read 2");
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 401"));
+    }
+
+    // Case 3: Authorized session sends a 2-fragment EvalReq with an interleaved Ping!
+    {
+        let mut c = TcpStream::connect(ws_addr).expect("connect 3");
+        c.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set timeout");
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {ws_addr}\r\nAuthorization: Bearer topsecret\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).expect("write 3");
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            c.read_exact(&mut b).expect("read hdr");
+            hdr.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101"));
+
+        let eval_req = BrowserRequest {
+            id: 42,
+            command: Some(browser_request::Command::Eval(EvalReq {
+                script: "21 + 21".to_owned(),
+            })),
+        };
+        let encoded = eval_req.encode_to_vec();
+        let mid = encoded.len() / 2;
+        // Fragment 1 (FIN=0, BINARY)
+        write_ws_frame_ex(&mut c, false, WS_OP_BINARY, &encoded[..mid], true).expect("frag 1");
+        // Interleaved Ping mid-message!
+        write_ws_frame(&mut c, WS_OP_PING, b"ka", true).expect("ping");
+        // Fragment 2 (FIN=1, CONT)
+        write_ws_frame_ex(&mut c, true, WS_OP_CONT, &encoded[mid..], true).expect("frag 2");
+
+        // Server must reply Pong for the Ping AND reassemble the full EvalResp ("42")!
+        let mut got_pong = false;
+        let mut got_eval = false;
+        while !got_eval {
+            let mut hdr_bytes = [0u8; 2];
+            c.read_exact(&mut hdr_bytes).expect("read server hdr");
+            let op = hdr_bytes[0] & 0x0F;
+            let len = (hdr_bytes[1] & 0x7F) as usize;
+            let mut body = vec![0u8; len];
+            c.read_exact(&mut body).expect("read server body");
+            if op == WS_OP_PONG {
+                assert_eq!(body, b"ka");
+                got_pong = true;
+            } else if op == WS_OP_BINARY {
+                let env = BrowserEnvelope::decode(body.as_slice()).expect("decode env");
+                if let Some(browser_envelope::Kind::Response(r)) = env.kind {
+                    assert_eq!(r.id, 42);
+                    assert!(matches!(
+                        r.result,
+                        Some(browser_response::Result::Eval(e)) if e.value == "42"
+                    ));
+                    got_eval = true;
+                }
+            }
+        }
+        assert!(got_pong, "expected Pong response to interleaved Ping");
+
+        let close_req = BrowserRequest {
+            id: 43,
+            command: Some(browser_request::Command::Close(CloseReq {})),
+        };
+        write_ws_frame(&mut c, WS_OP_BINARY, &close_req.encode_to_vec(), true).expect("close");
+        let (close_op, _) = read_ws_message(&mut c, false)
+            .expect("read close resp")
+            .expect("close resp frame");
+        assert_eq!(close_op, WS_OP_BINARY);
+    }
+
+    srv_thread.join().expect("server thread finished");
+}

@@ -10,6 +10,8 @@
 pub mod abi;
 pub mod ast;
 pub mod bigint;
+#[cfg(feature = "browser")]
+pub mod browser;
 pub mod builtins;
 pub mod compiler;
 pub mod date;

@@ -90,6 +90,118 @@ pub fn css_module() -> Arc<Module> {
     Arc::clone(MOD.get_or_init(|| build_guest_module("css", false)))
 }
 
+/// Builds `wasm/js` with `--features browser` into a dedicated target dir so
+/// parallel tests building default `shomado_js.wasm` never collide.
+pub fn js_browser_module() -> Arc<Module> {
+    static MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(MOD.get_or_init(|| {
+        let wasm_dir = repo_root().join("wasm/js");
+        let target_dir = repo_root().join("target/wasm-js-browser");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--release",
+                "--locked",
+                "--features",
+                "browser",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--target-dir",
+            ])
+            .arg(&target_dir)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .expect("spawn cargo build for wasm/js --features browser");
+        assert!(
+            output.status.success(),
+            "building wasm/js --features browser failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path = target_dir.join("wasm32-unknown-unknown/release/shomado_js.wasm");
+        let bytes = std::fs::read(&wasm_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", wasm_path.display()));
+        Engine::new()
+            .compile(&bytes)
+            .unwrap_or_else(|e| panic!("compile browser shomado_js.wasm: {e:?}"))
+    }))
+}
+
+/// Builds a `DomainSpec` for browser-enabled `shomado_js.wasm` (`eval_ipc`)
+/// pre-linked directly with `unicode`, `regexp`, `dom`, `html`, and `css`.
+pub fn browser_domain_spec(compiled: Arc<Module>) -> DomainSpec {
+    DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_module())
+        .with_linked_module("regexp", regexp_module())
+        .with_linked_module("dom", dom_module())
+        .with_linked_module("html", html_module())
+        .with_linked_module("css", css_module())
+}
+
+/// Encodes a framed `REQ_BROWSER_HOST` boot configuration for `eval_ipc`.
+pub fn encode_browser_host(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&shoken::abi::session::frame_header(
+        shoken::abi::session::REQ_BROWSER_HOST,
+    ));
+    for &(k, v) in pairs {
+        out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        out.extend_from_slice(v.as_bytes());
+    }
+    out
+}
+
+/// Evaluates a sequential batch of scripts inside a fresh browser-enabled
+/// `shomado_js` domain linked with `dom`/`html`/`css`/`unicode`/`regexp`.
+pub fn eval_browser_batch(boot_pairs: &[(&str, &str)], scripts: &[&str]) -> Vec<String> {
+    let kernel = Kernel::new(1);
+    let (in_tx, in_rx) = kernel.create_channel(scripts.len() + 4, 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(scripts.len() + 4, 1024 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_log(true);
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut spec = browser_domain_spec(js_browser_module());
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    spec.config = InstanceConfig {
+        max_memory_pages: 4096,
+        ..InstanceConfig::default()
+    };
+
+    let handle = kernel.spawn(spec).unwrap();
+    in_tx.send_host(encode_browser_host(boot_pairs)).unwrap();
+    for s in scripts {
+        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
+    }
+    drop(in_tx);
+
+    let outcome = handle.join();
+    assert_eq!(
+        outcome.result,
+        Ok(vec![Val::I32(0)]),
+        "browser domain trapped: {:?}",
+        outcome.result
+    );
+    let mut replies = Vec::new();
+    while let Ok(msg) = out_rx.recv_host() {
+        replies.push(decode_session_reply_text(&msg));
+    }
+    assert_eq!(
+        replies.first().map(String::as_str),
+        Some("ok"),
+        "browser host boot failed: {replies:?}"
+    );
+    replies.remove(0);
+    replies
+}
+
 /// Builds a `DomainSpec` for `shomado_js.wasm` (`eval_ipc`) pre-linked with
 /// its peer `unicode` and `regexp` library modules.
 pub fn js_domain_spec(compiled: Arc<Module>) -> DomainSpec {

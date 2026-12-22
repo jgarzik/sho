@@ -30,28 +30,23 @@ for multi-origin untrusted web content without changing guest WASM code:
 - **Native-code verification:** Structural verification of emitted x86-64-v3
   code (SFI invariants, no raw jumps or unguarded memory accesses).
 
-## 3. `shomado` browser modules and `websho` headless browser
+## 3. Expanding `websho` and `shomado` browser modules
 
-Assemble the headless browser from modular `shomado` `.wasm` components (see
-[document-engine.md](document-engine.md) for the implemented
-`wasm/{dom,html,css}` modules and [wasm-modules.md](wasm-modules.md) for new
-standalone `shomado` crates):
+The Browser MVP foundation (`wasm/js --features browser` Web IDL DOM/Events/
+CSS/MutationObserver/DOMParser/live `<script>` + `document.write()` passing
+100% of upstream `html5lib-tests` `scripted_*.dat`, plus the default-deny
+`websho` CLI and WebSocket + Protobuf v1 server under
+`interfaces/websho/v1/browser.proto`) is in place. Remaining browser milestones:
 
-- **Document, style, and layout completion:** Expand `wasm/css` grammar and
-  computed-value coverage, evaluate native UTF-16 DOM internals where needed,
-  add extended fuzzing and performance targets, and build `wasm/layout`
-  (demand-driven box/flex/grid geometry for DOM queries and hit testing).
-- **Web platform services:** `wasm/fetch` (HTTP/1.1, HTTP/2, TLS, CORS/CORB,
-  cookies), `wasm/storage` (origin-partitioned `localStorage`, IndexedDB, HTTP
-  cache), `wasm/streams`, Web IDL bindings coordinating JS wrapper identity and
-  GC roots (unlocking JS-driven DOM/CSS WPT and `scripted_*.dat` parser
-  suites), and same-origin multi-realm shared-heap support (`iframe` /
-  `DOMParser`, deferred while `shojs` uses single-realm, `node:vm`, and
-  `ShadowRealm` isolation).
-- **`websho` browser controller and protocol:** Browsing contexts,
-  site-per-process navigation, CSP, permissions, and a dedicated high-speed
-  WebSocket + Protocol Buffers control protocol (defined by versioned `.proto`
-  schemas under `interfaces/`).
+- **Layout and geometry (`wasm/layout`):** Demand-driven box/flex/grid geometry
+  for `getBoundingClientRect`, `offsetWidth`/`offsetHeight`, hit testing, and
+  viewport queries; expand `wasm/css` grammar and computed-value coverage.
+- **Full Web platform & multi-realm isolation:** HTTP/2, CORS/CORB, CSP,
+  IndexedDB, HTTP cache, `wasm/streams`, and same-origin multi-realm
+  shared-heap support (`iframe` navigation and `postMessage`).
+- **Site-per-process & permissions:** Connect `websho` browsing contexts to
+  Tier-2 OS process isolation (milestone 2) with origin-bound permissions and
+  extended Protobuf control RPCs (network interception, tracing, emulation).
 - **Media, graphics, and WPT:** Disposable micro-sandbox decoders (images,
   fonts), software rasterization for screenshots, and continuous testing
   against Web Platform Tests (WPT).

@@ -382,6 +382,25 @@ sharing wire contracts from a single source of truth:
     `CompressionStream`/`DecompressionStream`, global
     `MessageChannel`/`MessagePort`, `node:worker_threads`, WASI 0.2/0.3 HTTP
     serving (`--serve`), WIT validation (`--wit`), and an interactive REPL.
+- **`websho` (`websho/`, binary `websho`):** Sandboxed pure-Rust headless
+  browser linking `shoken` with all 6 AOT-compiled `shomado` guest modules
+  (`unicode`, `regexp`, `dom`, `html`, `css`, and `js` built with
+  `--features browser`).
+  - Runs every page inside a default-deny `shoken` domain holding zero
+    filesystem, process, environment, or raw-socket capabilities; all guest
+    network (`SVC_BROWSER_FETCH`), cookie (`SVC_BROWSER_COOKIE`), origin
+    storage (`SVC_BROWSER_STORAGE`), and console (`SVC_BROWSER_CONSOLE`)
+    operations flow through the host `BrowserServiceBroker` (`OP_IPC_CALL`).
+  - Implements pure-Rust HTTP/1.1 + HTTPS fetch over `sho-http`, `rustls`
+    (sharing `shojs/src/tls_provider.rs` + `webpki-roots`), and `flate2`,
+    an RFC 6265 in-memory cookie jar (`HttpOnly`, `Secure`, `Path`, `Domain`,
+    `Max-Age`), origin-partitioned `localStorage`, `data:`/`about:blank`, and
+    opt-in `file://` (`--allow-file`).
+  - Exposes both a one-shot CLI (`--dump-dom`, `--eval`, `--query`,
+    `--wait-idle`, `--console`, `--fuel`, `--timeout-ms`) and a pure-Rust
+    RFC 6455 WebSocket + Protobuf v1 (`interfaces/websho/v1/browser.proto`,
+    pure-Rust `prost` runtime without `protoc`) remote control server
+    (`--listen <addr>`) with live `ConsoleEvent` streaming.
 - **`wasm/wasi`:** Standalone `wasm32-unknown-unknown` WASI 0.1 (46 calls),
   WASI 0.2, and WASI 0.3 Component Model runtime layered over `sho.ring_enter`
   and `OP_WASM_CTL`.

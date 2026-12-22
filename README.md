@@ -32,7 +32,7 @@ sandboxing in a small, auditable codebase.
 | `shoken` | root crate | Embeddable WASM Core 3.0 engine and high performance I/O microkernel |
 | `shomado` | `wasm/` | Modular pure-Rust `.wasm` components (JS, WASI, RegExp, Unicode, DOM, HTML, CSS) |
 | `shojs` | `shojs/` | Node.js-compatible CLI runtime with CommonJS/ESM, `node:*` APIs, and sandboxing |
-| `websho` | planned | Headless browser assembled from `shoken` + `shomado`, controlled via WebSocket + Protobuf |
+| `websho` | `websho/` | Sandboxed pure-Rust headless browser (`shoken` + `shomado`) with CLI and WebSocket + Protobuf v1 server |
 
 ## Quick start
 
@@ -58,6 +58,15 @@ target/release/shojs --deny-all --allow-read=. app.js
 target/release/shojs --serve 127.0.0.1:8080 --workers 4 handler.wasm
 target/release/shojs --wit wit/ --wit-world proxy --serve 127.0.0.1:8080 handler.wasm
 target/release/shojs --no-builtins module.wasm
+```
+
+Run the sandboxed headless browser (`websho`) for one-shot inspection, JS
+evaluation, or remote control over WebSocket + Protobuf (`interfaces/websho/v1/browser.proto`):
+
+```bash
+target/release/websho https://example.com --dump-dom
+target/release/websho https://example.com --eval 'document.title'
+target/release/websho --listen 127.0.0.1:9222
 ```
 
 Verify the workspace build and tests (see [CONTRIBUTING.md](CONTRIBUTING.md)

@@ -69,9 +69,9 @@ def tokens():
                 )
 
 
-def trees():
+def trees(scripted=False):
     for name, data in files("html/syntax/parsing/resources/"):
-        if name.startswith("scripted_"):
+        if name.startswith("scripted_") != scripted:
             continue
         for i, block in enumerate(re.split(rb"(?:^|\n)#data\n", data)[1:]):
             src, rest = (b"\n" + block).split(b"\n#errors\n", 1)
@@ -91,5 +91,7 @@ def trees():
 
 if sys.argv[1] == "tokens":
     tokens()
+elif sys.argv[1] == "scripted":
+    trees(scripted=True)
 else:
-    trees()
+    trees(scripted=False)

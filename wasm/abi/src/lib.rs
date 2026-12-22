@@ -162,6 +162,11 @@ mod tests {
                 broker::SVC_TTY_SET_RAW,
                 broker::SVC_NET_IF_RESOLVE,
                 broker::SVC_TTY_WATCH_RESIZE,
+                broker::SVC_BROWSER_FETCH,
+                broker::SVC_BROWSER_COOKIE,
+                broker::SVC_BROWSER_STORAGE,
+                broker::SVC_BROWSER_CONSOLE,
+                broker::SVC_BROWSER_NAVIGATE,
             ],
         );
         assert_unique(
@@ -250,6 +255,7 @@ mod tests {
                 session::REQ_RUN_MODULE,
                 session::REQ_EVAL_SCRIPT,
                 session::REQ_CHECK_SYNTAX,
+                session::REQ_BROWSER_HOST,
             ],
         );
         assert_unique(

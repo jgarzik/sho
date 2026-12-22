@@ -1,0 +1,122 @@
+syntax = "proto3";
+
+package websho.v1;
+
+// Client -> Server binary WebSocket frame.
+message BrowserRequest {
+  uint64 id = 1;
+  oneof command {
+    NavigateReq navigate = 2;
+    EvalReq eval = 3;
+    QuerySelectorReq query_selector = 4;
+    GetHtmlReq get_html = 5;
+    GetComputedStyleReq get_computed_style = 6;
+    ClickReq click = 7;
+    GetCookiesReq get_cookies = 8;
+    GetStorageReq get_storage = 9;
+    CloseReq close = 10;
+  }
+}
+
+// Server -> Client binary WebSocket frame.
+message BrowserEnvelope {
+  oneof kind {
+    BrowserResponse response = 1;
+    BrowserEvent event = 2;
+  }
+}
+
+message BrowserResponse {
+  uint64 id = 1;
+  string error = 2;
+  oneof result {
+    NavigateResp navigate = 3;
+    EvalResp eval = 4;
+    QuerySelectorResp query_selector = 5;
+    GetHtmlResp get_html = 6;
+    GetComputedStyleResp get_computed_style = 7;
+    ClickResp click = 8;
+    GetCookiesResp get_cookies = 9;
+    GetStorageResp get_storage = 10;
+    CloseResp close = 11;
+  }
+}
+
+message BrowserEvent {
+  oneof kind {
+    ConsoleEvent console = 1;
+  }
+}
+
+message NavigateReq {
+  string url = 1;
+}
+
+message NavigateResp {
+  string url = 1;
+  string title = 2;
+  uint32 status = 3;
+}
+
+message EvalReq {
+  string script = 1;
+}
+
+message EvalResp {
+  string value = 1;
+}
+
+message QuerySelectorReq {
+  string selector = 1;
+  bool all = 2;
+}
+
+message QuerySelectorResp {
+  string matches_json = 1;
+}
+
+message GetHtmlReq {
+  string selector = 1;
+}
+
+message GetHtmlResp {
+  string html = 1;
+}
+
+message GetComputedStyleReq {
+  string selector = 1;
+  string property = 2;
+}
+
+message GetComputedStyleResp {
+  string value = 1;
+}
+
+message ClickReq {
+  string selector = 1;
+}
+
+message ClickResp {
+  bool clicked = 1;
+}
+
+message GetCookiesReq {}
+
+message GetCookiesResp {
+  string cookies = 1;
+}
+
+message GetStorageReq {}
+
+message GetStorageResp {
+  string storage_json = 1;
+}
+
+message CloseReq {}
+
+message CloseResp {}
+
+message ConsoleEvent {
+  string level = 1;
+  string message = 2;
+}

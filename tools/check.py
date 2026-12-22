@@ -149,7 +149,23 @@ def lint_and_wasm(*, nice: bool) -> None:
         )
         run(["cargo", "test", "--manifest-path", manifest, "--locked"], nice=nice)
 
-    # Run wasm/js unit tests under collect-on-every-allocation GC stress mode.
+    # Run wasm/js browser-feature clippy + unit tests under GC stress mode.
+    run(
+        [
+            "cargo",
+            "clippy",
+            "--manifest-path",
+            "wasm/js/Cargo.toml",
+            "--locked",
+            "--features",
+            "browser",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            *CLIPPY_FLAGS,
+        ],
+        nice=nice,
+    )
     run(
         [
             "cargo",
@@ -158,7 +174,7 @@ def lint_and_wasm(*, nice: bool) -> None:
             "wasm/js/Cargo.toml",
             "--locked",
             "--features",
-            "gc-stress",
+            "browser,gc-stress",
             "--lib",
         ],
         nice=nice,

@@ -3377,20 +3377,9 @@ pub fn runtime_direct_eval_hook(
     crate::compiler::eval_direct_source(rt, src, cur_env, caller_strict, this_val)
 }
 
-fn send_reply_value(out_handle: i32, body: &str) {
+fn send_reply(out_handle: i32, tag: u8, body: &str) {
     let mut frame = Vec::with_capacity(2 + body.len());
-    frame.extend_from_slice(&sho_abi::session::frame_header(
-        sho_abi::session::REPLY_VALUE,
-    ));
-    frame.extend_from_slice(body.as_bytes());
-    let _ = host_ipc_send(out_handle, &frame);
-}
-
-fn send_reply_error(out_handle: i32, body: &str) {
-    let mut frame = Vec::with_capacity(2 + body.len());
-    frame.extend_from_slice(&sho_abi::session::frame_header(
-        sho_abi::session::REPLY_ERROR,
-    ));
+    frame.extend_from_slice(&sho_abi::session::frame_header(tag));
     frame.extend_from_slice(body.as_bytes());
     let _ = host_ipc_send(out_handle, &frame);
 }
@@ -3421,7 +3410,7 @@ fn send_exception_or_exit(rt: &mut Runtime, out_handle: i32, drain_loop_on_error
     if pushed {
         rt.shadow.pop_to(saved_sp);
     }
-    send_reply_error(out_handle, &msg);
+    send_reply(out_handle, sho_abi::session::REPLY_ERROR, &msg);
 }
 
 /// Framed IPC evaluation loop speaking [`sho_abi::session`]: receives UTF-8
@@ -3429,7 +3418,7 @@ fn send_exception_or_exit(rt: &mut Runtime, out_handle: i32, drain_loop_on_error
 /// `Value` / `Error` / `Exit` replies on `out_handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
-    use sho_abi::session::{SessionReq, decode_req};
+    use sho_abi::session::{REPLY_ERROR, REPLY_VALUE, SessionReq, decode_req};
 
     let mut rt = Box::new(Runtime::new());
     rt.eval_compiler = Some(runtime_eval_hook);
@@ -3445,57 +3434,68 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
         let req = match decode_req(&buf[..n as usize]) {
             Ok(req) => req,
             Err(msg) => {
-                send_reply_error(out_handle, &format!("Error: {msg}"));
+                send_reply(out_handle, REPLY_ERROR, &format!("Error: {msg}"));
                 continue;
             }
         };
 
         match req {
-            SessionReq::LazyForce => {
-                rt.lazy_parse_config = crate::parser::LazyParseConfig::FORCE_ALL;
-                send_reply_value(out_handle, "ok");
-            }
-            SessionReq::LazyDisable => {
-                rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
-                send_reply_value(out_handle, "ok");
+            SessionReq::LazyForce | SessionReq::LazyDisable => {
+                rt.lazy_parse_config = if matches!(req, SessionReq::LazyForce) {
+                    crate::parser::LazyParseConfig::FORCE_ALL
+                } else {
+                    crate::parser::LazyParseConfig::DISABLED
+                };
+                send_reply(out_handle, REPLY_VALUE, "ok");
             }
             SessionReq::Reset { test262 } => {
-                drop(rt);
-                rt = Box::new(Runtime::new());
+                *rt = Runtime::new();
                 rt.eval_compiler = Some(runtime_eval_hook);
                 rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
                 if test262 {
                     crate::builtins::install_test262_host(&mut rt);
                 }
-                send_reply_value(out_handle, "ok");
+                send_reply(out_handle, REPLY_VALUE, "ok");
             }
             SessionReq::Test262Host => {
                 crate::builtins::install_test262_host(&mut rt);
-                send_reply_value(out_handle, "ok");
+                send_reply(out_handle, REPLY_VALUE, "ok");
             }
             SessionReq::NodeHost(payload) => match crate::node::boot_node_host(&mut rt, payload) {
-                Ok(()) => send_reply_value(out_handle, "ok"),
+                Ok(()) => send_reply(out_handle, REPLY_VALUE, "ok"),
                 Err(JsThrow) if rt.is_exiting() => {
                     send_reply_exit(out_handle, rt.host_exit_code().unwrap_or(0), "")
                 }
                 Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
             },
+            SessionReq::BrowserHost(p) => {
+                #[cfg(feature = "browser")]
+                match crate::browser::boot_browser_host(&mut rt, p) {
+                    Ok(()) => send_reply(out_handle, REPLY_VALUE, "ok"),
+                    Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
+                }
+                #[cfg(not(feature = "browser"))]
+                {
+                    let _ = p;
+                    send_reply(out_handle, REPLY_ERROR, "Error: browser feature disabled");
+                }
+            }
             SessionReq::SetBase(raw) => {
                 rt.script_base_spec = (!raw.trim().is_empty()).then(|| raw.trim().to_owned());
-                send_reply_value(out_handle, "ok");
+                send_reply(out_handle, REPLY_VALUE, "ok");
             }
             SessionReq::CheckSyntax {
                 is_module,
                 path,
                 source,
             } => match crate::node::check_syntax_request(&mut rt, is_module, path, source) {
-                Ok(()) => send_reply_value(out_handle, "ok"),
-                Err(msg) => send_reply_error(out_handle, &msg),
+                Ok(()) => send_reply(out_handle, REPLY_VALUE, "ok"),
+                Err(msg) => send_reply(out_handle, REPLY_ERROR, &msg),
             },
             SessionReq::RegisterModule { spec, source } => {
                 let clean = rt.preprocess_source(source);
                 rt.module_sources.insert(spec.to_owned(), clean.to_owned());
-                send_reply_value(out_handle, "ok");
+                send_reply(out_handle, REPLY_VALUE, "ok");
             }
             SessionReq::RunModule(entry_spec) => {
                 match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim())
@@ -3503,7 +3503,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 {
                     Ok(()) => match rt.host_exit_code() {
                         Some(code) => send_reply_exit(out_handle, code, "undefined"),
-                        None => send_reply_value(out_handle, "undefined"),
+                        None => send_reply(out_handle, REPLY_VALUE, "undefined"),
                     },
                     Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, true),
                 }
@@ -3529,7 +3529,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                                 if let Some(code) = rt.host_exit_code() {
                                     send_reply_exit(out_handle, code, &formatted);
                                 } else {
-                                    send_reply_value(out_handle, &formatted);
+                                    send_reply(out_handle, REPLY_VALUE, &formatted);
                                 }
                             }
                             Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),

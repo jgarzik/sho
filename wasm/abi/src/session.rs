@@ -29,6 +29,7 @@ pub const REQ_REGISTER_MODULE: u8 = 0x08;
 pub const REQ_RUN_MODULE: u8 = 0x09;
 pub const REQ_EVAL_SCRIPT: u8 = 0x0A;
 pub const REQ_CHECK_SYNTAX: u8 = 0x0B;
+pub const REQ_BROWSER_HOST: u8 = 0x0C;
 
 /// Structured reply tags (byte 1 after [`FRAME_MAGIC`]).
 pub const REPLY_VALUE: u8 = 0x01;
@@ -48,6 +49,8 @@ pub enum SessionReq<'a> {
     Test262Host,
     /// Length-prefixed `(key, value)` boot payload parsed via [`KvIter`].
     NodeHost(&'a [u8]),
+    /// Length-prefixed `(key, value)` boot payload for `websho` browser domains.
+    BrowserHost(&'a [u8]),
     SetBase(&'a str),
     RegisterModule {
         spec: &'a str,
@@ -104,6 +107,7 @@ pub fn decode_req(raw: &[u8]) -> Result<SessionReq<'_>, &'static str> {
         REQ_RESET_TEST262 => Ok(SessionReq::Reset { test262: true }),
         REQ_TEST262_HOST => Ok(SessionReq::Test262Host),
         REQ_NODE_HOST => Ok(SessionReq::NodeHost(payload)),
+        REQ_BROWSER_HOST => Ok(SessionReq::BrowserHost(payload)),
         REQ_SET_BASE => {
             let s = str::from_utf8(payload).map_err(|_| "invalid UTF-8 base specifier")?;
             Ok(SessionReq::SetBase(s))
