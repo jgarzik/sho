@@ -521,12 +521,7 @@ pub fn eval_precompiled_script(
     mod_id: u32,
     meta_bytes: &[u8],
 ) -> JsResult<JsValue> {
-    if script_id >= rt.reserved_aot_scripts
-        || rt
-            .scripts
-            .get(script_id as usize)
-            .is_some_and(Option::is_some)
-    {
+    if script_id >= rt.reserved_aot_scripts {
         let _ = host_module_unload(mod_id);
         rt.throw_range_error("Invalid precompiled AOT bundle script ID");
         return Err(JsThrow);

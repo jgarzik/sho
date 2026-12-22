@@ -38,7 +38,7 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
         ),
         None => return Ok(()),
     };
-    let res = {
+    let res: JsResult<()> = (|| {
         let mut rt = rt.shadow_scope();
         rt.root(binding)?;
         rt.root(internal)?;
@@ -46,7 +46,7 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
         rt.root(init_fn)?;
         rt.call_value(init_fn, JsValue::UNDEFINED, &[binding, internal])?;
         Ok(())
-    };
+    })();
     if res.is_err()
         && let Some(node) = node_state_mut(rt)
     {
@@ -314,4 +314,27 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
         node.abort_loading_globals();
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::state::{NodeBootConfig, NodeState};
+
+    #[test]
+    fn bundle_load_unmarks_on_error() {
+        let mut rt = Runtime::new();
+        rt.set_host_state(Box::new(NodeState::from_boot(NodeBootConfig::default())));
+        // On host unit tests (without shoken host_module_compile), compiling
+        // bundle 1 returns an Err. ensure_bundle_loaded must unmark bundle 1
+        // so a retry is attempted rather than silently returning Ok(()).
+        let first = ensure_bundle_loaded(&mut rt, 1);
+        assert!(first.is_err(), "expected host bundle compile failure");
+        rt.pending_exception = JsValue::UNDEFINED;
+        let second = ensure_bundle_loaded(&mut rt, 1);
+        assert!(
+            second.is_err(),
+            "bundle 1 remained permanently marked loaded after error"
+        );
+    }
 }
