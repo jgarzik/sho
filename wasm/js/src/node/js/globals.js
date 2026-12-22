@@ -654,49 +654,62 @@
   }
   internal.getOsInfo = getOsInfo;
 
+  let ttyResizeWatching = false;
+  function ensureTtyResizeWatch() {
+    if (!ttyResizeWatching) {
+      ttyResizeWatching = true;
+      b.ttyWatchResize();
+    }
+  }
+
   function makeStdioWritable(fd) {
     const s = new EventEmitter();
     s.fd = fd;
     s.writable = true;
-    let ttyCache = null;
-    const getTty = () => {
-      if (!ttyCache) ttyCache = b.ttyInfo(fd);
-      return ttyCache;
-    };
-    Object.defineProperty(s, 'isTTY', {
-      enumerable: true,
-      configurable: true,
-      get() { return getTty().isTTY; },
-      set(v) { ttyCache = { isTTY: Boolean(v), columns: getTty().columns, rows: getTty().rows }; },
-    });
-    Object.defineProperty(s, 'columns', {
-      enumerable: true,
-      configurable: true,
-      get() { const t = getTty(); return t.isTTY ? t.columns : undefined; },
-    });
-    Object.defineProperty(s, 'rows', {
-      enumerable: true,
-      configurable: true,
-      get() { const t = getTty(); return t.isTTY ? t.rows : undefined; },
-    });
-    s.getWindowSize = function getWindowSize() {
-      const t = b.ttyInfo(fd);
-      ttyCache = t;
-      return [t.columns, t.rows];
-    };
-    s.getColorDepth = function getColorDepth(env = g.process.env) {
-      return internal.computeColorDepth(env, s.isTTY);
-    };
-    s.hasColors = function hasColors(count, env) {
-      if (typeof count === 'object' && count !== null) { env = count; count = 16; }
-      const depth = s.getColorDepth(env || g.process.env);
-      const needed = count === undefined ? 16 : Number(count);
-      return (1 << depth) >= needed;
-    };
-    s.cursorTo = function cursorTo(x, y, cb) { return internal.ansiCursorTo(s, x, y, cb); };
-    s.moveCursor = function moveCursor(dx, dy, cb) { return internal.ansiMoveCursor(s, dx, dy, cb); };
-    s.clearLine = function clearLine(dir, cb) { return internal.ansiClearLine(s, dir, cb); };
-    s.clearScreenDown = function clearScreenDown(cb) { return internal.ansiClearScreenDown(s, cb); };
+    const initialTty = b.ttyInfo(fd);
+    if (initialTty.isTTY) {
+      s.isTTY = true;
+      Object.defineProperty(s, 'columns', {
+        enumerable: true,
+        configurable: true,
+        get() { return s.isTTY ? b.ttyInfo(fd).columns : undefined; },
+      });
+      Object.defineProperty(s, 'rows', {
+        enumerable: true,
+        configurable: true,
+        get() { return s.isTTY ? b.ttyInfo(fd).rows : undefined; },
+      });
+      s.getWindowSize = function getWindowSize() {
+        const t = b.ttyInfo(fd);
+        return [t.columns, t.rows];
+      };
+      s.getColorDepth = function getColorDepth(env = g.process.env) {
+        return internal.computeColorDepth(env, Boolean(s.isTTY));
+      };
+      s.hasColors = function hasColors(count, env) {
+        if (typeof count === 'object' && count !== null) { env = count; count = 16; }
+        const depth = s.getColorDepth(env || g.process.env);
+        const needed = count === undefined ? 16 : Number(count);
+        return (1 << depth) >= needed;
+      };
+      s.cursorTo = function cursorTo(x, y, cb) { return internal.ansiCursorTo(s, x, y, cb); };
+      s.moveCursor = function moveCursor(dx, dy, cb) { return internal.ansiMoveCursor(s, dx, dy, cb); };
+      s.clearLine = function clearLine(dir, cb) { return internal.ansiClearLine(s, dir, cb); };
+      s.clearScreenDown = function clearScreenDown(cb) { return internal.ansiClearScreenDown(s, cb); };
+      const origAdd = EventEmitter.prototype.addListener.bind(s);
+      const origPrepend = EventEmitter.prototype.prependListener.bind(s);
+      s.addListener = function addListener(type, listener) {
+        origAdd(type, listener);
+        if (type === 'resize') ensureTtyResizeWatch();
+        return s;
+      };
+      s.on = s.addListener;
+      s.prependListener = function prependListener(type, listener) {
+        origPrepend(type, listener);
+        if (type === 'resize') ensureTtyResizeWatch();
+        return s;
+      };
+    }
     s.write = function write(chunk, encoding, cb) {
       if (typeof encoding === 'function') {
         cb = encoding;
@@ -782,23 +795,16 @@
   function makeStdinReadable() {
     const s = new EventEmitter();
     s.fd = 0;
-    let stdinTtyCache = null;
-    Object.defineProperty(s, 'isTTY', {
-      enumerable: true,
-      configurable: true,
-      get() {
-        if (stdinTtyCache === null) stdinTtyCache = b.ttyInfo(0).isTTY;
-        return stdinTtyCache;
-      },
-      set(v) { stdinTtyCache = Boolean(v); },
-    });
-    s.isRaw = false;
-    s.setRawMode = function setRawMode(flag) {
-      const en = Boolean(flag);
-      b.ttySetRaw(0, en);
-      s.isRaw = en;
-      return s;
-    };
+    if (b.ttyInfo(0).isTTY) {
+      s.isTTY = true;
+      s.isRaw = false;
+      s.setRawMode = function setRawMode(flag) {
+        const en = Boolean(flag);
+        b.ttySetRaw(0, en);
+        s.isRaw = en;
+        return s;
+      };
+    }
     s.readable = true;
     s.readableEnded = false;
     s.destroyed = false;
@@ -964,6 +970,10 @@
   proc.stdout = makeStdioWritable(1);
   proc.stderr = makeStdioWritable(2);
   proc.stdin = makeStdinReadable();
+  b.setNodeHook('ttyResizeHandler', () => {
+    if (proc.stdout.isTTY) proc.stdout.emit('resize');
+    if (proc.stderr.isTTY) proc.stderr.emit('resize');
+  });
   Object.defineProperty(proc, 'pid', {
     enumerable: true,
     get() { return getOsInfo().pid || 1; },

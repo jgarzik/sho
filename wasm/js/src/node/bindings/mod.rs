@@ -42,9 +42,9 @@ use svc::{
     b_crypto_cipher, b_crypto_dh, b_crypto_hash, b_crypto_hkdf, b_crypto_hmac, b_crypto_keygen,
     b_crypto_pbkdf2, b_crypto_scrypt, b_crypto_sign, b_crypto_verify, b_fs_is_dir_writable,
     b_fs_realpath_sync, b_os_info, b_tls_client_new, b_tls_close, b_tls_feed, b_tls_server_new,
-    b_tty_info, b_tty_set_raw, b_worker_parent_post, b_worker_post, b_worker_set_handler,
-    b_worker_set_ref, b_worker_spawn, b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op,
-    b_zlib_open,
+    b_tty_info, b_tty_set_raw, b_tty_watch_resize, b_worker_parent_post, b_worker_post,
+    b_worker_set_handler, b_worker_set_ref, b_worker_spawn, b_worker_terminate, b_zlib_close,
+    b_zlib_feed, b_zlib_op, b_zlib_open,
 };
 use vm::{
     b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_is_file_esm,
@@ -63,8 +63,8 @@ use crate::host::{
     host_clock_now_ms, host_clock_read_u64, host_poll_sync, host_ring_submit_one,
 };
 use crate::node::{
-    EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, PendingAsyncOp, SVC_CHDIR, StatRecord,
-    arm_ipc_recv_with_size, normalize_posix_path,
+    EVT_TTY_RESIZE, EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, PendingAsyncOp, SVC_CHDIR,
+    StatRecord, arm_ipc_recv_with_size, normalize_posix_path,
 };
 use crate::runtime::Runtime;
 use crate::typed_array::typed_array_live_len;
@@ -861,8 +861,18 @@ pub(super) fn on_worker_evt_ipc(
     let n = (cqe.status as usize).min(op.buf.len());
     let payload = op.buf[..n].to_vec();
 
-    // Re-arm BEFORE dispatching so nested worker calls stay live.
+    // Re-arm BEFORE dispatching so nested worker/resize events stay live.
     rearm(rt, 64 * 1024);
+
+    if !is_parent_rx && payload.len() >= 5 && payload[0] == EVT_TTY_RESIZE {
+        let resize_cb = crate::node::node_state(rt)
+            .and_then(|n| n.root("ttyResizeHandler"))
+            .unwrap_or(JsValue::UNDEFINED);
+        if rt.is_callable(resize_cb) {
+            return invoke_js_cb(rt, resize_cb, &[]);
+        }
+        return Ok(());
+    }
 
     let handler = crate::node::node_state(rt)
         .and_then(|n| n.root("workerEventHandler"))
@@ -1645,6 +1655,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "osInfo", b_os_info, 0);
     register_binding_fn(rt, r, "ttyInfo", b_tty_info, 1);
     register_binding_fn(rt, r, "ttySetRaw", b_tty_set_raw, 2);
+    register_binding_fn(rt, r, "ttyWatchResize", b_tty_watch_resize, 0);
     register_binding_fn(rt, r, "zlibOp", b_zlib_op, 3);
     register_binding_fn(rt, r, "zlibOpen", b_zlib_open, 2);
     register_binding_fn(rt, r, "zlibFeed", b_zlib_feed, 3);

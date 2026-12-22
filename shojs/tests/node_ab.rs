@@ -1554,20 +1554,26 @@ fn ab_tty_and_readline() {
     fs::write(
         &script,
         r#"
+import fs from 'node:fs';
 import tty from 'node:tty';
 import readline from 'node:readline';
 import readlineP from 'node:readline/promises';
 import { PassThrough } from 'node:stream';
 
 async function main() {
-  // 1. node:tty isatty (non-TTY under piped test runner) & invalid fds
+  const tenLinesFile = process.argv[2];
+  // 1. node:tty isatty (non-TTY under piped test runner) & TTY-only stdio properties
   const isTtyOut = {
     fd0: tty.isatty(0),
     fd1: tty.isatty(1),
     fdNeg: tty.isatty(-1),
     fdHigh: tty.isatty(9999),
     fdStr: tty.isatty('0'),
-    procStdoutTty: Boolean(process.stdout.isTTY),
+    procStdoutTty: process.stdout.isTTY === undefined,
+    procStdinTty: process.stdin.isTTY === undefined,
+    stdinSetRawUndef: process.stdin.setRawMode === undefined,
+    stdoutClearLineUndef: process.stdout.clearLine === undefined,
+    stdoutGetWinUndef: process.stdout.getWindowSize === undefined,
   };
 
   // 2. readline chunked line splitting (\r\n split across chunks, split multi-byte UTF-8, \r, \n, empty line, trailing partial)
@@ -1625,8 +1631,28 @@ async function main() {
   const kpStream = new PassThrough();
   const keys = [];
   readline.emitKeypressEvents(kpStream);
-  kpStream.on('keypress', (_s, k) => keys.push(`${k.name}:${k.ctrl}`));
-  kpStream.write('a\r\x03');
+  kpStream.on('keypress', (s, k) => keys.push({
+    s: s === undefined ? null : s,
+    name: k.name || null,
+    seq: k.sequence,
+    ctrl: k.ctrl,
+    meta: k.meta,
+    shift: k.shift,
+  }));
+  kpStream.write('a\r\x03\x1b[A\x1b[1;5C\x1b[3~\x1bOH\x1bOF\x1ba\x1b\r\x1b[Z😀');
+  kpStream.end();
+
+  // 6. Async pause/resume inside 'line' handler over fs.createReadStream must deliver all 10 lines
+  const pausedLines = [];
+  const rlPause = readline.createInterface({ input: fs.createReadStream(tenLinesFile) });
+  await new Promise((resolve) => {
+    rlPause.on('line', (line) => {
+      pausedLines.push(line);
+      rlPause.pause();
+      setTimeout(() => { if (!rlPause.closed) rlPause.resume(); }, 2);
+    });
+    rlPause.on('close', resolve);
+  });
 
   console.log(JSON.stringify({
     isTtyOut,
@@ -1637,13 +1663,24 @@ async function main() {
     abortCode,
     ansi: ansiBuf.join(''),
     keys,
+    pausedLines,
   }));
 }
 main().catch((err) => { console.error(err); process.exit(1); });
 "#,
     )
     .unwrap();
-    assert_ab_file(&script, &[], 0, None);
+    let ten_lines = tmp.path().join("ten_lines.txt");
+    fs::write(
+        &ten_lines,
+        (1..=10)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    assert_ab_file(&script, &[ten_lines.to_str().unwrap()], 0, None);
 }
 
 #[test]
@@ -1728,6 +1765,122 @@ process.exit(ok ? 0 : 2);
         after.c_lflag & libc::ECHO,
         0,
         "HostServiceBroker must restore ECHO on exit after setRawMode(true)"
+    );
+
+    // 2. Verify raw mode is also restored when shojs is killed by SIGTERM!
+    let slave_sig_in = slave.try_clone().unwrap();
+    let slave_sig_out = slave.try_clone().unwrap();
+    let mut sig_child = Command::new(shojs_bin())
+        .args([
+            "-e",
+            "process.stdin.setRawMode(true); process.stdout.write('READY\\n'); setTimeout(() => {}, 10000);",
+        ])
+        .stdin(Stdio::from(slave_sig_in))
+        .stdout(Stdio::from(slave_sig_out))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shojs for SIGTERM raw mode test");
+    // Wait until child has enabled raw mode (ICANON cleared on slave PTY).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // SAFETY: `libc::termios` is POD.
+        let mut cur: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: Valid slave PTY fd.
+        if unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut cur) } == 0
+            && (cur.c_lflag & libc::ICANON) == 0
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child did not enter raw mode in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // SAFETY: Sending SIGTERM to our live child process.
+    let rc_kill = unsafe { libc::kill(sig_child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc_kill, 0);
+    let _ = sig_child.wait().expect("wait sig_child");
+    // SAFETY: `libc::termios` is POD.
+    let mut after_sig: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid slave PTY fd.
+    let rc_after_sig = unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut after_sig) };
+    assert_eq!(rc_after_sig, 0);
+    assert_ne!(
+        after_sig.c_lflag & libc::ICANON,
+        0,
+        "SIGTERM handler must restore ICANON on raw-mode terminal"
+    );
+    assert_ne!(
+        after_sig.c_lflag & libc::ECHO,
+        0,
+        "SIGTERM handler must restore ECHO on raw-mode terminal"
+    );
+
+    // 3. Verify dynamic columns/rows update and SIGWINCH 'resize' event!
+    let tmp = TempDir::new("tty_resize_and_test");
+    let resize_out_file = tmp.path().join("resize.txt");
+    let slave_rs_in = slave.try_clone().unwrap();
+    let slave_rs_out = slave.try_clone().unwrap();
+    let mut rs_child = Command::new(shojs_bin())
+        .args([
+            "-e",
+            "const fs = require('node:fs'); const out = process.argv[1]; const init = `${process.stdout.columns}x${process.stdout.rows}`; process.stdout.on('resize', () => { fs.writeFileSync(out, `${init}->${process.stdout.columns}x${process.stdout.rows}`); process.exit(0); }); fs.writeFileSync(out + '.ready', '1'); setTimeout(() => process.exit(3), 5000);",
+            resize_out_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::from(slave_rs_in))
+        .stdout(Stdio::from(slave_rs_out))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shojs for SIGWINCH test");
+    let ready_file = tmp.path().join("resize.txt.ready");
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready_file.exists() {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "SIGWINCH test child did not become ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let ws2 = libc::winsize {
+        ws_row: 44,
+        ws_col: 132,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: Valid PTY slave fd and `winsize` struct.
+    let rc_ws2 = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &raw const ws2) };
+    assert_eq!(rc_ws2, 0);
+    // SAFETY: Sending SIGWINCH to our live child process.
+    let rc_winch = unsafe { libc::kill(rs_child.id() as libc::pid_t, libc::SIGWINCH) };
+    assert_eq!(rc_winch, 0);
+    let rs_status = rs_child.wait().expect("wait rs_child");
+    assert_eq!(rs_status.code(), Some(0), "SIGWINCH resize child failed");
+    assert_eq!(
+        fs::read_to_string(&resize_out_file).unwrap(),
+        "111x33->132x44"
+    );
+
+    // 4. Verify `shojs --test` running attached to a real PTY reports non-TTY for captured test stdout!
+    let test_file = tmp.path().join("tty_capture.test.mjs");
+    fs::write(
+        &test_file,
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import tty from 'node:tty'; test('captured test stdout is not a TTY', () => { assert.equal(process.stdout.isTTY, undefined); assert.equal(tty.isatty(1), false); });\n",
+    )
+    .unwrap();
+    let slave_t_in = slave.try_clone().unwrap();
+    let slave_t_out = slave.try_clone().unwrap();
+    let test_status = Command::new(shojs_bin())
+        .args(["--test", test_file.to_str().unwrap()])
+        .stdin(Stdio::from(slave_t_in))
+        .stdout(Stdio::from(slave_t_out))
+        .stderr(Stdio::piped())
+        .status()
+        .expect("run shojs --test on PTY");
+    assert_eq!(
+        test_status.code(),
+        Some(0),
+        "shojs --test on PTY must report non-TTY for captured stdout"
     );
 }
 

@@ -30,8 +30,10 @@ pub const SVC_REALPATH: u16 = 42;
 pub const SVC_TTY_INFO: u16 = 43;
 pub const SVC_TTY_SET_RAW: u16 = 44;
 pub const SVC_NET_IF_RESOLVE: u16 = 45;
+pub const SVC_TTY_WATCH_RESIZE: u16 = 46;
 
 // Async event tags emitted on the parent domain's `evt_tx` channel.
 pub const EVT_WORKER_MSG: u8 = 1;
 pub const EVT_WORKER_EXIT: u8 = 2;
 pub const EVT_WORKER_ERR: u8 = 3;
+pub const EVT_TTY_RESIZE: u8 = 4;

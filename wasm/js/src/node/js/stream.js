@@ -59,7 +59,7 @@
     push(chunk, encoding) {
       if (chunk === null) {
         this._ended = true;
-        if (this._flowing && (this._buf === null || this._bufHead >= this._buf.length)) this._emitEnd();
+        if (this._flowing && !this._paused && (this._buf === null || this._bufHead >= this._buf.length)) this._emitEnd();
         return false;
       }
       let item = chunk;
@@ -92,7 +92,7 @@
           this._bufHead = 0;
         }
       }
-      if (this._ended && (this._buf === null || this._bufHead >= this._buf.length)) this._emitEnd();
+      if (this._ended && this._flowing && !this._paused && (this._buf === null || this._bufHead >= this._buf.length)) this._emitEnd();
     }
     _emitEnd() {
       if (this.readableEnded) return;

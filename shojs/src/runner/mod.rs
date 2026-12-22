@@ -335,12 +335,15 @@ impl NodeDomain {
             no_osr: cfg.no_osr,
             no_strip_types: cfg.no_strip_types,
         };
-        let broker = SharedServiceBroker::new(HostServiceBroker::new(
-            Instant::now(),
-            cfg.policy.clone(),
-            Some(spawn_ctx),
-            Some(evt_tx),
-        ));
+        let broker = SharedServiceBroker::new(
+            HostServiceBroker::new(
+                Instant::now(),
+                cfg.policy.clone(),
+                Some(spawn_ctx),
+                Some(evt_tx),
+            )
+            .with_host_stdio(attach_host_stdio),
+        );
         let h_svc = caps
             .insert_service(broker.clone(), 16 * 1024 * 1024, 16 * 1024 * 1024)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
