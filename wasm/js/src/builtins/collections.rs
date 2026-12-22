@@ -1,11 +1,13 @@
-//! `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry` built-in dispatch.
+//! `Map` and `Set` built-in dispatch, hash tables, iterators, `Map.groupBy`,
+//! and ES2025 `Set.prototype` set-algebra methods.
 
 use crate::gc::{
-    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, FinalizationCell,
-    FinalizationRegistryData, IterKind, JsObject, NativeFn, ObjectKind, WeakKey,
+    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, IterKind, JsObject,
+    NativeFn, ObjectKind,
 };
+use crate::intern::SYM_NEXT;
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
-use crate::value::{GcRef, JsResult, JsThrow, JsValue};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_integer_or_infinity};
 
 pub(super) fn call_collections_native(
     rt: &mut Runtime,
@@ -181,7 +183,7 @@ pub(super) fn call_collections_native(
         NativeFn::MapProtoKeys => create_map_iterator(rt, this_arg, IterKind::MapKeys),
         NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
         NativeFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
-        NativeFn::MapGroupBy => crate::es_modern::map_group_by(rt, arg(0), arg(1)),
+        NativeFn::MapGroupBy => map_group_by(rt, arg(0), arg(1)),
         NativeFn::SetCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Set requires 'new'");
@@ -322,357 +324,17 @@ pub(super) fn call_collections_native(
         }
         NativeFn::SetProtoValues => create_set_iterator(rt, this_arg, IterKind::SetValues),
         NativeFn::SetProtoEntries => create_set_iterator(rt, this_arg, IterKind::SetEntries),
-        NativeFn::SetProtoUnion => crate::es_modern::set_proto_union(rt, this_arg, arg(0)),
-        NativeFn::SetProtoIntersection => {
-            crate::es_modern::set_proto_intersection(rt, this_arg, arg(0))
-        }
-        NativeFn::SetProtoDifference => {
-            crate::es_modern::set_proto_difference(rt, this_arg, arg(0))
-        }
+        NativeFn::SetProtoUnion => set_proto_union(rt, this_arg, arg(0)),
+        NativeFn::SetProtoIntersection => set_proto_intersection(rt, this_arg, arg(0)),
+        NativeFn::SetProtoDifference => set_proto_difference(rt, this_arg, arg(0)),
         NativeFn::SetProtoSymmetricDifference => {
-            crate::es_modern::set_proto_symmetric_difference(rt, this_arg, arg(0))
+            set_proto_symmetric_difference(rt, this_arg, arg(0))
         }
-        NativeFn::SetProtoIsSubsetOf => {
-            crate::es_modern::set_proto_is_subset_of(rt, this_arg, arg(0))
-        }
-        NativeFn::SetProtoIsSupersetOf => {
-            crate::es_modern::set_proto_is_superset_of(rt, this_arg, arg(0))
-        }
-        NativeFn::SetProtoIsDisjointFrom => {
-            crate::es_modern::set_proto_is_disjoint_from(rt, this_arg, arg(0))
-        }
+        NativeFn::SetProtoIsSubsetOf => set_proto_is_subset_of(rt, this_arg, arg(0)),
+        NativeFn::SetProtoIsSupersetOf => set_proto_is_superset_of(rt, this_arg, arg(0)),
+        NativeFn::SetProtoIsDisjointFrom => set_proto_is_disjoint_from(rt, this_arg, arg(0)),
         NativeFn::MapIterProtoNext => map_iterator_next(rt, this_arg),
         NativeFn::SetIterProtoNext => set_iterator_next(rt, this_arg),
-        NativeFn::WeakMapCtor => {
-            if !is_construct {
-                rt.throw_type_error("Constructor WeakMap requires 'new'");
-                return Err(JsThrow);
-            }
-            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_map_proto));
-            obj.kind = ObjectKind::WeakMap(Box::default());
-            let obj_ref = rt.heap.alloc_object(obj);
-            let wm_val = JsValue::from_object(obj_ref);
-            let iterable = arg(0);
-            if !iterable.is_nullish() {
-                rt.root_push_all(&[wm_val, iterable])?;
-                let adder_sym = rt.interner.intern("set");
-                let adder = rt.get_property_sym(wm_val, adder_sym)?;
-                if !rt.is_callable(adder) {
-                    rt.throw_type_error("WeakMap.prototype.set is not callable");
-                    return Err(JsThrow);
-                }
-                rt.root_push(adder)?;
-                let (iter, next_fn) = rt.get_iterator(iterable)?;
-                rt.root_push_all(&[iter, next_fn])?;
-                while let Some(item) = rt.iterator_step(iter, next_fn)? {
-                    if !item.is_object() {
-                        rt.throw_type_error("Iterator value is not an entry object");
-                        let _ = rt.iterator_close(iter, true);
-                        return Err(JsThrow);
-                    }
-                    let res = rt.with_shadow_scope(|rt| -> JsResult<()> {
-                        rt.root_push(item)?;
-
-                        let k = rt.get_property_val(item, JsValue::from_i32(0))?;
-                        rt.root_push(k)?;
-                        let v = rt.get_property_val(item, JsValue::from_i32(1))?;
-                        rt.call_value(adder, wm_val, &[k, v])?;
-                        Ok(())
-                    });
-                    if res.is_err() {
-                        let _ = rt.iterator_close(iter, true);
-                        return Err(JsThrow);
-                    }
-                }
-            }
-            Ok(wm_val)
-        }
-        NativeFn::WeakMapProtoGet => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error("WeakMap.prototype.get called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakMap(_)) {
-                rt.throw_type_error("WeakMap.prototype.get called on incompatible receiver");
-                return Err(JsThrow);
-            }
-            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
-                return Ok(JsValue::UNDEFINED);
-            };
-            if let ObjectKind::WeakMap(entries) = &rt.heap.get_object(r).kind {
-                return Ok(entries.get(&key).copied().unwrap_or(JsValue::UNDEFINED));
-            }
-            Ok(JsValue::UNDEFINED)
-        }
-        NativeFn::WeakMapProtoSet => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error("WeakMap.prototype.set called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakMap(_)) {
-                rt.throw_type_error("WeakMap.prototype.set called on incompatible receiver");
-                return Err(JsThrow);
-            }
-            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
-                rt.throw_type_error("Invalid value used as weak map key");
-                return Err(JsThrow);
-            };
-            if let ObjectKind::WeakMap(entries) = &mut rt.heap.get_object_mut(r).kind {
-                entries.insert(key, arg(1));
-            }
-            Ok(this_arg)
-        }
-        NativeFn::WeakMapProtoHas => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error("WeakMap.prototype.has called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakMap(_)) {
-                rt.throw_type_error("WeakMap.prototype.has called on incompatible receiver");
-                return Err(JsThrow);
-            }
-            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
-                return Ok(JsValue::FALSE);
-            };
-            if let ObjectKind::WeakMap(entries) = &rt.heap.get_object(r).kind {
-                return Ok(JsValue::from_bool(entries.contains_key(&key)));
-            }
-            Ok(JsValue::FALSE)
-        }
-        NativeFn::WeakMapProtoDelete => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error("WeakMap.prototype.delete called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakMap(_)) {
-                rt.throw_type_error("WeakMap.prototype.delete called on incompatible receiver");
-                return Err(JsThrow);
-            }
-            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
-                return Ok(JsValue::FALSE);
-            };
-            if let ObjectKind::WeakMap(entries) = &mut rt.heap.get_object_mut(r).kind {
-                return Ok(JsValue::from_bool(entries.remove(&key).is_some()));
-            }
-            Ok(JsValue::FALSE)
-        }
-        NativeFn::WeakSetCtor => {
-            if !is_construct {
-                rt.throw_type_error("Constructor WeakSet requires 'new'");
-                return Err(JsThrow);
-            }
-            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_set_proto));
-            obj.kind = ObjectKind::WeakSet(Box::default());
-            let obj_ref = rt.heap.alloc_object(obj);
-            let ws_val = JsValue::from_object(obj_ref);
-            let iterable = arg(0);
-            if !iterable.is_nullish() {
-                rt.root_push_all(&[ws_val, iterable])?;
-                let adder_sym = rt.interner.intern("add");
-                let adder = rt.get_property_sym(ws_val, adder_sym)?;
-                if !rt.is_callable(adder) {
-                    rt.throw_type_error("WeakSet.prototype.add is not callable");
-                    return Err(JsThrow);
-                }
-                rt.root_push(adder)?;
-                let (iter, next_fn) = rt.get_iterator(iterable)?;
-                rt.root_push_all(&[iter, next_fn])?;
-                while let Some(item) = rt.iterator_step(iter, next_fn)? {
-                    if rt.call_value(adder, ws_val, &[item]).is_err() {
-                        let _ = rt.iterator_close(iter, true);
-                        return Err(JsThrow);
-                    }
-                }
-            }
-            Ok(ws_val)
-        }
-        NativeFn::WeakSetProtoAdd => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error("WeakSet.prototype.add called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakSet(_)) {
-                rt.throw_type_error("WeakSet.prototype.add called on incompatible receiver");
-                return Err(JsThrow);
-            }
-            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
-                rt.throw_type_error("Invalid value used in weak set");
-                return Err(JsThrow);
-            };
-            if let ObjectKind::WeakSet(entries) = &mut rt.heap.get_object_mut(r).kind {
-                entries.insert(key);
-            }
-            Ok(this_arg)
-        }
-        NativeFn::WeakSetProtoHas => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error("WeakSet.prototype.has called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakSet(_)) {
-                rt.throw_type_error("WeakSet.prototype.has called on incompatible receiver");
-                return Err(JsThrow);
-            }
-            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
-                return Ok(JsValue::FALSE);
-            };
-            if let ObjectKind::WeakSet(entries) = &rt.heap.get_object(r).kind {
-                return Ok(JsValue::from_bool(entries.contains(&key)));
-            }
-            Ok(JsValue::FALSE)
-        }
-        NativeFn::WeakSetProtoDelete => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error("WeakSet.prototype.delete called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakSet(_)) {
-                rt.throw_type_error("WeakSet.prototype.delete called on incompatible receiver");
-                return Err(JsThrow);
-            }
-            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
-                return Ok(JsValue::FALSE);
-            };
-            if let ObjectKind::WeakSet(entries) = &mut rt.heap.get_object_mut(r).kind {
-                return Ok(JsValue::from_bool(entries.remove(&key)));
-            }
-            Ok(JsValue::FALSE)
-        }
-        NativeFn::WeakRefCtor => {
-            if !is_construct {
-                rt.throw_type_error("Constructor WeakRef requires 'new'");
-                return Err(JsThrow);
-            }
-            let target = arg(0);
-            let Some(key) = rt.can_be_held_weakly(target) else {
-                rt.throw_type_error("WeakRef: target must be an object or non-registered symbol");
-                return Err(JsThrow);
-            };
-            rt.add_to_kept_objects(key);
-            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_ref_proto));
-            obj.kind = ObjectKind::WeakRef(Some(key));
-            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
-        }
-        NativeFn::WeakRefProtoDeref => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error("WeakRef.prototype.deref called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            let ObjectKind::WeakRef(target) = rt.heap.get_object(r).kind else {
-                rt.throw_type_error("WeakRef.prototype.deref called on incompatible receiver");
-                return Err(JsThrow);
-            };
-            match target {
-                Some(key) => {
-                    rt.add_to_kept_objects(key);
-                    Ok(match key {
-                        WeakKey::Object(tr) => JsValue::from_object(tr),
-                        WeakKey::Symbol(sid) => JsValue::from_symbol(sid),
-                    })
-                }
-                None => Ok(JsValue::UNDEFINED),
-            }
-        }
-        NativeFn::FinalizationRegistryCtor => {
-            if !is_construct {
-                rt.throw_type_error("Constructor FinalizationRegistry requires 'new'");
-                return Err(JsThrow);
-            }
-            let cb = arg(0);
-            if !rt.is_callable(cb) {
-                rt.throw_type_error("FinalizationRegistry: cleanup callback must be callable");
-                return Err(JsThrow);
-            }
-            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.finalization_registry_proto));
-            obj.kind = ObjectKind::FinalizationRegistry(Box::new(FinalizationRegistryData {
-                cleanup_callback: cb,
-                cells: Vec::new(),
-            }));
-            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
-        }
-        NativeFn::FinalizationRegistryProtoRegister => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error(
-                    "FinalizationRegistry.prototype.register called on incompatible receiver",
-                );
-                return Err(JsThrow);
-            };
-            if !matches!(
-                rt.heap.get_object(r).kind,
-                ObjectKind::FinalizationRegistry(_)
-            ) {
-                rt.throw_type_error(
-                    "FinalizationRegistry.prototype.register called on incompatible receiver",
-                );
-                return Err(JsThrow);
-            }
-            let target = arg(0);
-            let held_value = arg(1);
-            let unregister_arg = arg(2);
-            let Some(target_key) = rt.can_be_held_weakly(target) else {
-                rt.throw_type_error(
-                    "FinalizationRegistry.prototype.register: target must be an object or non-registered symbol",
-                );
-                return Err(JsThrow);
-            };
-            if target.to_bits() == held_value.to_bits() {
-                rt.throw_type_error(
-                    "FinalizationRegistry.prototype.register: target and heldValue cannot be the same",
-                );
-                return Err(JsThrow);
-            }
-            let unregister_token = if unregister_arg.is_undefined() {
-                None
-            } else {
-                let Some(tok) = rt.can_be_held_weakly(unregister_arg) else {
-                    rt.throw_type_error(
-                        "FinalizationRegistry.prototype.register: unregisterToken must be an object, non-registered symbol, or undefined",
-                    );
-                    return Err(JsThrow);
-                };
-                Some(tok)
-            };
-            if let ObjectKind::FinalizationRegistry(fr) = &mut rt.heap.get_object_mut(r).kind {
-                fr.cells.push(FinalizationCell {
-                    target: Some(target_key),
-                    held_value,
-                    unregister_token,
-                });
-            }
-            Ok(JsValue::UNDEFINED)
-        }
-        NativeFn::FinalizationRegistryProtoUnregister => {
-            let Some(r) = this_arg.as_object_ref() else {
-                rt.throw_type_error(
-                    "FinalizationRegistry.prototype.unregister called on incompatible receiver",
-                );
-                return Err(JsThrow);
-            };
-            if !matches!(
-                rt.heap.get_object(r).kind,
-                ObjectKind::FinalizationRegistry(_)
-            ) {
-                rt.throw_type_error(
-                    "FinalizationRegistry.prototype.unregister called on incompatible receiver",
-                );
-                return Err(JsThrow);
-            }
-            let token_arg = arg(0);
-            let Some(token_key) = rt.can_be_held_weakly(token_arg) else {
-                rt.throw_type_error(
-                    "FinalizationRegistry.prototype.unregister: unregisterToken must be an object or non-registered symbol",
-                );
-                return Err(JsThrow);
-            };
-            let mut removed = false;
-            if let ObjectKind::FinalizationRegistry(fr) = &mut rt.heap.get_object_mut(r).kind {
-                let before = fr.cells.len();
-                fr.cells
-                    .retain(|cell| cell.unregister_token != Some(token_key));
-                removed = fr.cells.len() < before;
-            }
-            Ok(JsValue::from_bool(removed))
-        }
         NativeFn::MapProtoGetSize => {
             if let Some(r) = this_arg.as_object_ref()
                 && let ObjectKind::Map(m) = &rt.heap.get_object(r).kind
@@ -1142,5 +804,505 @@ fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
             rt.alloc_iter_result(pair, false)
         }
         _ => unreachable!(),
+    }
+}
+
+/// ES2024 `Map.groupBy(items, callbackfn)`.
+fn map_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> JsResult<JsValue> {
+    if items.is_nullish() {
+        rt.throw_type_error("Map.groupBy called on null or undefined");
+        return Err(JsThrow);
+    }
+    if !rt.is_callable(callbackfn) {
+        rt.throw_type_error("Map.groupBy callback is not a function");
+        return Err(JsThrow);
+    }
+    rt.root_push_all(&[items, callbackfn])?;
+    let (iter, next_fn) = rt.get_iterator(items)?;
+    rt.root_push_all(&[iter, next_fn])?;
+    let mut map_obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
+    map_obj.kind = ObjectKind::Map(Box::default());
+    let map_ref = rt.heap.alloc_object(map_obj);
+    let map_val = JsValue::from_object(map_ref);
+    rt.root_push(map_val)?;
+    let mut k = 0usize;
+    while let Some(val) = rt.iterator_step(iter, next_fn)? {
+        if k >= MAX_ITER_ELEMS {
+            let _ = rt.iterator_close(iter, true);
+            rt.throw_range_error("Map.groupBy iterable limit exceeded");
+            return Err(JsThrow);
+        }
+        let step_sp = rt.shadow.sp();
+        if rt.root_push(val).is_err() {
+            let _ = rt.iterator_close(iter, true);
+            return Err(JsThrow);
+        }
+        let key = match rt.call_value(
+            callbackfn,
+            JsValue::UNDEFINED,
+            &[val, JsValue::from_number(k as f64)],
+        ) {
+            Ok(mut raw_key) => {
+                if let Some(n) = raw_key.as_number()
+                    && n == 0.0
+                {
+                    raw_key = JsValue::from_number(0.0);
+                }
+                raw_key
+            }
+            Err(JsThrow) => {
+                rt.shadow.pop_to(step_sp);
+                let _ = rt.iterator_close(iter, true);
+                return Err(JsThrow);
+            }
+        };
+        if rt.root_push(key).is_err() {
+            let _ = rt.iterator_close(iter, true);
+            rt.shadow.pop_to(step_sp);
+            return Err(JsThrow);
+        }
+        let bucket_ref = if let Some(b) = map_get(rt, map_ref, key).and_then(|v| v.as_object_ref())
+        {
+            b
+        } else {
+            let arr = rt.alloc_array(Vec::new());
+            let arr_ref = arr.as_object_ref().unwrap();
+            map_set(rt, map_ref, key, arr);
+            arr_ref
+        };
+        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(bucket_ref).kind {
+            elems.push(val);
+        }
+        rt.heap.charge_bytes(8);
+        rt.shadow.pop_to(step_sp);
+        k += 1;
+    }
+    Ok(map_val)
+}
+
+// ---------------------------------------------------------------------------
+// ES2025 Set.prototype set-algebra methods
+// ---------------------------------------------------------------------------
+
+struct SetRecord {
+    set_obj: JsValue,
+    size: f64,
+    has: JsValue,
+    keys: JsValue,
+}
+
+fn require_set_receiver(rt: &mut Runtime, this_arg: JsValue, method: &str) -> JsResult<GcRef> {
+    let Some(r) = this_arg.as_object_ref() else {
+        rt.throw_type_error(&format!("Set.prototype.{method} requires Set"));
+        return Err(JsThrow);
+    };
+    if !matches!(rt.heap.get_object(r).kind, ObjectKind::Set(_)) {
+        rt.throw_type_error(&format!("Set.prototype.{method} requires Set"));
+        return Err(JsThrow);
+    }
+    Ok(r)
+}
+
+/// ECMA-262 `GetSetRecord(obj)`.
+fn get_set_record(rt: &mut Runtime, obj: JsValue) -> JsResult<SetRecord> {
+    if !obj.is_object() {
+        rt.throw_type_error("Set method argument must be an object");
+        return Err(JsThrow);
+    }
+    let sym_size = rt.interner.intern("size");
+    let raw_size = rt.get_property_sym(obj, sym_size)?;
+    let num_size = rt.to_number(raw_size)?;
+    if num_size.is_nan() {
+        rt.throw_type_error("Set-like object size is NaN");
+        return Err(JsThrow);
+    }
+    let int_size = to_integer_or_infinity(num_size);
+    if int_size < 0.0 {
+        rt.throw_range_error("Set-like object size must be non-negative");
+        return Err(JsThrow);
+    }
+    let sym_has = rt.interner.intern("has");
+    let has = rt.get_property_sym(obj, sym_has)?;
+    if !rt.is_callable(has) {
+        rt.throw_type_error("Set-like object has is not callable");
+        return Err(JsThrow);
+    }
+    let saved = rt.shadow.sp();
+    rt.root_push(has)?;
+    let sym_keys = rt.interner.intern("keys");
+    let keys = match rt.get_property_sym(obj, sym_keys) {
+        Ok(k) => k,
+        Err(e) => {
+            rt.shadow.pop_to(saved);
+            return Err(e);
+        }
+    };
+    rt.shadow.pop_to(saved);
+    if !rt.is_callable(keys) {
+        rt.throw_type_error("Set-like object keys is not callable");
+        return Err(JsThrow);
+    }
+    Ok(SetRecord {
+        set_obj: obj,
+        size: int_size,
+        has,
+        keys,
+    })
+}
+
+fn get_keys_iterator(rt: &mut Runtime, rec: &SetRecord) -> JsResult<(JsValue, JsValue)> {
+    let iter = rt.call_value(rec.keys, rec.set_obj, &[])?;
+    if !iter.is_object() {
+        rt.throw_type_error("Set-like keys() did not return an object");
+        return Err(JsThrow);
+    }
+    let saved = rt.shadow.sp();
+    rt.root_push(iter)?;
+    let next_fn = rt.get_property_sym(iter, SYM_NEXT);
+    rt.shadow.pop_to(saved);
+    Ok((iter, next_fn?))
+}
+
+fn alloc_empty_set(rt: &mut Runtime) -> GcRef {
+    let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
+    obj.kind = ObjectKind::Set(Box::default());
+    rt.heap.alloc_object(obj)
+}
+
+fn clone_set(rt: &mut Runtime, src: GcRef) -> GcRef {
+    let items: Vec<JsValue> = match &rt.heap.get_object(src).kind {
+        ObjectKind::Set(s) => s.entries.iter().filter_map(|e| *e).collect(),
+        _ => Vec::new(),
+    };
+    let dst = alloc_empty_set(rt);
+    for v in items {
+        set_add(rt, dst, v);
+    }
+    dst
+}
+
+fn set_live_len(rt: &Runtime, r: GcRef) -> usize {
+    match &rt.heap.get_object(r).kind {
+        ObjectKind::Set(s) => s.live_len,
+        _ => 0,
+    }
+}
+
+fn set_next_entry(rt: &Runtime, r: GcRef, mut idx: usize) -> Option<(usize, JsValue)> {
+    if let ObjectKind::Set(s) = &rt.heap.get_object(r).kind {
+        while idx < s.entries.len() {
+            if let Some(v) = s.entries[idx] {
+                return Some((idx + 1, v));
+            }
+            idx += 1;
+        }
+    }
+    None
+}
+
+struct SetIterGuard {
+    set_ref: GcRef,
+}
+
+impl SetIterGuard {
+    fn enter(rt: &mut Runtime, set_ref: GcRef) -> Self {
+        if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(set_ref).kind {
+            s.iter_depth = s.iter_depth.saturating_add(1);
+        }
+        Self { set_ref }
+    }
+
+    fn leave(self, rt: &mut Runtime) {
+        if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(self.set_ref).kind {
+            s.iter_depth = s.iter_depth.saturating_sub(1);
+        }
+    }
+}
+
+fn set_proto_union(rt: &mut Runtime, this_arg: JsValue, other: JsValue) -> JsResult<JsValue> {
+    let this_ref = require_set_receiver(rt, this_arg, "union")?;
+    let rec = get_set_record(rt, other)?;
+    rt.root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])?;
+    let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
+    rt.root_push_all(&[iter, next_fn])?;
+    let result_ref = clone_set(rt, this_ref);
+    let result_val = JsValue::from_object(result_ref);
+    rt.root_push(result_val)?;
+    let mut count = 0usize;
+    while let Some(v) = rt.iterator_step(iter, next_fn)? {
+        if count >= MAX_ITER_ELEMS {
+            let _ = rt.iterator_close(iter, true);
+            rt.throw_range_error("Set.prototype.union iterable limit exceeded");
+            return Err(JsThrow);
+        }
+        set_add(rt, result_ref, v);
+        count += 1;
+    }
+    Ok(result_val)
+}
+
+fn set_proto_intersection(
+    rt: &mut Runtime,
+    this_arg: JsValue,
+    other: JsValue,
+) -> JsResult<JsValue> {
+    let this_ref = require_set_receiver(rt, this_arg, "intersection")?;
+    let rec = get_set_record(rt, other)?;
+    rt.root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])?;
+    let result_ref = alloc_empty_set(rt);
+    let result_val = JsValue::from_object(result_ref);
+    rt.root_push(result_val)?;
+    if (set_live_len(rt, this_ref) as f64) <= rec.size {
+        let guard = SetIterGuard::enter(rt, this_ref);
+        let mut idx = 0usize;
+        let mut loop_res = Ok(());
+        while let Some((next_idx, e)) = set_next_entry(rt, this_ref, idx) {
+            idx = next_idx;
+            let step_sp = rt.shadow.sp();
+            if rt.root_push(e).is_err() {
+                loop_res = Err(JsThrow);
+                break;
+            }
+            match rt.call_value(rec.has, rec.set_obj, &[e]) {
+                Ok(in_other) => {
+                    if rt.to_boolean(in_other) && set_has(rt, this_ref, e) {
+                        set_add(rt, result_ref, e);
+                    }
+                }
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(step_sp);
+                    loop_res = Err(JsThrow);
+                    break;
+                }
+            }
+            rt.shadow.pop_to(step_sp);
+        }
+        guard.leave(rt);
+        loop_res?;
+    } else {
+        let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
+        rt.root_push_all(&[iter, next_fn])?;
+        let mut count = 0usize;
+        while let Some(e) = rt.iterator_step(iter, next_fn)? {
+            if count >= MAX_ITER_ELEMS {
+                let _ = rt.iterator_close(iter, true);
+                rt.throw_range_error("Set.prototype.intersection iterable limit exceeded");
+                return Err(JsThrow);
+            }
+            if set_has(rt, this_ref, e) {
+                set_add(rt, result_ref, e);
+            }
+            count += 1;
+        }
+    }
+    Ok(result_val)
+}
+
+fn set_proto_difference(rt: &mut Runtime, this_arg: JsValue, other: JsValue) -> JsResult<JsValue> {
+    let this_ref = require_set_receiver(rt, this_arg, "difference")?;
+    let rec = get_set_record(rt, other)?;
+    rt.root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])?;
+    let result_ref = clone_set(rt, this_ref);
+    let result_val = JsValue::from_object(result_ref);
+    rt.root_push(result_val)?;
+    if (set_live_len(rt, this_ref) as f64) <= rec.size {
+        let guard = SetIterGuard::enter(rt, result_ref);
+        let mut idx = 0usize;
+        let mut loop_res = Ok(());
+        while let Some((next_idx, e)) = set_next_entry(rt, result_ref, idx) {
+            idx = next_idx;
+            let step_sp = rt.shadow.sp();
+            if rt.root_push(e).is_err() {
+                loop_res = Err(JsThrow);
+                break;
+            }
+            match rt.call_value(rec.has, rec.set_obj, &[e]) {
+                Ok(in_other) => {
+                    if rt.to_boolean(in_other) {
+                        set_delete(rt, result_ref, e);
+                    }
+                }
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(step_sp);
+                    loop_res = Err(JsThrow);
+                    break;
+                }
+            }
+            rt.shadow.pop_to(step_sp);
+        }
+        guard.leave(rt);
+        loop_res?;
+    } else {
+        let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
+        rt.root_push_all(&[iter, next_fn])?;
+        let mut count = 0usize;
+        while let Some(e) = rt.iterator_step(iter, next_fn)? {
+            if count >= MAX_ITER_ELEMS {
+                let _ = rt.iterator_close(iter, true);
+                rt.throw_range_error("Set.prototype.difference iterable limit exceeded");
+                return Err(JsThrow);
+            }
+            set_delete(rt, result_ref, e);
+            count += 1;
+        }
+    }
+    Ok(result_val)
+}
+
+fn set_proto_symmetric_difference(
+    rt: &mut Runtime,
+    this_arg: JsValue,
+    other: JsValue,
+) -> JsResult<JsValue> {
+    let this_ref = require_set_receiver(rt, this_arg, "symmetricDifference")?;
+    let rec = get_set_record(rt, other)?;
+    rt.root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])?;
+    let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
+    rt.root_push_all(&[iter, next_fn])?;
+    let result_ref = clone_set(rt, this_ref);
+    let result_val = JsValue::from_object(result_ref);
+    rt.root_push(result_val)?;
+    let mut count = 0usize;
+    while let Some(e) = rt.iterator_step(iter, next_fn)? {
+        if count >= MAX_ITER_ELEMS {
+            let _ = rt.iterator_close(iter, true);
+            rt.throw_range_error("Set.prototype.symmetricDifference iterable limit exceeded");
+            return Err(JsThrow);
+        }
+        let in_result = set_has(rt, result_ref, e);
+        if set_has(rt, this_ref, e) {
+            if in_result {
+                set_delete(rt, result_ref, e);
+            }
+        } else if !in_result {
+            set_add(rt, result_ref, e);
+        }
+        count += 1;
+    }
+    Ok(result_val)
+}
+
+fn set_proto_is_subset_of(
+    rt: &mut Runtime,
+    this_arg: JsValue,
+    other: JsValue,
+) -> JsResult<JsValue> {
+    let this_ref = require_set_receiver(rt, this_arg, "isSubsetOf")?;
+    let rec = get_set_record(rt, other)?;
+    if (set_live_len(rt, this_ref) as f64) > rec.size {
+        return Ok(JsValue::FALSE);
+    }
+    rt.root_push_all(&[this_arg, rec.set_obj, rec.has])?;
+    let guard = SetIterGuard::enter(rt, this_ref);
+    let mut idx = 0usize;
+    let mut res = Ok(JsValue::TRUE);
+    while let Some((next_idx, e)) = set_next_entry(rt, this_ref, idx) {
+        idx = next_idx;
+        let step_sp = rt.shadow.sp();
+        if rt.root_push(e).is_err() {
+            res = Err(JsThrow);
+            break;
+        }
+        match rt.call_value(rec.has, rec.set_obj, &[e]) {
+            Ok(in_other) => {
+                rt.shadow.pop_to(step_sp);
+                if !rt.to_boolean(in_other) {
+                    res = Ok(JsValue::FALSE);
+                    break;
+                }
+            }
+            Err(JsThrow) => {
+                rt.shadow.pop_to(step_sp);
+                res = Err(JsThrow);
+                break;
+            }
+        }
+    }
+    guard.leave(rt);
+    res
+}
+
+fn set_proto_is_superset_of(
+    rt: &mut Runtime,
+    this_arg: JsValue,
+    other: JsValue,
+) -> JsResult<JsValue> {
+    let this_ref = require_set_receiver(rt, this_arg, "isSupersetOf")?;
+    let rec = get_set_record(rt, other)?;
+    if (set_live_len(rt, this_ref) as f64) < rec.size {
+        return Ok(JsValue::FALSE);
+    }
+    rt.root_push_all(&[this_arg, rec.set_obj, rec.keys])?;
+    let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
+    rt.root_push_all(&[iter, next_fn])?;
+    let mut count = 0usize;
+    while let Some(e) = rt.iterator_step(iter, next_fn)? {
+        if count >= MAX_ITER_ELEMS {
+            let _ = rt.iterator_close(iter, true);
+            rt.throw_range_error("Set.prototype.isSupersetOf iterable limit exceeded");
+            return Err(JsThrow);
+        }
+        if !set_has(rt, this_ref, e) {
+            rt.iterator_close(iter, false)?;
+            return Ok(JsValue::FALSE);
+        }
+        count += 1;
+    }
+    Ok(JsValue::TRUE)
+}
+
+fn set_proto_is_disjoint_from(
+    rt: &mut Runtime,
+    this_arg: JsValue,
+    other: JsValue,
+) -> JsResult<JsValue> {
+    let this_ref = require_set_receiver(rt, this_arg, "isDisjointFrom")?;
+    let rec = get_set_record(rt, other)?;
+    rt.root_push_all(&[this_arg, rec.set_obj, rec.has, rec.keys])?;
+    if (set_live_len(rt, this_ref) as f64) <= rec.size {
+        let guard = SetIterGuard::enter(rt, this_ref);
+        let mut idx = 0usize;
+        let mut out = Ok(JsValue::TRUE);
+        while let Some((next_idx, e)) = set_next_entry(rt, this_ref, idx) {
+            idx = next_idx;
+            let step_sp = rt.shadow.sp();
+            if rt.root_push(e).is_err() {
+                out = Err(JsThrow);
+                break;
+            }
+            match rt.call_value(rec.has, rec.set_obj, &[e]) {
+                Ok(in_other) => {
+                    rt.shadow.pop_to(step_sp);
+                    if rt.to_boolean(in_other) {
+                        out = Ok(JsValue::FALSE);
+                        break;
+                    }
+                }
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(step_sp);
+                    out = Err(JsThrow);
+                    break;
+                }
+            }
+        }
+        guard.leave(rt);
+        out
+    } else {
+        let (iter, next_fn) = get_keys_iterator(rt, &rec)?;
+        rt.root_push_all(&[iter, next_fn])?;
+        let mut count = 0usize;
+        while let Some(e) = rt.iterator_step(iter, next_fn)? {
+            if count >= MAX_ITER_ELEMS {
+                let _ = rt.iterator_close(iter, true);
+                rt.throw_range_error("Set.prototype.isDisjointFrom iterable limit exceeded");
+                return Err(JsThrow);
+            }
+            if set_has(rt, this_ref, e) {
+                rt.iterator_close(iter, false)?;
+                return Ok(JsValue::FALSE);
+            }
+            count += 1;
+        }
+        Ok(JsValue::TRUE)
     }
 }

@@ -1,6 +1,6 @@
 //! `Promise` constructor, prototype, and combinator built-in dispatch.
 
-use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind};
+use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PromiseCombinatorMode, PropertyAttrs};
 use crate::intern::SYM_THEN;
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{JsResult, JsThrow, JsValue};
@@ -51,21 +51,13 @@ pub(super) fn call_promise_native(
         }
         NativeFn::PromiseSpecies => Ok(this_arg),
         NativeFn::PromiseAll => promise_all(rt, this_arg, arg(0)),
-        NativeFn::PromiseAllSettled => crate::es_modern::promise_combinator(
-            rt,
-            this_arg,
-            arg(0),
-            crate::es_modern::CombinatorKind::AllSettled,
-        ),
-        NativeFn::PromiseAny => crate::es_modern::promise_combinator(
-            rt,
-            this_arg,
-            arg(0),
-            crate::es_modern::CombinatorKind::Any,
-        ),
+        NativeFn::PromiseAllSettled => {
+            promise_combinator(rt, this_arg, arg(0), CombinatorKind::AllSettled)
+        }
+        NativeFn::PromiseAny => promise_combinator(rt, this_arg, arg(0), CombinatorKind::Any),
         NativeFn::PromiseRace => promise_race(rt, this_arg, arg(0)),
-        NativeFn::PromiseWithResolvers => crate::es_modern::promise_with_resolvers(rt, this_arg),
-        NativeFn::PromiseTry => crate::es_modern::promise_try(rt, this_arg, args),
+        NativeFn::PromiseWithResolvers => promise_with_resolvers(rt, this_arg),
+        NativeFn::PromiseTry => promise_try(rt, this_arg, args),
         NativeFn::PromiseProtoThen => {
             let Some(p_ref) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Promise.prototype.then requires a Promise");
@@ -356,6 +348,220 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
             return reject_promise_cap(rt, promise, reject, err);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CombinatorKind {
+    AllSettled,
+    Any,
+}
+
+fn promise_combinator(
+    rt: &mut Runtime,
+    ctor: JsValue,
+    iterable: JsValue,
+    kind: CombinatorKind,
+) -> JsResult<JsValue> {
+    let label = match kind {
+        CombinatorKind::AllSettled => "Promise.allSettled",
+        CombinatorKind::Any => "Promise.any",
+    };
+    if !ctor.is_object() {
+        rt.throw_type_error(&format!("{label} called on non-object"));
+        return Err(JsThrow);
+    }
+    let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
+    rt.root_push_all(&[promise, resolve, reject])?;
+
+    let resolve_sym = rt.interner.intern("resolve");
+    let promise_resolve = match rt.get_property_sym(ctor, resolve_sym) {
+        Ok(f) if rt.is_callable(f) => f,
+        Ok(_) => {
+            let err = rt.alloc_error(
+                rt.intrinsics.type_error_proto,
+                "TypeError",
+                "Promise.resolve is not callable",
+            );
+            return reject_promise_cap(rt, promise, reject, err);
+        }
+        Err(JsThrow) => {
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            return reject_promise_cap(rt, promise, reject, err);
+        }
+    };
+    rt.root_push(promise_resolve)?;
+
+    let (iter, next_fn) = match rt.get_iterator(iterable) {
+        Ok(pair) => pair,
+        Err(JsThrow) => {
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            return reject_promise_cap(rt, promise, reject, err);
+        }
+    };
+    rt.root_push_all(&[iter, next_fn])?;
+
+    let values_val = rt.alloc_array(Vec::new());
+    let values_ref = values_val.as_object_ref().unwrap();
+    let remaining_cell = rt.alloc_promise_all_counter(1);
+    rt.root_push_all(&[values_val, JsValue::from_object(remaining_cell)])?;
+
+    let mut index = 0usize;
+    loop {
+        let step = match rt.iterator_step(iter, next_fn) {
+            Ok(s) => s,
+            Err(JsThrow) => {
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                return reject_promise_cap(rt, promise, reject, err);
+            }
+        };
+        let Some(next_val) = step else {
+            let rem = match &mut rt.heap.get_object_mut(remaining_cell).kind {
+                ObjectKind::PromiseAllCounter(c) => {
+                    *c = c.saturating_sub(1);
+                    *c
+                }
+                _ => 1,
+            };
+            if rem == 0 {
+                match kind {
+                    CombinatorKind::AllSettled => {
+                        rt.call_value(resolve, JsValue::UNDEFINED, &[values_val])?;
+                    }
+                    CombinatorKind::Any => {
+                        let agg =
+                            rt.alloc_aggregate_error(values_val, "All promises were rejected");
+                        rt.call_value(reject, JsValue::UNDEFINED, &[agg])?;
+                    }
+                }
+            }
+            return Ok(promise);
+        };
+        if index >= MAX_ITER_ELEMS {
+            let err = rt.alloc_error(
+                rt.intrinsics.range_error_proto,
+                "RangeError",
+                &format!("{label} iterable limit exceeded"),
+            );
+            rt.pending_exception = err;
+            let _ = rt.iterator_close(iter, true);
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            return reject_promise_cap(rt, promise, reject, err);
+        }
+
+        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(values_ref).kind {
+            elems.push(JsValue::UNDEFINED);
+        }
+        let next_promise = match rt.call_value(promise_resolve, ctor, &[next_val]) {
+            Ok(p) => p,
+            Err(JsThrow) => {
+                let _ = rt.iterator_close(iter, true);
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                return reject_promise_cap(rt, promise, reject, err);
+            }
+        };
+        let iter_sp = rt.shadow.sp();
+        rt.root_push(next_promise)?;
+        let already_called = rt.alloc_bool_cell(false);
+        if let ObjectKind::PromiseAllCounter(c) = &mut rt.heap.get_object_mut(remaining_cell).kind {
+            *c += 1;
+        }
+        let (on_ful_val, on_rej_val) = match kind {
+            CombinatorKind::AllSettled => {
+                let on_ful = rt.heap.alloc_object(JsObject::new_function(
+                    Some(rt.intrinsics.function_proto),
+                    JsFunction::PromiseAllElement(Box::new(crate::gc::PromiseAllElementData {
+                        values: values_ref,
+                        remaining_cell,
+                        index,
+                        resolve,
+                        already_called,
+                        mode: PromiseCombinatorMode::AllSettledFulfill,
+                    })),
+                ));
+                let on_rej = rt.heap.alloc_object(JsObject::new_function(
+                    Some(rt.intrinsics.function_proto),
+                    JsFunction::PromiseAllElement(Box::new(crate::gc::PromiseAllElementData {
+                        values: values_ref,
+                        remaining_cell,
+                        index,
+                        resolve,
+                        already_called,
+                        mode: PromiseCombinatorMode::AllSettledReject,
+                    })),
+                ));
+                (JsValue::from_object(on_ful), JsValue::from_object(on_rej))
+            }
+            CombinatorKind::Any => {
+                let on_rej = rt.heap.alloc_object(JsObject::new_function(
+                    Some(rt.intrinsics.function_proto),
+                    JsFunction::PromiseAllElement(Box::new(crate::gc::PromiseAllElementData {
+                        values: values_ref,
+                        remaining_cell,
+                        index,
+                        resolve: reject,
+                        already_called,
+                        mode: PromiseCombinatorMode::AnyReject,
+                    })),
+                ));
+                (resolve, JsValue::from_object(on_rej))
+            }
+        };
+        rt.root_push_all(&[on_ful_val, on_rej_val])?;
+        let then_res = rt
+            .get_property_sym(next_promise, SYM_THEN)
+            .and_then(|then_fn| rt.call_value(then_fn, next_promise, &[on_ful_val, on_rej_val]));
+        rt.shadow.pop_to(iter_sp);
+        if then_res.is_err() {
+            let _ = rt.iterator_close(iter, true);
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            return reject_promise_cap(rt, promise, reject, err);
+        }
+        index += 1;
+    }
+}
+
+/// ES2024 `Promise.withResolvers()`.
+fn promise_with_resolvers(rt: &mut Runtime, ctor: JsValue) -> JsResult<JsValue> {
+    let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
+    rt.root_push_all(&[promise, resolve, reject])?;
+    let obj = rt.alloc_ordinary_object();
+    let obj_ref = obj.as_object_ref().unwrap();
+    let sym_promise = rt.interner.intern("promise");
+    let sym_resolve = rt.interner.intern("resolve");
+    let sym_reject = rt.interner.intern("reject");
+    rt.define_own_data_property(obj_ref, sym_promise, promise, PropertyAttrs::DATA_DEFAULT);
+    rt.define_own_data_property(obj_ref, sym_resolve, resolve, PropertyAttrs::DATA_DEFAULT);
+    rt.define_own_data_property(obj_ref, sym_reject, reject, PropertyAttrs::DATA_DEFAULT);
+    Ok(obj)
+}
+
+/// ES2025 `Promise.try(callbackfn, ...args)`.
+fn promise_try(rt: &mut Runtime, ctor: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    if !ctor.is_object() {
+        rt.throw_type_error("Promise.try called on non-object");
+        return Err(JsThrow);
+    }
+    let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
+    rt.root_push_all(&[promise, resolve, reject])?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb_args = if args.len() > 1 { &args[1..] } else { &[] };
+    match rt.call_value(cb, JsValue::UNDEFINED, cb_args) {
+        Ok(val) => {
+            rt.call_value(resolve, JsValue::UNDEFINED, &[val])?;
+            Ok(promise)
+        }
+        Err(JsThrow) => {
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            reject_promise_cap(rt, promise, reject, err)
         }
     }
 }

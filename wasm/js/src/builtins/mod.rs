@@ -3,13 +3,16 @@
 pub(crate) mod array;
 mod collections;
 mod function_symbol;
+mod iterators;
 mod number_math;
 mod object;
 mod promise;
 mod string;
+mod weak_refs;
 
 pub(crate) use array::{alloc_rooted_empty_array, push_array_elem};
 pub(crate) use collections::{map_delete, map_get, map_has, map_set, set_add, set_delete, set_has};
+pub(crate) use object::make_error_instance;
 
 pub(super) const MAX_SAFE_ARRAY_LENGTH: u64 = (1u64 << 53) - 1;
 pub(super) const MAX_ARRAY_ALLOC_LEN: usize = 2_097_152;
@@ -1492,7 +1495,8 @@ fn call_native_inner(
         | NativeFn::ObjectProtoDefineGetter
         | NativeFn::ObjectProtoDefineSetter
         | NativeFn::ObjectProtoLookupGetter
-        | NativeFn::ObjectProtoLookupSetter => {
+        | NativeFn::ObjectProtoLookupSetter
+        | NativeFn::UriErrorCtor => {
             object::call_object_native(rt, func, this_arg, args, is_construct)
         }
         NativeFn::ArrayCtor
@@ -1671,7 +1675,11 @@ fn call_native_inner(
         | NativeFn::SetProtoIsDisjointFrom
         | NativeFn::MapIterProtoNext
         | NativeFn::SetIterProtoNext
-        | NativeFn::WeakMapCtor
+        | NativeFn::MapProtoGetSize
+        | NativeFn::SetProtoGetSize => {
+            collections::call_collections_native(rt, func, this_arg, args, is_construct)
+        }
+        NativeFn::WeakMapCtor
         | NativeFn::WeakMapProtoGet
         | NativeFn::WeakMapProtoSet
         | NativeFn::WeakMapProtoHas
@@ -1684,10 +1692,8 @@ fn call_native_inner(
         | NativeFn::WeakRefProtoDeref
         | NativeFn::FinalizationRegistryCtor
         | NativeFn::FinalizationRegistryProtoRegister
-        | NativeFn::FinalizationRegistryProtoUnregister
-        | NativeFn::MapProtoGetSize
-        | NativeFn::SetProtoGetSize => {
-            collections::call_collections_native(rt, func, this_arg, args, is_construct)
+        | NativeFn::FinalizationRegistryProtoUnregister => {
+            weak_refs::call_weak_refs_native(rt, func, this_arg, args, is_construct)
         }
         NativeFn::Eval
         | NativeFn::FunctionCtor
@@ -1806,73 +1812,31 @@ fn call_native_inner(
         NativeFn::WasmGlobalProtoSetValue => {
             crate::wasm_api::wasm_global_set_value(rt, this_arg, arg(0))
         }
-        NativeFn::UriErrorCtor => crate::es_modern::make_error_instance(
-            rt,
-            rt.intrinsics.uri_error_proto,
-            "URIError",
-            arg(0),
-            arg(1),
-        ),
-        NativeFn::IteratorCtor => crate::es_modern::iterator_ctor(rt, is_construct),
-        NativeFn::IteratorFrom => crate::es_modern::iterator_from(rt, arg(0)),
-        NativeFn::IteratorProtoConstructorGet => {
-            Ok(crate::es_modern::iterator_proto_constructor_get(rt))
+        NativeFn::IteratorCtor
+        | NativeFn::IteratorFrom
+        | NativeFn::IteratorProtoConstructorGet
+        | NativeFn::IteratorProtoConstructorSet
+        | NativeFn::IteratorProtoToStringTagGet
+        | NativeFn::IteratorProtoToStringTagSet
+        | NativeFn::IteratorProtoIterator
+        | NativeFn::IteratorProtoMap
+        | NativeFn::IteratorProtoFilter
+        | NativeFn::IteratorProtoTake
+        | NativeFn::IteratorProtoDrop
+        | NativeFn::IteratorProtoFlatMap
+        | NativeFn::IteratorProtoReduce
+        | NativeFn::IteratorProtoToArray
+        | NativeFn::IteratorProtoForEach
+        | NativeFn::IteratorProtoSome
+        | NativeFn::IteratorProtoEvery
+        | NativeFn::IteratorProtoFind
+        | NativeFn::IteratorHelperProtoNext
+        | NativeFn::IteratorHelperProtoReturn
+        | NativeFn::WrapForValidIterProtoNext
+        | NativeFn::WrapForValidIterProtoReturn
+        | NativeFn::AsyncIteratorProtoAsyncIterator => {
+            iterators::call_iterator_native(rt, func, this_arg, args, is_construct)
         }
-        NativeFn::IteratorProtoConstructorSet => {
-            crate::es_modern::iterator_proto_constructor_set(rt, this_arg, arg(0))
-        }
-        NativeFn::IteratorProtoToStringTagGet => {
-            Ok(crate::es_modern::iterator_proto_to_string_tag_get(rt))
-        }
-        NativeFn::IteratorProtoToStringTagSet => {
-            crate::es_modern::iterator_proto_to_string_tag_set(rt, this_arg, arg(0))
-        }
-        NativeFn::IteratorProtoIterator => Ok(this_arg),
-        NativeFn::IteratorProtoMap => crate::es_modern::iterator_proto_map(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoFilter => {
-            crate::es_modern::iterator_proto_filter(rt, this_arg, arg(0))
-        }
-        NativeFn::IteratorProtoTake => crate::es_modern::iterator_proto_take(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoDrop => crate::es_modern::iterator_proto_drop(rt, this_arg, arg(0)),
-        NativeFn::IteratorProtoFlatMap => {
-            crate::es_modern::iterator_proto_flat_map(rt, this_arg, arg(0))
-        }
-        NativeFn::IteratorProtoReduce => {
-            crate::es_modern::iterator_proto_reduce(rt, this_arg, args)
-        }
-        NativeFn::IteratorProtoToArray => crate::es_modern::iterator_proto_to_array(rt, this_arg),
-        NativeFn::IteratorProtoForEach => {
-            crate::es_modern::iterator_proto_for_each(rt, this_arg, arg(0))
-        }
-        NativeFn::IteratorProtoSome => crate::es_modern::iterator_proto_predicate(
-            rt,
-            this_arg,
-            arg(0),
-            crate::es_modern::IterPredMode::Some,
-        ),
-        NativeFn::IteratorProtoEvery => crate::es_modern::iterator_proto_predicate(
-            rt,
-            this_arg,
-            arg(0),
-            crate::es_modern::IterPredMode::Every,
-        ),
-        NativeFn::IteratorProtoFind => crate::es_modern::iterator_proto_predicate(
-            rt,
-            this_arg,
-            arg(0),
-            crate::es_modern::IterPredMode::Find,
-        ),
-        NativeFn::IteratorHelperProtoNext => crate::es_modern::iterator_helper_next(rt, this_arg),
-        NativeFn::IteratorHelperProtoReturn => {
-            crate::es_modern::iterator_helper_return(rt, this_arg)
-        }
-        NativeFn::WrapForValidIterProtoNext => {
-            crate::es_modern::wrap_for_valid_iter_next(rt, this_arg)
-        }
-        NativeFn::WrapForValidIterProtoReturn => {
-            crate::es_modern::wrap_for_valid_iter_return(rt, this_arg)
-        }
-        NativeFn::AsyncIteratorProtoAsyncIterator => Ok(this_arg),
         NativeFn::ArrayBufferCtor
         | NativeFn::ArrayBufferIsView
         | NativeFn::ArrayBufferSpecies

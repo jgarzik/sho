@@ -373,7 +373,7 @@ pub fn wasm_error_ctor(
     msg_arg: JsValue,
     options_arg: JsValue,
 ) -> JsResult<JsValue> {
-    crate::es_modern::make_error_instance(rt, proto, name, msg_arg, options_arg)
+    crate::builtins::make_error_instance(rt, proto, name, msg_arg, options_arg)
 }
 
 /// Extracts raw bytes from an `ArrayBuffer`, `TypedArray`, or `DataView` (`BufferSource`).

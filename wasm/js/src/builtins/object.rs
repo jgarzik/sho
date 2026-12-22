@@ -4,8 +4,8 @@ use crate::gc::{JsObject, NativeFn, ObjectKind, PropertyAttrs};
 use crate::intern::{SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_WK_TO_STRING_TAG};
 use crate::js_string::JsString;
 use crate::json;
-use crate::runtime::Runtime;
-use crate::value::{JsResult, JsThrow, JsValue};
+use crate::runtime::{MAX_ITER_ELEMS, Runtime};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue};
 
 use super::array::{alloc_rooted_empty_array, push_array_elem};
 use super::to_object_for_array_method;
@@ -389,7 +389,7 @@ pub(super) fn call_object_native(
             Ok(JsValue::from_bool(!desc.is_undefined()))
         }
         NativeFn::ObjectIs => Ok(JsValue::from_bool(rt.same_value(arg(0), arg(1)))),
-        NativeFn::ObjectGroupBy => crate::es_modern::object_group_by(rt, arg(0), arg(1)),
+        NativeFn::ObjectGroupBy => object_group_by(rt, arg(0), arg(1)),
         NativeFn::ObjectProtoHasOwnProperty => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("Cannot convert undefined or null to object");
@@ -534,50 +534,53 @@ pub(super) fn call_object_native(
             let s = rt.to_string_rust(arg(0))?;
             json::parse(rt, &s)
         }
-        NativeFn::ErrorCtor => crate::es_modern::make_error_instance(
-            rt,
-            rt.intrinsics.error_proto,
-            "Error",
-            arg(0),
-            arg(1),
-        ),
-        NativeFn::TypeErrorCtor => crate::es_modern::make_error_instance(
+        NativeFn::ErrorCtor => {
+            make_error_instance(rt, rt.intrinsics.error_proto, "Error", arg(0), arg(1))
+        }
+        NativeFn::TypeErrorCtor => make_error_instance(
             rt,
             rt.intrinsics.type_error_proto,
             "TypeError",
             arg(0),
             arg(1),
         ),
-        NativeFn::ReferenceErrorCtor => crate::es_modern::make_error_instance(
+        NativeFn::ReferenceErrorCtor => make_error_instance(
             rt,
             rt.intrinsics.reference_error_proto,
             "ReferenceError",
             arg(0),
             arg(1),
         ),
-        NativeFn::SyntaxErrorCtor => crate::es_modern::make_error_instance(
+        NativeFn::SyntaxErrorCtor => make_error_instance(
             rt,
             rt.intrinsics.syntax_error_proto,
             "SyntaxError",
             arg(0),
             arg(1),
         ),
-        NativeFn::RangeErrorCtor => crate::es_modern::make_error_instance(
+        NativeFn::RangeErrorCtor => make_error_instance(
             rt,
             rt.intrinsics.range_error_proto,
             "RangeError",
             arg(0),
             arg(1),
         ),
-        NativeFn::EvalErrorCtor => crate::es_modern::make_error_instance(
+        NativeFn::EvalErrorCtor => make_error_instance(
             rt,
             rt.intrinsics.eval_error_proto,
             "EvalError",
             arg(0),
             arg(1),
         ),
-        NativeFn::AggregateErrorCtor => crate::es_modern::aggregate_error_ctor(rt, args),
-        NativeFn::ErrorIsError => Ok(crate::es_modern::error_is_error(rt, arg(0))),
+        NativeFn::UriErrorCtor => make_error_instance(
+            rt,
+            rt.intrinsics.uri_error_proto,
+            "URIError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::AggregateErrorCtor => aggregate_error_ctor(rt, args),
+        NativeFn::ErrorIsError => Ok(error_is_error(rt, arg(0))),
         NativeFn::ErrorProtoToString => {
             if !this_arg.is_object() {
                 rt.throw_type_error("Error.prototype.toString requires an object");
@@ -675,4 +678,170 @@ pub(super) fn call_object_native(
 
         _ => unreachable!("unexpected NativeFn in object"),
     }
+}
+
+/// ECMA-262 20.5.8.1 `InstallErrorCause(O, options)`.
+fn install_error_cause(rt: &mut Runtime, err_ref: GcRef, options: JsValue) -> JsResult<()> {
+    if !options.is_object() {
+        return Ok(());
+    }
+    let sym_cause = rt.interner.intern("cause");
+    rt.with_shadow_scope(|rt| -> JsResult<()> {
+        rt.root_push_all(&[JsValue::from_object(err_ref), options])?;
+        let opt_ref = options.as_object_ref().unwrap();
+        if crate::proxy::mop_has_property(rt, opt_ref, sym_cause)? {
+            let cause = rt.get_property_sym(options, sym_cause)?;
+            rt.define_own_data_property(err_ref, sym_cause, cause, PropertyAttrs::METHOD_DEFAULT);
+        }
+        Ok(())
+    })
+}
+
+/// ECMA-262 `Error` / native error constructor with optional `options.cause`.
+pub(crate) fn make_error_instance(
+    rt: &mut Runtime,
+    proto: GcRef,
+    name: &str,
+    msg_arg: JsValue,
+    options_arg: JsValue,
+) -> JsResult<JsValue> {
+    rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+        rt.root_push_all(&[msg_arg, options_arg])?;
+
+        let name_sym = rt.interner.intern(name);
+        let mut obj = JsObject::new_ordinary(Some(proto));
+        obj.kind = ObjectKind::Error { name: name_sym };
+        let err_ref = rt.heap.alloc_object(obj);
+        let err_val = JsValue::from_object(err_ref);
+        rt.root_push(err_val)?;
+        if !msg_arg.is_undefined() {
+            let msg = rt.to_string_rust(msg_arg)?;
+            let msg_val = rt.alloc_string(msg);
+            rt.define_own_data_property(
+                err_ref,
+                SYM_MESSAGE,
+                msg_val,
+                PropertyAttrs::METHOD_DEFAULT,
+            );
+        }
+        install_error_cause(rt, err_ref, options_arg)?;
+        Ok(err_val)
+    })
+}
+
+/// ECMA-262 20.5.7.1.1 `AggregateError(errors, message [, options])`.
+fn aggregate_error_ctor(rt: &mut Runtime, args: &[JsValue]) -> JsResult<JsValue> {
+    let errors_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let msg_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let options_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+
+    rt.root_push_all(&[errors_arg, msg_arg, options_arg])?;
+    let name_sym = rt.interner.intern("AggregateError");
+    let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.aggregate_error_proto));
+    obj.kind = ObjectKind::Error { name: name_sym };
+    let err_ref = rt.heap.alloc_object(obj);
+    let err_val = JsValue::from_object(err_ref);
+    rt.root_push(err_val)?;
+    if !msg_arg.is_undefined() {
+        let msg = rt.to_string_rust(msg_arg)?;
+        let msg_val = rt.alloc_string(msg);
+        rt.define_own_data_property(err_ref, SYM_MESSAGE, msg_val, PropertyAttrs::METHOD_DEFAULT);
+    }
+    install_error_cause(rt, err_ref, options_arg)?;
+    let (iter, next_fn) = rt.get_iterator(errors_arg)?;
+    rt.root_push_all(&[iter, next_fn])?;
+    let errors_arr = rt.alloc_array(Vec::new());
+    let arr_ref = errors_arr.as_object_ref().unwrap();
+    rt.root_push(errors_arr)?;
+    let mut count = 0usize;
+    while let Some(item) = rt.iterator_step(iter, next_fn)? {
+        if count >= MAX_ITER_ELEMS {
+            let _ = rt.iterator_close(iter, true);
+            rt.throw_range_error("AggregateError errors iterable limit exceeded");
+            return Err(JsThrow);
+        }
+        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+            elems.push(item);
+        }
+        rt.heap.charge_bytes(8);
+        count += 1;
+    }
+    let sym_errors = rt.interner.intern("errors");
+    rt.define_own_data_property(
+        err_ref,
+        sym_errors,
+        errors_arr,
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    Ok(err_val)
+}
+
+/// ES2025 `Error.isError(arg)` — checks `[[ErrorData]]` internal slot (never unwraps Proxy).
+fn error_is_error(rt: &Runtime, val: JsValue) -> JsValue {
+    let is_err = val
+        .as_object_ref()
+        .is_some_and(|r| matches!(rt.heap.get_object(r).kind, ObjectKind::Error { .. }));
+    JsValue::from_bool(is_err)
+}
+
+/// ES2024 `Object.groupBy(items, callbackfn)`.
+fn object_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> JsResult<JsValue> {
+    if items.is_nullish() {
+        rt.throw_type_error("Object.groupBy called on null or undefined");
+        return Err(JsThrow);
+    }
+    if !rt.is_callable(callbackfn) {
+        rt.throw_type_error("Object.groupBy callback is not a function");
+        return Err(JsThrow);
+    }
+    rt.root_push_all(&[items, callbackfn])?;
+    let (iter, next_fn) = rt.get_iterator(items)?;
+    rt.root_push_all(&[iter, next_fn])?;
+    let out_ref = rt.alloc_object_with_proto(None);
+    let out_val = JsValue::from_object(out_ref);
+    rt.root_push(out_val)?;
+    let mut k = 0usize;
+    while let Some(val) = rt.iterator_step(iter, next_fn)? {
+        if k >= MAX_ITER_ELEMS {
+            let _ = rt.iterator_close(iter, true);
+            rt.throw_range_error("Object.groupBy iterable limit exceeded");
+            return Err(JsThrow);
+        }
+        let step_sp = rt.shadow.sp();
+        if rt.root_push(val).is_err() {
+            let _ = rt.iterator_close(iter, true);
+            return Err(JsThrow);
+        }
+        let key_res = rt
+            .call_value(
+                callbackfn,
+                JsValue::UNDEFINED,
+                &[val, JsValue::from_number(k as f64)],
+            )
+            .and_then(|raw_key| rt.to_property_key(raw_key));
+        let sym = match key_res {
+            Ok(s) => s,
+            Err(JsThrow) => {
+                rt.shadow.pop_to(step_sp);
+                let _ = rt.iterator_close(iter, true);
+                return Err(JsThrow);
+            }
+        };
+        let existing = rt.get_property_sym(out_val, sym)?;
+        let bucket_ref = if let Some(b) = existing.as_object_ref() {
+            b
+        } else {
+            let arr = rt.alloc_array(Vec::new());
+            let arr_ref = arr.as_object_ref().unwrap();
+            rt.define_own_data_property(out_ref, sym, arr, PropertyAttrs::DATA_DEFAULT);
+            arr_ref
+        };
+        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(bucket_ref).kind {
+            elems.push(val);
+        }
+        rt.heap.charge_bytes(8);
+        rt.shadow.pop_to(step_sp);
+        k += 1;
+    }
+    Ok(out_val)
 }
