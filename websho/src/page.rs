@@ -169,7 +169,12 @@ impl BrowserPage {
             body: None,
         })?;
         self.broker_state.set_active_url(resp.url.clone());
-        let mut res = self.load_html(&resp.body_text(), &resp.url)?;
+        let body_text = resp.body_text();
+        let html = match resp.media_type().as_deref() {
+            None | Some("text/html" | "application/xhtml+xml" | "image/svg+xml") => body_text,
+            Some(_) => wrap_plain_text_as_html(&body_text),
+        };
+        let mut res = self.load_html(&html, &resp.url)?;
         res.status = resp.status;
         Ok(res)
     }
@@ -321,6 +326,22 @@ impl Drop for BrowserPage {
     fn drop(&mut self) {
         self.shutdown_inner();
     }
+}
+
+fn wrap_plain_text_as_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 80);
+    out.push_str("<!doctype html><html><head></head><body><pre>");
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+    out.push_str("</pre></body></html>");
+    out
 }
 
 fn encode_browser_boot(pairs: &[(&str, &str)]) -> Vec<u8> {

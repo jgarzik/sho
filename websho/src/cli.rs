@@ -36,6 +36,14 @@ pub struct Cli {
     #[arg(long)]
     pub listen: Option<String>,
 
+    /// Allowlisted browser `Origin` header for `--listen` WebSocket connections (repeatable).
+    #[arg(long = "allow-origin")]
+    pub allow_origin: Vec<String>,
+
+    /// Optional shared bearer token required on `--listen` WebSocket upgrades.
+    #[arg(long)]
+    pub auth_token: Option<String>,
+
     /// Permit loading `file://` URLs (blocked by default-deny sandbox).
     #[arg(long)]
     pub allow_file: bool,
@@ -94,7 +102,11 @@ impl Cli {
 pub fn run_cli(cli: Cli) -> Result<u8, String> {
     if let Some(addr) = &cli.listen {
         let cfg = cli.to_browser_config("about:blank".to_owned())?;
-        let server = crate::ws_server::WsControlServer::bind(addr, cfg)?;
+        let auth = crate::ws_server::WsAuthConfig {
+            allowed_origins: cli.allow_origin.clone(),
+            auth_token: cli.auth_token.clone(),
+        };
+        let server = crate::ws_server::WsControlServer::bind_with_auth(addr, cfg, auth)?;
         let bound = server.local_addr()?;
         eprintln!("websho listening on ws://{bound} (protobuf websho.v1)");
         server.serve()?;

@@ -1,10 +1,15 @@
 //! Pure-Rust RFC 6455 WebSocket + Protobuf v1 remote control server for
 //! `websho --listen <addr>`.
 //!
-//! Each accepted WebSocket connection owns an isolated default-deny
-//! [`BrowserPage`] domain, dispatches binary [`BrowserRequest`] frames into
-//! [`BrowserEnvelope`] responses, and streams guest `console.*` output as
-//! [`ConsoleEvent`] frames.
+//! Security posture:
+//! - Rejects any browser-originated cross-site WebSocket upgrade carrying an
+//!   `Origin` header (`403 Forbidden`) unless explicitly allowlisted via
+//!   [`WsAuthConfig::allowed_origins`].
+//! - Supports optional shared-secret authentication (`--auth-token`) checked
+//!   via constant-time comparison against `Authorization: Bearer <token>` or
+//!   `?token=<token>` (`401 Unauthorized` on mismatch).
+//! - Handles RFC 6455 §5.4 interleaved control frames (`Ping`/`Pong`) inside
+//!   fragmented binary messages without losing accumulated payload fragments.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -38,18 +43,44 @@ pub const WS_OP_CLOSE: u8 = 0x8;
 pub const WS_OP_PING: u8 = 0x9;
 pub const WS_OP_PONG: u8 = 0xA;
 
+/// Access control policy for the WebSocket control server.
+#[derive(Clone, Debug, Default)]
+pub struct WsAuthConfig {
+    /// Browser `Origin` headers explicitly permitted to connect.
+    /// Empty by default: any request carrying an `Origin` header is rejected.
+    pub allowed_origins: Vec<String>,
+    /// Optional shared bearer token required on upgrade (`Authorization: Bearer`
+    /// header or `?token=` query parameter).
+    pub auth_token: Option<String>,
+}
+
 /// Bound WebSocket + Protobuf control server.
 pub struct WsControlServer {
     listener: TcpListener,
     config: BrowserConfig,
+    auth: WsAuthConfig,
 }
 
 impl WsControlServer {
-    /// Binds to `addr` (e.g. `"127.0.0.1:9222"` or `"127.0.0.1:0"`).
+    /// Binds to `addr` (e.g. `"127.0.0.1:9222"` or `"127.0.0.1:0"`) with default
+    /// strict `Origin` rejection.
     pub fn bind(addr: &str, config: BrowserConfig) -> Result<Self, String> {
+        Self::bind_with_auth(addr, config, WsAuthConfig::default())
+    }
+
+    /// Binds to `addr` with explicit [`WsAuthConfig`].
+    pub fn bind_with_auth(
+        addr: &str,
+        config: BrowserConfig,
+        auth: WsAuthConfig,
+    ) -> Result<Self, String> {
         let listener =
             TcpListener::bind(addr).map_err(|e| format!("bind WebSocket server on {addr}: {e}"))?;
-        Ok(Self { listener, config })
+        Ok(Self {
+            listener,
+            config,
+            auth,
+        })
     }
 
     /// Returns the actual bound local socket address.
@@ -65,17 +96,19 @@ impl WsControlServer {
             .listener
             .accept()
             .map_err(|e| format!("accept failed: {e}"))?;
-        handle_client(stream, self.config.clone())
+        handle_client(stream, self.config.clone(), &self.auth)
     }
 
     /// Runs the accept loop forever, spawning one thread per WebSocket session.
     pub fn serve(self) -> Result<(), String> {
+        let auth = Arc::new(self.auth);
         for conn in self.listener.incoming() {
             match conn {
                 Ok(stream) => {
                     let cfg = self.config.clone();
+                    let auth = Arc::clone(&auth);
                     let _ = thread::spawn(move || {
-                        if let Err(err) = handle_client(stream, cfg) {
+                        if let Err(err) = handle_client(stream, cfg, &auth) {
                             eprintln!("websho ws session error: {err}");
                         }
                     });
@@ -98,15 +131,28 @@ pub fn compute_ws_accept(key: &str) -> String {
     Base64::encode_string(&digest)
 }
 
-/// Writes an RFC 6455 WebSocket frame (`masked == true` for client -> server).
+/// Writes an RFC 6455 WebSocket frame with `fin = true`.
 pub fn write_ws_frame(
     stream: &mut impl Write,
     opcode: u8,
     payload: &[u8],
     masked: bool,
 ) -> Result<(), String> {
+    write_ws_frame_ex(stream, true, opcode, payload, masked)
+}
+
+/// Writes an RFC 6455 WebSocket frame with explicit `fin` bit (for testing
+/// fragmented messages).
+pub fn write_ws_frame_ex(
+    stream: &mut impl Write,
+    fin: bool,
+    opcode: u8,
+    payload: &[u8],
+    masked: bool,
+) -> Result<(), String> {
     let mut header = Vec::with_capacity(14);
-    header.push(0x80 | (opcode & 0x0F));
+    let fin_bit = if fin { 0x80u8 } else { 0x00u8 };
+    header.push(fin_bit | (opcode & 0x0F));
     let mask_bit = if masked { 0x80u8 } else { 0x00u8 };
     let len = payload.len();
     if len <= 125 {
@@ -143,12 +189,12 @@ pub fn write_ws_frame(
 }
 
 /// Reads one complete RFC 6455 WebSocket message (reassembling fragments),
-/// returning `(opcode, payload)`. When `require_masked` is `true` (server
-/// reading client frames per RFC 6455 §5.1), unmasked frames are rejected.
-/// Returns `Ok(None)` on clean EOF.
-pub fn read_ws_message(
+/// invoking `on_control` immediately for any interleaved `Ping`/`Pong` frames
+/// (RFC 6455 §5.4) without losing in-progress message fragments.
+pub fn read_ws_message_with_control(
     stream: &mut impl Read,
     require_masked: bool,
+    mut on_control: impl FnMut(u8, &[u8]) -> Result<(), String>,
 ) -> Result<Option<(u8, Vec<u8>)>, String> {
     let mut message_op: Option<u8> = None;
     let mut message_buf = Vec::new();
@@ -183,7 +229,11 @@ pub fn read_ws_message(
             }
             _ => unreachable!(),
         };
-        if message_buf.len().saturating_add(payload_len) > MAX_WS_FRAME_BYTES {
+        if opcode >= 0x8 {
+            if !fin || payload_len > 125 {
+                return Err("RFC 6455 violation: invalid control frame".to_owned());
+            }
+        } else if message_buf.len().saturating_add(payload_len) > MAX_WS_FRAME_BYTES {
             return Err("WebSocket frame exceeds 16 MiB limit".to_owned());
         }
         let mut mask_key = [0u8; 4];
@@ -204,18 +254,35 @@ pub fn read_ws_message(
             }
         }
 
-        // Control frames (Ping, Pong, Close) are never fragmented.
+        // Control frames (Ping, Pong, Close) may be interleaved between data fragments.
         if opcode >= 0x8 {
-            return Ok(Some((opcode, payload)));
+            if opcode == WS_OP_CLOSE {
+                return Ok(Some((WS_OP_CLOSE, payload)));
+            }
+            on_control(opcode, &payload)?;
+            continue;
         }
         if opcode != WS_OP_CONT {
+            if message_op.is_some() {
+                return Err("RFC 6455 violation: interleaved data frame".to_owned());
+            }
             message_op = Some(opcode);
+        } else if message_op.is_none() {
+            return Err("RFC 6455 violation: unexpected continuation frame".to_owned());
         }
         message_buf.extend_from_slice(&payload);
         if fin {
             return Ok(Some((message_op.unwrap_or(WS_OP_BINARY), message_buf)));
         }
     }
+}
+
+/// Reads one complete RFC 6455 WebSocket message (ignoring interleaved pings).
+pub fn read_ws_message(
+    stream: &mut impl Read,
+    require_masked: bool,
+) -> Result<Option<(u8, Vec<u8>)>, String> {
+    read_ws_message_with_control(stream, require_masked, |_, _| Ok(()))
 }
 
 fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool, String> {
@@ -232,7 +299,36 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool, Str
     Ok(true)
 }
 
-fn server_ws_handshake(stream: &mut TcpStream) -> Result<(), String> {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_query_token(target: &str) -> Option<&str> {
+    let (_, query) = target.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "token"
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn reject_http(stream: &mut TcpStream, status: &str) {
+    let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn server_ws_handshake(stream: &mut TcpStream, auth: &WsAuthConfig) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -265,16 +361,33 @@ fn server_ws_handshake(stream: &mut TcpStream) -> Result<(), String> {
         .method
         .and_then(|(s, e)| std::str::from_utf8(&buf[s as usize..e as usize]).ok())
         .unwrap_or("");
+    let target = head
+        .target
+        .and_then(|(s, e)| std::str::from_utf8(&buf[s as usize..e as usize]).ok())
+        .unwrap_or("/");
+
     let mut ws_key = None;
+    let mut origin = None;
+    let mut bearer_token = None;
     let mut has_upgrade = false;
     let mut has_connection = false;
     let mut version_ok = false;
+
     for &(ks, vs) in &head.headers {
         let k = std::str::from_utf8(&buf[ks.0 as usize..ks.1 as usize]).unwrap_or("");
         let v_bytes = &buf[vs.0 as usize..vs.1 as usize];
         let v = std::str::from_utf8(v_bytes).unwrap_or("").trim();
         if k.eq_ignore_ascii_case("sec-websocket-key") {
             ws_key = Some(v.to_owned());
+        } else if k.eq_ignore_ascii_case("origin") {
+            origin = Some(v.to_owned());
+        } else if k.eq_ignore_ascii_case("authorization") {
+            if let Some(tok) = v
+                .strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+            {
+                bearer_token = Some(tok.trim().to_owned());
+            }
         } else if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
             has_upgrade = true;
         } else if k.eq_ignore_ascii_case("connection") && has_conn_token(v_bytes, b"upgrade") {
@@ -283,13 +396,35 @@ fn server_ws_handshake(stream: &mut TcpStream) -> Result<(), String> {
             version_ok = true;
         }
     }
+
+    // Cross-Site WebSocket Hijacking (CSWSH) protection: reject any browser
+    // `Origin` header unless explicitly allowlisted.
+    if let Some(ref orig) = origin
+        && !auth
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(orig))
+    {
+        reject_http(stream, "403 Forbidden");
+        return Err(format!("rejected disallowed WebSocket Origin: {orig}"));
+    }
+
+    // Optional shared-secret bearer token authentication.
+    if let Some(ref expected) = auth.auth_token {
+        let supplied = bearer_token
+            .as_deref()
+            .or_else(|| extract_query_token(target));
+        let ok = supplied.is_some_and(|s| constant_time_eq(s.as_bytes(), expected.as_bytes()));
+        if !ok {
+            reject_http(stream, "401 Unauthorized");
+            return Err("missing or invalid WebSocket auth token".to_owned());
+        }
+    }
+
     let Some(key) = ws_key.filter(|k| {
         !k.is_empty() && method == "GET" && has_upgrade && has_connection && version_ok
     }) else {
-        let _ = stream.write_all(
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        let _ = stream.flush();
+        reject_http(stream, "400 Bad Request");
         return Err("invalid RFC 6455 WebSocket upgrade request".to_owned());
     };
     let accept = compute_ws_accept(&key);
@@ -309,9 +444,13 @@ fn server_ws_handshake(stream: &mut TcpStream) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_client(mut stream: TcpStream, config: BrowserConfig) -> Result<(), String> {
+fn handle_client(
+    mut stream: TcpStream,
+    config: BrowserConfig,
+    auth: &WsAuthConfig,
+) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
-    server_ws_handshake(&mut stream)?;
+    server_ws_handshake(&mut stream, auth)?;
 
     let writer = Arc::new(Mutex::new(
         stream
@@ -337,13 +476,17 @@ fn handle_client(mut stream: TcpStream, config: BrowserConfig) -> Result<(), Str
         }
     })));
 
-    while let Some((opcode, payload)) = read_ws_message(&mut stream, true)? {
-        match opcode {
-            WS_OP_PING => {
-                let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
-                write_ws_frame(&mut *guard, WS_OP_PONG, &payload, false)?;
+    let ctrl_writer = Arc::clone(&writer);
+    while let Some((opcode, payload)) =
+        read_ws_message_with_control(&mut stream, true, |ctrl_op, ctrl_payload| {
+            if ctrl_op == WS_OP_PING {
+                let mut guard = ctrl_writer.lock().unwrap_or_else(|p| p.into_inner());
+                write_ws_frame(&mut *guard, WS_OP_PONG, ctrl_payload, false)?;
             }
-            WS_OP_PONG => {}
+            Ok(())
+        })?
+    {
+        match opcode {
             WS_OP_CLOSE => {
                 let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = write_ws_frame(&mut *guard, WS_OP_CLOSE, &[], false);
