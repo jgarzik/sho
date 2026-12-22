@@ -21,6 +21,8 @@ pub struct NodeBootConfig {
     pub evt_rx: u32,
     pub parent_rx: u32,
     pub parent_tx: u32,
+    pub ipc_fd: u32,
+    pub ipc_serialization: String,
     pub worker_id: u32,
     pub worker_data_json: Option<String>,
     /// Preopened directory capabilities: `(cap_handle, canonical_mount_path)`.
@@ -53,6 +55,8 @@ impl NodeBootConfig {
                 "evt_rx" => cfg.evt_rx = v.parse().unwrap_or(0),
                 "parent_rx" => cfg.parent_rx = v.parse().unwrap_or(0),
                 "parent_tx" => cfg.parent_tx = v.parse().unwrap_or(0),
+                "ipc_fd" => cfg.ipc_fd = v.parse().unwrap_or(0),
+                "ipc_serialization" => cfg.ipc_serialization = v.to_owned(),
                 "worker_id" => cfg.worker_id = v.parse().unwrap_or(0),
                 "worker_data" => cfg.worker_data_json = Some(v.to_owned()),
                 "dir" => {

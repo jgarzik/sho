@@ -1008,6 +1008,249 @@
   proc.emitWarning = function emitWarning(warning) {
     proc.stderr.write(`Warning: ${warning instanceof Error ? warning.message : String(warning)}\n`);
   };
+
+  // Shared newline-delimited JSON / structured-clone IPC channel over an
+  // `AF_UNIX` `SOCK_STREAM` socketpair fd (used by `child_process.fork()` and
+  // forked child `process.{send,disconnect,connected,channel}`).
+  internal.attachIpcChannel = function attachIpcChannel(fd, emitter, serialization, initialRefed) {
+    const MAX_IPC_LINE_BYTES = 16 * 1024 * 1024;
+    const isAdv = serialization === 'advanced';
+    let connected = true;
+    let closing = false;
+    let fdClosed = false;
+    let refed = Boolean(initialRefed);
+    let readUd = 0;
+    let recvBuf = Buffer.alloc(0);
+    const writeQueue = [];
+    let writing = false;
+
+    const closeFdNow = () => {
+      if (fdClosed) return;
+      fdClosed = true;
+      if (readUd) {
+        const ud = readUd;
+        readUd = 0;
+        b.ioCancel(ud);
+      }
+      try { b.fsCloseSync(fd); } catch (_) {}
+    };
+
+    const finishDisconnect = () => {
+      if (!connected && fdClosed) return;
+      connected = false;
+      closing = true;
+      emitter.connected = false;
+      closeFdNow();
+      g.process.nextTick(() => emitter.emit('disconnect'));
+    };
+
+    const encodeMsg = (msg) => {
+      if (isAdv) {
+        if (!internal.serializeStructured) internal.loadBuiltin('worker_threads');
+        return internal.serializeStructured(msg) + '\n';
+      }
+      return JSON.stringify(msg) + '\n';
+    };
+
+    const decodeLine = (line) => {
+      if (isAdv) {
+        if (!internal.deserializeStructured) internal.loadBuiltin('worker_threads');
+        return internal.deserializeStructured(line);
+      }
+      return JSON.parse(line);
+    };
+
+    const pumpWrite = () => {
+      if (writing) return;
+      if (writeQueue.length === 0) {
+        if (closing && !fdClosed) {
+          closeFdNow();
+          g.process.nextTick(() => emitter.emit('disconnect'));
+        }
+        return;
+      }
+      writing = true;
+      const item = writeQueue.shift();
+      const buf = item.buf;
+      let off = 0;
+      const step = () => {
+        if (fdClosed) {
+          writing = false;
+          const err = new Error('Channel closed');
+          err.code = 'ERR_IPC_CHANNEL_CLOSED';
+          if (item.cb) item.cb(err);
+          pumpWrite();
+          return;
+        }
+        if (off >= buf.length) {
+          writing = false;
+          if (item.cb) item.cb(null);
+          pumpWrite();
+          return;
+        }
+        const slice = off === 0 ? buf : buf.subarray(off);
+        b.fsWriteAsync(fd, slice, null, (st, osErrno) => {
+          if (st <= 0) {
+            writing = false;
+            const err = st < 0 ? internal.makeRingError(st, 'write', osErrno) : new Error('Channel closed');
+            if (st === 0) err.code = 'ERR_IPC_CHANNEL_CLOSED';
+            if (item.cb) item.cb(err);
+            else emitter.emit('error', err);
+            finishDisconnect();
+            return;
+          }
+          off += st;
+          step();
+        });
+      };
+      step();
+    };
+
+    const pumpRead = () => {
+      if (!connected || closing || fdClosed || readUd) return;
+      readUd = b.fsReadAsync(fd, 65536, null, (status, data, osErrno) => {
+        readUd = 0;
+        if (!connected || closing || fdClosed) return;
+        if (status < 0) {
+          if (status === -7) return; // canceled
+          emitter.emit('error', internal.makeRingError(status, 'read', osErrno));
+          finishDisconnect();
+          return;
+        }
+        if (status === 0) {
+          finishDisconnect();
+          return;
+        }
+        const chunk = internal.wrapBuf(data);
+        recvBuf = recvBuf.length === 0 ? chunk : Buffer.concat([recvBuf, chunk]);
+        if (recvBuf.length > MAX_IPC_LINE_BYTES) {
+          const err = new Error('IPC message exceeds 16 MiB limit');
+          err.code = 'ERR_IPC_SYNC';
+          emitter.emit('error', err);
+          finishDisconnect();
+          return;
+        }
+        let nl;
+        let offset = 0;
+        while ((nl = recvBuf.indexOf(0x0a, offset)) !== -1) {
+          const line = recvBuf.subarray(offset, nl).toString('utf8');
+          offset = nl + 1;
+          if (!line) continue;
+          let msg;
+          try {
+            msg = decodeLine(line);
+          } catch (e) {
+            emitter.emit('error', e);
+            continue;
+          }
+          emitter.emit('message', msg, undefined);
+          if (!connected || closing || fdClosed) return;
+        }
+        if (offset > 0) {
+          recvBuf = offset >= recvBuf.length ? Buffer.alloc(0) : Buffer.from(recvBuf.subarray(offset));
+        }
+        pumpRead();
+      }, refed);
+    };
+
+    const channel = {
+      fd,
+      ref() {
+        refed = true;
+        if (readUd) b.ioSetRef(readUd, true);
+        return channel;
+      },
+      unref() {
+        refed = false;
+        if (readUd) b.ioSetRef(readUd, false);
+        return channel;
+      },
+      close() {
+        emitter.disconnect();
+      },
+    };
+
+    emitter.connected = true;
+    emitter.channel = channel;
+    emitter.send = function send(message, sendHandle, options, callback) {
+      if (typeof sendHandle === 'function') { callback = sendHandle; sendHandle = undefined; options = undefined; }
+      else if (typeof options === 'function') { callback = options; options = undefined; }
+      if (message === undefined) {
+        const err = new TypeError('The "message" argument must be specified');
+        err.code = 'ERR_MISSING_ARGS';
+        throw err;
+      }
+      if (!connected || closing || fdClosed) {
+        const err = new Error('Channel closed');
+        err.code = 'ERR_IPC_CHANNEL_CLOSED';
+        if (typeof callback === 'function') {
+          g.process.nextTick(() => callback(err));
+          return false;
+        }
+        g.process.nextTick(() => emitter.emit('error', err));
+        return false;
+      }
+      const line = encodeMsg(message);
+      const buf = Buffer.from(line, 'utf8');
+      writeQueue.push({ buf, cb: typeof callback === 'function' ? callback : null });
+      pumpWrite();
+      return true;
+    };
+    emitter.disconnect = function disconnect() {
+      if (!connected || closing) return;
+      connected = false;
+      closing = true;
+      emitter.connected = false;
+      if (readUd) {
+        const ud = readUd;
+        readUd = 0;
+        b.ioCancel(ud);
+      }
+      if (!writing && writeQueue.length === 0) {
+        closeFdNow();
+        g.process.nextTick(() => emitter.emit('disconnect'));
+      }
+    };
+
+    pumpRead();
+    return channel;
+  };
+
+  if (boot.ipcFd > 0) {
+    const ch = internal.attachIpcChannel(boot.ipcFd, proc, boot.ipcSerialization || 'json', false);
+    const syncRef = () => {
+      if (!proc.connected) return;
+      if (proc.listenerCount('message') > 0) ch.ref();
+      else ch.unref();
+    };
+    const origAdd = proc.addListener.bind(proc);
+    const origPrepend = proc.prependListener.bind(proc);
+    const origRemove = proc.removeListener.bind(proc);
+    const origRemoveAll = proc.removeAllListeners.bind(proc);
+    proc.addListener = function addListener(ev, fn) {
+      origAdd(ev, fn);
+      if (ev === 'message') syncRef();
+      return proc;
+    };
+    proc.on = proc.addListener;
+    proc.prependListener = function prependListener(ev, fn) {
+      origPrepend(ev, fn);
+      if (ev === 'message') syncRef();
+      return proc;
+    };
+    proc.removeListener = function removeListener(ev, fn) {
+      origRemove(ev, fn);
+      if (ev === 'message') syncRef();
+      return proc;
+    };
+    proc.off = proc.removeListener;
+    proc.removeAllListeners = function removeAllListeners(ev) {
+      origRemoveAll(ev);
+      if (ev === undefined || ev === 'message') syncRef();
+      return proc;
+    };
+  }
+
   g.process = proc;
   g.global = g;
 

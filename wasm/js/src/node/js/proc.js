@@ -277,7 +277,137 @@
     return execFileSync('/bin/sh', ['-c', String(cmd)], opts || {});
   }
 
+  function fork(modulePath, args, opts) {
+    if (modulePath instanceof g.URL) {
+      modulePath = internal.loadBuiltin('url').fileURLToPath(modulePath);
+    } else if (typeof modulePath !== 'string' || modulePath.length === 0) {
+      const err = new TypeError('The "modulePath" argument must be of type string');
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    if (!Array.isArray(args)) {
+      opts = args || {};
+      args = [];
+    } else {
+      opts = opts || {};
+    }
+    const serialization = opts.serialization || 'json';
+    if (serialization !== 'json' && serialization !== 'advanced') {
+      const err = new TypeError(`The property 'options.serialization' is invalid. Received '${serialization}'`);
+      err.code = 'ERR_INVALID_ARG_VALUE';
+      throw err;
+    }
+
+    const child = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.pid = undefined;
+    child.stdin = null;
+    child.stdout = null;
+    child.stderr = null;
+    child.connected = false;
+    child.channel = null;
+
+    const execPath = opts.execPath ? String(opts.execPath) : g.process.execPath;
+    const execArgv = Array.isArray(opts.execArgv) ? opts.execArgv.map(String) : g.process.execArgv.slice();
+    const argv = [...execArgv, modulePath, ...args.map(String)];
+    const silent = Boolean(opts.silent) || Array.isArray(opts.stdio);
+    const baseEnv = opts.env !== undefined ? Object.assign({}, opts.env) : Object.assign({}, g.process.env);
+    if (serialization === 'advanced') {
+      baseEnv.NODE_CHANNEL_SERIALIZATION_MODE = 'advanced';
+    } else {
+      delete baseEnv.NODE_CHANNEL_SERIALIZATION_MODE;
+    }
+
+    let info;
+    try {
+      const envArr = encodeEnvArray(baseEnv);
+      info = b.procSpawn(execPath, argv, envArr, opts.cwd || null, silent, true, true, true);
+    } catch (err) {
+      g.process.nextTick(() => child.emit('error', err));
+      return child;
+    }
+
+    let exited = false;
+    let openStreams = (info.stdoutFd ? 1 : 0) + (info.stderrFd ? 1 : 0);
+    const maybeClose = () => {
+      if (exited && openStreams <= 0) {
+        child.emit('close', child.exitCode, child.signalCode);
+      }
+    };
+    const onPipeEof = (r) => {
+      if (r.readableEnded || (!r._flowing && (r._buf === null || r._bufHead >= r._buf.length))) {
+        openStreams--;
+        maybeClose();
+      } else {
+        r.once('end', () => { openStreams--; maybeClose(); });
+      }
+    };
+
+    child._handle = info.handle;
+    child.pid = info.pid;
+    if (silent) {
+      child.stdin = info.stdinFd ? makePipeWritable(info.stdinFd) : null;
+      child.stdout = info.stdoutFd ? makePipeReadable(info.stdoutFd, onPipeEof) : null;
+      child.stderr = info.stderrFd ? makePipeReadable(info.stderrFd, onPipeEof) : null;
+    } else {
+      // Match Node.js default (`silent: false`): inherit/forward child stdout &
+      // stderr to parent's stdio while leaving `child.stdout`/`stderr === null`.
+      if (info.stdoutFd) {
+        const r = makePipeReadable(info.stdoutFd, onPipeEof);
+        r.on('data', (chunk) => g.process.stdout.write(chunk));
+      }
+      if (info.stderrFd) {
+        const r = makePipeReadable(info.stderrFd, onPipeEof);
+        r.on('data', (chunk) => g.process.stderr.write(chunk));
+      }
+    }
+
+    if (info.ipcFd) {
+      internal.attachIpcChannel(info.ipcFd, child, serialization, true);
+    }
+
+    child._waitUd = b.procWaitAsync(info.handle, (status, waitStatus) => {
+      child._waitUd = 0;
+      const dec = status === 0 ? decodeWaitStatus(waitStatus) : { exitCode: 1, signal: null };
+      child.exitCode = dec.exitCode;
+      child.signalCode = dec.signal;
+      exited = true;
+      if (child.stdin && child.stdin._closeFd) child.stdin._closeFd();
+      if (child.connected && typeof child.disconnect === 'function') child.disconnect();
+      try { b.fsCloseSync(child._handle); } catch (_) {}
+      child.emit('exit', child.exitCode, child.signalCode);
+      maybeClose();
+    }, true);
+
+    child.kill = (sig = 'SIGTERM') => {
+      const sigNum = resolveSignalNumber(sig);
+      child.killed = true;
+      return b.procKill(child._handle, sigNum);
+    };
+    child.ref = () => {
+      if (child._waitUd) b.ioSetRef(child._waitUd, true);
+      if (child.channel) child.channel.ref();
+      return child;
+    };
+    child.unref = () => {
+      if (child._waitUd) b.ioSetRef(child._waitUd, false);
+      if (child.channel) child.channel.unref();
+      return child;
+    };
+    if (opts.signal) {
+      const onAbort = () => {
+        if (!exited) child.kill();
+      };
+      if (opts.signal.aborted) g.process.nextTick(onAbort);
+      else opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    g.process.nextTick(() => child.emit('spawn'));
+    return child;
+  }
+
   internal.registerBuiltin('child_process', () => ({
-    spawn, spawnSync, execFile, execFileSync, exec, execSync,
+    spawn, spawnSync, execFile, execFileSync, exec, execSync, fork,
   }));
 });

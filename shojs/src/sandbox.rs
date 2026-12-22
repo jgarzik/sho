@@ -192,7 +192,9 @@ impl SandboxPolicy {
             }
             return Ok(());
         }
-        let mut env_map: Vec<(String, String)> = std::env::vars().collect();
+        let mut env_map: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| k != "NODE_CHANNEL_FD" && k != "NODE_CHANNEL_SERIALIZATION_MODE")
+            .collect();
         for env_path in &self.env_files {
             let raw = fs::read_to_string(env_path)
                 .map_err(|e| format!("failed to read --env-file `{}`: {e}", env_path.display()))?;

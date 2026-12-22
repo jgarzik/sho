@@ -968,6 +968,13 @@ fn b_boot_config(
         "stdinHandle",
         JsValue::from_number(f64::from(stdin_h)),
     );
+    set_prop(rt, r, "ipcFd", JsValue::from_number(f64::from(boot.ipc_fd)));
+    let ipc_ser = rt.alloc_string(if boot.ipc_serialization.is_empty() {
+        "json".to_owned()
+    } else {
+        boot.ipc_serialization
+    });
+    set_prop(rt, r, "ipcSerialization", ipc_ser);
     let wd_v = match boot.worker_data_json {
         Some(s) => rt.alloc_string(s),
         None => JsValue::NULL,
@@ -1625,7 +1632,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "wsDecodeFrame", b_ws_decode_frame, 3);
 
     // Subprocess
-    register_binding_fn(rt, r, "procSpawn", b_proc_spawn, 7);
+    register_binding_fn(rt, r, "procSpawn", b_proc_spawn, 8);
     register_binding_fn(rt, r, "procWaitAsync", b_proc_wait_async, 3);
     register_binding_fn(rt, r, "procWaitSync", b_proc_wait_sync, 1);
     register_binding_fn(rt, r, "procKill", b_proc_kill, 2);

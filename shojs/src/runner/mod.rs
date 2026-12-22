@@ -7,14 +7,15 @@ mod wasi;
 mod workers;
 
 use std::io::{self, Write};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use shoken::{
-    CapTable, ChannelEndpoint, DomainHandle, DomainOutcome, DomainSpec, InstanceConfig, Kernel, Val,
+    CapTable, ChannelEndpoint, DomainHandle, DomainOutcome, DomainSpec, InstanceConfig, Kernel,
+    Rights, Val,
 };
 
 use crate::cli::{BuiltinRegistry, CliError, InputType, JsModules, WasiDirMap, detect_input_type};
@@ -177,6 +178,69 @@ pub(super) enum BootOutcome {
 /// [`Self::into_parts`]) closes its input channel, cancels and joins the guest
 /// domain (bounded), and shuts down the host service broker on the host thread
 /// so early-return error paths never leak child workers or live domains.
+/// Claims an inherited `NODE_CHANNEL_FD` `AF_UNIX` `SOCK_STREAM` IPC socketpair
+/// descriptor (once per process for the main domain), validates its socket type
+/// so spoofed env vars cannot steal unrelated fds, and duplicates it with
+/// `O_CLOEXEC` while closing the raw inherited descriptor.
+fn claim_inherited_ipc_channel() -> Option<(OwnedFd, String)> {
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    let fd_str = std::env::var("NODE_CHANNEL_FD").ok()?;
+    let raw_fd: RawFd = fd_str.trim().parse().ok()?;
+    if raw_fd < 3 {
+        return None;
+    }
+    if CLAIMED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    // Validate that `raw_fd` is an actual open `AF_UNIX` `SOCK_STREAM` socket.
+    let mut domain: libc::c_int = 0;
+    let mut dom_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: Read-only `getsockopt(SO_DOMAIN)` probe on candidate inherited fd.
+    let rc_dom = unsafe {
+        libc::getsockopt(
+            raw_fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&raw mut domain).cast::<libc::c_void>(),
+            &raw mut dom_len,
+        )
+    };
+    let mut sock_type: libc::c_int = 0;
+    let mut type_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: Read-only `getsockopt(SO_TYPE)` probe on candidate inherited fd.
+    let rc_type = unsafe {
+        libc::getsockopt(
+            raw_fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut sock_type).cast::<libc::c_void>(),
+            &raw mut type_len,
+        )
+    };
+    if rc_dom != 0 || rc_type != 0 || domain != libc::AF_UNIX || sock_type != libc::SOCK_STREAM {
+        return None;
+    }
+    // Duplicate with `O_CLOEXEC` and close the raw inherited fd so grandchildren
+    // never accidentally inherit the parent's IPC socket.
+    // SAFETY: `F_DUPFD_CLOEXEC` on validated open socket fd `raw_fd`.
+    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if dup_fd < 0 {
+        return None;
+    }
+    // SAFETY: Closing the original inherited fd after successful duplication.
+    unsafe {
+        libc::close(raw_fd);
+    }
+    // SAFETY: `dup_fd` is a fresh owned close-on-exec socket descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+    let mode = match std::env::var("NODE_CHANNEL_SERIALIZATION_MODE").as_deref() {
+        Ok("advanced") => "advanced".to_owned(),
+        _ => "json".to_owned(),
+    };
+    let _ = owned.as_raw_fd();
+    Some((owned, mode))
+}
+
 pub(super) struct NodeDomain {
     in_tx: Option<ChannelEndpoint>,
     out_rx: Option<ChannelEndpoint>,
@@ -186,6 +250,8 @@ pub(super) struct NodeDomain {
     h_evt_rx: u32,
     h_parent_rx: u32,
     h_parent_tx: u32,
+    h_ipc_fd: u32,
+    ipc_serialization: String,
     dirs: Vec<(u32, String, bool)>,
     no_strip_types: bool,
     test_name_pattern: Option<String>,
@@ -231,6 +297,7 @@ impl NodeDomain {
             .insert(evt_rx)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
 
+        let is_worker = cfg.worker_parent_channels.is_some();
         let (h_parent_rx, h_parent_tx) = if let Some((prx, ptx)) = cfg.worker_parent_channels {
             let hr = caps
                 .insert(prx)
@@ -243,6 +310,19 @@ impl NodeDomain {
             (hr, ht)
         } else {
             (0, 0)
+        };
+
+        let (h_ipc_fd, ipc_serialization) = if !is_worker
+            && cfg.attach_stdio
+            && let Some((ipc_fd, mode)) = claim_inherited_ipc_channel()
+        {
+            let h = caps
+                .insert_pipe_fd(ipc_fd, Rights::FS_READ.union(Rights::FS_WRITE))
+                .map_err(|e| CliError::Runtime(e.to_string()))?
+                .raw();
+            (h, mode)
+        } else {
+            (0, String::new())
         };
 
         let spawn_ctx = WorkerSpawnCtx {
@@ -311,6 +391,8 @@ impl NodeDomain {
             h_evt_rx: h_evt_rx.raw(),
             h_parent_rx,
             h_parent_tx,
+            h_ipc_fd,
+            ipc_serialization,
             dirs,
             no_strip_types: cfg.no_strip_types,
             test_name_pattern: cfg.test_name_pattern,
@@ -326,6 +408,10 @@ impl NodeDomain {
         push_boot_kv(&mut out, "evt_rx", &self.h_evt_rx.to_string());
         push_boot_kv(&mut out, "parent_rx", &self.h_parent_rx.to_string());
         push_boot_kv(&mut out, "parent_tx", &self.h_parent_tx.to_string());
+        if self.h_ipc_fd != 0 {
+            push_boot_kv(&mut out, "ipc_fd", &self.h_ipc_fd.to_string());
+            push_boot_kv(&mut out, "ipc_serialization", &self.ipc_serialization);
+        }
         push_boot_kv(&mut out, "worker_id", &params.worker_id.to_string());
         if let Some(wd) = params.worker_data {
             push_boot_kv(&mut out, "worker_data", wd);

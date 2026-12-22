@@ -1596,3 +1596,116 @@ process.exit(ok ? 0 : 2);
         "HostServiceBroker must restore ECHO on exit after setRawMode(true)"
     );
 }
+
+#[test]
+fn ab_child_process_fork_ipc() {
+    let tmp = TempDir::new("fork_ipc");
+
+    // Child 1: bidirectional JSON IPC + disconnect
+    let child_json = tmp.path().join("child_json.mjs");
+    fs::write(
+        &child_json,
+        r#"
+const envHidden = process.env.NODE_CHANNEL_FD === undefined;
+process.on('message', (msg) => {
+  if (msg.type === 'ping') {
+    process.send({ type: 'pong', val: msg.val * 2, envHidden, arg: process.argv[2] });
+  } else if (msg.type === 'bye') {
+    process.send({ type: 'bye-ack' }, () => {
+      process.disconnect();
+    });
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    // Child 2: silent stdout capture + quick exit without message listener
+    let child_silent = tmp.path().join("child_silent.mjs");
+    fs::write(
+        &child_silent,
+        "console.log('silent-child-output', typeof process.send, process.connected);\n",
+    )
+    .unwrap();
+
+    // Child 3: advanced structured serialization (BigInt, Map, Set, Date, Uint8Array)
+    let child_adv = tmp.path().join("child_adv.mjs");
+    fs::write(
+        &child_adv,
+        r#"
+process.on('message', (msg) => {
+  process.send({
+    big: msg.big + 1n,
+    mapVal: msg.map.get('k'),
+    setHas: msg.set.has(42),
+    ts: msg.date.getTime(),
+    bytesSum: msg.bytes.reduce((a, b) => a + b, 0),
+  }, () => process.disconnect());
+});
+"#,
+    )
+    .unwrap();
+
+    let parent = tmp.path().join("parent.mjs");
+    fs::write(
+        &parent,
+        r#"
+import { fork } from 'node:child_process';
+import path from 'node:path';
+
+async function main() {
+  const dir = process.argv[2];
+
+  // 1. Bidirectional JSON IPC
+  const c1 = fork(path.join(dir, 'child_json.mjs'), ['hello-arg']);
+  const msgs1 = [];
+  let c1Disconnected = false;
+  c1.on('disconnect', () => { c1Disconnected = true; });
+  const c1Done = new Promise((res) => c1.on('close', (code) => res(code)));
+  c1.on('message', (m) => {
+    msgs1.push(m);
+    if (m.type === 'pong') c1.send({ type: 'bye' });
+  });
+  c1.send({ type: 'ping', val: 21 });
+  const code1 = await c1Done;
+
+  // 2. silent: true captures child stdout & child without message listener exits cleanly
+  const c2 = fork(path.join(dir, 'child_silent.mjs'), [], { silent: true });
+  const c2Out = [];
+  c2.stdout.on('data', (d) => c2Out.push(d.toString()));
+  const code2 = await new Promise((res) => c2.on('close', res));
+
+  // 3. serialization: 'advanced' (BigInt, Map, Set, Date, Uint8Array)
+  const c3 = fork(path.join(dir, 'child_adv.mjs'), [], { serialization: 'advanced' });
+  const advReplyP = new Promise((res) => c3.once('message', res));
+  const code3P = new Promise((res) => c3.on('close', res));
+  c3.send({
+    big: 9007199254740993n,
+    map: new Map([['k', 'v']]),
+    set: new Set([42]),
+    date: new Date(1700000000000),
+    bytes: new Uint8Array([10, 20, 30]),
+  });
+  const [advReply, code3] = await Promise.all([advReplyP, code3P]);
+
+  console.log(JSON.stringify({
+    msgs1,
+    c1Disconnected,
+    c1ConnectedAfter: c1.connected,
+    code1,
+    c2Out: c2Out.join('').trim(),
+    code2,
+    advBig: advReply.big.toString(),
+    advMapVal: advReply.mapVal,
+    advSetHas: advReply.setHas,
+    advTs: advReply.ts,
+    advBytesSum: advReply.bytesSum,
+    code3,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&parent, &[tmp.path().to_str().unwrap()], 0, None);
+}
