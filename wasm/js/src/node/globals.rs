@@ -14,6 +14,19 @@ use crate::value::{JsResult, JsValue, SymId};
 /// Cranelift AOT precompiled module via `WASM_CTL_LOAD_PRECOMPILED` and falling
 /// back seamlessly to runtime JS compilation when absent.
 fn eval_node_bundle(rt: &mut Runtime, bundle_id: u32, src: &str) -> JsResult<JsValue> {
+    // On retry after a partial bundle failure, reuse the already-instantiated
+    // reserved AOT module directly instead of reloading or unloading it while
+    // closures from the first attempt may still be live.
+    if let Some(entry_slot) = rt
+        .scripts
+        .get(bundle_id as usize)
+        .and_then(|s| s.as_ref())
+        .and_then(|s| s.funcs.first())
+        .map(|f| f.table_slot)
+    {
+        let global_this = JsValue::from_object(rt.global_obj);
+        return rt.invoke_compiled(bundle_id, entry_slot, global_this, &[], None);
+    }
     if let Some((mod_id, meta)) = host_load_precompiled(bundle_id) {
         return eval_precompiled_script(rt, bundle_id, mod_id, &meta);
     }
@@ -188,6 +201,8 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
     let fast_console_val = node_state(rt).and_then(|n| n.root("fastConsole"));
 
     let mut rt = rt.shadow_scope();
+    let mut saved_overrides: Vec<SavedGlobalProp> = Vec::new();
+    let mut saved_placeholders: Vec<(SymId, JsValue, JsValue, PropertyAttrs)> = Vec::new();
     let res = (|| -> JsResult<()> {
         // Capture any user overrides (assignment OR `Object.defineProperty`,
         // both data and accessor descriptors) on lazy globals and `console`,
@@ -196,7 +211,6 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
         let lazy_getters = node_state(&rt)
             .map(crate::node::state::NodeState::lazy_global_getters_snapshot)
             .unwrap_or_default();
-        let mut saved_overrides: Vec<SavedGlobalProp> = Vec::new();
         for &name in LAZY_NODE_GLOBALS {
             let sym = rt.interner.intern(name);
             let Some(prop) = rt.heap.get_object(global_obj).lookup_prop(&rt.shapes, sym) else {
@@ -208,9 +222,11 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
                 let is_our_lazy = lazy_getters
                     .get(&sym)
                     .is_some_and(|&expected| getter.as_object_ref() == Some(expected));
-                if !is_our_lazy {
-                    rt.root(getter)?;
-                    rt.root(setter)?;
+                rt.root(getter)?;
+                rt.root(setter)?;
+                if is_our_lazy {
+                    saved_placeholders.push((sym, getter, setter, prop.attrs));
+                } else {
                     saved_overrides
                         .push(SavedGlobalProp::Accessor(sym, getter, setter, prop.attrs));
                 }
@@ -246,23 +262,10 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
         // configurable user overrides (including getter-only accessors like
         // `console`) so `GLOBALS_JS` can install its defaults cleanly without
         // throwing `Cannot set property ... which has only a getter`. All user
-        // overrides are restored verbatim immediately after `GLOBALS_JS` runs.
-        for (&sym, &expected_getter) in &lazy_getters {
-            let is_placeholder = rt
-                .heap
-                .get_object(global_obj)
-                .lookup_prop(&rt.shapes, sym)
-                .and_then(|prop| {
-                    let raw = rt.heap.get_object(global_obj).slots[prop.slot as usize];
-                    raw.as_accessor_ref().map(|acc_ref| {
-                        let (g, _) = rt.heap.get_accessor(acc_ref);
-                        g.as_object_ref() == Some(expected_getter)
-                    })
-                })
-                .unwrap_or(false);
-            if is_placeholder {
-                let _ = rt.delete_property_sym(global_val, sym, false);
-            }
+        // overrides are restored verbatim immediately after `GLOBALS_JS` runs,
+        // and placeholders + overrides are rolled back atomically on error.
+        for &(sym, _, _, _) in &saved_placeholders {
+            let _ = rt.delete_property_sym(global_val, sym, false);
         }
         for saved in &saved_overrides {
             let (sym, attrs) = match *saved {
@@ -295,8 +298,8 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
                 node.set_root("adoptedMainReq", real_req);
             }
         }
-        for saved in saved_overrides {
-            match saved {
+        for saved in &saved_overrides {
+            match *saved {
                 SavedGlobalProp::Data(sym, val, attrs) => {
                     rt.define_own_data_property(global_obj, sym, val, attrs);
                 }
@@ -308,10 +311,29 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
         Ok(())
     })();
 
-    if res.is_err()
-        && let Some(node) = node_state_mut(&mut rt)
-    {
-        node.abort_loading_globals();
+    if res.is_err() {
+        // Atomically roll back `globalThis` to its pre-load state so a retry
+        // sees every lazy placeholder and user override intact instead of
+        // missing globals or half-initialized state.
+        for (sym, getter, setter, attrs) in saved_placeholders {
+            rt.define_own_accessor_property(global_obj, sym, getter, setter, attrs);
+        }
+        if let Some(fc) = fast_console_val {
+            rt.define_own_data_property(global_obj, sym_console, fc, PropertyAttrs::DATA_DEFAULT);
+        }
+        for saved in saved_overrides {
+            match saved {
+                SavedGlobalProp::Data(sym, val, attrs) => {
+                    rt.define_own_data_property(global_obj, sym, val, attrs);
+                }
+                SavedGlobalProp::Accessor(sym, getter, setter, attrs) => {
+                    rt.define_own_accessor_property(global_obj, sym, getter, setter, attrs);
+                }
+            }
+        }
+        if let Some(node) = node_state_mut(&mut rt) {
+            node.abort_loading_globals();
+        }
     }
     res
 }

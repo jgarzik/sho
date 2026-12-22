@@ -526,6 +526,21 @@ pub fn eval_precompiled_script(
         rt.throw_range_error("Invalid precompiled AOT bundle script ID");
         return Err(JsThrow);
     }
+    // Never unload a live reserved AOT bundle module on retry: closures
+    // published before an earlier partial failure may still reference its
+    // function-table slots. Drop the newly loaded duplicate and re-invoke
+    // the already-registered entrypoint instead.
+    if let Some(entry_slot) = rt
+        .scripts
+        .get(script_id as usize)
+        .and_then(|s| s.as_ref())
+        .and_then(|s| s.funcs.first())
+        .map(|f| f.table_slot)
+    {
+        let _ = host_module_unload(mod_id);
+        let global_this = JsValue::from_object(rt.global_obj);
+        return rt.invoke_compiled(script_id, entry_slot, global_this, &[], None);
+    }
     let Some(meta) = decode_program_meta(meta_bytes) else {
         let _ = host_module_unload(mod_id);
         rt.throw_range_error("Invalid precompiled AOT bundle metadata");
@@ -625,12 +640,6 @@ pub fn eval_precompiled_script(
         })
         .collect();
 
-    if let Some(prev) = rt.unregister_script(script_id) {
-        if prev.hotness < prev.tier_up_threshold {
-            rt.dec_unoptimized_scripts();
-        }
-        let _ = host_module_unload(prev.mod_id);
-    }
     let entry_slot = funcs[0].table_slot;
     let ic_count = meta.prop_ic_count as usize;
     rt.register_script(

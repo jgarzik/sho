@@ -333,3 +333,76 @@ fn nul_prefixed_script_fails_with_syntax_error() {
         "expected SyntaxError on stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn bundle_retry_keeps_published_closures_live() {
+    // Regression #6: fail web_core halfway through via a one-shot throw in
+    // Object.defineProperty('structuredClone') after URL is already published,
+    // call new URL(), retry via structuredClone, and call new URL() again.
+    // Must never unload the live AOT module or trap.
+    let src = r#"
+        void process.version;
+        const origDef = Object.defineProperty;
+        let threw = false;
+        Object.defineProperty = function(o, k, d) {
+            if (!threw && o === globalThis && k === "structuredClone") {
+                threw = true;
+                throw new Error("boom");
+            }
+            return origDef.call(this, o, k, d);
+        };
+        let caught = null;
+        try { void globalThis.URL; } catch (e) { caught = e.message; }
+        Object.defineProperty = origDef;
+        const u1 = new URL("https://example.com/a").pathname;
+        const sc = structuredClone({ x: 42 }).x;
+        const u2 = new URL("https://example.com/b").pathname;
+        console.log(caught, u1, sc, u2);
+    "#;
+    let out = run_shojs(&["-e", src], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "boom /a 42 /b\n");
+}
+
+#[test]
+fn globals_retry_after_stack_overflow() {
+    // P2: trigger a RangeError during initial GLOBALS_JS load (deep on the
+    // call stack before any Node global has been touched), catch it, and verify
+    // subsequent require('path'), process, Buffer, setTimeout, and URL all work.
+    let src = r#"
+        function deep(n) {
+            if (n === 0) return require("path").sep;
+            const r = deep(n - 1);
+            return r;
+        }
+        let firstErr = null;
+        for (let d = 115; d <= 145 && !firstErr; d++) {
+            try { deep(d); } catch (e) {
+                if (e instanceof RangeError) firstErr = e.name;
+            }
+        }
+        const joined = require("path").join("a", "b");
+        console.log(
+            firstErr,
+            joined,
+            typeof process.version,
+            typeof Buffer.from,
+            typeof setTimeout,
+            new URL("https://example.com/ok").pathname
+        );
+    "#;
+    let out = run_shojs(&["-e", src], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "RangeError a/b string function function /ok\n"
+    );
+}

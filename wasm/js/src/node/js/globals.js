@@ -1124,7 +1124,6 @@
   internal.installLazyGlobal = function installLazyGlobal(name, val) {
     const expected = lazyGlobalGetters[name];
     if (!expected) return;
-    delete lazyGlobalGetters[name];
     const desc = Object.getOwnPropertyDescriptor(g, name);
     if (desc && desc.get === expected) {
       Object.defineProperty(g, name, {
@@ -1134,6 +1133,7 @@
         configurable: true,
       });
     }
+    delete lazyGlobalGetters[name];
   };
   function defineLazyGlobal(name, bundleId) {
     let loading = false;
