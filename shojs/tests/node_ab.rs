@@ -1438,14 +1438,16 @@ async function main() {
     procStdoutTty: Boolean(process.stdout.isTTY),
   };
 
-  // 2. readline chunked line splitting (\r\n split across chunks, \r, \n, empty line, trailing partial)
+  // 2. readline chunked line splitting (\r\n split across chunks, split multi-byte UTF-8, \r, \n, empty line, trailing partial)
   const src1 = new PassThrough();
   const rl1 = readline.createInterface({ input: src1, crlfDelay: Infinity });
   const lines1 = [];
   const closed1 = new Promise((res) => rl1.once('close', res));
   rl1.on('line', (l) => lines1.push(l));
   src1.write('first\r');
-  src1.write('\nsecond\n\nthird\rfourth');
+  src1.write('\nsecond\n\nthird\r');
+  src1.write(Buffer.from([0x66, 0x6f, 0x75, 0x72, 0x20, 0xf0, 0x9f]));
+  src1.write(Buffer.from([0x9a, 0x80]));
   src1.end();
   await closed1;
 
@@ -1640,6 +1642,7 @@ process.on('message', (msg) => {
     setHas: msg.set.has(42),
     ts: msg.date.getTime(),
     bytesSum: msg.bytes.reduce((a, b) => a + b, 0),
+    selfEq: msg.self === msg,
   }, () => process.disconnect());
 });
 "#,
@@ -1675,17 +1678,19 @@ async function main() {
   c2.stdout.on('data', (d) => c2Out.push(d.toString()));
   const code2 = await new Promise((res) => c2.on('close', res));
 
-  // 3. serialization: 'advanced' (BigInt, Map, Set, Date, Uint8Array)
+  // 3. serialization: 'advanced' (BigInt, Map, Set, Date, Uint8Array, cyclic graph)
   const c3 = fork(path.join(dir, 'child_adv.mjs'), [], { serialization: 'advanced' });
   const advReplyP = new Promise((res) => c3.once('message', res));
   const code3P = new Promise((res) => c3.on('close', res));
-  c3.send({
+  const payload3 = {
     big: 9007199254740993n,
     map: new Map([['k', 'v']]),
     set: new Set([42]),
     date: new Date(1700000000000),
     bytes: new Uint8Array([10, 20, 30]),
-  });
+  };
+  payload3.self = payload3;
+  c3.send(payload3);
   const [advReply, code3] = await Promise.all([advReplyP, code3P]);
 
   console.log(JSON.stringify({
@@ -1700,6 +1705,7 @@ async function main() {
     advSetHas: advReply.setHas,
     advTs: advReply.ts,
     advBytesSum: advReply.bytesSum,
+    advSelfEq: advReply.selfEq,
     code3,
   }));
 }

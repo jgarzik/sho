@@ -7,7 +7,7 @@ mod wasi;
 mod workers;
 
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -171,13 +171,6 @@ pub(super) enum BootOutcome {
     ChannelClosed,
 }
 
-/// RAII wrapper around a running Node-compatible `shomado_js` guest domain and
-/// its paired inline [`SharedServiceBroker`].
-///
-/// Dropping a `NodeDomain` without calling [`Self::finish`] (or
-/// [`Self::into_parts`]) closes its input channel, cancels and joins the guest
-/// domain (bounded), and shuts down the host service broker on the host thread
-/// so early-return error paths never leak child workers or live domains.
 /// Claims an inherited `NODE_CHANNEL_FD` `AF_UNIX` `SOCK_STREAM` IPC socketpair
 /// descriptor (once per process for the main domain), validates its socket type
 /// so spoofed env vars cannot steal unrelated fds, and duplicates it with
@@ -237,10 +230,16 @@ fn claim_inherited_ipc_channel() -> Option<(OwnedFd, String)> {
         Ok("advanced") => "advanced".to_owned(),
         _ => "json".to_owned(),
     };
-    let _ = owned.as_raw_fd();
     Some((owned, mode))
 }
 
+/// RAII wrapper around a running Node-compatible `shomado_js` guest domain and
+/// its paired inline [`SharedServiceBroker`].
+///
+/// Dropping a `NodeDomain` without calling [`Self::finish`] (or
+/// [`Self::into_parts`]) closes its input channel, cancels and joins the guest
+/// domain (bounded), and shuts down the host service broker on the host thread
+/// so early-return error paths never leak child workers or live domains.
 pub(super) struct NodeDomain {
     in_tx: Option<ChannelEndpoint>,
     out_rx: Option<ChannelEndpoint>,

@@ -841,8 +841,10 @@
   function emitKeypressEvents(stream, iface) {
     if (!stream || stream[kKeypressAttached]) return;
     stream[kKeypressAttached] = true;
+    const { StringDecoder } = internal.loadBuiltin('string_decoder');
+    const decoder = new StringDecoder('utf8');
     const onData = (chunk) => {
-      const str = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      const str = typeof chunk === 'string' ? chunk : decoder.write(Buffer.from(chunk));
       for (let i = 0; i < str.length; i++) {
         const ch = str[i];
         const code = ch.charCodeAt(0);
@@ -883,6 +885,7 @@
       this.closed = false;
       this._paused = false;
       this._sawCR = false;
+      this._decoder = new (internal.loadBuiltin('string_decoder').StringDecoder)('utf8');
       this._pendingLines = [];
       this._questionCb = null;
       this._questionAbortCleanup = null;
@@ -936,7 +939,7 @@
 
     _handleChunk(chunk) {
       if (this.closed) return;
-      const str = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      const str = typeof chunk === 'string' ? chunk : this._decoder.write(Buffer.from(chunk));
       let start = 0;
       for (let i = 0; i < str.length; i++) {
         const ch = str[i];
@@ -969,6 +972,9 @@
     }
 
     _handleEnd() {
+      if (this.closed) return;
+      const rem = this._decoder.end();
+      if (rem.length > 0) this._handleChunk(rem);
       if (this.closed) return;
       this._sawCR = false;
       if (this.line.length > 0) {
@@ -1015,6 +1021,11 @@
     question(query, options, cb) {
       if (typeof options === 'function') { cb = options; options = undefined; }
       if (typeof cb !== 'function') throw new TypeError('The "callback" argument must be of type function');
+      if (this.closed) {
+        const err = new Error('readline was closed');
+        err.code = 'ERR_USE_AFTER_CLOSE';
+        throw err;
+      }
       const signal = options && options.signal;
       if (signal && signal.aborted) return;
       if (this.output && typeof this.output.write === 'function' && query) {
@@ -1103,6 +1114,11 @@
 
   class ReadlinePromisesInterface extends ReadlineInterface {
     question(query, options) {
+      if (this.closed) {
+        const err = new Error('readline was closed');
+        err.code = 'ERR_USE_AFTER_CLOSE';
+        return Promise.reject(err);
+      }
       const signal = options && options.signal;
       if (signal && signal.aborted) {
         const err = new Error('The operation was aborted');
