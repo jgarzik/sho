@@ -120,7 +120,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     ///    for dynamic same-script closures and methods (`f(1)`, `o.step(k)`).
     pub(super) fn try_emit_fast_reg_call_val(
         &mut self,
-        full_expr: &Expr,
         callee: &Expr,
         args: &[CallArg],
         res_loc: Option<u32>,
@@ -204,7 +203,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.else_op();
                 let mark_slow = self.save_temps();
                 let tmp = self.alloc_slot();
-                self.compile_expr(full_expr, tmp)?;
+                self.emit_call_generic(callee, args, false, tmp)?;
                 if let Some(dst_loc) = res_loc {
                     self.body.local_get(self.l_faddr);
                     self.body.i64_load(3, tmp * 8);

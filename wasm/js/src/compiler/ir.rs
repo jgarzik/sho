@@ -17,8 +17,10 @@ use crate::abi::{
     BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR,
 };
 use crate::ast::{
-    AssignOp, AssignTarget, BinOp, CallArg, Expr, LogicOp, MemberProp, Pattern, UnaryOp, UpdateOp,
+    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassNode, Expr, FuncNode, LogicOp,
+    MemberProp, ObjProp, Pattern, UnaryOp, UpdateOp,
 };
+use crate::js_string::JsString;
 use crate::value::{JsValue, to_int32, to_uint32};
 
 use super::VarStorage;
@@ -182,13 +184,50 @@ pub(super) enum IrKind<'ast> {
     Empty,
     /// Compile-time folded primitive constant (`Number`, `Bool`, `Null`, `Undefined`).
     Const(JsValue),
+    /// BigInt literal (`123n`).
+    BigInt(&'ast str),
+    /// String literal.
+    Str(&'ast JsString),
+    /// RegExp literal `/pattern/flags`.
+    RegExp {
+        pattern: &'ast str,
+        flags: &'ast str,
+    },
     /// `this` value (handles captured `$this`, fast-reg, suspendable, and standard ABI).
     This,
+    /// `new.target` meta-property.
+    NewTarget,
+    /// `import.meta` meta-property.
+    ImportMeta,
+    /// Dynamic `import(specifier)`.
+    DynamicImport(&'ast Expr),
     /// Identifier read with binding resolved once during lowering.
     Ident {
         name: &'ast str,
         storage: Option<VarStorage>,
     },
+    /// Array literal `[a, , ...b]`.
+    Array(&'ast [ArrayElem]),
+    /// Object literal `{ a: 1, ...b }`.
+    Object(&'ast [ObjProp]),
+    /// Untapped template literal `` `a${x}b` ``.
+    Template {
+        quasis: &'ast [JsString],
+        exprs: &'ast [Expr],
+    },
+    /// Tagged template literal `` tag`a${x}b` ``.
+    TaggedTemplate {
+        tag: &'ast Expr,
+        cooked: &'ast [Option<JsString>],
+        raw: &'ast [JsString],
+        exprs: &'ast [Expr],
+    },
+    /// Function expression `function f(...) { ... }`.
+    Function(&'ast FuncNode),
+    /// Arrow function expression `(...) => ...`.
+    Arrow(&'ast FuncNode),
+    /// Class expression `class C extends B { ... }`.
+    Class(&'ast ClassNode),
     /// `typeof ident` where `ident` has no lexical binding (never throws `ReferenceError`).
     TypeofUndeclared(&'ast str),
     /// `delete expr` (`Member`, `Ident`, or general expression).
@@ -197,6 +236,8 @@ pub(super) enum IrKind<'ast> {
     Unary { op: UnaryOp, arg: IrId },
     /// Binary arithmetic, bitwise, comparison, `**`, `in`, or `instanceof` operator.
     Binary { op: BinOp, lhs: IrId, rhs: IrId },
+    /// Ergonomic brand check `#priv in rhs`.
+    PrivateIn { name: &'ast str, rhs: &'ast Expr },
     /// Short-circuit logical `&&`, `||`, or `??`.
     Logical { op: LogicOp, lhs: IrId, rhs: IrId },
     /// Ternary `test ? cons : alt`.
@@ -228,16 +269,31 @@ pub(super) enum IrKind<'ast> {
         prop: &'ast MemberProp,
         arg: IrId,
         args: &'ast [CallArg],
-        raw: &'ast Expr,
     },
     /// Guarded inline fast path for `Array`/`String`/`Map`/`Set`/`Promise` methods.
     BuiltinCall { kind: BuiltinFastCall<'ast> },
-    /// Non-optional call eligible for `try_emit_fast_reg_call_val`.
-    DirectCall {
-        raw: &'ast Expr,
+    /// Call expression `callee(args)` or `callee?.(args)`.
+    Call {
+        callee: &'ast Expr,
+        args: &'ast [CallArg],
+        optional: bool,
+    },
+    /// Construct expression `new callee(args)`.
+    New {
         callee: &'ast Expr,
         args: &'ast [CallArg],
     },
+    /// Derived constructor `super(args)`.
+    SuperCall(&'ast [CallArg]),
+    /// Super property lookup `super.prop` or `super[key]`.
+    SuperMember(&'ast MemberProp),
+    /// Generator `yield` / `yield*`.
+    Yield {
+        arg: Option<&'ast Expr>,
+        delegate: bool,
+    },
+    /// Async `await expr`.
+    Await(&'ast Expr),
     /// `++target` / `--target` / `target++` / `target--` on any `AssignTarget`.
     Update {
         op: UpdateOp,
@@ -283,8 +339,6 @@ pub(super) enum IrKind<'ast> {
         pat: &'ast Pattern,
         right_ast: &'ast Expr,
     },
-    /// Cold or general expression lowered via slot-based `compile_expr`.
-    Opaque(&'ast Expr),
 }
 
 /// One node inside an [`IrArena`].
@@ -377,8 +431,41 @@ impl<'ast> IrArena<'ast> {
                 ty: IrType::Any,
                 flags: IrFlags::CANNOT_GC,
             }),
+            Expr::BigInt(raw) => self.push(IrNode {
+                kind: IrKind::BigInt(raw.as_str()),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Str(s) => self.push(IrNode {
+                kind: IrKind::Str(s),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::RegExp { pattern, flags } => self.push(IrNode {
+                kind: IrKind::RegExp {
+                    pattern: pattern.as_str(),
+                    flags: flags.as_str(),
+                },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
             Expr::This => self.push(IrNode {
                 kind: IrKind::This,
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::NewTarget => self.push(IrNode {
+                kind: IrKind::NewTarget,
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::ImportMeta => self.push(IrNode {
+                kind: IrKind::ImportMeta,
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::DynamicImport(spec) => self.push(IrNode {
+                kind: IrKind::DynamicImport(spec),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
             }),
@@ -668,8 +755,89 @@ impl<'ast> IrArena<'ast> {
             Expr::Call {
                 callee,
                 args,
-                optional: false,
-            } => self.lower_call(env, expr, callee, args),
+                optional,
+            } => self.lower_call(env, callee, args, *optional),
+            Expr::New { callee, args } => self.push(IrNode {
+                kind: IrKind::New { callee, args },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::SuperCall(args) => self.push(IrNode {
+                kind: IrKind::SuperCall(args),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::SuperMember(prop) => self.push(IrNode {
+                kind: IrKind::SuperMember(prop),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Yield { arg, delegate } => self.push(IrNode {
+                kind: IrKind::Yield {
+                    arg: arg.as_deref(),
+                    delegate: *delegate,
+                },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Await(inner) => self.push(IrNode {
+                kind: IrKind::Await(inner),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Array(elems) => self.push(IrNode {
+                kind: IrKind::Array(elems),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Object(props) => self.push(IrNode {
+                kind: IrKind::Object(props),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Template { quasis, exprs } => self.push(IrNode {
+                kind: IrKind::Template { quasis, exprs },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::TaggedTemplate {
+                tag,
+                cooked,
+                raw,
+                exprs,
+            } => self.push(IrNode {
+                kind: IrKind::TaggedTemplate {
+                    tag,
+                    cooked,
+                    raw,
+                    exprs,
+                },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Function(func) => self.push(IrNode {
+                kind: IrKind::Function(func),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Arrow(func) => self.push(IrNode {
+                kind: IrKind::Arrow(func),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::Class(class) => self.push(IrNode {
+                kind: IrKind::Class(class),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            }),
+            Expr::PrivateIn { name, rhs } => self.push(IrNode {
+                kind: IrKind::PrivateIn {
+                    name: name.as_str(),
+                    rhs,
+                },
+                ty: IrType::Bool,
+                flags: IrFlags::NONE,
+            }),
             Expr::Update { op, prefix, target } => {
                 let storage = match target {
                     AssignTarget::Ident(name) => env.resolve_var(name),
@@ -763,33 +931,23 @@ impl<'ast> IrArena<'ast> {
                     flags: IrFlags::NONE,
                 }),
             },
-            _ => self.push(IrNode {
-                kind: IrKind::Opaque(expr),
-                ty: IrType::Any,
-                flags: IrFlags::NONE,
-            }),
         }
     }
 
     fn lower_call(
         &mut self,
         env: &impl IrEnv,
-        raw: &'ast Expr,
         callee: &'ast Expr,
         args: &'ast [CallArg],
+        optional: bool,
     ) -> IrId {
-        if env.is_suspendable() {
-            return self.push(IrNode {
-                kind: IrKind::Opaque(raw),
-                ty: IrType::Any,
-                flags: IrFlags::NONE,
-            });
-        }
-        if let Expr::Member {
-            obj,
-            prop: prop @ MemberProp::Named(method),
-            optional: false,
-        } = callee
+        if !optional
+            && !env.is_suspendable()
+            && let Expr::Member {
+                obj,
+                prop: prop @ MemberProp::Named(method),
+                optional: false,
+            } = callee
         {
             if !env.has_direct_eval()
                 && !env.is_direct_eval()
@@ -813,7 +971,6 @@ impl<'ast> IrArena<'ast> {
                         prop,
                         arg: arg_id,
                         args,
-                        raw,
                     },
                     ty: IrType::Any,
                     flags: IrFlags::NONE,
@@ -886,7 +1043,11 @@ impl<'ast> IrArena<'ast> {
         }
 
         self.push(IrNode {
-            kind: IrKind::DirectCall { raw, callee, args },
+            kind: IrKind::Call {
+                callee,
+                args,
+                optional,
+            },
             ty: IrType::Any,
             flags: IrFlags::NONE,
         })
@@ -1276,7 +1437,7 @@ mod tests {
             }
         ));
 
-        // Suspendable functions skip `MathUnary` / `DirectCall` fast paths.
+        // Suspendable functions skip `MathUnary` / `BuiltinCall` fast paths and emit general `Call`.
         env.is_suspendable = true;
         let e_math = Expr::Call {
             callee: Box::new(Expr::Member {
@@ -1288,6 +1449,12 @@ mod tests {
             optional: false,
         };
         let id = arena.lower_expr(&env, &e_math);
-        assert!(matches!(arena.get(id).kind, IrKind::Opaque(_)));
+        assert!(matches!(
+            arena.get(id).kind,
+            IrKind::Call {
+                optional: false,
+                ..
+            }
+        ));
     }
 }

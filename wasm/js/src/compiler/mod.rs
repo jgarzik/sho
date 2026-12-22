@@ -15,7 +15,6 @@ mod aot_meta;
 mod builtins_inline;
 mod capture;
 mod driver;
-mod expr;
 mod fast_ops;
 mod gen_cfg;
 mod ic_emit;

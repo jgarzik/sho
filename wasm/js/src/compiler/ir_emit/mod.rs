@@ -15,6 +15,7 @@ use crate::value::{
 
 mod assign;
 mod class;
+mod cold;
 
 use super::fast_ops::{
     emit_f64_arith_op, emit_f64_cmp_op, emit_i64_s_cmp_op, emit_num_to_f64, is_fast_binop,
@@ -85,6 +86,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Entrypoints (thin wrappers over unified `compile_expr_repr`)
     // -----------------------------------------------------------------------
 
+    /// Evaluates `expr` and stores its NaN-boxed 64-bit `JsValue` into
+    /// `ShadowStack` slot `dst`.
+    #[inline]
+    pub(super) fn compile_expr(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {
+        let mark = self.save_temps();
+        let res = self.compile_expr_repr(expr, ValRepr::Slot(dst));
+        self.restore_temps(mark);
+        res
+    }
+
     /// Evaluates `expr` directly to a raw unboxed signed `i64` in `[-2^48, 2^48]`.
     #[inline]
     pub(super) fn compile_expr_int64(&mut self, expr: &Expr) -> CompileResult<()> {
@@ -116,14 +127,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     /// Lowers `expr` once into a stack-inline [`IrArena`] and emits WASM for `want`.
-    pub(super) fn compile_expr_repr(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
+    fn compile_expr_repr(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
         let mut arena = IrArena::new();
         let root = arena.lower_expr(self, expr);
         self.emit_ir(&arena, root, want)
-    }
-
-    fn emit_opaque(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
-        self.with_dst_slot(want, |this, slot| this.compile_expr(expr, slot))
     }
 
     // -----------------------------------------------------------------------
@@ -475,9 +482,42 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
 
+            IrKind::BigInt(raw) => self.emit_ir_bigint(raw, want),
+
+            IrKind::Str(s) => self.emit_ir_str(s, want),
+
+            IrKind::RegExp { pattern, flags } => self.emit_ir_regexp(pattern, flags, want),
+
             IrKind::This => self.emit_ir_this(want),
 
+            IrKind::NewTarget => self.emit_ir_new_target(want),
+
+            IrKind::ImportMeta => self.emit_ir_import_meta(want),
+
+            IrKind::DynamicImport(spec) => self.emit_ir_dynamic_import(spec, want),
+
             IrKind::Ident { name, storage } => self.emit_ir_ident(name, storage, want),
+
+            IrKind::Array(elems) => self.emit_ir_array(elems, want),
+
+            IrKind::Object(props) => self.emit_ir_object(props, want),
+
+            IrKind::Template { quasis, exprs } => self.emit_ir_template(quasis, exprs, want),
+
+            IrKind::TaggedTemplate {
+                tag,
+                cooked,
+                raw,
+                exprs,
+            } => self.emit_ir_tagged_template(tag, cooked, raw, exprs, want),
+
+            IrKind::Function(func) => self.emit_ir_function(func, want),
+
+            IrKind::Arrow(func) => self.emit_ir_arrow(func, want),
+
+            IrKind::Class(class) => {
+                self.with_dst_slot(want, |this, dst_slot| this.compile_class(class, dst_slot))
+            }
 
             IrKind::TypeofUndeclared(name) => self.emit_ir_typeof_undeclared(name, want),
 
@@ -486,6 +526,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             IrKind::Unary { op, arg } => self.emit_ir_unary(arena, op, arg, want),
 
             IrKind::Binary { op, lhs, rhs } => self.emit_ir_binary(arena, id, op, lhs, rhs, want),
+
+            IrKind::PrivateIn { name, rhs } => self.emit_ir_private_in(name, rhs, want),
 
             IrKind::Logical { op, lhs, rhs } => self.emit_ir_logical(arena, op, lhs, rhs, want),
 
@@ -525,27 +567,28 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 prop,
                 arg,
                 args,
-                raw,
-            } => self.emit_ir_math_unary(arena, math_op, obj_ast, prop, arg, args, raw, want),
+            } => self.emit_ir_math_unary(arena, math_op, obj_ast, prop, arg, args, want),
 
             IrKind::BuiltinCall { kind } => self.emit_ir_builtin_call(kind, want),
 
-            IrKind::DirectCall { raw, callee, args } => {
-                if want == ValRepr::Discard {
-                    if self.try_emit_fast_reg_call_val(raw, callee, args, None)? {
-                        return Ok(());
-                    }
-                    self.emit_opaque(raw, ValRepr::Discard)
-                } else {
-                    let res_loc = self.alloc_i64_temp();
-                    if self.try_emit_fast_reg_call_val(raw, callee, args, Some(res_loc))? {
-                        self.emit_deliver_local(res_loc, want);
-                        self.free_i64_temp(res_loc);
-                        return Ok(());
-                    }
-                    self.free_i64_temp(res_loc);
-                    self.emit_opaque(raw, want)
-                }
+            IrKind::Call {
+                callee,
+                args,
+                optional,
+            } => self.emit_ir_call(callee, args, optional, want),
+
+            IrKind::New { callee, args } => self.emit_ir_new(callee, args, want),
+
+            IrKind::SuperCall(args) => self.emit_ir_super_call(args, want),
+
+            IrKind::SuperMember(prop) => self.emit_ir_super_member(prop, want),
+
+            IrKind::Yield { arg, delegate } => self.with_dst_slot(want, |this, dst_slot| {
+                this.compile_yield(arg, delegate, dst_slot)
+            }),
+
+            IrKind::Await(inner) => {
+                self.with_dst_slot(want, |this, dst_slot| this.compile_await(inner, dst_slot))
             }
 
             IrKind::Update {
@@ -591,8 +634,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             IrKind::AssignPattern { op, pat, right_ast } => {
                 self.emit_ir_assign_pattern(op, pat, right_ast, want)
             }
-
-            IrKind::Opaque(raw) => self.emit_opaque(raw, want),
         }
     }
 
@@ -1212,7 +1253,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
-    fn emit_optional_member_guard<F>(
+    pub(super) fn emit_optional_member_guard<F>(
         &mut self,
         obj_slot: u32,
         dst_slot: u32,
@@ -1457,6 +1498,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         })
     }
 
+    fn emit_math_unary_slow(
+        &mut self,
+        obj_ast: &Expr,
+        prop: &MemberProp,
+        args: &[crate::ast::CallArg],
+        dst_slot: u32,
+    ) -> CompileResult<()> {
+        let callee_slot = self.alloc_slot();
+        let this_slot = self.alloc_slot();
+        self.compile_expr(obj_ast, this_slot)?;
+        self.emit_member_get(this_slot, prop, callee_slot)?;
+        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, dst_slot)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_ir_math_unary(
         &mut self,
@@ -1466,7 +1521,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         prop: &MemberProp,
         arg: IrId,
         args: &[crate::ast::CallArg],
-        raw: &Expr,
         want: ValRepr,
     ) -> CompileResult<()> {
         if want == ValRepr::Float64 {
@@ -1479,8 +1533,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             emit_math_unary_f64_op(&mut self.body, math_op);
             self.body.local_set(res_f);
             self.body.else_op();
-            self.emit_opaque(raw, ValRepr::Float64)?;
+            let mark_slow = self.save_temps();
+            let d_slot = self.alloc_slot();
+            self.emit_math_unary_slow(obj_ast, prop, args, d_slot)?;
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, d_slot * 8);
+            self.emit_any_i64_to_f64();
             self.body.local_set(res_f);
+            self.restore_temps(mark_slow);
             self.body.end();
             self.wasm_depth -= 1;
             self.body.local_get(res_f);
@@ -1545,12 +1605,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         self.body.else_op();
         let mark_slow = self.save_temps();
-        let callee_slot = self.alloc_slot();
-        let this_slot = self.alloc_slot();
         let d_slot = self.alloc_slot();
-        self.compile_expr(obj_ast, this_slot)?;
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
+        self.emit_math_unary_slow(obj_ast, prop, args, d_slot)?;
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, d_slot * 8);
         self.body.local_set(res_loc);
