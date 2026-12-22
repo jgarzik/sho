@@ -19,6 +19,26 @@ fn emit_rerun_for_dir(dir: &Path) {
     }
 }
 
+fn emit_rerun_for_crate(manifest_dir: &Path, rel_dir: &str) -> PathBuf {
+    let crate_dir = manifest_dir
+        .join(rel_dir)
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("canonicalize {rel_dir} directory: {e}"));
+    let crate_manifest = crate_dir.join("Cargo.toml");
+    let crate_lock = crate_dir.join("Cargo.lock");
+    let crate_cargo_config = crate_dir.join(".cargo/config.toml");
+
+    println!("cargo:rerun-if-changed={}", crate_manifest.display());
+    if crate_lock.exists() {
+        println!("cargo:rerun-if-changed={}", crate_lock.display());
+    }
+    if crate_cargo_config.exists() {
+        println!("cargo:rerun-if-changed={}", crate_cargo_config.display());
+    }
+    emit_rerun_for_dir(&crate_dir.join("src"));
+    crate_dir
+}
+
 fn build_and_emit_builtin(
     manifest_dir: &Path,
     out_dir: &Path,
@@ -27,22 +47,8 @@ fn build_and_emit_builtin(
     wasm_filename: &str,
     builtin_name: &str,
 ) {
-    let wasm_dir = manifest_dir
-        .join(rel_dir)
-        .canonicalize()
-        .unwrap_or_else(|e| panic!("canonicalize {rel_dir} directory: {e}"));
+    let wasm_dir = emit_rerun_for_crate(manifest_dir, rel_dir);
     let wasm_manifest = wasm_dir.join("Cargo.toml");
-    let wasm_lock = wasm_dir.join("Cargo.lock");
-    let wasm_cargo_config = wasm_dir.join(".cargo/config.toml");
-
-    println!("cargo:rerun-if-changed={}", wasm_manifest.display());
-    if wasm_lock.exists() {
-        println!("cargo:rerun-if-changed={}", wasm_lock.display());
-    }
-    if wasm_cargo_config.exists() {
-        println!("cargo:rerun-if-changed={}", wasm_cargo_config.display());
-    }
-    emit_rerun_for_dir(&wasm_dir.join("src"));
 
     // Build into an isolated target directory inside `OUT_DIR` so nested
     // `cargo` never deadlocks on the outer workspace target lock and
@@ -196,6 +202,12 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+
+    // Track shared guest support crates depended on by wasm/wasi and wasm/js
+    // so edits to them trigger rebuilding embedded builtins and Node bundles.
+    emit_rerun_for_crate(&manifest_dir, "../wasm/abi");
+    emit_rerun_for_crate(&manifest_dir, "../wasm/guest");
+    emit_rerun_for_crate(&manifest_dir, "../wasm/http");
 
     build_and_emit_builtin(
         &manifest_dir,
