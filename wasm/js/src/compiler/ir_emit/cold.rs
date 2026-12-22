@@ -568,9 +568,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         want: ValRepr,
     ) -> CompileResult<()> {
         if !optional && !self.is_suspendable() {
-            if self.try_emit_fluent_chain(callee, args, want)? {
-                return Ok(());
-            }
             if want == ValRepr::Discard {
                 if self.try_emit_fast_reg_call_val(callee, args, None)? {
                     return Ok(());
@@ -590,135 +587,287 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         })
     }
 
-    /// Iteratively emits fluent method/property chains (`b.b(1).b(1)...` or
-    /// `a.x.m(1).y.n(2)...`) using a single receiver WASM local so arbitrarily
-    /// long builder chains compile in O(1) Rust stack and O(1) WASM locals.
-    fn try_emit_fluent_chain(
+    /// Iteratively emits any multi-link postfix chain (`.prop`, `[key]`,
+    /// `.#priv`, `.method(args)`, `callee(args)`, optional `?.`, 4+/spread
+    /// args, and suspendable async/generator chains) in O(1) Rust stack space.
+    pub(super) fn emit_ir_postfix_chain(
         &mut self,
-        callee: &Expr,
-        args: &[CallArg],
+        expr: &Expr,
         want: ValRepr,
-    ) -> CompileResult<bool> {
-        enum Step<'a> {
-            Prop(&'a str),
-            Method(&'a str, Vec<&'a Expr>),
+    ) -> CompileResult<()> {
+        enum PostfixStep<'a> {
+            Prop {
+                name: &'a str,
+                optional: bool,
+            },
+            Elem {
+                key: &'a Expr,
+                optional: bool,
+            },
+            Private {
+                name: &'a str,
+                optional: bool,
+            },
+            MethodCall {
+                prop: &'a MemberProp,
+                mem_opt: bool,
+                args: &'a [CallArg],
+                call_opt: bool,
+            },
+            DirectCall {
+                args: &'a [CallArg],
+                call_opt: bool,
+            },
         }
 
-        fn extract_fast_args(args: &[CallArg]) -> Option<Vec<&Expr>> {
-            if args.len() > 3 {
-                return None;
-            }
-            let mut out = Vec::with_capacity(args.len());
-            for a in args {
-                let CallArg::Expr(e) = a else {
-                    return None;
-                };
-                out.push(e);
-            }
-            Some(out)
-        }
-
-        if self.has_direct_eval || self.is_direct_eval {
-            return Ok(false);
-        }
-        let Expr::Member {
-            obj,
-            prop: MemberProp::Named(outer_prop),
-            optional: false,
-        } = callee
-        else {
-            return Ok(false);
-        };
-        let Some(outer_args) = extract_fast_args(args) else {
-            return Ok(false);
-        };
-        // Only engage the fluent-chain loop when there is at least one nested
-        // non-optional method call or named property link below the outer call.
-        if !matches!(
-            obj.as_ref(),
-            Expr::Call {
-                optional: false,
-                ..
-            } | Expr::Member {
-                optional: false,
-                ..
-            }
-        ) {
-            return Ok(false);
-        }
-
-        let mut steps = vec![Step::Method(outer_prop.as_str(), outer_args)];
-        let mut base: &Expr = obj;
+        let mut steps: Vec<PostfixStep<'_>> = Vec::new();
+        let mut base = expr;
         loop {
             match base {
                 Expr::Call {
-                    callee: inner_callee,
-                    args: inner_args,
-                    optional: false,
+                    callee,
+                    args,
+                    optional,
                 } => {
-                    if let Expr::Member {
-                        obj: inner_obj,
-                        prop: MemberProp::Named(m),
-                        optional: false,
-                    } = inner_callee.as_ref()
-                        && let Some(e_args) = extract_fast_args(inner_args)
+                    if (!*optional && matches!(callee.as_ref(), Expr::Ident(id) if id == "eval"))
+                        || matches!(callee.as_ref(), Expr::SuperMember(_))
                     {
-                        steps.push(Step::Method(m.as_str(), e_args));
-                        base = inner_obj;
-                        continue;
+                        break;
                     }
-                    break;
+                    if let Expr::Member {
+                        obj,
+                        prop,
+                        optional: mem_opt,
+                    } = callee.as_ref()
+                    {
+                        steps.push(PostfixStep::MethodCall {
+                            prop,
+                            mem_opt: *mem_opt,
+                            args,
+                            call_opt: *optional,
+                        });
+                        base = obj;
+                    } else {
+                        steps.push(PostfixStep::DirectCall {
+                            args,
+                            call_opt: *optional,
+                        });
+                        base = callee;
+                    }
                 }
                 Expr::Member {
-                    obj: inner_obj,
-                    prop: MemberProp::Named(p),
-                    optional: false,
+                    obj,
+                    prop,
+                    optional,
                 } => {
-                    steps.push(Step::Prop(p.as_str()));
-                    base = inner_obj;
+                    match prop {
+                        MemberProp::Named(name) => steps.push(PostfixStep::Prop {
+                            name: name.as_str(),
+                            optional: *optional,
+                        }),
+                        MemberProp::Computed(key) => steps.push(PostfixStep::Elem {
+                            key,
+                            optional: *optional,
+                        }),
+                        MemberProp::Private(name) => steps.push(PostfixStep::Private {
+                            name: name.as_str(),
+                            optional: *optional,
+                        }),
+                    }
+                    base = obj;
                 }
                 _ => break,
             }
         }
-        if steps.len() < 2 {
-            return Ok(false);
-        }
         steps.reverse();
 
-        let mark = self.save_temps();
-        let recv_loc = self.alloc_i64_temp();
-        self.compile_expr_i64(base)?;
-        self.body.local_set(recv_loc);
-        let base_is_const = self.expr_is_const_local(base);
-        let last_idx = steps.len() - 1;
-        for (idx, step) in steps.into_iter().enumerate() {
-            match step {
-                Step::Prop(p) => {
-                    let sym = self.mc.intern_sym(p);
-                    self.emit_get_prop_ic_val(recv_loc, sym, recv_loc);
-                }
-                Step::Method(prop_name, expr_args) => {
-                    let out = if idx == last_idx && want == ValRepr::Discard {
-                        None
-                    } else {
-                        Some(recv_loc)
+        // Fast-register path for non-suspendable, non-optional chains of named
+        // properties and <=3-arg non-spread method calls (including fluent
+        // `new Map().set(...)...`, `p.then(...)...`, `s.slice(...)...`).
+        let fast_reg_ok = !self.is_suspendable()
+            && !self.has_direct_eval
+            && !self.is_direct_eval
+            && steps.iter().all(|s| match s {
+                PostfixStep::Prop {
+                    optional: false, ..
+                } => true,
+                PostfixStep::MethodCall {
+                    prop: MemberProp::Named(_),
+                    mem_opt: false,
+                    args,
+                    call_opt: false,
+                } => args.len() <= 3 && args.iter().all(|a| matches!(a, CallArg::Expr(_))),
+                _ => false,
+            });
+
+        if fast_reg_ok {
+            let all_props = steps.iter().all(|s| matches!(s, PostfixStep::Prop { .. }));
+            if all_props {
+                let res_loc = self.alloc_i64_temp();
+                let PostfixStep::Prop { name: first, .. } = steps[0] else {
+                    unreachable!();
+                };
+                self.emit_get_prop_ic_val_cse(base, first, res_loc)?;
+                for step in &steps[1..] {
+                    let PostfixStep::Prop { name, .. } = step else {
+                        unreachable!();
                     };
-                    self.emit_fast_reg_method_on_recv(
-                        recv_loc,
-                        prop_name,
-                        &expr_args,
-                        out,
-                        idx == 0 && base_is_const,
-                    )?;
+                    let sym = self.mc.intern_sym(name);
+                    self.emit_get_prop_ic_val(res_loc, sym, res_loc);
+                }
+                self.emit_deliver_local(res_loc, want);
+                self.free_i64_temp(res_loc);
+                return Ok(());
+            }
+
+            let mark = self.save_temps();
+            let recv_loc = self.alloc_i64_temp();
+            self.compile_expr_i64(base)?;
+            self.body.local_set(recv_loc);
+            let base_is_const = self.expr_is_const_local(base);
+            let last_idx = steps.len() - 1;
+            for (idx, step) in steps.into_iter().enumerate() {
+                match step {
+                    PostfixStep::Prop { name, .. } => {
+                        let sym = self.mc.intern_sym(name);
+                        self.emit_get_prop_ic_val(recv_loc, sym, recv_loc);
+                    }
+                    PostfixStep::MethodCall {
+                        prop: MemberProp::Named(prop_name),
+                        args,
+                        ..
+                    } => {
+                        let expr_args: Vec<&Expr> = args
+                            .iter()
+                            .map(|a| match a {
+                                CallArg::Expr(e) => e,
+                                CallArg::Spread(_) => unreachable!(),
+                            })
+                            .collect();
+                        let out = if idx == last_idx && want == ValRepr::Discard {
+                            None
+                        } else {
+                            Some(recv_loc)
+                        };
+                        self.emit_fast_reg_method_on_recv(
+                            recv_loc,
+                            prop_name.as_str(),
+                            &expr_args,
+                            out,
+                            idx == 0 && base_is_const,
+                        )?;
+                    }
+                    _ => unreachable!(),
                 }
             }
+            if want != ValRepr::Discard {
+                self.emit_deliver_local(recv_loc, want);
+            }
+            self.free_i64_temp(recv_loc);
+            self.restore_temps(mark);
+            return Ok(());
         }
-        if want != ValRepr::Discard {
-            self.emit_deliver_local(recv_loc, want);
-        }
-        self.free_i64_temp(recv_loc);
-        self.restore_temps(mark);
-        Ok(true)
+
+        // General iterative slot path: handles >=4 args, spread args, computed
+        // members, private fields, optional chaining, curried calls, and all
+        // suspendable (async/generator) chains in O(1) Rust stack and O(1)
+        // receiver/callee shadow slots.
+        self.with_dst_slot(want, |this, dst_slot| {
+            let this_slot = this.alloc_slot();
+            let callee_slot = this.alloc_slot();
+            this.compile_expr(base, dst_slot)?;
+            for step in steps {
+                let step_mark = this.save_temps();
+                match step {
+                    PostfixStep::Prop { name, optional } => {
+                        this.emit_copy_rel_to_rel(dst_slot, this_slot);
+                        let sym = this.mc.intern_sym(name);
+                        if optional {
+                            this.emit_optional_member_guard(this_slot, dst_slot, |this| {
+                                this.emit_get_prop_ic(this_slot, sym, dst_slot);
+                                Ok(())
+                            })?;
+                        } else {
+                            this.emit_get_prop_ic(this_slot, sym, dst_slot);
+                        }
+                    }
+                    PostfixStep::Elem { key, optional } => {
+                        this.emit_copy_rel_to_rel(dst_slot, this_slot);
+                        let emit_elem = |this: &mut Self| -> CompileResult<()> {
+                            this.compile_expr(key, callee_slot)?;
+                            this.emit_get_elem_fast(this_slot, callee_slot, dst_slot);
+                            Ok(())
+                        };
+                        if optional {
+                            this.emit_optional_member_guard(this_slot, dst_slot, emit_elem)?;
+                        } else {
+                            emit_elem(this)?;
+                        }
+                    }
+                    PostfixStep::Private { name, optional } => {
+                        this.emit_copy_rel_to_rel(dst_slot, this_slot);
+                        let emit_priv = |this: &mut Self| -> CompileResult<()> {
+                            this.emit_var_get(&format!("\0priv:{name}"), callee_slot)?;
+                            let f = this.mc.import_rt(crate::rt_abi::RtFn::PrivateGet);
+                            this.body.local_get(P_RT);
+                            this.emit_abs_slot(this_slot);
+                            this.emit_abs_slot(callee_slot);
+                            this.emit_abs_slot(dst_slot);
+                            this.body.call(f);
+                            this.emit_check_throw();
+                            Ok(())
+                        };
+                        if optional {
+                            this.emit_optional_member_guard(this_slot, dst_slot, emit_priv)?;
+                        } else {
+                            emit_priv(this)?;
+                        }
+                    }
+                    PostfixStep::MethodCall {
+                        prop,
+                        mem_opt,
+                        args,
+                        call_opt,
+                    } => {
+                        this.emit_copy_rel_to_rel(dst_slot, this_slot);
+                        if mem_opt {
+                            this.emit_optional_member_guard(this_slot, dst_slot, |this| {
+                                this.emit_member_get(this_slot, prop, callee_slot)?;
+                                this.emit_invoke_maybe_optional(
+                                    callee_slot,
+                                    this_slot,
+                                    args,
+                                    call_opt,
+                                    dst_slot,
+                                )
+                            })?;
+                        } else {
+                            this.emit_member_get(this_slot, prop, callee_slot)?;
+                            this.emit_invoke_maybe_optional(
+                                callee_slot,
+                                this_slot,
+                                args,
+                                call_opt,
+                                dst_slot,
+                            )?;
+                        }
+                    }
+                    PostfixStep::DirectCall { args, call_opt } => {
+                        this.emit_copy_rel_to_rel(dst_slot, callee_slot);
+                        this.emit_store_undefined(this_slot);
+                        this.emit_invoke_maybe_optional(
+                            callee_slot,
+                            this_slot,
+                            args,
+                            call_opt,
+                            dst_slot,
+                        )?;
+                    }
+                }
+                this.restore_temps(step_mark);
+            }
+            Ok(())
+        })
     }
 
     /// Emits a general slot-marshaled call (direct `eval`, method call with

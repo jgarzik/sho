@@ -1009,14 +1009,30 @@ fn compiler_depth_frames_and_calls() {
 
     // 3. Long flat expression chains on wasm32:
     //    - 1,000-call fluent method chain `b.b(1).b(1)...`
+    //    - 300-link Map.set, Set.add, String.slice, 4-arg, spread, a[0][0],
+    //      optional ?., curried f()(), and async method chains
     //    - 2,000-term logical chain `b===2 || b===2 || ...`
     //    - 2,000-term arithmetic chain `0+b+b+...`
     //    - 1,000-pair string concat chain `""+b+"x"+...`
     //    - 1,000-link named member chain `a.p.p.p...`
-    //    - Catchable RangeError on 600-deep non-flattened `f()()()...` (no trap!).
+    //    - Catchable RangeError on 200-deep non-flattened `x|0|0|...` (no trap!).
     let mut fluent = String::from("b");
     for _ in 0..1000 {
         fluent.push_str(".b(1)");
+    }
+    let mut map_set = String::from("new Map()");
+    let mut wide_chain = String::from("b");
+    let mut elem_chain = String::from("arr");
+    let mut opt_chain = String::from("a");
+    let mut curried = String::from("f");
+    let mut async_chain = String::from("b");
+    for i in 0..300 {
+        map_set.push_str(&format!(".set({i},{i})"));
+        wide_chain.push_str(".w(1,2,3,4)");
+        elem_chain.push_str("[0]");
+        opt_chain.push_str("?.p");
+        curried.push_str("()");
+        async_chain.push_str(".b(1)");
     }
     let mut logic = String::from("b===2");
     for _ in 1..2000 {
@@ -1034,15 +1050,23 @@ fn compiler_depth_frames_and_calls() {
     for _ in 0..1000 {
         prop_chain.push_str(".p");
     }
-    let mut curried = String::from("f");
-    for _ in 0..600 {
-        curried.push_str("()");
+    let mut deep_bit = String::from("n");
+    for _ in 0..200 {
+        deep_bit.push_str("|0");
     }
     let chains_src = format!(
         r#"(() => {{
-            let hits = 0;
-            const b = {{ b(n) {{ hits += n; return this; }} }};
+            let hits = 0, wideHits = 0, curriedHits = 0;
+            const b = {{
+                b(n) {{ hits += n; return this; }},
+                w(a, x, c, d) {{ wideHits += a + x + c + d; return this; }}
+            }};
             const f1 = {fluent} === b;
+            const mSize = ({map_set}).size;
+            const wOk = {wide_chain} === b && wideHits === 3000;
+            const arr = [];
+            arr[0] = arr;
+            const eOk = {elem_chain} === arr;
             const l1 = ((b) => {logic})(0);
             const l2 = ((b) => {logic})(2);
             const a1 = ((b) => {add})(1);
@@ -1050,13 +1074,18 @@ fn compiler_depth_frames_and_calls() {
             const a = {{}};
             a.p = a;
             const p1 = {prop_chain} === a;
+            const o1 = {opt_chain} === a;
+            const f = () => {{ curriedHits++; return f; }};
+            const cOk = {curried} === f && curriedHits === 300;
+            globalThis.__async_chain_ok = false;
+            (async () => {{ globalThis.__async_chain_ok = ({async_chain} === b); }})();
             let caught = "none";
             try {{
-                new Function("f", "return {curried};");
+                new Function("let n = 0; return {deep_bit};");
             }} catch (e) {{
                 caught = e.name;
             }}
-            return JSON.stringify([f1, hits, l1, l2, a1, s1, p1, caught]);
+            return JSON.stringify([f1, hits, mSize, wOk, eOk, l1, l2, a1, s1, p1, o1, cOk, caught]);
         }})()"#
     );
 
@@ -1065,12 +1094,14 @@ fn compiler_depth_frames_and_calls() {
         &async_src,
         "String(globalThis.__async_depth_out)",
         &chains_src,
+        "String(globalThis.__async_chain_ok)",
     ]);
     assert_eq!(replies[0], "[24,48,20,true,2,5,99,25,1]");
     assert_eq!(replies[1], "started");
     assert_eq!(replies[2], "[180,17]");
     assert_eq!(
         replies[3],
-        r#"[true,1000,false,true,2000,2000,true,"RangeError"]"#
+        r#"[true,1300,300,true,true,false,true,2000,2000,true,true,true,"RangeError"]"#
     );
+    assert_eq!(replies[4], "true");
 }

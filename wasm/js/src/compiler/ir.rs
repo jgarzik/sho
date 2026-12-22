@@ -264,6 +264,8 @@ pub(super) enum IrKind<'ast> {
     },
     /// Guarded inline fast path for `Array`/`String`/`Map`/`Set`/`Promise` methods.
     BuiltinCall { kind: BuiltinFastCall<'ast> },
+    /// Flattened multi-link postfix chain (`a.b[c]?.d(e)()` of >= 3 links).
+    PostfixChain(&'ast Expr),
     /// Call expression `callee(args)` or `callee?.(args)`.
     Call {
         callee: &'ast Expr,
@@ -788,6 +790,11 @@ impl<'ast> IrArena<'ast> {
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
             },
+            Expr::Call { .. } | Expr::Member { .. } if has_postfix_links(expr, 3) => IrNode {
+                kind: IrKind::PostfixChain(expr),
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            },
             Expr::Member {
                 obj,
                 prop: MemberProp::Named(name),
@@ -1169,6 +1176,42 @@ impl<'ast> IrArena<'ast> {
             ty: IrType::Any,
             flags: IrFlags::NONE,
         })
+    }
+}
+
+/// Returns `true` when `expr` is a left-associative postfix chain of at least
+/// `min_links` member/call steps (stopping before direct `eval(...)` or
+/// `super.prop(...)` calls whose receiver/scope semantics are special).
+fn has_postfix_links(mut expr: &Expr, min_links: usize) -> bool {
+    let mut n = 0;
+    loop {
+        match expr {
+            Expr::Call {
+                callee, optional, ..
+            } => {
+                if (!*optional && matches!(callee.as_ref(), Expr::Ident(id) if id == "eval"))
+                    || matches!(callee.as_ref(), Expr::SuperMember(_))
+                {
+                    return false;
+                }
+                n += 1;
+                if n >= min_links {
+                    return true;
+                }
+                expr = match callee.as_ref() {
+                    Expr::Member { obj, .. } => obj,
+                    other => other,
+                };
+            }
+            Expr::Member { obj, .. } => {
+                n += 1;
+                if n >= min_links {
+                    return true;
+                }
+                expr = obj;
+            }
+            _ => return false,
+        }
     }
 }
 

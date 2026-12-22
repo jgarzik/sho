@@ -586,6 +586,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
             IrKind::BuiltinCall { kind } => self.emit_ir_builtin_call(kind, want),
 
+            IrKind::PostfixChain(expr) => self.emit_ir_postfix_chain(expr, want),
+
             IrKind::Call {
                 callee,
                 args,
@@ -2121,14 +2123,76 @@ mod tests {
             assert!(len > 0, "{label} produced empty WASM");
         }
 
-        // 5. Non-flattened deep call chain `f()()()...` (600 deep) must fail
-        //    with a catchable RangeError rather than overflowing the stack.
+        // 5. All postfix chain shapes (Map.set, Set.add, Promise.then, String.slice,
+        //    4+ args, spread args, computed a[0][0], optional ?., curried f()(),
+        //    and async/generator method chains) compile in O(1) stack.
+        let mut map_set = String::from("new Map()");
+        let mut set_add = String::from("new Set()");
+        let mut prom_then = String::from("Promise.resolve(0)");
+        let mut str_slice = String::from("\"abcdefgh\"");
+        let mut wide_args = String::from("b");
+        let mut spread_args = String::from("b");
+        let mut elem_chain = String::from("a");
+        let mut opt_chain = String::from("a");
         let mut curried = String::from("f");
-        for _ in 0..600 {
+        let mut async_chain = String::from("b");
+        for _ in 0..300 {
+            map_set.push_str(".set(1,2)");
+            set_add.push_str(".add(1)");
+            prom_then.push_str(".then(x=>x)");
+            str_slice.push_str(".slice(0,8)");
+            wide_args.push_str(".m(1,2,3,4)");
+            spread_args.push_str(".m(...xs)");
+            elem_chain.push_str("[0]");
+            opt_chain.push_str("?.p");
             curried.push_str("()");
+            async_chain.push_str(".b(1)");
         }
-        let s_curried = format!("(function(f){{ return {curried}; }});");
-        let prog = parse_program(&s_curried, false).expect("parse curried");
+        for (label, src) in [
+            ("map_set", format!("(function(){{ return {map_set}; }})();")),
+            ("set_add", format!("(function(){{ return {set_add}; }})();")),
+            (
+                "prom_then",
+                format!("(function(){{ return {prom_then}; }})();"),
+            ),
+            (
+                "str_slice",
+                format!("(function(){{ return {str_slice}; }})();"),
+            ),
+            (
+                "wide_args",
+                format!("(function(b){{ return {wide_args}; }});"),
+            ),
+            (
+                "spread_args",
+                format!("(function(b,xs){{ return {spread_args}; }});"),
+            ),
+            (
+                "elem_chain",
+                format!("(function(a){{ return {elem_chain}; }});"),
+            ),
+            (
+                "opt_chain",
+                format!("(function(a){{ return {opt_chain}; }});"),
+            ),
+            ("curried", format!("(function(f){{ return {curried}; }});")),
+            (
+                "async_chain",
+                format!("(async function(b){{ return {async_chain}; }});"),
+            ),
+        ] {
+            let len = compile_wasm_len(label, &src);
+            assert!(len > 0, "{label} produced empty WASM");
+        }
+
+        // 6. Genuine non-flattened deep binary recursion (`let n=0; n|0|0|...`, 200 deep)
+        //    must still fail with a catchable RangeError rather than overflowing.
+        let mut bit_chain = String::from("n");
+        for _ in 0..200 {
+            bit_chain.push_str("|0");
+        }
+        let s_bit = format!("(function(){{ let n = 0; return {bit_chain}; }});");
+        let prog = parse_program(&s_bit, false).expect("parse bit chain");
         let err = compile_program_portable(0, &prog)
             .err()
             .expect("expected depth RangeError");
