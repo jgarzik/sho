@@ -89,7 +89,7 @@ pub(super) fn b_fs_close_sync(
     }
     // Flush any queued async SQEs (e.g. `OP_CANCEL` or `OP_NET_SHUTDOWN` on
     // this descriptor) before synchronously closing `fd` so ordering is exact.
-    if rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty()) {
+    if crate::node::node_state(&*rt).is_some_and(|n| !n.queued_sqes.is_empty()) {
         flush_queued_sqes_nonblocking(rt);
     }
     let cqe = host_ring_submit_one(GuestSqe {
@@ -235,7 +235,7 @@ pub(super) fn b_fs_read_file_sync(
     } else {
         false
     };
-    let res = match rt.node.as_ref() {
+    let res = match crate::node::node_state(&*rt) {
         Some(node) => node.fs_read_file_sync(&raw),
         None => Err(RING_EPERM),
     };
@@ -341,7 +341,7 @@ pub(super) fn b_fs_stat_sync(
 ) -> JsResult<JsValue> {
     let raw = arg_str(rt, args, 0)?;
     let nofollow = arg_bool(rt, args, 1);
-    let res = match rt.node.as_ref() {
+    let res = match crate::node::node_state(&*rt) {
         Some(node) => node.fs_stat_sync(&raw, nofollow),
         None => Err(RING_EPERM),
     };
@@ -412,9 +412,7 @@ pub(super) fn b_fs_readdir_sync(
         ));
     }
     let fd = RingFd::new(open_cqe.aux);
-    let mut buf = rt
-        .node
-        .as_mut()
+    let mut buf = crate::node::node_state_mut(&mut *rt)
         .map(|n| std::mem::take(&mut n.readdir_scratch))
         .unwrap_or_default();
     if buf.len() < 64 * 1024 {
@@ -465,7 +463,7 @@ pub(super) fn b_fs_readdir_sync(
         }
         cookie = last_off;
     }
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         node.readdir_scratch = buf;
     }
     drop(fd);
@@ -1051,9 +1049,7 @@ pub(super) fn b_fs_read_async(
     let refed = args
         .get(4)
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
-    let mut buf = rt
-        .node
-        .as_mut()
+    let mut buf = crate::node::node_state_mut(&mut *rt)
         .map_or_else(|| vec![0u8; max_len], |n| n.take_read_buf(max_len));
     let ptr = buf.as_mut_ptr() as u32;
     let len = buf.len() as u32;
@@ -1119,9 +1115,7 @@ fn on_async_read_file_open(
     // Start with a 32 KiB pooled buffer: reads <= 32 KiB files in a single read
     // + EOF check while staying comfortably within MAX_DOMAIN_INFLIGHT_IO_BYTES
     // under 128+ concurrent `fs.promises.readFile` fan-outs.
-    let mut buf = rt
-        .node
-        .as_mut()
+    let mut buf = crate::node::node_state_mut(&mut *rt)
         .map_or_else(|| vec![0u8; 32 * 1024], |n| n.take_read_buf(32 * 1024));
     let ptr = buf.as_mut_ptr() as u32;
     let len = buf.len() as u32;
@@ -1170,7 +1164,7 @@ fn on_async_read_file_chunk(
             },
         );
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         return invoke_js_cb(
@@ -1233,7 +1227,7 @@ fn on_async_read_file_chunk(
     let mut buf = std::mem::take(&mut op.buf);
     let result_val = if want_utf8 {
         if total == 0 {
-            if let Some(node) = rt.node.as_mut() {
+            if let Some(node) = crate::node::node_state_mut(&mut *rt) {
                 node.recycle_read_buf(buf);
             }
             rt.alloc_string(String::new())
@@ -1246,13 +1240,13 @@ fn on_async_read_file_chunk(
             rt.alloc_string(s)
         } else {
             let s = String::from_utf8_lossy(&buf[..total]).into_owned();
-            if let Some(node) = rt.node.as_mut() {
+            if let Some(node) = crate::node::node_state_mut(&mut *rt) {
                 node.recycle_read_buf(buf);
             }
             rt.alloc_string(s)
         }
     } else if total == 0 {
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         alloc_buffer(rt, Vec::new())?
@@ -1261,7 +1255,7 @@ fn on_async_read_file_chunk(
         alloc_buffer(rt, buf)?
     } else {
         let out = buf[..total].to_vec();
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         alloc_buffer(rt, out)?

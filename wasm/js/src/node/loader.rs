@@ -61,7 +61,7 @@ fn dirname_posix(path: &str) -> &str {
 }
 
 fn path_is_file(rt: &Runtime, abs_path: &str) -> bool {
-    let Some(node) = rt.node.as_ref() else {
+    let Some(node) = crate::node::node_state(rt) else {
         return false;
     };
     node.fs_stat_sync(abs_path, false)
@@ -69,7 +69,7 @@ fn path_is_file(rt: &Runtime, abs_path: &str) -> bool {
 }
 
 fn read_text_file(rt: &Runtime, abs_path: &str) -> Option<String> {
-    let node = rt.node.as_ref()?;
+    let node = crate::node::node_state(rt)?;
     let bytes = node.fs_read_file_sync(abs_path).ok()?;
     String::from_utf8(bytes).ok()
 }
@@ -163,7 +163,7 @@ fn build_conditions(rt: &Runtime, is_esm: bool) -> Vec<String> {
     } else {
         "require".to_owned()
     });
-    if let Some(node) = rt.node.as_ref() {
+    if let Some(node) = crate::node::node_state(rt) {
         for extra in &node.boot.conditions {
             if !c.contains(extra) {
                 c.push(extra.clone());
@@ -625,8 +625,7 @@ fn resolve_module_inner(
     }
     let spec = strip_file_url(request);
     let base_dir = if parent_dir.is_empty() {
-        rt.node
-            .as_ref()
+        crate::node::node_state(&*rt)
             .map(|n| n.cwd.clone())
             .unwrap_or_else(|| "/".to_owned())
     } else {
@@ -727,7 +726,7 @@ fn resolve_module_inner(
     })
 }
 
-/// Resolves an ESM import specifier in Node mode (`rt.node.is_some()`).
+/// Resolves an ESM import specifier in Node mode.
 pub fn resolve_node_esm_specifier(
     rt: &mut Runtime,
     referrer: Option<&str>,
@@ -751,7 +750,7 @@ pub fn resolve_node_esm_specifier(
         .as_deref()
         .filter(|p| p.starts_with('/'))
         .map(dirname_posix)
-        .or_else(|| rt.node.as_ref().map(|n| n.cwd.as_str()))
+        .or_else(|| crate::node::node_state(&*rt).map(|n| n.cwd.as_str()))
         .unwrap_or("/")
         .to_owned();
 
@@ -856,7 +855,7 @@ pub fn synthesize_evaluated_module_record(
 }
 
 /// Attempts to load `spec` on demand for `modules.rs::parse_graph` when running
-/// under `shojs` (`rt.node.is_some()`).
+/// under `shojs`.
 ///
 /// Returns `Ok(true)` if a synthetic `ModuleRecord` was registered directly
 /// (skipping JS ESM parsing), `Ok(false)` if UTF-8 ESM source was placed into
@@ -865,9 +864,7 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
     // 1. Built-in `node:*` module
     if let Some(bare) = spec.strip_prefix("node:") {
         crate::node::ensure_node_globals_loaded(rt)?;
-        let loader_fn = rt
-            .node
-            .as_ref()
+        let loader_fn = crate::node::node_state(&*rt)
             .and_then(|n| n.roots.get("loadBuiltin").copied())
             .unwrap_or(JsValue::UNDEFINED);
         if !rt.is_callable(loader_fn) {
@@ -897,7 +894,7 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
     // 3. WebAssembly module (`.wasm`)
     if spec.ends_with(".wasm") {
         let bytes = {
-            let Some(node) = rt.node.as_ref() else {
+            let Some(node) = crate::node::node_state(&*rt) else {
                 rt.throw_syntax_error(&format!("Cannot find module '{spec}'"));
                 return Err(JsThrow);
             };
@@ -935,9 +932,7 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
         spec.ends_with(".cjs") || (spec.ends_with(".js") && !nearest_package_is_esm(rt, spec));
     if is_cjs {
         crate::node::ensure_node_globals_loaded(rt)?;
-        let req_fn = rt
-            .node
-            .as_ref()
+        let req_fn = crate::node::node_state(&*rt)
             .and_then(|n| n.roots.get("requireFromEsm").copied())
             .unwrap_or(JsValue::UNDEFINED);
         if rt.is_callable(req_fn) {

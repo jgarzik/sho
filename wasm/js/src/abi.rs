@@ -3408,12 +3408,8 @@ fn send_reply_exit(out_handle: i32, code: i32, body: &str) {
 }
 
 fn send_exception_or_exit(rt: &mut Runtime, out_handle: i32, drain_loop_on_error: bool) {
-    if let Some(code) = rt
-        .node
-        .as_ref()
-        .filter(|n| n.exited)
-        .map(|n| n.exit_code.unwrap_or(0))
-    {
+    if rt.is_exiting() {
+        let code = rt.host_exit_code().unwrap_or(0);
         rt.pending_exception = JsValue::UNDEFINED;
         send_reply_exit(out_handle, code, "undefined");
         return;
@@ -3482,20 +3478,16 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 crate::builtins::install_test262_host(&mut rt);
                 send_reply_value(out_handle, "ok");
             }
-            SessionReq::NodeHost(payload) => {
-                let boot = crate::node::NodeBootConfig::parse_framed(payload);
-                match crate::node::install_node_host(&mut rt, boot) {
-                    Ok(()) => send_reply_value(out_handle, "ok"),
-                    Err(JsThrow) => {
-                        if rt.is_exiting() {
-                            let code = rt.node.as_ref().and_then(|n| n.exit_code).unwrap_or(0);
-                            send_reply_exit(out_handle, code, "");
-                        } else {
-                            send_exception_or_exit(&mut rt, out_handle, false);
-                        }
+            SessionReq::NodeHost(payload) => match crate::node::boot_node_host(&mut rt, payload) {
+                Ok(()) => send_reply_value(out_handle, "ok"),
+                Err(JsThrow) => {
+                    if rt.is_exiting() {
+                        send_reply_exit(out_handle, rt.host_exit_code().unwrap_or(0), "");
+                    } else {
+                        send_exception_or_exit(&mut rt, out_handle, false);
                     }
                 }
-            }
+            },
             SessionReq::SetBase(raw) => {
                 let spec = raw.trim();
                 rt.script_base_spec = if spec.is_empty() {
@@ -3506,11 +3498,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 send_reply_value(out_handle, "ok");
             }
             SessionReq::RegisterModule { spec, source } => {
-                let clean = if rt.node.is_some() {
-                    crate::node::strip_shebang(source)
-                } else {
-                    source
-                };
+                let clean = rt.preprocess_source(source);
                 rt.module_sources.insert(spec.to_owned(), clean.to_owned());
                 send_reply_value(out_handle, "ok");
             }
@@ -3518,7 +3506,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim()) {
                     Ok(_ns) => match rt.run_event_loop() {
                         Ok(()) => {
-                            if let Some(code) = rt.node.as_ref().and_then(|n| n.exit_code) {
+                            if let Some(code) = rt.host_exit_code() {
                                 send_reply_exit(out_handle, code, "undefined");
                             } else {
                                 send_reply_value(out_handle, "undefined");
@@ -3530,13 +3518,9 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 }
             }
             SessionReq::EvalScript(script) => {
-                let exec_src = if rt.node.is_some() {
-                    crate::node::strip_shebang(script)
-                } else {
-                    script
-                };
-                let eval_res = if rt.node.is_some() {
-                    match crate::node::try_run_cjs_entry(&mut rt, exec_src) {
+                let exec_src = rt.preprocess_source(script);
+                let eval_res = if let Some(run_entry) = rt.host_hooks.on_run_script_entry {
+                    match run_entry(&mut rt, exec_src) {
                         Ok(Some(v)) => Ok(v),
                         Ok(None) => eval_script_source(&mut rt, exec_src, false),
                         Err(JsThrow) => Err(JsThrow),
@@ -3551,7 +3535,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                         match rt.run_event_loop() {
                             Ok(()) => {
                                 let formatted = rt.format_display(val);
-                                if let Some(code) = rt.node.as_ref().and_then(|n| n.exit_code) {
+                                if let Some(code) = rt.host_exit_code() {
                                     send_reply_exit(out_handle, code, &formatted);
                                 } else {
                                     send_reply_value(out_handle, &formatted);

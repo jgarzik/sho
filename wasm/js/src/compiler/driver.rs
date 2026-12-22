@@ -12,12 +12,10 @@ use crate::runtime::{
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
 use super::aot_meta::decode_program_meta;
-use super::{
-    CompiledProgram, EnvVarInfo, ModuleCompiler, NUM_AOT_NODE_BUNDLES, compile_program_to_wasm,
-};
+use super::{CompiledProgram, EnvVarInfo, ModuleCompiler, compile_program_to_wasm};
 
 fn reserve_script_id(rt: &mut Runtime) -> u32 {
-    let base = NUM_AOT_NODE_BUNDLES as usize;
+    let base = rt.reserved_aot_scripts as usize;
     if rt.scripts.len() < base {
         rt.scripts.resize(base, None);
     }
@@ -516,19 +514,23 @@ pub fn delazify_function(
 }
 
 /// Instantiates and executes a host-provided precompiled AOT script bundle
-/// (`mod_id`, `meta_bytes`) at its fixed reserved `script_id` (`0..NUM_AOT_NODE_BUNDLES`).
+/// (`mod_id`, `meta_bytes`) at its fixed reserved `script_id` (`0..rt.reserved_aot_scripts`).
 pub fn eval_precompiled_script(
     rt: &mut Runtime,
     script_id: u32,
     mod_id: u32,
     meta_bytes: &[u8],
 ) -> JsResult<JsValue> {
-    if script_id >= NUM_AOT_NODE_BUNDLES {
+    if script_id >= rt.reserved_aot_scripts
+        || rt
+            .scripts
+            .get(script_id as usize)
+            .is_some_and(Option::is_some)
+    {
         let _ = host_module_unload(mod_id);
         rt.throw_range_error("Invalid precompiled AOT bundle script ID");
         return Err(JsThrow);
     }
-    rt.reserved_aot_scripts = rt.reserved_aot_scripts.max(NUM_AOT_NODE_BUNDLES);
     let Some(meta) = decode_program_meta(meta_bytes) else {
         let _ = host_module_unload(mod_id);
         rt.throw_range_error("Invalid precompiled AOT bundle metadata");

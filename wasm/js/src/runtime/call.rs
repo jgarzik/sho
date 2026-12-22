@@ -17,11 +17,11 @@ impl Runtime {
     // Function Call & Construct
     // -----------------------------------------------------------------------
 
-    /// Returns `true` when Node.js `process.exit()` has been invoked and the
+    /// Returns `true` when the host has requested an immediate exit and the
     /// current execution must unwind without running catch/finally/microtasks.
     #[inline]
     pub fn is_exiting(&self) -> bool {
-        self.node.as_ref().is_some_and(|n| n.exited)
+        self.exiting
     }
 
     /// Compiles a lazily pre-parsed function on first invocation (or reuses a

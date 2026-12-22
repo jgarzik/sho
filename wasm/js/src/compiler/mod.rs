@@ -96,11 +96,6 @@ pub struct PendingFuncMeta {
     pub name: String,
 }
 
-/// Number of reserved `Runtime::scripts` slots (`0..NUM_AOT_NODE_BUNDLES`)
-/// dedicated to build-time AOT-compiled Node/Web JS bundles so their baked-in
-/// `script_id` never collides with dynamically compiled user scripts.
-pub const NUM_AOT_NODE_BUNDLES: u32 = crate::node::NODE_BUNDLE_SOURCES.len() as u32;
-
 /// Self-contained compiled WebAssembly module produced from a JS [`Program`].
 pub struct CompiledProgram {
     pub wasm: Vec<u8>,

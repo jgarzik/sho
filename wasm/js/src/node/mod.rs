@@ -490,7 +490,7 @@ impl HttpAtomCache {
         }
     }
 
-    pub fn trace_roots(&self, out: &mut Vec<crate::value::GcRoot>) {
+    pub fn trace_roots(&self, tracer: &mut crate::ext::HostTracer<'_>) {
         for v in [
             self.s_11,
             self.s_10,
@@ -513,14 +513,12 @@ impl HttpAtomCache {
             self.s_te_h,
             self.s_date_h,
         ] {
-            if let Some(r) = v.as_gc_root() {
-                out.push(r);
-            }
+            tracer.mark_value(v);
         }
     }
 }
 
-/// Active Node.js host state owned by `Runtime::node` when booted by `shojs`.
+/// Active Node.js host state owned by `Runtime::host_state` when booted by `shojs`.
 pub struct NodeState {
     pub boot: NodeBootConfig,
     pub argv: Vec<String>,
@@ -532,7 +530,6 @@ pub struct NodeState {
     pub stdout_handle: u32,
     pub stderr_handle: u32,
     pub exit_code: Option<i32>,
-    pub exited: bool,
     pub next_tick_queue: VecDeque<(JsValue, Vec<JsValue>)>,
     pub immediate_queue: VecDeque<ImmediateEntry>,
     pub next_immediate_id: u32,
@@ -612,7 +609,6 @@ impl NodeState {
             stdout_handle,
             stderr_handle,
             exit_code: None,
-            exited: false,
             next_tick_queue: VecDeque::new(),
             immediate_queue: VecDeque::new(),
             next_immediate_id: 1,
@@ -671,58 +667,40 @@ impl NodeState {
         id
     }
 
-    pub fn trace_roots(&self, out: &mut Vec<crate::value::GcRoot>) {
+    pub fn trace_roots(&self, tracer: &mut crate::ext::HostTracer<'_>) {
         for (cb, args) in &self.next_tick_queue {
-            if let Some(r) = cb.as_gc_root() {
-                out.push(r);
-            }
+            tracer.mark_value(*cb);
             for &a in args {
-                if let Some(r) = a.as_gc_root() {
-                    out.push(r);
-                }
+                tracer.mark_value(a);
             }
         }
         for imm in &self.immediate_queue {
-            if let Some(r) = imm.callback.as_gc_root() {
-                out.push(r);
-            }
+            tracer.mark_value(imm.callback);
             for &a in &imm.args {
-                if let Some(r) = a.as_gc_root() {
-                    out.push(r);
-                }
+                tracer.mark_value(a);
             }
         }
         for op in self.async_ops.values() {
-            if let Some(r) = op.js_cb.as_gc_root() {
-                out.push(r);
-            }
-            if let Some(r) = op.js_aux.as_gc_root() {
-                out.push(r);
-            }
-            if let Some(r) = op.js_extra.as_gc_root() {
-                out.push(r);
-            }
+            tracer.mark_value(op.js_cb);
+            tracer.mark_value(op.js_aux);
+            tracer.mark_value(op.js_extra);
         }
         for &v in self.roots.values() {
-            if let Some(r) = v.as_gc_root() {
-                out.push(r);
-            }
+            tracer.mark_value(v);
         }
         for bindings in self.vm_lex_envs.values() {
             for &(val, _) in bindings.values() {
-                if let Some(r) = val.as_gc_root() {
-                    out.push(r);
-                }
+                tracer.mark_value(val);
             }
         }
-        if let Some(r) = self.uncaught_error.and_then(JsValue::as_gc_root) {
-            out.push(r);
+        if let Some(exc) = self.uncaught_error {
+            tracer.mark_value(exc);
         }
         for &prom_ref in &self.unhandled_rejections {
-            out.push(crate::value::GcRoot::Object(prom_ref));
+            tracer.mark_ref(prom_ref);
         }
         if let Some(ref atoms) = self.http_atoms {
-            atoms.trace_roots(out);
+            atoms.trace_roots(tracer);
         }
     }
 
@@ -1186,17 +1164,13 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
     }
     let src = NODE_BUNDLE_SOURCES[bundle_id as usize].1;
     let bit = 1u32 << bundle_id;
-    if rt
-        .node
-        .as_ref()
-        .is_none_or(|n| (n.loaded_bundles & bit) != 0)
-    {
+    if node_state(&*rt).is_none_or(|n| (n.loaded_bundles & bit) != 0) {
         return Ok(());
     }
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = node_state_mut(&mut *rt) {
         node.loaded_bundles |= bit;
     }
-    let (binding, internal) = match rt.node.as_ref() {
+    let (binding, internal) = match node_state(&*rt) {
         Some(n) => (
             n.roots
                 .get("binding")
@@ -1219,7 +1193,7 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
         Ok(())
     };
     if res.is_err()
-        && let Some(node) = rt.node.as_mut()
+        && let Some(node) = node_state_mut(&mut *rt)
     {
         node.loaded_bundles &= !bit;
     }
@@ -1358,17 +1332,15 @@ fn fast_console_dispatch(
     method: &str,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let globals_loaded = rt.node.as_ref().is_some_and(|n| n.globals_loaded);
+    let globals_loaded = node_state(&*rt).is_some_and(|n| n.globals_loaded);
     if !globals_loaded && let Some(line) = try_fast_format_console(rt, args) {
-        if let Some(node) = rt.node.as_ref() {
+        if let Some(node) = node_state(&*rt) {
             node.write_stdio(is_stderr, line.as_bytes());
         }
         return Ok(JsValue::UNDEFINED);
     }
     ensure_node_globals_loaded(rt)?;
-    let real_console = rt
-        .node
-        .as_ref()
+    let real_console = node_state(&*rt)
         .and_then(|n| n.roots.get("defaultConsole").copied())
         .unwrap_or(JsValue::UNDEFINED);
     let sym = rt.interner.intern(method);
@@ -1423,9 +1395,7 @@ fn fast_console_err(
 
 fn real_console_val(rt: &mut Runtime) -> JsResult<JsValue> {
     ensure_node_globals_loaded(rt)?;
-    Ok(rt
-        .node
-        .as_ref()
+    Ok(node_state(&*rt)
         .and_then(|n| n.roots.get("defaultConsole").copied())
         .unwrap_or(JsValue::UNDEFINED))
 }
@@ -1437,7 +1407,7 @@ fn fast_console_hook_get(
     key: SymId,
     _receiver: JsValue,
 ) -> JsResult<HostPropResult<JsValue>> {
-    let globals_loaded = rt.node.as_ref().is_some_and(|n| n.globals_loaded);
+    let globals_loaded = node_state(&*rt).is_some_and(|n| n.globals_loaded);
     if !globals_loaded && let Some(name) = rt.interner.try_get(key) {
         let root_key = match name {
             "log" => Some("fastConsoleLog"),
@@ -1448,7 +1418,7 @@ fn fast_console_hook_get(
             _ => None,
         };
         if let Some(rk) = root_key
-            && let Some(f) = rt.node.as_ref().and_then(|n| n.roots.get(rk).copied())
+            && let Some(f) = node_state(&*rt).and_then(|n| n.roots.get(rk).copied())
         {
             return Ok(HostPropResult::Handled(f));
         }
@@ -1559,7 +1529,7 @@ enum SavedGlobalProp {
 /// global, CommonJS entry, or `node:*` ESM import. Zero cost for pure JS +
 /// primitive `console.log` cold startups.
 pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
-    let Some(node) = rt.node.as_mut() else {
+    let Some(node) = node_state_mut(&mut *rt) else {
         return Ok(());
     };
     if node.globals_loaded || node.loading_globals {
@@ -1570,10 +1540,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
     let global_obj = rt.global_obj;
     let global_val = JsValue::from_object(global_obj);
     let sym_console = rt.interner.intern("console");
-    let fast_console_val = rt
-        .node
-        .as_ref()
-        .and_then(|n| n.roots.get("fastConsole").copied());
+    let fast_console_val = node_state(&*rt).and_then(|n| n.roots.get("fastConsole").copied());
 
     let mut rt = rt.shadow_scope();
     let res = (|| -> JsResult<()> {
@@ -1581,9 +1548,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
         // both data and accessor descriptors) on lazy globals and `console`,
         // then strip our temporary native lazy accessors so `GLOBALS_JS` installs
         // its real values cleanly without re-entering our setters.
-        let lazy_getters = rt
-            .node
-            .as_ref()
+        let lazy_getters = node_state(&rt)
             .map(|n| n.lazy_global_getters.clone())
             .unwrap_or_default();
         let mut saved_overrides: Vec<SavedGlobalProp> = Vec::new();
@@ -1669,7 +1634,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
         rt.root(init_fn)?;
         rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
         let default_console = rt.get_property_sym(global_val, sym_console)?;
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = node_state_mut(&mut rt) {
             node.roots.insert("binding".to_owned(), binding);
             node.roots
                 .insert("defaultConsole".to_owned(), default_console);
@@ -1677,20 +1642,18 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
             node.globals_loaded = true;
             node.loading_globals = false;
         }
-        if let Some((pending_mod, pending_req)) = rt.node.as_ref().and_then(|n| {
+        if let Some((pending_mod, pending_req)) = node_state(&rt).and_then(|n| {
             Some((
                 n.roots.get("pendingMainMod").copied()?,
                 n.roots.get("pendingMainReq").copied()?,
             ))
-        }) && let Some(adopt_fn) = rt
-            .node
-            .as_ref()
-            .and_then(|n| n.roots.get("adoptMainModule").copied())
+        }) && let Some(adopt_fn) =
+            node_state(&rt).and_then(|n| n.roots.get("adoptMainModule").copied())
             && rt.is_callable(adopt_fn)
         {
             let real_req =
                 rt.call_value(adopt_fn, JsValue::UNDEFINED, &[pending_mod, pending_req])?;
-            if let Some(node) = rt.node.as_mut() {
+            if let Some(node) = node_state_mut(&mut rt) {
                 node.roots.insert("adoptedMainReq".to_owned(), real_req);
             }
         }
@@ -1708,7 +1671,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
     })();
 
     if res.is_err()
-        && let Some(node) = rt.node.as_mut()
+        && let Some(node) = node_state_mut(&mut rt)
     {
         node.loading_globals = false;
     }
@@ -1716,11 +1679,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
 }
 
 fn drain_node_next_ticks_hook(rt: &mut Runtime) -> JsResult<bool> {
-    if !rt
-        .node
-        .as_ref()
-        .is_some_and(|n| !n.exited && !n.next_tick_queue.is_empty())
-    {
+    if rt.is_exiting() || !node_state(rt).is_some_and(|n| !n.next_tick_queue.is_empty()) {
         return Ok(false);
     }
     drain_next_ticks(rt)?;
@@ -1728,34 +1687,69 @@ fn drain_node_next_ticks_hook(rt: &mut Runtime) -> JsResult<bool> {
 }
 
 fn record_node_unhandled_rejection(rt: &mut Runtime, promise: GcRef) {
-    if let Some(node) = rt.node.as_mut()
-        && !node.exited
+    if !rt.is_exiting()
+        && let Some(node) = node_state_mut(rt)
     {
         node.unhandled_rejections.push_back(promise);
     }
 }
 
 fn clear_node_unhandled_rejection(rt: &mut Runtime, promise: GcRef) {
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = node_state_mut(rt) {
         node.unhandled_rejections.retain(|&r| r != promise);
     }
 }
 
 fn record_node_uncaught_error(rt: &mut Runtime, exc: JsValue) {
-    if let Some(node) = rt.node.as_mut()
+    if let Some(node) = node_state_mut(rt)
         && node.uncaught_error.is_none()
     {
         node.uncaught_error = Some(exc);
     }
 }
 
+impl crate::ext::HostState for NodeState {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn trace_roots(&self, tracer: &mut crate::ext::HostTracer<'_>) {
+        NodeState::trace_roots(self, tracer);
+    }
+    fn sweep_weak_refs(&mut self, is_live: &dyn Fn(GcRef) -> bool) {
+        self.vm_lex_envs
+            .retain(|&sandbox_ref, _| is_live(sandbox_ref));
+    }
+    fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+}
+
+#[inline]
+pub(crate) fn node_state(rt: &Runtime) -> Option<&NodeState> {
+    rt.host_state::<NodeState>()
+}
+
+#[inline]
+pub(crate) fn node_state_mut(rt: &mut Runtime) -> Option<&mut NodeState> {
+    rt.host_state_mut::<NodeState>()
+}
+
+/// Parses a framed `NodeHost` boot payload and installs the Node.js host on `rt`.
+pub fn boot_node_host(rt: &mut Runtime, payload: &[u8]) -> JsResult<()> {
+    install_node_host(rt, NodeBootConfig::parse_framed(payload))
+}
+
 /// Installs the opt-in Node.js runtime state, native fast `console`, and lazy
-/// global accessors on `rt` (invoked on `\0NODE_HOST\n`), deferring `GLOBALS_JS`
-/// compilation until first Node/Web global or module access.
+/// global accessors on `rt`, deferring `GLOBALS_JS` compilation until first
+/// Node/Web global or module access.
 pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()> {
     let eager_load = !boot.preloads.is_empty() || boot.worker_id != 0;
     let state = NodeState::from_boot(boot);
-    rt.node = Some(Box::new(state));
+    rt.reserve_aot_script_slots(NODE_BUNDLE_SOURCES.len() as u32);
+    rt.set_host_state(Box::new(state));
     rt.host_hooks.on_drive_event_loop = Some(drive_node_event_loop);
     rt.host_hooks.on_drain_host_ticks = Some(drain_node_next_ticks_hook);
     rt.host_hooks.on_unhandled_rejection = Some(record_node_unhandled_rejection);
@@ -1764,6 +1758,8 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     rt.host_hooks.on_resolve_module = Some(loader::resolve_node_esm_specifier);
     rt.host_hooks.on_load_module = Some(loader::load_node_esm_or_synthetic);
     rt.host_hooks.import_meta_file_urls = true;
+    rt.host_hooks.on_preprocess_source = Some(strip_shebang);
+    rt.host_hooks.on_run_script_entry = Some(try_run_cjs_entry);
 
     let global_obj = rt.global_obj;
     let sym_global = rt.interner.intern("global");
@@ -1776,9 +1772,7 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
 
     if eager_load {
         ensure_node_globals_loaded(rt)?;
-        let run_preloads = rt
-            .node
-            .as_ref()
+        let run_preloads = node_state(&*rt)
             .and_then(|n| n.roots.get("runPreloads").copied())
             .unwrap_or(JsValue::UNDEFINED);
         if rt.is_callable(run_preloads) {
@@ -1808,7 +1802,7 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     let fast_console = JsValue::from_object(rt.alloc_host_object(cls_id, 0, Some(proto)));
     rt.root(fast_console)?;
 
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = node_state_mut(&mut rt) {
         node.roots.insert("fastConsole".to_owned(), fast_console);
         for (root_key, fn_val) in method_vals {
             node.roots.insert(root_key.to_owned(), fn_val);
@@ -1832,7 +1826,7 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
         let setter = JsValue::from_object(rt.alloc_host_fn(name, s_id, 1, false));
         rt.root(setter)?;
         let sym = rt.interner.intern(name);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = node_state_mut(&mut rt) {
             node.lazy_global_getters.insert(sym, getter_ref);
         }
         rt.define_own_accessor_property(
@@ -1861,9 +1855,7 @@ fn lazy_cjs_require(
     _: bool,
 ) -> JsResult<JsValue> {
     ensure_node_globals_loaded(rt)?;
-    let real_req = rt
-        .node
-        .as_ref()
+    let real_req = node_state(&*rt)
         .and_then(|n| n.roots.get("adoptedMainReq").copied())
         .unwrap_or(JsValue::UNDEFINED);
     rt.call_value(real_req, JsValue::UNDEFINED, args)
@@ -1871,9 +1863,7 @@ fn lazy_cjs_require(
 
 fn lazy_req_prop_get(rt: &mut Runtime, prop: &str) -> JsResult<JsValue> {
     ensure_node_globals_loaded(rt)?;
-    let req = rt
-        .node
-        .as_ref()
+    let req = node_state(&*rt)
         .and_then(|n| n.roots.get("pendingMainReq").copied())
         .unwrap_or(JsValue::UNDEFINED);
     let sym = rt.interner.intern(prop);
@@ -1912,7 +1902,7 @@ fn lazy_req_ext_get(
 /// `Ok(Some(val))` if handled as a CJS file or `Ok(None)` to fall through to
 /// standard script evaluation (`-e`/`-p`/REPL).
 pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue>> {
-    let entry_opt = rt.node.as_mut().and_then(|n| {
+    let entry_opt = node_state_mut(&mut *rt).and_then(|n| {
         if !n.entry_ran
             && matches!(n.boot.mode.as_str(), "commonjs" | "cjs")
             && n.boot.entry_path.is_some()
@@ -1928,10 +1918,8 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
     };
 
     // If `GLOBALS_JS` is already loaded (e.g., via `--require`), delegate to `runCjsFile`.
-    if rt.node.as_ref().is_some_and(|n| n.globals_loaded) {
-        let run_fn = rt
-            .node
-            .as_ref()
+    if node_state(&*rt).is_some_and(|n| n.globals_loaded) {
+        let run_fn = node_state(&*rt)
             .and_then(|n| n.roots.get("runCjsFile").copied())
             .unwrap_or(JsValue::UNDEFINED);
         if !rt.is_callable(run_fn) {
@@ -2013,7 +2001,7 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
         rt.define_own_data_property(mod_ref, sym, v, PropertyAttrs::DATA_DEFAULT);
     }
 
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = node_state_mut(&mut rt) {
         node.roots.insert("pendingMainMod".to_owned(), mod_val);
         node.roots.insert("pendingMainReq".to_owned(), req_val);
     }
@@ -2042,12 +2030,10 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
 
 /// Invokes a zero-arg Node lifecycle hook (`emitBeforeExit` / `emitExit`).
 fn invoke_node_lifecycle_hook(rt: &mut Runtime, name: &str) -> JsResult<()> {
-    if rt.node.as_ref().is_none_or(|n| !n.globals_loaded) {
+    if node_state(&*rt).is_none_or(|n| !n.globals_loaded) {
         return Ok(());
     }
-    let cb = rt
-        .node
-        .as_ref()
+    let cb = node_state(&*rt)
         .and_then(|n| n.roots.get(name).copied())
         .unwrap_or(JsValue::UNDEFINED);
     if !rt.is_callable(cb) {
@@ -2061,13 +2047,10 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
     const MAX_TICKS: usize = 100_000;
     let mut count = 0usize;
     while count < MAX_TICKS {
-        let next = rt.node.as_mut().and_then(|n| {
-            if n.exited {
-                None
-            } else {
-                n.next_tick_queue.pop_front()
-            }
-        });
+        if rt.is_exiting() {
+            break;
+        }
+        let next = node_state_mut(rt).and_then(|n| n.next_tick_queue.pop_front());
         let Some((cb, args)) = next else {
             break;
         };
@@ -2095,10 +2078,10 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
 
 /// Invokes a boolean-returning Node lifecycle hook registered via `b.setNodeHook`.
 fn invoke_node_bool_hook(rt: &mut Runtime, name: &str, args: &[JsValue]) -> JsResult<bool> {
-    if rt.node.as_ref().is_none_or(|n| !n.globals_loaded) {
+    if node_state(&*rt).is_none_or(|n| !n.globals_loaded) {
         return Ok(false);
     }
-    let hook = rt.node.as_ref().and_then(|n| n.roots.get(name).copied());
+    let hook = node_state(&*rt).and_then(|n| n.roots.get(name).copied());
     let Some(fn_val) = hook else {
         return Ok(false);
     };
@@ -2133,7 +2116,7 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
                 return Ok(());
             }
             let err = rt.take_exception();
-            if let Some(node) = rt.node.as_mut()
+            if let Some(node) = node_state_mut(&mut *rt)
                 && node.uncaught_error.is_none()
             {
                 node.uncaught_error = Some(err);
@@ -2143,7 +2126,7 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
         if rt.is_exiting() {
             return Ok(());
         }
-        if let Some(err) = rt.node.as_mut().and_then(|n| n.uncaught_error.take()) {
+        if let Some(err) = node_state_mut(&mut *rt).and_then(|n| n.uncaught_error.take()) {
             let handled = rt.with_shadow_scope(|rt| {
                 rt.root_push(err)?;
                 invoke_node_bool_hook(rt, "emitUncaughtException", &[err])
@@ -2159,10 +2142,7 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
         }
         // Pop one rejected promise at a time so any remaining entries stay
         // GC-rooted in `NodeState::unhandled_rejections` while JS listeners run.
-        let next_prom = rt
-            .node
-            .as_mut()
-            .and_then(|n| n.unhandled_rejections.pop_front());
+        let next_prom = node_state_mut(&mut *rt).and_then(|n| n.unhandled_rejections.pop_front());
         if let Some(prom_ref) = next_prom {
             let reason_opt = match &mut rt.heap.get_object_mut(prom_ref).kind {
                 crate::gc::ObjectKind::Promise(p)
@@ -2190,7 +2170,7 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
             }
             continue;
         }
-        let has_more = rt.node.as_ref().is_some_and(|n| {
+        let has_more = node_state(&*rt).is_some_and(|n| {
             !n.next_tick_queue.is_empty()
                 || n.uncaught_error.is_some()
                 || !n.unhandled_rejections.is_empty()
@@ -2215,11 +2195,11 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
     let mut stashed = Vec::new();
 
     loop {
-        if rt.node.as_ref().is_some_and(|n| n.exited) {
+        if rt.is_exiting() {
             break;
         }
         drain_turn_queues(rt)?;
-        if rt.node.as_ref().is_some_and(|n| n.exited) {
+        if rt.is_exiting() {
             break;
         }
 
@@ -2244,7 +2224,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 let res = invoke_timer_entry(rt, &entry);
                 capture_callback_result(rt, res)?;
                 drain_turn_queues(rt)?;
-                if rt.node.as_ref().is_some_and(|n| n.exited) {
+                if rt.is_exiting() {
                     return Ok(());
                 }
             }
@@ -2255,15 +2235,10 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
         //    ready I/O completions are never starved by `setImmediate`/0ms timer loops.
         stashed.clear();
         host_drain_stashed_cqes(&mut stashed);
-        let has_immediates = rt
-            .node
-            .as_ref()
-            .is_some_and(|n| !n.immediate_queue.is_empty());
-        let has_queued = rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty());
-        let has_inflight_io = rt
-            .node
-            .as_ref()
-            .is_some_and(|n| !n.async_ops.is_empty() || n.armed_timer_ud.is_some());
+        let has_immediates = node_state(&*rt).is_some_and(|n| !n.immediate_queue.is_empty());
+        let has_queued = node_state(&*rt).is_some_and(|n| !n.queued_sqes.is_empty());
+        let has_inflight_io =
+            node_state(&*rt).is_some_and(|n| !n.async_ops.is_empty() || n.armed_timer_ud.is_some());
         if stashed.is_empty() && (fired_timer || has_immediates) {
             if has_queued {
                 flush_queued_sqes_nonblocking(rt);
@@ -2280,7 +2255,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
         if !stashed.is_empty() {
             for i in 0..stashed.len() {
                 let cqe = stashed[i];
-                if let Some(node) = rt.node.as_mut()
+                if let Some(node) = node_state_mut(&mut *rt)
                     && node.armed_timer_ud == Some(cqe.user_data)
                 {
                     node.armed_timer_ud = None;
@@ -2293,7 +2268,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 dispatched_cqe = true;
                 let res = dispatch_async_cqe(rt, cqe);
                 let step = capture_callback_result(rt, res).and_then(|()| drain_turn_queues(rt));
-                if step.is_err() || rt.node.as_ref().is_some_and(|n| n.exited) {
+                if step.is_err() || rt.is_exiting() {
                     if i + 1 < stashed.len() {
                         host_unstash_cqes_front(&stashed[i + 1..]);
                     }
@@ -2306,10 +2281,12 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
 
         // 3. Fire one batch of `setImmediate` callbacks, popping one entry at a
         //    time so remaining queued entries stay GC-rooted in `immediate_queue`.
-        let imm_batch = rt.node.as_ref().map_or(0, |n| n.immediate_queue.len());
+        let imm_batch = node_state(&*rt).map_or(0, |n| n.immediate_queue.len());
         if imm_batch > 0 {
             for _ in 0..imm_batch {
-                let Some(imm) = rt.node.as_mut().and_then(|n| n.immediate_queue.pop_front()) else {
+                let Some(imm) =
+                    node_state_mut(&mut *rt).and_then(|n| n.immediate_queue.pop_front())
+                else {
                     break;
                 };
                 let saved_sp = rt.shadow.sp();
@@ -2332,7 +2309,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 rt.shadow.pop_to(saved_sp);
                 capture_callback_result(rt, res)?;
                 drain_turn_queues(rt)?;
-                if rt.node.as_ref().is_some_and(|n| n.exited) {
+                if rt.is_exiting() {
                     return Ok(());
                 }
             }
@@ -2345,34 +2322,29 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
 
         // 4. Determine whether any ref'd work keeps the event loop alive.
         let has_refed_timers = rt.timers.iter().any(|t| t.refed);
-        let has_refed_io = rt
-            .node
-            .as_ref()
-            .is_some_and(|n| n.has_refed_async_ops() || n.has_refed_immediates());
-        let has_next_ticks = rt
-            .node
-            .as_ref()
-            .is_some_and(|n| !n.next_tick_queue.is_empty());
+        let has_refed_io =
+            node_state(&*rt).is_some_and(|n| n.has_refed_async_ops() || n.has_refed_immediates());
+        let has_next_ticks = node_state(&*rt).is_some_and(|n| !n.next_tick_queue.is_empty());
         if has_next_ticks {
             continue;
         }
         if !has_refed_timers && !has_refed_io {
             // Flush any trailing fire-and-forget SQEs (e.g. `OP_IO_CLOSE`) before
             // firing lifecycle hooks or returning to REPL/exit.
-            if rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty()) {
+            if node_state(&*rt).is_some_and(|n| !n.queued_sqes.is_empty()) {
                 flush_queued_sqes_nonblocking(rt);
             }
             // Fire `process.emit('beforeExit')` once when the loop empties; if
             // listeners schedule new work, continue looping.
-            let is_repl = rt.node.as_ref().is_some_and(|n| n.boot.mode == "repl");
+            let is_repl = node_state(&*rt).is_some_and(|n| n.boot.mode == "repl");
             if !is_repl {
                 invoke_node_lifecycle_hook(rt, "emitBeforeExit")?;
                 drain_turn_queues(rt)?;
-                if rt.node.as_ref().is_some_and(|n| n.exited) {
+                if rt.is_exiting() {
                     break;
                 }
                 let more_work = rt.timers.iter().any(|t| t.refed)
-                    || rt.node.as_ref().is_some_and(|n| {
+                    || node_state(&*rt).is_some_and(|n| {
                         n.has_refed_async_ops()
                             || n.has_refed_immediates()
                             || !n.next_tick_queue.is_empty()
@@ -2382,7 +2354,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 }
                 invoke_node_lifecycle_hook(rt, "emitExit")?;
             }
-            if let Some(node) = rt.node.as_mut()
+            if let Some(node) = node_state_mut(&mut *rt)
                 && let Some(prev) = node.armed_timer_ud.take()
             {
                 node.armed_timer_due_ms = None;
@@ -2393,7 +2365,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     ..GuestSqe::default()
                 });
             }
-            if rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty()) {
+            if node_state(&*rt).is_some_and(|n| !n.queued_sqes.is_empty()) {
                 flush_queued_sqes_nonblocking(rt);
             }
             break;
@@ -2404,26 +2376,24 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
         //    across turns (only cancelling/re-arming when the earliest deadline
         //    changes, and flushing synchronous `OP_CANCEL` SQEs non-blockingly
         //    before parking so `user_data == 0` completions never spin the loop).
-        let mut sqes = rt
-            .node
-            .as_mut()
+        let mut sqes = node_state_mut(&mut *rt)
             .map(|n| std::mem::take(&mut n.queued_sqes))
             .unwrap_or_default();
         let next_due = rt.timers.iter().map(|t| t.due_ms).min();
         if let Some(due_ms) = next_due {
             let now2 = host_clock_now_ms();
             if due_ms <= now2 {
-                if let Some(node) = rt.node.as_mut() {
+                if let Some(node) = node_state_mut(&mut *rt) {
                     node.queued_sqes = sqes;
                 }
                 continue;
             }
-            let already_armed = rt.node.as_ref().is_some_and(|n| {
+            let already_armed = node_state(&*rt).is_some_and(|n| {
                 n.armed_timer_ud.is_some() && n.armed_timer_due_ms == Some(due_ms)
             });
             if !already_armed {
                 let wait_ns = ((due_ms - now2) as u64).saturating_mul(1_000_000);
-                if let Some(node) = rt.node.as_mut() {
+                if let Some(node) = node_state_mut(&mut *rt) {
                     if let Some(prev) = node.armed_timer_ud.take() {
                         node.armed_timer_due_ms = None;
                         sqes.push(GuestSqe {
@@ -2444,7 +2414,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     });
                 }
             }
-        } else if let Some(node) = rt.node.as_mut()
+        } else if let Some(node) = node_state_mut(&mut *rt)
             && let Some(prev) = node.armed_timer_ud.take()
         {
             node.armed_timer_due_ms = None;
@@ -2481,14 +2451,14 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     .collect();
                 if !keep.is_empty() {
                     host_stash_cqes(&keep);
-                    if let Some(node) = rt.node.as_mut() {
+                    if let Some(node) = node_state_mut(&mut *rt) {
                         node.queued_sqes = sqes;
                     }
                     continue;
                 }
             }
         }
-        let cur_armed_ud = rt.node.as_ref().and_then(|n| n.armed_timer_ud);
+        let cur_armed_ud = node_state(&*rt).and_then(|n| n.armed_timer_ud);
         let n = host_ring_enter(&sqes, &mut cqes, 1);
         if n < 0 {
             if !sqes.is_empty() {
@@ -2510,7 +2480,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
         let count = (n as usize).min(cqes.len());
         for (i, &cqe) in cqes[..count].iter().enumerate() {
             if cur_armed_ud == Some(cqe.user_data) {
-                if let Some(node) = rt.node.as_mut()
+                if let Some(node) = node_state_mut(&mut *rt)
                     && node.armed_timer_ud == cur_armed_ud
                 {
                     node.armed_timer_ud = None;
@@ -2523,11 +2493,11 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             }
             let res = dispatch_async_cqe(rt, cqe);
             let step = capture_callback_result(rt, res).and_then(|()| drain_turn_queues(rt));
-            if step.is_err() || rt.node.as_ref().is_some_and(|n| n.exited) {
+            if step.is_err() || rt.is_exiting() {
                 if i + 1 < count {
                     host_unstash_cqes_front(&cqes[i + 1..count]);
                 }
-                if let Some(node) = rt.node.as_mut()
+                if let Some(node) = node_state_mut(&mut *rt)
                     && let Some(ud) = node.armed_timer_ud.take()
                 {
                     node.armed_timer_due_ms = None;
@@ -2551,7 +2521,7 @@ fn capture_callback_result(rt: &mut Runtime, res: JsResult<()>) -> JsResult<()> 
             return Ok(());
         }
         let err = rt.take_exception();
-        if let Some(node) = rt.node.as_mut()
+        if let Some(node) = node_state_mut(&mut *rt)
             && node.uncaught_error.is_none()
         {
             node.uncaught_error = Some(err);
@@ -2623,7 +2593,7 @@ fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
 
 fn dispatch_async_cqe(rt: &mut Runtime, cqe: GuestCqe) -> JsResult<()> {
     let is_more = cqe.status == RING_MORE;
-    let op_opt = rt.node.as_mut().and_then(|n| {
+    let op_opt = node_state_mut(&mut *rt).and_then(|n| {
         if let Some(op) = n.async_ops.get(&cqe.user_data)
             && op.multishot
             && is_more
@@ -2648,7 +2618,7 @@ fn dispatch_async_cqe(rt: &mut Runtime, cqe: GuestCqe) -> JsResult<()> {
         rt.root(op.js_extra)?;
         cb(&mut rt, cqe.user_data, cqe, &mut op)
     };
-    if keep && let Some(node) = rt.node.as_mut() {
+    if keep && let Some(node) = node_state_mut(&mut *rt) {
         node.async_ops.insert(cqe.user_data, op);
     }
     res
@@ -2669,7 +2639,7 @@ pub fn strip_shebang(src: &str) -> &str {
 /// Flushes all queued async SQEs non-blockingly (`min_complete = 0`), stashing
 /// any ready completions (or synthetic error CQEs on negative `ring_enter` return).
 pub fn flush_queued_sqes_nonblocking(rt: &mut Runtime) {
-    let sqes = match rt.node.as_mut() {
+    let sqes = match node_state_mut(&mut *rt) {
         Some(node) if !node.queued_sqes.is_empty() => std::mem::take(&mut node.queued_sqes),
         _ => return,
     };
@@ -2699,7 +2669,7 @@ pub fn flush_queued_sqes_nonblocking(rt: &mut Runtime) {
 /// `op` in `NodeState::async_ops`. Flushes early once 128 SQEs are buffered so
 /// batches always remain comfortably below `MAX_BATCH_SQES` (256).
 pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsyncOp) -> u64 {
-    let Some(node) = rt.node.as_mut() else {
+    let Some(node) = node_state_mut(&mut *rt) else {
         return 0;
     };
     let ud = node.alloc_async_ud();
@@ -2716,7 +2686,7 @@ pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsync
 /// Queues a fire-and-forget SQE (`user_data = 0`, e.g., `OP_IO_CLOSE` or
 /// `OP_CANCEL`) into `NodeState::queued_sqes`.
 pub fn queue_fire_and_forget_sqe(rt: &mut Runtime, mut sqe: GuestSqe) {
-    let Some(node) = rt.node.as_mut() else {
+    let Some(node) = node_state_mut(&mut *rt) else {
         return;
     };
     sqe.user_data = 0;
@@ -2729,7 +2699,7 @@ pub fn queue_fire_and_forget_sqe(rt: &mut Runtime, mut sqe: GuestSqe) {
 /// Resolves symlinks for `abs_path` via the host broker's `SVC_REALPATH`
 /// (confined to allowed read roots). Returns `None` if unavailable or denied.
 pub fn realpath_via_service(rt: &Runtime, abs_path: &str) -> Option<String> {
-    let node = rt.node.as_ref()?;
+    let node = node_state(rt)?;
     let bytes = node.service_call(SVC_REALPATH, abs_path.as_bytes()).ok()?;
     String::from_utf8(bytes).ok()
 }
@@ -2802,7 +2772,7 @@ mod tests {
         host_drain_stashed_cqes(&mut drained);
 
         let mut rt = Runtime::new();
-        rt.node = Some(Box::new(NodeState::from_boot(NodeBootConfig::default())));
+        rt.set_host_state(Box::new(NodeState::from_boot(NodeBootConfig::default())));
 
         let op = PendingAsyncOp {
             user_data: 0,
@@ -2823,8 +2793,7 @@ mod tests {
         assert_ne!(ud, 0, "submit_async_op must return the allocated user_data");
         flush_queued_sqes_nonblocking(&mut rt);
         assert!(
-            rt.node
-                .as_ref()
+            node_state(&rt)
                 .expect("node state present")
                 .async_ops
                 .contains_key(&ud),

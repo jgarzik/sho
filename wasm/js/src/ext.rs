@@ -6,6 +6,8 @@
 //! property hooks, cross-graph GC tracing and finalization, and microtask /
 //! script checkpoints.
 
+use std::any::Any;
+
 use crate::runtime::Runtime;
 use crate::value::{GcRef, GcRoot, JsResult, JsValue, SymId};
 
@@ -124,6 +126,9 @@ pub struct HostClassOps {
 /// Host ES module specifier resolver hook: `(rt, referrer, specifier) -> resolved`.
 pub type HostResolveModuleHook = fn(&mut Runtime, Option<&str>, &str) -> String;
 
+/// Host script-entry interceptor hook: `(rt, source) -> Ok(Some(val)) | Ok(None)`.
+pub type HostRunScriptEntryHook = fn(&mut Runtime, &str) -> JsResult<Option<JsValue>>;
+
 /// Runtime-wide external GC, event-loop, and module-loader hooks installed via
 /// [`Runtime::set_host_hooks`].
 ///
@@ -155,6 +160,120 @@ pub struct HostRuntimeHooks {
     /// Exposes `file://` URLs plus `filename`/`dirname` on `import.meta` for
     /// absolute host module paths.
     pub import_meta_file_urls: bool,
+    /// Preprocesses raw script/module source before parsing or registration
+    /// (e.g. stripping Unix `#!` shebang lines in Node mode).
+    pub on_preprocess_source: Option<fn(&str) -> &str>,
+    /// Optional host script-entry interceptor (e.g. Node CommonJS entry wrapper).
+    /// Returning `Ok(Some(val))` reports the entry result; `Ok(None)` falls
+    /// through to standard script evaluation.
+    pub on_run_script_entry: Option<HostRunScriptEntryHook>,
+}
+
+/// Opaque per-runtime host embedder state attached via [`Runtime::set_host_state`].
+///
+/// Core ECMAScript subsystems (`runtime/`, `gc/`, `compiler/`, `modules.rs`)
+/// interact with host state exclusively through this trait and
+/// [`HostRuntimeHooks`], keeping them decoupled from specific hosts like `node`.
+pub trait HostState: Any {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    /// Marks all GC-managed JS values and objects retained by this host state.
+    fn trace_roots(&self, tracer: &mut HostTracer<'_>);
+
+    /// Prunes weak host-held object references after the GC mark phase completes.
+    fn sweep_weak_refs(&mut self, _is_live: &dyn Fn(GcRef) -> bool) {}
+
+    /// Returns the host-configured process exit code, if any.
+    fn exit_code(&self) -> Option<i32> {
+        None
+    }
+}
+
+impl Runtime {
+    /// Installs runtime-wide external GC and script checkpoint hooks.
+    pub fn set_host_hooks(&mut self, hooks: HostRuntimeHooks) {
+        self.host_hooks = hooks;
+    }
+
+    /// Runs the registered host checkpoint hook (non-re-entrantly).
+    pub fn run_checkpoint(&mut self) -> JsResult<()> {
+        if self.in_checkpoint {
+            return Ok(());
+        }
+        let Some(cb) = self.host_hooks.on_checkpoint else {
+            return Ok(());
+        };
+        self.in_checkpoint = true;
+        let res = cb(self);
+        self.in_checkpoint = false;
+        res
+    }
+
+    /// Attaches opaque host embedder state to this runtime.
+    pub fn set_host_state(&mut self, state: Box<dyn HostState>) {
+        self.host_state = Some(state);
+    }
+
+    /// Detaches any host embedder state and clears the exiting flag.
+    pub fn clear_host_state(&mut self) {
+        self.host_state = None;
+        self.exiting = false;
+    }
+
+    /// Returns `true` if opaque host embedder state is attached.
+    #[inline]
+    pub fn has_host_state(&self) -> bool {
+        self.host_state.is_some()
+    }
+
+    /// Returns an immutable reference to the attached host state downcast to `T`.
+    #[inline]
+    pub fn host_state<T: HostState>(&self) -> Option<&T> {
+        self.host_state.as_deref()?.as_any().downcast_ref::<T>()
+    }
+
+    /// Returns a mutable reference to the attached host state downcast to `T`.
+    #[inline]
+    pub fn host_state_mut<T: HostState>(&mut self) -> Option<&mut T> {
+        self.host_state
+            .as_deref_mut()?
+            .as_any_mut()
+            .downcast_mut::<T>()
+    }
+
+    /// Marks the runtime as exiting so JS execution unwinds without running
+    /// catch/finally blocks or further microtasks.
+    #[inline]
+    pub fn request_exit(&mut self) {
+        self.exiting = true;
+    }
+
+    /// Returns the host-configured exit code, if any.
+    #[inline]
+    pub fn host_exit_code(&self) -> Option<i32> {
+        self.host_state.as_deref().and_then(HostState::exit_code)
+    }
+
+    /// Reserves `0..count` script ID slots for build-time AOT precompiled host
+    /// bundles so dynamically compiled user scripts never collide with them.
+    pub fn reserve_aot_script_slots(&mut self, count: u32) {
+        self.reserved_aot_scripts = self.reserved_aot_scripts.max(count);
+        let base = self.reserved_aot_scripts as usize;
+        if self.scripts.len() < base {
+            self.scripts.resize(base, None);
+        }
+    }
+
+    /// Preprocesses raw script/module source via the installed host hook, if any.
+    #[inline]
+    pub fn preprocess_source<'a>(&self, src: &'a str) -> &'a str {
+        if let Some(preprocess) = self.host_hooks.on_preprocess_source {
+            preprocess(src)
+        } else {
+            src
+        }
+    }
 }
 
 #[cfg(test)]
@@ -782,5 +901,94 @@ mod tests {
         let absent_desc =
             crate::proxy::mop_get_own_property_descriptor(&mut rt, host_ref, sym_absent).unwrap();
         assert!(absent_desc.is_undefined());
+    }
+
+    #[test]
+    fn opaque_host_state_traces_roots_sweeps_weak_refs_and_exits() {
+        struct CustomHost {
+            pinned: JsValue,
+            weak_ref: Option<GcRef>,
+            code: Option<i32>,
+        }
+
+        impl HostState for CustomHost {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn trace_roots(&self, tracer: &mut HostTracer<'_>) {
+                tracer.mark_value(self.pinned);
+            }
+            fn sweep_weak_refs(&mut self, is_live: &dyn Fn(GcRef) -> bool) {
+                if let Some(r) = self.weak_ref
+                    && !is_live(r)
+                {
+                    self.weak_ref = None;
+                }
+            }
+            fn exit_code(&self) -> Option<i32> {
+                self.code
+            }
+        }
+
+        fn strip_comment_header(src: &str) -> &str {
+            src.strip_prefix("#!custom\n").unwrap_or(src)
+        }
+
+        let mut rt = Runtime::new();
+        assert!(!rt.has_host_state());
+        assert!(!rt.is_exiting());
+        assert_eq!(rt.host_exit_code(), None);
+        assert_eq!(rt.preprocess_source("#!custom\n1+1"), "#!custom\n1+1");
+
+        let proto = rt.intrinsics.object_proto;
+        let pinned_ref = rt.alloc_object_with_proto(Some(proto));
+        let sym_tag = rt.interner.intern("tag");
+        {
+            let mut scope = rt.shadow_scope();
+            scope.root(JsValue::from_object(pinned_ref)).unwrap();
+            scope.define_own_data_property(
+                pinned_ref,
+                sym_tag,
+                JsValue::from_number(99.0),
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            let weak_ref = scope.alloc_object_with_proto(Some(proto));
+            scope.set_host_state(Box::new(CustomHost {
+                pinned: JsValue::from_object(pinned_ref),
+                weak_ref: Some(weak_ref),
+                code: Some(7),
+            }));
+        }
+        rt.host_hooks.on_preprocess_source = Some(strip_comment_header);
+        rt.reserve_aot_script_slots(4);
+
+        assert!(rt.has_host_state());
+        assert_eq!(rt.reserved_aot_scripts, 4);
+        assert_eq!(rt.host_exit_code(), Some(7));
+        assert_eq!(rt.preprocess_source("#!custom\n1+1"), "1+1");
+
+        rt.gc_collect();
+        // Pinned object survives GC via `HostState::trace_roots`, while weak_ref is pruned.
+        assert!(rt.heap.is_object_live(pinned_ref));
+        assert_eq!(
+            rt.get_property_sym(JsValue::from_object(pinned_ref), sym_tag)
+                .unwrap()
+                .as_number(),
+            Some(99.0)
+        );
+        assert_eq!(rt.host_state::<CustomHost>().unwrap().weak_ref, None);
+
+        rt.request_exit();
+        assert!(rt.is_exiting());
+        rt.host_state_mut::<CustomHost>().unwrap().code = Some(42);
+        assert_eq!(rt.host_exit_code(), Some(42));
+
+        rt.clear_host_state();
+        assert!(!rt.has_host_state());
+        assert!(!rt.is_exiting());
+        assert_eq!(rt.host_exit_code(), None);
     }
 }

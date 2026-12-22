@@ -467,11 +467,13 @@ pub struct Runtime {
     /// Runtime-wide external GC and script checkpoint hooks.
     pub host_hooks: HostRuntimeHooks,
     /// Re-entrancy guard preventing recursive checkpoint dispatch.
-    in_checkpoint: bool,
+    pub(crate) in_checkpoint: bool,
     /// PRNG state for `Math.random()`.
     pub rng_state: u64,
-    /// Opt-in Node.js / Web platform host state (strictly `None` for pure ECMA-262).
-    pub node: Option<Box<crate::node::NodeState>>,
+    /// Opaque host embedder state (strictly `None` for pure ECMA-262).
+    pub(crate) host_state: Option<Box<dyn crate::ext::HostState>>,
+    /// Set when the host requests an immediate process exit unwind.
+    pub(crate) exiting: bool,
 }
 
 impl Drop for Runtime {
@@ -954,7 +956,8 @@ impl Runtime {
             host_hooks: HostRuntimeHooks::default(),
             in_checkpoint: false,
             rng_state: crate::host::host_random_u64(),
-            node: None,
+            host_state: None,
+            exiting: false,
         };
         rt.define_own_data_property(
             rt.intrinsics.string_proto,
@@ -1317,25 +1320,6 @@ impl Runtime {
         res
     }
 
-    /// Installs runtime-wide external GC and script checkpoint hooks.
-    pub fn set_host_hooks(&mut self, hooks: HostRuntimeHooks) {
-        self.host_hooks = hooks;
-    }
-
-    /// Runs the registered host checkpoint hook (non-re-entrantly).
-    pub fn run_checkpoint(&mut self) -> JsResult<()> {
-        if self.in_checkpoint {
-            return Ok(());
-        }
-        let Some(cb) = self.host_hooks.on_checkpoint else {
-            return Ok(());
-        };
-        self.in_checkpoint = true;
-        let res = cb(self);
-        self.in_checkpoint = false;
-        res
-    }
-
     pub fn alloc_realm_export(&mut self, target: GcRef) -> u32 {
         if let Some(slot) = self.realm_export_free.pop() {
             self.realm_exports[slot as usize] = Some(target);
@@ -1551,8 +1535,9 @@ impl Runtime {
             }
         }
         roots.extend_from_slice(extra_refs);
-        if let Some(node) = &self.node {
-            node.trace_roots(&mut roots);
+        if let Some(host) = self.host_state.as_deref() {
+            let mut tracer = HostTracer::new(&mut roots);
+            host.trace_roots(&mut tracer);
         }
         if let Some(on_gc_trace) = self.host_hooks.on_gc_trace {
             let mut tracer = HostTracer::new(&mut roots);
@@ -1640,9 +1625,9 @@ impl Runtime {
             .retain(|_, &mut r| self.heap.is_object_live(r));
         self.wasm_host_globals
             .retain(|_, &mut r| self.heap.is_object_live(r));
-        if let Some(node) = self.node.as_mut() {
-            node.vm_lex_envs
-                .retain(|&sandbox_ref, _| self.heap.is_object_live(sandbox_ref));
+        if let Some(host) = self.host_state.as_deref_mut() {
+            let heap = &self.heap;
+            host.sweep_weak_refs(&|r| heap.is_object_live(r));
         }
         self.unload_dead_scripts();
         freed

@@ -81,9 +81,7 @@ pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsV
 /// `Buffer.prototype` when initialized, avoiding an extra JS `new Buffer(...)`
 /// wrapper allocation.
 pub(crate) fn alloc_buffer(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
-    let proto = rt
-        .node
-        .as_ref()
+    let proto = crate::node::node_state(&*rt)
         .and_then(|n| n.roots.get("bufferProto").copied())
         .and_then(|v| v.as_object_ref())
         .unwrap_or(rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()]);
@@ -372,9 +370,7 @@ pub(super) fn set_prop(rt: &mut Runtime, obj: GcRef, name: &str, val: JsValue) {
 }
 
 pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<JsValue> {
-    let proto = rt
-        .node
-        .as_ref()
+    let proto = crate::node::node_state(&*rt)
         .and_then(|n| n.roots.get("statsProto").copied())
         .and_then(|v| v.as_object_ref())
         .unwrap_or(rt.intrinsics.object_proto);
@@ -391,37 +387,38 @@ pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<Js
     };
     // Reuse a cached hidden-class shape for all 14 Stats fields so every
     // statSync/fstatSync fills slots directly with zero interning/transitions.
-    let stats_shape = if let Some(cached) = rt.node.as_ref().and_then(|n| n.stats_shape) {
-        cached
-    } else {
-        let mut s = crate::gc::ShapeTable::EMPTY;
-        for name in [
-            "dev",
-            "ino",
-            "mode",
-            "nlink",
-            "uid",
-            "gid",
-            "rdev",
-            "size",
-            "blksize",
-            "blocks",
-            "atimeMs",
-            "mtimeMs",
-            "ctimeMs",
-            "birthtimeMs",
-        ] {
-            let sym = rt.interner.intern(name);
-            let (next, _) = rt
-                .shapes
-                .transition_add(s, sym, PropertyAttrs::DATA_DEFAULT);
-            s = next;
-        }
-        if let Some(node) = rt.node.as_mut() {
-            node.stats_shape = Some(s);
-        }
-        s
-    };
+    let stats_shape =
+        if let Some(cached) = crate::node::node_state(&*rt).and_then(|n| n.stats_shape) {
+            cached
+        } else {
+            let mut s = crate::gc::ShapeTable::EMPTY;
+            for name in [
+                "dev",
+                "ino",
+                "mode",
+                "nlink",
+                "uid",
+                "gid",
+                "rdev",
+                "size",
+                "blksize",
+                "blocks",
+                "atimeMs",
+                "mtimeMs",
+                "ctimeMs",
+                "birthtimeMs",
+            ] {
+                let sym = rt.interner.intern(name);
+                let (next, _) = rt
+                    .shapes
+                    .transition_add(s, sym, PropertyAttrs::DATA_DEFAULT);
+                s = next;
+            }
+            if let Some(node) = crate::node::node_state_mut(&mut *rt) {
+                node.stats_shape = Some(s);
+            }
+            s
+        };
     let o = rt.heap.get_object_mut(r);
     o.shape = stats_shape;
     o.slots.resize(14, JsValue::UNDEFINED);
@@ -479,7 +476,7 @@ pub(super) fn arg_bool(rt: &Runtime, args: &[JsValue], idx: usize) -> bool {
 }
 
 pub(super) fn resolve_abs_path(rt: &Runtime, raw: &str) -> String {
-    let cwd = rt.node.as_ref().map_or("/", |n| n.cwd.as_str());
+    let cwd = crate::node::node_state(rt).map_or("/", |n| n.cwd.as_str());
     if raw.starts_with('/') {
         normalize_posix_path(raw)
     } else if cwd == "/" {
@@ -494,7 +491,7 @@ pub(super) fn resolve_cap_for_js(
     raw: &str,
     syscall: &str,
 ) -> JsResult<(u32, String, String)> {
-    let res = match rt.node.as_ref() {
+    let res = match crate::node::node_state(&*rt) {
         Some(node) => node.resolve_dir_cap(raw),
         None => Err(RING_EPERM),
     };
@@ -518,7 +515,7 @@ fn env_hook_get(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let val = rt.node.as_mut().and_then(|n| {
+    let val = crate::node::node_state_mut(&mut *rt).and_then(|n| {
         n.ensure_env();
         n.env.get(&k).cloned()
     });
@@ -541,7 +538,7 @@ fn env_hook_set(
         return Ok(HostPropResult::NotHandled);
     };
     let v = rt.to_string_rust(value)?;
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         node.ensure_env();
         node.env.insert(k, v);
     }
@@ -557,7 +554,7 @@ fn env_hook_has(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let present = rt.node.as_mut().is_some_and(|n| {
+    let present = crate::node::node_state_mut(&mut *rt).is_some_and(|n| {
         n.ensure_env();
         n.env.contains_key(&k)
     });
@@ -578,7 +575,7 @@ fn env_hook_delete(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         node.ensure_env();
         node.env.remove(&k);
     }
@@ -594,7 +591,7 @@ fn env_hook_get_own_property(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let val = rt.node.as_mut().and_then(|n| {
+    let val = crate::node::node_state_mut(&mut *rt).and_then(|n| {
         n.ensure_env();
         n.env.get(&k).cloned()
     });
@@ -613,9 +610,7 @@ fn env_hook_get_own_property(
 }
 
 fn env_hook_own_keys(rt: &mut Runtime, _obj: GcRef, _payload: u64) -> JsResult<Vec<SymId>> {
-    let keys: Vec<String> = rt
-        .node
-        .as_mut()
+    let keys: Vec<String> = crate::node::node_state_mut(&mut *rt)
         .map(|n| {
             n.ensure_env();
             n.env.keys().cloned().collect()
@@ -655,7 +650,7 @@ pub(super) fn on_async_status_cb(
 ) -> JsResult<()> {
     if !op.buf.is_empty() {
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_send_buf(buf);
         }
     }
@@ -675,7 +670,7 @@ pub(super) fn on_async_read_cb(
 ) -> JsResult<()> {
     if cqe.status < 0 {
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         return invoke_js_cb(
@@ -691,7 +686,7 @@ pub(super) fn on_async_read_cb(
     let n = (cqe.status as usize).min(op.buf.len());
     let data = if n == 0 {
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         Vec::new()
@@ -705,7 +700,7 @@ pub(super) fn on_async_read_cb(
         // bytes so we don't pin a 64 KiB ArrayBuffer, and recycle `op.buf` to the pool!
         let out = op.buf[..n].to_vec();
         let buf = std::mem::take(&mut op.buf);
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.recycle_read_buf(buf);
         }
         out
@@ -826,20 +821,18 @@ pub(super) fn on_worker_evt_ipc(
     op: &mut PendingAsyncOp,
 ) -> JsResult<()> {
     let handle = op.tag as u32;
-    let is_parent_rx = rt
-        .node
-        .as_ref()
+    let is_parent_rx = crate::node::node_state(&*rt)
         .is_some_and(|n| n.boot.parent_rx != 0 && n.boot.parent_rx == handle);
     if is_parent_rx {
-        if let Some(n) = rt.node.as_mut() {
+        if let Some(n) = crate::node::node_state_mut(&mut *rt) {
             n.parent_rx_ud = None;
         }
-    } else if let Some(n) = rt.node.as_mut() {
+    } else if let Some(n) = crate::node::node_state_mut(&mut *rt) {
         n.evt_rx_ud = None;
     }
 
     let rearm = |rt: &mut Runtime, buf_size: usize| {
-        if let Some(node) = rt.node.as_ref() {
+        if let Some(node) = crate::node::node_state(&*rt) {
             let keep_refed = if is_parent_rx {
                 node.parent_port_refed
             } else {
@@ -848,7 +841,7 @@ pub(super) fn on_worker_evt_ipc(
             if keep_refed || !is_parent_rx {
                 let new_ud =
                     arm_ipc_recv_with_size(rt, handle, keep_refed, buf_size, on_worker_evt_ipc);
-                if let Some(node) = rt.node.as_mut() {
+                if let Some(node) = crate::node::node_state_mut(&mut *rt) {
                     if is_parent_rx {
                         node.parent_rx_ud = Some(new_ud);
                     } else {
@@ -878,9 +871,7 @@ pub(super) fn on_worker_evt_ipc(
     // Re-arm BEFORE dispatching so nested worker calls stay live.
     rearm(rt, 64 * 1024);
 
-    let handler = rt
-        .node
-        .as_ref()
+    let handler = crate::node::node_state(&*rt)
         .and_then(|n| n.roots.get("workerEventHandler").copied())
         .unwrap_or(JsValue::UNDEFINED);
     if !rt.is_callable(handler) {
@@ -949,7 +940,7 @@ fn b_boot_config(
     _args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let Some(boot) = rt.node.as_ref().map(|n| n.boot.clone()) else {
+    let Some(boot) = crate::node::node_state(&*rt).map(|n| n.boot.clone()) else {
         return Ok(JsValue::UNDEFINED);
     };
     let obj = rt.alloc_ordinary_object();
@@ -976,7 +967,7 @@ fn b_boot_config(
         JsValue::from_bool(boot.worker_id == 0),
     );
     set_prop(rt, r, "printResult", JsValue::from_bool(boot.print_result));
-    let stdin_h = rt.node.as_ref().map_or(0, |n| n.stdin_handle);
+    let stdin_h = crate::node::node_state(&*rt).map_or(0, |n| n.stdin_handle);
     set_prop(
         rt,
         r,
@@ -1012,9 +1003,7 @@ fn b_boot_config(
 }
 
 fn b_argv(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
-    let argv = rt
-        .node
-        .as_mut()
+    let argv = crate::node::node_state_mut(&mut *rt)
         .map(|n| {
             n.ensure_argv();
             n.argv.clone()
@@ -1036,17 +1025,14 @@ fn b_argv(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsRes
 }
 
 fn b_cwd(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
-    let cwd = rt
-        .node
-        .as_ref()
-        .map_or_else(|| "/".to_owned(), |n| n.cwd.clone());
+    let cwd = crate::node::node_state(&*rt).map_or_else(|| "/".to_owned(), |n| n.cwd.clone());
     Ok(rt.alloc_string(cwd))
 }
 
 fn b_chdir(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let target = arg_str(rt, args, 0)?;
     let abs = resolve_abs_path(rt, &target);
-    let st_res = match rt.node.as_ref() {
+    let st_res = match crate::node::node_state(&*rt) {
         Some(node) => node.fs_stat_sync(&abs, false),
         None => Err(RING_EPERM),
     };
@@ -1057,10 +1043,10 @@ fn b_chdir(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsRes
     if !st.is_dir() {
         return Err(throw_sys_error(rt, RING_EINVAL, "chdir", Some(&target)));
     }
-    if let Some(node) = rt.node.as_ref() {
+    if let Some(node) = crate::node::node_state(&*rt) {
         let _ = node.service_call(SVC_CHDIR, abs.as_bytes());
     }
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         node.cwd = abs;
     }
     Ok(JsValue::UNDEFINED)
@@ -1092,10 +1078,10 @@ fn b_exit(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResu
     // Flush any queued nonblocking async I/O SQEs (e.g. `socket.write('bye')`
     // immediately before `process.exit(0)`) before tearing down the event loop.
     crate::node::flush_queued_sqes_nonblocking(rt);
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(rt) {
         node.exit_code = Some(code);
-        node.exited = true;
     }
+    rt.request_exit();
     rt.pending_exception = JsValue::UNDEFINED;
     Err(JsThrow)
 }
@@ -1107,12 +1093,12 @@ fn b_set_exit_code(
     _: bool,
 ) -> JsResult<JsValue> {
     if args.first().is_none_or(|v| v.is_undefined()) {
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.exit_code = None;
         }
     } else {
         let code = arg_f64(rt, args, 0, 0.0)? as i32;
-        if let Some(node) = rt.node.as_mut() {
+        if let Some(node) = crate::node::node_state_mut(&mut *rt) {
             node.exit_code = Some(code);
         }
     }
@@ -1125,7 +1111,7 @@ fn b_get_exit_code(
     _args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    match rt.node.as_ref().and_then(|n| n.exit_code) {
+    match crate::node::node_state(&*rt).and_then(|n| n.exit_code) {
         Some(c) => Ok(JsValue::from_i32(c)),
         None => Ok(JsValue::UNDEFINED),
     }
@@ -1134,7 +1120,7 @@ fn b_get_exit_code(
 fn b_write_stdio(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 1)?;
     let bytes = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    if let Some(node) = rt.node.as_ref() {
+    if let Some(node) = crate::node::node_state(&*rt) {
         node.write_stdio(fd == 2, &bytes);
     } else {
         crate::host::host_log(&String::from_utf8_lossy(&bytes));
@@ -1149,7 +1135,7 @@ fn b_read_stdin_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let max_bytes = (arg_u32(rt, args, 0, 65536)? as usize).clamp(1, MAX_IO_CHUNK_BYTES);
-    let handle = rt.node.as_ref().map_or(0, |n| n.stdin_handle);
+    let handle = crate::node::node_state(&*rt).map_or(0, |n| n.stdin_handle);
     if handle == 0 {
         return alloc_uint8_array(rt, Vec::new());
     }
@@ -1198,7 +1184,7 @@ fn b_stdio_handles(
     _args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let (h0, h1, h2) = rt.node.as_ref().map_or((0, 0, 0), |n| {
+    let (h0, h1, h2) = crate::node::node_state(&*rt).map_or((0, 0, 0), |n| {
         (n.stdin_handle, n.stdout_handle, n.stderr_handle)
     });
     Ok(rt.alloc_array(vec![
@@ -1298,7 +1284,7 @@ fn b_wasi_poll_oneoff(
 
 fn b_perf_now(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let now = host_clock_now_ms() as f64;
-    let origin = rt.node.as_ref().map_or(now, |n| n.boot_ms);
+    let origin = crate::node::node_state(&*rt).map_or(now, |n| n.boot_ms);
     Ok(JsValue::from_number((now - origin).max(0.0)))
 }
 
@@ -1308,7 +1294,7 @@ fn b_time_origin(
     _args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let origin = rt.node.as_ref().map_or(0.0, |n| n.boot_ms);
+    let origin = crate::node::node_state(&*rt).map_or(0.0, |n| n.boot_ms);
     Ok(JsValue::from_number(origin))
 }
 
@@ -1323,7 +1309,7 @@ fn b_next_tick(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
     } else {
         Vec::new()
     };
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         node.next_tick_queue.push_back((cb, rest));
     }
     Ok(JsValue::UNDEFINED)
@@ -1423,7 +1409,7 @@ fn b_set_immediate(
     } else {
         Vec::new()
     };
-    let id = if let Some(node) = rt.node.as_mut() {
+    let id = if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         let id = node.next_immediate_id;
         node.next_immediate_id = node.next_immediate_id.wrapping_add(1).max(1);
         node.immediate_queue.push_back(ImmediateEntry {
@@ -1446,7 +1432,7 @@ fn b_clear_immediate(
     _: bool,
 ) -> JsResult<JsValue> {
     let id = arg_u32(rt, args, 0, 0)?;
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         node.immediate_queue.retain(|e| e.id != id);
     }
     Ok(JsValue::UNDEFINED)
@@ -1460,7 +1446,7 @@ fn b_set_immediate_ref(
 ) -> JsResult<JsValue> {
     let id = arg_u32(rt, args, 0, 0)?;
     let refed = arg_bool(rt, args, 1);
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         for e in &mut node.immediate_queue {
             if e.id == id {
                 e.refed = refed;

@@ -55,7 +55,7 @@ pub(super) fn b_proc_spawn(
     };
     let cwd_val = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
     let cwd_str_opt = if cwd_val.is_undefined() || cwd_val.is_null() {
-        rt.node.as_ref().map(|n| n.cwd.clone())
+        crate::node::node_state(&*rt).map(|n| n.cwd.clone())
     } else {
         Some(rt.to_string_rust(cwd_val)?)
     };
@@ -91,9 +91,7 @@ pub(super) fn b_proc_spawn(
         }
     };
     let opened_cwd = cwd_handle != 0
-        && rt
-            .node
-            .as_ref()
+        && crate::node::node_state(&*rt)
             .is_none_or(|n| !n.boot.dirs.iter().any(|(h, _)| *h == cwd_handle));
 
     let pipe_in = arg_bool(rt, args, 4);
@@ -255,7 +253,7 @@ pub(super) fn b_proc_run_sync(
     let explicit_cwd = matches!(args.get(3).copied(), Some(v) if !v.is_undefined() && !v.is_null());
     let cwd_opt = match args.get(3).copied() {
         Some(v) if !v.is_undefined() && !v.is_null() => Some(rt.to_string_rust(v)?),
-        _ => rt.node.as_ref().map(|n| n.cwd.clone()),
+        _ => crate::node::node_state(&*rt).map(|n| n.cwd.clone()),
     };
     let input_bytes = match args.get(4).copied() {
         Some(v) if !v.is_undefined() && !v.is_null() => extract_bytes(rt, v)?,
@@ -292,9 +290,7 @@ pub(super) fn b_proc_run_sync(
         }
     };
     let opened_cwd = cwd_handle != 0
-        && rt
-            .node
-            .as_ref()
+        && crate::node::node_state(&*rt)
             .is_none_or(|n| !n.boot.dirs.iter().any(|(h, _)| *h == cwd_handle));
 
     let mut flags: u16 = PROC_SPAWN_PIPE_STDOUT | PROC_SPAWN_PIPE_STDERR;

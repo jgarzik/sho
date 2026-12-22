@@ -350,9 +350,7 @@ pub(super) fn b_net_recv(
     let refed = args
         .get(3)
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
-    let mut buf = rt
-        .node
-        .as_mut()
+    let mut buf = crate::node::node_state_mut(&mut *rt)
         .map_or_else(|| vec![0u8; max_len], |n| n.take_read_buf(max_len));
     let ptr = buf.as_mut_ptr() as u32;
     let len = buf.len() as u32;
@@ -392,9 +390,7 @@ pub(super) fn b_net_send(
     let buf_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let buf = if let Some((bref, base, base_end)) = borrow_js_bytes(rt, buf_val) {
         let needed = base_end - base;
-        let mut pooled = rt
-            .node
-            .as_mut()
+        let mut pooled = crate::node::node_state_mut(&mut *rt)
             .map_or_else(|| Vec::with_capacity(needed), |n| n.take_send_buf(needed));
         pooled.extend_from_slice(js_buf_slice(rt, bref, base, base_end));
         pooled
@@ -504,7 +500,7 @@ pub(super) fn b_io_cancel(
     if ud == 0 {
         return Ok(JsValue::UNDEFINED);
     }
-    if let Some(node) = rt.node.as_mut() {
+    if let Some(node) = crate::node::node_state_mut(&mut *rt) {
         // Fast path: if the SQE is still queued and has not been submitted to
         // the host yet, drop it locally with zero ring syscall.
         if let Some(pos) = node.queued_sqes.iter().position(|s| s.user_data == ud) {
@@ -545,7 +541,7 @@ pub(super) fn b_io_set_ref(
 ) -> JsResult<JsValue> {
     let ud = arg_f64(rt, args, 0, 0.0)? as u64;
     let refed = arg_bool(rt, args, 1);
-    if let Some(node) = rt.node.as_mut()
+    if let Some(node) = crate::node::node_state_mut(&mut *rt)
         && let Some(op) = node.async_ops.get_mut(&ud)
     {
         op.refed = refed;
