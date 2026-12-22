@@ -2,7 +2,7 @@
 
 use std::any::Any;
 
-use crate::ext::{HostState, HostTracer};
+use crate::ext::{AsyncContextSnapshot, HostState, HostTracer};
 use crate::fxhash::FxHashMap;
 use crate::host::{
     GuestSqe, OP_PROC_INFO, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
@@ -447,13 +447,23 @@ impl NodeState {
     }
 
     #[inline]
-    pub(crate) fn push_next_tick(&mut self, cb: JsValue, args: Vec<JsValue>) {
-        self.event_loop.push_next_tick(cb, args);
+    pub(crate) fn push_next_tick(
+        &mut self,
+        cb: JsValue,
+        args: Vec<JsValue>,
+        async_ctx: AsyncContextSnapshot,
+    ) {
+        self.event_loop.push_next_tick(cb, args, async_ctx);
     }
 
     #[inline]
-    pub(crate) fn schedule_immediate(&mut self, cb: JsValue, args: Vec<JsValue>) -> u32 {
-        self.event_loop.schedule_immediate(cb, args)
+    pub(crate) fn schedule_immediate(
+        &mut self,
+        cb: JsValue,
+        args: Vec<JsValue>,
+        async_ctx: AsyncContextSnapshot,
+    ) -> u32 {
+        self.event_loop.schedule_immediate(cb, args, async_ctx)
     }
 
     #[inline]

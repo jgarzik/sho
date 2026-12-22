@@ -1,8 +1,8 @@
 //! ES6 `Promise`, microtask job queue, and host timer scheduling on [`Runtime`].
 
 use crate::gc::{
-    JsFunction, JsObject, ObjectKind, PromiseFinallyThunkData, PromiseReaction, PromiseState,
-    PromiseTarget, PropertyAttrs, WeakKey,
+    AsyncContextSnapshot, JsFunction, JsObject, ObjectKind, PromiseFinallyThunkData,
+    PromiseReaction, PromiseState, PromiseTarget, PropertyAttrs, WeakKey,
 };
 use crate::intern::{SYM_CONSTRUCTOR, SYM_LENGTH, SYM_THEN, SYM_WK_SPECIES};
 use crate::value::{GcRef, GcRoot, JsResult, JsThrow, JsValue};
@@ -10,6 +10,175 @@ use crate::value::{GcRef, GcRoot, JsResult, JsThrow, JsValue};
 use super::{MAX_MICROTASKS_PER_TURN, Microtask, Runtime, TimerEntry};
 
 impl Runtime {
+    // -----------------------------------------------------------------------
+    // VM Async Context Register (V8 AsyncContextFrame / TC39 AsyncContext)
+    // -----------------------------------------------------------------------
+
+    /// Returns the active opaque async context value (`UNDEFINED` when empty).
+    #[inline]
+    pub fn async_context(&self) -> JsValue {
+        self.async_ctx.current.context
+    }
+
+    /// Replaces the active opaque async context value and returns the previous value.
+    #[inline]
+    pub fn set_async_context(&mut self, ctx: JsValue) -> JsValue {
+        std::mem::replace(&mut self.async_ctx.current.context, ctx)
+    }
+
+    /// Returns the active causal execution async ID (top-level = `1`).
+    #[inline]
+    pub fn execution_async_id(&self) -> u64 {
+        self.async_ctx.current.async_id
+    }
+
+    /// Returns the active causal trigger async ID (top-level = `0`).
+    #[inline]
+    pub fn trigger_async_id(&self) -> u64 {
+        self.async_ctx.current.trigger_async_id
+    }
+
+    /// Allocates a fresh monotonic async resource ID (`>= 2`).
+    #[inline]
+    pub fn alloc_async_id(&mut self) -> u64 {
+        self.async_ctx.alloc_id()
+    }
+
+    /// Captures the active async context for a newly scheduled continuation,
+    /// stamping a fresh child `async_id` triggered by the current `async_id`.
+    #[inline]
+    pub fn capture_async_context(&mut self) -> AsyncContextSnapshot {
+        let cur = self.async_ctx.current;
+        let child_id = self.async_ctx.alloc_id();
+        AsyncContextSnapshot {
+            context: cur.context,
+            async_id: child_id,
+            trigger_async_id: cur.async_id,
+        }
+    }
+
+    /// Enters `snap` as the active async execution context and returns the
+    /// prior snapshot for restoration via [`Self::restore_async_context`].
+    #[inline]
+    pub fn enter_async_context(&mut self, snap: AsyncContextSnapshot) -> AsyncContextSnapshot {
+        std::mem::replace(&mut self.async_ctx.current, snap)
+    }
+
+    /// Restores the async execution context returned by [`Self::enter_async_context`].
+    #[inline]
+    pub fn restore_async_context(&mut self, prev: AsyncContextSnapshot) {
+        self.async_ctx.current = prev;
+    }
+
+    /// Enqueues a `queueMicrotask` callback capturing the current async context.
+    #[inline]
+    pub fn queue_microtask_cb(&mut self, cb: JsValue) {
+        let async_ctx = self.capture_async_context();
+        self.microtasks
+            .push_back(Microtask::Callback { cb, async_ctx });
+    }
+
+    /// Schedules a `setTimeout`/`setInterval` timer capturing the current async context.
+    pub fn schedule_timer(
+        &mut self,
+        callback: JsValue,
+        args: Vec<JsValue>,
+        delay_ms: i64,
+        interval_ms: Option<i64>,
+        refed: bool,
+    ) -> u32 {
+        let id = self.next_timer_id;
+        self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
+        let now = crate::host::host_clock_now_ms();
+        let async_ctx = self.capture_async_context();
+        self.timers.push(TimerEntry {
+            id,
+            callback,
+            args,
+            due_ms: now.saturating_add(delay_ms),
+            interval_ms,
+            refed,
+            async_ctx,
+        });
+        id
+    }
+
+    /// Collects GC roots for active async context, microtask queue, and timers.
+    pub(super) fn collect_async_roots(&self, roots: &mut Vec<GcRoot>) {
+        if let Some(r) = self.async_ctx.current.context.as_gc_root() {
+            roots.push(r);
+        }
+        for job in &self.microtasks {
+            match job {
+                Microtask::Reaction { reaction, argument } => {
+                    match reaction.target {
+                        PromiseTarget::Direct(child) => {
+                            roots.push(GcRoot::Object(child));
+                        }
+                        PromiseTarget::Capability { resolve, reject } => {
+                            if let Some(r) = resolve.as_gc_root() {
+                                roots.push(r);
+                            }
+                            if let Some(r) = reject.as_gc_root() {
+                                roots.push(r);
+                            }
+                        }
+                    }
+                    if let Some(r) = reaction.handler.as_gc_root() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = reaction.async_ctx.context.as_gc_root() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = argument.as_gc_root() {
+                        roots.push(r);
+                    }
+                }
+                Microtask::ThenableJob {
+                    promise,
+                    thenable,
+                    then_fn,
+                    async_ctx,
+                } => {
+                    roots.push(GcRoot::Object(*promise));
+                    if let Some(r) = thenable.as_gc_root() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = then_fn.as_gc_root() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = async_ctx.context.as_gc_root() {
+                        roots.push(r);
+                    }
+                }
+                Microtask::Callback { cb, async_ctx } => {
+                    if let Some(r) = cb.as_gc_root() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = async_ctx.context.as_gc_root() {
+                        roots.push(r);
+                    }
+                }
+                Microtask::FinalizationCleanup(fr) => {
+                    roots.push(GcRoot::Object(*fr));
+                }
+            }
+        }
+        for t in &self.timers {
+            if let Some(r) = t.callback.as_gc_root() {
+                roots.push(r);
+            }
+            for &a in &t.args {
+                if let Some(r) = a.as_gc_root() {
+                    roots.push(r);
+                }
+            }
+            if let Some(r) = t.async_ctx.context.as_gc_root() {
+                roots.push(r);
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // ES6 Promise & Microtask Job Queue (ECMA-262 25.4)
     // -----------------------------------------------------------------------
@@ -215,10 +384,12 @@ impl Runtime {
                 if !self.is_callable(then_val) {
                     self.fulfill_promise(promise, resolution);
                 } else {
+                    let async_ctx = self.capture_async_context();
                     self.microtasks.push_back(Microtask::ThenableJob {
                         promise,
                         thenable: resolution,
                         then_fn: then_val,
+                        async_ctx,
                     });
                 }
             }
@@ -383,15 +554,18 @@ impl Runtime {
         } else {
             JsValue::UNDEFINED
         };
+        let async_ctx = self.capture_async_context();
         let ful_rx = PromiseReaction {
             target,
             handler: on_ful,
             is_fulfill: true,
+            async_ctx,
         };
         let rej_rx = PromiseReaction {
             target,
             handler: on_rej,
             is_fulfill: false,
+            async_ctx,
         };
         let (state, result) = match &mut self.heap.get_object_mut(promise_ref).kind {
             ObjectKind::Promise(p) => match p.state {
@@ -452,10 +626,12 @@ impl Runtime {
                         promise,
                         thenable,
                         then_fn,
+                        async_ctx,
                     } => {
                         if self.try_root_push(JsValue::from_object(promise)).is_none()
                             || self.try_root_push(thenable).is_none()
                             || self.try_root_push(then_fn).is_none()
+                            || self.try_root_push(async_ctx.context).is_none()
                         {
                             self.shadow.pop_to(saved_sp);
                             self.pending_exception = saved_exc;
@@ -469,11 +645,11 @@ impl Runtime {
                             self.pending_exception = saved_exc;
                             break;
                         }
-                        if self
-                            .call_value(then_fn, thenable, &[res_fn, rej_fn])
-                            .is_err()
-                        {
+                        let prev_ctx = self.enter_async_context(async_ctx);
+                        let call_res = self.call_value(then_fn, thenable, &[res_fn, rej_fn]);
+                        if call_res.is_err() {
                             if self.is_exiting() {
+                                self.restore_async_context(prev_ctx);
                                 self.shadow.pop_to(saved_sp);
                                 self.pending_exception = JsValue::UNDEFINED;
                                 return;
@@ -482,10 +658,12 @@ impl Runtime {
                             self.pending_exception = JsValue::UNDEFINED;
                             let _ = self.call_value(rej_fn, JsValue::UNDEFINED, &[err]);
                         }
+                        self.restore_async_context(prev_ctx);
                     }
                     Microtask::Reaction { reaction, argument } => {
                         let root_ok = self.try_root_push(argument).is_some()
                             && self.try_root_push(reaction.handler).is_some()
+                            && self.try_root_push(reaction.async_ctx.context).is_some()
                             && match reaction.target {
                                 PromiseTarget::Direct(child) => {
                                     self.try_root_push(JsValue::from_object(child)).is_some()
@@ -500,6 +678,7 @@ impl Runtime {
                             self.pending_exception = saved_exc;
                             break;
                         }
+                        let prev_ctx = self.enter_async_context(reaction.async_ctx);
                         let (is_reject_out, out_val) = if reaction.handler.is_undefined() {
                             (!reaction.is_fulfill, argument)
                         } else {
@@ -508,6 +687,7 @@ impl Runtime {
                                 Ok(v) => (false, v),
                                 Err(JsThrow) => {
                                     if self.is_exiting() {
+                                        self.restore_async_context(prev_ctx);
                                         self.shadow.pop_to(saved_sp);
                                         self.pending_exception = JsValue::UNDEFINED;
                                         return;
@@ -540,15 +720,20 @@ impl Runtime {
                                 }
                             }
                         }
+                        self.restore_async_context(prev_ctx);
                     }
-                    Microtask::Callback(cb) => {
-                        if self.try_root_push(cb).is_none() {
+                    Microtask::Callback { cb, async_ctx } => {
+                        if self.try_root_push(cb).is_none()
+                            || self.try_root_push(async_ctx.context).is_none()
+                        {
                             self.shadow.pop_to(saved_sp);
                             self.pending_exception = saved_exc;
                             break;
                         }
+                        let prev_ctx = self.enter_async_context(async_ctx);
                         if self.call_value(cb, JsValue::UNDEFINED, &[]).is_err() {
                             if self.is_exiting() {
+                                self.restore_async_context(prev_ctx);
                                 self.shadow.pop_to(saved_sp);
                                 self.pending_exception = JsValue::UNDEFINED;
                                 return;
@@ -559,6 +744,7 @@ impl Runtime {
                                 hook(self, exc);
                             }
                         }
+                        self.restore_async_context(prev_ctx);
                         self.pending_exception = JsValue::UNDEFINED;
                     }
                     Microtask::FinalizationCleanup(fr_ref) => {
@@ -752,12 +938,14 @@ impl Runtime {
                     due_ms: now.saturating_add(iv),
                     interval_ms: Some(iv),
                     refed: entry.refed,
+                    async_ctx: entry.async_ctx,
                 });
             }
             let saved_sp = self.shadow.sp();
             let saved_exc = self.pending_exception;
             let mut root_ok = self.try_root_push(saved_exc).is_some()
-                && self.try_root_push(entry.callback).is_some();
+                && self.try_root_push(entry.callback).is_some()
+                && self.try_root_push(entry.async_ctx.context).is_some();
             if root_ok {
                 for &a in &entry.args {
                     if self.try_root_push(a).is_none() {
@@ -768,6 +956,7 @@ impl Runtime {
             }
             let mut cb_res: JsResult<()> = Ok(());
             if root_ok {
+                let prev_ctx = self.enter_async_context(entry.async_ctx);
                 self.pending_exception = JsValue::UNDEFINED;
                 if self.is_callable(entry.callback) {
                     let global_this = JsValue::from_object(self.global_obj);
@@ -787,6 +976,7 @@ impl Runtime {
                         Err(JsThrow) => cb_res = Err(JsThrow),
                     }
                 }
+                self.restore_async_context(prev_ctx);
             }
             self.shadow.pop_to(saved_sp);
             if cb_res.is_err() {

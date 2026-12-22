@@ -48,7 +48,7 @@ use vm::{
     b_vm_run_in_this_context,
 };
 
-use crate::ext::{HostClassOps, HostPropDescriptor, HostPropResult};
+use crate::ext::{AsyncContextSnapshot, HostClassOps, HostPropDescriptor, HostPropResult};
 use crate::gc::{
     ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayData, TypedArrayKind,
 };
@@ -62,7 +62,7 @@ use crate::node::{
     EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, PendingAsyncOp, SVC_CHDIR, StatRecord,
     arm_ipc_recv_with_size, normalize_posix_path,
 };
-use crate::runtime::{Runtime, TimerEntry};
+use crate::runtime::Runtime;
 use crate::typed_array::typed_array_live_len;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
@@ -1288,8 +1288,9 @@ fn b_next_tick(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
     } else {
         Vec::new()
     };
+    let async_ctx = rt.capture_async_context();
     if let Some(node) = crate::node::node_state_mut(rt) {
-        node.push_next_tick(cb, rest);
+        node.push_next_tick(cb, rest, async_ctx);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1305,8 +1306,7 @@ fn b_queue_microtask(
         rt.throw_type_error("Callback must be a function");
         return Err(JsThrow);
     }
-    rt.microtasks
-        .push_back(crate::runtime::Microtask::Callback(cb));
+    rt.queue_microtask_cb(cb);
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1327,22 +1327,12 @@ fn b_set_timer(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
     } else {
         Vec::new()
     };
-    let id = rt.next_timer_id;
-    rt.next_timer_id = rt.next_timer_id.wrapping_add(1).max(1);
-    let now = host_clock_now_ms();
     let iv = if is_interval {
         Some(delay_ms.max(1))
     } else {
         None
     };
-    rt.timers.push(TimerEntry {
-        id,
-        callback: cb,
-        args: cb_args,
-        due_ms: now.saturating_add(delay_ms),
-        interval_ms: iv,
-        refed: true,
-    });
+    let id = rt.schedule_timer(cb, cb_args, delay_ms, iv, true);
     Ok(JsValue::from_number(f64::from(id)))
 }
 
@@ -1388,8 +1378,79 @@ fn b_set_immediate(
     } else {
         Vec::new()
     };
-    let id = crate::node::node_state_mut(rt).map_or(0, |n| n.schedule_immediate(cb, cb_args));
+    let async_ctx = rt.capture_async_context();
+    let id =
+        crate::node::node_state_mut(rt).map_or(0, |n| n.schedule_immediate(cb, cb_args, async_ctx));
     Ok(JsValue::from_number(f64::from(id)))
+}
+
+fn b_async_ctx_get(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    Ok(rt.async_context())
+}
+
+fn b_async_ctx_set(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(rt.set_async_context(val))
+}
+
+fn b_async_exec_id(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from_number(rt.execution_async_id() as f64))
+}
+
+fn b_async_trigger_id(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from_number(rt.trigger_async_id() as f64))
+}
+
+fn b_async_next_id(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from_number(rt.alloc_async_id() as f64))
+}
+
+fn b_async_scope_swap(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let ctx = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let async_id = arg_f64(rt, args, 1, 1.0)?.max(0.0) as u64;
+    let trigger_async_id = arg_f64(rt, args, 2, 0.0)?.max(0.0) as u64;
+    let prev = rt.enter_async_context(AsyncContextSnapshot {
+        context: ctx,
+        async_id,
+        trigger_async_id,
+    });
+    let mut rt = rt.shadow_scope();
+    rt.root(prev.context)?;
+    Ok(rt.alloc_array(vec![
+        prev.context,
+        JsValue::from_number(prev.async_id as f64),
+        JsValue::from_number(prev.trigger_async_id as f64),
+    ]))
 }
 
 fn b_clear_immediate(
@@ -1475,6 +1536,12 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "setImmediate", b_set_immediate, 2);
     register_binding_fn(rt, r, "clearImmediate", b_clear_immediate, 1);
     register_binding_fn(rt, r, "setImmediateRef", b_set_immediate_ref, 2);
+    register_binding_fn(rt, r, "asyncCtxGet", b_async_ctx_get, 0);
+    register_binding_fn(rt, r, "asyncCtxSet", b_async_ctx_set, 1);
+    register_binding_fn(rt, r, "asyncExecId", b_async_exec_id, 0);
+    register_binding_fn(rt, r, "asyncTriggerId", b_async_trigger_id, 0);
+    register_binding_fn(rt, r, "asyncNextId", b_async_next_id, 0);
+    register_binding_fn(rt, r, "asyncScopeSwap", b_async_scope_swap, 3);
 
     // Encoding / Buffer / Random
     register_binding_fn(rt, r, "encodeString", b_encode_string, 2);

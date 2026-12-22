@@ -389,17 +389,13 @@ pub(super) fn call_function_symbol_native(
             } else {
                 Vec::new()
             };
-            let id = rt.next_timer_id;
-            rt.next_timer_id = rt.next_timer_id.wrapping_add(1).max(1);
-            let now = crate::host::host_clock_now_ms();
-            rt.timers.push(crate::runtime::TimerEntry {
-                id,
-                callback: cb,
-                args: cb_args,
-                due_ms: now.saturating_add(delay_ms),
-                interval_ms: if is_interval { Some(delay_ms) } else { None },
-                refed: true,
-            });
+            let id = rt.schedule_timer(
+                cb,
+                cb_args,
+                delay_ms,
+                if is_interval { Some(delay_ms) } else { None },
+                true,
+            );
             Ok(JsValue::from_i32(id as i32))
         }
         FunctionSymbolFn::ClearTimeout | FunctionSymbolFn::ClearInterval => {
@@ -417,8 +413,7 @@ pub(super) fn call_function_symbol_native(
                 rt.throw_type_error("queueMicrotask callback must be a function");
                 return Err(JsThrow);
             }
-            rt.microtasks
-                .push_back(crate::runtime::Microtask::Callback(cb));
+            rt.queue_microtask_cb(cb);
             Ok(JsValue::UNDEFINED)
         }
         FunctionSymbolFn::FunctionProtoCall => {

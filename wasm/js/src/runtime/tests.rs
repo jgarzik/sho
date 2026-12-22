@@ -918,3 +918,66 @@ fn native_and_host_ext_calls_unwind_shadow_stack_on_ok_and_throw() {
     rt.shadow.pop_to(base_sp);
     assert_eq!(rt.shadow.sp(), base_sp);
 }
+
+#[test]
+fn async_context_survives_gc_across_promise_microtask_and_timer_queues() {
+    let mut rt = Runtime::new();
+    let base_sp = rt.shadow.sp();
+    let ctx_obj = rt.alloc_ordinary_object();
+    let ctx_ref = ctx_obj.as_object_ref().unwrap();
+    let prev = rt.set_async_context(ctx_obj);
+    assert!(prev.is_undefined());
+    let tag_sym = rt.interner.intern("reqId");
+    let tag_val = rt.alloc_string("req-42");
+    rt.define_own_data_property(ctx_ref, tag_sym, tag_val, PropertyAttrs::DATA_DEFAULT);
+
+    let seen_id = rt.register_host_fn(|rt, _this, _args, _is_ctor| {
+        let cur = rt.async_context();
+        let sym = rt.interner.intern("reqId");
+        let v = rt.get_property_sym(cur, sym)?;
+        let out_sym = rt.interner.intern("__seen");
+        let g = rt.global_obj;
+        rt.define_own_data_property(g, out_sym, v, PropertyAttrs::DATA_DEFAULT);
+        Ok(JsValue::UNDEFINED)
+    });
+    let cb = JsValue::from_object(rt.alloc_host_fn("checkCtx", seen_id, 0, false));
+    rt.root_push(cb).unwrap();
+    rt.queue_microtask_cb(cb);
+
+    let p = rt.alloc_promise(rt.intrinsics.promise_proto);
+    rt.root_push(JsValue::from_object(p)).unwrap();
+    rt.perform_promise_then(
+        p,
+        cb,
+        JsValue::UNDEFINED,
+        JsValue::UNDEFINED,
+        JsValue::UNDEFINED,
+    );
+
+    // Clear active slot so the ONLY GC roots to `ctx_obj` are the queued microtask & promise reaction.
+    rt.set_async_context(JsValue::UNDEFINED);
+    rt.gc_collect();
+    rt.gc_collect();
+
+    // Drain microtask -> must observe live `ctx_obj.reqId === "req-42"` and restore UNDEFINED after.
+    rt.drain_microtasks();
+    assert!(rt.async_context().is_undefined());
+    let out_sym = rt.interner.intern("__seen");
+    let seen = rt.get_global_binding(out_sym).unwrap();
+    assert_eq!(rt.to_string_rust(seen).unwrap(), "req-42");
+
+    // Fulfill promise after another GC -> reaction must still see `"req-42"`.
+    rt.define_own_data_property(
+        rt.global_obj,
+        out_sym,
+        JsValue::UNDEFINED,
+        PropertyAttrs::DATA_DEFAULT,
+    );
+    rt.gc_collect();
+    rt.fulfill_promise(p, JsValue::UNDEFINED);
+    rt.drain_microtasks();
+    assert!(rt.async_context().is_undefined());
+    let seen2 = rt.get_global_binding(out_sym).unwrap();
+    assert_eq!(rt.to_string_rust(seen2).unwrap(), "req-42");
+    rt.shadow.pop_to(base_sp);
+}

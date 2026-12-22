@@ -998,3 +998,183 @@ console.log(JSON.stringify({
     .unwrap();
     assert_ab_file(&ambig_entry, &[], 0, None);
 }
+
+#[test]
+fn ab_async_hooks_and_diagnostics_channel() {
+    let tmp = TempDir::new("async_hooks_diag");
+    let data_file = tmp.path().join("sample.txt");
+    fs::write(&data_file, "als-io-ok").unwrap();
+
+    let script = tmp.path().join("async_hooks_ab.mjs");
+    fs::write(
+        &script,
+        r#"
+import {
+  AsyncLocalStorage,
+  AsyncResource,
+  executionAsyncId,
+  triggerAsyncId,
+} from 'node:async_hooks';
+import dc from 'node:diagnostics_channel';
+import fs from 'node:fs';
+
+const als = new AsyncLocalStorage();
+const als2 = new AsyncLocalStorage();
+
+// 1. Nested run / exit / enterWith / disable / snapshot / bind
+const syncLog = [];
+syncLog.push(als.getStore() === undefined);
+als.run('outer', () => {
+  syncLog.push(als.getStore());
+  als.run('inner', () => {
+    syncLog.push(als.getStore());
+    als.exit(() => syncLog.push(als.getStore() === undefined));
+    syncLog.push(als.getStore());
+  });
+  syncLog.push(als.getStore());
+});
+syncLog.push(als.getStore() === undefined);
+
+// Snapshot & bind capture context at creation time
+let snap, bound;
+als.run('captured', () => {
+  snap = AsyncLocalStorage.snapshot();
+  bound = AsyncLocalStorage.bind((x) => `${als.getStore()}:${x}`);
+});
+const snapRes = als.run('other', () => [snap(() => als.getStore()), bound(7)]);
+
+// 2. Concurrent async propagation across await, Promise.then, queueMicrotask, nextTick, setTimeout, setImmediate, fs.readFile
+async function work(tag) {
+  return als.run(tag, async () => {
+    const seen = [als.getStore()];
+    await Promise.resolve();
+    seen.push(als.getStore());
+    await new Promise((r) => queueMicrotask(() => { seen.push(als.getStore()); r(); }));
+    await new Promise((r) => process.nextTick(() => { seen.push(als.getStore()); r(); }));
+    await new Promise((r) => setTimeout(() => { seen.push(als.getStore()); r(); }, 5));
+    await new Promise((r) => setImmediate(() => { seen.push(als.getStore()); r(); }));
+    const content = await new Promise((resolve, reject) => {
+      fs.readFile(process.argv[2], 'utf8', (err, data) => {
+        if (err) reject(err);
+        else { seen.push(als.getStore()); resolve(data); }
+      });
+    });
+    seen.push(content);
+    return seen;
+  });
+}
+
+async function main() {
+const [wA, wB] = await Promise.all([work('req-A'), work('req-B')]);
+
+// 3. enterWith inside a tick callback does not leak outside
+const enterRes = await new Promise((resolve) => {
+  process.nextTick(() => {
+    als.enterWith('entered');
+    Promise.resolve().then(() => resolve(als.getStore()));
+  });
+});
+const afterEnter = als.getStore() === undefined;
+
+// 4. disable() invalidates existing contexts, re-enables on subsequent run()
+let disabledSeen = null;
+als2.run('live', () => {
+  als2.disable();
+  disabledSeen = als2.getStore() === undefined;
+});
+const reenabledSeen = als2.run('again', () => als2.getStore());
+
+// 5. AsyncResource bind & runInAsyncScope & causal IDs
+let resObj;
+als.run('res-ctx', () => {
+  resObj = new AsyncResource('MyOp', { triggerAsyncId: 77 });
+});
+const arOut = resObj.runInAsyncScope(function(v) {
+  return {
+    store: als.getStore(),
+    thisVal: this.k,
+    arg: v,
+    sameId: executionAsyncId() === resObj.asyncId(),
+    sameTrig: triggerAsyncId() === 77 && resObj.triggerAsyncId() === 77,
+  };
+}, { k: 99 }, 'ok');
+const arBound = resObj.bind((x) => `${als.getStore()}-${x}`);
+const arBoundOut = arBound(3);
+
+// 6. diagnostics_channel: channel, subscribe/unsubscribe, bindStore/runStores, tracingChannel
+const events = [];
+const ch = dc.channel('app:req');
+const onMsg = (msg, name) => events.push(`${name}:${msg.id}`);
+dc.subscribe('app:req', onMsg);
+const hasSubBefore = dc.hasSubscribers('app:req');
+ch.publish({ id: 1 });
+const unsubOk = dc.unsubscribe('app:req', onMsg);
+const hasSubAfter = dc.hasSubscribers('app:req');
+ch.publish({ id: 2 });
+
+const storeCh = dc.channel('app:store');
+storeCh.bindStore(als, (ctx) => `tx:${ctx.id}`);
+const runStoreVal = storeCh.runStores({ id: 77 }, () => als.getStore());
+storeCh.unbindStore(als);
+
+const tc = dc.tracingChannel('app:trace');
+const traceLog = [];
+tc.subscribe({
+  start: (c) => traceLog.push(`start:${c.op}`),
+  end: (c) => traceLog.push(`end:${c.op}:${c.result ?? 'none'}`),
+  asyncStart: (c) => traceLog.push(`asyncStart:${c.op}:${c.result ?? c.error?.message}`),
+  asyncEnd: (c) => traceLog.push(`asyncEnd:${c.op}`),
+  error: (c) => traceLog.push(`error:${c.op}:${c.error?.message}`),
+});
+const syncVal = tc.traceSync((a, b) => a + b, { op: 'add' }, null, 20, 22);
+const asyncVal = await tc.tracePromise(async () => 'done', { op: 'fetch' });
+let errCaught = null;
+try {
+  await tc.tracePromise(async () => { throw new Error('boom'); }, { op: 'fail' });
+} catch (e) {
+  errCaught = e.message;
+}
+
+console.log(JSON.stringify({
+  syncLog,
+  snapRes,
+  wA,
+  wB,
+  enterRes,
+  afterEnter,
+  disabledSeen,
+  reenabledSeen,
+  arOut,
+  arBoundOut,
+  events,
+  hasSubBefore,
+  unsubOk,
+  hasSubAfter,
+  runStoreVal,
+  syncVal,
+  asyncVal,
+  errCaught,
+  traceLog,
+}));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[data_file.to_str().unwrap()], 0, None);
+
+    // Explicit failure check: `async_hooks.createHook()` must fail with ERR_NOT_IMPLEMENTED.
+    let hook_out = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            "const ah = require('node:async_hooks'); try { ah.createHook({}); console.log('NO'); } catch (e) { console.log(e.code); }",
+        ],
+        None,
+    );
+    assert_eq!(hook_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&hook_out.stdout).trim(),
+        "ERR_NOT_IMPLEMENTED"
+    );
+}

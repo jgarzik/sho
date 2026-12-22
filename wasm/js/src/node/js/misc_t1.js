@@ -258,4 +258,483 @@
     clearImmediate: g.clearImmediate,
     promises: timersPromises,
   }));
+
+  // -------------------------------------------------------------------------
+  // node:async_hooks (backed by first-class Runtime AsyncContextFrame)
+  // -------------------------------------------------------------------------
+  let nextAlsId = 1;
+  let activeAsyncResource = null;
+  const kAsyncResourceOwner = Symbol('sho.asyncResource');
+
+  function cloneAsyncFrame(prev) {
+    return prev ? Object.assign(Object.create(null), prev) : Object.create(null);
+  }
+
+  class AsyncLocalStorage {
+    constructor(options) {
+      this._id = nextAlsId++;
+      this._hasDefault = false;
+      this._defaultValue = undefined;
+      this.name = '';
+      if (options && typeof options === 'object') {
+        if ('defaultValue' in options) {
+          this._hasDefault = true;
+          this._defaultValue = options.defaultValue;
+        }
+        if (options.name !== undefined) this.name = String(options.name);
+      }
+    }
+
+    static snapshot() {
+      const snap = b.asyncCtxGet();
+      return function runInSnapshot(fn, ...args) {
+        if (typeof fn !== 'function') {
+          throw new TypeError('The "fn" argument must be of type function');
+        }
+        const prev = b.asyncCtxSet(snap);
+        try {
+          return fn(...args);
+        } finally {
+          b.asyncCtxSet(prev);
+        }
+      };
+    }
+
+    static bind(fn) {
+      if (typeof fn !== 'function') {
+        throw new TypeError('The "fn" argument must be of type function');
+      }
+      const snap = b.asyncCtxGet();
+      return function boundAsyncContext(...args) {
+        const prev = b.asyncCtxSet(snap);
+        try {
+          return fn.apply(this, args);
+        } finally {
+          b.asyncCtxSet(prev);
+        }
+      };
+    }
+
+    getStore() {
+      const frame = b.asyncCtxGet();
+      if (frame && Object.prototype.hasOwnProperty.call(frame, this._id)) {
+        return frame[this._id];
+      }
+      return this._hasDefault ? this._defaultValue : undefined;
+    }
+
+    run(store, callback, ...args) {
+      if (typeof callback !== 'function') {
+        throw new TypeError('The "callback" argument must be of type function');
+      }
+      const prev = b.asyncCtxGet();
+      const next = cloneAsyncFrame(prev);
+      next[this._id] = store;
+      b.asyncCtxSet(next);
+      try {
+        return callback(...args);
+      } finally {
+        b.asyncCtxSet(prev);
+      }
+    }
+
+    exit(callback, ...args) {
+      if (typeof callback !== 'function') {
+        throw new TypeError('The "callback" argument must be of type function');
+      }
+      const prev = b.asyncCtxGet();
+      if (prev && Object.prototype.hasOwnProperty.call(prev, this._id)) {
+        const next = cloneAsyncFrame(prev);
+        delete next[this._id];
+        b.asyncCtxSet(next);
+        try {
+          return callback(...args);
+        } finally {
+          b.asyncCtxSet(prev);
+        }
+      }
+      return callback(...args);
+    }
+
+    enterWith(store) {
+      const prev = b.asyncCtxGet();
+      const next = cloneAsyncFrame(prev);
+      next[this._id] = store;
+      b.asyncCtxSet(next);
+    }
+
+    disable() {
+      // Rotating `_id` O(1)-invalidates all captured frames for this instance
+      // while allowing a subsequent `run()` / `enterWith()` to re-enable it.
+      this._id = nextAlsId++;
+    }
+  }
+
+  class AsyncResource {
+    constructor(type, opts) {
+      if (typeof type !== 'string' || type.length === 0) {
+        throw new TypeError('The "type" argument must be a non-empty string');
+      }
+      this._type = type;
+      this._ctx = b.asyncCtxGet();
+      this._asyncId = b.asyncNextId();
+      if (typeof opts === 'number') {
+        this._triggerAsyncId = opts;
+      } else if (opts && typeof opts === 'object' && opts.triggerAsyncId !== undefined) {
+        this._triggerAsyncId = Number(opts.triggerAsyncId);
+      } else {
+        this._triggerAsyncId = b.asyncExecId();
+      }
+      this._destroyed = false;
+    }
+
+    static bind(fn, type, thisArg) {
+      if (typeof fn !== 'function') {
+        throw new TypeError('The "fn" argument must be of type function');
+      }
+      const res = new AsyncResource(type || fn.name || 'bound-anonymous-fn');
+      return res.bind(fn, thisArg);
+    }
+
+    bind(fn, thisArg) {
+      if (typeof fn !== 'function') {
+        throw new TypeError('The "fn" argument must be of type function');
+      }
+      const resource = this;
+      const bound = function boundAsyncResource(...args) {
+        const receiver = thisArg !== undefined ? thisArg : this;
+        return resource.runInAsyncScope(fn, receiver, ...args);
+      };
+      bound.asyncResource = resource;
+      return bound;
+    }
+
+    runInAsyncScope(fn, thisArg, ...args) {
+      if (typeof fn !== 'function') {
+        throw new TypeError('The "fn" argument must be of type function');
+      }
+      const prev = b.asyncScopeSwap(this._ctx, this._asyncId, this._triggerAsyncId);
+      const prevRes = activeAsyncResource;
+      activeAsyncResource = this;
+      try {
+        return fn.apply(thisArg, args);
+      } finally {
+        activeAsyncResource = prevRes;
+        b.asyncScopeSwap(prev[0], prev[1], prev[2]);
+      }
+    }
+
+    emitDestroy() {
+      this._destroyed = true;
+      return this;
+    }
+
+    asyncId() {
+      return this._asyncId;
+    }
+
+    triggerAsyncId() {
+      return this._triggerAsyncId;
+    }
+  }
+
+  function executionAsyncId() {
+    return b.asyncExecId();
+  }
+
+  function triggerAsyncId() {
+    return b.asyncTriggerId();
+  }
+
+  function executionAsyncResource() {
+    if (activeAsyncResource) return activeAsyncResource;
+    const res = Object.create(null);
+    res[kAsyncResourceOwner] = b.asyncExecId();
+    return res;
+  }
+
+  function createHook() {
+    const err = new Error(
+      'async_hooks.createHook() is not implemented in shojs; use AsyncLocalStorage or AsyncResource'
+    );
+    err.code = 'ERR_NOT_IMPLEMENTED';
+    throw err;
+  }
+
+  const asyncHooksExports = {
+    AsyncLocalStorage,
+    AsyncResource,
+    executionAsyncId,
+    triggerAsyncId,
+    executionAsyncResource,
+    createHook,
+  };
+  internal.registerBuiltin('async_hooks', () => asyncHooksExports);
+
+  // -------------------------------------------------------------------------
+  // node:diagnostics_channel
+  // -------------------------------------------------------------------------
+  const diagChannels = new Map();
+
+  function validateChannelName(name) {
+    if (typeof name !== 'string' && typeof name !== 'symbol') {
+      const err = new TypeError('The "channel" argument must be of type string or symbol');
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+  }
+
+  class Channel {
+    constructor(name) {
+      validateChannelName(name);
+      this.name = name;
+      this._subscribers = [];
+      this._stores = new Map();
+    }
+
+    get hasSubscribers() {
+      return this._subscribers.length > 0 || this._stores.size > 0;
+    }
+
+    subscribe(onMessage) {
+      if (typeof onMessage !== 'function') {
+        const err = new TypeError('The "subscription" argument must be of type function');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      this._subscribers.push(onMessage);
+    }
+
+    unsubscribe(onMessage) {
+      const idx = this._subscribers.indexOf(onMessage);
+      if (idx === -1) return false;
+      this._subscribers.splice(idx, 1);
+      return true;
+    }
+
+    publish(message) {
+      if (this._subscribers.length === 0) return;
+      const list = this._subscribers.slice();
+      for (let i = 0; i < list.length; i++) {
+        list[i](message, this.name);
+      }
+    }
+
+    bindStore(store, transform) {
+      if (!store || typeof store.run !== 'function') {
+        const err = new TypeError('The "store" argument must be an AsyncLocalStorage instance');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      if (transform !== undefined && typeof transform !== 'function') {
+        const err = new TypeError('The "transform" argument must be of type function');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      this._stores.set(store, transform);
+    }
+
+    unbindStore(store) {
+      return this._stores.delete(store);
+    }
+
+    runStores(context, fn, thisArg, ...args) {
+      if (typeof fn !== 'function') {
+        const err = new TypeError('The "fn" argument must be of type function');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      const entries = Array.from(this._stores.entries());
+      const runAt = (idx) => {
+        if (idx >= entries.length) {
+          this.publish(context);
+          return fn.apply(thisArg, args);
+        }
+        const [store, transform] = entries[idx];
+        const data = transform ? transform(context) : context;
+        return store.run(data, () => runAt(idx + 1));
+      };
+      return runAt(0);
+    }
+  }
+
+  function channel(name) {
+    validateChannelName(name);
+    let ch = diagChannels.get(name);
+    if (!ch) {
+      ch = new Channel(name);
+      diagChannels.set(name, ch);
+    }
+    return ch;
+  }
+
+  function hasSubscribers(name) {
+    const ch = diagChannels.get(name);
+    return ch ? ch.hasSubscribers : false;
+  }
+
+  function subscribe(name, onMessage) {
+    channel(name).subscribe(onMessage);
+  }
+
+  function unsubscribe(name, onMessage) {
+    const ch = diagChannels.get(name);
+    return ch ? ch.unsubscribe(onMessage) : false;
+  }
+
+  const TRACING_KEYS = ['start', 'end', 'asyncStart', 'asyncEnd', 'error'];
+
+  class TracingChannel {
+    constructor(nameOrChannels) {
+      if (typeof nameOrChannels === 'string') {
+        for (const k of TRACING_KEYS) {
+          this[k] = channel(`tracing:${nameOrChannels}:${k}`);
+        }
+      } else if (nameOrChannels && typeof nameOrChannels === 'object') {
+        for (const k of TRACING_KEYS) {
+          const c = nameOrChannels[k];
+          if (!(c instanceof Channel)) {
+            throw new TypeError(`The "channels.${k}" property must be a Channel instance`);
+          }
+          this[k] = c;
+        }
+      } else {
+        throw new TypeError('The "nameOrChannels" argument must be a string or channel map');
+      }
+    }
+
+    get hasSubscribers() {
+      for (const k of TRACING_KEYS) {
+        if (this[k].hasSubscribers) return true;
+      }
+      return false;
+    }
+
+    subscribe(subscribers) {
+      if (!subscribers || typeof subscribers !== 'object') return;
+      for (const k of TRACING_KEYS) {
+        if (typeof subscribers[k] === 'function') this[k].subscribe(subscribers[k]);
+      }
+    }
+
+    unsubscribe(subscribers) {
+      if (!subscribers || typeof subscribers !== 'object') return false;
+      let ok = true;
+      for (const k of TRACING_KEYS) {
+        if (typeof subscribers[k] === 'function') {
+          if (!this[k].unsubscribe(subscribers[k])) ok = false;
+        }
+      }
+      return ok;
+    }
+
+    traceSync(fn, context = {}, thisArg, ...args) {
+      if (!this.hasSubscribers) return fn.apply(thisArg, args);
+      const { start, end, error } = this;
+      return start.runStores(context, () => {
+        try {
+          const result = fn.apply(thisArg, args);
+          context.result = result;
+          return result;
+        } catch (err) {
+          context.error = err;
+          error.publish(context);
+          throw err;
+        } finally {
+          end.publish(context);
+        }
+      });
+    }
+
+    tracePromise(fn, context = {}, thisArg, ...args) {
+      if (!this.hasSubscribers) return fn.apply(thisArg, args);
+      const { start, end, asyncStart, asyncEnd, error } = this;
+      function reject(err) {
+        context.error = err;
+        error.publish(context);
+        asyncStart.runStores(context, () => {
+          asyncEnd.publish(context);
+        });
+        return Promise.reject(err);
+      }
+      function resolve(result) {
+        context.result = result;
+        asyncStart.runStores(context, () => {
+          asyncEnd.publish(context);
+        });
+        return result;
+      }
+      return start.runStores(context, () => {
+        try {
+          let promise = fn.apply(thisArg, args);
+          if (!(promise instanceof Promise)) {
+            promise = Promise.resolve(promise);
+          }
+          return promise.then(resolve, reject);
+        } catch (err) {
+          context.error = err;
+          error.publish(context);
+          throw err;
+        } finally {
+          end.publish(context);
+        }
+      });
+    }
+
+    traceCallback(fn, position = -1, context = {}, thisArg, ...args) {
+      if (!this.hasSubscribers) return fn.apply(thisArg, args);
+      const { start, end, asyncStart, asyncEnd, error } = this;
+      let idx = position;
+      if (idx < 0) idx = args.length + idx;
+      const origCb = args[idx];
+      if (typeof origCb !== 'function') {
+        throw new TypeError('The callback argument must be of type function');
+      }
+      const wrappedArgs = args.slice();
+      wrappedArgs[idx] = function tracedCallback(err, res, ...rest) {
+        if (err) {
+          context.error = err;
+          error.publish(context);
+        } else {
+          context.result = res;
+        }
+        return asyncStart.runStores(context, () => {
+          try {
+            return origCb.call(this, err, res, ...rest);
+          } catch (cbErr) {
+            context.error = cbErr;
+            error.publish(context);
+            throw cbErr;
+          } finally {
+            asyncEnd.publish(context);
+          }
+        });
+      };
+      return start.runStores(context, () => {
+        try {
+          return fn.apply(thisArg, wrappedArgs);
+        } catch (err) {
+          context.error = err;
+          error.publish(context);
+          throw err;
+        } finally {
+          end.publish(context);
+        }
+      });
+    }
+  }
+
+  function tracingChannel(nameOrChannels) {
+    return new TracingChannel(nameOrChannels);
+  }
+
+  internal.registerBuiltin('diagnostics_channel', () => ({
+    Channel,
+    TracingChannel,
+    channel,
+    hasSubscribers,
+    subscribe,
+    unsubscribe,
+    tracingChannel,
+  }));
 });

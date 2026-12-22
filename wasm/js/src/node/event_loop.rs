@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use crate::ext::HostTracer;
+use crate::ext::{AsyncContextSnapshot, HostTracer};
 use crate::fxhash::FxHashMap;
 use crate::gc::{ObjectKind, PromiseState};
 use crate::host::{
@@ -51,16 +51,17 @@ pub struct ImmediateEntry {
     pub callback: JsValue,
     pub args: Vec<JsValue>,
     pub refed: bool,
+    pub async_ctx: AsyncContextSnapshot,
 }
 
 /// Private event-loop queues, timer arming state, and pending async ring ops
 /// owned by [`crate::node::state::NodeState`].
 pub(super) struct EventLoopState {
-    next_tick_queue: VecDeque<(JsValue, Vec<JsValue>)>,
+    next_tick_queue: VecDeque<(JsValue, Vec<JsValue>, AsyncContextSnapshot)>,
     immediate_queue: VecDeque<ImmediateEntry>,
     next_immediate_id: u32,
     next_async_ud: u64,
-    async_ops: FxHashMap<u64, PendingAsyncOp>,
+    async_ops: FxHashMap<u64, (PendingAsyncOp, AsyncContextSnapshot)>,
     queued_sqes: Vec<GuestSqe>,
     armed_timer_ud: Option<u64>,
     armed_timer_due_ms: Option<i64>,
@@ -90,11 +91,21 @@ impl EventLoopState {
         id
     }
 
-    pub(super) fn push_next_tick(&mut self, cb: JsValue, args: Vec<JsValue>) {
-        self.next_tick_queue.push_back((cb, args));
+    pub(super) fn push_next_tick(
+        &mut self,
+        cb: JsValue,
+        args: Vec<JsValue>,
+        async_ctx: AsyncContextSnapshot,
+    ) {
+        self.next_tick_queue.push_back((cb, args, async_ctx));
     }
 
-    pub(super) fn schedule_immediate(&mut self, callback: JsValue, args: Vec<JsValue>) -> u32 {
+    pub(super) fn schedule_immediate(
+        &mut self,
+        callback: JsValue,
+        args: Vec<JsValue>,
+        async_ctx: AsyncContextSnapshot,
+    ) -> u32 {
         let id = self.next_immediate_id;
         self.next_immediate_id = self.next_immediate_id.wrapping_add(1).max(1);
         self.immediate_queue.push_back(ImmediateEntry {
@@ -102,6 +113,7 @@ impl EventLoopState {
             callback,
             args,
             refed: true,
+            async_ctx,
         });
         id
     }
@@ -119,7 +131,7 @@ impl EventLoopState {
     }
 
     pub(super) fn set_async_op_ref(&mut self, ud: u64, refed: bool) {
-        if let Some(op) = self.async_ops.get_mut(&ud) {
+        if let Some((op, _)) = self.async_ops.get_mut(&ud) {
             op.refed = refed;
         }
     }
@@ -133,22 +145,23 @@ impl EventLoopState {
             let buf = self
                 .async_ops
                 .remove(&ud)
-                .map(|op| op.buf)
+                .map(|(op, _)| op.buf)
                 .unwrap_or_default();
             return Some(buf);
         }
-        if let Some(op) = self.async_ops.get_mut(&ud) {
+        if let Some((op, ctx)) = self.async_ops.get_mut(&ud) {
             op.refed = false;
             op.multishot = false;
             op.js_cb = JsValue::UNDEFINED;
             op.js_aux = JsValue::UNDEFINED;
             op.js_extra = JsValue::UNDEFINED;
+            ctx.context = JsValue::UNDEFINED;
         }
         None
     }
 
     fn has_refed_async_ops(&self) -> bool {
-        self.async_ops.values().any(|op| op.refed)
+        self.async_ops.values().any(|(op, _)| op.refed)
     }
 
     fn has_refed_immediates(&self) -> bool {
@@ -156,22 +169,25 @@ impl EventLoopState {
     }
 
     pub(super) fn trace_roots(&self, tracer: &mut HostTracer<'_>) {
-        for (cb, args) in &self.next_tick_queue {
+        for (cb, args, ctx) in &self.next_tick_queue {
             tracer.mark_value(*cb);
             for &a in args {
                 tracer.mark_value(a);
             }
+            tracer.mark_value(ctx.context);
         }
         for imm in &self.immediate_queue {
             tracer.mark_value(imm.callback);
             for &a in &imm.args {
                 tracer.mark_value(a);
             }
+            tracer.mark_value(imm.async_ctx.context);
         }
-        for op in self.async_ops.values() {
+        for (op, ctx) in self.async_ops.values() {
             tracer.mark_value(op.js_cb);
             tracer.mark_value(op.js_aux);
             tracer.mark_value(op.js_extra);
+            tracer.mark_value(ctx.context);
         }
         if let Some(exc) = self.uncaught_error {
             tracer.mark_value(exc);
@@ -242,12 +258,13 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
             break;
         }
         let next = node_state_mut(rt).and_then(|n| n.event_loop_mut().next_tick_queue.pop_front());
-        let Some((cb, args)) = next else {
+        let Some((cb, args, async_ctx)) = next else {
             break;
         };
         count += 1;
         let saved_sp = rt.shadow.sp();
-        let mut ok = rt.try_root_push(cb).is_some();
+        let mut ok =
+            rt.try_root_push(cb).is_some() && rt.try_root_push(async_ctx.context).is_some();
         if ok {
             for &a in &args {
                 if rt.try_root_push(a).is_none() {
@@ -257,7 +274,10 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
             }
         }
         let res = if ok {
-            rt.call_value(cb, JsValue::UNDEFINED, &args).map(|_| ())
+            let prev_ctx = rt.enter_async_context(async_ctx);
+            let r = rt.call_value(cb, JsValue::UNDEFINED, &args).map(|_| ());
+            rt.restore_async_context(prev_ctx);
+            r
         } else {
             Ok(())
         };
@@ -411,6 +431,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                         due_ms: now.saturating_add(iv),
                         interval_ms: Some(iv),
                         refed: entry.refed,
+                        async_ctx: entry.async_ctx,
                     });
                 }
                 let res = invoke_timer_entry(rt, &entry);
@@ -488,7 +509,8 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     break;
                 };
                 let saved_sp = rt.shadow.sp();
-                let mut ok = rt.try_root_push(imm.callback).is_some();
+                let mut ok = rt.try_root_push(imm.callback).is_some()
+                    && rt.try_root_push(imm.async_ctx.context).is_some();
                 if ok {
                     for &a in &imm.args {
                         if rt.try_root_push(a).is_none() {
@@ -498,9 +520,13 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     }
                 }
                 let res = if ok {
+                    let prev_ctx = rt.enter_async_context(imm.async_ctx);
                     let global_this = JsValue::from_object(rt.global_obj);
-                    rt.call_value(imm.callback, global_this, &imm.args)
-                        .map(|_| ())
+                    let r = rt
+                        .call_value(imm.callback, global_this, &imm.args)
+                        .map(|_| ());
+                    rt.restore_async_context(prev_ctx);
+                    r
                 } else {
                     Ok(())
                 };
@@ -757,8 +783,9 @@ fn find_earliest_due_timer(timers: &[TimerEntry], now: i64) -> Option<usize> {
 fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
     let saved_sp = rt.shadow.sp();
     let saved_exc = rt.pending_exception;
-    let mut root_ok =
-        rt.try_root_push(saved_exc).is_some() && rt.try_root_push(entry.callback).is_some();
+    let mut root_ok = rt.try_root_push(saved_exc).is_some()
+        && rt.try_root_push(entry.callback).is_some()
+        && rt.try_root_push(entry.async_ctx.context).is_some();
     if root_ok {
         for &a in &entry.args {
             if rt.try_root_push(a).is_none() {
@@ -769,6 +796,7 @@ fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
     }
     let mut cb_res: JsResult<()> = Ok(());
     if root_ok {
+        let prev_ctx = rt.enter_async_context(entry.async_ctx);
         rt.pending_exception = JsValue::UNDEFINED;
         if rt.is_callable(entry.callback) {
             let global_this = JsValue::from_object(rt.global_obj);
@@ -788,6 +816,7 @@ fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
                 Err(JsThrow) => cb_res = Err(JsThrow),
             }
         }
+        rt.restore_async_context(prev_ctx);
     }
     rt.shadow.pop_to(saved_sp);
     if cb_res.is_err() {
@@ -801,7 +830,7 @@ fn dispatch_async_cqe(rt: &mut Runtime, cqe: GuestCqe) -> JsResult<()> {
     let is_more = cqe.status == RING_MORE;
     let op_opt = node_state_mut(rt).and_then(|n| {
         let el = n.event_loop_mut();
-        if let Some(op) = el.async_ops.get(&cqe.user_data)
+        if let Some((op, _)) = el.async_ops.get(&cqe.user_data)
             && op.multishot
             && is_more
         {
@@ -810,23 +839,29 @@ fn dispatch_async_cqe(rt: &mut Runtime, cqe: GuestCqe) -> JsResult<()> {
         }
         el.async_ops.remove(&cqe.user_data)
     });
-    let Some(mut op) = op_opt else {
+    let Some((mut op, async_ctx)) = op_opt else {
         return Ok(());
     };
     let keep = op.multishot && is_more;
     let cb = op.on_complete;
     // Root all JS references owned by `op` across allocations inside `cb` so
-    // GC triggered by `cb` cannot sweep `js_cb`/`js_aux`/`js_extra` before
-    // invocation or multishot re-insertion.
+    // GC triggered by `cb` cannot sweep `js_cb`/`js_aux`/`js_extra` or
+    // `async_ctx.context` before invocation or multishot re-insertion.
     let res = {
         let mut rt = rt.shadow_scope();
         rt.root(op.js_cb)?;
         rt.root(op.js_aux)?;
         rt.root(op.js_extra)?;
-        cb(&mut rt, cqe.user_data, cqe, &mut op)
+        rt.root(async_ctx.context)?;
+        let prev_ctx = rt.enter_async_context(async_ctx);
+        let r = cb(&mut rt, cqe.user_data, cqe, &mut op);
+        rt.restore_async_context(prev_ctx);
+        r
     };
     if keep && let Some(node) = node_state_mut(rt) {
-        node.event_loop_mut().async_ops.insert(cqe.user_data, op);
+        node.event_loop_mut()
+            .async_ops
+            .insert(cqe.user_data, (op, async_ctx));
     }
     res
 }
@@ -866,6 +901,7 @@ pub fn flush_queued_sqes_nonblocking(rt: &mut Runtime) {
 /// Flushes early once 128 SQEs are buffered so batches stay comfortably below
 /// `MAX_BATCH_SQES` (256).
 pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsyncOp) -> u64 {
+    let async_ctx = rt.capture_async_context();
     let Some(node) = node_state_mut(rt) else {
         return 0;
     };
@@ -873,7 +909,7 @@ pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsync
     let ud = el.alloc_async_ud();
     sqe.user_data = ud;
     op.user_data = ud;
-    el.async_ops.insert(ud, op);
+    el.async_ops.insert(ud, (op, async_ctx));
     el.queued_sqes.push(sqe);
     if el.queued_sqes.len() >= 128 {
         flush_queued_sqes_nonblocking(rt);
