@@ -241,39 +241,33 @@ pub const fn dtype_to_wasi_filetype(d_type: u8) -> u8 {
     }
 }
 
-/// Translates `shoken`'s 88-byte `OP_FS_STAT` record (`encode_statx_record`)
-/// into WASI Preview 1's 64-byte `filestat`.
-pub fn stat88_to_wasi_filestat(s: &[u8; 88]) -> [u8; 64] {
-    let size = u64::from_le_bytes(s[0..8].try_into().unwrap());
-    let ino = u64::from_le_bytes(s[8..16].try_into().unwrap());
-    let dev = u64::from_le_bytes(s[16..24].try_into().unwrap());
-    let nlink = u64::from(u32::from_le_bytes(s[24..28].try_into().unwrap()));
-    let mode = u32::from_le_bytes(s[28..32].try_into().unwrap());
-    let mtime_s = i64::from_le_bytes(s[52..60].try_into().unwrap()).max(0) as u64;
-    let mtime_ns = u64::from(u32::from_le_bytes(s[60..64].try_into().unwrap()));
-    let atime_s = i64::from_le_bytes(s[64..72].try_into().unwrap()).max(0) as u64;
-    let atime_ns = u64::from(u32::from_le_bytes(s[72..76].try_into().unwrap()));
-    let btime_s = i64::from_le_bytes(s[76..84].try_into().unwrap()).max(0) as u64;
-    let btime_ns = u64::from(u32::from_le_bytes(s[84..88].try_into().unwrap()));
-
-    let atim = atime_s
+/// Translates a decoded [`crate::ops::fs::Stat88`] record into WASI Preview 1's
+/// 64-byte `filestat`.
+pub fn stat_to_wasi_filestat(st: &crate::ops::fs::Stat88) -> [u8; 64] {
+    let atim = (st.atime_sec.max(0) as u64)
         .saturating_mul(1_000_000_000)
-        .saturating_add(atime_ns);
-    let mtim = mtime_s
+        .saturating_add(u64::from(st.atime_nsec));
+    let mtim = (st.mtime_sec.max(0) as u64)
         .saturating_mul(1_000_000_000)
-        .saturating_add(mtime_ns);
-    let ctim = btime_s
+        .saturating_add(u64::from(st.mtime_nsec));
+    let ctim = (st.ctime_sec.max(0) as u64)
         .saturating_mul(1_000_000_000)
-        .saturating_add(btime_ns);
+        .saturating_add(u64::from(st.ctime_nsec));
 
     let mut out = [0u8; 64];
-    out[0..8].copy_from_slice(&dev.to_le_bytes());
-    out[8..16].copy_from_slice(&ino.to_le_bytes());
-    out[16] = mode_to_wasi_filetype(mode);
-    out[24..32].copy_from_slice(&nlink.to_le_bytes());
-    out[32..40].copy_from_slice(&size.to_le_bytes());
+    out[0..8].copy_from_slice(&st.dev.to_le_bytes());
+    out[8..16].copy_from_slice(&st.ino.to_le_bytes());
+    out[16] = mode_to_wasi_filetype(st.mode);
+    out[24..32].copy_from_slice(&u64::from(st.nlink).to_le_bytes());
+    out[32..40].copy_from_slice(&st.size.to_le_bytes());
     out[40..48].copy_from_slice(&atim.to_le_bytes());
     out[48..56].copy_from_slice(&mtim.to_le_bytes());
     out[56..64].copy_from_slice(&ctim.to_le_bytes());
     out
+}
+
+/// Translates `shoken`'s raw 88-byte `OP_FS_STAT` record (`encode_statx_record`)
+/// into WASI Preview 1's 64-byte `filestat`.
+pub fn stat88_to_wasi_filestat(s: &[u8; 88]) -> [u8; 64] {
+    stat_to_wasi_filestat(&crate::ops::fs::Stat88::from_bytes(s))
 }

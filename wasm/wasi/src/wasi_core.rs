@@ -3,22 +3,24 @@
 
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::{
-    CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, CoreVal,
-    GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP,
-    MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, OP_CANCEL, OP_IO_POLL, OP_RANDOM_BYTES, OP_TIMEOUT,
-    PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, clock_read_u64, guest_mem_read, guest_mem_write,
-    proc_info_bytes, ring_enter, ring_submit_one,
+    CoreVal, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP,
+    MAX_IO_CHUNK_BYTES, OP_IO_POLL, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV,
+    guest_mem_read, guest_mem_write, proc_info_bytes,
 };
 use crate::host_abi::{HostInterface, req_u32, req_u64};
+use crate::ops::clock::{
+    monotonic_now_ns, monotonic_res_ns, random_16, random_fill, random_u64, split_ns_secs_nsecs,
+    wall_now_ns, wall_res_ns,
+};
+pub use crate::ops::fd_poll_ready_now;
+use crate::ops::ring_poll_any;
 use crate::plan::StringEncoding;
 use crate::resources::{HostResource, InputStreamKind, OutputStreamKind, PollableKind};
-pub use crate::stream_io::fd_poll_ready_now;
 use crate::stream_io::{
     IoReadOutcome, IoWriteOutcome, read_fd_chunk, read_socket_chunk, write_fd_all, write_socket_all,
 };
 
 const MAX_BUFFER_STREAM_BYTES: usize = 32 * 1024 * 1024;
-const MAX_BATCH_SQES: usize = 256;
 const MAX_POLL_HANDLES: usize = 4_096;
 
 pub fn write_retptr(mem_id: Option<u32>, retptr: u32, bytes: &[u8]) -> Result<(), String> {
@@ -162,12 +164,11 @@ pub fn dispatch_wasi_core(
 
         // -- wasi:clocks/monotonic-clock --
         (HostInterface::ClocksMonotonicClock, "now") => {
-            let ns = clock_read_u64(CLOCK_MONOTONIC_NS)
-                .map_err(|_| "monotonic clock read failed".to_owned())?;
+            let ns = monotonic_now_ns().map_err(|_| "monotonic clock read failed".to_owned())?;
             Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
         }
         (HostInterface::ClocksMonotonicClock, "resolution") => {
-            let ns = clock_read_u64(CLOCK_MONOTONIC_RES).unwrap_or(1);
+            let ns = monotonic_res_ns().unwrap_or(1);
             Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
         }
         (HostInterface::ClocksMonotonicClock, "subscribe-instant") => {
@@ -181,7 +182,7 @@ pub fn dispatch_wasi_core(
         }
         (HostInterface::ClocksMonotonicClock, "subscribe-duration") => {
             let dur = req_u64(args, 0)?;
-            let now = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
+            let now = monotonic_now_ns().unwrap_or(0);
             let h =
                 rt.resources
                     .insert(HostResource::Pollable(PollableKind::MonotonicDeadline(
@@ -193,10 +194,8 @@ pub fn dispatch_wasi_core(
         // -- wasi:clocks/wall-clock --
         (HostInterface::ClocksWallClock, "now") => {
             let retptr = req_u32(args, 0)?;
-            let ns = clock_read_u64(CLOCK_REALTIME_NS)
-                .map_err(|_| "wall clock read failed".to_owned())?;
-            let secs = ns / 1_000_000_000;
-            let nsecs = (ns % 1_000_000_000) as u32;
+            let ns = wall_now_ns().map_err(|_| "wall clock read failed".to_owned())?;
+            let (secs, nsecs) = split_ns_secs_nsecs(ns);
             let mut ret = [0u8; 16];
             ret[0..8].copy_from_slice(&secs.to_le_bytes());
             ret[8..12].copy_from_slice(&nsecs.to_le_bytes());
@@ -205,9 +204,8 @@ pub fn dispatch_wasi_core(
         }
         (HostInterface::ClocksWallClock, "resolution") => {
             let retptr = req_u32(args, 0)?;
-            let ns = clock_read_u64(CLOCK_REALTIME_RES).unwrap_or(1);
-            let secs = ns / 1_000_000_000;
-            let nsecs = (ns % 1_000_000_000) as u32;
+            let ns = wall_res_ns().unwrap_or(1);
+            let (secs, nsecs) = split_ns_secs_nsecs(ns);
             let mut ret = [0u8; 16];
             ret[0..8].copy_from_slice(&secs.to_le_bytes());
             ret[8..12].copy_from_slice(&nsecs.to_le_bytes());
@@ -218,19 +216,8 @@ pub fn dispatch_wasi_core(
         // -- wasi:random/random, insecure, insecure-seed --
         (HostInterface::RandomRandom, "get-random-u64")
         | (HostInterface::RandomInsecure, "get-insecure-random-u64") => {
-            let mut buf = [0u8; 8];
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_RANDOM_BYTES,
-                ptr: buf.as_mut_ptr() as u32,
-                len: 8,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                return Err("random bytes denied".to_owned());
-            }
-            Ok(DispatchStep::Done(vec![CoreVal::I64(
-                u64::from_le_bytes(buf) as i64,
-            )]))
+            let val = random_u64().map_err(|_| "random bytes denied".to_owned())?;
+            Ok(DispatchStep::Done(vec![CoreVal::I64(val as i64)]))
         }
         (HostInterface::RandomRandom, "get-random-bytes")
         | (HostInterface::RandomInsecure, "get-insecure-random-bytes") => {
@@ -244,20 +231,7 @@ pub fn dispatch_wasi_core(
             let len = req_len as usize;
             let retptr = req_u32(args, 1)?;
             let mut out = vec![0u8; len];
-            let mut done = 0usize;
-            while done < len {
-                let chunk = (len - done).min(MAX_RANDOM_BYTES);
-                let cqe = ring_submit_one(GuestSqe {
-                    opcode: OP_RANDOM_BYTES,
-                    ptr: out[done..].as_mut_ptr() as u32,
-                    len: chunk as u32,
-                    ..GuestSqe::default()
-                });
-                if cqe.status < 0 {
-                    return Err("random bytes denied".to_owned());
-                }
-                done += chunk;
-            }
+            random_fill(&mut out).map_err(|_| "random bytes denied".to_owned())?;
             Ok(DispatchStep::lower_canon(
                 m,
                 realloc,
@@ -269,16 +243,7 @@ pub fn dispatch_wasi_core(
         }
         (HostInterface::RandomInsecureSeed, "insecure-seed") => {
             let retptr = req_u32(args, 0)?;
-            let mut buf = [0u8; 16];
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_RANDOM_BYTES,
-                ptr: buf.as_mut_ptr() as u32,
-                len: 16,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                return Err("random bytes denied".to_owned());
-            }
+            let buf = random_16().map_err(|_| "random bytes denied".to_owned())?;
             write_retptr(mem_id, retptr, &buf)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
@@ -923,7 +888,7 @@ pub fn pollable_is_ready(rt: &ComponentRuntime, handle: u32) -> Result<bool, Str
     match *kind {
         PollableKind::AlwaysReady => Ok(true),
         PollableKind::MonotonicDeadline(deadline) => {
-            let now = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
+            let now = monotonic_now_ns().unwrap_or(0);
             Ok(now >= deadline)
         }
         PollableKind::FdReady { cap_handle, mask } => Ok(fd_poll_ready_now(cap_handle, mask)),
@@ -931,7 +896,7 @@ pub fn pollable_is_ready(rt: &ComponentRuntime, handle: u32) -> Result<bool, Str
 }
 
 pub fn poll_handles(rt: &ComponentRuntime, handles: &[u32]) -> Result<Vec<u32>, String> {
-    let now = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
+    let now = monotonic_now_ns().unwrap_or(0);
     let mut ready = Vec::new();
     let mut sqes = Vec::new();
     let mut slot_to_idx = Vec::new();
@@ -946,24 +911,20 @@ pub fn poll_handles(rt: &ComponentRuntime, handles: &[u32]) -> Result<Vec<u32>, 
                 if now >= dl {
                     ready.push(i as u32);
                 } else {
-                    let ud = (slot_to_idx.len() + 1) as u64;
                     slot_to_idx.push(i as u32);
                     sqes.push(GuestSqe {
                         opcode: OP_TIMEOUT,
                         arg: dl - now,
-                        user_data: ud,
                         ..GuestSqe::default()
                     });
                 }
             }
             PollableKind::FdReady { cap_handle, mask } => {
-                let ud = (slot_to_idx.len() + 1) as u64;
                 slot_to_idx.push(i as u32);
                 sqes.push(GuestSqe {
                     opcode: OP_IO_POLL,
                     flags: mask,
                     handle: cap_handle,
-                    user_data: ud,
                     ..GuestSqe::default()
                 });
             }
@@ -973,143 +934,11 @@ pub fn poll_handles(rt: &ComponentRuntime, handles: &[u32]) -> Result<Vec<u32>, 
         return Ok(ready);
     }
 
-    // Submit poll/timeout SQEs in kernel-sized batches (<= MAX_BATCH_SQES).
-    // Earlier batches use min_complete = 0 so we never block while staging;
-    // the final batch blocks with min_complete = 1 unless an earlier batch
-    // already yielded a ready completion.
-    let mut done = vec![false; sqes.len()];
-    let mut cqes = vec![GuestCqe::default(); MAX_BATCH_SQES];
-    let mut submitted = 0usize;
-    while submitted < sqes.len() {
-        let end = (submitted + MAX_BATCH_SQES).min(sqes.len());
-        let is_last = end == sqes.len();
-        let min_complete = u32::from(is_last && ready.is_empty());
-        let n = ring_enter(&sqes[submitted..end], &mut cqes, min_complete);
-        if n < 0 {
-            // Cancel any previously submitted batches before surfacing error.
-            if submitted > 0 {
-                let _ = cancel_and_drain_poll(&mut done[..submitted]);
-            }
-            return Err("ring_enter failed during poll".to_owned());
-        }
-        submitted = end;
-        for c in &cqes[..(n as usize).min(cqes.len())] {
-            if c.user_data >= 1 && (c.user_data as usize) <= submitted {
-                let s = (c.user_data - 1) as usize;
-                if !done[s] {
-                    done[s] = true;
-                    ready.push(slot_to_idx[s]);
-                }
-            } else {
-                crate::host::stash_async_cqe(*c);
-            }
-        }
-        if !ready.is_empty() {
-            break;
-        }
-        // On the final batch, if `min_complete = 1` woke solely for an
-        // unrelated async CQE, keep waiting until one of our poll SQEs fires.
-        if is_last {
-            while ready.is_empty() {
-                let k = ring_enter(&[], &mut cqes, 1);
-                if k <= 0 {
-                    let _ = cancel_and_drain_poll(&mut done[..submitted]);
-                    return Err("ring_enter failed during poll wait".to_owned());
-                }
-                for c in &cqes[..(k as usize).min(cqes.len())] {
-                    if c.user_data >= 1 && (c.user_data as usize) <= submitted {
-                        let s = (c.user_data - 1) as usize;
-                        if !done[s] {
-                            done[s] = true;
-                            ready.push(slot_to_idx[s]);
-                        }
-                    } else {
-                        crate::host::stash_async_cqe(*c);
-                    }
-                }
-            }
-            break;
-        }
+    let completed = ring_poll_any(&sqes).map_err(|_| "ring_enter failed during poll".to_owned())?;
+    for (slot, _) in completed {
+        ready.push(slot_to_idx[slot]);
     }
-    cancel_and_drain_poll(&mut done[..submitted])?;
     Ok(ready)
-}
-
-fn cancel_and_drain_poll(done: &mut [bool]) -> Result<(), String> {
-    let mut cancels = Vec::new();
-    for (s, &d) in done.iter().enumerate() {
-        if !d {
-            cancels.push(GuestSqe {
-                opcode: OP_CANCEL,
-                arg: (s + 1) as u64,
-                user_data: 0x8000_0000 + s as u64,
-                ..GuestSqe::default()
-            });
-        }
-    }
-    if cancels.is_empty() {
-        return Ok(());
-    }
-    let mut cancel_done = vec![true; done.len()];
-    for c in &cancels {
-        let s = (c.user_data - 0x8000_0000) as usize;
-        cancel_done[s] = false;
-    }
-    let mut rem_targets = done.iter().filter(|&&d| !d).count();
-    let mut rem_cancels = cancels.len();
-    let mut drain = vec![GuestCqe::default(); MAX_BATCH_SQES * 2];
-    let record_batch = |batch: &[GuestCqe],
-                        done: &mut [bool],
-                        cancel_done: &mut [bool],
-                        rem_targets: &mut usize,
-                        rem_cancels: &mut usize| {
-        for c in batch {
-            if c.user_data >= 1 && (c.user_data as usize) <= done.len() {
-                let s = (c.user_data - 1) as usize;
-                if !done[s] {
-                    done[s] = true;
-                    *rem_targets = rem_targets.saturating_sub(1);
-                }
-            } else if c.user_data >= 0x8000_0000
-                && ((c.user_data - 0x8000_0000) as usize) < cancel_done.len()
-            {
-                let s = (c.user_data - 0x8000_0000) as usize;
-                if !cancel_done[s] {
-                    cancel_done[s] = true;
-                    *rem_cancels = rem_cancels.saturating_sub(1);
-                }
-            } else {
-                crate::host::stash_async_cqe(*c);
-            }
-        }
-    };
-    for chunk in cancels.chunks(MAX_BATCH_SQES) {
-        let k = ring_enter(chunk, &mut drain, chunk.len() as u32);
-        if k < 0 {
-            return Err("ring_enter cancel failed during poll".to_owned());
-        }
-        record_batch(
-            &drain[..k as usize],
-            done,
-            &mut cancel_done,
-            &mut rem_targets,
-            &mut rem_cancels,
-        );
-    }
-    while rem_targets > 0 || rem_cancels > 0 {
-        let k2 = ring_enter(&[], &mut drain, 1);
-        if k2 <= 0 {
-            break;
-        }
-        record_batch(
-            &drain[..k2 as usize],
-            done,
-            &mut cancel_done,
-            &mut rem_targets,
-            &mut rem_cancels,
-        );
-    }
-    Ok(())
 }
 
 fn split_nul_strings(raw: &[u8]) -> Vec<String> {

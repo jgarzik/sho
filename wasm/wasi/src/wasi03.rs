@@ -10,18 +10,20 @@ use crate::canon::{CanonVal, ResolvedType, read_cabi_string};
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::fs::{FS_ERR_ACCESS, FS_ERR_NOT_DIRECTORY, dispatch_wasi_filesystem, get_descriptor};
 use crate::host::{
-    CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, CoreVal,
-    GuestSqe, IO_POLL_OUT, NET_MSG_ADDR, NET_OPT_REUSEADDR, NET_SOCKOPT_LOCAL_ADDR,
-    NET_SOCKOPT_PEER_ADDR, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND,
-    OP_TIMEOUT, RING_EIO, clock_read_u64, guest_mem_read, ring_submit_one,
+    CoreVal, GuestSqe, IO_POLL_OUT, NET_OPT_REUSEADDR, NET_OPT_SO_ERROR, NET_SOCKOPT_LOCAL_ADDR,
+    NET_SOCKOPT_PEER_ADDR, OP_IO_POLL, RING_EIO, guest_mem_read, ring_submit_one,
 };
 use crate::host_abi::{HostInterface, req_u32, req_u64};
+use crate::ops::clock::{
+    monotonic_now_ns, monotonic_res_ns, sleep_ns, split_ns_secs_nsecs, wall_now_ns, wall_res_ns,
+};
+use crate::ops::net as ops_net;
 use crate::plan::{PlanPrim, StringEncoding};
 use crate::resources::{HostResource, TcpState, UdpState};
 use crate::sockets::{
-    SOCK_ERR_INVALID_ARGUMENT, SOCK_ERR_INVALID_STATE, SOCK_ERR_NOT_SUPPORTED, cqe_to_sock_error,
-    create_socket, decode_flat_sockaddr, dispatch_wasi_sockets, get_sockaddr_wasi, get_tcp,
-    get_udp, resolve_host_to_wasi_ips, set_sockopt_i32, wire_to_wasi_sockaddr,
+    SOCK_ERR_INVALID_ARGUMENT, SOCK_ERR_INVALID_STATE, cqe_to_sock_error, create_socket,
+    decode_flat_sockaddr, dispatch_wasi_sockets, get_sockaddr_wasi, get_tcp, get_udp,
+    resolve_host_to_wasi_ips, set_sockopt_i32, wire_to_wasi_sockaddr,
 };
 use crate::wasi_core::{dispatch_wasi_core, write_retptr};
 
@@ -150,58 +152,20 @@ fn dispatch_monotonic_clock_03(
 ) -> Result<DispatchStep, String> {
     match name {
         "now" => {
-            let ns = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
+            let ns = monotonic_now_ns().unwrap_or(0);
             Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
         }
         "get-resolution" | "resolution" => {
-            let ns = clock_read_u64(CLOCK_MONOTONIC_RES).unwrap_or(1);
+            let ns = monotonic_res_ns().unwrap_or(1);
             Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
         }
-        "wait-for" => {
-            let dur_ns = req_u64(args, 0)?;
-            if is_async {
-                if dur_ns == 0 {
-                    return Ok(DispatchStep::AsyncSubtaskStatus(SUBTASK_RETURNED));
-                }
-                let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
-                Ok(DispatchStep::AsyncSubtaskStatus(pack_subtask_start(
-                    SUBTASK_STARTED,
-                    sub_h,
-                )))
-            } else if dur_ns > 0 {
-                if rt.async_state.is_in_stackful_sub_fiber() {
-                    let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
-                    return Ok(DispatchStep::FiberYieldWait {
-                        tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
-                        handle: sub_h,
-                        mem_id: None,
-                        retptr: 0,
-                    });
-                }
-                if !rt.async_state.tasks.is_empty() {
-                    let sub_h = rt.async_state.spawn_timer_subtask(dur_ns)?;
-                    return Ok(DispatchStep::DriveSyncWait {
-                        tag: YIELD_TAG_SYNC_SUBTASK_WAIT,
-                        handle: sub_h,
-                        caller_lower: None,
-                        result_ty: None,
-                        caller_retptr: None,
-                    });
-                }
-                let _ = ring_submit_one(GuestSqe {
-                    opcode: OP_TIMEOUT,
-                    arg: dur_ns,
-                    ..GuestSqe::default()
-                });
-                Ok(DispatchStep::Done(Vec::new()))
+        "wait-for" | "wait-until" => {
+            let dur_ns = if name == "wait-for" {
+                req_u64(args, 0)?
             } else {
-                Ok(DispatchStep::Done(Vec::new()))
-            }
-        }
-        "wait-until" => {
-            let when = req_u64(args, 0)?;
-            let now = clock_read_u64(CLOCK_MONOTONIC_NS).unwrap_or(0);
-            let dur_ns = when.saturating_sub(now);
+                let when = req_u64(args, 0)?;
+                when.saturating_sub(monotonic_now_ns().unwrap_or(0))
+            };
             if is_async {
                 if dur_ns == 0 {
                     return Ok(DispatchStep::AsyncSubtaskStatus(SUBTASK_RETURNED));
@@ -231,11 +195,7 @@ fn dispatch_monotonic_clock_03(
                         caller_retptr: None,
                     });
                 }
-                let _ = ring_submit_one(GuestSqe {
-                    opcode: OP_TIMEOUT,
-                    arg: dur_ns,
-                    ..GuestSqe::default()
-                });
+                sleep_ns(dur_ns);
                 Ok(DispatchStep::Done(Vec::new()))
             } else {
                 Ok(DispatchStep::Done(Vec::new()))
@@ -254,17 +214,15 @@ fn dispatch_system_clock_03(
 ) -> Result<DispatchStep, String> {
     match name {
         "now" => {
-            let ns = clock_read_u64(CLOCK_REALTIME_NS).unwrap_or(0);
-            let secs = (ns / 1_000_000_000) as i64;
-            let nsecs = (ns % 1_000_000_000) as u32;
+            let (secs, nsecs) = split_ns_secs_nsecs(wall_now_ns().unwrap_or(0));
             let mut out = [0u8; 16];
-            out[0..8].copy_from_slice(&secs.to_le_bytes());
+            out[0..8].copy_from_slice(&(secs as i64).to_le_bytes());
             out[8..12].copy_from_slice(&nsecs.to_le_bytes());
             write_retptr(mem_id, req_u32(args, 0)?, &out)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
         "get-resolution" | "resolution" => {
-            let ns = clock_read_u64(CLOCK_REALTIME_RES).unwrap_or(1);
+            let ns = wall_res_ns().unwrap_or(1);
             Ok(DispatchStep::Done(vec![CoreVal::I64(ns as i64)]))
         }
         _ => Err(format!("unsupported wasi:clocks/system-clock@0.3::{name}")),
@@ -559,14 +517,7 @@ fn dispatch_sockets_types_03(
                 }
             };
             let _ = set_sockopt_i32(cap_handle, NET_OPT_REUSEADDR, 1);
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_BIND,
-                handle: cap_handle,
-                ptr: wire.as_ptr() as u32,
-                len: wire.len() as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
+            if let Err(cqe) = ops_net::socket_bind(cap_handle, &wire) {
                 write_retptr(mem_id, retptr, &[1, cqe_to_sock_error(cqe)])?;
                 return Ok(DispatchStep::Done(Vec::new()));
             }
@@ -597,85 +548,70 @@ fn dispatch_sockets_types_03(
                     ));
                 }
             };
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_CONNECT,
-                handle: cap_handle,
-                ptr: wire.as_ptr() as u32,
-                len: wire.len() as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status == RING_EIO && cqe.aux == 115 {
-                if is_async {
-                    // EINPROGRESS: multiplex real kernel OP_IO_POLL(IO_POLL_OUT).
-                    let sink = CallerResultSink {
-                        mem_id,
-                        realloc_slot: realloc,
-                        encoding,
-                        retptr,
-                        result_ty: Some(result_unit_enum_type(21)),
-                    };
-                    if let Some(HostResource::TcpSocket { state: st, .. }) =
-                        rt.resources.get_mut(sock_h)
-                    {
-                        *st = TcpState::Connected;
+            match ops_net::socket_connect(cap_handle, &wire) {
+                Err(cqe) if cqe.status == RING_EIO && cqe.aux == 115 => {
+                    if is_async {
+                        // EINPROGRESS: multiplex real kernel OP_IO_POLL(IO_POLL_OUT).
+                        let sink = CallerResultSink {
+                            mem_id,
+                            realloc_slot: realloc,
+                            encoding,
+                            retptr,
+                            result_ty: Some(result_unit_enum_type(21)),
+                        };
+                        if let Some(HostResource::TcpSocket { state: st, .. }) =
+                            rt.resources.get_mut(sock_h)
+                        {
+                            *st = TcpState::Connected;
+                        }
+                        let sub_h = rt.async_state.spawn_io_poll_subtask(
+                            cap_handle,
+                            IO_POLL_OUT,
+                            Some(sink),
+                            HostPollAction::TcpConnect {
+                                sock_cap: cap_handle,
+                            },
+                        )?;
+                        return Ok(DispatchStep::AsyncSubtaskStatus(pack_subtask_start(
+                            SUBTASK_STARTED,
+                            sub_h,
+                        )));
                     }
-                    let sub_h = rt.async_state.spawn_io_poll_subtask(
-                        cap_handle,
-                        IO_POLL_OUT,
-                        Some(sink),
-                        HostPollAction::TcpConnect {
-                            sock_cap: cap_handle,
-                        },
-                    )?;
-                    return Ok(DispatchStep::AsyncSubtaskStatus(pack_subtask_start(
-                        SUBTASK_STARTED,
-                        sub_h,
-                    )));
+                    // Synchronous EINPROGRESS: wait for OP_IO_POLL(IO_POLL_OUT) + SO_ERROR.
+                    let poll_cqe = ring_submit_one(GuestSqe {
+                        opcode: OP_IO_POLL,
+                        flags: IO_POLL_OUT,
+                        handle: cap_handle,
+                        ..GuestSqe::default()
+                    });
+                    let so_err = match ops_net::socket_get_opt_i32(cap_handle, NET_OPT_SO_ERROR) {
+                        Ok(v) => v,
+                        Err(e) => e.aux as i32,
+                    };
+                    if poll_cqe.status >= 0 && so_err == 0 {
+                        if let Some(HostResource::TcpSocket { state: st, .. }) =
+                            rt.resources.get_mut(sock_h)
+                        {
+                            *st = TcpState::Connected;
+                        }
+                        write_retptr(mem_id, retptr, &[0, 0])?;
+                    } else {
+                        let code = crate::sockets::linux_errno_to_sock_error(so_err.max(1) as u32);
+                        write_retptr(mem_id, retptr, &[1, code])?;
+                    }
+                    return Ok(DispatchStep::Done(Vec::new()));
                 }
-                // Synchronous EINPROGRESS: wait for OP_IO_POLL(IO_POLL_OUT) + SO_ERROR.
-                let poll_cqe = ring_submit_one(GuestSqe {
-                    opcode: crate::host::OP_IO_POLL,
-                    flags: IO_POLL_OUT,
-                    handle: cap_handle,
-                    ..GuestSqe::default()
-                });
-                let mut err_buf = [0u8; 4];
-                let so_cqe = ring_submit_one(GuestSqe {
-                    opcode: crate::host::OP_NET_SOCKOPT,
-                    flags: crate::host::NET_SOCKOPT_GET,
-                    handle: cap_handle,
-                    ptr: err_buf.as_mut_ptr() as u32,
-                    len: 4,
-                    arg: crate::host::NET_OPT_SO_ERROR,
-                    user_data: 0,
-                });
-                let so_err = if so_cqe.status == crate::host::RING_OK {
-                    i32::from_le_bytes(err_buf)
-                } else {
-                    so_cqe.aux as i32
-                };
-                if poll_cqe.status >= 0 && so_err == 0 {
+                Err(cqe) => {
+                    write_retptr(mem_id, retptr, &[1, cqe_to_sock_error(cqe)])?;
+                }
+                Ok(()) => {
                     if let Some(HostResource::TcpSocket { state: st, .. }) =
                         rt.resources.get_mut(sock_h)
                     {
                         *st = TcpState::Connected;
                     }
                     write_retptr(mem_id, retptr, &[0, 0])?;
-                } else {
-                    let code = crate::sockets::linux_errno_to_sock_error(so_err.max(1) as u32);
-                    write_retptr(mem_id, retptr, &[1, code])?;
                 }
-                return Ok(DispatchStep::Done(Vec::new()));
-            }
-            if cqe.status < 0 {
-                write_retptr(mem_id, retptr, &[1, cqe_to_sock_error(cqe)])?;
-            } else {
-                if let Some(HostResource::TcpSocket { state: st, .. }) =
-                    rt.resources.get_mut(sock_h)
-                {
-                    *st = TcpState::Connected;
-                }
-                write_retptr(mem_id, retptr, &[0, 0])?;
             }
             Ok(finish_async_or_sync(
                 is_async,
@@ -694,13 +630,7 @@ fn dispatch_sockets_types_03(
                 )?;
                 return Ok(DispatchStep::Done(Vec::new()));
             }
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_LISTEN,
-                handle: cap_handle,
-                arg: 128,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
+            if let Err(cqe) = ops_net::socket_listen(cap_handle, 128) {
                 write_retptr(
                     mem_id,
                     retptr,
@@ -818,14 +748,7 @@ fn dispatch_sockets_types_03(
                     return Ok(DispatchStep::Done(Vec::new()));
                 }
             };
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_BIND,
-                handle: cap_handle,
-                ptr: wire.as_ptr() as u32,
-                len: wire.len() as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
+            if let Err(cqe) = ops_net::socket_bind(cap_handle, &wire) {
                 write_retptr(mem_id, retptr, &[1, cqe_to_sock_error(cqe)])?;
                 return Ok(DispatchStep::Done(Vec::new()));
             }
@@ -854,7 +777,7 @@ fn dispatch_sockets_types_03(
             if data_len > 0 && !guest_mem_read(m, data_ptr, &mut payload) {
                 return Err("guest memory read fault in udp.send".to_owned());
             }
-            let cqe = if has_addr {
+            let send_res = if has_addr {
                 let wire = match decode_flat_sockaddr(args, 4, family) {
                     Ok(w) => w,
                     Err(e) => {
@@ -865,31 +788,13 @@ fn dispatch_sockets_types_03(
                         ));
                     }
                 };
-                let mut msg = Vec::with_capacity(2 + wire.len() + payload.len());
-                msg.extend_from_slice(&(wire.len() as u16).to_le_bytes());
-                msg.extend_from_slice(&wire);
-                msg.extend_from_slice(&payload);
-                ring_submit_one(GuestSqe {
-                    opcode: OP_NET_SEND,
-                    flags: NET_MSG_ADDR,
-                    handle: cap_handle,
-                    ptr: msg.as_ptr() as u32,
-                    len: msg.len() as u32,
-                    ..GuestSqe::default()
-                })
+                ops_net::socket_sendto(cap_handle, &wire, &payload, 0)
             } else {
-                ring_submit_one(GuestSqe {
-                    opcode: OP_NET_SEND,
-                    handle: cap_handle,
-                    ptr: payload.as_ptr() as u32,
-                    len: payload.len() as u32,
-                    ..GuestSqe::default()
-                })
+                ops_net::socket_send(cap_handle, &payload, 0)
             };
-            let out = if cqe.status < 0 {
-                [1u8, cqe_to_sock_error(cqe)]
-            } else {
-                [0u8, 0]
+            let out = match send_res {
+                Err(cqe) => [1u8, cqe_to_sock_error(cqe)],
+                Ok(_) => [0u8, 0],
             };
             write_retptr(mem_id, retptr, &out)?;
             Ok(finish_async_or_sync(
@@ -902,41 +807,24 @@ fn dispatch_sockets_types_03(
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_udp(rt, sock_h)?;
             let m = mem_id.ok_or_else(|| "missing memory for udp.receive".to_owned())?;
-            let mut raw = vec![0u8; 65_600];
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_RECV,
-                flags: NET_MSG_ADDR,
-                handle: cap_handle,
-                ptr: raw.as_mut_ptr() as u32,
-                len: raw.len() as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                let mut out = [0u8; 44];
-                out[0] = 1;
-                out[4] = cqe_to_sock_error(cqe);
-                write_retptr(mem_id, retptr, &out)?;
-                return Ok(finish_async_or_sync(
-                    is_async,
-                    DispatchStep::Done(Vec::new()),
-                ));
-            }
-            let total = cqe.status as usize;
-            if total < 2 {
-                let mut out = [0u8; 44];
-                out[0] = 1;
-                out[4] = SOCK_ERR_NOT_SUPPORTED;
-                write_retptr(mem_id, retptr, &out)?;
-                return Ok(finish_async_or_sync(
-                    is_async,
-                    DispatchStep::Done(Vec::new()),
-                ));
-            }
-            let addr_len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
-            let payload_start = 2 + addr_len;
-            let addr =
-                wire_to_wasi_sockaddr(&raw[2..payload_start.min(total)]).unwrap_or([0u8; 32]);
-            let data = raw[payload_start.min(total)..total].to_vec();
+            let mut addr_buf = [0u8; 32];
+            let mut data_buf = vec![0u8; 65_507];
+            let (data_len, addr_len) =
+                match ops_net::socket_recvfrom(cap_handle, &mut addr_buf, &mut data_buf, 0) {
+                    Ok(lens) => lens,
+                    Err(cqe) => {
+                        let mut out = [0u8; 44];
+                        out[0] = 1;
+                        out[4] = cqe_to_sock_error(cqe);
+                        write_retptr(mem_id, retptr, &out)?;
+                        return Ok(finish_async_or_sync(
+                            is_async,
+                            DispatchStep::Done(Vec::new()),
+                        ));
+                    }
+                };
+            let addr = wire_to_wasi_sockaddr(&addr_buf[..addr_len]).unwrap_or([0u8; 32]);
+            data_buf.truncate(data_len);
             let ty = crate::canon::ty_result(
                 Some(crate::canon::ResolvedType::Tuple(vec![
                     crate::canon::ty_bytes(),
@@ -946,7 +834,7 @@ fn dispatch_sockets_types_03(
             );
             let val = crate::canon::CanonVal::Result(Ok(Some(Box::new(
                 crate::canon::CanonVal::Tuple(vec![
-                    crate::canon::CanonVal::Bytes(data),
+                    crate::canon::CanonVal::Bytes(data_buf),
                     crate::canon::ip_socket_address_bytes_to_canon(&addr),
                 ]),
             ))));

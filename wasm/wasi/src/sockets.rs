@@ -6,22 +6,21 @@
 use crate::canon::read_cabi_string;
 use crate::component::{ComponentRuntime, DispatchStep};
 use crate::host::{
-    CoreVal, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, NET_AF_INET,
-    NET_AF_INET6, NET_MSG_ADDR, NET_OPT_IP_TTL, NET_OPT_IPV6_UNICAST_HOPS, NET_OPT_IPV6_V6ONLY,
+    CoreVal, GuestCqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, NET_AF_INET,
+    NET_AF_INET6, NET_OPT_IP_TTL, NET_OPT_IPV6_UNICAST_HOPS, NET_OPT_IPV6_V6ONLY,
     NET_OPT_KEEPALIVE, NET_OPT_RCVBUF, NET_OPT_REUSEADDR, NET_OPT_SNDBUF, NET_OPT_TCP_KEEPCNT,
     NET_OPT_TCP_KEEPIDLE, NET_OPT_TCP_KEEPINTVL, NET_RECV_NONBLOCK, NET_SHUT_RD, NET_SHUT_RDWR,
-    NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR,
-    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_DNS_RESOLVE, OP_IO_CLOSE, OP_NET_ACCEPT,
-    OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN,
-    OP_NET_SOCKET, OP_NET_SOCKOPT, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT,
-    RING_EPERM, guest_mem_read, ring_submit_one,
+    NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR,
+    RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, guest_mem_read,
 };
 use crate::host_abi::{HostInterface, req_u32, req_u64};
+use crate::ops::net as ops_net;
+use crate::ops::{close_cap_quiet, fd_poll_ready_now};
 use crate::plan::StringEncoding;
 use crate::resources::{
     HostResource, InputStreamKind, OutputStreamKind, PollableKind, TcpState, UdpState,
 };
-use crate::wasi_core::{fd_poll_ready_now, write_retptr};
+use crate::wasi_core::write_retptr;
 
 // `wasi:sockets/network::error-code` discriminants (WASI 0.2.x).
 pub const SOCK_ERR_UNKNOWN: u8 = 0;
@@ -91,14 +90,8 @@ pub fn close_dropped_socket(res: &HostResource) {
         }
         _ => None,
     };
-    if let Some(h) = cap
-        && h != 0
-    {
-        let _ = ring_submit_one(GuestSqe {
-            opcode: OP_IO_CLOSE,
-            handle: h,
-            ..GuestSqe::default()
-        });
+    if let Some(h) = cap {
+        close_cap_quiet(h);
     }
 }
 
@@ -159,15 +152,10 @@ pub(crate) fn create_socket(
     } else {
         NET_SOCK_DGRAM
     };
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_NET_SOCKET,
-        flags: af | stype,
-        ..GuestSqe::default()
-    });
-    if cqe.status < 0 {
-        return write_res_err_u32(mem_id, retptr, cqe_to_sock_error(cqe));
-    }
-    let cap_handle = cqe.aux;
+    let cap_handle = match ops_net::socket_open(af | stype) {
+        Ok(cap) => cap,
+        Err(cqe) => return write_res_err_u32(mem_id, retptr, cqe_to_sock_error(cqe)),
+    };
     if family == FAMILY_IPV6 {
         let _ = set_sockopt_i32(cap_handle, NET_OPT_IPV6_V6ONLY, 1);
     }
@@ -189,11 +177,7 @@ pub(crate) fn create_socket(
     match rt.resources.insert(res) {
         Ok(h) => write_res_ok_u32(mem_id, retptr, h),
         Err(e) => {
-            let _ = ring_submit_one(GuestSqe {
-                opcode: OP_IO_CLOSE,
-                handle: cap_handle,
-                ..GuestSqe::default()
-            });
+            close_cap_quiet(cap_handle);
             Err(e)
         }
     }
@@ -285,46 +269,13 @@ fn dispatch_dns(
 }
 
 pub fn resolve_host_to_wire_addrs(host: &str, port: u16) -> Result<Vec<Vec<u8>>, u8> {
-    let mut out = vec![0u8; 4096];
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(host.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(host.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_DNS_RESOLVE,
-        flags: 0,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
-        arg: u64::from(port),
-        ..GuestSqe::default()
-    });
-    if cqe.status < 0 {
-        let err = match cqe.status {
-            RING_EPERM => SOCK_ERR_ACCESS_DENIED,
-            RING_ENOENT => SOCK_ERR_NAME_UNRESOLVABLE,
-            RING_EIO if cqe.aux == 11 => SOCK_ERR_TEMPORARY_RESOLVER_FAILURE,
-            RING_EIO if cqe.aux == 2 => SOCK_ERR_NAME_UNRESOLVABLE,
-            _ => SOCK_ERR_PERMANENT_RESOLVER_FAILURE,
-        };
-        return Err(err);
-    }
-    let n = (cqe.status as usize).min(out.len());
-    let mut res = Vec::new();
-    let mut pos = 0usize;
-    while pos + 4 <= n {
-        match out[pos] {
-            1 if pos + 8 <= n => {
-                res.push(out[pos..pos + 8].to_vec());
-                pos += 8;
-            }
-            2 if pos + 28 <= n => {
-                res.push(out[pos..pos + 28].to_vec());
-                pos += 28;
-            }
-            _ => break,
-        }
-    }
+    let res = ops_net::dns_resolve_wire_addrs(host, port).map_err(|cqe| match cqe.status {
+        RING_EPERM => SOCK_ERR_ACCESS_DENIED,
+        RING_ENOENT => SOCK_ERR_NAME_UNRESOLVABLE,
+        RING_EIO if cqe.aux == 11 => SOCK_ERR_TEMPORARY_RESOLVER_FAILURE,
+        RING_EIO if cqe.aux == 2 => SOCK_ERR_NAME_UNRESOLVABLE,
+        _ => SOCK_ERR_PERMANENT_RESOLVER_FAILURE,
+    })?;
     if res.is_empty() {
         Err(SOCK_ERR_NAME_UNRESOLVABLE)
     } else {
@@ -384,18 +335,9 @@ fn dispatch_tcp(
                 Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
             };
             let _ = set_sockopt_i32(cap_handle, NET_OPT_REUSEADDR, 1);
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_BIND,
-                handle: cap_handle,
-                ptr: wire.as_ptr() as u32,
-                len: wire.len() as u32,
-                ..GuestSqe::default()
-            });
-            let pending_err = if cqe.status < 0 {
-                Some(cqe_to_sock_error(cqe))
-            } else {
-                None
-            };
+            let pending_err = ops_net::socket_bind(cap_handle, &wire)
+                .err()
+                .map(cqe_to_sock_error);
             if let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) {
                 *state = TcpState::BindPending(pending_err);
             }
@@ -426,17 +368,9 @@ fn dispatch_tcp(
             if state != TcpState::Bound {
                 return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
             }
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_LISTEN,
-                handle: cap_handle,
-                arg: backlog,
-                ..GuestSqe::default()
-            });
-            let pending_err = if cqe.status < 0 {
-                Some(cqe_to_sock_error(cqe))
-            } else {
-                None
-            };
+            let pending_err = ops_net::socket_listen(cap_handle, backlog)
+                .err()
+                .map(cqe_to_sock_error);
             if let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) {
                 *state = TcpState::ListenPending(pending_err);
             }
@@ -475,18 +409,9 @@ fn dispatch_tcp(
                 Ok(w) => w,
                 Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
             };
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_CONNECT,
-                handle: cap_handle,
-                ptr: wire.as_ptr() as u32,
-                len: wire.len() as u32,
-                ..GuestSqe::default()
-            });
-            let pending_err = if cqe.status < 0 {
-                Some(cqe_to_sock_error(cqe))
-            } else {
-                None
-            };
+            let pending_err = ops_net::socket_connect(cap_handle, &wire)
+                .err()
+                .map(cqe_to_sock_error);
             if let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) {
                 *state = TcpState::ConnectPending(pending_err);
             }
@@ -557,25 +482,16 @@ fn dispatch_tcp(
                 write_retptr(mem_id, retptr, &ret)?;
                 return Ok(DispatchStep::Done(Vec::new()));
             }
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_ACCEPT,
-                handle: cap_handle,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                ret[0] = 1;
-                ret[4] = cqe_to_sock_error(cqe);
-                write_retptr(mem_id, retptr, &ret)?;
-                return Ok(DispatchStep::Done(Vec::new()));
-            }
-            let client_cap = cqe.aux;
-            let close_client = || {
-                let _ = ring_submit_one(GuestSqe {
-                    opcode: OP_IO_CLOSE,
-                    handle: client_cap,
-                    ..GuestSqe::default()
-                });
+            let client_cap = match ops_net::socket_accept(cap_handle) {
+                Ok(cap) => cap,
+                Err(cqe) => {
+                    ret[0] = 1;
+                    ret[4] = cqe_to_sock_error(cqe);
+                    write_retptr(mem_id, retptr, &ret)?;
+                    return Ok(DispatchStep::Done(Vec::new()));
+                }
             };
+            let close_client = || close_cap_quiet(client_cap);
             let sock_h = match rt.resources.insert(HostResource::TcpSocket {
                 cap_handle: client_cap,
                 family,
@@ -888,20 +804,10 @@ fn dispatch_tcp(
             if state != TcpState::Connected {
                 return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
             }
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_SHUTDOWN,
-                flags: how,
-                handle: cap_handle,
-                ..GuestSqe::default()
-            });
             write_res_unit(
                 mem_id,
                 retptr,
-                if cqe.status < 0 {
-                    Err(cqe_to_sock_error(cqe))
-                } else {
-                    Ok(())
-                },
+                ops_net::socket_shutdown(cap_handle, how).map_err(cqe_to_sock_error),
             )
         }
         _ => Err(format!(
@@ -961,18 +867,9 @@ fn dispatch_udp(
                 Ok(w) => w,
                 Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
             };
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_BIND,
-                handle: cap_handle,
-                ptr: wire.as_ptr() as u32,
-                len: wire.len() as u32,
-                ..GuestSqe::default()
-            });
-            let pending_err = if cqe.status < 0 {
-                Some(cqe_to_sock_error(cqe))
-            } else {
-                None
-            };
+            let pending_err = ops_net::socket_bind(cap_handle, &wire)
+                .err()
+                .map(cqe_to_sock_error);
             if let Some(HostResource::UdpSocket { state, .. }) = rt.resources.get_mut(h) {
                 *state = UdpState::BindPending(pending_err);
             }
@@ -1029,14 +926,7 @@ fn dispatch_udp(
                         return Ok(DispatchStep::Done(Vec::new()));
                     }
                 };
-                let cqe = ring_submit_one(GuestSqe {
-                    opcode: OP_NET_CONNECT,
-                    handle: cap_handle,
-                    ptr: wire.as_ptr() as u32,
-                    len: wire.len() as u32,
-                    ..GuestSqe::default()
-                });
-                if cqe.status < 0 {
+                if let Err(cqe) = ops_net::socket_connect(cap_handle, &wire) {
                     ret[0] = 1;
                     ret[4] = cqe_to_sock_error(cqe);
                     write_retptr(mem_id, retptr, &ret)?;
@@ -1204,36 +1094,29 @@ fn dispatch_udp(
             let mut addr_buf = [0u8; 32];
             let mut data_buf = vec![0u8; MAX_DATAGRAM_BYTES];
             for _ in 0..max_results {
-                let mut desc = [0u8; 16];
-                desc[0..4].copy_from_slice(&(addr_buf.as_mut_ptr() as u32).to_le_bytes());
-                desc[4..8].copy_from_slice(&(addr_buf.len() as u32).to_le_bytes());
-                desc[8..12].copy_from_slice(&(data_buf.as_mut_ptr() as u32).to_le_bytes());
-                desc[12..16].copy_from_slice(&(data_buf.len() as u32).to_le_bytes());
-                let cqe = ring_submit_one(GuestSqe {
-                    opcode: OP_NET_RECV,
-                    flags: NET_MSG_ADDR | NET_RECV_NONBLOCK,
-                    handle: cap_handle,
-                    ptr: desc.as_ptr() as u32,
-                    len: 16,
-                    ..GuestSqe::default()
-                });
-                if cqe.status < 0 {
-                    if cqe.status == RING_EIO && cqe.aux == 11 {
-                        break; // EAGAIN: no more queued datagrams
+                match ops_net::socket_recvfrom(
+                    cap_handle,
+                    &mut addr_buf,
+                    &mut data_buf,
+                    NET_RECV_NONBLOCK,
+                ) {
+                    Err(cqe) if cqe.status == RING_EIO && cqe.aux == 11 => break,
+                    Err(cqe) => {
+                        if datagrams.is_empty() {
+                            let mut ret = [0u8; 12];
+                            ret[0] = 1;
+                            ret[4] = cqe_to_sock_error(cqe);
+                            write_retptr(mem_id, retptr, &ret)?;
+                            return Ok(DispatchStep::Done(Vec::new()));
+                        }
+                        break;
                     }
-                    if datagrams.is_empty() {
-                        let mut ret = [0u8; 12];
-                        ret[0] = 1;
-                        ret[4] = cqe_to_sock_error(cqe);
-                        write_retptr(mem_id, retptr, &ret)?;
-                        return Ok(DispatchStep::Done(Vec::new()));
+                    Ok((n, addr_len)) => {
+                        let wasi_addr =
+                            wire_to_wasi_sockaddr(&addr_buf[..addr_len]).unwrap_or([0u8; 32]);
+                        datagrams.push((data_buf[..n].to_vec(), wasi_addr));
                     }
-                    break;
                 }
-                let n = (cqe.status as usize).min(data_buf.len());
-                let addr_len = (cqe.aux as usize).min(addr_buf.len());
-                let wasi_addr = wire_to_wasi_sockaddr(&addr_buf[..addr_len]).unwrap_or([0u8; 32]);
-                datagrams.push((data_buf[..n].to_vec(), wasi_addr));
             }
             let dg_ty = crate::canon::ResolvedType::Record(vec![
                 crate::canon::ty_bytes(),
@@ -1326,7 +1209,7 @@ fn dispatch_udp(
                 if data_len > 0 && !guest_mem_read(m, data_ptr, &mut payload) {
                     return Err("guest memory read fault in udp payload".to_owned());
                 }
-                let cqe = if has_addr {
+                let send_res = if has_addr {
                     let wire = match decode_mem_sockaddr(&rec[12..44], family) {
                         Ok(w) => w,
                         Err(e) => {
@@ -1349,36 +1232,12 @@ fn dispatch_udp(
                                 },
                             );
                         }
-                        ring_submit_one(GuestSqe {
-                            opcode: OP_NET_SEND,
-                            handle: cap_handle,
-                            ptr: payload.as_ptr() as u32,
-                            len: payload.len() as u32,
-                            ..GuestSqe::default()
-                        })
+                        ops_net::socket_send(cap_handle, &payload, 0)
                     } else {
-                        let mut desc = [0u8; 16];
-                        desc[0..4].copy_from_slice(&(wire.as_ptr() as u32).to_le_bytes());
-                        desc[4..8].copy_from_slice(&(wire.len() as u32).to_le_bytes());
-                        desc[8..12].copy_from_slice(&(payload.as_ptr() as u32).to_le_bytes());
-                        desc[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-                        ring_submit_one(GuestSqe {
-                            opcode: OP_NET_SEND,
-                            flags: NET_MSG_ADDR,
-                            handle: cap_handle,
-                            ptr: desc.as_ptr() as u32,
-                            len: 16,
-                            ..GuestSqe::default()
-                        })
+                        ops_net::socket_sendto(cap_handle, &wire, &payload, 0)
                     }
                 } else if remote_addr.is_some() {
-                    ring_submit_one(GuestSqe {
-                        opcode: OP_NET_SEND,
-                        handle: cap_handle,
-                        ptr: payload.as_ptr() as u32,
-                        len: payload.len() as u32,
-                        ..GuestSqe::default()
-                    })
+                    ops_net::socket_send(cap_handle, &payload, 0)
                 } else {
                     return write_res_u64(
                         mem_id,
@@ -1390,7 +1249,7 @@ fn dispatch_udp(
                         },
                     );
                 };
-                if cqe.status < 0 {
+                if let Err(cqe) = send_res {
                     if sent == 0 {
                         return write_res_u64(mem_id, retptr, Err(cqe_to_sock_error(cqe)));
                     }
@@ -1469,55 +1328,15 @@ fn hop_limit_opt(family: u8) -> u64 {
 }
 
 pub fn set_sockopt_i32(cap_handle: u32, opt_id: u64, val: i32) -> Result<(), u8> {
-    let raw = val.to_le_bytes();
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_NET_SOCKOPT,
-        flags: NET_SOCKOPT_SET,
-        handle: cap_handle,
-        ptr: raw.as_ptr() as u32,
-        len: 4,
-        arg: opt_id,
-        user_data: 0,
-    });
-    if cqe.status < 0 {
-        Err(cqe_to_sock_error(cqe))
-    } else {
-        Ok(())
-    }
+    ops_net::socket_set_opt_i32(cap_handle, opt_id, val).map_err(cqe_to_sock_error)
 }
 
 fn get_sockopt_i32(cap_handle: u32, opt_id: u64) -> Result<i32, u8> {
-    let mut raw = [0u8; 4];
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_NET_SOCKOPT,
-        flags: NET_SOCKOPT_GET,
-        handle: cap_handle,
-        ptr: raw.as_mut_ptr() as u32,
-        len: 4,
-        arg: opt_id,
-        user_data: 0,
-    });
-    if cqe.status < 0 {
-        Err(cqe_to_sock_error(cqe))
-    } else {
-        Ok(i32::from_le_bytes(raw))
-    }
+    ops_net::socket_get_opt_i32(cap_handle, opt_id).map_err(cqe_to_sock_error)
 }
 
 pub(crate) fn get_sockaddr_wasi(cap_handle: u32, sub_op: u16) -> Result<[u8; 32], u8> {
-    let mut wire = [0u8; 32];
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_NET_SOCKOPT,
-        flags: sub_op,
-        handle: cap_handle,
-        ptr: wire.as_mut_ptr() as u32,
-        len: wire.len() as u32,
-        ..GuestSqe::default()
-    });
-    if cqe.status < 0 {
-        return Err(cqe_to_sock_error(cqe));
-    }
-    let n = (cqe.aux as usize).min(wire.len());
+    let (wire, n) = ops_net::socket_get_addr(cap_handle, sub_op).map_err(cqe_to_sock_error)?;
     wire_to_wasi_sockaddr(&wire[..n]).ok_or(SOCK_ERR_NOT_SUPPORTED)
 }
 

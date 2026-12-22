@@ -4,17 +4,17 @@ use std::collections::BTreeMap;
 
 use crate::host::{
     CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, CoreVal,
-    FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
-    FS_OPEN_NOFOLLOW, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_UNLINK_DIR,
-    FS_UTIME_NOW, FS_UTIME_OMIT, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN,
-    IO_POLL_OUT, IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, NET_SHUT_RD, NET_SHUT_RDWR,
-    NET_SHUT_WR, OP_CANCEL, OP_FS_FSYNC, OP_FS_LINK, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ,
-    OP_FS_READDIR, OP_FS_READLINK, OP_FS_RENAME, OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE,
-    OP_FS_UNLINK, OP_FS_UTIMENS, OP_FS_WRITE, OP_IO_CLOSE, OP_IO_POLL, OP_NET_ACCEPT, OP_NET_RECV,
-    OP_NET_SEND, OP_NET_SHUTDOWN, OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_ENV,
+    FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL, FS_OPEN_NOFOLLOW,
+    FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_UTIME_NOW, FS_UTIME_OMIT, GuestSqe, IO_POLL_ERR,
+    IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES,
+    NET_SHUT_RD, NET_SHUT_RDWR, NET_SHUT_WR, OP_IO_POLL, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_ENV,
     RING_EBUFFER_TOO_SMALL, clock_read_u64, guest_mem_read, guest_mem_write, proc_info_bytes,
-    proc_stdio_handles, ring_enter, ring_submit_one,
+    proc_stdio_handles,
 };
+use crate::ops::clock::{random_fill, sleep_ns};
+use crate::ops::fs as ops_fs;
+use crate::ops::net as ops_net;
+use crate::ops::{close_cap, close_cap_quiet, ring_poll_any};
 use crate::types::*;
 
 /// Maximum simultaneously open WASI file descriptors per context.
@@ -214,25 +214,9 @@ pub struct WasiPreview1Ctx {
 
 impl WasiPreview1Ctx {
     fn probe_stdio_entry(cap_handle: u32, base_rights: u64) -> FdEntry {
-        let mut out = [0u8; 88];
-        let mut desc = [0u8; 16];
-        desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-        desc[12..16].copy_from_slice(&88u32.to_le_bytes());
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_STAT,
-            flags: 0,
-            handle: cap_handle,
-            ptr: desc.as_ptr() as u32,
-            len: 16,
-            arg: 0,
-            user_data: 0,
-        });
-        let filetype = if cqe.status >= 0 {
-            let mode = u32::from_le_bytes(out[28..32].try_into().unwrap());
-            mode_to_wasi_filetype(mode)
-        } else {
-            FILETYPE_UNKNOWN
-        };
+        let filetype = ops_fs::stat(cap_handle, None, false)
+            .map(|st| mode_to_wasi_filetype(st.mode))
+            .unwrap_or(FILETYPE_UNKNOWN);
         let mut rights_base = base_rights;
         if filetype == FILETYPE_REGULAR_FILE {
             rights_base |= RIGHT_FD_SEEK | RIGHT_FD_TELL;
@@ -511,11 +495,7 @@ impl WasiPreview1Ctx {
                 Preview1Fn::PollOneoff => self.op_poll_oneoff(a32(0)?, a32(1)?, a32(2)?, a32(3)?),
                 Preview1Fn::ProcRaise => Err(ERRNO_NOSYS),
                 Preview1Fn::SchedYield => {
-                    let _ = ring_submit_one(GuestSqe {
-                        opcode: OP_TIMEOUT,
-                        arg: 0,
-                        ..GuestSqe::default()
-                    });
+                    sleep_ns(0);
                     Ok(())
                 }
                 Preview1Fn::RandomGet => self.op_random_get(a32(0)?, a32(1)?),
@@ -619,15 +599,7 @@ impl WasiPreview1Ctx {
         let mut tmp = vec![0u8; total.min(MAX_RANDOM_BYTES)];
         while done < total {
             let chunk = (total - done).min(MAX_RANDOM_BYTES);
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_RANDOM_BYTES,
-                ptr: tmp.as_mut_ptr() as u32,
-                len: chunk as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                return Err(cqe_to_wasi_errno(cqe));
-            }
+            random_fill(&mut tmp[..chunk]).map_err(cqe_to_wasi_errno)?;
             let dst = buf_ptr.checked_add(done as u32).ok_or(ERRNO_FAULT)?;
             if !guest_mem_write(self.mem_id, dst, &tmp[..chunk]) {
                 return Err(ERRNO_FAULT);
@@ -655,34 +627,16 @@ impl WasiPreview1Ctx {
             return Err(ERRNO_INVAL);
         }
         let target = offset.checked_add(len).ok_or(ERRNO_FBIG)?;
-        let stat = self.stat_cap(entry.cap_handle, None, false)?;
-        let cur_size = u64::from_le_bytes(stat[0..8].try_into().unwrap());
-        if target > cur_size {
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_FS_TRUNCATE,
-                handle: entry.cap_handle,
-                arg: target,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                return Err(cqe_to_wasi_errno(cqe));
-            }
+        let stat = ops_fs::stat(entry.cap_handle, None, false).map_err(cqe_to_wasi_errno)?;
+        if target > stat.size {
+            ops_fs::truncate(entry.cap_handle, target).map_err(cqe_to_wasi_errno)?;
         }
         Ok(())
     }
 
     fn op_fd_close(&mut self, fd: u32) -> Result<(), u16> {
         let entry = self.fds.remove(&fd).ok_or(ERRNO_BADF)?;
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_IO_CLOSE,
-            handle: entry.cap_handle,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        close_cap(entry.cap_handle).map_err(cqe_to_wasi_errno)
     }
 
     fn op_fd_sync(&self, fd: u32, datasync: bool) -> Result<(), u16> {
@@ -692,17 +646,7 @@ impl WasiPreview1Ctx {
             RIGHT_FD_SYNC
         };
         let entry = self.get_fd(fd, right)?;
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_FSYNC,
-            flags: if datasync { FS_FSYNC_DATA } else { 0 },
-            handle: entry.cap_handle,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::fsync(entry.cap_handle, datasync).map_err(cqe_to_wasi_errno)
     }
 
     fn op_fd_fdstat_get(&self, fd: u32, stat_ptr: u32) -> Result<(), u16> {
@@ -747,48 +691,16 @@ impl WasiPreview1Ctx {
         Ok(())
     }
 
-    fn stat_cap(
-        &self,
-        cap_handle: u32,
-        path: Option<&[u8]>,
-        nofollow: bool,
-    ) -> Result<[u8; 88], u16> {
-        let mut out = [0u8; 88];
-        let (path_ptr, path_len) = match path {
-            Some(p) => (p.as_ptr() as u32, p.len() as u32),
-            None => (0u32, 0u32),
-        };
-        let mut desc = [0u8; 16];
-        desc[0..4].copy_from_slice(&path_ptr.to_le_bytes());
-        desc[4..8].copy_from_slice(&path_len.to_le_bytes());
-        desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-        desc[12..16].copy_from_slice(&88u32.to_le_bytes());
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_STAT,
-            flags: if nofollow { FS_STAT_NOFOLLOW } else { 0 },
-            handle: cap_handle,
-            ptr: desc.as_ptr() as u32,
-            len: 16,
-            arg: 0,
-            user_data: 0,
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(out)
-        }
-    }
-
     fn op_fd_filestat_get(&self, fd: u32, buf_ptr: u32) -> Result<(), u16> {
         let entry = self.get_fd(fd, RIGHT_FD_FILESTAT_GET)?;
-        let filestat = match self.stat_cap(entry.cap_handle, None, false) {
-            Ok(raw) => stat88_to_wasi_filestat(&raw),
+        let filestat = match ops_fs::stat(entry.cap_handle, None, false) {
+            Ok(st) => stat_to_wasi_filestat(&st),
             Err(_) if fd <= 2 => {
                 let mut out = [0u8; 64];
                 out[16] = entry.filetype;
                 out
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(cqe_to_wasi_errno(e)),
         };
         if !guest_mem_write(self.mem_id, buf_ptr, &filestat) {
             return Err(ERRNO_FAULT);
@@ -798,17 +710,7 @@ impl WasiPreview1Ctx {
 
     fn op_fd_filestat_set_size(&self, fd: u32, size: u64) -> Result<(), u16> {
         let entry = self.get_fd(fd, RIGHT_FD_FILESTAT_SET_SIZE)?;
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_TRUNCATE,
-            handle: entry.cap_handle,
-            arg: size,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::truncate(entry.cap_handle, size).map_err(cqe_to_wasi_errno)
     }
 
     fn encode_utimens(atim: u64, mtim: u64, fst_flags: u16) -> Result<[u8; 32], u16> {
@@ -833,12 +735,7 @@ impl WasiPreview1Ctx {
         } else {
             (0, FS_UTIME_OMIT)
         };
-        let mut buf = [0u8; 32];
-        buf[0..8].copy_from_slice(&a_sec.to_le_bytes());
-        buf[8..16].copy_from_slice(&a_ns.to_le_bytes());
-        buf[16..24].copy_from_slice(&m_sec.to_le_bytes());
-        buf[24..32].copy_from_slice(&m_ns.to_le_bytes());
-        Ok(buf)
+        Ok(ops_fs::encode_utimens_pair(a_sec, a_ns, m_sec, m_ns))
     }
 
     fn op_fd_filestat_set_times(
@@ -850,18 +747,7 @@ impl WasiPreview1Ctx {
     ) -> Result<(), u16> {
         let entry = self.get_fd(fd, RIGHT_FD_FILESTAT_SET_TIMES)?;
         let times = Self::encode_utimens(atim, mtim, fst_flags)?;
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_UTIMENS,
-            handle: entry.cap_handle,
-            ptr: times.as_ptr() as u32,
-            len: 32,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::utimens(entry.cap_handle, &times, None, false).map_err(cqe_to_wasi_errno)
     }
 
     fn op_fd_read(
@@ -898,21 +784,11 @@ impl WasiPreview1Ctx {
             let to_read = (len as usize).min(MAX_IO_CHUNK_BYTES);
             let mut tmp = vec![0u8; to_read];
             let arg = if is_reg { off } else { u64::MAX };
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_FS_READ,
-                handle: cap_handle,
-                ptr: tmp.as_mut_ptr() as u32,
-                len: to_read as u32,
-                arg,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                if total_read > 0 {
-                    break;
-                }
-                return Err(cqe_to_wasi_errno(cqe));
-            }
-            let n = cqe.status as usize;
+            let n = match ops_fs::read(cap_handle, &mut tmp, arg) {
+                Ok(n) => n,
+                Err(_) if total_read > 0 => break,
+                Err(cqe) => return Err(cqe_to_wasi_errno(cqe)),
+            };
             if n > 0 && !guest_mem_write(self.mem_id, ptr, &tmp[..n]) {
                 return Err(ERRNO_FAULT);
             }
@@ -989,43 +865,19 @@ impl WasiPreview1Ctx {
         if !combined.is_empty() {
             let mut append_eof_off: Option<u64> = None;
             let arg = if is_reg && is_append && explicit_offset.is_none() {
-                let raw = self.stat_cap(cap_handle, None, false)?;
-                let size = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                append_eof_off = Some(size);
-                size
+                let st = ops_fs::stat(cap_handle, None, false).map_err(cqe_to_wasi_errno)?;
+                append_eof_off = Some(st.size);
+                st.size
             } else if is_reg && !is_append {
                 off
             } else {
                 u64::MAX
             };
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_FS_WRITE,
-                handle: cap_handle,
-                ptr: combined.as_ptr() as u32,
-                len: combined.len() as u32,
-                arg,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                return Err(cqe_to_wasi_errno(cqe));
-            }
+            let n = ops_fs::write(cap_handle, &combined, arg, 0).map_err(cqe_to_wasi_errno)? as u32;
             if is_reg && (fdflags & (FDFLAGS_SYNC | FDFLAGS_DSYNC)) != 0 {
-                let sync_flags = if (fdflags & FDFLAGS_SYNC) != 0 {
-                    0
-                } else {
-                    FS_FSYNC_DATA
-                };
-                let scqe = ring_submit_one(GuestSqe {
-                    opcode: OP_FS_FSYNC,
-                    flags: sync_flags,
-                    handle: cap_handle,
-                    ..GuestSqe::default()
-                });
-                if scqe.status < 0 {
-                    return Err(cqe_to_wasi_errno(scqe));
-                }
+                let datasync = (fdflags & FDFLAGS_SYNC) == 0;
+                ops_fs::fsync(cap_handle, datasync).map_err(cqe_to_wasi_errno)?;
             }
-            let n = cqe.status as u32;
             total_written = n;
             if let Some(eof_off) = append_eof_off {
                 off = eof_off.saturating_add(u64::from(n));
@@ -1087,51 +939,26 @@ impl WasiPreview1Ctx {
         let mut cur_cookie = cookie;
 
         while out.len() < max_out {
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_FS_READDIR,
-                handle: entry.cap_handle,
-                ptr: raw.as_mut_ptr() as u32,
-                len: raw.len() as u32,
-                arg: cur_cookie,
-                ..GuestSqe::default()
-            });
-            if cqe.status == RING_EBUFFER_TOO_SMALL {
-                let needed = (cqe.aux as usize).max(raw.len().saturating_mul(2));
-                if needed > MAX_IO_CHUNK_BYTES || raw.len() >= MAX_IO_CHUNK_BYTES {
-                    return Err(ERRNO_NAMETOOLONG);
-                }
-                raw.resize(needed.min(MAX_IO_CHUNK_BYTES), 0);
-                continue;
-            }
-            if cqe.status < 0 {
-                return Err(cqe_to_wasi_errno(cqe));
-            }
-            let n_raw = cqe.status as usize;
-            if n_raw == 0 {
+            let n_raw = match ops_fs::readdir_raw(entry.cap_handle, cur_cookie, &mut raw) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(cqe) if cqe.status == RING_EBUFFER_TOO_SMALL => return Err(ERRNO_NAMETOOLONG),
+                Err(cqe) => return Err(cqe_to_wasi_errno(cqe)),
+            };
+            let parsed = ops_fs::parse_dirents(&raw[..n_raw]);
+            if parsed.is_empty() {
                 break;
             }
-            let mut pos = 0usize;
-            let mut progressed = false;
-            while pos + 20 <= n_raw && out.len() < max_out {
-                let d_type = raw[pos];
-                let name_len = u16::from_le_bytes([raw[pos + 2], raw[pos + 3]]) as usize;
-                let ino = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap());
-                let next_cookie = u64::from_le_bytes(raw[pos + 12..pos + 20].try_into().unwrap());
-                pos += 20;
-                if pos + name_len > n_raw {
+            for de in parsed {
+                if out.len() >= max_out {
                     break;
                 }
-                let name = &raw[pos..pos + name_len];
-                pos += name_len;
-                cur_cookie = next_cookie;
-                progressed = true;
-
-                // WASI dirent: 24-byte header + name bytes (may be truncated at `max_out`).
+                cur_cookie = de.next_cookie;
                 let mut hdr = [0u8; 24];
-                hdr[0..8].copy_from_slice(&next_cookie.to_le_bytes());
-                hdr[8..16].copy_from_slice(&ino.to_le_bytes());
-                hdr[16..20].copy_from_slice(&(name_len as u32).to_le_bytes());
-                hdr[20] = dtype_to_wasi_filetype(d_type);
+                hdr[0..8].copy_from_slice(&de.next_cookie.to_le_bytes());
+                hdr[8..16].copy_from_slice(&de.ino.to_le_bytes());
+                hdr[16..20].copy_from_slice(&(de.name.len() as u32).to_le_bytes());
+                hdr[20] = dtype_to_wasi_filetype(de.d_type);
 
                 let rem = max_out - out.len();
                 if rem <= 24 {
@@ -1139,11 +966,8 @@ impl WasiPreview1Ctx {
                     break;
                 }
                 out.extend_from_slice(&hdr);
-                let name_take = (max_out - out.len()).min(name.len());
-                out.extend_from_slice(&name[..name_take]);
-            }
-            if !progressed {
-                break;
+                let name_take = (max_out - out.len()).min(de.name.len());
+                out.extend_from_slice(&de.name[..name_take]);
             }
         }
         if !out.is_empty() && !guest_mem_write(self.mem_id, buf_ptr, &out) {
@@ -1161,11 +985,7 @@ impl WasiPreview1Ctx {
         }
         let entry = self.fds.remove(&from).ok_or(ERRNO_BADF)?;
         if let Some(old_to) = self.fds.insert(to, entry) {
-            let _ = ring_submit_one(GuestSqe {
-                opcode: OP_IO_CLOSE,
-                handle: old_to.cap_handle,
-                ..GuestSqe::default()
-            });
+            close_cap_quiet(old_to.cap_handle);
         }
         Ok(())
     }
@@ -1193,9 +1013,8 @@ impl WasiPreview1Ctx {
             WHENCE_SET => 0,
             WHENCE_CUR => i64::try_from(cur_off).map_err(|_| ERRNO_INVAL)?,
             WHENCE_END => {
-                let raw = self.stat_cap(cap_handle, None, false)?;
-                let size = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                i64::try_from(size).map_err(|_| ERRNO_INVAL)?
+                let st = ops_fs::stat(cap_handle, None, false).map_err(cqe_to_wasi_errno)?;
+                i64::try_from(st.size).map_err(|_| ERRNO_INVAL)?
             }
             _ => return Err(ERRNO_INVAL),
         };
@@ -1225,19 +1044,7 @@ impl WasiPreview1Ctx {
     fn op_path_create_directory(&self, fd: u32, path_ptr: u32, path_len: u32) -> Result<(), u16> {
         let dir = self.get_dir(fd, RIGHT_PATH_CREATE_DIRECTORY)?;
         let path = self.read_path(path_ptr, path_len)?;
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_MKDIR,
-            handle: dir.cap_handle,
-            ptr: path.as_ptr() as u32,
-            len: path.len() as u32,
-            arg: 0o777,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::mkdir(dir.cap_handle, &path, 0o777).map_err(cqe_to_wasi_errno)
     }
 
     fn op_path_filestat_get(
@@ -1251,8 +1058,8 @@ impl WasiPreview1Ctx {
         let dir = self.get_dir(fd, RIGHT_PATH_FILESTAT_GET)?;
         let path = self.read_path(path_ptr, path_len)?;
         let nofollow = (flags & LOOKUPFLAGS_SYMLINK_FOLLOW) == 0;
-        let raw = self.stat_cap(dir.cap_handle, Some(&path), nofollow)?;
-        let filestat = stat88_to_wasi_filestat(&raw);
+        let st = ops_fs::stat(dir.cap_handle, Some(&path), nofollow).map_err(cqe_to_wasi_errno)?;
+        let filestat = stat_to_wasi_filestat(&st);
         if !guest_mem_write(self.mem_id, buf_ptr, &filestat) {
             return Err(ERRNO_FAULT);
         }
@@ -1273,23 +1080,8 @@ impl WasiPreview1Ctx {
         let dir = self.get_dir(fd, RIGHT_PATH_FILESTAT_SET_TIMES)?;
         let path = self.read_path(path_ptr, path_len)?;
         let times = Self::encode_utimens(atim, mtim, fst_flags)?;
-        let mut payload = Vec::with_capacity(32 + path.len());
-        payload.extend_from_slice(&times);
-        payload.extend_from_slice(&path);
         let nofollow = (flags & LOOKUPFLAGS_SYMLINK_FOLLOW) == 0;
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_UTIMENS,
-            flags: if nofollow { FS_STAT_NOFOLLOW } else { 0 },
-            handle: dir.cap_handle,
-            ptr: payload.as_ptr() as u32,
-            len: payload.len() as u32,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::utimens(dir.cap_handle, &times, Some(&path), nofollow).map_err(cqe_to_wasi_errno)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1307,26 +1099,15 @@ impl WasiPreview1Ctx {
         let new_dir = self.get_dir(new_fd, RIGHT_PATH_LINK_TARGET)?;
         let old_path = self.read_path(old_path_ptr, old_path_len)?;
         let new_path = self.read_path(new_path_ptr, new_path_len)?;
-        let mut desc = [0u8; 16];
-        desc[0..4].copy_from_slice(&(old_path.as_ptr() as u32).to_le_bytes());
-        desc[4..8].copy_from_slice(&(old_path.len() as u32).to_le_bytes());
-        desc[8..12].copy_from_slice(&(new_path.as_ptr() as u32).to_le_bytes());
-        desc[12..16].copy_from_slice(&(new_path.len() as u32).to_le_bytes());
         let follow = (old_flags & LOOKUPFLAGS_SYMLINK_FOLLOW) != 0;
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_LINK,
-            flags: if follow { FS_LINK_FOLLOW } else { 0 },
-            handle: old_dir.cap_handle,
-            ptr: desc.as_ptr() as u32,
-            len: 16,
-            arg: u64::from(new_dir.cap_handle),
-            user_data: 0,
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::link(
+            old_dir.cap_handle,
+            &old_path,
+            new_dir.cap_handle,
+            &new_path,
+            follow,
+        )
+        .map_err(cqe_to_wasi_errno)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1397,39 +1178,20 @@ impl WasiPreview1Ctx {
             open_flags |= FS_OPEN_NOFOLLOW;
         }
 
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_OPENAT,
-            flags: open_flags,
-            handle: dir_cap,
-            ptr: path.as_ptr() as u32,
-            len: path.len() as u32,
-            arg: 0o666,
-            user_data: 0,
-        });
-        if cqe.status < 0 {
-            return Err(cqe_to_wasi_errno(cqe));
-        }
-        let new_cap = cqe.aux;
-
+        let new_cap =
+            ops_fs::openat(dir_cap, &path, open_flags, 0o666).map_err(cqe_to_wasi_errno)?;
         let filetype = if want_dir {
             FILETYPE_DIRECTORY
         } else {
-            match self.stat_cap(new_cap, None, false) {
-                Ok(raw) => {
-                    mode_to_wasi_filetype(u32::from_le_bytes(raw[28..32].try_into().unwrap()))
-                }
-                Err(_) => FILETYPE_REGULAR_FILE,
-            }
+            ops_fs::stat(new_cap, None, false)
+                .map(|st| mode_to_wasi_filetype(st.mode))
+                .unwrap_or(FILETYPE_REGULAR_FILE)
         };
 
         let new_fd = match self.alloc_fd() {
             Ok(f) => f,
             Err(e) => {
-                let _ = ring_submit_one(GuestSqe {
-                    opcode: OP_IO_CLOSE,
-                    handle: new_cap,
-                    ..GuestSqe::default()
-                });
+                close_cap_quiet(new_cap);
                 return Err(e);
             }
         };
@@ -1462,22 +1224,8 @@ impl WasiPreview1Ctx {
         let path = self.read_path(path_ptr, path_len)?;
         let cap = (buf_len as usize).min(MAX_PATH_BYTES);
         let mut out = vec![0u8; cap.max(1)];
-        let mut desc = [0u8; 16];
-        desc[0..4].copy_from_slice(&(path.as_ptr() as u32).to_le_bytes());
-        desc[4..8].copy_from_slice(&(path.len() as u32).to_le_bytes());
-        desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-        desc[12..16].copy_from_slice(&(cap as u32).to_le_bytes());
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_READLINK,
-            handle: dir.cap_handle,
-            ptr: desc.as_ptr() as u32,
-            len: 16,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            return Err(cqe_to_wasi_errno(cqe));
-        }
-        let n = (cqe.status as usize).min(cap);
+        let n =
+            ops_fs::readlink(dir.cap_handle, &path, &mut out[..cap]).map_err(cqe_to_wasi_errno)?;
         if n > 0 && !guest_mem_write(self.mem_id, buf_ptr, &out[..n]) {
             return Err(ERRNO_FAULT);
         }
@@ -1498,19 +1246,7 @@ impl WasiPreview1Ctx {
         };
         let dir = self.get_dir(fd, right)?;
         let path = self.read_path(path_ptr, path_len)?;
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_UNLINK,
-            flags: if is_dir { FS_UNLINK_DIR } else { 0 },
-            handle: dir.cap_handle,
-            ptr: path.as_ptr() as u32,
-            len: path.len() as u32,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::unlink(dir.cap_handle, &path, is_dir).map_err(cqe_to_wasi_errno)
     }
 
     fn op_path_rename(
@@ -1526,25 +1262,8 @@ impl WasiPreview1Ctx {
         let new_dir = self.get_dir(new_fd, RIGHT_PATH_RENAME_TARGET)?;
         let old_path = self.read_path(old_path_ptr, old_path_len)?;
         let new_path = self.read_path(new_path_ptr, new_path_len)?;
-        let mut desc = [0u8; 16];
-        desc[0..4].copy_from_slice(&(old_path.as_ptr() as u32).to_le_bytes());
-        desc[4..8].copy_from_slice(&(old_path.len() as u32).to_le_bytes());
-        desc[8..12].copy_from_slice(&(new_path.as_ptr() as u32).to_le_bytes());
-        desc[12..16].copy_from_slice(&(new_path.len() as u32).to_le_bytes());
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_RENAME,
-            flags: 0,
-            handle: old_dir.cap_handle,
-            ptr: desc.as_ptr() as u32,
-            len: 16,
-            arg: u64::from(new_dir.cap_handle),
-            user_data: 0,
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::rename(old_dir.cap_handle, &old_path, new_dir.cap_handle, &new_path)
+            .map_err(cqe_to_wasi_errno)
     }
 
     fn op_path_symlink(
@@ -1561,23 +1280,7 @@ impl WasiPreview1Ctx {
             return Err(ERRNO_NOTCAPABLE);
         }
         let linkpath = self.read_path(new_path_ptr, new_path_len)?;
-        let mut desc = [0u8; 16];
-        desc[0..4].copy_from_slice(&(target.as_ptr() as u32).to_le_bytes());
-        desc[4..8].copy_from_slice(&(target.len() as u32).to_le_bytes());
-        desc[8..12].copy_from_slice(&(linkpath.as_ptr() as u32).to_le_bytes());
-        desc[12..16].copy_from_slice(&(linkpath.len() as u32).to_le_bytes());
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_FS_SYMLINK,
-            handle: dir.cap_handle,
-            ptr: desc.as_ptr() as u32,
-            len: 16,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_fs::symlink(dir.cap_handle, &target, &linkpath).map_err(cqe_to_wasi_errno)
     }
 
     // -----------------------------------------------------------------------
@@ -1635,12 +1338,10 @@ impl WasiPreview1Ctx {
                     } else {
                         timeout
                     };
-                    let idx = meta.len() as u64 + 1;
                     meta.push((userdata, EVENTTYPE_CLOCK));
                     sqes.push(GuestSqe {
                         opcode: OP_TIMEOUT,
                         arg: rel_ns,
-                        user_data: idx,
                         ..GuestSqe::default()
                     });
                 }
@@ -1654,7 +1355,6 @@ impl WasiPreview1Ctx {
                         };
                     match self.get_fd(fd, req) {
                         Ok(entry) if entry.filetype == FILETYPE_REGULAR_FILE => {
-                            // Regular files are always immediately ready for read/write.
                             immediate_events.push(encode_wasi_event(
                                 userdata,
                                 ERRNO_SUCCESS,
@@ -1669,13 +1369,11 @@ impl WasiPreview1Ctx {
                             } else {
                                 IO_POLL_OUT | IO_POLL_HUP | IO_POLL_ERR
                             };
-                            let idx = meta.len() as u64 + 1;
                             meta.push((userdata, tag));
                             sqes.push(GuestSqe {
                                 opcode: OP_IO_POLL,
                                 flags: mask,
                                 handle: entry.cap_handle,
-                                user_data: idx,
                                 ..GuestSqe::default()
                             });
                         }
@@ -1690,74 +1388,22 @@ impl WasiPreview1Ctx {
 
         let mut events = immediate_events;
         if events.is_empty() && !sqes.is_empty() {
-            let mut cqes = vec![GuestCqe::default(); sqes.len()];
-            let got = ring_enter(&sqes, &mut cqes, 1);
-            if got < 0 {
-                return Err(ERRNO_IO);
-            }
-            let got = got as usize;
-            let mut completed_ids = vec![false; sqes.len()];
-            for cqe in &cqes[..got] {
-                if cqe.user_data >= 1 && (cqe.user_data as usize) <= meta.len() {
-                    let slot = (cqe.user_data - 1) as usize;
-                    completed_ids[slot] = true;
-                    let (wasi_ud, ev_type) = meta[slot];
-                    let err = if cqe.status < 0 {
-                        cqe_to_wasi_errno(*cqe)
-                    } else {
-                        ERRNO_SUCCESS
-                    };
-                    let rwflags = if ev_type != EVENTTYPE_CLOCK
-                        && (cqe.aux & ((IO_POLL_HUP | IO_POLL_RDHUP) as u32)) != 0
-                    {
-                        EVENTRWFLAGS_FD_READWRITE_HANGUP
-                    } else {
-                        0
-                    };
-                    events.push(encode_wasi_event(wasi_ud, err, ev_type, 1, rwflags));
-                }
-            }
-            // Cancel and reap all remaining in-flight subscriptions so none leak into later calls.
-            let mut cancel_sqes = Vec::new();
-            for (slot, &done) in completed_ids.iter().enumerate() {
-                if !done {
-                    cancel_sqes.push(GuestSqe {
-                        opcode: OP_CANCEL,
-                        arg: (slot + 1) as u64,
-                        user_data: 0x8000_0000 + slot as u64,
-                        ..GuestSqe::default()
-                    });
-                }
-            }
-            if !cancel_sqes.is_empty() {
-                let mut drain_cqes = vec![GuestCqe::default(); cancel_sqes.len() * 2 + 4];
-                let _ = ring_enter(&cancel_sqes, &mut drain_cqes, cancel_sqes.len() as u32);
-                // Reap any remaining cancelled CQEs until all `sqes.len()` original ops settle.
-                let mut remaining = completed_ids.iter().filter(|&&d| !d).count();
-                for c in &drain_cqes {
-                    if c.user_data >= 1 && (c.user_data as usize) <= meta.len() {
-                        let slot = (c.user_data - 1) as usize;
-                        if !completed_ids[slot] {
-                            completed_ids[slot] = true;
-                            remaining = remaining.saturating_sub(1);
-                        }
-                    }
-                }
-                while remaining > 0 {
-                    let k = ring_enter(&[], &mut drain_cqes, 1);
-                    if k <= 0 {
-                        break;
-                    }
-                    for c in &drain_cqes[..k as usize] {
-                        if c.user_data >= 1 && (c.user_data as usize) <= meta.len() {
-                            let slot = (c.user_data - 1) as usize;
-                            if !completed_ids[slot] {
-                                completed_ids[slot] = true;
-                                remaining = remaining.saturating_sub(1);
-                            }
-                        }
-                    }
-                }
+            let completed = ring_poll_any(&sqes).map_err(|_| ERRNO_IO)?;
+            for (slot, cqe) in completed {
+                let (wasi_ud, ev_type) = meta[slot];
+                let err = if cqe.status < 0 {
+                    cqe_to_wasi_errno(cqe)
+                } else {
+                    ERRNO_SUCCESS
+                };
+                let rwflags = if ev_type != EVENTTYPE_CLOCK
+                    && (cqe.aux & ((IO_POLL_HUP | IO_POLL_RDHUP) as u32)) != 0
+                {
+                    EVENTRWFLAGS_FD_READWRITE_HANGUP
+                } else {
+                    0
+                };
+                events.push(encode_wasi_event(wasi_ud, err, ev_type, 1, rwflags));
             }
         }
 
@@ -1783,23 +1429,11 @@ impl WasiPreview1Ctx {
             }
             e.cap_handle
         };
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_NET_ACCEPT,
-            handle: cap_handle,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            return Err(cqe_to_wasi_errno(cqe));
-        }
-        let client_cap = cqe.aux;
+        let client_cap = ops_net::socket_accept(cap_handle).map_err(cqe_to_wasi_errno)?;
         let new_fd = match self.alloc_fd() {
             Ok(f) => f,
             Err(e) => {
-                let _ = ring_submit_one(GuestSqe {
-                    opcode: OP_IO_CLOSE,
-                    handle: client_cap,
-                    ..GuestSqe::default()
-                });
+                close_cap_quiet(client_cap);
                 return Err(e);
             }
         };
@@ -1842,20 +1476,11 @@ impl WasiPreview1Ctx {
             }
             let cap = (len as usize).min(MAX_IO_CHUNK_BYTES);
             let mut buf = vec![0u8; cap];
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_RECV,
-                handle: entry.cap_handle,
-                ptr: buf.as_mut_ptr() as u32,
-                len: cap as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                if total > 0 {
-                    break;
-                }
-                return Err(cqe_to_wasi_errno(cqe));
-            }
-            let n = cqe.status as usize;
+            let n = match ops_net::socket_recv(entry.cap_handle, &mut buf, 0) {
+                Ok(n) => n,
+                Err(_) if total > 0 => break,
+                Err(cqe) => return Err(cqe_to_wasi_errno(cqe)),
+            };
             if n > 0 && !guest_mem_write(self.mem_id, ptr, &buf[..n]) {
                 return Err(ERRNO_FAULT);
             }
@@ -1900,17 +1525,7 @@ impl WasiPreview1Ctx {
         let sent = if combined.is_empty() {
             0
         } else {
-            let cqe = ring_submit_one(GuestSqe {
-                opcode: OP_NET_SEND,
-                handle: entry.cap_handle,
-                ptr: combined.as_ptr() as u32,
-                len: combined.len() as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status < 0 {
-                return Err(cqe_to_wasi_errno(cqe));
-            }
-            cqe.status as u32
+            ops_net::socket_send(entry.cap_handle, &combined, 0).map_err(cqe_to_wasi_errno)? as u32
         };
         self.write_u32(ro_datalen_ptr, sent)
     }
@@ -1926,17 +1541,7 @@ impl WasiPreview1Ctx {
             x if x == (SDFLAGS_RD | SDFLAGS_WR) => NET_SHUT_RDWR,
             _ => return Err(ERRNO_INVAL),
         };
-        let cqe = ring_submit_one(GuestSqe {
-            opcode: OP_NET_SHUTDOWN,
-            flags,
-            handle: entry.cap_handle,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            Err(cqe_to_wasi_errno(cqe))
-        } else {
-            Ok(())
-        }
+        ops_net::socket_shutdown(entry.cap_handle, flags).map_err(cqe_to_wasi_errno)
     }
 }
 

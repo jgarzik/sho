@@ -5,18 +5,18 @@ use crate::async_abi::{AsyncLiftedTarget, AsyncTask};
 use crate::canon::CanonVal;
 use crate::component::ResolvedHttpHandler;
 use crate::host::{
-    CoreVal, GuestSqe, IO_POLL_IN, OP_IO_CLOSE, OP_TIMEOUT, RING_ECLOSED, RING_EINVAL, RING_ENOENT,
-    RING_EPERM, ipc_send, module_call, ring_submit_one,
+    CoreVal, IO_POLL_IN, RING_ECLOSED, RING_EINVAL, RING_ENOENT, RING_EPERM, ipc_send, module_call,
 };
 use crate::http::{
     AcceptError, accept_http_client, bind_http_listener, serialize_http1_response,
     serialize_http1_response_with_trailers, write_and_close_http_client,
 };
+use crate::ops::clock::sleep_ns;
+use crate::ops::{close_cap_quiet, fd_poll_ready_now};
 use crate::preview1::PreopenSpec;
 use crate::resources::{HostResource, HttpScheme};
 use crate::rt_ctx::{with_component, with_component_mut};
 use crate::scheduler::{poll_async_ring, step_one_async_task};
-use crate::stream_io::fd_poll_ready_now;
 use crate::trampoline::instantiate_component_plan;
 
 const MAX_CONCURRENT_HTTP_REQUESTS: usize = 64;
@@ -31,19 +31,11 @@ fn is_fatal_listener_error(status: i32) -> bool {
 }
 
 fn close_cap(handle: u32) {
-    let _ = ring_submit_one(GuestSqe {
-        opcode: OP_IO_CLOSE,
-        handle,
-        ..GuestSqe::default()
-    });
+    close_cap_quiet(handle);
 }
 
 fn sleep_backoff_ns(ns: u64) {
-    let _ = ring_submit_one(GuestSqe {
-        opcode: OP_TIMEOUT,
-        arg: ns,
-        ..GuestSqe::default()
-    });
+    sleep_ns(ns);
 }
 
 enum Http03Stage {

@@ -11,6 +11,7 @@ pub mod host;
 pub mod host_abi;
 pub mod http;
 pub mod http03;
+pub mod ops;
 pub mod plan;
 pub mod preview1;
 pub mod resources;
