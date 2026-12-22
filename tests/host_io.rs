@@ -2469,17 +2469,21 @@ fn host_io_fs_write_append_appends_at_eof_without_o_append() {
 }
 
 #[test]
-fn fs_chmod_confinement_fchmod_and_suid_masking() {
+fn fs_chmod_confinement_fchmod_sticky_bit_and_suid_rejection() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = TempDir::new("fs-chmod");
     let target = tmp.path().join("f.txt");
+    let shared_dir = tmp.path().join("shared");
     fs::write(&target, b"hi").unwrap();
+    fs::create_dir(&shared_dir).unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
     symlink("/etc/hosts", tmp.path().join("escape_link")).unwrap();
 
     let open_rw = FS_OPEN_READ | FS_OPEN_WRITE;
+    let m_1750 = 0o1750u64;
     let m_4750 = 0o4750u64;
+    let m_2750 = 0o2750u64;
     let m_600 = 0o600u64;
     let m_644 = 0o644u64;
     let m_640 = 0o640u64;
@@ -2491,6 +2495,7 @@ fn fs_chmod_confinement_fchmod_and_suid_masking() {
           (data (i32.const 0x200) "f.txt")
           (data (i32.const 0x220) "escape_link")
           (data (i32.const 0x240) "../outside")
+          (data (i32.const 0x260) "shared")
 
           (func $do1 (param $op i32) (param $flags i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
             (i32.store16 (i32.const 0) (local.get $op))
@@ -2506,21 +2511,27 @@ fn fs_chmod_confinement_fchmod_and_suid_masking() {
 
           (func (export "run") (param $rw_dir i32) (param $ro_dir i32) (result i32)
             (local $f i32)
-            ;; 1. Path chmod with SUID bit (0o4750) -> masked to 0o750.
+            ;; 1. SUID (0o4750) and SGID (0o2750) MUST fail explicitly with RING_EPERM.
             (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $rw_dir)
-                (i32.const 0x200) (i32.const 5) (i64.const {m_4750})) (i32.const {RING_OK}))
+                (i32.const 0x200) (i32.const 5) (i64.const {m_4750})) (i32.const {RING_EPERM}))
               (then (return (i32.const -1))))
-            ;; Verify via OP_FS_STAT that mode bits are exactly 0o750 (SUID stripped).
-            (i32.store (i32.const 0x300) (i32.const 0x200))
-            (i32.store (i32.const 0x304) (i32.const 5))
+            (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $rw_dir)
+                (i32.const 0x200) (i32.const 5) (i64.const {m_2750})) (i32.const {RING_EPERM}))
+              (then (return (i32.const -10))))
+            ;; 1b. Sticky bit (0o1750) on directory MUST succeed and be preserved.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $rw_dir)
+                (i32.const 0x260) (i32.const 6) (i64.const {m_1750})) (i32.const {RING_OK}))
+              (then (return (i32.const -11))))
+            (i32.store (i32.const 0x300) (i32.const 0x260))
+            (i32.store (i32.const 0x304) (i32.const 6))
             (i32.store (i32.const 0x308) (i32.const 0x400))
             (i32.store (i32.const 0x30c) (i32.const {FS_STAT_RECORD_SIZE}))
             (if (i32.ne (call $do1 (i32.const {OP_FS_STAT}) (i32.const 0) (local.get $rw_dir)
                 (i32.const 0x300) (i32.const 16) (i64.const 0)) (i32.const {RING_OK}))
-              (then (return (i32.const -11))))
-            ;; st_mode is u32 at offset 28 of StatRecord; (mode & 0o7777) == 0o750 (488).
-            (if (i32.ne (i32.and (i32.load (i32.const 0x41c)) (i32.const 4095)) (i32.const 488))
               (then (return (i32.const -12))))
+            ;; st_mode is u32 at offset 28 of StatRecord; (mode & 0o7777) == 0o1750 (1000).
+            (if (i32.ne (i32.and (i32.load (i32.const 0x41c)) (i32.const 4095)) (i32.const 1000))
+              (then (return (i32.const -13))))
             ;; 2. Symlink escape MUST fail with RING_EPERM.
             (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $rw_dir)
                 (i32.const 0x220) (i32.const 11) (i64.const {m_600})) (i32.const {RING_EPERM}))
@@ -2569,6 +2580,8 @@ fn fs_chmod_confinement_fchmod_and_suid_masking() {
     assert_eq!(out.result, Ok(vec![Val::I32(1)]));
     let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o640);
+    let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(dir_mode, 0o1750);
 }
 
 #[test]

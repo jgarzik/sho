@@ -1717,8 +1717,12 @@ pub(super) fn handle_guest_fs_chmod(
         };
         Some(bytes)
     };
-    // Mask to standard rwx permission bits (`0o777`), preventing SUID/SGID planting.
-    let mode = (sqe.arg as libc::mode_t) & 0o777;
+    // Permit standard rwx + sticky bit (`0o1777`); reject SUID (`0o4000`) and
+    // SGID (`0o2000`) explicitly instead of silently stripping them.
+    let mode = (sqe.arg as libc::mode_t) & 0o7777;
+    if (mode & 0o6000) != 0 {
+        return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::EPERM)));
+    }
     Ok(run_blocking_fs_status(
         ring_state,
         sqe.user_data,

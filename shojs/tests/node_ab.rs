@@ -1263,7 +1263,12 @@ async function main() {
   const mode3 = fhStat.mode & 0o777;
   const mtime3 = Math.floor(fhStat.mtimeMs / 1000);
 
-  // Callback fs.chmod + fs.readlink
+  // Callback fs.chmod + fs.readlink + sticky bit on directory
+  const stickyDir = path.join(dir, 'sticky');
+  fs.mkdirSync(stickyDir);
+  fs.chmodSync(stickyDir, 0o1777);
+  const stickyMode = fs.statSync(stickyDir).mode & 0o1777;
+
   const cbRes = await new Promise((resolve, reject) => {
     fs.chmod(orig, 0o644, (err) => {
       if (err) return reject(err);
@@ -1290,6 +1295,7 @@ async function main() {
     mode2,
     mode3,
     mtime3,
+    stickyMode,
     cbRes,
   }));
 }
@@ -1329,6 +1335,20 @@ main().catch((err) => { console.error(err); process.exit(1); });
         String::from_utf8_lossy(&node_out.stdout),
         "A/B mismatch for fs links/utimes/chmod"
     );
+
+    // Explicit failure check: SUID/SGID chmod bits must fail with EPERM in shojs.
+    let suid_target = work_sho.join("orig.txt");
+    let suid_out = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            "const fs = require('node:fs'); try { fs.chmodSync(process.argv[1], 0o4755); console.log('NO'); } catch (e) { console.log(e.code); }",
+            suid_target.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(suid_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&suid_out.stdout).trim(), "EPERM");
 }
 
 #[test]

@@ -344,7 +344,7 @@
       err.code = 'ERR_OUT_OF_RANGE';
       throw err;
     }
-    return m & 0o777;
+    return m & 0o7777;
   }
   function toUnixTimespec(v, name) {
     let secs;

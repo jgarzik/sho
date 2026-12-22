@@ -726,7 +726,7 @@ pub(super) fn b_fs_chmod_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let raw = arg_str(rt, args, 0)?;
-    let mode = u64::from(arg_u32(rt, args, 1, 0o644)? & 0o777);
+    let mode = u64::from(arg_u32(rt, args, 1, 0o644)? & 0o7777);
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "chmod")?;
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_FS_CHMOD,
@@ -749,7 +749,7 @@ pub(super) fn b_fs_fchmod_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
-    let mode = u64::from(arg_u32(rt, args, 1, 0o644)? & 0o777);
+    let mode = u64::from(arg_u32(rt, args, 1, 0o644)? & 0o7777);
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_FS_CHMOD,
         handle: fd,
