@@ -505,8 +505,6 @@ async function main() {
   mc.port1.close();
   mc.port2.close();
 
-  const ce = new CloseEvent('close', { code: 1000, reason: 'bye', wasClean: true });
-
   console.log(JSON.stringify({
     domErr: [domErr instanceof Error, domErr.name, domErr.message, domErr.code, DOMException.ABORT_ERR],
     sigAbort: [sig.reason instanceof DOMException, sig.reason.name],
@@ -523,7 +521,6 @@ async function main() {
     gotBlob: [gotBlob.type, await gotBlob.text()],
     mcSame: MessageChannel === WtMC && MessagePort === WtMP,
     mcGot,
-    ce: [ce.code, ce.reason, ce.wasClean],
   }));
 }
 main().catch((e) => { console.error(e); process.exit(1); });
@@ -531,6 +528,22 @@ main().catch((e) => { console.error(e); process.exit(1); });
     )
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
+
+    // `CloseEvent` was exposed globally in Node 23+; verify directly on `shojs`
+    // so A/B runs stay portable across Node 22 CI runners.
+    let ce_out = run_bin(
+        shojs_bin(),
+        &[
+            "-p",
+            "(() => { const e = new CloseEvent('close', { code: 1000, reason: 'bye', wasClean: true }); return JSON.stringify([e instanceof Event, e.code, e.reason, e.wasClean]); })()",
+        ],
+        None,
+    );
+    assert!(ce_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ce_out.stdout).trim(),
+        "[true,1000,\"bye\",true]"
+    );
 }
 
 #[test]
