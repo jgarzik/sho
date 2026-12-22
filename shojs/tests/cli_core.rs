@@ -406,3 +406,22 @@ fn globals_retry_after_stack_overflow() {
         "RangeError a/b string function function /ok\n"
     );
 }
+
+#[test]
+fn large_script_above_128kib_fits_framed_channel() {
+    // Regression test: scripts > 128 KiB framed with REQ_EVAL_SCRIPT (+2 bytes)
+    // must size the input IPC channel from the encoded frame length.
+    let mut src = String::with_capacity(140 * 1024);
+    src.push_str("// ");
+    for _ in 0..(135 * 1024) {
+        src.push('a');
+    }
+    src.push_str("\nconsole.log(12345);\n");
+    let out = run_shojs(&[], Some(src.as_bytes()));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "12345\n");
+}

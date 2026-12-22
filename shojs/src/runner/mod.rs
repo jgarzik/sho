@@ -545,6 +545,7 @@ pub(crate) fn run_js_script(
     print_result: bool,
     opts: RunOptions<'_>,
 ) -> Result<u8, CliError> {
+    let script_frame = encode_eval_script_frame(script);
     let kernel = Arc::new(Kernel::new(opts.workers));
     let domain = NodeDomain::spawn(NodeDomainConfig {
         kernel,
@@ -555,7 +556,7 @@ pub(crate) fn run_js_script(
         cwd_override: None,
         attach_stdio: true,
         in_slots: 8,
-        in_max_msg: script.len().max(128 * 1024),
+        in_max_msg: script_frame.len().max(128 * 1024),
         out_slots: 8,
         log_sink: default_log_sink(),
         unlimited_logs: false,
@@ -588,7 +589,7 @@ pub(crate) fn run_js_script(
         }
     }
 
-    domain.send(encode_eval_script_frame(script))?;
+    domain.send(script_frame)?;
     let (outcome, out_rx) = domain.finish();
     match outcome.result {
         Ok(_) => {
