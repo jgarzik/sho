@@ -178,6 +178,8 @@ pub const WEB_EXTRA_GLOBALS: &[&str] = &[
     "ReadableStream",
     "WritableStream",
     "TransformStream",
+    "CompressionStream",
+    "DecompressionStream",
     "CountQueuingStrategy",
     "ByteLengthQueuingStrategy",
     "Headers",

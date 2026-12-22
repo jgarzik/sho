@@ -339,6 +339,11 @@
       let readableController;
       this.readable = new ReadableStream({
         start(c) { readableController = c; },
+        cancel(reason) {
+          if (transformer && typeof transformer.cancel === 'function') {
+            return transformer.cancel(reason);
+          }
+        },
       });
       this.writable = new WritableStream({
         start() {
@@ -346,24 +351,123 @@
             return transformer.start(readableController);
           }
         },
-        write(chunk) {
-          if (transformer && typeof transformer.transform === 'function') {
-            return transformer.transform(chunk, readableController);
+        async write(chunk) {
+          try {
+            if (transformer && typeof transformer.transform === 'function') {
+              await transformer.transform(chunk, readableController);
+            } else {
+              readableController.enqueue(chunk);
+            }
+          } catch (err) {
+            readableController.error(err);
+            throw err;
           }
-          readableController.enqueue(chunk);
         },
-        close() {
-          const done = transformer && typeof transformer.flush === 'function'
-            ? Promise.resolve(transformer.flush(readableController))
-            : Promise.resolve();
-          return done.then(() => readableController.close());
+        async close() {
+          try {
+            if (transformer && typeof transformer.flush === 'function') {
+              await transformer.flush(readableController);
+            }
+            readableController.close();
+          } catch (err) {
+            readableController.error(err);
+            throw err;
+          }
+        },
+        abort(reason) {
+          readableController.error(reason);
+          if (transformer && typeof transformer.cancel === 'function') {
+            return transformer.cancel(reason);
+          }
         },
       });
     }
   }
+
+  function resolveCompressionMode(format, compress) {
+    if (format === 'gzip') return compress ? 0 : 1;
+    if (format === 'deflate') return compress ? 2 : 3;
+    if (format === 'deflate-raw') return compress ? 4 : 5;
+    throw new TypeError(`Unsupported compression format: ${String(format)}`);
+  }
+
+  function chunkToBufferSource(chunk) {
+    if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+    if (ArrayBuffer.isView(chunk)) {
+      return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    }
+    throw new TypeError('Compression stream chunk must be an ArrayBuffer or ArrayBufferView');
+  }
+
+  function makeCompressionTransform(format, compress) {
+    const mode = resolveCompressionMode(format, compress);
+    let sessId = b.zlibOpen(mode, 6);
+    const closeSess = () => {
+      if (sessId !== 0) {
+        const id = sessId;
+        sessId = 0;
+        try { b.zlibClose(id); } catch (_) {}
+      }
+    };
+    const SLICE = 1024 * 1024;
+    return new TransformStream({
+      transform(chunk, controller) {
+        try {
+          if (sessId === 0) throw new TypeError('Compression stream is closed');
+          const input = chunkToBufferSource(chunk);
+          for (let off = 0; off < input.byteLength; off += SLICE) {
+            const part = off === 0 && input.byteLength <= SLICE
+              ? input
+              : input.subarray(off, off + SLICE);
+            const out = b.zlibFeed(sessId, false, part);
+            if (out && out.length > 0) controller.enqueue(new Uint8Array(out));
+          }
+        } catch (err) {
+          closeSess();
+          throw err;
+        }
+      },
+      flush(controller) {
+        try {
+          if (sessId === 0) return;
+          const id = sessId;
+          sessId = 0;
+          const out = b.zlibFeed(id, true, null);
+          if (out && out.length > 0) controller.enqueue(new Uint8Array(out));
+        } catch (err) {
+          closeSess();
+          throw err;
+        }
+      },
+      cancel() {
+        closeSess();
+      },
+    });
+  }
+
+  class CompressionStream {
+    constructor(format) {
+      const ts = makeCompressionTransform(format, true);
+      this.readable = ts.readable;
+      this.writable = ts.writable;
+    }
+    get [Symbol.toStringTag]() { return 'CompressionStream'; }
+  }
+
+  class DecompressionStream {
+    constructor(format) {
+      const ts = makeCompressionTransform(format, false);
+      this.readable = ts.readable;
+      this.writable = ts.writable;
+    }
+    get [Symbol.toStringTag]() { return 'DecompressionStream'; }
+  }
+
   internal.installLazyGlobal('ReadableStream', ReadableStream);
   internal.installLazyGlobal('WritableStream', WritableStream);
   internal.installLazyGlobal('TransformStream', TransformStream);
+  internal.installLazyGlobal('CompressionStream', CompressionStream);
+  internal.installLazyGlobal('DecompressionStream', DecompressionStream);
   internal.installLazyGlobal('CountQueuingStrategy', CountQueuingStrategy);
   internal.installLazyGlobal('ByteLengthQueuingStrategy', ByteLengthQueuingStrategy);
 
@@ -606,16 +710,30 @@
       this.type = 'default';
       this.bodyUsed = false;
       this._hasBody = body !== null && body !== undefined;
-      if (this._hasBody) {
+      if (body instanceof ReadableStream) {
+        this._bodyBytes = null;
+        this._bodyStream = body;
+      } else if (this._hasBody) {
         const payload = bodyToPayload(body);
         this._bodyBytes = payload.bytes;
         if (payload.contentType && !this.headers.has('content-type')) {
           this.headers.set('content-type', payload.contentType);
         }
+        this._bodyStream = undefined;
       } else {
         this._bodyBytes = Buffer.alloc(0);
+        this._bodyStream = undefined;
       }
-      this._bodyStream = undefined;
+    }
+    async _consumeBytes() {
+      this.bodyUsed = true;
+      if (this._bodyBytes !== null) return this._bodyBytes;
+      const chunks = [];
+      for await (const c of this._bodyStream) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      }
+      this._bodyBytes = Buffer.concat(chunks);
+      return this._bodyBytes;
     }
     get body() {
       if (!this._hasBody) return null;
@@ -631,22 +749,29 @@
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     async arrayBuffer() {
-      this.bodyUsed = true;
-      return this._bodyBytes.buffer.slice(this._bodyBytes.byteOffset, this._bodyBytes.byteOffset + this._bodyBytes.byteLength);
+      const buf = await this._consumeBytes();
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     }
-    async bytes() { this.bodyUsed = true; return new Uint8Array(this._bodyBytes); }
+    async bytes() {
+      return new Uint8Array(await this._consumeBytes());
+    }
     async blob() {
-      this.bodyUsed = true;
+      const buf = await this._consumeBytes();
       const type = this.headers.get('content-type') || '';
-      return new g.Blob([this._bodyBytes], { type });
+      return new g.Blob([buf], { type });
     }
     async formData() {
-      this.bodyUsed = true;
-      return parseBodyFormData(this._bodyBytes, this.headers.get('content-type'));
+      const buf = await this._consumeBytes();
+      return parseBodyFormData(buf, this.headers.get('content-type'));
     }
-    async text() { this.bodyUsed = true; return this._bodyBytes.toString('utf8'); }
+    async text() {
+      return (await this._consumeBytes()).toString('utf8');
+    }
     async json() { return JSON.parse(await this.text()); }
     clone() {
+      if (this._bodyBytes === null) {
+        throw new TypeError('Cannot clone a streaming Response body');
+      }
       return new Response(this._bodyBytes, {
         status: this.status,
         statusText: this.statusText,

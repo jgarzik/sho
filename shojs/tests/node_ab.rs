@@ -532,3 +532,71 @@ main().catch((e) => { console.error(e); process.exit(1); });
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_compression_and_decompression_streams() {
+    let tmp = TempDir::new("compression_streams");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import { CompressionStream as WebCS, DecompressionStream as WebDS } from 'node:stream/web';
+
+async function roundtrip(fmt, chunks) {
+  const input = new ReadableStream({
+    start(c) {
+      for (const s of chunks) c.enqueue(new TextEncoder().encode(s));
+      c.close();
+    },
+  });
+  const compressed = input.pipeThrough(new CompressionStream(fmt));
+  const decompressed = compressed.pipeThrough(new DecompressionStream(fmt));
+  const out = [];
+  for await (const chunk of decompressed) out.push(Buffer.from(chunk));
+  return Buffer.concat(out).toString('utf8');
+}
+
+async function main() {
+  const parts = ['hello ', 'streaming '.repeat(64), 'world!'];
+  const expected = parts.join('');
+  const gzip = await roundtrip('gzip', parts);
+  const deflate = await roundtrip('deflate', parts);
+  const deflateRaw = await roundtrip('deflate-raw', parts);
+
+  // Pipe Response.body through CompressionStream -> DecompressionStream -> Response.text()
+  const resp = new Response(expected);
+  const piped = new Response(
+    resp.body.pipeThrough(new CompressionStream('gzip')).pipeThrough(new DecompressionStream('gzip'))
+  );
+  const pipedChunks = [];
+  for await (const c of piped.body) pipedChunks.push(Buffer.from(c));
+
+  let invalidFmt = false;
+  try { new CompressionStream('unknown-codec'); } catch (e) { invalidFmt = e instanceof TypeError; }
+
+  let corruptRejected = false;
+  try {
+    const bad = new ReadableStream({
+      start(c) { c.enqueue(new Uint8Array([0xff, 0x00, 0x13, 0x37])); c.close(); },
+    });
+    for await (const _ of bad.pipeThrough(new DecompressionStream('gzip'))) {}
+  } catch (_) {
+    corruptRejected = true;
+  }
+
+  console.log(JSON.stringify({
+    sameExports: CompressionStream === WebCS && DecompressionStream === WebDS,
+    gzipOk: gzip === expected,
+    deflateOk: deflate === expected,
+    deflateRawOk: deflateRaw === expected,
+    pipedOk: Buffer.concat(pipedChunks).toString('utf8') === expected,
+    invalidFmt,
+    corruptRejected,
+  }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
