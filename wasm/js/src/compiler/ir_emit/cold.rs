@@ -941,4 +941,63 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         Ok(())
     }
+
+    /// Stores register-evaluated `arg_locs` into a contiguous `ShadowStack`
+    /// block, dispatches the slow call path, and loads the result into
+    /// `res_loc` if requested.
+    pub(in super::super) fn emit_fast_call_slow_invoke(
+        &mut self,
+        callee: Result<u32, &str>,
+        this_loc: Option<u32>,
+        arg_locs: &[u32],
+        res_loc: Option<u32>,
+        use_fast_indirect: bool,
+    ) -> CompileResult<()> {
+        let mark_slow = self.save_temps();
+        let callee_slot = self.alloc_slot();
+        let this_slot = self.alloc_slot();
+        let argc = arg_locs.len() as u32;
+        let args_base = self.alloc_temp_block(argc.max(1));
+        let dst_slot = self.alloc_slot();
+        for (j, &loc) in arg_locs.iter().enumerate() {
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(loc);
+            self.body.i64_store(3, (args_base + j as u32) * 8);
+        }
+        if let Some(tl) = this_loc {
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(tl);
+            self.body.i64_store(3, this_slot * 8);
+        } else {
+            self.emit_store_undefined(this_slot);
+        }
+        match callee {
+            Ok(cl) => {
+                self.body.local_get(self.l_faddr);
+                self.body.local_get(cl);
+                self.body.i64_store(3, callee_slot * 8);
+            }
+            Err(name) => self.emit_var_get(name, callee_slot)?,
+        }
+        if use_fast_indirect {
+            self.emit_call_fast(callee_slot, this_slot, args_base, argc, dst_slot);
+        } else {
+            self.emit_call_helper(
+                crate::rt_abi::RtFn::Call,
+                callee_slot,
+                this_slot,
+                args_base,
+                argc,
+                dst_slot,
+            );
+            self.emit_check_throw();
+        }
+        if let Some(dst_loc) = res_loc {
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, dst_slot * 8);
+            self.body.local_set(dst_loc);
+        }
+        self.restore_temps(mark_slow);
+        Ok(())
+    }
 }

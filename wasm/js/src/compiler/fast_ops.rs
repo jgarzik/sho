@@ -112,6 +112,40 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
+    /// Emits `arg_locs` from `expr_args`, rooting each across any later
+    /// potentially-GCing argument.
+    fn eval_fast_call_args(&mut self, expr_args: &[&Expr]) -> CompileResult<Vec<u32>> {
+        let mut arg_locs = Vec::with_capacity(expr_args.len());
+        for (j, &arg_e) in expr_args.iter().enumerate() {
+            let loc = self.alloc_i64_temp();
+            self.compile_expr_i64(arg_e)?;
+            self.body.local_set(loc);
+            let later_can_gc = expr_args[j + 1..].iter().any(|e| !self.expr_cannot_gc(e));
+            if later_can_gc && !self.expr_is_const_local(arg_e) {
+                self.emit_root_i64_across_gc(loc);
+            }
+            arg_locs.push(loc);
+        }
+        Ok(arg_locs)
+    }
+
+    /// Checks a fast register-ABI call's return value (`V_EMPTY` sentinel) and
+    /// unwinds on exception.
+    fn emit_fast_call_check_throw(&mut self, res_loc: Option<u32>) {
+        let out_loc = res_loc.unwrap_or(self.l_tmp_i64_a);
+        self.body.local_tee(out_loc);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.local_set(self.l_abrupt);
+        let target = self.nearest_unwind_depth();
+        self.body.br(self.wasm_depth - target);
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
     /// Attempts to lower a non-optional `Expr::Call` directly in WASM `i64`
     /// registers without `ShadowStack` argument/return marshaling:
     /// 1. Direct static WASM `call_defined` for non-reassigned same-script
@@ -138,6 +172,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Path 1: Direct static WASM `call_defined` to a statically known,
         // non-reassigned same-script fast register-ABI function (`hops == 0`).
+        // Evaluate all arguments ONCE before branching on `fast_call_disabled`
+        // so nested direct calls compile in O(N) instead of O(2^N).
         if let Expr::Ident(name) = callee
             && let Some(info) = self.resolve_direct_fn(name)
         {
@@ -145,32 +181,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if info.env_depth == 0 || info.env_depth == cur_env_depth {
                 let k = usize::from(info.param_count);
                 let mark = self.save_temps();
+                let arg_locs = self.eval_fast_call_args(&expr_args)?;
+
                 self.body.local_get(P_RT);
                 self.body.i32_load(2, crate::gc::RT_OFF_FAST_CALL_DISABLED);
                 self.body.i32_eqz();
                 self.body.if_void();
                 self.wasm_depth += 1;
-
-                let mut arg_locs = Vec::with_capacity(k);
-                for j in 0..k {
-                    let loc = self.alloc_i64_temp();
-                    if let Some(&arg_e) = expr_args.get(j) {
-                        self.compile_expr_i64(arg_e)?;
-                        self.body.local_set(loc);
-                        let later_can_gc =
-                            expr_args[j + 1..].iter().any(|e| !self.expr_cannot_gc(e));
-                        if later_can_gc && !self.expr_is_const_local(arg_e) {
-                            self.emit_root_i64_across_gc(loc);
-                        }
-                    } else {
-                        self.body.i64_const(V_UNDEFINED as i64);
-                        self.body.local_set(loc);
-                    }
-                    arg_locs.push(loc);
-                }
-                for &extra in expr_args.iter().skip(k) {
-                    self.compile_expr_discard(extra)?;
-                }
 
                 self.body.local_get(P_RT);
                 if info.env_depth == 0 {
@@ -179,40 +196,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.local_get(self.l_cur_env);
                 }
                 self.body.i64_const(V_UNDEFINED as i64);
-                for &loc in &arg_locs {
-                    self.body.local_get(loc);
+                for j in 0..k {
+                    if let Some(&loc) = arg_locs.get(j) {
+                        self.body.local_get(loc);
+                    } else {
+                        self.body.i64_const(V_UNDEFINED as i64);
+                    }
                 }
                 self.body.call_defined(info.fast_wasm_fn_idx);
-                let out_loc = res_loc.unwrap_or(self.l_tmp_i64_a);
-                self.body.local_tee(out_loc);
-                self.body.i64_const(V_EMPTY as i64);
-                self.body.i64_eq();
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.body.i32_const(ABRUPT_THROW);
-                self.body.local_set(self.l_abrupt);
-                let target = self.nearest_unwind_depth();
-                self.body.br(self.wasm_depth - target);
+                self.emit_fast_call_check_throw(res_loc);
+
+                self.body.else_op();
+                self.emit_fast_call_slow_invoke(Err(name), None, &arg_locs, res_loc, false)?;
+
                 self.body.end();
                 self.wasm_depth -= 1;
-
                 for loc in arg_locs.into_iter().rev() {
                     self.free_i64_temp(loc);
                 }
-
-                self.body.else_op();
-                let mark_slow = self.save_temps();
-                let tmp = self.alloc_slot();
-                self.emit_call_generic(callee, args, false, tmp)?;
-                if let Some(dst_loc) = res_loc {
-                    self.body.local_get(self.l_faddr);
-                    self.body.i64_load(3, tmp * 8);
-                    self.body.local_set(dst_loc);
-                }
-                self.restore_temps(mark_slow);
-
-                self.body.end();
-                self.wasm_depth -= 1;
                 self.restore_temps(mark);
                 return Ok(true);
             }
@@ -241,7 +242,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let mark = self.save_temps();
         let this_loc = self.alloc_i64_temp();
         let callee_loc = self.alloc_i64_temp();
-        let mut arg_locs = Vec::with_capacity(argc);
         let args_can_gc = expr_args.iter().any(|e| !self.expr_cannot_gc(e));
 
         let callee_rooted = if let Some((obj_expr, prop_name)) = member_named {
@@ -268,16 +268,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             is_const || args_can_gc
         };
 
-        for (j, &arg_e) in expr_args.iter().enumerate() {
-            let loc = self.alloc_i64_temp();
-            self.compile_expr_i64(arg_e)?;
-            self.body.local_set(loc);
-            let later_can_gc = expr_args[j + 1..].iter().any(|e| !self.expr_cannot_gc(e));
-            if later_can_gc && !self.expr_is_const_local(arg_e) {
-                self.emit_root_i64_across_gc(loc);
-            }
-            arg_locs.push(loc);
-        }
+        let arg_locs = self.eval_fast_call_args(&expr_args)?;
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -359,18 +350,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_FN_FAST_TABLE_SLOT);
         self.body.call_indirect(self.mc.fast_reg_types[argc], 0);
-        let out_loc = res_loc.unwrap_or(self.l_tmp_i64_a);
-        self.body.local_tee(out_loc);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_eq();
-        self.body.if_void();
-        self.wasm_depth += 1;
-        self.body.i32_const(ABRUPT_THROW);
-        self.body.local_set(self.l_abrupt);
-        let target = self.nearest_unwind_depth();
-        self.body.br(self.wasm_depth - target);
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.emit_fast_call_check_throw(res_loc);
         self.body.br(2); // exit fast-arity if (0), tag if (1), $done (2)
 
         self.body.end();
@@ -380,33 +360,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Cold fallback: materialize ShadowStack slots for already-evaluated
         // callee/this/args and dispatch via `emit_call_fast` -> `js_rt_call`.
-        let mark_slow = self.save_temps();
-        let callee_slot = self.alloc_slot();
-        let this_slot = self.alloc_slot();
-        let args_base = if argc > 0 {
-            self.alloc_temp_block(argc as u32)
-        } else {
-            self.alloc_slot()
-        };
-        let dst_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(callee_loc);
-        self.body.i64_store(3, callee_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(this_loc);
-        self.body.i64_store(3, this_slot * 8);
-        for (j, &loc) in arg_locs.iter().enumerate() {
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(loc);
-            self.body.i64_store(3, (args_base + j as u32) * 8);
-        }
-        self.emit_call_fast(callee_slot, this_slot, args_base, argc as u32, dst_slot);
-        if let Some(dst_loc) = res_loc {
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, dst_slot * 8);
-            self.body.local_set(dst_loc);
-        }
-        self.restore_temps(mark_slow);
+        self.emit_fast_call_slow_invoke(Ok(callee_loc), Some(this_loc), &arg_locs, res_loc, true)?;
 
         self.body.end(); // $done
         self.wasm_depth -= 1;

@@ -1498,20 +1498,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         })
     }
 
-    fn emit_math_unary_slow(
-        &mut self,
-        obj_ast: &Expr,
-        prop: &MemberProp,
-        args: &[crate::ast::CallArg],
-        dst_slot: u32,
-    ) -> CompileResult<()> {
-        let callee_slot = self.alloc_slot();
-        let this_slot = self.alloc_slot();
-        self.compile_expr(obj_ast, this_slot)?;
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, dst_slot)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn emit_ir_math_unary(
         &mut self,
@@ -1520,22 +1506,59 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         obj_ast: &Expr,
         prop: &MemberProp,
         arg: IrId,
-        args: &[crate::ast::CallArg],
+        _args: &[crate::ast::CallArg],
         want: ValRepr,
     ) -> CompileResult<()> {
-        if want == ValRepr::Float64 {
+        let mark_outer = self.save_temps();
+        let fast_ok = self.alloc_i32_temp();
+        // Reserve slow-path receiver/callee slots without forcing lazy-frame
+        // materialization on the fast path.
+        let this_slot = self.alloc_raw_slot();
+        let callee_slot = self.alloc_raw_slot();
+
+        // Snapshot `fast_math_valid` and resolve `Math.<op>` BEFORE evaluating
+        // `arg` (ECMA-262 call order) so `arg` is always compiled once in O(N).
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_FAST_MATH_VALID);
+        self.body.local_tee(fast_ok);
+        self.body.i32_eqz();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_ensure_lazy_frame();
+        self.compile_expr(obj_ast, this_slot)?;
+        self.emit_member_get(this_slot, prop, callee_slot)?;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        if want == ValRepr::Float64 && arena.get(arg).flags.is_definitely_number() {
+            let arg_f = self.alloc_f64_temp();
             let res_f = self.alloc_f64_temp();
-            self.body.local_get(P_RT);
-            self.body.i32_load(2, crate::gc::RT_OFF_FAST_MATH_VALID);
+            self.emit_ir(arena, arg, ValRepr::Float64)?;
+            self.body.local_set(arg_f);
+
+            self.body.local_get(fast_ok);
             self.body.if_void();
             self.wasm_depth += 1;
-            self.emit_ir(arena, arg, ValRepr::Float64)?;
+            self.body.local_get(arg_f);
             emit_math_unary_f64_op(&mut self.body, math_op);
             self.body.local_set(res_f);
             self.body.else_op();
             let mark_slow = self.save_temps();
+            let arg_slot = self.alloc_slot();
             let d_slot = self.alloc_slot();
-            self.emit_math_unary_slow(obj_ast, prop, args, d_slot)?;
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(arg_f);
+            self.body.i64_reinterpret_f64();
+            self.body.i64_store(3, arg_slot * 8);
+            self.emit_call_helper(
+                crate::rt_abi::RtFn::Call,
+                callee_slot,
+                this_slot,
+                arg_slot,
+                1,
+                d_slot,
+            );
+            self.emit_check_throw();
             self.body.local_get(self.l_faddr);
             self.body.i64_load(3, d_slot * 8);
             self.emit_any_i64_to_f64();
@@ -1543,20 +1566,25 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.restore_temps(mark_slow);
             self.body.end();
             self.wasm_depth -= 1;
+
             self.body.local_get(res_f);
             self.free_f64_temp(res_f);
+            self.free_f64_temp(arg_f);
+            self.free_i32_temp(fast_ok);
+            self.restore_temps(mark_outer);
             return Ok(());
         }
 
         let res_loc = self.alloc_i64_temp();
         let arg_val = self.alloc_i64_temp();
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_FAST_MATH_VALID);
+        self.emit_ir(arena, arg, ValRepr::JsVal)?;
+        self.body.local_set(arg_val);
+
+        self.body.local_get(fast_ok);
         self.body.if_void();
         self.wasm_depth += 1;
 
-        self.emit_ir(arena, arg, ValRepr::JsVal)?;
-        self.body.local_tee(arg_val);
+        self.body.local_get(arg_val);
         self.body.i64_const(V_TAG_BASE as i64);
         self.body.i64_lt_u();
         self.body.if_void();
@@ -1605,8 +1633,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         self.body.else_op();
         let mark_slow = self.save_temps();
+        let arg_slot = self.alloc_slot();
         let d_slot = self.alloc_slot();
-        self.emit_math_unary_slow(obj_ast, prop, args, d_slot)?;
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(arg_val);
+        self.body.i64_store(3, arg_slot * 8);
+        self.emit_call_helper(
+            crate::rt_abi::RtFn::Call,
+            callee_slot,
+            this_slot,
+            arg_slot,
+            1,
+            d_slot,
+        );
+        self.emit_check_throw();
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, d_slot * 8);
         self.body.local_set(res_loc);
@@ -1617,6 +1657,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_deliver_local(res_loc, want);
         self.free_i64_temp(arg_val);
         self.free_i64_temp(res_loc);
+        self.free_i32_temp(fast_ok);
+        self.restore_temps(mark_outer);
         Ok(())
     }
 
@@ -1720,5 +1762,56 @@ pub(super) fn emit_math_unary_f64_op(body: &mut crate::wasm_emit::FuncBody, op: 
         crate::abi::MATH_UNOP_CEIL => body.f64_ceil(),
         crate::abi::MATH_UNOP_TRUNC => body.f64_trunc(),
         _ => unreachable!("unknown inline Math unary op"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compiler::compile_program_portable;
+    use crate::parser::parse_program;
+
+    fn compile_wasm_len(label: &str, src: &str) -> usize {
+        let prog = parse_program(src, false).unwrap_or_else(|e| panic!("{label} parse: {e:?}"));
+        compile_program_portable(0, &prog)
+            .unwrap_or_else(|e| panic!("{label} compile: {e:?}"))
+            .wasm
+            .len()
+    }
+
+    #[test]
+    fn nested_direct_calls_linear_size() {
+        // Depth 24 (2^24 copies if exponential) for direct/arith/math and 20
+        // for JSX-like `h("div", {c: ...})`; previously trapped at depth 15.
+        let mut direct = String::from("0");
+        let mut arith = String::from("0");
+        let mut math = String::from("16");
+        for _ in 0..24 {
+            direct = format!("f({direct})");
+            arith = format!("f(1 + {arith})");
+            math = format!("Math.sqrt({math})");
+        }
+        let mut jsx = String::from("0");
+        for _ in 0..20 {
+            jsx = format!("h(\"div\", {{c: {jsx}}})");
+        }
+        let s_direct =
+            format!("(function(){{ function f(x){{ return x + 1; }} return {direct}; }})();");
+        let s_jsx = format!("(function(){{ function h(t, p){{ return p; }} return {jsx}; }})();");
+        let s_arith =
+            format!("(function(){{ function f(x){{ return x + 1; }} return {arith}; }})();");
+        let s_math = format!("(function(){{ return {math}; }})();");
+
+        for (label, src) in [
+            ("direct", s_direct),
+            ("jsx", s_jsx),
+            ("arith", s_arith),
+            ("math", s_math),
+        ] {
+            let len = compile_wasm_len(label, &src);
+            assert!(
+                len < 32_768,
+                "{label} nested calls blew up WASM size to {len} bytes"
+            );
+        }
     }
 }
