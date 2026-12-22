@@ -1009,13 +1009,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Evaluate case tests sequentially in source order, jumping to matching case body.
         let test_slot = self.alloc_slot();
-        let cmp_slot = self.alloc_slot();
+        let l_disc = self.alloc_i64_temp();
+        let l_test = self.alloc_i64_temp();
         for (i, c) in cases.iter().enumerate() {
             if let Some(t) = &c.test {
                 self.compile_expr(t, test_slot)?;
                 let next_test_bb = self.new_gen_block();
-                self.emit_binop(BinOp::StrictEq, disc_slot, test_slot, cmp_slot)?;
-                self.emit_to_bool_i32(cmp_slot);
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, disc_slot * 8);
+                self.body.local_set(l_disc);
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, test_slot * 8);
+                self.body.local_set(l_test);
+                self.emit_cmp_i32_val(BinOp::StrictEq, l_disc, l_test);
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.emit_gen_goto(case_bbs[i]);
@@ -1026,6 +1032,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.switch_gen_block(next_test_bb);
             }
         }
+        self.free_i64_temp(l_test);
+        self.free_i64_temp(l_disc);
         if let Some(def_i) = default_idx {
             self.emit_gen_goto(case_bbs[def_i]);
         } else {
@@ -1368,5 +1376,379 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(outer_unwind);
         self.body.end();
         self.wasm_depth -= 1;
+    }
+
+    pub(super) fn compile_await(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {
+        if !self.is_async {
+            return Err(CompileError::syntax(
+                "await expression is only valid inside an async function".to_owned(),
+            ));
+        }
+        let val_slot = self.alloc_slot();
+        self.compile_expr(expr, val_slot)?;
+        self.emit_await_slot(val_slot, dst);
+        Ok(())
+    }
+
+    pub(super) fn compile_yield(
+        &mut self,
+        arg: Option<&Expr>,
+        delegate: bool,
+        dst: u32,
+    ) -> CompileResult<()> {
+        if !self.is_generator {
+            return Err(CompileError::syntax(
+                "yield expression is only valid inside a generator".to_owned(),
+            ));
+        }
+        if !delegate {
+            let val_slot = self.alloc_slot();
+            if let Some(e) = arg {
+                self.compile_expr(e, val_slot)?;
+            } else {
+                self.emit_store_undefined(val_slot);
+            }
+            // Per ECMA-262 15.6.5, `yield expr` in `async function*` awaits `expr` before yielding.
+            if self.is_async {
+                self.emit_await_slot(val_slot, val_slot);
+            }
+            let resume_bb = self.new_gen_block();
+            self.emit_gen_suspend(val_slot, resume_bb, SuspendKind::Yield);
+
+            self.switch_gen_block(resume_bb);
+            let f_info = self.mc.import_rt(crate::rt_abi::RtFn::GenResumeInfo);
+            self.body.local_get(P_RT);
+            self.emit_p_this();
+            self.emit_abs_slot(dst);
+            self.body.call(f_info);
+            self.body.local_set(self.l_tmp_i32_a);
+
+            // kind == 1 => Return(v)
+            if self.is_async {
+                // AsyncGeneratorUnwrapYieldResumption: await the `.return(v)` argument BEFORE
+                // unwinding `finally` blocks (if it rejects, throws into enclosing try/catch!).
+                let return_bb = self.new_gen_block();
+                let check_throw_bb = self.new_gen_block();
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i32_const(1);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_gen_goto(return_bb);
+                self.body.else_op();
+                self.emit_gen_goto(check_throw_bb);
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                self.switch_gen_block(return_bb);
+                self.emit_await_slot(dst, self.ret_tmp_slot);
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+                let unwind_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(unwind_pc);
+
+                self.switch_gen_block(check_throw_bb);
+                self.body.local_get(P_RT);
+                self.emit_p_this();
+                self.emit_abs_slot(dst);
+                self.body.call(f_info);
+                self.body.i32_const(2);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+                let unwind_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(unwind_pc);
+                self.body.end();
+                self.wasm_depth -= 1;
+            } else {
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i32_const(1);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_copy_rel_to_rel(dst, self.ret_tmp_slot);
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+                let unwind_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(unwind_pc);
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                // kind == 2 => Throw(e) (`pending_exception` already set by `js_rt_gen_resume_info`)
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i32_const(2);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+                let unwind_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(unwind_pc);
+                self.body.end();
+                self.wasm_depth -= 1;
+            }
+            return Ok(());
+        }
+
+        // `yield* expr` (ECMA-262 15.5.5)
+        let expr = arg.ok_or_else(|| CompileError::syntax("yield* requires an expression"))?;
+        if self.is_async {
+            return self.compile_async_yield_star(expr, dst);
+        }
+        let rhs_slot = self.alloc_slot();
+        let iter_slot = self.alloc_slot();
+        let next_slot = self.alloc_slot();
+        let send_slot = self.alloc_slot();
+        let kind_slot = self.alloc_slot();
+        let out_slot = self.alloc_slot();
+        self.compile_expr(expr, rhs_slot)?;
+
+        let f_open = self.mc.import_rt(crate::rt_abi::RtFn::IterOpen);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.body.call(f_open);
+        self.emit_check_throw();
+
+        self.emit_store_undefined(send_slot);
+        self.emit_slot_i32_set_const(kind_slot, 0);
+
+        let step_bb = self.new_gen_block();
+        let resume_bb = self.new_gen_block();
+        let after_bb = self.new_gen_block();
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(step_bb);
+        let f_dstep = self.mc.import_rt(crate::rt_abi::RtFn::GenDelegateStep);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.emit_slot_i32_get(kind_slot);
+        self.emit_abs_slot(send_slot);
+        self.emit_abs_slot(out_slot);
+        self.body.call(f_dstep);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 0 => delegate yielded -> suspend outer generator with raw IteratorResult
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_eqz();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_gen_suspend(out_slot, resume_bb, SuspendKind::YieldRaw);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 1 => delegate completed normally -> `yield*` expression result is `out_slot`
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_copy_rel_to_rel(out_slot, dst);
+        self.emit_gen_goto(after_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 2 => threw -> unwind outer generator
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 3 => delegate completed via `.return()` -> outer generator returns `out_slot`
+        self.emit_copy_rel_to_rel(out_slot, self.ret_tmp_slot);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+
+        self.switch_gen_block(resume_bb);
+        let f_info = self.mc.import_rt(crate::rt_abi::RtFn::GenResumeInfo);
+        self.body.local_get(P_RT);
+        self.emit_p_this();
+        self.emit_abs_slot(send_slot);
+        self.body.call(f_info);
+        self.body.local_set(self.l_tmp_i32_a);
+        self.emit_slot_i32_set_local(kind_slot, self.l_tmp_i32_a);
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(after_bb);
+        Ok(())
+    }
+
+    /// Compiles ES2018 `yield* expr` inside an `async function*` (ECMA-262 15.5.5).
+    pub(super) fn compile_async_yield_star(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {
+        let rhs_slot = self.alloc_slot();
+        let iter_slot = self.alloc_slot();
+        let next_slot = self.alloc_slot();
+        let send_slot = self.alloc_slot();
+        let kind_slot = self.alloc_slot();
+        let res_slot = self.alloc_slot();
+        let out_slot = self.alloc_slot();
+        let is_ret_slot = self.alloc_slot();
+        self.compile_expr(expr, rhs_slot)?;
+
+        let f_open = self.mc.import_rt(crate::rt_abi::RtFn::AsyncIterOpen);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.body.call(f_open);
+        self.emit_check_throw();
+
+        self.emit_store_undefined(send_slot);
+        self.emit_slot_i32_set_const(kind_slot, 0);
+
+        let step_bb = self.new_gen_block();
+        let await_res_bb = self.new_gen_block();
+        let await_send_ret_bb = self.new_gen_block();
+        let await_close_throw_bb = self.new_gen_block();
+        let resume_bb = self.new_gen_block();
+        let after_bb = self.new_gen_block();
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(step_bb);
+        let f_dcall = self.mc.import_rt(crate::rt_abi::RtFn::AsyncDelegateCall);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.emit_slot_i32_get(kind_slot);
+        self.emit_abs_slot(send_slot);
+        self.emit_abs_slot(res_slot);
+        self.body.call(f_dcall);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 0 => Next/Throw called -> await res_slot (is_ret = 0)
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_eqz();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(is_ret_slot, 0);
+        self.emit_gen_goto(await_res_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 1 => Return called -> await res_slot (is_ret = 1)
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(is_ret_slot, 1);
+        self.emit_gen_goto(await_res_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 2 => threw synchronously -> unwind outer generator
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 3 => Return with no inner `return` method -> await send_slot and return
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(3);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_gen_goto(await_send_ret_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 4 => Throw with no inner `throw`, started AsyncIteratorClose -> await res_slot then throw TypeError
+        self.emit_gen_goto(await_close_throw_bb);
+
+        // Path 0/1: await inner result, unpack done/value, either finish or yield value.
+        self.switch_gen_block(await_res_bb);
+        self.emit_await_slot(res_slot, res_slot);
+        let f_unpack = self.mc.import_rt(crate::rt_abi::RtFn::IterUnpack);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(res_slot);
+        self.emit_abs_slot(out_slot);
+        self.body.i32_const(1); // read_val_on_done = 1
+        self.body.call(f_unpack);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 2 => unpack threw
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 1 => done
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_get(is_ret_slot);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_copy_rel_to_rel(out_slot, self.ret_tmp_slot);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.else_op();
+        self.emit_copy_rel_to_rel(out_slot, dst);
+        self.emit_gen_goto(after_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 0 => not done -> yield `out_slot` directly (ES2019+: no extra await on inner value)
+        self.emit_gen_suspend(out_slot, resume_bb, SuspendKind::Yield);
+
+        // Path 3: inner iterator lacks `.return()` -> await `send_slot` and return from outer generator.
+        self.switch_gen_block(await_send_ret_bb);
+        self.emit_await_slot(send_slot, self.ret_tmp_slot);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+
+        // Path 4: inner iterator lacks `.throw()` -> finish AsyncIteratorClose then throw TypeError.
+        self.switch_gen_block(await_close_throw_bb);
+        self.emit_await_slot(res_slot, res_slot);
+        let f_check_obj = self.mc.import_rt(crate::rt_abi::RtFn::CheckIsObject);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(res_slot);
+        self.body.call(f_check_obj);
+        self.emit_check_throw();
+        let f_no_throw = self.mc.import_rt(crate::rt_abi::RtFn::ThrowNoIterThrow);
+        self.body.local_get(P_RT);
+        self.body.call(f_no_throw);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+
+        // Resumed after yielding a delegated value.
+        self.switch_gen_block(resume_bb);
+        let f_info = self.mc.import_rt(crate::rt_abi::RtFn::GenResumeInfo);
+        self.body.local_get(P_RT);
+        self.emit_p_this();
+        self.emit_abs_slot(send_slot);
+        self.body.call(f_info);
+        self.body.local_set(self.l_tmp_i32_a);
+        self.emit_slot_i32_set_local(kind_slot, self.l_tmp_i32_a);
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(after_bb);
+        Ok(())
     }
 }

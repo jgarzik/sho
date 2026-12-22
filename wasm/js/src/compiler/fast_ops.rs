@@ -8,7 +8,7 @@ use crate::value::{
     V_INT_BIAS, V_INT_LO, V_TAG_BASE, V_UNDEFINED,
 };
 
-use super::expr::binop_code;
+use super::ir::binop_code;
 use super::{ABRUPT_THROW, CompileResult, FuncCompiler, P_RT, SymRef};
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {

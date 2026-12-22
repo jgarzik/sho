@@ -1017,15 +1017,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_set(l_target_case);
 
         let test_slot = self.alloc_slot();
-        let cmp_slot = self.alloc_slot();
+        let l_disc = self.alloc_i64_temp();
+        let l_test = self.alloc_i64_temp();
         self.body.block_void();
         self.wasm_depth += 1;
         let find_done = self.wasm_depth;
         for (i, c) in cases.iter().enumerate() {
             if let Some(test_expr) = &c.test {
                 self.compile_expr(test_expr, test_slot)?;
-                self.emit_binop(BinOp::StrictEq, disc_slot, test_slot, cmp_slot)?;
-                self.emit_to_bool_i32(cmp_slot);
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, disc_slot * 8);
+                self.body.local_set(l_disc);
+                self.body.local_get(self.l_faddr);
+                self.body.i64_load(3, test_slot * 8);
+                self.body.local_set(l_test);
+                self.emit_cmp_i32_val(BinOp::StrictEq, l_disc, l_test);
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.body.i32_const(i as i32);
@@ -1037,6 +1043,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         self.body.end();
         self.wasm_depth -= 1;
+        self.free_i64_temp(l_test);
+        self.free_i64_temp(l_disc);
 
         self.body.block_void();
         self.wasm_depth += 1;

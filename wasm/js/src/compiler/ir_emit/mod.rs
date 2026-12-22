@@ -10,7 +10,7 @@ use crate::ast::{AssignOp, BinOp, Expr, LogicOp, UnaryOp, UpdateOp};
 use crate::error::CompileResult;
 use crate::value::{TAG_OBJECT, V_BOOL_FALSE, V_INT_BIAS, V_INT_LO, V_TAG_BASE};
 
-use super::expr::emit_math_unary_f64_op;
+mod class;
 use super::fast_ops::{
     compound_fast_binop, emit_f64_arith_op, emit_f64_cmp_op, emit_i64_s_cmp_op, emit_num_to_f64,
     is_fast_binop,
@@ -1671,5 +1671,16 @@ fn emit_i32_bitop(body: &mut crate::wasm_emit::FuncBody, op: BinOp) {
         BinOp::Shr => body.i32_shr_s(),
         BinOp::UShr => body.i32_shr_u(),
         _ => unreachable!(),
+    }
+}
+
+pub(super) fn emit_math_unary_f64_op(body: &mut crate::wasm_emit::FuncBody, op: u32) {
+    match op {
+        crate::abi::MATH_UNOP_SQRT => body.f64_sqrt(),
+        crate::abi::MATH_UNOP_ABS => body.f64_abs(),
+        crate::abi::MATH_UNOP_FLOOR => body.f64_floor(),
+        crate::abi::MATH_UNOP_CEIL => body.f64_ceil(),
+        crate::abi::MATH_UNOP_TRUNC => body.f64_trunc(),
+        _ => unreachable!("unknown inline Math unary op"),
     }
 }

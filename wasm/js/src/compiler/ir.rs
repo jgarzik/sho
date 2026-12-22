@@ -11,6 +11,11 @@
 //! parallel `compile_expr_{int64,f64,i64,discard}` / `compile_cond_i32` match
 //! trees.
 
+use crate::abi::{
+    BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
+    BINOP_IN, BINOP_INSTANCEOF, BINOP_LE, BINOP_LT, BINOP_MOD, BINOP_MUL, BINOP_NEQ, BINOP_POW,
+    BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR,
+};
 use crate::ast::{
     AssignOp, AssignTarget, BinOp, CallArg, Expr, LogicOp, MemberProp, UnaryOp, UpdateOp,
 };
@@ -914,6 +919,33 @@ pub(super) fn const_truthy(v: JsValue) -> bool {
         n != 0.0 && !n.is_nan()
     } else {
         v.as_bool().unwrap_or(false)
+    }
+}
+
+pub(super) fn binop_code(op: BinOp) -> u32 {
+    match op {
+        BinOp::Add => BINOP_ADD,
+        BinOp::Sub => BINOP_SUB,
+        BinOp::Mul => BINOP_MUL,
+        BinOp::Div => BINOP_DIV,
+        BinOp::Mod => BINOP_MOD,
+        BinOp::Pow => BINOP_POW,
+        BinOp::Eq => BINOP_EQ,
+        BinOp::Neq => BINOP_NEQ,
+        BinOp::StrictEq => BINOP_STRICT_EQ,
+        BinOp::StrictNeq => BINOP_STRICT_NEQ,
+        BinOp::Lt => BINOP_LT,
+        BinOp::Le => BINOP_LE,
+        BinOp::Gt => BINOP_GT,
+        BinOp::Ge => BINOP_GE,
+        BinOp::BitAnd => BINOP_BIT_AND,
+        BinOp::BitOr => BINOP_BIT_OR,
+        BinOp::BitXor => BINOP_BIT_XOR,
+        BinOp::Shl => BINOP_SHL,
+        BinOp::Shr => BINOP_SHR,
+        BinOp::UShr => BINOP_USHR,
+        BinOp::In => BINOP_IN,
+        BinOp::Instanceof => BINOP_INSTANCEOF,
     }
 }
 
