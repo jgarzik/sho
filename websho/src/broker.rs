@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use base64ct::{Base64, Encoding};
 use sho_abi::broker::{
-    SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_STORAGE,
+    SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_NAVIGATE,
+    SVC_BROWSER_STORAGE,
 };
 use shoken::ServiceHandler;
 
@@ -73,6 +74,7 @@ impl ConsoleBuffer {
 pub struct BrowserBrokerState {
     pub http: HttpClient,
     pub storage: Mutex<OriginStorage>,
+    pub session_storage: Mutex<OriginStorage>,
     /// Host-authoritative active document URL (never trusted from guest JSON).
     active_url: Mutex<String>,
     /// Optional pending navigation requested by guest (`location.href = ...`).
@@ -86,6 +88,7 @@ impl BrowserBrokerState {
         Arc::new(Self {
             http,
             storage: Mutex::new(OriginStorage::default()),
+            session_storage: Mutex::new(OriginStorage::default()),
             active_url: Mutex::new(initial_url),
             pending_navigation: Mutex::new(None),
             console_buf: Mutex::new(ConsoleBuffer::default()),
@@ -162,8 +165,20 @@ impl BrowserServiceBroker {
             SVC_BROWSER_COOKIE => self.handle_cookie(body),
             SVC_BROWSER_STORAGE => self.handle_storage(body),
             SVC_BROWSER_CONSOLE => self.handle_console(body),
+            SVC_BROWSER_NAVIGATE => self.handle_navigate(body),
             _ => Err(format!("unknown browser service opcode {op}")),
         }
+    }
+
+    fn handle_navigate(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        let url = std::str::from_utf8(body)
+            .map_err(|_| "invalid UTF-8 navigation URL")?
+            .trim();
+        if url.is_empty() || url.len() > 8_192 || url.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+            return Err("invalid navigation URL".to_owned());
+        }
+        self.state.set_pending_navigation(url.to_owned());
+        Ok(b"ok".to_vec())
     }
 
     fn handle_fetch(&self, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -254,9 +269,15 @@ impl BrowserServiceBroker {
         let text = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 storage request")?;
         let val = json::parse(text)?;
         let op = val.get_str("op").unwrap_or("");
-        // Always scope localStorage to the host-authoritative origin.
+        let is_session = val.get_str("kind") == Some("session");
+        // Always scope localStorage / sessionStorage to the host-authoritative origin.
         let origin = self.state.active_origin();
-        let mut storage = self.state.storage.lock().unwrap_or_else(|p| p.into_inner());
+        let store_mutex = if is_session {
+            &self.state.session_storage
+        } else {
+            &self.state.storage
+        };
+        let mut storage = store_mutex.lock().unwrap_or_else(|p| p.into_inner());
         match op {
             "dump" => Ok(json::encode_string_map(&storage.dump(&origin)).into_bytes()),
             "set" => {

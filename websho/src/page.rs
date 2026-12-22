@@ -1,5 +1,10 @@
-//! Sandboxed headless browser page backed by a single default-deny `shoken`
-//! domain linking `unicode`, `regexp`, `dom`, `html`, `css`, and browser `js`.
+//! Sandboxed headless browser page backed by a default-deny `shoken` domain
+//! linking `unicode`, `regexp`, `dom`, `html`, `css`, and browser `js`.
+//!
+//! Every top-level navigation respawns a fresh isolated `shoken` domain on the
+//! page's `Kernel` while carrying over only host-side origin-partitioned
+//! cookies, Web Storage, and console sinks — guaranteeing complete JS realm,
+//! listener, global-binding, and DOM memory isolation between pages.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +18,9 @@ use crate::broker::{BrowserBrokerState, BrowserServiceBroker, ConsoleSink};
 use crate::cookies::CookieJar;
 use crate::http_client::{FetchRequest, HttpClient};
 use crate::json;
+
+/// Maximum chained guest-initiated `location` navigations followed automatically.
+const MAX_GUEST_NAV_HOPS: usize = 5;
 
 /// Configuration for a [`BrowserPage`] sandboxed session.
 #[derive(Clone, Debug)]
@@ -52,10 +60,11 @@ pub struct NavigateResult {
 
 /// Live headless browser page running inside a default-deny `shoken` domain.
 pub struct BrowserPage {
-    _kernel: Kernel,
+    kernel: Kernel,
+    config: BrowserConfig,
     handle: Option<DomainHandle>,
     in_tx: Option<ChannelEndpoint>,
-    out_rx: ChannelEndpoint,
+    out_rx: Option<ChannelEndpoint>,
     broker_state: Arc<BrowserBrokerState>,
     timeout: Duration,
     current_url: String,
@@ -74,12 +83,35 @@ impl BrowserPage {
             config.user_agent.clone(),
         );
         let broker_state = BrowserBrokerState::new(http, config.initial_url.clone());
-
         let kernel = Kernel::new(config.workers.max(1));
-        let (in_tx, in_rx) = kernel.create_channel(64, 16 * 1024 * 1024);
-        let (out_tx, out_rx) = kernel.create_channel(64, 16 * 1024 * 1024);
+        let initial_url = config.initial_url.clone();
 
-        // Default-deny capability table: ZERO FS, proc, env, or raw-net caps!
+        let mut page = Self {
+            kernel,
+            config,
+            handle: None,
+            in_tx: None,
+            out_rx: None,
+            broker_state,
+            timeout,
+            current_url: initial_url.clone(),
+        };
+        page.spawn_fresh_domain(&initial_url)?;
+        Ok(page)
+    }
+
+    /// Tears down the active WASM domain and spawns a completely fresh
+    /// default-deny domain (clean JS realm, clean DOM/CSS/HTML linear memory)
+    /// bound to the shared host [`BrowserBrokerState`].
+    fn spawn_fresh_domain(&mut self, initial_url: &str) -> Result<(), String> {
+        self.shutdown_inner();
+        let _ = self.broker_state.take_pending_navigation();
+        self.broker_state.set_active_url(initial_url.to_owned());
+
+        let (in_tx, in_rx) = self.kernel.create_channel(64, 16 * 1024 * 1024);
+        let (out_tx, out_rx) = self.kernel.create_channel(64, 16 * 1024 * 1024);
+
+        // Default-deny capability table: ZERO FS, proc, env, or raw-net caps.
         let mut caps = CapTable::new();
         caps.set_allow_log(true);
         caps.set_allow_code_load(true);
@@ -91,7 +123,7 @@ impl BrowserPage {
             .map_err(|e| format!("insert out_tx: {e:?}"))?;
         let h_svc = caps
             .insert_service(
-                BrowserServiceBroker::new(Arc::clone(&broker_state)),
+                BrowserServiceBroker::new(Arc::clone(&self.broker_state)),
                 16 * 1024 * 1024,
                 16 * 1024 * 1024,
             )
@@ -107,40 +139,39 @@ impl BrowserPage {
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         spec.config = InstanceConfig {
             max_memory_pages: 8192,
-            fuel_budget: config.fuel.unwrap_or(InstanceConfig::default().fuel_budget),
+            fuel_budget: self
+                .config
+                .fuel
+                .unwrap_or(InstanceConfig::default().fuel_budget),
             ..InstanceConfig::default()
         };
 
-        let handle = kernel
+        let handle = self
+            .kernel
             .spawn(spec)
             .map_err(|e| format!("spawn browser domain: {e:?}"))?;
 
         let svc_str = h_svc.raw().to_string();
-        let vw_str = config.viewport_w.to_string();
-        let vh_str = config.viewport_h.to_string();
+        let vw_str = self.config.viewport_w.to_string();
+        let vh_str = self.config.viewport_h.to_string();
         let boot_frame = encode_browser_boot(&[
             ("svc_call", &svc_str),
-            ("url", &config.initial_url),
+            ("url", initial_url),
             ("viewport_w", &vw_str),
             ("viewport_h", &vh_str),
-            ("user_agent", &config.user_agent),
+            ("user_agent", &self.config.user_agent),
         ]);
 
-        let mut page = Self {
-            _kernel: kernel,
-            handle: Some(handle),
-            in_tx: Some(in_tx),
-            out_rx,
-            broker_state,
-            timeout,
-            current_url: config.initial_url,
-        };
+        self.handle = Some(handle);
+        self.in_tx = Some(in_tx);
+        self.out_rx = Some(out_rx);
+        self.current_url = initial_url.to_owned();
 
-        let boot_reply = page.send_frame(boot_frame)?;
+        let boot_reply = self.send_frame(boot_frame)?;
         if boot_reply != "ok" {
             return Err(format!("browser boot failed: {boot_reply}"));
         }
-        Ok(page)
+        Ok(())
     }
 
     /// Installs an optional real-time callback for guest `console.*` messages.
@@ -158,30 +189,69 @@ impl BrowserPage {
         &self.current_url
     }
 
-    /// Fetches `url` via the host HTTP/TLS/data/file client and loads the HTML
-    /// document (executing `<script>` tags, `document.write()`, CSS, and
-    /// `DOMContentLoaded`/`load` events).
+    /// Fetches `url` via the host HTTP/TLS/data/file client and loads the
+    /// document in a brand-new isolated JS/DOM domain, following any
+    /// guest-initiated `location` redirects up to [`MAX_GUEST_NAV_HOPS`].
     pub fn navigate(&mut self, url: &str) -> Result<NavigateResult, String> {
-        let resp = self.broker_state.http.fetch(&FetchRequest {
-            method: "GET".to_owned(),
-            url: url.to_owned(),
-            headers: Default::default(),
-            body: None,
-        })?;
-        self.broker_state.set_active_url(resp.url.clone());
-        let body_text = resp.body_text();
-        let html = match resp.media_type().as_deref() {
-            None | Some("text/html" | "application/xhtml+xml" | "image/svg+xml") => body_text,
-            Some(_) => wrap_plain_text_as_html(&body_text),
-        };
-        let mut res = self.load_html(&html, &resp.url)?;
-        res.status = resp.status;
+        self.navigate_with_file_policy(url, self.config.allow_file)
+    }
+
+    fn navigate_with_file_policy(
+        &mut self,
+        url: &str,
+        allow_file: bool,
+    ) -> Result<NavigateResult, String> {
+        let mut target_url = url.to_owned();
+        let mut allow_file_hop = allow_file;
+
+        for _hop in 0..=MAX_GUEST_NAV_HOPS {
+            let resp = self.broker_state.http.fetch_with_file_policy(
+                &FetchRequest {
+                    method: "GET".to_owned(),
+                    url: target_url.clone(),
+                    headers: Default::default(),
+                    body: None,
+                },
+                allow_file_hop,
+            )?;
+            let body_text = resp.body_text();
+            let html = match resp.media_type().as_deref() {
+                None | Some("text/html" | "application/xhtml+xml" | "image/svg+xml") => body_text,
+                Some(_) => wrap_plain_text_as_html(&body_text),
+            };
+            let mut res = self.load_html_in_fresh_domain(&html, &resp.url)?;
+            res.status = resp.status;
+
+            if let Some(next_url) = self.broker_state.take_pending_navigation() {
+                allow_file_hop =
+                    self.config.allow_file && self.broker_state.active_origin() == "file://";
+                target_url = next_url;
+                continue;
+            }
+            return Ok(res);
+        }
+        Err(format!(
+            "too many client-side navigations (>{MAX_GUEST_NAV_HOPS})"
+        ))
+    }
+
+    /// Loads raw HTML directly at `url` inside a fresh isolated JS/DOM domain.
+    pub fn load_html(&mut self, html: &str, url: &str) -> Result<NavigateResult, String> {
+        let res = self.load_html_in_fresh_domain(html, url)?;
+        if let Some(next_url) = self.broker_state.take_pending_navigation() {
+            let allow_file =
+                self.config.allow_file && self.broker_state.active_origin() == "file://";
+            return self.navigate_with_file_policy(&next_url, allow_file);
+        }
         Ok(res)
     }
 
-    /// Loads raw HTML directly at `url` inside the browser page.
-    pub fn load_html(&mut self, html: &str, url: &str) -> Result<NavigateResult, String> {
-        self.broker_state.set_active_url(url.to_owned());
+    fn load_html_in_fresh_domain(
+        &mut self,
+        html: &str,
+        url: &str,
+    ) -> Result<NavigateResult, String> {
+        self.spawn_fresh_domain(url)?;
         let script = format!(
             "__websho.loadHtml({}, {});",
             json::escape_string(html),
@@ -192,6 +262,7 @@ impl BrowserPage {
         let final_url = parsed.get_str("url").unwrap_or(url).to_owned();
         let title = parsed.get_str("title").unwrap_or("").to_owned();
         self.current_url = final_url.clone();
+        self.broker_state.set_active_url(final_url.clone());
         Ok(NavigateResult {
             url: final_url,
             title,
@@ -199,10 +270,21 @@ impl BrowserPage {
         })
     }
 
+    fn follow_guest_navigation_if_pending(&mut self) -> Result<(), String> {
+        if let Some(next_url) = self.broker_state.take_pending_navigation() {
+            let allow_file =
+                self.config.allow_file && self.broker_state.active_origin() == "file://";
+            let _ = self.navigate_with_file_policy(&next_url, allow_file)?;
+        }
+        Ok(())
+    }
+
     /// Evaluates JavaScript `script` in the page's global realm and returns its
-    /// display string value.
+    /// display string value (following any `location` navigation triggered).
     pub fn eval(&mut self, script: &str) -> Result<String, String> {
-        self.eval_raw(script)
+        let res = self.eval_raw(script)?;
+        self.follow_guest_navigation_if_pending()?;
+        Ok(res)
     }
 
     /// Runs `document.querySelector` or `querySelectorAll` and returns a JSON
@@ -236,10 +318,12 @@ impl BrowserPage {
         self.eval_raw(&script)
     }
 
-    /// Dispatches a real `click` event on the first element matching `selector`.
+    /// Dispatches a real `click` event on the first element matching `selector`
+    /// (following any `location` navigation triggered by click listeners).
     pub fn click(&mut self, selector: &str) -> Result<bool, String> {
         let script = format!("__websho.click({});", json::escape_string(selector));
         let res = self.eval_raw(&script)?;
+        self.follow_guest_navigation_if_pending()?;
         Ok(res == "true")
     }
 
@@ -277,7 +361,11 @@ impl BrowserPage {
 
         let deadline = Instant::now() + self.timeout;
         loop {
-            match self.out_rx.recv_host() {
+            let rx = self
+                .out_rx
+                .as_ref()
+                .ok_or_else(|| "browser page already closed".to_owned())?;
+            match rx.recv_host() {
                 Ok(raw) => {
                     return match decode_reply(&raw) {
                         Some(SessionReply::Value(s)) => Ok(s.to_owned()),
@@ -315,6 +403,7 @@ impl BrowserPage {
 
     fn shutdown_inner(&mut self) {
         self.in_tx.take();
+        self.out_rx.take();
         if let Some(handle) = self.handle.take() {
             handle.cancel();
             let _ = handle.join();
