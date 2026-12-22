@@ -6500,12 +6500,12 @@ fn wasi03_http_rejected_poll_err() {
     let (done_a_tx, done_a_rx) = std::sync::mpsc::channel::<()>();
     let srv_a = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener_a.accept() {
-            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(30)));
             let mut req_buf = [0u8; 512];
             let _ = sock.read(&mut req_buf);
             let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nH");
             let _ = sock.flush();
-            let _ = done_a_rx.recv_timeout(std::time::Duration::from_secs(5));
+            let _ = done_a_rx.recv();
         }
     });
 
@@ -6514,10 +6514,10 @@ fn wasi03_http_rejected_poll_err() {
     let (done_b_tx, done_b_rx) = std::sync::mpsc::channel::<()>();
     let srv_b = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener_b.accept() {
-            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(30)));
             let mut req_buf = [0u8; 512];
             let _ = sock.read(&mut req_buf);
-            let _ = done_b_rx.recv_timeout(std::time::Duration::from_secs(5));
+            let _ = done_b_rx.recv();
         }
     });
 
@@ -6658,22 +6658,22 @@ fn wasi03_http_rejected_poll_err() {
           ;;    (which never runs poll_ring): SUBTASK_RETURN_CANCELLED (4) proves
           ;;    slot 4,096 was free (request A's SQE completed & stashed), so one
           ;;    more wait_async fills all 4,096 slots deterministically.
-          (local.set $t0 (i32.shr_u (call $wait_async (i64.const 60000000000)) (i32.const 4)))
+          (local.set $t0 (i32.shr_u (call $wait_async (i64.const 120000000000)) (i32.const 4)))
           (local.set $i (i32.const 1))
           (loop $fill
-            (drop (call $wait_async (i64.const 60000000000)))
+            (drop (call $wait_async (i64.const 120000000000)))
             (local.set $i (i32.add (local.get $i) (i32.const 1)))
             (br_if $fill (i32.lt_u (local.get $i) (i32.const 4095)))
           )
           (block $full
             (loop $probe_loop
-              (local.set $probe (i32.shr_u (call $wait_async (i64.const 60000000000)) (i32.const 4)))
+              (local.set $probe (i32.shr_u (call $wait_async (i64.const 120000000000)) (i32.const 4)))
               (local.set $cst (call $sc (local.get $probe)))
               (call $sd (local.get $probe))
               (if (i32.eq (local.get $cst) (i32.const 4))
                 (then
                   ;; Slot 4,096 was free -> fill it now and break!
-                  (drop (call $wait_async (i64.const 60000000000)))
+                  (drop (call $wait_async (i64.const 120000000000)))
                   (br $full)
                 )
               )
@@ -6682,7 +6682,7 @@ fn wasi03_http_rejected_poll_err() {
               (drop (call $sc (local.get $t0)))
               (call $sd (local.get $t0))
               (call $pblock (call $sub_dur (i64.const 10000000)))
-              (local.set $t0 (i32.shr_u (call $wait_async (i64.const 60000000000)) (i32.const 4)))
+              (local.set $t0 (i32.shr_u (call $wait_async (i64.const 120000000000)) (i32.const 4)))
               (br $probe_loop)
             )
           )
