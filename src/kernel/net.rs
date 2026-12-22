@@ -384,7 +384,41 @@ pub(super) fn handle_guest_net_connect(
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
     let addr_len = sqe.len as usize;
-    if addr_len == 0 || addr_len > MAX_SOCKADDR_WIRE_BYTES {
+    let handle = CapHandle::from_raw(sqe.handle);
+    if addr_len == 0 {
+        // `len == 0` on a `SOCK_DGRAM` socket disconnects its peer via `AF_UNSPEC`.
+        let (fd, sock_type) = {
+            let table = lock_unpoisoned(caps);
+            match table.get_socket(handle, Rights::NET_CONNECT) {
+                Ok((fd, _, sock_type, _)) => (fd, sock_type),
+                Err(e) => {
+                    return Some(GuestCqe::new(sqe.user_data, cap_err_to_status(e), 0));
+                }
+            }
+        };
+        if sock_type != libc::SOCK_DGRAM {
+            return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        }
+        // SAFETY: `sockaddr` is POD; `AF_UNSPEC` disconnects a datagram socket peer.
+        let mut unspec: libc::sockaddr = unsafe { std::mem::zeroed() };
+        unspec.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+        // SAFETY: Valid UDP socket fd and initialized `sockaddr` with `AF_UNSPEC`.
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&raw const unspec).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let errno = crate::io::last_errno();
+            if errno != libc::EAFNOSUPPORT {
+                return Some(os_errno_to_cqe(sqe.user_data, errno));
+            }
+        }
+        return Some(GuestCqe::ok(sqe.user_data, 0));
+    }
+    if addr_len > MAX_SOCKADDR_WIRE_BYTES {
         return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
     let Some(addr_bytes) = read_guest_bytes_checked(caller, sqe.ptr, addr_len) else {
@@ -394,7 +428,6 @@ pub(super) fn handle_guest_net_connect(
         Ok(d) => d,
         Err(errno) => return Some(os_errno_to_cqe(sqe.user_data, errno)),
     };
-    let handle = CapHandle::from_raw(sqe.handle);
     let (fd, domain, sock_type, bound, unix_parent) = {
         let table = lock_unpoisoned(caps);
         let (fd, domain, sock_type, bound) = match table.get_socket(handle, Rights::NET_CONNECT) {

@@ -32,6 +32,7 @@ use http::{
     b_http_parse_head, b_http_validate_header, b_ws_decode_frame, b_ws_encode_frame,
 };
 use net::{
+    b_dgram_bind, b_dgram_connect, b_dgram_recv, b_dgram_send, b_dgram_socket, b_dgram_sockopt,
     b_dns_resolve, b_io_cancel, b_io_set_ref, b_net_accept_start, b_net_addr, b_net_connect,
     b_net_listen, b_net_recv, b_net_send, b_net_set_opt, b_net_shutdown, decode_sockaddr_wire_one,
 };
@@ -1605,6 +1606,12 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "ioCancel", b_io_cancel, 1);
     register_binding_fn(rt, r, "ioSetRef", b_io_set_ref, 2);
     register_binding_fn(rt, r, "dnsResolve", b_dns_resolve, 3);
+    register_binding_fn(rt, r, "dgramSocket", b_dgram_socket, 5);
+    register_binding_fn(rt, r, "dgramBind", b_dgram_bind, 4);
+    register_binding_fn(rt, r, "dgramConnect", b_dgram_connect, 5);
+    register_binding_fn(rt, r, "dgramSend", b_dgram_send, 6);
+    register_binding_fn(rt, r, "dgramRecv", b_dgram_recv, 4);
+    register_binding_fn(rt, r, "dgramSockopt", b_dgram_sockopt, 5);
 
     // HTTP/1.1 native parser & wire framing + RFC 6455 WebSocket frames
     register_binding_fn(rt, r, "httpValidateHeader", b_http_validate_header, 2);

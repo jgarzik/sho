@@ -1308,3 +1308,109 @@ main().catch((err) => { console.error(err); process.exit(1); });
         "A/B mismatch for fs links/utimes/chmod"
     );
 }
+
+#[test]
+fn ab_dgram_udp_unicast_connected_broadcast_and_multicast() {
+    let tmp = TempDir::new("dgram_udp");
+    let script = tmp.path().join("dgram_test.mjs");
+    fs::write(
+        &script,
+        r#"
+import dgram from 'node:dgram';
+
+async function main() {
+  const server = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  const received = [];
+  server.on('message', (msg, rinfo) => {
+    received.push({ text: msg.toString('utf8'), family: rinfo.family, size: rinfo.size });
+    server.send(Buffer.from(`echo:${msg.toString('utf8')}`), rinfo.port, rinfo.address);
+  });
+  await new Promise((res) => server.bind(0, '127.0.0.1', res));
+  const srvAddr = server.address();
+
+  // 1. Unconnected send + slice offset/len + array-of-buffers + echo reply
+  const client = dgram.createSocket('udp4');
+  const replies = [];
+  client.on('message', (msg) => replies.push(msg.toString('utf8')));
+  await new Promise((res) => client.bind(0, '127.0.0.1', res));
+
+  await new Promise((res, rej) => client.send(Buffer.from('XXhelloYY'), 2, 5, srvAddr.port, '127.0.0.1', (e) => e ? rej(e) : res()));
+  await new Promise((res, rej) => client.send(['part1-', Buffer.from('part2')], srvAddr.port, '127.0.0.1', (e) => e ? rej(e) : res()));
+
+  // Wait for 2 echo replies
+  await new Promise((res) => {
+    const check = () => { if (replies.length >= 2) res(); else setTimeout(check, 5); };
+    check();
+  });
+
+  // 2. Connected UDP socket + remoteAddress + disconnect + error codes
+  await new Promise((res) => client.connect(srvAddr.port, '127.0.0.1', res));
+  const rem = client.remoteAddress();
+  await new Promise((res, rej) => client.send('connected-msg', (e) => e ? rej(e) : res()));
+  await new Promise((res) => {
+    const check = () => { if (replies.length >= 3) res(); else setTimeout(check, 5); };
+    check();
+  });
+
+  let connSendErr = null;
+  try {
+    client.send('bad', 0, 3, srvAddr.port, '127.0.0.1');
+  } catch (e) {
+    connSendErr = e.code;
+  }
+  client.disconnect();
+  let notConnErr = null;
+  try {
+    client.remoteAddress();
+  } catch (e) {
+    notConnErr = e.code;
+  }
+
+  // 3. Socket options: broadcast, TTL, bufsize, multicast TTL/loopback/membership
+  client.setBroadcast(true);
+  const ttl = client.setTTL(32);
+  const mttl = client.setMulticastTTL(2);
+  const mloop = client.setMulticastLoopback(true);
+  client.setMulticastInterface('127.0.0.1');
+  client.addMembership('224.0.0.251', '127.0.0.1');
+  client.dropMembership('224.0.0.251', '127.0.0.1');
+  const rcvSize = client.getRecvBufferSize();
+  const sndSize = client.getSendBufferSize();
+
+  await Promise.all([
+    new Promise((res) => client.close(res)),
+    new Promise((res) => server.close(res)),
+  ]);
+
+  // 4. IPv6 loopback UDP roundtrip
+  const srv6 = dgram.createSocket('udp6');
+  const cli6 = dgram.createSocket('udp6');
+  await new Promise((res) => srv6.bind(0, '::1', res));
+  const got6 = new Promise((res) => srv6.once('message', (m, r) => res({ text: m.toString(), fam: r.family })));
+  cli6.send('v6-ok', srv6.address().port, '::1');
+  const v6Res = await got6;
+  await Promise.all([
+    new Promise((res) => cli6.close(res)),
+    new Promise((res) => srv6.close(res)),
+  ]);
+
+  console.log(JSON.stringify({
+    srvFam: srvAddr.family,
+    received,
+    replies,
+    remMatches: rem.address === '127.0.0.1' && rem.port === srvAddr.port,
+    connSendErr,
+    notConnErr,
+    ttl,
+    mttl,
+    mloop,
+    bufsPositive: rcvSize > 0 && sndSize > 0,
+    v6Res,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}

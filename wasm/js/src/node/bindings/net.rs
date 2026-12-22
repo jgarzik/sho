@@ -3,9 +3,14 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::host::{
-    GuestSqe, MAX_IO_CHUNK_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6,
-    NET_OPT_KEEPALIVE, NET_OPT_NODELAY, NET_OPT_REUSEADDR, NET_SHUT_RD, NET_SHUT_RDWR, NET_SHUT_WR,
-    NET_SOCK_STREAM, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL,
+    GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6,
+    NET_MSG_ADDR, NET_OPT_BROADCAST, NET_OPT_IP_ADD_MEMBERSHIP, NET_OPT_IP_DROP_MEMBERSHIP,
+    NET_OPT_IP_MULTICAST_IF, NET_OPT_IP_MULTICAST_LOOP, NET_OPT_IP_MULTICAST_TTL, NET_OPT_IP_TTL,
+    NET_OPT_IPV6_ADD_MEMBERSHIP, NET_OPT_IPV6_DROP_MEMBERSHIP, NET_OPT_IPV6_MULTICAST_HOPS,
+    NET_OPT_IPV6_MULTICAST_IF, NET_OPT_IPV6_MULTICAST_LOOP, NET_OPT_IPV6_UNICAST_HOPS,
+    NET_OPT_IPV6_V6ONLY, NET_OPT_KEEPALIVE, NET_OPT_NODELAY, NET_OPT_RCVBUF, NET_OPT_REUSEADDR,
+    NET_OPT_SNDBUF, NET_SHUT_RD, NET_SHUT_RDWR, NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM,
+    NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL,
     OP_DNS_RESOLVE, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV,
     OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT, RING_OK, host_ring_submit_one,
 };
@@ -14,9 +19,9 @@ use crate::runtime::Runtime;
 use crate::value::{JsResult, JsThrow, JsValue};
 
 use super::{
-    arg_bool, arg_f64, arg_str, arg_u32, borrow_js_bytes, cqe_err, extract_bytes, js_buf_slice,
-    on_async_accept_cb, on_async_dns_cb, on_async_read_cb, on_async_status_cb, set_prop,
-    throw_msg_error, throw_sys_error,
+    alloc_buffer, arg_bool, arg_f64, arg_str, arg_u32, borrow_js_bytes, cqe_err, extract_bytes,
+    invoke_js_cb, js_buf_slice, on_async_accept_cb, on_async_dns_cb, on_async_read_cb,
+    on_async_status_cb, set_prop, throw_msg_error, throw_sys_error,
 };
 
 // ---------------------------------------------------------------------------
@@ -568,4 +573,504 @@ pub(super) fn b_dns_resolve(
         },
     );
     Ok(JsValue::from_number(ud as f64))
+}
+
+// ---------------------------------------------------------------------------
+// UDP Datagram Bindings (`node:dgram` over `OP_NET_*` `SOCK_DGRAM`)
+// ---------------------------------------------------------------------------
+
+fn on_async_dgram_recv_cb(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    if cqe.status < 0 {
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[
+                JsValue::from_i32(cqe.status),
+                JsValue::NULL,
+                JsValue::NULL,
+                JsValue::from_i32(cqe_err(cqe)),
+            ],
+        );
+    }
+    let n = (cqe.status as usize).min(op.buf.len());
+    let data = op.buf[..n].to_vec();
+    let addr_len = (cqe.aux as usize).min(op.aux_buf.len());
+    let decoded = decode_sockaddr_wire_one(&op.aux_buf[..addr_len]);
+
+    let mut rt = rt.shadow_scope();
+    let msg_val = alloc_buffer(&mut rt, data)?;
+    rt.root(msg_val)?;
+    let rinfo = rt.alloc_ordinary_object();
+    rt.root(rinfo)?;
+    let r = rinfo.as_object_ref().unwrap();
+    if let Some((addr, port, fam, _)) = decoded {
+        let s_addr = rt.alloc_string(addr);
+        set_prop(&mut rt, r, "address", s_addr);
+        let s_fam = rt.alloc_string(fam.to_owned());
+        set_prop(&mut rt, r, "family", s_fam);
+        set_prop(&mut rt, r, "port", JsValue::from_i32(i32::from(port)));
+    } else {
+        let s_addr = rt.alloc_string(String::new());
+        set_prop(&mut rt, r, "address", s_addr);
+        let s_fam = rt.alloc_string("IPv4".to_owned());
+        set_prop(&mut rt, r, "family", s_fam);
+        set_prop(&mut rt, r, "port", JsValue::from_i32(0));
+    }
+    set_prop(&mut rt, r, "size", JsValue::from_number(n as f64));
+    invoke_js_cb(
+        &mut rt,
+        op.js_cb,
+        &[JsValue::from_i32(n as i32), msg_val, rinfo],
+    )
+}
+
+pub(super) fn b_dgram_socket(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let family = arg_u32(rt, args, 0, 1)? as u16; // 1=IPv4, 2=IPv6
+    let reuse_addr = arg_bool(rt, args, 1);
+    let ipv6_only = arg_bool(rt, args, 2);
+    let rcv_buf = arg_u32(rt, args, 3, 0)?;
+    let snd_buf = arg_u32(rt, args, 4, 0)?;
+
+    let sock_cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_NET_SOCKET,
+        flags: family | NET_SOCK_DGRAM,
+        ..GuestSqe::default()
+    });
+    if sock_cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(sock_cqe), "socket", None));
+    }
+    let fd = RingFd::new(sock_cqe.aux);
+    let set_i32 = |opt: u64, v: i32| {
+        let bytes = v.to_le_bytes();
+        host_ring_submit_one(GuestSqe {
+            opcode: OP_NET_SOCKOPT,
+            flags: NET_SOCKOPT_SET,
+            handle: fd.raw(),
+            ptr: bytes.as_ptr() as u32,
+            len: 4,
+            arg: opt,
+            ..GuestSqe::default()
+        })
+    };
+    if reuse_addr {
+        let _ = set_i32(NET_OPT_REUSEADDR, 1);
+    }
+    if family == NET_AF_INET6 && ipv6_only {
+        let _ = set_i32(NET_OPT_IPV6_V6ONLY, 1);
+    }
+    if rcv_buf > 0 {
+        let _ = set_i32(NET_OPT_RCVBUF, rcv_buf as i32);
+    }
+    if snd_buf > 0 {
+        let _ = set_i32(NET_OPT_SNDBUF, snd_buf as i32);
+    }
+    Ok(JsValue::from_number(f64::from(fd.into_raw())))
+}
+
+pub(super) fn b_dgram_bind(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let family = arg_u32(rt, args, 1, 1)? as u8;
+    let host = arg_str(rt, args, 2)?;
+    let port = arg_port(rt, args, 3)?;
+    let addr_wire =
+        encode_sockaddr_wire(family, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_NET_BIND,
+        handle: fd,
+        ptr: addr_wire.as_ptr() as u32,
+        len: addr_wire.len() as u32,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "bind", None));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+pub(super) fn b_dgram_connect(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let family = arg_u32(rt, args, 1, 0)? as u8;
+    if family == 0 {
+        // Disconnect UDP socket peer via `OP_NET_CONNECT` with `len == 0`.
+        let cqe = host_ring_submit_one(GuestSqe {
+            opcode: OP_NET_CONNECT,
+            handle: fd,
+            ptr: 0,
+            len: 0,
+            ..GuestSqe::default()
+        });
+        if cqe.status != RING_OK {
+            return Err(throw_sys_error(rt, cqe_err(cqe), "connect", None));
+        }
+        return Ok(JsValue::UNDEFINED);
+    }
+    let host = arg_str(rt, args, 2)?;
+    let port = arg_port(rt, args, 3)?;
+    let addr_wire =
+        encode_sockaddr_wire(family, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_NET_CONNECT,
+        handle: fd,
+        ptr: addr_wire.as_ptr() as u32,
+        len: addr_wire.len() as u32,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "connect", None));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+pub(super) fn b_dgram_send(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let buf_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let data = if let Some((bref, base, base_end)) = borrow_js_bytes(rt, buf_val) {
+        js_buf_slice(rt, bref, base, base_end).to_vec()
+    } else {
+        extract_bytes(rt, buf_val)?
+    };
+    let family = arg_u32(rt, args, 2, 0)? as u8;
+    let cb = args.get(5).copied().unwrap_or(JsValue::UNDEFINED);
+
+    if family == 0 {
+        // Connected UDP socket send.
+        let ptr = data.as_ptr() as u32;
+        let len = data.len().min(MAX_IO_CHUNK_BYTES) as u32;
+        let ud = submit_async_op(
+            rt,
+            GuestSqe {
+                opcode: OP_NET_SEND,
+                handle: fd,
+                ptr,
+                len,
+                ..GuestSqe::default()
+            },
+            PendingAsyncOp {
+                user_data: 0,
+                refed: true,
+                multishot: false,
+                buf: data,
+                aux_buf: Box::new([]),
+                desc: Box::new([]),
+                js_cb: cb,
+                js_aux: JsValue::UNDEFINED,
+                js_extra: JsValue::UNDEFINED,
+                tag: u64::from(fd),
+                on_complete: on_async_status_cb,
+            },
+        );
+        return Ok(JsValue::from_number(ud as f64));
+    }
+
+    let host = arg_str(rt, args, 3)?;
+    let port = arg_port(rt, args, 4)?;
+    let addr_box = encode_sockaddr_wire(family, &host, port)
+        .map_err(|e| throw_msg_error(rt, &e))?
+        .into_boxed_slice();
+    let mut desc = vec![0u8; 16].into_boxed_slice();
+    desc[0..4].copy_from_slice(&(addr_box.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(addr_box.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(data.as_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(data.len().min(MAX_IO_CHUNK_BYTES) as u32).to_le_bytes());
+    let desc_ptr = desc.as_ptr() as u32;
+    let ud = submit_async_op(
+        rt,
+        GuestSqe {
+            opcode: OP_NET_SEND,
+            flags: NET_MSG_ADDR,
+            handle: fd,
+            ptr: desc_ptr,
+            len: 16,
+            ..GuestSqe::default()
+        },
+        PendingAsyncOp {
+            user_data: 0,
+            refed: true,
+            multishot: false,
+            buf: data,
+            aux_buf: addr_box,
+            desc,
+            js_cb: cb,
+            js_aux: JsValue::UNDEFINED,
+            js_extra: JsValue::UNDEFINED,
+            tag: u64::from(fd),
+            on_complete: on_async_status_cb,
+        },
+    );
+    Ok(JsValue::from_number(ud as f64))
+}
+
+pub(super) fn b_dgram_recv(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let max_len = (arg_u32(rt, args, 1, 65536)? as usize).clamp(1, MAX_IO_CHUNK_BYTES);
+    let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let refed = args
+        .get(3)
+        .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
+    let mut data = vec![0u8; max_len];
+    let mut addr_buf = vec![0u8; 128].into_boxed_slice();
+    let mut desc = vec![0u8; 16].into_boxed_slice();
+    desc[0..4].copy_from_slice(&(addr_buf.as_mut_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(addr_buf.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(data.as_mut_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    let desc_ptr = desc.as_ptr() as u32;
+    let ud = submit_async_op(
+        rt,
+        GuestSqe {
+            opcode: OP_NET_RECV,
+            flags: NET_MSG_ADDR,
+            handle: fd,
+            ptr: desc_ptr,
+            len: 16,
+            ..GuestSqe::default()
+        },
+        PendingAsyncOp {
+            user_data: 0,
+            refed,
+            multishot: false,
+            buf: data,
+            aux_buf: addr_buf,
+            desc,
+            js_cb: cb,
+            js_aux: JsValue::UNDEFINED,
+            js_extra: JsValue::UNDEFINED,
+            tag: u64::from(fd),
+            on_complete: on_async_dgram_recv_cb,
+        },
+    );
+    Ok(JsValue::from_number(ud as f64))
+}
+
+pub(super) fn b_dgram_sockopt(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let op_name = arg_str(rt, args, 1)?;
+    let family = arg_u32(rt, args, 2, 1)?;
+    let is_v6 = family == 2;
+
+    let submit_set = |opt: u64, bytes: &[u8]| {
+        host_ring_submit_one(GuestSqe {
+            opcode: OP_NET_SOCKOPT,
+            flags: NET_SOCKOPT_SET,
+            handle: fd,
+            ptr: bytes.as_ptr() as u32,
+            len: bytes.len() as u32,
+            arg: opt,
+            ..GuestSqe::default()
+        })
+    };
+
+    match op_name.as_str() {
+        "broadcast" => {
+            let v = if arg_bool(rt, args, 3) { 1i32 } else { 0i32 };
+            let cqe = submit_set(NET_OPT_BROADCAST, &v.to_le_bytes());
+            if cqe.status != RING_OK {
+                return Err(throw_sys_error(rt, cqe_err(cqe), "setBroadcast", None));
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        "ttl" => {
+            let v = arg_u32(rt, args, 3, 64)? as i32;
+            let opt = if is_v6 {
+                NET_OPT_IPV6_UNICAST_HOPS
+            } else {
+                NET_OPT_IP_TTL
+            };
+            let cqe = submit_set(opt, &v.to_le_bytes());
+            if cqe.status != RING_OK {
+                return Err(throw_sys_error(rt, cqe_err(cqe), "setTTL", None));
+            }
+            Ok(JsValue::from_i32(v))
+        }
+        "multicastTtl" => {
+            let v = arg_u32(rt, args, 3, 1)? as i32;
+            let opt = if is_v6 {
+                NET_OPT_IPV6_MULTICAST_HOPS
+            } else {
+                NET_OPT_IP_MULTICAST_TTL
+            };
+            let cqe = submit_set(opt, &v.to_le_bytes());
+            if cqe.status != RING_OK {
+                return Err(throw_sys_error(rt, cqe_err(cqe), "setMulticastTTL", None));
+            }
+            Ok(JsValue::from_i32(v))
+        }
+        "multicastLoop" => {
+            let v = if arg_bool(rt, args, 3) { 1i32 } else { 0i32 };
+            let opt = if is_v6 {
+                NET_OPT_IPV6_MULTICAST_LOOP
+            } else {
+                NET_OPT_IP_MULTICAST_LOOP
+            };
+            let cqe = submit_set(opt, &v.to_le_bytes());
+            if cqe.status != RING_OK {
+                return Err(throw_sys_error(
+                    rt,
+                    cqe_err(cqe),
+                    "setMulticastLoopback",
+                    None,
+                ));
+            }
+            Ok(JsValue::from_bool(v != 0))
+        }
+        "multicastIf" => {
+            let iface = arg_str(rt, args, 3)?;
+            if is_v6 {
+                let idx = iface.parse::<u32>().unwrap_or(0);
+                let cqe = submit_set(NET_OPT_IPV6_MULTICAST_IF, &idx.to_le_bytes());
+                if cqe.status != RING_OK {
+                    return Err(throw_sys_error(
+                        rt,
+                        cqe_err(cqe),
+                        "setMulticastInterface",
+                        None,
+                    ));
+                }
+            } else {
+                let ip: Ipv4Addr = if iface.is_empty() || iface == "0.0.0.0" {
+                    Ipv4Addr::UNSPECIFIED
+                } else {
+                    iface
+                        .parse()
+                        .map_err(|_| throw_msg_error(rt, &format!("invalid IPv4: {iface}")))?
+                };
+                let cqe = submit_set(NET_OPT_IP_MULTICAST_IF, &ip.octets());
+                if cqe.status != RING_OK {
+                    return Err(throw_sys_error(
+                        rt,
+                        cqe_err(cqe),
+                        "setMulticastInterface",
+                        None,
+                    ));
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        "addMembership" | "dropMembership" => {
+            let is_add = op_name == "addMembership";
+            let mcast_str = arg_str(rt, args, 3)?;
+            let iface_str = args
+                .get(4)
+                .copied()
+                .filter(|v| !v.is_undefined() && !v.is_null())
+                .map(|v| rt.to_string_rust(v))
+                .transpose()?
+                .unwrap_or_default();
+            if is_v6 {
+                let mcast: Ipv6Addr = mcast_str.parse().map_err(|_| {
+                    throw_msg_error(rt, &format!("invalid IPv6 multicast address: {mcast_str}"))
+                })?;
+                let ifindex = iface_str.parse::<u32>().unwrap_or(0);
+                let mut payload = [0u8; 20];
+                payload[0..16].copy_from_slice(&mcast.octets());
+                payload[16..20].copy_from_slice(&ifindex.to_le_bytes());
+                let opt = if is_add {
+                    NET_OPT_IPV6_ADD_MEMBERSHIP
+                } else {
+                    NET_OPT_IPV6_DROP_MEMBERSHIP
+                };
+                let cqe = submit_set(opt, &payload);
+                if cqe.status != RING_OK {
+                    return Err(throw_sys_error(rt, cqe_err(cqe), &op_name, None));
+                }
+            } else {
+                let mcast: Ipv4Addr = mcast_str.parse().map_err(|_| {
+                    throw_msg_error(rt, &format!("invalid IPv4 multicast address: {mcast_str}"))
+                })?;
+                let iface: Ipv4Addr = if iface_str.is_empty() || iface_str == "0.0.0.0" {
+                    Ipv4Addr::UNSPECIFIED
+                } else {
+                    iface_str.parse().map_err(|_| {
+                        throw_msg_error(rt, &format!("invalid IPv4 interface: {iface_str}"))
+                    })?
+                };
+                let mut payload = [0u8; 8];
+                payload[0..4].copy_from_slice(&mcast.octets());
+                payload[4..8].copy_from_slice(&iface.octets());
+                let opt = if is_add {
+                    NET_OPT_IP_ADD_MEMBERSHIP
+                } else {
+                    NET_OPT_IP_DROP_MEMBERSHIP
+                };
+                let cqe = submit_set(opt, &payload);
+                if cqe.status != RING_OK {
+                    return Err(throw_sys_error(rt, cqe_err(cqe), &op_name, None));
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        "setRcvBuf" | "setSndBuf" => {
+            let v = arg_u32(rt, args, 3, 0)? as i32;
+            let opt = if op_name == "setRcvBuf" {
+                NET_OPT_RCVBUF
+            } else {
+                NET_OPT_SNDBUF
+            };
+            let cqe = submit_set(opt, &v.to_le_bytes());
+            if cqe.status != RING_OK {
+                return Err(throw_sys_error(rt, cqe_err(cqe), &op_name, None));
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        "getRcvBuf" | "getSndBuf" => {
+            let opt = if op_name == "getRcvBuf" {
+                NET_OPT_RCVBUF
+            } else {
+                NET_OPT_SNDBUF
+            };
+            let mut out = [0u8; 4];
+            let cqe = host_ring_submit_one(GuestSqe {
+                opcode: OP_NET_SOCKOPT,
+                flags: NET_SOCKOPT_GET,
+                handle: fd,
+                ptr: out.as_mut_ptr() as u32,
+                len: 4,
+                arg: opt,
+                ..GuestSqe::default()
+            });
+            if cqe.status != RING_OK {
+                return Err(throw_sys_error(rt, cqe_err(cqe), &op_name, None));
+            }
+            Ok(JsValue::from_i32(i32::from_le_bytes(out)))
+        }
+        _ => Err(throw_msg_error(
+            rt,
+            &format!("unknown dgram option: {op_name}"),
+        )),
+    }
 }

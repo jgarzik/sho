@@ -576,4 +576,437 @@
     isIPv6,
   };
   internal.registerBuiltin('net', () => netModule);
+
+  // -------------------------------------------------------------------------
+  // node:dgram (IPv4/IPv6 UDP sockets over OP_NET_* SOCK_DGRAM)
+  // -------------------------------------------------------------------------
+  function makeDgramErr(code, msg) {
+    const err = new Error(msg);
+    err.code = code;
+    return err;
+  }
+
+  function toDgramBytes(msg, offset, length) {
+    if (Array.isArray(msg)) {
+      const parts = msg.map((part) => {
+        if (typeof part === 'string') return Buffer.from(part, 'utf8');
+        if (part instanceof Uint8Array || Buffer.isBuffer(part)) return Buffer.from(part.buffer, part.byteOffset, part.byteLength);
+        throw new TypeError('Buffer list arguments must be buffers or strings');
+      });
+      return Buffer.concat(parts);
+    }
+    let buf;
+    if (typeof msg === 'string') {
+      buf = Buffer.from(msg, 'utf8');
+    } else if (msg instanceof Uint8Array || Buffer.isBuffer(msg)) {
+      buf = Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength);
+    } else if (ArrayBuffer.isView(msg)) {
+      buf = Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength);
+    } else {
+      throw new TypeError('First argument must be a buffer, TypedArray, DataView, string, or array');
+    }
+    if (offset !== undefined || length !== undefined) {
+      const off = offset | 0;
+      const len = length !== undefined ? (length | 0) : (buf.length - off);
+      if (off < 0 || off > buf.length) {
+        throw new RangeError(`Offset is out of bounds: ${off}`);
+      }
+      if (len < 0 || off + len > buf.length) {
+        throw new RangeError(`Length is out of bounds: ${len}`);
+      }
+      return buf.subarray(off, off + len);
+    }
+    return buf;
+  }
+
+  class DgramSocket extends EventEmitter {
+    constructor(typeOrOpts, listener) {
+      super();
+      let opts;
+      if (typeof typeOrOpts === 'string') {
+        opts = { type: typeOrOpts };
+      } else if (typeOrOpts && typeof typeOrOpts === 'object') {
+        opts = typeOrOpts;
+      } else {
+        throw makeDgramErr('ERR_SOCKET_BAD_TYPE', 'Bad socket type specified. Valid types are: udp4, udp6');
+      }
+      if (opts.type !== 'udp4' && opts.type !== 'udp6') {
+        throw makeDgramErr('ERR_SOCKET_BAD_TYPE', `Bad socket type specified: ${opts.type}`);
+      }
+      this._type = opts.type;
+      this._family = opts.type === 'udp6' ? 2 : 1;
+      this._lookup = typeof opts.lookup === 'function' ? opts.lookup : null;
+      this._fd = b.dgramSocket(
+        this._family,
+        Boolean(opts.reuseAddr),
+        Boolean(opts.ipv6Only),
+        opts.recvBufferSize || 0,
+        opts.sendBufferSize || 0,
+      );
+      this._bound = false;
+      this._connected = false;
+      this._closed = false;
+      this._refed = true;
+      this._recvUd = 0;
+      this._sendQueueSize = 0;
+      this._sendQueueCount = 0;
+      if (typeof listener === 'function') this.on('message', listener);
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          g.process.nextTick(() => this.close());
+        } else {
+          opts.signal.addEventListener('abort', () => this.close(), { once: true });
+        }
+      }
+    }
+
+    _ensureOpen() {
+      if (this._closed || !this._fd) {
+        throw makeDgramErr('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      }
+    }
+
+    _resolveHost(host, cb) {
+      const fam = this._family === 2 ? 6 : 4;
+      const defaultAddr = this._family === 2 ? '::1' : '127.0.0.1';
+      if (!host) { cb(null, defaultAddr); return; }
+      const s = String(host);
+      if ((fam === 4 && isIPv4(s)) || (fam === 6 && isIPv6(s))) {
+        cb(null, s);
+        return;
+      }
+      const lookupFn = this._lookup || ((h, o, f) => dnsModule.lookup(h, o, f));
+      lookupFn(s, { family: fam }, (err, addr) => {
+        if (err) cb(err);
+        else cb(null, addr);
+      });
+    }
+
+    _startRecv() {
+      if (this._closed || !this._fd || this._recvUd) return;
+      const pump = () => {
+        if (this._closed || !this._fd) return;
+        this._recvUd = b.dgramRecv(this._fd, 65536, (status, msg, rinfo, osErrno) => {
+          this._recvUd = 0;
+          if (this._closed) return;
+          if (status < 0) {
+            if (status === -7) return; // canceled
+            this.emit('error', makeRingError(status, 'recvmsg', osErrno));
+            return;
+          }
+          this.emit('message', msg, rinfo);
+          if (!this._closed && this._fd) pump();
+        }, this._refed);
+      };
+      pump();
+    }
+
+    bind(port, address, cb) {
+      this._ensureOpen();
+      if (this._bound) {
+        throw makeDgramErr('ERR_SOCKET_ALREADY_BOUND', 'Socket is already bound');
+      }
+      let bindPort = 0;
+      let bindAddr = this._family === 2 ? '::' : '0.0.0.0';
+      if (typeof port === 'function') {
+        cb = port;
+      } else if (port && typeof port === 'object') {
+        if (typeof address === 'function') cb = address;
+        bindPort = port.port || 0;
+        if (port.address) bindAddr = String(port.address);
+      } else {
+        if (port !== undefined && port !== null) bindPort = Number(port) || 0;
+        if (typeof address === 'function') {
+          cb = address;
+        } else if (address !== undefined && address !== null) {
+          bindAddr = String(address);
+        }
+      }
+      if (typeof cb === 'function') this.once('listening', cb);
+      const doBind = (resolvedAddr) => {
+        if (this._closed || !this._fd) return;
+        try {
+          b.dgramBind(this._fd, this._family, resolvedAddr, bindPort);
+          this._bound = true;
+          this._startRecv();
+          g.process.nextTick(() => {
+            if (!this._closed) this.emit('listening');
+          });
+        } catch (err) {
+          g.process.nextTick(() => {
+            if (!this._closed) this.emit('error', err);
+          });
+        }
+      };
+      if (bindAddr === '0.0.0.0' || bindAddr === '::' || isIP(bindAddr) !== 0) {
+        doBind(bindAddr);
+      } else {
+        this._resolveHost(bindAddr, (err, addr) => {
+          if (err) {
+            g.process.nextTick(() => { if (!this._closed) this.emit('error', err); });
+          } else {
+            doBind(addr);
+          }
+        });
+      }
+      return this;
+    }
+
+    connect(port, address, cb) {
+      this._ensureOpen();
+      if (typeof address === 'function') { cb = address; address = undefined; }
+      if (this._connected) {
+        throw makeDgramErr('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
+      }
+      if (typeof cb === 'function') this.once('connect', cb);
+      const p = Number(port);
+      if (!Number.isInteger(p) || p <= 0 || p > 65535) {
+        throw makeDgramErr('ERR_SOCKET_BAD_PORT', `Port should be > 0 and < 65536. Received ${port}.`);
+      }
+      this._resolveHost(address, (err, resolvedAddr) => {
+        if (this._closed || !this._fd) return;
+        if (err) {
+          g.process.nextTick(() => this.emit('error', err));
+          return;
+        }
+        try {
+          if (!this._bound) {
+            b.dgramBind(this._fd, this._family, this._family === 2 ? '::' : '0.0.0.0', 0);
+            this._bound = true;
+            this._startRecv();
+          }
+          b.dgramConnect(this._fd, this._family, resolvedAddr, p);
+          this._connected = true;
+          g.process.nextTick(() => { if (!this._closed) this.emit('connect'); });
+        } catch (e) {
+          g.process.nextTick(() => { if (!this._closed) this.emit('error', e); });
+        }
+      });
+      return this;
+    }
+
+    disconnect() {
+      this._ensureOpen();
+      if (!this._connected) {
+        throw makeDgramErr('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
+      }
+      b.dgramConnect(this._fd, 0);
+      this._connected = false;
+    }
+
+    send(msg, offset, length, port, address, cb) {
+      this._ensureOpen();
+      let payload, dstPort, dstAddr, callback;
+      if (this._connected) {
+        if (typeof offset === 'function') {
+          callback = offset;
+          payload = toDgramBytes(msg);
+        } else if (offset === undefined) {
+          payload = toDgramBytes(msg);
+        } else if (typeof length === 'number' && (port === undefined || typeof port === 'function')) {
+          callback = typeof port === 'function' ? port : undefined;
+          payload = toDgramBytes(msg, offset, length);
+        } else {
+          throw makeDgramErr('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
+        }
+      } else if (typeof offset === 'number' && typeof length === 'number' && typeof port === 'number') {
+        payload = toDgramBytes(msg, offset, length);
+        dstPort = port;
+        if (typeof address === 'function') {
+          callback = address;
+        } else {
+          dstAddr = address;
+          callback = typeof cb === 'function' ? cb : undefined;
+        }
+      } else {
+        // send(msg, port[, address][, callback])
+        payload = toDgramBytes(msg);
+        dstPort = offset;
+        if (typeof length === 'function') {
+          callback = length;
+        } else {
+          dstAddr = length;
+          callback = typeof port === 'function' ? port : undefined;
+        }
+      }
+
+      if (!this._connected) {
+        const p = Number(dstPort);
+        if (!Number.isInteger(p) || p <= 0 || p > 65535) {
+          throw makeDgramErr('ERR_SOCKET_BAD_PORT', `Port should be > 0 and < 65536. Received ${dstPort}.`);
+        }
+        dstPort = p;
+      }
+
+      if (!this._bound) {
+        b.dgramBind(this._fd, this._family, this._family === 2 ? '::' : '0.0.0.0', 0);
+        this._bound = true;
+        this._startRecv();
+      }
+
+      const dispatchSend = (resolvedAddr) => {
+        if (this._closed || !this._fd) {
+          const e = makeDgramErr('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+          if (callback) callback(e);
+          else this.emit('error', e);
+          return;
+        }
+        this._sendQueueSize += payload.length;
+        this._sendQueueCount += 1;
+        b.dgramSend(
+          this._fd,
+          payload,
+          this._connected ? 0 : this._family,
+          resolvedAddr || '',
+          dstPort || 0,
+          (status, osErrno) => {
+            this._sendQueueSize = Math.max(0, this._sendQueueSize - payload.length);
+            this._sendQueueCount = Math.max(0, this._sendQueueCount - 1);
+            if (status < 0) {
+              const e = makeRingError(status, 'send', osErrno);
+              if (callback) callback(e);
+              else if (!this._closed) this.emit('error', e);
+            } else if (callback) {
+              callback(null, status);
+            }
+          },
+        );
+      };
+
+      if (this._connected) {
+        dispatchSend('');
+      } else {
+        this._resolveHost(dstAddr, (err, addr) => {
+          if (err) {
+            if (callback) callback(err);
+            else if (!this._closed) this.emit('error', err);
+          } else {
+            dispatchSend(addr);
+          }
+        });
+      }
+    }
+
+    address() {
+      this._ensureOpen();
+      const a = b.netAddr(this._fd, false);
+      if (!a) throw makeDgramErr('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      return a;
+    }
+
+    remoteAddress() {
+      this._ensureOpen();
+      if (!this._connected) {
+        throw makeDgramErr('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
+      }
+      const a = b.netAddr(this._fd, true);
+      if (!a) throw makeDgramErr('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
+      return a;
+    }
+
+    setBroadcast(flag) {
+      this._ensureOpen();
+      b.dgramSockopt(this._fd, 'broadcast', this._family, Boolean(flag));
+    }
+
+    setTTL(ttl) {
+      this._ensureOpen();
+      const v = Number(ttl);
+      if (!Number.isInteger(v) || v < 1 || v > 255) {
+        throw new RangeError('TTL must be an integer between 1 and 255');
+      }
+      return b.dgramSockopt(this._fd, 'ttl', this._family, v);
+    }
+
+    setMulticastTTL(ttl) {
+      this._ensureOpen();
+      const v = Number(ttl);
+      if (!Number.isInteger(v) || v < 0 || v > 255) {
+        throw new RangeError('Multicast TTL must be an integer between 0 and 255');
+      }
+      return b.dgramSockopt(this._fd, 'multicastTtl', this._family, v);
+    }
+
+    setMulticastLoopback(flag) {
+      this._ensureOpen();
+      return b.dgramSockopt(this._fd, 'multicastLoop', this._family, Boolean(flag));
+    }
+
+    setMulticastInterface(iface) {
+      this._ensureOpen();
+      b.dgramSockopt(this._fd, 'multicastIf', this._family, String(iface));
+    }
+
+    addMembership(multicastAddress, multicastInterface) {
+      this._ensureOpen();
+      b.dgramSockopt(this._fd, 'addMembership', this._family, String(multicastAddress), multicastInterface);
+    }
+
+    dropMembership(multicastAddress, multicastInterface) {
+      this._ensureOpen();
+      b.dgramSockopt(this._fd, 'dropMembership', this._family, String(multicastAddress), multicastInterface);
+    }
+
+    getRecvBufferSize() {
+      this._ensureOpen();
+      return b.dgramSockopt(this._fd, 'getRcvBuf', this._family);
+    }
+
+    setRecvBufferSize(size) {
+      this._ensureOpen();
+      b.dgramSockopt(this._fd, 'setRcvBuf', this._family, Number(size) | 0);
+    }
+
+    getSendBufferSize() {
+      this._ensureOpen();
+      return b.dgramSockopt(this._fd, 'getSndBuf', this._family);
+    }
+
+    setSendBufferSize(size) {
+      this._ensureOpen();
+      b.dgramSockopt(this._fd, 'setSndBuf', this._family, Number(size) | 0);
+    }
+
+    getSendQueueSize() { return this._sendQueueSize; }
+    getSendQueueCount() { return this._sendQueueCount; }
+
+    ref() {
+      this._refed = true;
+      if (this._recvUd) b.ioSetRef(this._recvUd, true);
+      return this;
+    }
+
+    unref() {
+      this._refed = false;
+      if (this._recvUd) b.ioSetRef(this._recvUd, false);
+      return this;
+    }
+
+    close(cb) {
+      if (typeof cb === 'function') this.once('close', cb);
+      if (this._closed) {
+        throw makeDgramErr('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      }
+      this._closed = true;
+      this._bound = false;
+      this._connected = false;
+      if (this._recvUd) {
+        const ud = this._recvUd;
+        this._recvUd = 0;
+        b.ioCancel(ud);
+      }
+      if (this._fd) {
+        const fd = this._fd;
+        this._fd = 0;
+        try { b.fsCloseSync(fd); } catch (_) {}
+      }
+      g.process.nextTick(() => this.emit('close'));
+      return this;
+    }
+  }
+
+  internal.registerBuiltin('dgram', () => ({
+    Socket: DgramSocket,
+    createSocket: (typeOrOpts, listener) => new DgramSocket(typeOrOpts, listener),
+  }));
 });
