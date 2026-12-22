@@ -203,6 +203,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
     let mut rt = rt.shadow_scope();
     let mut saved_overrides: Vec<SavedGlobalProp> = Vec::new();
     let mut saved_placeholders: Vec<(SymId, JsValue, JsValue, PropertyAttrs)> = Vec::new();
+    let mut touched_globals = false;
     let res = (|| -> JsResult<()> {
         // Capture any user overrides (assignment OR `Object.defineProperty`,
         // both data and accessor descriptors) on lazy globals and `console`,
@@ -264,6 +265,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
         // throwing `Cannot set property ... which has only a getter`. All user
         // overrides are restored verbatim immediately after `GLOBALS_JS` runs,
         // and placeholders + overrides are rolled back atomically on error.
+        touched_globals = true;
         for &(sym, _, _, _) in &saved_placeholders {
             let _ = rt.delete_property_sym(global_val, sym, false);
         }
@@ -312,22 +314,29 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
     })();
 
     if res.is_err() {
-        // Atomically roll back `globalThis` to its pre-load state so a retry
-        // sees every lazy placeholder and user override intact instead of
-        // missing globals or half-initialized state.
-        for (sym, getter, setter, attrs) in saved_placeholders {
-            rt.define_own_accessor_property(global_obj, sym, getter, setter, attrs);
-        }
-        if let Some(fc) = fast_console_val {
-            rt.define_own_data_property(global_obj, sym_console, fc, PropertyAttrs::DATA_DEFAULT);
-        }
-        for saved in saved_overrides {
-            match saved {
-                SavedGlobalProp::Data(sym, val, attrs) => {
-                    rt.define_own_data_property(global_obj, sym, val, attrs);
-                }
-                SavedGlobalProp::Accessor(sym, getter, setter, attrs) => {
-                    rt.define_own_accessor_property(global_obj, sym, getter, setter, attrs);
+        if touched_globals {
+            // Atomically roll back `globalThis` to its pre-load state so a retry
+            // sees every lazy placeholder and user override intact instead of
+            // missing globals or half-initialized state.
+            for (sym, getter, setter, attrs) in saved_placeholders {
+                rt.define_own_accessor_property(global_obj, sym, getter, setter, attrs);
+            }
+            if let Some(fc) = fast_console_val {
+                rt.define_own_data_property(
+                    global_obj,
+                    sym_console,
+                    fc,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+            }
+            for saved in saved_overrides {
+                match saved {
+                    SavedGlobalProp::Data(sym, val, attrs) => {
+                        rt.define_own_data_property(global_obj, sym, val, attrs);
+                    }
+                    SavedGlobalProp::Accessor(sym, getter, setter, attrs) => {
+                        rt.define_own_accessor_property(global_obj, sym, getter, setter, attrs);
+                    }
                 }
             }
         }
