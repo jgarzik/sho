@@ -6487,24 +6487,33 @@ fn wasi03_http_rejected_poll_err() {
     let wasi_mod = build_and_load_wasi_module();
     let kernel = Kernel::new(2);
 
-    // Local TCP server accepts one request, sends an incomplete HTTP response
-    // (Content-Length: 10 with only 1 body byte) so the first `OP_IO_POLL`
-    // completes in the kernel, freeing its pending slot. After the guest fills
-    // all 4,096 pending ring slots with timers, `PlainReceiving` reads the
-    // partial chunk, hits EAGAIN, and submits a second `OP_IO_POLL` that the
-    // kernel rejects with `RING_ELIMIT`.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind partial-response server");
+    // Local TCP server accepts two connections:
+    //   0) Sends a partial response (Content-Length: 10, 1 body byte) and holds
+    //      the socket open so whether OP_NET_CONNECT completes synchronously or
+    //      asynchronously, pblock(30ms) frees slot 1 before the guest fills all
+    //      4,096 pending slots and PlainReceiving's OP_IO_POLL hits RING_ELIMIT.
+    //   1) Holds the socket open silently so PlainReceiving hits EAGAIN and the
+    //      paired OP_TIMEOUT (first_byte_timeout) hits RING_ELIMIT at 4,095+1.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
     let port = listener.local_addr().unwrap().port();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let srv_thread = std::thread::spawn(move || {
-        if let Ok((mut sock, _)) = listener.accept() {
+        let mut held = Vec::new();
+        for i in 0..2 {
+            let Ok((mut sock, _)) = listener.accept() else {
+                break;
+            };
             let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
             let mut req_buf = [0u8; 512];
             let _ = sock.read(&mut req_buf);
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nH");
-            let _ = sock.flush();
-            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+            if i == 0 {
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nH");
+                let _ = sock.flush();
+            }
+            held.push(sock);
         }
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
     });
 
     let auth = format!("127.0.0.1:{port}");
@@ -6516,12 +6525,20 @@ fn wasi03_http_rejected_poll_err() {
       (type $t_scheme (variant (case "HTTP") (case "HTTPS") (case "other" string)))
       (type $t_opt_scheme (option $t_scheme))
       (type $t_opt_str (option string))
+      (type $t_opt_dur (option u64))
       (type $t_stream_u8 (stream u8))
       (type $t_opt_stream (option $t_stream_u8))
       (type $t_fut_unit (future $t_res_unit))
 
+      (import "wasi:io/poll@0.2.0" (instance $poll02
+        (export "pollable" (type $pollable (sub resource)))
+        (export "[method]pollable.block" (func (param "self" (borrow $pollable))))
+      ))
+      (alias export $poll02 "pollable" (type $pollable_t))
+      (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mclk02
+        (export "subscribe-duration" (func (param "when" u64) (result (own $pollable_t))))
+      ))
       (import "wasi:clocks/monotonic-clock@0.3.0" (instance $mclk
-        (export "now" (func (result u64)))
         (export "wait-for" (func async (param "how-long" u64)))
       ))
       (import "wasi:http/types@0.3.0" (instance $htypes
@@ -6530,6 +6547,8 @@ fn wasi03_http_rejected_poll_err() {
         (export "request" (type $request (sub resource)))
         (export "response" (type $response (sub resource)))
         (export "[constructor]fields" (func (result (own $fields))))
+        (export "[constructor]request-options" (func (result (own $req_opts))))
+        (export "[method]request-options.set-first-byte-timeout" (func (param "self" (borrow $req_opts)) (param "duration" $t_opt_dur) (result (result))))
         (export "[static]request.new" (func
           (param "headers" (own $fields))
           (param "contents" $t_opt_stream)
@@ -6557,18 +6576,24 @@ fn wasi03_http_rejected_poll_err() {
       (core instance $mem_i (instantiate $mem_mod))
       (alias core export $mem_i "mem" (core memory $mem))
 
-      (alias export $mclk "now" (func $f_now))
+      (alias export $poll02 "[method]pollable.block" (func $f_pblock))
+      (alias export $mclk02 "subscribe-duration" (func $f_sub_dur))
       (alias export $mclk "wait-for" (func $f_wait_for))
       (alias export $htypes "[constructor]fields" (func $f_fields_new))
+      (alias export $htypes "[constructor]request-options" (func $f_opts_new))
+      (alias export $htypes "[method]request-options.set-first-byte-timeout" (func $f_set_fbt))
       (alias export $htypes "[static]request.new" (func $f_req_new))
       (alias export $htypes "[method]request.set-scheme" (func $f_set_scheme))
       (alias export $htypes "[method]request.set-authority" (func $f_set_auth))
       (alias export $htypes "[method]request.set-path-with-query" (func $f_set_path))
       (alias export $hclient "send" (func $f_send))
 
-      (core func $c_now (canon lower (func $f_now)))
+      (core func $c_pblock (canon lower (func $f_pblock)))
+      (core func $c_sub_dur (canon lower (func $f_sub_dur)))
       (core func $c_wait_async (canon lower (func $f_wait_for) async))
       (core func $c_fields_new (canon lower (func $f_fields_new)))
+      (core func $c_opts_new (canon lower (func $f_opts_new)))
+      (core func $c_set_fbt (canon lower (func $f_set_fbt)))
       (core func $c_req_new (canon lower (func $f_req_new) (memory $mem)))
       (core func $c_set_scheme (canon lower (func $f_set_scheme) (memory $mem)))
       (core func $c_set_auth (canon lower (func $f_set_auth) (memory $mem)))
@@ -6576,6 +6601,7 @@ fn wasi03_http_rejected_poll_err() {
       (core func $c_send (canon lower (func $f_send) async (memory $mem)))
 
       (core func $tr (canon task.return (result (result))))
+      (core func $sc (canon subtask.cancel))
       (core func $sd (canon subtask.drop))
       (core func $wsn (canon waitable-set.new))
       (core func $wj (canon waitable.join))
@@ -6584,15 +6610,19 @@ fn wasi03_http_rejected_poll_err() {
 
       (core module $app
         (import "env" "mem" (memory 2))
-        (import "w" "now" (func $now (result i64)))
+        (import "w" "pblock" (func $pblock (param i32)))
+        (import "w" "sub_dur" (func $sub_dur (param i64) (result i32)))
         (import "w" "wait_async" (func $wait_async (param i64) (result i32)))
         (import "w" "fields_new" (func $fields_new (result i32)))
+        (import "w" "opts_new" (func $opts_new (result i32)))
+        (import "w" "set_fbt" (func $set_fbt (param i32 i32 i64) (result i32)))
         (import "w" "req_new" (func $req_new (param i32 i32 i32 i32 i32 i32 i32)))
         (import "w" "set_scheme" (func $set_scheme (param i32 i32 i32 i32 i32) (result i32)))
         (import "w" "set_auth" (func $set_auth (param i32 i32 i32 i32) (result i32)))
         (import "w" "set_path" (func $set_path (param i32 i32 i32 i32) (result i32)))
         (import "w" "send" (func $send (param i32 i32) (result i32)))
         (import "cm" "tr" (func $tr (param i32)))
+        (import "cm" "sc" (func $sc (param i32) (result i32)))
         (import "cm" "sd" (func $sd (param i32)))
         (import "cm" "wsn" (func $wsn (result i32)))
         (import "cm" "wj" (func $wj (param i32 i32)))
@@ -6600,8 +6630,10 @@ fn wasi03_http_rejected_poll_err() {
         (import "cm" "wsd" (func $wsd (param i32)))
 
         (func (export "run")
-          (local $req i32) (local $st i32) (local $sub_h i32) (local $ws i32) (local $i i32)
-          (local $deadline i64)
+          (local $req i32) (local $opts i32) (local $st i32) (local $sub_h i32)
+          (local $ws i32) (local $i i32) (local $t0 i32) (local $ok1 i32) (local $ok2 i32)
+
+          ;; Case A: Rejected OP_IO_POLL under full 4,096 pending ring quota.
           ;; 1. Start outbound HTTP request (submits OP_NET_CONNECT on loopback).
           (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 256))
           (local.set $req (i32.load (i32.const 256)))
@@ -6611,23 +6643,20 @@ fn wasi03_http_rejected_poll_err() {
           (local.set $st (call $send (local.get $req) (i32.const 320)))
           (local.set $sub_h (i32.shr_u (local.get $st) (i32.const 4)))
 
-          ;; 2. Spin briefly without calling poll_ring so loopback OP_NET_CONNECT
-          ;;    finishes on the kernel io_uring (freeing its pending slot), then
-          ;;    saturate all 4,096 pending ring slots with 60s async timers.
-          (local.set $deadline (i64.add (call $now) (i64.const 15000000)))
-          (loop $spin
-            (br_if $spin (i64.lt_u (call $now) (local.get $deadline)))
-          )
-          (local.set $i (i32.const 0))
+          ;; 2. Flush the worker io_uring via WASI 0.2 pollable.block(30ms) without
+          ;;    invoking poll_ring so OP_NET_CONNECT completes and frees its slot
+          ;;    (CQE stashed in STASHED_CQES), then saturate all 4,096 pending slots.
+          (call $pblock (call $sub_dur (i64.const 30000000)))
+          (local.set $t0 (i32.shr_u (call $wait_async (i64.const 60000000000)) (i32.const 4)))
+          (local.set $i (i32.const 1))
           (loop $fill
             (drop (call $wait_async (i64.const 60000000000)))
             (local.set $i (i32.add (local.get $i) (i32.const 1)))
             (br_if $fill (i32.lt_u (local.get $i) (i32.const 4096)))
           )
 
-          ;; 3. Now drive the HTTP subtask: OP_NET_CONNECT completes, PlainSending
-          ;;    writes the request, PlainReceiving hits EAGAIN and submits OP_IO_POLL
-          ;;    under full pending quota -> RING_ELIMIT. Must return Err(7) cleanly!
+          ;; 3. Drive HTTP subtask 1: PlainSending writes request, PlainReceiving hits
+          ;;    EAGAIN and submits OP_IO_POLL under full quota -> RING_ELIMIT -> Err(7).
           (if (i32.ne (i32.and (local.get $st) (i32.const 0xF)) (i32.const 2))
             (then
               (local.set $ws (call $wsn))
@@ -6638,11 +6667,42 @@ fn wasi03_http_rejected_poll_err() {
               (call $wsd (local.get $ws))
             )
           )
+          (local.set $ok1
+            (i32.and
+              (i32.eq (i32.load8_u (i32.const 320)) (i32.const 1))
+              (i32.eq (i32.load8_u (i32.const 328)) (i32.const 7))))
 
-          ;; Verify Err discriminant == 1 and error code == HTTP_ERR_CONNECTION_TERMINATED (7).
-          (if (i32.and
-                (i32.eq (i32.load8_u (i32.const 320)) (i32.const 1))
-                (i32.eq (i32.load8_u (i32.const 328)) (i32.const 7)))
+          ;; Case B: Rejected OP_TIMEOUT (4,095 pending timers + first_byte_timeout).
+          ;; Cancel one timer so OP_NET_CONNECT (1 SQE) and OP_IO_POLL (1st of 2 SQEs)
+          ;; succeed, while the paired OP_TIMEOUT (2nd SQE) hits RING_ELIMIT -> Err(7),
+          ;; NOT HTTP_ERR_CONNECTION_READ_TIMEOUT (9).
+          (drop (call $sc (local.get $t0)))
+          (call $sd (local.get $t0))
+          (local.set $opts (call $opts_new))
+          (drop (call $set_fbt (local.get $opts) (i32.const 1) (i64.const 30000000000)))
+          (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1) (local.get $opts) (i32.const 256))
+          (local.set $req (i32.load (i32.const 256)))
+          (drop (call $set_scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+          (drop (call $set_auth (local.get $req) (i32.const 1) (i32.const 64) (i32.const {auth_len})))
+          (drop (call $set_path (local.get $req) (i32.const 1) (i32.const 128) (i32.const 8)))
+          (local.set $st (call $send (local.get $req) (i32.const 360)))
+          (local.set $sub_h (i32.shr_u (local.get $st) (i32.const 4)))
+          (if (i32.ne (i32.and (local.get $st) (i32.const 0xF)) (i32.const 2))
+            (then
+              (local.set $ws (call $wsn))
+              (call $wj (local.get $sub_h) (local.get $ws))
+              (drop (call $wsw (local.get $ws) (i32.const 400)))
+              (call $wj (local.get $sub_h) (i32.const 0))
+              (call $sd (local.get $sub_h))
+              (call $wsd (local.get $ws))
+            )
+          )
+          (local.set $ok2
+            (i32.and
+              (i32.eq (i32.load8_u (i32.const 360)) (i32.const 1))
+              (i32.eq (i32.load8_u (i32.const 368)) (i32.const 7))))
+
+          (if (i32.and (local.get $ok1) (local.get $ok2))
             (then (call $tr (i32.const 0)))
             (else (call $tr (i32.const 1)))
           )
@@ -6651,9 +6711,12 @@ fn wasi03_http_rejected_poll_err() {
 
       (core instance $env (export "mem" (memory $mem)))
       (core instance $w
-        (export "now" (func $c_now))
+        (export "pblock" (func $c_pblock))
+        (export "sub_dur" (func $c_sub_dur))
         (export "wait_async" (func $c_wait_async))
         (export "fields_new" (func $c_fields_new))
+        (export "opts_new" (func $c_opts_new))
+        (export "set_fbt" (func $c_set_fbt))
         (export "req_new" (func $c_req_new))
         (export "set_scheme" (func $c_set_scheme))
         (export "set_auth" (func $c_set_auth))
@@ -6662,6 +6725,7 @@ fn wasi03_http_rejected_poll_err() {
       )
       (core instance $cm
         (export "tr" (func $tr))
+        (export "sc" (func $sc))
         (export "sd" (func $sd))
         (export "wsn" (func $wsn))
         (export "wj" (func $wj))
@@ -6705,7 +6769,8 @@ fn wasi03_http_rejected_poll_err() {
     let reply = out_rx.recv_blocking();
     let outcome = dom.join();
     let _ = done_tx.send(());
-    // Wake listener.accept() in case the component failed before connecting.
+    // Wake listener.accept() in case fewer than 2 connections arrived.
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     let _ = srv_thread.join();
     drop(in_tx);
