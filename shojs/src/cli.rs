@@ -522,6 +522,243 @@ fn nearest_package_is_esm(path: &Path) -> bool {
     false
 }
 
+/// Returns `true` if UTF-8 JS/TS source contains top-level ES module syntax
+/// (`import` or `export` declaration at brace/paren/bracket depth 0, excluding
+/// dynamic `import(...)`, `import.meta`, and `import x =`).
+///
+/// Mirrors Node.js 23+ automatic ESM syntax detection for ambiguous `.js`/`.ts`
+/// entrypoints outside `"type": "module"` packages.
+pub(crate) fn source_has_top_level_esm_syntax(bytes: &[u8]) -> bool {
+    const REGEX_KWS: &[&[u8]] = &[
+        b"return",
+        b"throw",
+        b"case",
+        b"yield",
+        b"await",
+        b"typeof",
+        b"void",
+        b"delete",
+        b"in",
+        b"instanceof",
+        b"of",
+        b"new",
+        b"else",
+        b"do",
+    ];
+    let len = bytes.len();
+    let mut i = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    if i < len && bytes[i..].starts_with(b"#!") {
+        while i < len && bytes[i] != b'\n' {
+            i += 1;
+        }
+    }
+    let mut depth = 0usize;
+    let mut prev_dot = false;
+    let mut regex_allowed = true;
+    let mut tmpl_braces: Vec<usize> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b == b'/' && regex_allowed {
+            i += 1;
+            let mut in_cls = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if c == b'[' {
+                    in_cls = true;
+                } else if c == b']' {
+                    in_cls = false;
+                } else if c == b'/' && !in_cls {
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    break;
+                } else if c == b'\n' || c == b'\r' {
+                    break;
+                }
+                i += 1;
+            }
+            prev_dot = false;
+            regex_allowed = false;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if c == b || c == b'\n' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_dot = false;
+            regex_allowed = false;
+            continue;
+        }
+        if b == b'`' || (b == b'}' && tmpl_braces.last() == Some(&0)) {
+            if b == b'}' {
+                tmpl_braces.pop();
+            }
+            i += 1;
+            let mut hit_sub = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if c == b'`' {
+                    i += 1;
+                    break;
+                }
+                if c == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                    i += 2;
+                    tmpl_braces.push(0);
+                    hit_sub = true;
+                    break;
+                }
+                i += 1;
+            }
+            prev_dot = false;
+            regex_allowed = hit_sub;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80 {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'$'
+                    || bytes[i] >= 0x80)
+            {
+                i += 1;
+            }
+            let ident = &bytes[start..i];
+            if depth == 0 && !prev_dot && tmpl_braces.is_empty() {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let next = bytes.get(j).copied();
+                if ident == b"import" && !matches!(next, None | Some(b'(' | b'.')) {
+                    // Exclude TypeScript `import x = require(...)`
+                    let mut is_ts_eq = false;
+                    if next.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_' || c == b'$') {
+                        let mut k = j + 1;
+                        while k < len
+                            && (bytes[k].is_ascii_alphanumeric()
+                                || bytes[k] == b'_'
+                                || bytes[k] == b'$')
+                        {
+                            k += 1;
+                        }
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if bytes.get(k) == Some(&b'=') {
+                            is_ts_eq = true;
+                        }
+                    }
+                    if !is_ts_eq {
+                        return true;
+                    }
+                } else if ident == b"export"
+                    && !matches!(next, None | Some(b'=' | b':' | b'.' | b'(' | b'[' | b';'))
+                {
+                    return true;
+                }
+            }
+            regex_allowed = !prev_dot && REGEX_KWS.contains(&ident);
+            prev_dot = false;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            prev_dot = false;
+            regex_allowed = false;
+            continue;
+        }
+        match b {
+            b'{' => {
+                if let Some(d) = tmpl_braces.last_mut() {
+                    *d += 1;
+                }
+                depth += 1;
+                prev_dot = false;
+                regex_allowed = true;
+            }
+            b'}' => {
+                if let Some(d) = tmpl_braces.last_mut()
+                    && *d > 0
+                {
+                    *d -= 1;
+                }
+                depth = depth.saturating_sub(1);
+                prev_dot = false;
+                regex_allowed = true;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                prev_dot = false;
+                regex_allowed = true;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                prev_dot = false;
+                regex_allowed = false;
+            }
+            b'.' => {
+                prev_dot = true;
+                regex_allowed = false;
+            }
+            _ => {
+                prev_dot = false;
+                regex_allowed = true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn detect_input_type(
     explicit: Option<InputType>,
     path: Option<&Path>,
@@ -543,7 +780,7 @@ pub(crate) fn detect_input_type(
             return InputType::Commonjs;
         }
         if (ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("ts"))
-            && nearest_package_is_esm(p)
+            && (nearest_package_is_esm(p) || source_has_top_level_esm_syntax(bytes))
         {
             return InputType::Module;
         }

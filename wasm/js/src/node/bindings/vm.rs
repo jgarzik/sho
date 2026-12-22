@@ -29,6 +29,28 @@ pub(super) fn b_compile_cjs_wrapper(
     crate::compiler::eval_script_source(rt, &wrapped, false)
 }
 
+pub(super) fn b_is_file_esm(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let path = arg_str(rt, args, 0)?;
+    Ok(JsValue::from_bool(crate::node::loader::is_file_esm(
+        rt, &path,
+    )))
+}
+
+pub(super) fn b_require_esm_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let path = arg_str(rt, args, 0)?;
+    crate::modules::require_esm_entry(rt, &path)
+}
+
 pub(super) fn b_set_node_hooks(
     rt: &mut Runtime,
     _this: JsValue,

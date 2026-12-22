@@ -160,6 +160,9 @@ pub struct HostRuntimeHooks {
     /// Exposes `file://` URLs plus `filename`/`dirname` on `import.meta` for
     /// absolute host module paths.
     pub import_meta_file_urls: bool,
+    /// Implements `import.meta.resolve(specifier, parentUrl)` returning a
+    /// resolved URL or `node:` specifier string.
+    pub on_import_meta_resolve: Option<fn(&mut Runtime, &str, &str) -> JsResult<String>>,
     /// Preprocesses raw script/module source before parsing or registration
     /// (e.g. stripping Unix `#!` shebang lines in Node mode).
     pub on_preprocess_source: Option<fn(&str) -> &str>,

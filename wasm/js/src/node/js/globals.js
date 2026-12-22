@@ -1252,6 +1252,10 @@
   CjsModule._extensions['.cjs'] = CjsModule._extensions['.js'];
   CjsModule._extensions['.ts'] = CjsModule._extensions['.js'];
   CjsModule._extensions['.cts'] = CjsModule._extensions['.js'];
+  CjsModule._extensions['.mjs'] = function loadEsm(mod, filename) {
+    mod.exports = b.requireEsmSync(filename);
+  };
+  CjsModule._extensions['.mts'] = CjsModule._extensions['.mjs'];
   CjsModule._extensions['.json'] = function loadJson(mod, filename) {
     const bytes = b.fsReadFileSync(filename);
     mod.exports = JSON.parse(b.decodeBytes(bytes, 0, bytes.length, 'utf8'));
@@ -1279,10 +1283,14 @@
     CjsModule._cache[resolved] = mod;
     if (parent && parent.children) parent.children.push(mod);
     try {
-      const dot = resolved.lastIndexOf('.');
-      const ext = dot !== -1 ? resolved.slice(dot) : '.js';
-      const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
-      loader(mod, resolved);
+      if (b.isFileEsm(resolved)) {
+        mod.exports = b.requireEsmSync(resolved);
+      } else {
+        const dot = resolved.lastIndexOf('.');
+        const ext = dot !== -1 ? resolved.slice(dot) : '.js';
+        const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
+        loader(mod, resolved);
+      }
       mod.loaded = true;
     } catch (err) {
       delete CjsModule._cache[resolved];

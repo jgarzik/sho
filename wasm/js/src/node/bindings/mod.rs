@@ -43,8 +43,9 @@ use svc::{
     b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op, b_zlib_open,
 };
 use vm::{
-    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_node_manifest,
-    b_resolve_module, b_set_node_hooks, b_vm_run_in_context, b_vm_run_in_this_context,
+    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_is_file_esm,
+    b_node_manifest, b_require_esm_sync, b_resolve_module, b_set_node_hooks, b_vm_run_in_context,
+    b_vm_run_in_this_context,
 };
 
 use crate::ext::{HostClassOps, HostPropDescriptor, HostPropResult};
@@ -1574,6 +1575,8 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "resolveModule", b_resolve_module, 3);
     register_binding_fn(rt, r, "builtinModules", b_builtin_modules, 0);
     register_binding_fn(rt, r, "compileCjsWrapper", b_compile_cjs_wrapper, 2);
+    register_binding_fn(rt, r, "isFileEsm", b_is_file_esm, 1);
+    register_binding_fn(rt, r, "requireEsmSync", b_require_esm_sync, 1);
     register_binding_fn(rt, r, "setNodeHook", b_set_node_hooks, 2);
     register_binding_fn(rt, r, "vmRunInThisContext", b_vm_run_in_this_context, 2);
     register_binding_fn(rt, r, "vmRunInContext", b_vm_run_in_context, 3);

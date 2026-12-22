@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ast::{ExportDefaultKind, ImportSpecifier, Pattern, Program, Stmt, VarKind};
-use crate::gc::{JsFunction, JsObject, PropertyAttrs};
+use crate::gc::{BoundFnData, JsFunction, JsObject, ObjectKind, PropertyAttrs};
 use crate::intern::SYM_WK_TO_STRING_TAG;
 use crate::parser::parse_module_with_lazy;
 use crate::runtime::{ModuleExportTarget, ModuleRecord, ModuleStatus, Runtime};
@@ -701,6 +701,9 @@ fn link_new_modules_inner(
             let dn_val = rt.alloc_string(dn_str);
             rt.define_own_data_property(meta_ref, dn_sym, dn_val, PropertyAttrs::DATA_DEFAULT);
         }
+        if rt.host_hooks.on_import_meta_resolve.is_some() {
+            install_import_meta_resolve(rt, meta_ref, url_val)?;
+        }
 
         let deps = collect_module_deps(rt, spec, prog);
         rt.module_records.insert(
@@ -901,6 +904,171 @@ pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcR
     }
     evaluate_linked_module(rt, entry_spec)?;
     get_or_build_namespace(rt, entry_spec)
+}
+
+fn throw_module_coded_error(rt: &mut Runtime, code: &str, msg: &str) -> JsThrow {
+    let proto = rt.intrinsics.error_proto;
+    rt.throw_error(proto, "Error", msg);
+    let exc = rt.pending_exception;
+    if let Some(exc_ref) = exc.as_object_ref() {
+        let mut rt = rt.shadow_scope();
+        if rt.root(exc).is_ok() {
+            let code_v = rt.alloc_string(code.to_owned());
+            let sym_code = rt.interner.intern("code");
+            rt.define_own_data_property(exc_ref, sym_code, code_v, PropertyAttrs::DATA_DEFAULT);
+        }
+    }
+    JsThrow
+}
+
+fn check_graph_top_level_await(
+    rt: &mut Runtime,
+    spec: &str,
+    visited: &mut HashSet<String>,
+) -> JsResult<()> {
+    if !visited.insert(spec.to_owned()) {
+        return Ok(());
+    }
+    if rt.module_records.contains_key(spec) {
+        return Ok(());
+    }
+    if !rt.module_sources.contains_key(spec)
+        && let Some(load) = rt.host_hooks.on_load_module
+        && load(rt, spec)?
+    {
+        return Ok(());
+    }
+    let Some(raw_src) = rt.module_sources.get(spec).cloned() else {
+        return Ok(());
+    };
+    let src = if let Some(transform) = rt.host_hooks.on_transform_module_source {
+        transform(rt, spec, &raw_src)?
+    } else {
+        raw_src
+    };
+    if crate::ts_strip::has_top_level_await(&src) {
+        return Err(throw_module_coded_error(
+            rt,
+            "ERR_REQUIRE_ASYNC_MODULE",
+            &format!(
+                "require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, check '{spec}'"
+            ),
+        ));
+    }
+    if let Ok(prog) = parse_module_with_lazy(&src, rt.lazy_parse_config) {
+        let deps = collect_module_deps(rt, spec, &prog);
+        for dep in deps {
+            check_graph_top_level_await(rt, &dep, visited)?;
+        }
+    }
+    Ok(())
+}
+
+/// Synchronously loads and evaluates an ES module graph for CommonJS
+/// `require(esm)` (Node 22.12+ / 24 parity).
+///
+/// Rejects live cycles with `ERR_REQUIRE_CYCLE_MODULE` and top-level `await`
+/// graphs with `ERR_REQUIRE_ASYNC_MODULE`. Returns the `'module.exports'`
+/// export value if explicitly exported, otherwise the Module Namespace Object.
+pub fn require_esm_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<JsValue> {
+    if let Some(rec) = rt.module_records.get(entry_spec) {
+        match rec.status {
+            ModuleStatus::Linking | ModuleStatus::Evaluating => {
+                return Err(throw_module_coded_error(
+                    rt,
+                    "ERR_REQUIRE_CYCLE_MODULE",
+                    &format!("Cannot require() ES Module '{entry_spec}' in a cycle."),
+                ));
+            }
+            ModuleStatus::Errored => {
+                rt.pending_exception = rec.error;
+                return Err(JsThrow);
+            }
+            ModuleStatus::Evaluated => {
+                let ns_ref = get_or_build_namespace(rt, entry_spec)?;
+                return extract_require_esm_result(rt, ns_ref);
+            }
+            ModuleStatus::Unlinked | ModuleStatus::Linked => {}
+        }
+    }
+
+    let mut visited = HashSet::default();
+    check_graph_top_level_await(rt, entry_spec, &mut visited)?;
+    let ns_ref = evaluate_module_entry(rt, entry_spec)?;
+    extract_require_esm_result(rt, ns_ref)
+}
+
+fn extract_require_esm_result(rt: &mut Runtime, ns_ref: GcRef) -> JsResult<JsValue> {
+    let sym_mod_exports = rt.interner.intern("module.exports");
+    if rt.has_own_property(ns_ref, sym_mod_exports) {
+        return rt.get_property_sym(JsValue::from_object(ns_ref), sym_mod_exports);
+    }
+    Ok(JsValue::from_object(ns_ref))
+}
+
+fn import_meta_resolve_host_fn(
+    rt: &mut Runtime,
+    this_val: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let Some(resolver) = rt.host_hooks.on_import_meta_resolve else {
+        rt.throw_type_error("import.meta.resolve is not available in this host");
+        return Err(JsThrow);
+    };
+    let Some(&spec_val) = args.first() else {
+        rt.throw_type_error("import.meta.resolve requires a specifier argument");
+        return Err(JsThrow);
+    };
+    let specifier = rt.to_string_rust(spec_val)?;
+    let parent = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => rt.to_string_rust(v)?,
+        _ => rt.to_string_rust(this_val)?,
+    };
+    let resolved = resolver(rt, &specifier, &parent)?;
+    Ok(rt.alloc_string(resolved))
+}
+
+/// Installs a bound `import.meta.resolve(specifier, parent?)` method on `meta_ref`
+/// so both `import.meta.resolve('./x')` and detached `const r = import.meta.resolve; r('./x')`
+/// resolve relative to `url_val`.
+pub(crate) fn install_import_meta_resolve(
+    rt: &mut Runtime,
+    meta_ref: GcRef,
+    url_val: JsValue,
+) -> JsResult<()> {
+    let mut rt = rt.shadow_scope();
+    rt.root(JsValue::from_object(meta_ref))?;
+    rt.root(url_val)?;
+    let fn_id = rt.register_host_fn(import_meta_resolve_host_fn);
+    let target_ref = rt.alloc_host_fn("resolve", fn_id, 1, false);
+    rt.root(JsValue::from_object(target_ref))?;
+    let mut bound_obj = JsObject::new_ordinary(Some(rt.intrinsics.function_proto));
+    bound_obj.kind = ObjectKind::Function(JsFunction::Bound(Box::new(BoundFnData {
+        target: target_ref,
+        bound_this: url_val,
+        bound_args: Vec::new(),
+    })));
+    let bound_ref = rt.heap.alloc_object(bound_obj);
+    rt.root(JsValue::from_object(bound_ref))?;
+    let name_sym = rt.interner.intern("name");
+    let name_v = rt.alloc_string("resolve");
+    rt.define_own_data_property(bound_ref, name_sym, name_v, PropertyAttrs::CONFIGURABLE);
+    let len_sym = rt.interner.intern("length");
+    rt.define_own_data_property(
+        bound_ref,
+        len_sym,
+        JsValue::from_i32(1),
+        PropertyAttrs::CONFIGURABLE,
+    );
+    let resolve_sym = rt.interner.intern("resolve");
+    rt.define_own_data_property(
+        meta_ref,
+        resolve_sym,
+        JsValue::from_object(bound_ref),
+        PropertyAttrs::DATA_DEFAULT,
+    );
+    Ok(())
 }
 
 /// Evaluates an ES2020 dynamic `import(specifier)` expression, returning a

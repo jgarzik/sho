@@ -916,6 +916,9 @@ pub fn synthesize_evaluated_module_record(
     let url_sym = rt.interner.intern("url");
     let url_val = rt.alloc_string(url_str);
     rt.define_own_data_property(meta_ref, url_sym, url_val, PropertyAttrs::DATA_DEFAULT);
+    if rt.host_hooks.on_import_meta_resolve.is_some() {
+        crate::modules::install_import_meta_resolve(&mut rt, meta_ref, url_val)?;
+    }
 
     rt.module_records.insert(
         spec.to_owned(),
@@ -1009,10 +1012,20 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
         return Ok(true);
     }
 
-    // 4. CommonJS interop (`.cjs`, `.cts`, or `.js`/`.ts` without `"type": "module"`)
+    // 4. CommonJS interop (`.cjs`, `.cts`, or `.js`/`.ts` without `"type": "module"`
+    //    and without top-level ESM syntax)
+    let is_ambig = spec.ends_with(".js") || spec.ends_with(".ts");
+    let ambig_text = if is_ambig && !nearest_package_is_esm(rt, spec) {
+        read_text_file(rt, spec)
+    } else {
+        None
+    };
+    let ambig_is_esm = ambig_text
+        .as_deref()
+        .is_some_and(crate::ts_strip::has_top_level_esm_syntax);
     let is_cjs = spec.ends_with(".cjs")
         || spec.ends_with(".cts")
-        || ((spec.ends_with(".js") || spec.ends_with(".ts")) && !nearest_package_is_esm(rt, spec));
+        || (is_ambig && !nearest_package_is_esm(rt, spec) && !ambig_is_esm);
     if is_cjs {
         crate::node::ensure_node_globals_loaded(rt)?;
         let req_fn = crate::node::node_state(rt)
@@ -1030,11 +1043,99 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
     }
 
     // 5. ES Module source from host filesystem
-    let Some(text) = read_text_file(rt, spec) else {
+    let Some(text) = ambig_text.or_else(|| read_text_file(rt, spec)) else {
         rt.throw_syntax_error(&format!("Cannot find module '{spec}'"));
         return Err(JsThrow);
     };
     let clean = strip_shebang(&text).to_owned();
     rt.module_sources.insert(spec.to_owned(), clean);
     Ok(false)
+}
+
+/// Returns `true` if `abs_path` should be loaded as an ES module (explicit
+/// `.mjs`/`.mts`, nearest `package.json` `"type": "module"`, or Node 23+
+/// automatic top-level ESM syntax detection for `.js`/`.ts`).
+pub fn is_file_esm(rt: &Runtime, abs_path: &str) -> bool {
+    if abs_path.ends_with(".mjs") || abs_path.ends_with(".mts") {
+        return true;
+    }
+    if abs_path.ends_with(".cjs")
+        || abs_path.ends_with(".cts")
+        || abs_path.ends_with(".json")
+        || abs_path.ends_with(".wasm")
+    {
+        return false;
+    }
+    if nearest_package_is_esm(rt, abs_path) {
+        return true;
+    }
+    read_text_file(rt, abs_path).is_some_and(|text| {
+        let clean = strip_shebang(&text);
+        crate::ts_strip::has_top_level_esm_syntax(clean)
+            || crate::ts_strip::has_top_level_await(clean)
+    })
+}
+
+/// Implements `import.meta.resolve(specifier, parentUrl)` in Node mode.
+///
+/// Matches WHATWG / Node 20+ semantics: relative and `file://` URL specifiers
+/// resolve lexically against `parent_url` without checking disk existence,
+/// while bare package specifiers and `#imports` resolve via `resolve_module`
+/// and throw `ERR_MODULE_NOT_FOUND` when unresolvable.
+pub fn import_meta_resolve_node(
+    rt: &mut Runtime,
+    specifier: &str,
+    parent_url: &str,
+) -> JsResult<String> {
+    if specifier.starts_with("node:") {
+        return Ok(specifier.to_owned());
+    }
+    if is_builtin_module(specifier) {
+        return Ok(format!("node:{specifier}"));
+    }
+    let parent_path = strip_file_url(parent_url);
+    let parent_dir = if parent_path.starts_with('/') {
+        dirname_posix(&parent_path).to_owned()
+    } else {
+        crate::node::node_state(rt)
+            .map(|n| n.cwd().to_owned())
+            .unwrap_or_else(|| "/".to_owned())
+    };
+    if specifier.starts_with("file://") {
+        let norm = normalize_posix_path(&strip_file_url(specifier));
+        return Ok(crate::modules::path_to_file_url_string(&norm));
+    }
+    if specifier == "."
+        || specifier == ".."
+        || specifier.starts_with('/')
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+    {
+        let joined = if specifier.starts_with('/') {
+            normalize_posix_path(specifier)
+        } else if parent_dir == "/" {
+            normalize_posix_path(&format!("/{specifier}"))
+        } else {
+            normalize_posix_path(&format!("{parent_dir}/{specifier}"))
+        };
+        return Ok(crate::modules::path_to_file_url_string(&joined));
+    }
+    match resolve_module(rt, specifier, &parent_dir, true) {
+        Ok(resolved) => {
+            if resolved.starts_with("node:") {
+                Ok(resolved)
+            } else {
+                Ok(crate::modules::path_to_file_url_string(&resolved))
+            }
+        }
+        Err(err) => {
+            let code = if err.code == "MODULE_NOT_FOUND" {
+                "ERR_MODULE_NOT_FOUND"
+            } else {
+                err.code
+            };
+            let proto = rt.intrinsics.error_proto;
+            Err(throw_coded_error(rt, proto, "Error", code, &err.message))
+        }
+    }
 }

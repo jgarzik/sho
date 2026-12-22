@@ -12,7 +12,8 @@ use crate::node::event_loop::{
 use crate::node::globals::{ensure_node_globals_loaded, install_lazy_globals};
 use crate::node::io::{normalize_posix_path, strip_shebang};
 use crate::node::loader::{
-    load_node_esm_or_synthetic, preprocess_ts_source, resolve_node_esm_specifier,
+    import_meta_resolve_node, load_node_esm_or_synthetic, preprocess_ts_source,
+    resolve_node_esm_specifier,
 };
 use crate::node::manifest::NODE_BUNDLE_SOURCES;
 use crate::node::state::{NodeBootConfig, NodeState, node_state, node_state_mut};
@@ -40,6 +41,7 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     rt.host_hooks.on_resolve_module = Some(resolve_node_esm_specifier);
     rt.host_hooks.on_load_module = Some(load_node_esm_or_synthetic);
     rt.host_hooks.import_meta_file_urls = true;
+    rt.host_hooks.on_import_meta_resolve = Some(import_meta_resolve_node);
     rt.host_hooks.on_preprocess_source = Some(strip_shebang);
     rt.host_hooks.on_transform_module_source = Some(preprocess_ts_source);
     rt.host_hooks.on_run_script_entry = Some(try_run_cjs_entry);

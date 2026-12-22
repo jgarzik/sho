@@ -856,3 +856,87 @@ console.log(JSON.stringify({
     );
     assert_ne!(disabled.status.code(), Some(0));
 }
+
+#[test]
+fn ab_require_esm_import_meta_resolve_and_esm_syntax_detection() {
+    let tmp = TempDir::new("require_esm");
+    fs::write(
+        tmp.path().join("sync_mod.mjs"),
+        "export const answer = 42;\nexport default 'hello-esm';\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("ts_esm.mts"),
+        "export const doubled = (n: number): number => n * 2;\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("tla.mjs"),
+        "await Promise.resolve();\nexport const asyncVal = 1;\n",
+    )
+    .unwrap();
+    // Ambiguous `.js` without `"type": "module"` using ESM syntax
+    fs::write(
+        tmp.path().join("ambig.js"),
+        "import { answer } from './sync_mod.mjs';\nexport const plusOne = answer + 1;\n",
+    )
+    .unwrap();
+
+    // 1. CJS `require(esm)` + `ERR_REQUIRE_ASYNC_MODULE` + ambiguous `.js` ESM detection
+    let cjs_entry = tmp.path().join("req_esm.cjs");
+    fs::write(
+        &cjs_entry,
+        r#"
+const syncMod = require('./sync_mod.mjs');
+const tsEsm = require('./ts_esm.mts');
+const ambig = require('./ambig.js');
+let tlaCode = null;
+try {
+  require('./tla.mjs');
+} catch (e) {
+  tlaCode = e.code;
+}
+console.log(JSON.stringify({
+  answer: syncMod.answer,
+  def: syncMod.default,
+  tag: syncMod[Symbol.toStringTag],
+  doubled: tsEsm.doubled(21),
+  plusOne: ambig.plusOne,
+  tlaCode,
+}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&cjs_entry, &[], 0, None);
+
+    // 2. Direct execution of ambiguous `.js` file (auto-detected as ESM) + `import.meta.resolve`
+    let ambig_entry = tmp.path().join("auto_esm.js");
+    fs::write(
+        &ambig_entry,
+        r#"
+import { plusOne } from './ambig.js';
+const detachedResolve = import.meta.resolve;
+const resolvedRel = detachedResolve('./sync_mod.mjs');
+const resolvedMissingRel = import.meta.resolve('./does-not-exist-xyz.mjs');
+const resolvedFs = import.meta.resolve('node:fs');
+const resolvedPath = import.meta.resolve('path');
+let missingBareCode = null;
+try {
+  import.meta.resolve('does-not-exist-bare-pkg-xyz');
+} catch (e) {
+  missingBareCode = e.code;
+}
+console.log(JSON.stringify({
+  plusOne,
+  relEnds: resolvedRel.endsWith('/sync_mod.mjs'),
+  relFile: resolvedRel.startsWith('file://'),
+  missingRelEnds: resolvedMissingRel.endsWith('/does-not-exist-xyz.mjs'),
+  resolvedFs,
+  resolvedPath,
+  missingBareCode,
+}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&ambig_entry, &[], 0, None);
+}
