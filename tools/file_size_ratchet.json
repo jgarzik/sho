@@ -20,7 +20,6 @@
     "wasm/js/src/typed_array.rs": 2958,
     "wasm/js/src/wasm_api.rs": 2864,
     "wasm/regexp/src/parser.rs": 2109,
-    "wasm/wasi/src/async_abi.rs": 3448,
     "wasm/wasi/src/canon.rs": 2408,
     "wasm/wasi/src/component.rs": 2732,
     "wasm/wasi/src/http.rs": 2572,
