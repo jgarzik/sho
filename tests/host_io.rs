@@ -17,15 +17,17 @@ use shoken::abi::{
     FS_FSYNC_DATA, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_READ, FS_OPEN_TRUNC,
     FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_WRITE_APPEND,
     MAX_IO_CHUNK_BYTES, MAX_RANDOM_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6,
-    NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_NODELAY, NET_OPT_REUSEADDR, NET_SHUT_WR, NET_SOCK_DGRAM,
-    NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR,
-    NET_SOCKOPT_SET, OP_CANCEL, OP_DNS_RESOLVE, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ,
-    OP_FS_READDIR, OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK, OP_FS_WRITE, OP_IO_CLOSE, OP_IPC_SEND,
-    OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND,
-    OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN,
-    OP_PROC_WAIT, OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV,
-    PROC_INFO_STDIO, PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, RING_ECANCELED, RING_EINVAL,
-    RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK,
+    NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_IP_ADD_MEMBERSHIP, NET_OPT_IP_DROP_MEMBERSHIP,
+    NET_OPT_IP_MULTICAST_LOOP, NET_OPT_IP_MULTICAST_TTL, NET_OPT_NODELAY, NET_OPT_REUSEADDR,
+    NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR,
+    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL, OP_DNS_RESOLVE, OP_FS_CHMOD, OP_FS_FSYNC,
+    OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK,
+    OP_FS_WRITE, OP_IO_CLOSE, OP_IPC_SEND, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT,
+    OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT,
+    OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT, OP_RANDOM_BYTES, OP_TIMEOUT,
+    PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO, PROC_SPAWN_IPC_CHANNEL,
+    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, RING_EBUFFER_TOO_SMALL, RING_ECANCELED,
+    RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK,
 };
 use shoken::{CapTable, DomainSpec, Engine, Kernel, NetPolicy, ProcPolicy, Rights, Val};
 
@@ -2464,4 +2466,312 @@ fn host_io_fs_write_append_appends_at_eof_without_o_append() {
         fs::read(tmp.path().join("log.txt")).unwrap(),
         b"hello-world!world!"
     );
+}
+
+#[test]
+fn fs_chmod_confinement_fchmod_and_suid_masking() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new("fs-chmod");
+    let target = tmp.path().join("f.txt");
+    fs::write(&target, b"hi").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink("/etc/hosts", tmp.path().join("escape_link")).unwrap();
+
+    let open_rw = FS_OPEN_READ | FS_OPEN_WRITE;
+    let m_4750 = 0o4750u64;
+    let m_600 = 0o600u64;
+    let m_644 = 0o644u64;
+    let m_640 = 0o640u64;
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x200) "f.txt")
+          (data (i32.const 0x220) "escape_link")
+          (data (i32.const 0x240) "../outside")
+
+          (func $do1 (param $op i32) (param $flags i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+            (i32.store16 (i32.const 0) (local.get $op))
+            (i32.store16 (i32.const 2) (local.get $flags))
+            (i32.store   (i32.const 4) (local.get $h))
+            (i32.store   (i32.const 8) (local.get $ptr))
+            (i32.store   (i32.const 12) (local.get $len))
+            (i64.store   (i32.const 16) (local.get $arg))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x108))
+          )
+
+          (func (export "run") (param $rw_dir i32) (param $ro_dir i32) (result i32)
+            (local $f i32)
+            ;; 1. Path chmod with SUID bit (0o4750) -> masked to 0o750.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $rw_dir)
+                (i32.const 0x200) (i32.const 5) (i64.const {m_4750})) (i32.const {RING_OK}))
+              (then (return (i32.const -1))))
+            ;; Verify via OP_FS_STAT that mode bits are exactly 0o750 (SUID stripped).
+            (i32.store (i32.const 0x300) (i32.const 0x200))
+            (i32.store (i32.const 0x304) (i32.const 5))
+            (i32.store (i32.const 0x308) (i32.const 0x400))
+            (i32.store (i32.const 0x30c) (i32.const {FS_STAT_RECORD_SIZE}))
+            (if (i32.ne (call $do1 (i32.const {OP_FS_STAT}) (i32.const 0) (local.get $rw_dir)
+                (i32.const 0x300) (i32.const 16) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -11))))
+            ;; st_mode is u32 at offset 28 of StatRecord; (mode & 0o7777) == 0o750 (488).
+            (if (i32.ne (i32.and (i32.load (i32.const 0x41c)) (i32.const 4095)) (i32.const 488))
+              (then (return (i32.const -12))))
+            ;; 2. Symlink escape MUST fail with RING_EPERM.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $rw_dir)
+                (i32.const 0x220) (i32.const 11) (i64.const {m_600})) (i32.const {RING_EPERM}))
+              (then (return (i32.const -2))))
+            ;; 3. Dot-dot traversal escape MUST fail with RING_EPERM.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $rw_dir)
+                (i32.const 0x240) (i32.const 10) (i64.const {m_600})) (i32.const {RING_EPERM}))
+              (then (return (i32.const -3))))
+            ;; 4. Read-only directory capability MUST fail with RING_EPERM.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $ro_dir)
+                (i32.const 0x200) (i32.const 5) (i64.const {m_644})) (i32.const {RING_EPERM}))
+              (then (return (i32.const -4))))
+            ;; 5. Open file + fd-based fchmod (len == 0) -> 0o640.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_OPENAT}) (i32.const {open_rw}) (local.get $rw_dir)
+                (i32.const 0x200) (i32.const 5) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -5))))
+            (local.set $f (i32.load (i32.const 0x10c)))
+            (if (i32.ne (call $do1 (i32.const {OP_FS_CHMOD}) (i32.const 0) (local.get $f)
+                (i32.const 0) (i32.const 0) (i64.const {m_640})) (i32.const {RING_OK}))
+              (then (return (i32.const -6))))
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $f) (i32.const 0) (i32.const 0) (i64.const 0)))
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+
+    let kernel = Kernel::new(1);
+    let mut caps = CapTable::new();
+    let rw_dir = caps
+        .insert_dir(tmp.path(), Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let ro_dir = caps
+        .insert_dir(tmp.path(), Rights::FS_READ.union(Rights::FS_STAT))
+        .unwrap()
+        .unwrap();
+    let mut spec = DomainSpec::new(compile_wat(&wat), "run");
+    spec.args = vec![Val::I32(rw_dir.raw() as i32), Val::I32(ro_dir.raw() as i32)];
+    spec.caps = caps;
+    let out = kernel
+        .spawn(spec)
+        .unwrap()
+        .join_timeout(Duration::from_secs(5))
+        .expect("fs_chmod finished");
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o640);
+}
+
+#[test]
+fn udp_multicast_sockopts_and_policy_enforcement() {
+    let sock_flags = NET_AF_INET | NET_SOCK_DGRAM;
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          ;; ip_mreq: multicast 224.0.0.251 + iface 127.0.0.1
+          (data (i32.const 0x300) "\e0\00\00\fb\7f\00\00\01")
+
+          (func $do1 (param $op i32) (param $flags i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+            (i32.store16 (i32.const 0) (local.get $op))
+            (i32.store16 (i32.const 2) (local.get $flags))
+            (i32.store   (i32.const 4) (local.get $h))
+            (i32.store   (i32.const 8) (local.get $ptr))
+            (i32.store   (i32.const 12) (local.get $len))
+            (i64.store   (i32.const 16) (local.get $arg))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x108))
+          )
+
+          (func (export "run") (param $expect_join_ok i32) (result i32)
+            (local $s i32)
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKET}) (i32.const {sock_flags}) (i32.const 0)
+                (i32.const 0) (i32.const 0) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -1))))
+            (local.set $s (i32.load (i32.const 0x10c)))
+
+            ;; Set and get IP_MULTICAST_TTL = 4
+            (i32.store (i32.const 0x200) (i32.const 4))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s)
+                (i32.const 0x200) (i32.const 4) (i64.const {NET_OPT_IP_MULTICAST_TTL})) (i32.const {RING_OK}))
+              (then (return (i32.const -2))))
+            (i32.store (i32.const 0x204) (i32.const 0))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_GET}) (local.get $s)
+                (i32.const 0x204) (i32.const 4) (i64.const {NET_OPT_IP_MULTICAST_TTL})) (i32.const {RING_OK}))
+              (then (return (i32.const -3))))
+            (if (i32.ne (i32.load (i32.const 0x204)) (i32.const 4))
+              (then (return (i32.const -4))))
+
+            ;; Set IP_MULTICAST_LOOP = 1
+            (i32.store (i32.const 0x208) (i32.const 1))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s)
+                (i32.const 0x208) (i32.const 4) (i64.const {NET_OPT_IP_MULTICAST_LOOP})) (i32.const {RING_OK}))
+              (then (return (i32.const -5))))
+
+            ;; GET on write-only IP_ADD_MEMBERSHIP MUST fail with RING_EINVAL
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_GET}) (local.get $s)
+                (i32.const 0x300) (i32.const 8) (i64.const {NET_OPT_IP_ADD_MEMBERSHIP})) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -6))))
+
+            ;; IP_ADD_MEMBERSHIP: RING_EPERM under loopback_only, RING_OK + DROP under allow_all
+            (if (local.get $expect_join_ok)
+              (then
+                (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s)
+                    (i32.const 0x300) (i32.const 8) (i64.const {NET_OPT_IP_ADD_MEMBERSHIP})) (i32.const {RING_OK}))
+                  (then (return (i32.const -7))))
+                (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s)
+                    (i32.const 0x300) (i32.const 8) (i64.const {NET_OPT_IP_DROP_MEMBERSHIP})) (i32.const {RING_OK}))
+                  (then (return (i32.const -8)))))
+              (else
+                (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKOPT}) (i32.const {NET_SOCKOPT_SET}) (local.get $s)
+                    (i32.const 0x300) (i32.const 8) (i64.const {NET_OPT_IP_ADD_MEMBERSHIP})) (i32.const {RING_EPERM}))
+                  (then (return (i32.const -9))))))
+
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $s) (i32.const 0) (i32.const 0) (i64.const 0)))
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+
+    let module = compile_wat(&wat);
+    let kernel = Kernel::new(1);
+
+    // 1. loopback_only MUST block joining 224.0.0.251.
+    let mut caps_lo = CapTable::new();
+    caps_lo.set_net_policy(NetPolicy::loopback_only());
+    let mut spec_lo = DomainSpec::new(Arc::clone(&module), "run");
+    spec_lo.args = vec![Val::I32(0)];
+    spec_lo.caps = caps_lo;
+    let out_lo = kernel
+        .spawn(spec_lo)
+        .unwrap()
+        .join_timeout(Duration::from_secs(5))
+        .expect("loopback policy check finished");
+    assert_eq!(out_lo.result, Ok(vec![Val::I32(1)]));
+
+    // 2. allow_all allows join + drop on loopback interface.
+    let mut caps_all = CapTable::new();
+    caps_all.set_net_policy(NetPolicy::allow_all());
+    let mut spec_all = DomainSpec::new(module, "run");
+    spec_all.args = vec![Val::I32(1)];
+    spec_all.caps = caps_all;
+    let out_all = kernel
+        .spawn(spec_all)
+        .unwrap()
+        .join_timeout(Duration::from_secs(5))
+        .expect("allow_all multicast check finished");
+    assert_eq!(out_all.result, Ok(vec![Val::I32(1)]));
+}
+
+#[test]
+fn proc_spawn_ipc_channel_socketpair_roundtrip() {
+    let script = "read line <&3; printf '%s:%s' \"$NODE_CHANNEL_FD\" \"$line\" >&3";
+    let argv = format!("-c\0{script}\0");
+    let prog = "/bin/sh";
+    let flags = PROC_SPAWN_IPC_CHANNEL;
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0x1000) "{prog}")
+          (data (i32.const 0x1100) "-c\00read line <&3; printf '%s:%s' \"$NODE_CHANNEL_FD\" \"$line\" >&3\00")
+          (data (i32.const 0x1300) "ping\0a")
+
+          (func $do1 (param $op i32) (param $flags i32) (param $h i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+            (i32.store16 (i32.const 0) (local.get $op))
+            (i32.store16 (i32.const 2) (local.get $flags))
+            (i32.store   (i32.const 4) (local.get $h))
+            (i32.store   (i32.const 8) (local.get $ptr))
+            (i32.store   (i32.const 12) (local.get $len))
+            (i64.store   (i32.const 16) (local.get $arg))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x108))
+          )
+
+          (func (export "run") (result i32)
+            (local $proc_h i32)
+            (local $ipc_h i32)
+            (local $n i32)
+            ;; 20-byte out buffer MUST be rejected when PROC_SPAWN_IPC_CHANNEL is set.
+            (i32.store (i32.const 0x200) (i32.const 0x1000))
+            (i32.store (i32.const 0x204) (i32.const {prog_len}))
+            (i32.store (i32.const 0x208) (i32.const 0x1100))
+            (i32.store (i32.const 0x20c) (i32.const {argv_len}))
+            (i32.store (i32.const 0x210) (i32.const 0))
+            (i32.store (i32.const 0x214) (i32.const 0))
+            (i32.store (i32.const 0x218) (i32.const 0))
+            (i32.store (i32.const 0x21c) (i32.const 0))
+            (i32.store (i32.const 0x220) (i32.const 0x2000))
+            (i32.store (i32.const 0x224) (i32.const 20))
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const {flags}) (i32.const 0)
+                (i32.const 0x200) (i32.const 40) (i64.const 0)) (i32.const {RING_EBUFFER_TOO_SMALL}))
+              (then (return (i32.const -1))))
+
+            ;; 24-byte out buffer succeeds and returns ipc_h at offset 20.
+            (i32.store (i32.const 0x224) (i32.const 24))
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const {flags}) (i32.const 0)
+                (i32.const 0x200) (i32.const 40) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -2))))
+            (local.set $proc_h (i32.load (i32.const 0x2000)))
+            (local.set $ipc_h (i32.load (i32.const 0x2014)))
+            (if (i32.eqz (local.get $ipc_h)) (then (return (i32.const -3))))
+
+            ;; Write "ping\n" to child over IPC socketpair.
+            (if (i32.ne (call $do1 (i32.const {OP_FS_WRITE}) (i32.const 0) (local.get $ipc_h)
+                (i32.const 0x1300) (i32.const 5) (i64.const -1)) (i32.const 5))
+              (then (return (i32.const -4))))
+
+            ;; Read "3:ping" (6 bytes) back from child over same bidirectional fd.
+            (local.set $n (call $do1 (i32.const {OP_FS_READ}) (i32.const 0) (local.get $ipc_h)
+                (i32.const 0x2200) (i32.const 64) (i64.const -1)))
+            (if (i32.ne (local.get $n) (i32.const 6)) (then (return (i32.const -5))))
+            ;; Check '3' ':' 'p' 'i' 'n' 'g'
+            (if (i32.ne (i32.load8_u (i32.const 0x2200)) (i32.const 51)) (then (return (i32.const -6))))
+            (if (i32.ne (i32.load8_u (i32.const 0x2201)) (i32.const 58)) (then (return (i32.const -7))))
+            (if (i32.ne (i32.load8_u (i32.const 0x2202)) (i32.const 112)) (then (return (i32.const -8))))
+            (if (i32.ne (i32.load8_u (i32.const 0x2205)) (i32.const 103)) (then (return (i32.const -9))))
+
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $ipc_h) (i32.const 0) (i32.const 0) (i64.const 0)))
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_WAIT}) (i32.const 0) (local.get $proc_h)
+                (i32.const 0) (i32.const 0) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -10))))
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $proc_h) (i32.const 0) (i32.const 0) (i64.const 0)))
+            (i32.const 1)
+          )
+        )
+        "#,
+        prog_len = prog.len(),
+        argv_len = argv.len(),
+    );
+
+    let kernel = Kernel::new(1);
+    let mut caps = CapTable::new();
+    caps.set_proc_policy(ProcPolicy {
+        allow_spawn: true,
+        allowed_programs: vec![PathBuf::from("/bin/sh")],
+        max_children: 4,
+        ..ProcPolicy::default()
+    });
+    let mut spec = DomainSpec::new(compile_wat(&wat), "run");
+    spec.caps = caps;
+    let out = kernel
+        .spawn(spec)
+        .unwrap()
+        .join_timeout(Duration::from_secs(5))
+        .expect("proc_spawn ipc channel finished");
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
 }

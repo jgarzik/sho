@@ -881,25 +881,26 @@ pub(crate) struct SpawnedChild {
     pub stdin_pipe: Option<OwnedFd>,
     pub stdout_pipe: Option<OwnedFd>,
     pub stderr_pipe: Option<OwnedFd>,
+    pub ipc_pipe: Option<OwnedFd>,
 }
 
-fn relocate_above_stdio(fd: OwnedFd) -> Result<OwnedFd, i32> {
-    if fd.as_raw_fd() >= 3 {
+fn relocate_above_min(fd: OwnedFd, min_fd: RawFd) -> Result<OwnedFd, i32> {
+    if fd.as_raw_fd() >= min_fd {
         return Ok(fd);
     }
-    // SAFETY: `F_DUPFD_CLOEXEC` with minimum fd 3 ensures `dup2(..., 0/1/2)` in
+    // SAFETY: `F_DUPFD_CLOEXEC` with `min_fd` ensures `dup2(..., 0..min_fd)` in
     // the forked child can never clobber another child fd or retain `FD_CLOEXEC`.
-    let new_fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    let new_fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd) };
     if new_fd < 0 {
         return Err(io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::EIO));
     }
-    // SAFETY: `new_fd` is a fresh close-on-exec fd >= 3.
+    // SAFETY: `new_fd` is a fresh close-on-exec fd >= `min_fd`.
     Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
 }
 
-fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), i32> {
+fn make_cloexec_pipe(min_fd: RawFd) -> Result<(OwnedFd, OwnedFd), i32> {
     let mut fds = [0i32; 2];
     // SAFETY: Valid 2-element fd array for `pipe2`.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
@@ -909,14 +910,43 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), i32> {
     }
     // SAFETY: Kernel returned two open close-on-exec descriptors.
     let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    Ok((relocate_above_stdio(r)?, relocate_above_stdio(w)?))
+    Ok((
+        relocate_above_min(r, min_fd)?,
+        relocate_above_min(w, min_fd)?,
+    ))
 }
 
-/// Spawns `program` with explicit `args`, `env`, optional `cwd_fd`, and optional
-/// stdin/stdout/stderr pipes, returning a race-free Linux `pidfd`.
+fn make_cloexec_ipc_socketpair(min_fd: RawFd) -> Result<(OwnedFd, OwnedFd), i32> {
+    let mut fds = [0i32; 2];
+    // SAFETY: Valid 2-element fd array for `socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC)`.
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
+    }
+    // SAFETY: Kernel returned two open close-on-exec AF_UNIX stream descriptors.
+    let (parent, child) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // Relocate the child end >= `min_fd` (4) so `dup2(child_ipc_fd, 3)` is
+    // guaranteed not to be a no-op that leaves `FD_CLOEXEC` set.
+    Ok((parent, relocate_above_min(child, min_fd)?))
+}
+
+/// Spawns `program` with explicit `args`, `env`, optional `cwd_fd`, optional
+/// stdin/stdout/stderr pipes, and an optional bidirectional `AF_UNIX` IPC
+/// socketpair inherited on child fd 3 (`NODE_CHANNEL_FD=3`), returning a
+/// race-free Linux `pidfd`.
 ///
 /// Unrequested stdio descriptors are redirected to `/dev/null` so the child
 /// never accidentally inherits the host process's terminal/pipes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_child_with_pidfd(
     program: &CString,
     args: &[CString],
@@ -925,7 +955,9 @@ pub(crate) fn spawn_child_with_pidfd(
     pipe_stdin: bool,
     pipe_stdout: bool,
     pipe_stderr: bool,
+    ipc_channel: bool,
 ) -> Result<SpawnedChild, i32> {
+    let min_fd: RawFd = if ipc_channel { 4 } else { 3 };
     let mut argv_ptrs: Vec<*const libc::c_char> = Vec::with_capacity(args.len() + 2);
     argv_ptrs.push(program.as_ptr());
     for a in args {
@@ -940,20 +972,26 @@ pub(crate) fn spawn_child_with_pidfd(
     envp_ptrs.push(std::ptr::null());
 
     let (stdin_r, stdin_w) = if pipe_stdin {
-        let (r, w) = make_cloexec_pipe()?;
+        let (r, w) = make_cloexec_pipe(min_fd)?;
         (Some(r), Some(w))
     } else {
         (None, None)
     };
     let (stdout_r, stdout_w) = if pipe_stdout {
-        let (r, w) = make_cloexec_pipe()?;
+        let (r, w) = make_cloexec_pipe(min_fd)?;
         (Some(r), Some(w))
     } else {
         (None, None)
     };
     let (stderr_r, stderr_w) = if pipe_stderr {
-        let (r, w) = make_cloexec_pipe()?;
+        let (r, w) = make_cloexec_pipe(min_fd)?;
         (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+    let (ipc_parent, ipc_child) = if ipc_channel {
+        let (p, c) = make_cloexec_ipc_socketpair(min_fd)?;
+        (Some(p), Some(c))
     } else {
         (None, None)
     };
@@ -967,17 +1005,19 @@ pub(crate) fn spawn_child_with_pidfd(
                 .unwrap_or(libc::EIO));
         }
         // SAFETY: Fresh valid fd returned by `open`.
-        Some(relocate_above_stdio(unsafe { OwnedFd::from_raw_fd(fd) })?)
+        Some(relocate_above_min(
+            unsafe { OwnedFd::from_raw_fd(fd) },
+            min_fd,
+        )?)
     } else {
         None
     };
 
-    // Relocate optional `cwd_fd` above 0..=2 so `dup2` cannot clobber it if host
-    // closed stdin/stdout/stderr.
+    // Relocate optional `cwd_fd` above `0..min_fd` so `dup2` cannot clobber it.
     let relocated_cwd = match cwd_fd {
-        Some(fd) if fd < 3 => {
-            // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open borrowed dir fd above 2.
-            let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        Some(fd) if fd < min_fd => {
+            // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open borrowed dir fd >= `min_fd`.
+            let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min_fd) };
             if n < 0 {
                 return Err(io::Error::last_os_error()
                     .raw_os_error()
@@ -992,7 +1032,7 @@ pub(crate) fn spawn_child_with_pidfd(
 
     // Error-reporting pipe (O_CLOEXEC): if `execve` succeeds, pipe closes cleanly
     // with 0 bytes; if `execve` fails, child writes its 4-byte `errno` before `_exit`.
-    let (err_r, err_w) = make_cloexec_pipe()?;
+    let (err_r, err_w) = make_cloexec_pipe(min_fd)?;
 
     let child_stdin_fd = stdin_r
         .as_ref()
@@ -1009,6 +1049,7 @@ pub(crate) fn spawn_child_with_pidfd(
         .or(devnull.as_ref())
         .expect("stderr fd")
         .as_raw_fd();
+    let child_ipc_fd = ipc_child.as_ref().map(AsRawFd::as_raw_fd);
     let err_w_fd = err_w.as_raw_fd();
 
     // SAFETY: Between `fork()` and `execve()`, child executes strictly async-signal-safe
@@ -1063,6 +1104,13 @@ pub(crate) fn spawn_child_with_pidfd(
                 let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);
                 libc::_exit(127);
             }
+            if let Some(ipc_fd) = child_ipc_fd
+                && libc::dup2(ipc_fd, 3) < 0
+            {
+                let err = *libc::__errno_location();
+                let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);
+                libc::_exit(127);
+            }
             if let Some(dfd) = effective_cwd_fd
                 && libc::fchdir(dfd) < 0
             {
@@ -1081,6 +1129,7 @@ pub(crate) fn spawn_child_with_pidfd(
     drop(stdin_r);
     drop(stdout_w);
     drop(stderr_w);
+    drop(ipc_child);
     drop(devnull);
     drop(err_w);
 
@@ -1154,6 +1203,7 @@ pub(crate) fn spawn_child_with_pidfd(
         stdin_pipe: stdin_w,
         stdout_pipe: stdout_r,
         stderr_pipe: stderr_r,
+        ipc_pipe: ipc_parent,
     })
 }
 

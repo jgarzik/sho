@@ -3,8 +3,9 @@ use super::io_ctx::{DomainRingState, IoOpResources, read_guest_bytes_checked, su
 use super::ring::validate_guest_range;
 use super::{
     GuestCqe, GuestSqe, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
-    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT,
-    RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM,
+    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_IPC_CHANNEL, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN,
+    PROC_SPAWN_PIPE_STDOUT, RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT,
+    RING_EPERM,
 };
 use crate::io::{
     kill_and_reap_pidfd, pidfd_send_signal, reap_pidfd_nonblocking, spawn_child_with_pidfd,
@@ -170,13 +171,24 @@ pub(super) fn handle_guest_proc_spawn(
     let out_ptr = u32::from_le_bytes(desc[32..36].try_into().unwrap());
     let out_len = u32::from_le_bytes(desc[36..40].try_into().unwrap()) as usize;
 
+    let pipe_stdin = (sqe.flags & PROC_SPAWN_PIPE_STDIN) != 0;
+    let pipe_stdout = (sqe.flags & PROC_SPAWN_PIPE_STDOUT) != 0;
+    let pipe_stderr = (sqe.flags & PROC_SPAWN_PIPE_STDERR) != 0;
+    let inherit_env = (sqe.flags & PROC_SPAWN_INHERIT_ENV) != 0;
+    let ipc_channel = (sqe.flags & PROC_SPAWN_IPC_CHANNEL) != 0;
+    let required_out = if ipc_channel { 24 } else { 20 };
+
     if prog_len == 0 || prog_len > 4096 || argv_len > 65_536 || env_len > 65_536 || cwd_len != 0 {
         return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
-    if out_len < 20 {
-        return Ok(GuestCqe::new(sqe.user_data, RING_EBUFFER_TOO_SMALL, 20));
+    if out_len < required_out {
+        return Ok(GuestCqe::new(
+            sqe.user_data,
+            RING_EBUFFER_TOO_SMALL,
+            required_out as u32,
+        ));
     }
-    if !validate_guest_range(caller, out_ptr, 20) {
+    if !validate_guest_range(caller, out_ptr, required_out) {
         return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
     let total_copy = prog_len.saturating_add(argv_len).saturating_add(env_len);
@@ -191,12 +203,11 @@ pub(super) fn handle_guest_proc_spawn(
         return Ok(GuestCqe::err(sqe.user_data, RING_EINVAL));
     };
 
-    let pipe_stdin = (sqe.flags & PROC_SPAWN_PIPE_STDIN) != 0;
-    let pipe_stdout = (sqe.flags & PROC_SPAWN_PIPE_STDOUT) != 0;
-    let pipe_stderr = (sqe.flags & PROC_SPAWN_PIPE_STDERR) != 0;
-    let inherit_env = (sqe.flags & PROC_SPAWN_INHERIT_ENV) != 0;
-    let needed_fds =
-        1 + usize::from(pipe_stdin) + usize::from(pipe_stdout) + usize::from(pipe_stderr);
+    let needed_fds = 1
+        + usize::from(pipe_stdin)
+        + usize::from(pipe_stdout)
+        + usize::from(pipe_stderr)
+        + usize::from(ipc_channel);
 
     let (cwd_fd, domain_env) = {
         let table = lock_unpoisoned(caps);
@@ -241,7 +252,7 @@ pub(super) fn handle_guest_proc_spawn(
         Vec::new()
     };
 
-    let env = if env_len > 0 {
+    let mut env = if env_len > 0 {
         let Some(env_bytes) = read_guest_bytes_checked(caller, env_ptr, env_len) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
         };
@@ -287,6 +298,12 @@ pub(super) fn handle_guest_proc_spawn(
         Vec::new()
     };
 
+    if ipc_channel {
+        // Kernel owns `NODE_CHANNEL_FD=3` for the inherited AF_UNIX socketpair.
+        env.retain(|e| !e.as_bytes().starts_with(b"NODE_CHANNEL_FD="));
+        env.push(CString::new("NODE_CHANNEL_FD=3").expect("valid CString"));
+    }
+
     let spawned = match spawn_child_with_pidfd(
         &prog_cstr,
         &args,
@@ -295,6 +312,7 @@ pub(super) fn handle_guest_proc_spawn(
         pipe_stdin,
         pipe_stdout,
         pipe_stderr,
+        ipc_channel,
     ) {
         Ok(s) => s,
         Err(errno) => return Ok(os_errno_to_cqe(sqe.user_data, errno)),
@@ -304,14 +322,14 @@ pub(super) fn handle_guest_proc_spawn(
     /// capability handles in reverse order unless explicitly committed.
     struct CapRollbackGuard<'a> {
         caps: &'a Mutex<CapTable>,
-        handles: [Option<CapHandle>; 4],
+        handles: [Option<CapHandle>; 5],
         len: usize,
     }
     impl<'a> CapRollbackGuard<'a> {
         fn new(caps: &'a Mutex<CapTable>) -> Self {
             Self {
                 caps,
-                handles: [None; 4],
+                handles: [None; 5],
                 len: 0,
             }
         }
@@ -336,7 +354,7 @@ pub(super) fn handle_guest_proc_spawn(
     }
 
     let mut rollback = CapRollbackGuard::new(caps);
-    let (proc_h, stdin_h, stdout_h, stderr_h) = {
+    let (proc_h, stdin_h, stdout_h, stderr_h, ipc_h) = {
         let mut table = lock_unpoisoned(caps);
         let proc_h =
             match table.insert_process_fd_or_return(spawned.pidfd, spawned.pid, Rights::PROC_ALL) {
@@ -360,26 +378,28 @@ pub(super) fn handle_guest_proc_spawn(
                 None => Ok(0),
             }
         };
-        let pipes_res = (|| -> Result<(u32, u32, u32), CapError> {
+        let pipes_res = (|| -> Result<(u32, u32, u32, u32), CapError> {
             let i = insert_pipe(spawned.stdin_pipe, Rights::FS_WRITE)?;
             let o = insert_pipe(spawned.stdout_pipe, Rights::FS_READ)?;
             let e = insert_pipe(spawned.stderr_pipe, Rights::FS_READ)?;
-            Ok((i, o, e))
+            let ipc = insert_pipe(spawned.ipc_pipe, Rights::FS_READ.union(Rights::FS_WRITE))?;
+            Ok((i, o, e, ipc))
         })();
         drop(table);
         match pipes_res {
-            Ok((i, o, e)) => (proc_h, i, o, e),
+            Ok((i, o, e, ipc)) => (proc_h, i, o, e, ipc),
             Err(e) => return Ok(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
         }
     };
 
-    let mut out = [0u8; 20];
+    let mut out = [0u8; 24];
     out[0..4].copy_from_slice(&proc_h.raw().to_le_bytes());
     out[4..8].copy_from_slice(&(spawned.pid as u32).to_le_bytes());
     out[8..12].copy_from_slice(&stdin_h.to_le_bytes());
     out[12..16].copy_from_slice(&stdout_h.to_le_bytes());
     out[16..20].copy_from_slice(&stderr_h.to_le_bytes());
-    if caller.write_bytes(out_ptr, &out).is_err() {
+    out[20..24].copy_from_slice(&ipc_h.to_le_bytes());
+    if caller.write_bytes(out_ptr, &out[..required_out]).is_err() {
         return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
     rollback.commit();

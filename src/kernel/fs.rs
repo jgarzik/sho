@@ -1641,3 +1641,89 @@ pub(super) fn handle_guest_fs_readlink(
         },
     ))
 }
+
+fn execute_chmod_op(
+    base_fd: &Arc<TrackedFd>,
+    is_host_root: bool,
+    path_bytes: Option<&[u8]>,
+    mode: libc::mode_t,
+) -> Result<(), i32> {
+    let Some(path_bytes) = path_bytes else {
+        // SAFETY: `base_fd` is a valid open file or directory descriptor.
+        let rc = unsafe { libc::fchmod(base_fd.as_raw_fd(), mode) };
+        return if rc == 0 {
+            Ok(())
+        } else {
+            Err(crate::io::last_errno())
+        };
+    };
+    if is_dot_only_path(path_bytes) {
+        // SAFETY: `base_fd` is a valid open directory descriptor.
+        let rc = unsafe { libc::fchmod(base_fd.as_raw_fd(), mode) };
+        return if rc == 0 {
+            Ok(())
+        } else {
+            Err(crate::io::last_errno())
+        };
+    }
+    // Resolve the target confined beneath `base_fd` via `openat2(O_PATH)` so
+    // symlinks cannot escape the directory capability, then apply `chmod` on
+    // `/proc/self/fd/<fd>` (Linux rejects direct `fchmod` on `O_PATH` fds).
+    let cpath = validate_guest_rel_path(path_bytes)?;
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: dir_resolve_flag_for(is_host_root) | RESOLVE_NO_MAGICLINKS,
+    };
+    let target_fd = crate::io::openat2_raw(base_fd.as_raw_fd(), &cpath, &how)?;
+    let proc_path =
+        CString::new(format!("/proc/self/fd/{}", target_fd.as_raw_fd())).expect("numeric fd");
+    // SAFETY: `target_fd` stays open across `chmod` so `/proc/self/fd/<fd>` targets its inode.
+    let rc = unsafe { libc::chmod(proc_path.as_ptr(), mode) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(crate::io::last_errno())
+    }
+}
+
+pub(super) fn handle_guest_fs_chmod(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+    sync_direct: bool,
+) -> Result<Option<GuestCqe>, Trap> {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let (base_fd, is_dir, is_host_root) =
+        match lock_unpoisoned(caps).get_fs_fd(handle, Rights::FS_WRITE) {
+            Ok(v) => v,
+            Err(e) => return Ok(Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e)))),
+        };
+    let path_len = sqe.len as usize;
+    let path_bytes = if path_len == 0 {
+        caller.consume_fuel(1)?;
+        None
+    } else {
+        if !is_dir {
+            return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
+        }
+        if path_len > MAX_FS_PATH_BYTES {
+            return Ok(Some(os_errno_to_cqe(sqe.user_data, libc::ENAMETOOLONG)));
+        }
+        caller.consume_fuel(path_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+        let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, path_len) else {
+            return Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)));
+        };
+        Some(bytes)
+    };
+    // Mask to standard rwx permission bits (`0o777`), preventing SUID/SGID planting.
+    let mode = (sqe.arg as libc::mode_t) & 0o777;
+    Ok(run_blocking_fs_status(
+        ring_state,
+        sqe.user_data,
+        handle,
+        sync_direct,
+        move || execute_chmod_op(&base_fd, is_host_root, path_bytes.as_deref(), mode),
+    ))
+}
