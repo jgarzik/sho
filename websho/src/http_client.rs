@@ -770,4 +770,25 @@ mod tests {
         });
         assert!(crlf_err.is_err());
     }
+
+    #[test]
+    fn connect_any_falls_back_across_resolved_addresses() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        // Bind a live listener and find a closed port for the first address.
+        let live = TcpListener::bind("127.0.0.1:0").expect("bind live");
+        let live_addr = live.local_addr().expect("live addr");
+        let closed = TcpListener::bind("127.0.0.1:0").expect("bind temp");
+        let closed_addr = closed.local_addr().expect("closed addr");
+        drop(closed);
+
+        let stream = super::connect_any_with_deadline(
+            &[closed_addr, live_addr],
+            Instant::now() + Duration::from_secs(3),
+            "localhost",
+        )
+        .expect("should fall back to live address");
+        assert_eq!(stream.peer_addr().expect("peer"), live_addr);
+    }
 }

@@ -342,3 +342,82 @@ fn serde_json_escape(s: &str) -> String {
     out.push('"');
     out
 }
+
+#[test]
+fn browser_meta_charset_listener_isolation_lenient_url_template_media_and_dom_reclaim() {
+    let replies = common::eval_browser_batch(
+        &[("url", "https://shop.test/?q=100%&name=caf%E9")],
+        &[r##"
+            // 1. Lenient URL parsing with malformed percent escapes.
+            const qVal = new URL(location.href).searchParams.get("q");
+            const badPercentOk = (qVal === "100%");
+
+            // 2. Cross-origin history.pushState throws SecurityError.
+            let pushErr = "";
+            try { history.pushState({}, "", "https://other.test/steal"); }
+            catch (e) { pushErr = e.name; }
+
+            // 3. <meta charset="windows-1252">, print/alternate stylesheet filtering,
+            //    and per-listener exception isolation on DOMContentLoaded / load.
+            const lifecycle = [];
+            window.addEventListener("DOMContentLoaded", () => {
+                lifecycle.push("dcl-1");
+                throw new Error("listener-boom");
+            });
+            window.addEventListener("DOMContentLoaded", () => lifecycle.push("dcl-2"));
+            window.addEventListener("load", () => lifecycle.push("load-ok"));
+
+            __websho.loadHtml(`<!doctype html>
+                <html>
+                <head>
+                    <meta charset="windows-1252">
+                    <title>MetaOK</title>
+                    <style>nav { display: block; }</style>
+                    <style media="print">nav { display: none; }</style>
+                    <link rel="alternate stylesheet" href="/alt.css">
+                </head>
+                <body>
+                    <nav id="nav">Menu</nav>
+                    <template id="tpl"><b>FromParser</b></template>
+                    <div id="list"></div>
+                    <script>
+                        setInterval(() => {}, 1000);
+                        setTimeout(() => {}, 60000);
+                    </script>
+                </body>
+                </html>`, "https://shop.test/?q=100%");
+
+            // 4. <template> .content & innerHTML on both parsed and createElement templates.
+            const parsedTpl = document.getElementById("tpl");
+            const parsedTplInner = parsedTpl.innerHTML;
+            const createdTpl = document.createElement("template");
+            createdTpl.innerHTML = "<i>Created</i>";
+            const createdHasContent = createdTpl.content !== null;
+            const createdChildText = createdTpl.content.firstChild.textContent;
+
+            // 5. Repeated innerHTML re-renders reclaim unwrapped detached nodes.
+            const list = document.getElementById("list");
+            for (let i = 0; i < 120; i++) {
+                list.innerHTML = "<span>a</span><span>b</span><span>c</span>";
+            }
+
+            JSON.stringify({
+                badPercentOk,
+                pushErr,
+                title: document.title,
+                readyState: document.readyState,
+                lifecycle,
+                navDisplay: getComputedStyle(document.getElementById("nav")).display,
+                parsedTplInner,
+                createdHasContent,
+                createdChildText,
+                listChildren: list.childElementCount,
+                webshoConfigurable: Object.getOwnPropertyDescriptor(window, "__websho").configurable,
+            });
+        "##],
+    );
+    assert_eq!(
+        replies[0],
+        r#"{"badPercentOk":true,"pushErr":"SecurityError","title":"MetaOK","readyState":"complete","lifecycle":["dcl-1","dcl-2","load-ok"],"navDisplay":"block","parsedTplInner":"<b>FromParser</b>","createdHasContent":true,"createdChildText":"Created","listChildren":3,"webshoConfigurable":false}"#
+    );
+}
