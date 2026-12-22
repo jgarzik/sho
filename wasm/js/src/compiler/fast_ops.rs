@@ -9,7 +9,7 @@ use crate::value::{
 };
 
 use super::ir::binop_code;
-use super::{ABRUPT_THROW, CompileResult, FuncCompiler, P_RT, SymRef};
+use super::{CompileResult, FuncCompiler, P_RT, SymRef};
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
     // -----------------------------------------------------------------------
@@ -112,40 +112,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
-    /// Emits `arg_locs` from `expr_args`, rooting each across any later
-    /// potentially-GCing argument.
-    fn eval_fast_call_args(&mut self, expr_args: &[&Expr]) -> CompileResult<Vec<u32>> {
-        let mut arg_locs = Vec::with_capacity(expr_args.len());
-        for (j, &arg_e) in expr_args.iter().enumerate() {
-            let loc = self.alloc_i64_temp();
-            self.compile_expr_i64(arg_e)?;
-            self.body.local_set(loc);
-            let later_can_gc = expr_args[j + 1..].iter().any(|e| !self.expr_cannot_gc(e));
-            if later_can_gc && !self.expr_is_const_local(arg_e) {
-                self.emit_root_i64_across_gc(loc);
-            }
-            arg_locs.push(loc);
-        }
-        Ok(arg_locs)
-    }
-
-    /// Checks a fast register-ABI call's return value (`V_EMPTY` sentinel) and
-    /// unwinds on exception.
-    fn emit_fast_call_check_throw(&mut self, res_loc: Option<u32>) {
-        let out_loc = res_loc.unwrap_or(self.l_tmp_i64_a);
-        self.body.local_tee(out_loc);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_eq();
-        self.body.if_void();
-        self.wasm_depth += 1;
-        self.body.i32_const(ABRUPT_THROW);
-        self.body.local_set(self.l_abrupt);
-        let target = self.nearest_unwind_depth();
-        self.body.br(self.wasm_depth - target);
-        self.body.end();
-        self.wasm_depth -= 1;
-    }
-
     /// Attempts to lower a non-optional `Expr::Call` directly in WASM `i64`
     /// registers without `ShadowStack` argument/return marshaling:
     /// 1. Direct static WASM `call_defined` for non-reassigned same-script
@@ -238,25 +204,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             _ => None,
         };
 
-        self.mc.wasm.enable_table_import();
         let mark = self.save_temps();
         let this_loc = self.alloc_i64_temp();
-        let callee_loc = self.alloc_i64_temp();
-        let args_can_gc = expr_args.iter().any(|e| !self.expr_cannot_gc(e));
-
-        let callee_rooted = if let Some((obj_expr, prop_name)) = member_named {
-            let sym = self.mc.intern_sym(prop_name);
+        if let Some((obj_expr, prop_name)) = member_named {
             self.compile_expr_i64(obj_expr)?;
             self.body.local_set(this_loc);
-            if !self.expr_is_const_local(obj_expr) {
-                self.emit_root_i64_across_gc(this_loc);
-            }
-            self.emit_get_prop_ic_val(this_loc, sym, callee_loc);
-            if args_can_gc {
-                self.emit_root_i64_across_gc(callee_loc);
-            }
-            args_can_gc
+            let skip_recv_root = self.expr_is_const_local(obj_expr);
+            self.emit_fast_reg_method_on_recv(
+                this_loc,
+                prop_name,
+                &expr_args,
+                res_loc,
+                skip_recv_root,
+            )?;
         } else {
+            self.mc.wasm.enable_table_import();
+            let callee_loc = self.alloc_i64_temp();
+            let args_can_gc = expr_args.iter().any(|e| !self.expr_cannot_gc(e));
             let is_const = self.expr_is_const_local(callee);
             self.compile_expr_i64(callee)?;
             self.body.local_set(callee_loc);
@@ -265,10 +229,60 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             self.body.i64_const(V_UNDEFINED as i64);
             self.body.local_set(this_loc);
-            is_const || args_can_gc
-        };
+            let callee_rooted = is_const || args_can_gc;
+            self.emit_fast_reg_indirect_body(
+                callee_loc,
+                this_loc,
+                &expr_args,
+                callee_rooted,
+                res_loc,
+            )?;
+            self.free_i64_temp(callee_loc);
+        }
+        self.free_i64_temp(this_loc);
+        self.restore_temps(mark);
+        Ok(true)
+    }
 
-        let arg_locs = self.eval_fast_call_args(&expr_args)?;
+    /// Emits a register-ABI method call `recv.<prop_name>(expr_args...)` on an
+    /// already-evaluated receiver `this_loc` (`argc <= 3`), allowing fluent
+    /// call chains (`b.b(1).b(1)...`) to run iteratively in O(1) stack space.
+    pub(super) fn emit_fast_reg_method_on_recv(
+        &mut self,
+        this_loc: u32,
+        prop_name: &str,
+        expr_args: &[&Expr],
+        res_loc: Option<u32>,
+        skip_recv_root: bool,
+    ) -> CompileResult<()> {
+        self.mc.wasm.enable_table_import();
+        let mark = self.save_temps();
+        let callee_loc = self.alloc_i64_temp();
+        let args_can_gc = expr_args.iter().any(|e| !self.expr_cannot_gc(e));
+        let sym = self.mc.intern_sym(prop_name);
+        if !skip_recv_root {
+            self.emit_root_i64_across_gc(this_loc);
+        }
+        self.emit_get_prop_ic_val(this_loc, sym, callee_loc);
+        if args_can_gc {
+            self.emit_root_i64_across_gc(callee_loc);
+        }
+        self.emit_fast_reg_indirect_body(callee_loc, this_loc, expr_args, args_can_gc, res_loc)?;
+        self.free_i64_temp(callee_loc);
+        self.restore_temps(mark);
+        Ok(())
+    }
+
+    fn emit_fast_reg_indirect_body(
+        &mut self,
+        callee_loc: u32,
+        this_loc: u32,
+        expr_args: &[&Expr],
+        callee_rooted: bool,
+        res_loc: Option<u32>,
+    ) -> CompileResult<()> {
+        let argc = expr_args.len();
+        let arg_locs = self.eval_fast_call_args(expr_args)?;
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -368,10 +382,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         for loc in arg_locs.into_iter().rev() {
             self.free_i64_temp(loc);
         }
-        self.free_i64_temp(callee_loc);
-        self.free_i64_temp(this_loc);
-        self.restore_temps(mark);
-        Ok(true)
+        Ok(())
     }
 
     /// Emits an inline `call_indirect` fast path for same-script compiled JS

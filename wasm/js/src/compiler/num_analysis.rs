@@ -533,95 +533,100 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        match expr {
-            Expr::Null
-            | Expr::Bool(_)
-            | Expr::Number(_)
-            | Expr::BigInt(_)
-            | Expr::Str(_)
-            | Expr::RegExp { .. }
-            | Expr::This
-            | Expr::NewTarget
-            | Expr::ImportMeta
-            | Expr::Function(_)
-            | Expr::Arrow(_) => {}
-            Expr::Ident(name) => {
-                if let Some((ScopeBinding::Tracked(id), initialized)) = self.resolve(name) {
-                    if !initialized {
-                        self.disqualify_id(id);
-                    } else {
-                        self.ident_res.insert(expr as *const Expr as usize, id);
+    fn visit_expr(&mut self, mut expr: &'a Expr) {
+        loop {
+            match expr {
+                Expr::DynamicImport(e)
+                | Expr::Await(e)
+                | Expr::Unary(_, e)
+                | Expr::PrivateIn { rhs: e, .. } => {
+                    expr = e;
+                    continue;
+                }
+                Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                    self.visit_expr(r);
+                    expr = l;
+                    continue;
+                }
+                Expr::Member { obj, prop, .. } => {
+                    if let MemberProp::Computed(k) = prop {
+                        self.visit_expr(k);
                     }
+                    expr = obj;
+                    continue;
                 }
-            }
-            Expr::Class(c) => self.visit_class_outer_exprs(c),
-            Expr::DynamicImport(e) | Expr::Await(e) | Expr::Unary(_, e) => self.visit_expr(e),
-            Expr::Yield { arg, .. } => {
-                if let Some(e) = arg {
-                    self.visit_expr(e);
-                }
-            }
-            Expr::Array(elems) => {
-                for el in elems {
-                    match el {
-                        ArrayElem::Expr(e) | ArrayElem::Spread(e) => self.visit_expr(e),
-                        ArrayElem::Hole => {}
-                    }
-                }
-            }
-            Expr::Object(props) => {
-                for p in props {
-                    match p {
-                        ObjProp::Prop(k, v) => {
-                            self.visit_prop_key(k);
-                            self.visit_expr(v);
+                Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+                    for a in args {
+                        match a {
+                            CallArg::Expr(e) | CallArg::Spread(e) => self.visit_expr(e),
                         }
-                        ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
-                            self.visit_prop_key(k);
-                        }
-                        ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => self.visit_expr(e),
                     }
+                    expr = callee;
+                    continue;
                 }
-            }
-            Expr::Template { exprs, .. } => {
-                for e in exprs {
-                    self.visit_expr(e);
-                }
-            }
-            Expr::TaggedTemplate { tag, exprs, .. } => {
-                self.visit_expr(tag);
-                for e in exprs {
-                    self.visit_expr(e);
-                }
-            }
-            Expr::Update { target, .. } => match target {
-                AssignTarget::Ident(name) => {
+                Expr::Null
+                | Expr::Bool(_)
+                | Expr::Number(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::RegExp { .. }
+                | Expr::This
+                | Expr::NewTarget
+                | Expr::ImportMeta
+                | Expr::Function(_)
+                | Expr::Arrow(_) => {}
+                Expr::Ident(name) => {
                     if let Some((ScopeBinding::Tracked(id), initialized)) = self.resolve(name) {
                         if !initialized {
                             self.disqualify_id(id);
-                        } else if let Some(info) = self.vars.get_mut(&id) {
-                            if info.is_const {
-                                info.disqualified = true;
-                            } else {
-                                info.writes.push(WriteKind::Update);
-                                if self.in_for_update_decl == Some(id) {
-                                    info.for_update_writes += 1;
-                                }
-                            }
+                        } else {
+                            self.ident_res.insert(expr as *const Expr as usize, id);
                         }
                     }
                 }
-                other => self.disqualify_assign_target(other),
-            },
-            Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
-                self.visit_expr(l);
-                self.visit_expr(r);
-            }
-            Expr::PrivateIn { rhs, .. } => self.visit_expr(rhs),
-            Expr::Assign { op, left, right } => {
-                self.visit_expr(right);
-                match left {
+                Expr::Class(c) => self.visit_class_outer_exprs(c),
+                Expr::Yield { arg, .. } => {
+                    if let Some(e) = arg {
+                        expr = e;
+                        continue;
+                    }
+                }
+                Expr::Array(elems) => {
+                    for el in elems {
+                        match el {
+                            ArrayElem::Expr(e) | ArrayElem::Spread(e) => self.visit_expr(e),
+                            ArrayElem::Hole => {}
+                        }
+                    }
+                }
+                Expr::Object(props) => {
+                    for p in props {
+                        match p {
+                            ObjProp::Prop(k, v) => {
+                                self.visit_prop_key(k);
+                                self.visit_expr(v);
+                            }
+                            ObjProp::Method(k, _)
+                            | ObjProp::Getter(k, _)
+                            | ObjProp::Setter(k, _) => {
+                                self.visit_prop_key(k);
+                            }
+                            ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => self.visit_expr(e),
+                        }
+                    }
+                }
+                Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+                    for e in exprs {
+                        self.visit_expr(e);
+                    }
+                }
+                Expr::TaggedTemplate { tag, exprs, .. } => {
+                    self.visit_expr(tag);
+                    for e in exprs {
+                        self.visit_expr(e);
+                    }
+                }
+                Expr::Update { target, .. } => match target {
                     AssignTarget::Ident(name) => {
                         if let Some((ScopeBinding::Tracked(id), initialized)) = self.resolve(name) {
                             if !initialized {
@@ -630,7 +635,7 @@ impl<'a> Collector<'a> {
                                 if info.is_const {
                                     info.disqualified = true;
                                 } else {
-                                    info.writes.push(WriteKind::Assign(*op, right));
+                                    info.writes.push(WriteKind::Update);
                                     if self.in_for_update_decl == Some(id) {
                                         info.for_update_writes += 1;
                                     }
@@ -639,44 +644,52 @@ impl<'a> Collector<'a> {
                         }
                     }
                     other => self.disqualify_assign_target(other),
+                },
+                Expr::Assign { op, left, right } => {
+                    self.visit_expr(right);
+                    match left {
+                        AssignTarget::Ident(name) => {
+                            if let Some((ScopeBinding::Tracked(id), initialized)) =
+                                self.resolve(name)
+                            {
+                                if !initialized {
+                                    self.disqualify_id(id);
+                                } else if let Some(info) = self.vars.get_mut(&id) {
+                                    if info.is_const {
+                                        info.disqualified = true;
+                                    } else {
+                                        info.writes.push(WriteKind::Assign(*op, right));
+                                        if self.in_for_update_decl == Some(id) {
+                                            info.for_update_writes += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        other => self.disqualify_assign_target(other),
+                    }
                 }
-            }
-            Expr::Conditional { test, cons, alt } => {
-                self.visit_expr(test);
-                self.visit_expr(cons);
-                self.visit_expr(alt);
-            }
-            Expr::Sequence(es) => {
-                for e in es {
-                    self.visit_expr(e);
+                Expr::Conditional { test, cons, alt } => {
+                    self.visit_expr(test);
+                    self.visit_expr(cons);
+                    expr = alt;
+                    continue;
                 }
-            }
-            Expr::Member { obj, prop, .. } => {
-                self.visit_expr(obj);
-                if let MemberProp::Computed(k) = prop {
-                    self.visit_expr(k);
+                Expr::SuperMember(prop) => {
+                    if let MemberProp::Computed(k) = prop {
+                        expr = k;
+                        continue;
+                    }
                 }
-            }
-            Expr::SuperMember(prop) => {
-                if let MemberProp::Computed(k) = prop {
-                    self.visit_expr(k);
-                }
-            }
-            Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-                self.visit_expr(callee);
-                for a in args {
-                    match a {
-                        CallArg::Expr(e) | CallArg::Spread(e) => self.visit_expr(e),
+                Expr::SuperCall(args) => {
+                    for a in args {
+                        match a {
+                            CallArg::Expr(e) | CallArg::Spread(e) => self.visit_expr(e),
+                        }
                     }
                 }
             }
-            Expr::SuperCall(args) => {
-                for a in args {
-                    match a {
-                        CallArg::Expr(e) | CallArg::Spread(e) => self.visit_expr(e),
-                    }
-                }
-            }
+            return;
         }
     }
 }

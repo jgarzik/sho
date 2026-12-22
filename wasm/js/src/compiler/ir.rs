@@ -26,11 +26,6 @@ use super::VarStorage;
 use super::fast_ops::is_fast_cmp;
 use super::num_analysis::as_safe_i64_lit;
 
-/// Inline stack capacity before spilling to a heap `Vec`.
-/// Covers typical JS expressions with zero heap allocations on `wasm32` while
-/// keeping stack frames compact.
-const INLINE_CAP: usize = 8;
-
 /// Index into an [`IrArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IrId(pub(super) u32);
@@ -179,8 +174,6 @@ pub(super) enum BuiltinFastCall<'ast> {
 /// Compact expression IR instruction stored in [`IrArena`].
 #[derive(Clone, Copy, Debug)]
 pub(super) enum IrKind<'ast> {
-    /// Unused placeholder for inline array initialization.
-    Empty,
     /// Compile-time folded primitive constant (`Number`, `Bool`, `Null`, `Undefined`).
     Const(JsValue),
     /// BigInt literal (`123n`).
@@ -348,14 +341,6 @@ pub(super) struct IrNode<'ast> {
     pub(super) flags: IrFlags,
 }
 
-impl<'ast> IrNode<'ast> {
-    const EMPTY: Self = Self {
-        kind: IrKind::Empty,
-        ty: IrType::Any,
-        flags: IrFlags::NONE,
-    };
-}
-
 /// Minimal read-only environment queried by AST -> IR lowering so the lowerer
 /// is decoupled from WASM emission and directly unit-testable.
 pub(super) trait IrEnv {
@@ -367,107 +352,376 @@ pub(super) trait IrEnv {
 
 /// Contiguous flat arena of [`IrNode`]s for a single lowered expression tree.
 ///
-/// Uses an inline stack buffer for the first [`INLINE_CAP`] nodes and spills to
-/// a `Vec` only for unusually large expression trees.
+/// Backed by a heap `Vec` (allocated from the bump-pointer compile scratch
+/// arena on `wasm32`) so recursive compiler stack frames stay minimal.
 pub(super) struct IrArena<'ast> {
-    inline: [IrNode<'ast>; INLINE_CAP],
-    inline_len: usize,
-    spill: Vec<IrNode<'ast>>,
+    nodes: Vec<IrNode<'ast>>,
+}
+
+/// Explicit post-order work item for iterative AST -> IR lowering.
+enum LowerWork<'ast> {
+    Visit(&'ast Expr),
+    Unary(UnaryOp),
+    Binary(BinOp),
+    Logical(LogicOp),
+    Conditional,
+    MemberComputed(bool),
+    MathUnary {
+        math_op: u32,
+        obj_ast: &'ast Expr,
+        prop: &'ast MemberProp,
+        args: &'ast [CallArg],
+    },
+    AssignIdent {
+        op: AssignOp,
+        name: &'ast str,
+        storage: Option<VarStorage>,
+        right_ast: &'ast Expr,
+    },
+    AssignMemberNamed {
+        op: AssignOp,
+        obj_ast: &'ast Expr,
+        name: &'ast str,
+        right_ast: &'ast Expr,
+    },
+    AssignMemberComputed {
+        op: AssignOp,
+        right_ast: &'ast Expr,
+    },
 }
 
 impl<'ast> IrArena<'ast> {
     #[inline]
     pub(super) fn new() -> Self {
-        Self {
-            inline: [IrNode::EMPTY; INLINE_CAP],
-            inline_len: 0,
-            spill: Vec::new(),
-        }
+        Self { nodes: Vec::new() }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn len(&self) -> usize {
-        self.inline_len + self.spill.len()
+        self.nodes.len()
     }
 
     #[inline]
     pub(super) fn get(&self, id: IrId) -> &IrNode<'ast> {
-        let idx = id.0 as usize;
-        if idx < INLINE_CAP {
-            &self.inline[idx]
-        } else {
-            &self.spill[idx - INLINE_CAP]
-        }
+        &self.nodes[id.0 as usize]
     }
 
     #[inline]
     fn push(&mut self, node: IrNode<'ast>) -> IrId {
-        let idx = self.len() as u32;
-        if self.inline_len < INLINE_CAP {
-            self.inline[self.inline_len] = node;
-            self.inline_len += 1;
-        } else {
-            self.spill.push(node);
-        }
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(node);
         IrId(idx)
     }
 
-    /// Lowers `expr` into this arena in a single bottom-up pass, folding
-    /// pure constant subtrees and computing all [`IrFlags`] and [`IrType`]s.
+    /// Lowers `expr` into this arena in a single iterative bottom-up pass
+    /// (O(1) Rust call stack), folding pure constant subtrees and computing
+    /// all [`IrFlags`] and [`IrType`]s.
     pub(super) fn lower_expr(&mut self, env: &impl IrEnv, expr: &'ast Expr) -> IrId {
-        match expr {
-            Expr::Number(n) => {
-                let v = JsValue::from_number(*n);
-                self.push(const_node(v))
+        // Fast path for the most common leaf expressions: zero worklist allocation.
+        if let Some(id) = self.try_lower_leaf(env, expr) {
+            return id;
+        }
+
+        let mut work: Vec<LowerWork<'ast>> = Vec::with_capacity(8);
+        let mut vals: Vec<IrId> = Vec::with_capacity(8);
+        work.push(LowerWork::Visit(expr));
+
+        while let Some(item) = work.pop() {
+            match item {
+                LowerWork::Visit(e) => {
+                    if let Some(id) = self.try_lower_leaf(env, e) {
+                        vals.push(id);
+                        continue;
+                    }
+                    match e {
+                        Expr::Unary(op, inner) => {
+                            work.push(LowerWork::Unary(*op));
+                            work.push(LowerWork::Visit(inner));
+                        }
+                        Expr::Binary(op, lhs, rhs) => {
+                            work.push(LowerWork::Binary(*op));
+                            work.push(LowerWork::Visit(rhs));
+                            work.push(LowerWork::Visit(lhs));
+                        }
+                        Expr::Logical(op, lhs, rhs) => {
+                            work.push(LowerWork::Logical(*op));
+                            work.push(LowerWork::Visit(rhs));
+                            work.push(LowerWork::Visit(lhs));
+                        }
+                        Expr::Conditional { test, cons, alt } => {
+                            work.push(LowerWork::Conditional);
+                            work.push(LowerWork::Visit(alt));
+                            work.push(LowerWork::Visit(cons));
+                            work.push(LowerWork::Visit(test));
+                        }
+                        Expr::Member {
+                            obj,
+                            prop: MemberProp::Computed(key),
+                            optional,
+                        } => {
+                            work.push(LowerWork::MemberComputed(*optional));
+                            work.push(LowerWork::Visit(key));
+                            work.push(LowerWork::Visit(obj));
+                        }
+                        Expr::Call {
+                            callee,
+                            args,
+                            optional,
+                        } => {
+                            if let Some((math_op, obj_ast, prop, arg_expr)) =
+                                match_math_unary(env, callee, args, *optional)
+                            {
+                                work.push(LowerWork::MathUnary {
+                                    math_op,
+                                    obj_ast,
+                                    prop,
+                                    args,
+                                });
+                                work.push(LowerWork::Visit(arg_expr));
+                            } else {
+                                vals.push(self.lower_call_leaf(env, callee, args, *optional));
+                            }
+                        }
+                        Expr::Assign {
+                            op,
+                            left: AssignTarget::Ident(name),
+                            right,
+                        } => {
+                            let storage = env.resolve_var(name);
+                            work.push(LowerWork::AssignIdent {
+                                op: *op,
+                                name: name.as_str(),
+                                storage,
+                                right_ast: right,
+                            });
+                            work.push(LowerWork::Visit(right));
+                        }
+                        Expr::Assign {
+                            op,
+                            left:
+                                AssignTarget::Member {
+                                    obj,
+                                    prop: MemberProp::Named(name),
+                                },
+                            right,
+                        } => {
+                            work.push(LowerWork::AssignMemberNamed {
+                                op: *op,
+                                obj_ast: obj,
+                                name: name.as_str(),
+                                right_ast: right,
+                            });
+                            work.push(LowerWork::Visit(right));
+                            work.push(LowerWork::Visit(obj));
+                        }
+                        Expr::Assign {
+                            op,
+                            left:
+                                AssignTarget::Member {
+                                    obj,
+                                    prop: MemberProp::Computed(key),
+                                },
+                            right,
+                        } => {
+                            work.push(LowerWork::AssignMemberComputed {
+                                op: *op,
+                                right_ast: right,
+                            });
+                            work.push(LowerWork::Visit(right));
+                            work.push(LowerWork::Visit(key));
+                            work.push(LowerWork::Visit(obj));
+                        }
+                        _ => unreachable!("leaf expression handled by try_lower_leaf"),
+                    }
+                }
+                LowerWork::Unary(op) => {
+                    let arg_id = vals.pop().expect("unary arg");
+                    vals.push(self.finish_unary(op, arg_id));
+                }
+                LowerWork::Binary(op) => {
+                    let r_id = vals.pop().expect("binary rhs");
+                    let l_id = vals.pop().expect("binary lhs");
+                    vals.push(self.finish_binary(op, l_id, r_id));
+                }
+                LowerWork::Logical(op) => {
+                    let r_id = vals.pop().expect("logical rhs");
+                    let l_id = vals.pop().expect("logical lhs");
+                    vals.push(self.push(IrNode {
+                        kind: IrKind::Logical {
+                            op,
+                            lhs: l_id,
+                            rhs: r_id,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    }));
+                }
+                LowerWork::Conditional => {
+                    let a_id = vals.pop().expect("cond alt");
+                    let c_id = vals.pop().expect("cond cons");
+                    let t_id = vals.pop().expect("cond test");
+                    let mut flags = IrFlags::NONE;
+                    if self.get(c_id).flags.is_definitely_number()
+                        && self.get(a_id).flags.is_definitely_number()
+                    {
+                        flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                    }
+                    vals.push(self.push(IrNode {
+                        kind: IrKind::Conditional {
+                            test: t_id,
+                            cons: c_id,
+                            alt: a_id,
+                        },
+                        ty: IrType::Any,
+                        flags,
+                    }));
+                }
+                LowerWork::MemberComputed(optional) => {
+                    let key_id = vals.pop().expect("member key");
+                    let obj_id = vals.pop().expect("member obj");
+                    vals.push(self.push(IrNode {
+                        kind: IrKind::MemberComputed {
+                            obj: obj_id,
+                            key: key_id,
+                            optional,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    }));
+                }
+                LowerWork::MathUnary {
+                    math_op,
+                    obj_ast,
+                    prop,
+                    args,
+                } => {
+                    let arg_id = vals.pop().expect("math arg");
+                    vals.push(self.push(IrNode {
+                        kind: IrKind::MathUnary {
+                            math_op,
+                            obj_ast,
+                            prop,
+                            arg: arg_id,
+                            args,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    }));
+                }
+                LowerWork::AssignIdent {
+                    op,
+                    name,
+                    storage,
+                    right_ast,
+                } => {
+                    let r_id = vals.pop().expect("assign rhs");
+                    vals.push(self.push(IrNode {
+                        kind: IrKind::AssignIdent {
+                            op,
+                            name,
+                            storage,
+                            right: r_id,
+                            right_ast,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    }));
+                }
+                LowerWork::AssignMemberNamed {
+                    op,
+                    obj_ast,
+                    name,
+                    right_ast,
+                } => {
+                    let r_id = vals.pop().expect("assign member rhs");
+                    let obj_id = vals.pop().expect("assign member obj");
+                    vals.push(self.push(IrNode {
+                        kind: IrKind::AssignMemberNamed {
+                            op,
+                            obj: obj_id,
+                            obj_ast,
+                            name,
+                            right: r_id,
+                            right_ast,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    }));
+                }
+                LowerWork::AssignMemberComputed { op, right_ast } => {
+                    let r_id = vals.pop().expect("assign elem rhs");
+                    let key_id = vals.pop().expect("assign elem key");
+                    let obj_id = vals.pop().expect("assign elem obj");
+                    vals.push(self.push(IrNode {
+                        kind: IrKind::AssignMemberComputed {
+                            op,
+                            obj: obj_id,
+                            key: key_id,
+                            right: r_id,
+                            right_ast,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    }));
+                }
             }
-            Expr::Bool(b) => self.push(IrNode {
+        }
+
+        vals.pop().expect("lower_expr root")
+    }
+
+    fn try_lower_leaf(&mut self, env: &impl IrEnv, expr: &'ast Expr) -> Option<IrId> {
+        let node = match expr {
+            Expr::Number(n) => const_node(JsValue::from_number(*n)),
+            Expr::Bool(b) => IrNode {
                 kind: IrKind::Const(JsValue::from_bool(*b)),
                 ty: IrType::Bool,
                 flags: IrFlags::CANNOT_GC,
-            }),
-            Expr::Null => self.push(IrNode {
+            },
+            Expr::Null => IrNode {
                 kind: IrKind::Const(JsValue::NULL),
                 ty: IrType::Any,
                 flags: IrFlags::CANNOT_GC,
-            }),
-            Expr::BigInt(raw) => self.push(IrNode {
+            },
+            Expr::BigInt(raw) => IrNode {
                 kind: IrKind::BigInt(raw.as_str()),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Str(s) => self.push(IrNode {
+            },
+            Expr::Str(s) => IrNode {
                 kind: IrKind::Str(s),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::RegExp { pattern, flags } => self.push(IrNode {
+            },
+            Expr::RegExp { pattern, flags } => IrNode {
                 kind: IrKind::RegExp {
                     pattern: pattern.as_str(),
                     flags: flags.as_str(),
                 },
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::This => self.push(IrNode {
+            },
+            Expr::This => IrNode {
                 kind: IrKind::This,
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::NewTarget => self.push(IrNode {
+            },
+            Expr::NewTarget => IrNode {
                 kind: IrKind::NewTarget,
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::ImportMeta => self.push(IrNode {
+            },
+            Expr::ImportMeta => IrNode {
                 kind: IrKind::ImportMeta,
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::DynamicImport(spec) => self.push(IrNode {
+            },
+            Expr::DynamicImport(spec) => IrNode {
                 kind: IrKind::DynamicImport(spec),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
+            },
             Expr::Ident(name) => {
                 let storage = env.resolve_var(name);
                 let (ty, flags) = match storage {
@@ -504,215 +758,41 @@ impl<'ast> IrArena<'ast> {
                     Some(VarStorage::FastParam { .. }) => (IrType::Any, IrFlags::CANNOT_GC),
                     _ => (IrType::Any, IrFlags::NONE),
                 };
-                self.push(IrNode {
+                IrNode {
                     kind: IrKind::Ident {
                         name: name.as_str(),
                         storage,
                     },
                     ty,
                     flags,
-                })
+                }
             }
             Expr::Unary(UnaryOp::Typeof, inner) if matches!(inner.as_ref(), Expr::Ident(name) if env.resolve_var(name).is_none()) =>
             {
                 let Expr::Ident(name) = inner.as_ref() else {
                     unreachable!();
                 };
-                self.push(IrNode {
+                IrNode {
                     kind: IrKind::TypeofUndeclared(name.as_str()),
                     ty: IrType::Any,
                     flags: IrFlags::NONE,
-                })
+                }
             }
-            Expr::Unary(UnaryOp::Delete, inner) => self.push(IrNode {
+            Expr::Unary(UnaryOp::Delete, inner) => IrNode {
                 kind: IrKind::Delete(inner),
                 ty: IrType::Bool,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Unary(op, inner) => {
-                let arg_id = self.lower_expr(env, inner);
-                let arg = *self.get(arg_id);
-                if let IrKind::Const(v) = arg.kind
-                    && let Some(folded) = fold_unary(*op, v)
-                {
-                    return self.push(const_node(folded));
-                }
-                let mut flags = IrFlags::NONE;
-                match op {
-                    UnaryOp::Neg => {
-                        if arg.flags.is_pure_number() {
-                            flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
-                        }
-                        if arg.flags.is_definitely_number() {
-                            flags = flags.union(IrFlags::DEFINITELY_NUMBER);
-                        }
-                        if arg.flags.has_f64_hint() {
-                            flags = flags.union(IrFlags::HAS_F64_HINT);
-                        }
-                    }
-                    UnaryOp::Pos => {
-                        if arg.flags.is_pure_number() {
-                            flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
-                        }
-                        flags = flags.union(IrFlags::DEFINITELY_NUMBER);
-                        if arg.flags.has_f64_hint() {
-                            flags = flags.union(IrFlags::HAS_F64_HINT);
-                        }
-                    }
-                    UnaryOp::BitNot => {
-                        if arg.flags.is_pure_number() {
-                            flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
-                        }
-                        if arg.flags.is_definitely_number() {
-                            flags = flags.union(IrFlags::DEFINITELY_NUMBER);
-                        }
-                    }
-                    _ => {}
-                }
-                let ty = match op {
-                    UnaryOp::Not => IrType::Bool,
-                    _ if flags.prefers_f64() => IrType::Float64,
-                    _ => IrType::Any,
-                };
-                self.push(IrNode {
-                    kind: IrKind::Unary {
-                        op: *op,
-                        arg: arg_id,
-                    },
-                    ty,
-                    flags,
-                })
-            }
-            Expr::Binary(op, lhs, rhs) => {
-                let l_id = self.lower_expr(env, lhs);
-                let r_id = self.lower_expr(env, rhs);
-                let l = *self.get(l_id);
-                let r = *self.get(r_id);
-                if let (IrKind::Const(lv), IrKind::Const(rv)) = (l.kind, r.kind)
-                    && let Some(folded) = fold_binary(*op, lv, rv)
-                {
-                    return self.push(const_node(folded));
-                }
-                let mut flags = IrFlags::NONE;
-                if matches!(
-                    op,
-                    BinOp::Add
-                        | BinOp::Sub
-                        | BinOp::Mul
-                        | BinOp::Div
-                        | BinOp::BitAnd
-                        | BinOp::BitOr
-                        | BinOp::BitXor
-                        | BinOp::Shl
-                        | BinOp::Shr
-                        | BinOp::UShr
-                ) && l.flags.is_pure_number()
-                    && r.flags.is_pure_number()
-                {
-                    flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
-                }
-                if matches!(
-                    op,
-                    BinOp::BitAnd
-                        | BinOp::BitOr
-                        | BinOp::BitXor
-                        | BinOp::Shl
-                        | BinOp::Shr
-                        | BinOp::UShr
-                ) && l.flags.is_unboxed_int()
-                    && r.flags.is_unboxed_int()
-                {
-                    flags = flags.union(IrFlags::UNBOXED_INT);
-                }
-                let def_num = match op {
-                    BinOp::Add => l.flags.is_definitely_number() && r.flags.is_definitely_number(),
-                    BinOp::UShr => true,
-                    BinOp::Sub
-                    | BinOp::Mul
-                    | BinOp::Div
-                    | BinOp::Mod
-                    | BinOp::Pow
-                    | BinOp::BitAnd
-                    | BinOp::BitOr
-                    | BinOp::BitXor
-                    | BinOp::Shl
-                    | BinOp::Shr => {
-                        l.flags.is_definitely_number() || r.flags.is_definitely_number()
-                    }
-                    _ => false,
-                };
-                if def_num {
-                    flags = flags.union(IrFlags::DEFINITELY_NUMBER);
-                }
-                let f64_hint = match op {
-                    BinOp::Div => true,
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                        l.flags.has_f64_hint() || r.flags.has_f64_hint()
-                    }
-                    _ => false,
-                };
-                if f64_hint {
-                    flags = flags.union(IrFlags::HAS_F64_HINT);
-                }
-                let ty = if is_fast_cmp(*op) {
-                    IrType::Bool
-                } else if flags.is_unboxed_int() {
-                    IrType::Int64
-                } else if flags.prefers_f64() {
-                    IrType::Float64
-                } else {
-                    IrType::Any
-                };
-                let kind = IrKind::Binary {
-                    op: *op,
-                    lhs: l_id,
-                    rhs: r_id,
-                };
-                self.push(IrNode { kind, ty, flags })
-            }
-            Expr::Logical(op, lhs, rhs) => {
-                let l_id = self.lower_expr(env, lhs);
-                let r_id = self.lower_expr(env, rhs);
-                self.push(IrNode {
-                    kind: IrKind::Logical {
-                        op: *op,
-                        lhs: l_id,
-                        rhs: r_id,
-                    },
-                    ty: IrType::Any,
-                    flags: IrFlags::NONE,
-                })
-            }
-            Expr::Conditional { test, cons, alt } => {
-                let t_id = self.lower_expr(env, test);
-                let c_id = self.lower_expr(env, cons);
-                let a_id = self.lower_expr(env, alt);
-                let mut flags = IrFlags::NONE;
-                if self.get(c_id).flags.is_definitely_number()
-                    && self.get(a_id).flags.is_definitely_number()
-                {
-                    flags = flags.union(IrFlags::DEFINITELY_NUMBER);
-                }
-                self.push(IrNode {
-                    kind: IrKind::Conditional {
-                        test: t_id,
-                        cons: c_id,
-                        alt: a_id,
-                    },
-                    ty: IrType::Any,
-                    flags,
-                })
-            }
-            Expr::Sequence(list) => self.push(IrNode {
+            },
+            Expr::Sequence(list) => IrNode {
                 kind: IrKind::Sequence(list),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
+            },
             Expr::Member {
                 obj,
                 prop: MemberProp::Named(name),
                 optional,
-            } => self.push(IrNode {
+            } => IrNode {
                 kind: IrKind::MemberNamed {
                     obj_ast: obj,
                     name: name.as_str(),
@@ -720,29 +800,12 @@ impl<'ast> IrArena<'ast> {
                 },
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Member {
-                obj,
-                prop: MemberProp::Computed(key),
-                optional,
-            } => {
-                let obj_id = self.lower_expr(env, obj);
-                let key_id = self.lower_expr(env, key);
-                self.push(IrNode {
-                    kind: IrKind::MemberComputed {
-                        obj: obj_id,
-                        key: key_id,
-                        optional: *optional,
-                    },
-                    ty: IrType::Any,
-                    flags: IrFlags::NONE,
-                })
-            }
+            },
             Expr::Member {
                 obj,
                 prop: MemberProp::Private(name),
                 optional,
-            } => self.push(IrNode {
+            } => IrNode {
                 kind: IrKind::MemberPrivate {
                     obj_ast: obj,
                     name: name.as_str(),
@@ -750,61 +813,56 @@ impl<'ast> IrArena<'ast> {
                 },
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Call {
-                callee,
-                args,
-                optional,
-            } => self.lower_call(env, callee, args, *optional),
-            Expr::New { callee, args } => self.push(IrNode {
+            },
+            Expr::New { callee, args } => IrNode {
                 kind: IrKind::New { callee, args },
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::SuperCall(args) => self.push(IrNode {
+            },
+            Expr::SuperCall(args) => IrNode {
                 kind: IrKind::SuperCall(args),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::SuperMember(prop) => self.push(IrNode {
+            },
+            Expr::SuperMember(prop) => IrNode {
                 kind: IrKind::SuperMember(prop),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Yield { arg, delegate } => self.push(IrNode {
+            },
+            Expr::Yield { arg, delegate } => IrNode {
                 kind: IrKind::Yield {
                     arg: arg.as_deref(),
                     delegate: *delegate,
                 },
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Await(inner) => self.push(IrNode {
+            },
+            Expr::Await(inner) => IrNode {
                 kind: IrKind::Await(inner),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Array(elems) => self.push(IrNode {
+            },
+            Expr::Array(elems) => IrNode {
                 kind: IrKind::Array(elems),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Object(props) => self.push(IrNode {
+            },
+            Expr::Object(props) => IrNode {
                 kind: IrKind::Object(props),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Template { quasis, exprs } => self.push(IrNode {
+            },
+            Expr::Template { quasis, exprs } => IrNode {
                 kind: IrKind::Template { quasis, exprs },
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
+            },
             Expr::TaggedTemplate {
                 tag,
                 cooked,
                 raw,
                 exprs,
-            } => self.push(IrNode {
+            } => IrNode {
                 kind: IrKind::TaggedTemplate {
                     tag,
                     cooked,
@@ -813,36 +871,36 @@ impl<'ast> IrArena<'ast> {
                 },
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Function(func) => self.push(IrNode {
+            },
+            Expr::Function(func) => IrNode {
                 kind: IrKind::Function(func),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Arrow(func) => self.push(IrNode {
+            },
+            Expr::Arrow(func) => IrNode {
                 kind: IrKind::Arrow(func),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::Class(class) => self.push(IrNode {
+            },
+            Expr::Class(class) => IrNode {
                 kind: IrKind::Class(class),
                 ty: IrType::Any,
                 flags: IrFlags::NONE,
-            }),
-            Expr::PrivateIn { name, rhs } => self.push(IrNode {
+            },
+            Expr::PrivateIn { name, rhs } => IrNode {
                 kind: IrKind::PrivateIn {
                     name: name.as_str(),
                     rhs,
                 },
                 ty: IrType::Bool,
                 flags: IrFlags::NONE,
-            }),
+            },
             Expr::Update { op, prefix, target } => {
                 let storage = match target {
                     AssignTarget::Ident(name) => env.resolve_var(name),
                     _ => None,
                 };
-                self.push(IrNode {
+                IrNode {
                     kind: IrKind::Update {
                         op: *op,
                         prefix: *prefix,
@@ -851,89 +909,178 @@ impl<'ast> IrArena<'ast> {
                     },
                     ty: IrType::Any,
                     flags: IrFlags::NONE,
-                })
+                }
             }
-            Expr::Assign { op, left, right } => match left {
-                AssignTarget::Ident(name) => {
-                    let storage = env.resolve_var(name);
-                    let r_id = self.lower_expr(env, right);
-                    self.push(IrNode {
-                        kind: IrKind::AssignIdent {
-                            op: *op,
-                            name: name.as_str(),
-                            storage,
-                            right: r_id,
-                            right_ast: right,
-                        },
-                        ty: IrType::Any,
-                        flags: IrFlags::NONE,
-                    })
-                }
-                AssignTarget::Member {
-                    obj,
-                    prop: MemberProp::Named(name),
-                } => {
-                    let obj_id = self.lower_expr(env, obj);
-                    let r_id = self.lower_expr(env, right);
-                    self.push(IrNode {
-                        kind: IrKind::AssignMemberNamed {
-                            op: *op,
-                            obj: obj_id,
-                            obj_ast: obj,
-                            name: name.as_str(),
-                            right: r_id,
-                            right_ast: right,
-                        },
-                        ty: IrType::Any,
-                        flags: IrFlags::NONE,
-                    })
-                }
-                AssignTarget::Member {
-                    obj,
-                    prop: MemberProp::Computed(key),
-                } => {
-                    let obj_id = self.lower_expr(env, obj);
-                    let key_id = self.lower_expr(env, key);
-                    let r_id = self.lower_expr(env, right);
-                    self.push(IrNode {
-                        kind: IrKind::AssignMemberComputed {
-                            op: *op,
-                            obj: obj_id,
-                            key: key_id,
-                            right: r_id,
-                            right_ast: right,
-                        },
-                        ty: IrType::Any,
-                        flags: IrFlags::NONE,
-                    })
-                }
-                AssignTarget::Member {
-                    obj,
-                    prop: MemberProp::Private(name),
-                } => self.push(IrNode {
-                    kind: IrKind::AssignMemberPrivate {
-                        op: *op,
-                        obj_ast: obj,
-                        name: name.as_str(),
-                        right_ast: right,
+            Expr::Assign {
+                op,
+                left:
+                    AssignTarget::Member {
+                        obj,
+                        prop: MemberProp::Private(name),
                     },
-                    ty: IrType::Any,
-                    flags: IrFlags::NONE,
-                }),
-                AssignTarget::Pattern(pat) => self.push(IrNode {
-                    kind: IrKind::AssignPattern {
-                        op: *op,
-                        pat,
-                        right_ast: right,
-                    },
-                    ty: IrType::Any,
-                    flags: IrFlags::NONE,
-                }),
+                right,
+            } => IrNode {
+                kind: IrKind::AssignMemberPrivate {
+                    op: *op,
+                    obj_ast: obj,
+                    name: name.as_str(),
+                    right_ast: right,
+                },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
             },
-        }
+            Expr::Assign {
+                op,
+                left: AssignTarget::Pattern(pat),
+                right,
+            } => IrNode {
+                kind: IrKind::AssignPattern {
+                    op: *op,
+                    pat,
+                    right_ast: right,
+                },
+                ty: IrType::Any,
+                flags: IrFlags::NONE,
+            },
+            _ => return None,
+        };
+        Some(self.push(node))
     }
 
-    fn lower_call(
+    fn finish_unary(&mut self, op: UnaryOp, arg_id: IrId) -> IrId {
+        let arg = *self.get(arg_id);
+        if let IrKind::Const(v) = arg.kind
+            && let Some(folded) = fold_unary(op, v)
+        {
+            return self.push(const_node(folded));
+        }
+        let mut flags = IrFlags::NONE;
+        match op {
+            UnaryOp::Neg => {
+                if arg.flags.is_pure_number() {
+                    flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
+                }
+                if arg.flags.is_definitely_number() {
+                    flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                }
+                if arg.flags.has_f64_hint() {
+                    flags = flags.union(IrFlags::HAS_F64_HINT);
+                }
+            }
+            UnaryOp::Pos => {
+                if arg.flags.is_pure_number() {
+                    flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
+                }
+                flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                if arg.flags.has_f64_hint() {
+                    flags = flags.union(IrFlags::HAS_F64_HINT);
+                }
+            }
+            UnaryOp::BitNot => {
+                if arg.flags.is_pure_number() {
+                    flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
+                }
+                if arg.flags.is_definitely_number() {
+                    flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+                }
+            }
+            _ => {}
+        }
+        let ty = match op {
+            UnaryOp::Not => IrType::Bool,
+            _ if flags.prefers_f64() => IrType::Float64,
+            _ => IrType::Any,
+        };
+        self.push(IrNode {
+            kind: IrKind::Unary { op, arg: arg_id },
+            ty,
+            flags,
+        })
+    }
+
+    fn finish_binary(&mut self, op: BinOp, l_id: IrId, r_id: IrId) -> IrId {
+        let l = *self.get(l_id);
+        let r = *self.get(r_id);
+        if let (IrKind::Const(lv), IrKind::Const(rv)) = (l.kind, r.kind)
+            && let Some(folded) = fold_binary(op, lv, rv)
+        {
+            return self.push(const_node(folded));
+        }
+        let mut flags = IrFlags::NONE;
+        if matches!(
+            op,
+            BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr
+        ) && l.flags.is_pure_number()
+            && r.flags.is_pure_number()
+        {
+            flags = flags.union(IrFlags::CANNOT_GC).union(IrFlags::PURE_NUMBER);
+        }
+        if matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
+        ) && l.flags.is_unboxed_int()
+            && r.flags.is_unboxed_int()
+        {
+            flags = flags.union(IrFlags::UNBOXED_INT);
+        }
+        let def_num = match op {
+            BinOp::Add => l.flags.is_definitely_number() && r.flags.is_definitely_number(),
+            BinOp::UShr => true,
+            BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Pow
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr => l.flags.is_definitely_number() || r.flags.is_definitely_number(),
+            _ => false,
+        };
+        if def_num {
+            flags = flags.union(IrFlags::DEFINITELY_NUMBER);
+        }
+        let f64_hint = match op {
+            BinOp::Div => true,
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                l.flags.has_f64_hint() || r.flags.has_f64_hint()
+            }
+            _ => false,
+        };
+        if f64_hint {
+            flags = flags.union(IrFlags::HAS_F64_HINT);
+        }
+        let ty = if is_fast_cmp(op) {
+            IrType::Bool
+        } else if flags.is_unboxed_int() {
+            IrType::Int64
+        } else if flags.prefers_f64() {
+            IrType::Float64
+        } else {
+            IrType::Any
+        };
+        self.push(IrNode {
+            kind: IrKind::Binary {
+                op,
+                lhs: l_id,
+                rhs: r_id,
+            },
+            ty,
+            flags,
+        })
+    }
+
+    fn lower_call_leaf(
         &mut self,
         env: &impl IrEnv,
         callee: &'ast Expr,
@@ -948,34 +1095,6 @@ impl<'ast> IrArena<'ast> {
                 optional: false,
             } = callee
         {
-            if !env.has_direct_eval()
-                && !env.is_direct_eval()
-                && env.resolve_var("Math").is_none()
-                && let [CallArg::Expr(arg_expr)] = args
-                && matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
-                && let Some(math_op) = match method.as_str() {
-                    "sqrt" => Some(crate::abi::MATH_UNOP_SQRT),
-                    "abs" => Some(crate::abi::MATH_UNOP_ABS),
-                    "floor" => Some(crate::abi::MATH_UNOP_FLOOR),
-                    "ceil" => Some(crate::abi::MATH_UNOP_CEIL),
-                    "trunc" => Some(crate::abi::MATH_UNOP_TRUNC),
-                    _ => None,
-                }
-            {
-                let arg_id = self.lower_expr(env, arg_expr);
-                return self.push(IrNode {
-                    kind: IrKind::MathUnary {
-                        math_op,
-                        obj_ast: obj,
-                        prop,
-                        arg: arg_id,
-                        args,
-                    },
-                    ty: IrType::Any,
-                    flags: IrFlags::NONE,
-                });
-            }
-
             let builtin = match (method.as_str(), args) {
                 ("push", [CallArg::Expr(arg)]) => {
                     Some(BuiltinFastCall::ArrayPush { obj, prop, arg })
@@ -1051,6 +1170,43 @@ impl<'ast> IrArena<'ast> {
             flags: IrFlags::NONE,
         })
     }
+}
+
+fn match_math_unary<'ast>(
+    env: &impl IrEnv,
+    callee: &'ast Expr,
+    args: &'ast [CallArg],
+    optional: bool,
+) -> Option<(u32, &'ast Expr, &'ast MemberProp, &'ast Expr)> {
+    if optional || env.is_suspendable() || env.has_direct_eval() || env.is_direct_eval() {
+        return None;
+    }
+    let Expr::Member {
+        obj,
+        prop: prop @ MemberProp::Named(method),
+        optional: false,
+    } = callee
+    else {
+        return None;
+    };
+    if env.resolve_var("Math").is_some() {
+        return None;
+    }
+    let [CallArg::Expr(arg_expr)] = args else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") {
+        return None;
+    }
+    let math_op = match method.as_str() {
+        "sqrt" => crate::abi::MATH_UNOP_SQRT,
+        "abs" => crate::abi::MATH_UNOP_ABS,
+        "floor" => crate::abi::MATH_UNOP_FLOOR,
+        "ceil" => crate::abi::MATH_UNOP_CEIL,
+        "trunc" => crate::abi::MATH_UNOP_TRUNC,
+        _ => return None,
+    };
+    Some((math_op, obj, prop, arg_expr))
 }
 
 /// Builds a [`IrNode`] for a folded constant value with exact numeric/boolean
@@ -1327,7 +1483,7 @@ mod tests {
     }
 
     #[test]
-    fn ir_arena_spills_cleanly_beyond_inline_capacity() {
+    fn ir_arena_lowers_deep_chain_iteratively() {
         let mut env = MockEnv::new();
         env.vars.insert(
             "i".to_owned(),
@@ -1336,14 +1492,14 @@ mod tests {
                 is_const: false,
             },
         );
-        // Build a 30-node chain `(i + (i + ...))` exceeding INLINE_CAP (16).
+        // Build a 2,000-node chain `((((i + 1) + 1) ...))` iteratively.
         let mut expr = Expr::Ident("i".to_owned());
-        for _ in 0..20 {
+        for _ in 0..2000 {
             expr = Expr::Binary(BinOp::Add, Box::new(expr), Box::new(Expr::Number(1.0)));
         }
         let mut arena = IrArena::new();
         let root = arena.lower_expr(&env, &expr);
-        assert!(arena.len() > INLINE_CAP);
+        assert!(arena.len() > 4000);
         assert!(arena.get(root).flags.is_pure_number());
         assert!(arena.get(root).flags.cannot_gc());
     }

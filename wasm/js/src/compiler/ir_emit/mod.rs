@@ -126,7 +126,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.compile_expr_repr(expr, ValRepr::Discard)
     }
 
-    /// Lowers `expr` once into a stack-inline [`IrArena`] and emits WASM for `want`.
+    /// Maximum recursive expression compilation depth before rejecting with a
+    /// catchable `RangeError` rather than risking WASM shadow-stack overflow.
+    const MAX_COMPILE_EXPR_DEPTH: u32 = 256;
+
+    /// Lowers `expr` once into a heap-backed [`IrArena`] and emits WASM for `want`.
     fn compile_expr_repr(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
         let mut arena = IrArena::new();
         let root = arena.lower_expr(self, expr);
@@ -473,10 +477,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         id: IrId,
         want: ValRepr,
     ) -> CompileResult<()> {
+        if self.expr_depth >= Self::MAX_COMPILE_EXPR_DEPTH {
+            return Err(CompileError::range(
+                "Maximum expression nesting depth exceeded",
+            ));
+        }
+        self.expr_depth += 1;
+        let res = self.emit_ir_inner(arena, id, want);
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn emit_ir_inner(&mut self, arena: &IrArena<'_>, id: IrId, want: ValRepr) -> CompileResult<()> {
         let node = *arena.get(id);
         match node.kind {
-            IrKind::Empty => unreachable!("uninitialized IrNode"),
-
             IrKind::Const(val) => {
                 self.emit_const(val, want);
                 Ok(())
@@ -938,12 +952,28 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         want: ValRepr,
     ) -> CompileResult<()> {
         if self.is_suspendable() {
+            let mut steps = vec![(op, rhs)];
+            let mut base = lhs;
+            while let IrKind::Binary {
+                op: lop,
+                lhs: ll,
+                rhs: lr,
+            } = arena.get(base).kind
+            {
+                steps.push((lop, lr));
+                base = ll;
+            }
+            steps.reverse();
             return self.with_dst_slot(want, |this, dst_slot| {
                 let l = this.alloc_slot();
                 let r = this.alloc_slot();
-                this.emit_ir(arena, lhs, ValRepr::Slot(l))?;
-                this.emit_ir(arena, rhs, ValRepr::Slot(r))?;
-                this.emit_binop_slot(op, l, r, dst_slot);
+                this.emit_ir(arena, base, ValRepr::Slot(l))?;
+                let last_idx = steps.len() - 1;
+                for (idx, (step_op, step_rhs)) in steps.into_iter().enumerate() {
+                    this.emit_ir(arena, step_rhs, ValRepr::Slot(r))?;
+                    let out = if idx == last_idx { dst_slot } else { l };
+                    this.emit_binop_slot(step_op, l, r, out);
+                }
                 Ok(())
             });
         }
@@ -1033,9 +1063,31 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             && (want == ValRepr::Float64 || node.ty == IrType::Float64)
         {
             if l_flags.is_definitely_number() || r_flags.is_pure_number() {
-                self.emit_ir(arena, lhs, ValRepr::Float64)?;
-                self.emit_ir(arena, rhs, ValRepr::Float64)?;
-                emit_f64_arith_op(&mut self.body, op);
+                let mut steps = vec![(op, rhs)];
+                let mut base = lhs;
+                while let IrKind::Binary {
+                    op: lop,
+                    lhs: ll,
+                    rhs: lr,
+                } = arena.get(base).kind
+                {
+                    let bn = arena.get(base);
+                    if !matches!(lop, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                        || !bn.flags.is_definitely_number()
+                        || !(arena.get(ll).flags.is_definitely_number()
+                            || arena.get(lr).flags.is_pure_number())
+                    {
+                        break;
+                    }
+                    steps.push((lop, lr));
+                    base = ll;
+                }
+                steps.reverse();
+                self.emit_ir(arena, base, ValRepr::Float64)?;
+                for (step_op, step_rhs) in steps {
+                    self.emit_ir(arena, step_rhs, ValRepr::Float64)?;
+                    emit_f64_arith_op(&mut self.body, step_op);
+                }
             } else {
                 // Evaluate `lhs` before `rhs`, then coerce `lhs` after `rhs` (ECMA-262 order).
                 let mark = self.save_temps();
@@ -1063,24 +1115,62 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             return Ok(());
         }
 
-        // 5. General fast register-backed NaN-boxed binop.
+        // 5. General fast register-backed NaN-boxed binop (iteratively flattens
+        //    left-associative chains such as `0+b+b+...` and `""+b+"x"+...`).
         if is_fast_binop(op) {
-            let mark = self.save_temps();
-            let l_val = self.alloc_i64_temp();
-            let r_val = self.alloc_i64_temp();
-            let res_loc = self.alloc_i64_temp();
-            self.emit_ir(arena, lhs, ValRepr::JsVal)?;
-            self.body.local_set(l_val);
-            if !r_flags.cannot_gc() && !l_flags.is_const_local() {
-                self.emit_root_i64_across_gc(l_val);
+            let mut steps = vec![(op, rhs)];
+            let mut base = lhs;
+            while let IrKind::Binary {
+                op: lop,
+                lhs: ll,
+                rhs: lr,
+            } = arena.get(base).kind
+            {
+                let bn = arena.get(base);
+                if !is_fast_binop(lop)
+                    || (bn.ty == IrType::Int64
+                        && matches!(
+                            lop,
+                            BinOp::BitAnd
+                                | BinOp::BitOr
+                                | BinOp::BitXor
+                                | BinOp::Shl
+                                | BinOp::Shr
+                                | BinOp::UShr
+                        ))
+                    || (bn.ty == IrType::Float64
+                        && bn.flags.is_definitely_number()
+                        && matches!(lop, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div))
+                {
+                    break;
+                }
+                steps.push((lop, lr));
+                base = ll;
             }
-            self.emit_ir(arena, rhs, ValRepr::JsVal)?;
-            self.body.local_set(r_val);
-            self.emit_binop_val(op, l_val, r_val, res_loc);
-            self.emit_deliver_local(res_loc, want);
-            self.free_i64_temp(res_loc);
+            steps.reverse();
+
+            let mark = self.save_temps();
+            let acc_loc = self.alloc_i64_temp();
+            let r_val = self.alloc_i64_temp();
+            let base_const = arena.get(base).flags.is_const_local();
+            self.emit_ir(arena, base, ValRepr::JsVal)?;
+            self.body.local_set(acc_loc);
+            let mut root_slot: Option<u32> = None;
+            for (idx, (step_op, step_rhs)) in steps.into_iter().enumerate() {
+                let step_r_flags = arena.get(step_rhs).flags;
+                if !step_r_flags.cannot_gc() && !(idx == 0 && base_const) {
+                    let slot = *root_slot.get_or_insert_with(|| self.alloc_slot());
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(acc_loc);
+                    self.body.i64_store(3, slot * 8);
+                }
+                self.emit_ir(arena, step_rhs, ValRepr::JsVal)?;
+                self.body.local_set(r_val);
+                self.emit_binop_val(step_op, acc_loc, r_val, acc_loc);
+            }
+            self.emit_deliver_local(acc_loc, want);
             self.free_i64_temp(r_val);
-            self.free_i64_temp(l_val);
+            self.free_i64_temp(acc_loc);
             self.restore_temps(mark);
             return Ok(());
         }
@@ -1104,82 +1194,106 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         rhs: IrId,
         want: ValRepr,
     ) -> CompileResult<()> {
+        let mut terms = vec![rhs];
+        let mut cur = lhs;
+        while let IrKind::Logical {
+            op: lop,
+            lhs: ll,
+            rhs: lr,
+        } = arena.get(cur).kind
+        {
+            if lop != op {
+                break;
+            }
+            terms.push(lr);
+            cur = ll;
+        }
+        terms.push(cur);
+        terms.reverse();
+        let (&last, init) = terms.split_last().expect("logical chain has >= 2 terms");
+
         if self.is_suspendable() {
             return self.with_dst_slot(want, |this, dst_slot| {
-                this.emit_ir(arena, lhs, ValRepr::Slot(dst_slot))?;
-                let rhs_bb = this.new_gen_block();
                 let join_bb = this.new_gen_block();
-                match op {
-                    LogicOp::And => this.emit_to_bool_i32(dst_slot),
-                    LogicOp::Or => {
-                        this.emit_to_bool_i32(dst_slot);
-                        this.body.i32_eqz();
+                for &term in init {
+                    this.emit_ir(arena, term, ValRepr::Slot(dst_slot))?;
+                    let next_bb = this.new_gen_block();
+                    match op {
+                        LogicOp::And => this.emit_to_bool_i32(dst_slot),
+                        LogicOp::Or => {
+                            this.emit_to_bool_i32(dst_slot);
+                            this.body.i32_eqz();
+                        }
+                        LogicOp::Nullish => this.emit_is_nullish_i32(dst_slot),
                     }
-                    LogicOp::Nullish => this.emit_is_nullish_i32(dst_slot),
+                    this.body.if_void();
+                    this.wasm_depth += 1;
+                    this.emit_gen_goto(next_bb);
+                    this.body.else_op();
+                    this.emit_gen_goto(join_bb);
+                    this.body.end();
+                    this.wasm_depth -= 1;
+                    this.switch_gen_block(next_bb);
                 }
-                this.body.if_void();
-                this.wasm_depth += 1;
-                this.emit_gen_goto(rhs_bb);
-                this.body.else_op();
+                this.emit_ir(arena, last, ValRepr::Slot(dst_slot))?;
                 this.emit_gen_goto(join_bb);
-                this.body.end();
-                this.wasm_depth -= 1;
-
-                this.switch_gen_block(rhs_bb);
-                this.emit_ir(arena, rhs, ValRepr::Slot(dst_slot))?;
-                this.emit_gen_goto(join_bb);
-
                 this.switch_gen_block(join_bb);
                 Ok(())
             });
         }
 
         if want == ValRepr::BoolI32 && matches!(op, LogicOp::And | LogicOp::Or) {
-            self.emit_ir(arena, lhs, ValRepr::BoolI32)?;
-            self.body.if_i32();
+            let res_i32 = self.alloc_i32_temp();
+            self.body.block_void();
             self.wasm_depth += 1;
-            if op == LogicOp::And {
-                self.emit_ir(arena, rhs, ValRepr::BoolI32)?;
-                self.body.else_op();
-                self.body.i32_const(0);
-            } else {
-                self.body.i32_const(1);
-                self.body.else_op();
-                self.emit_ir(arena, rhs, ValRepr::BoolI32)?;
+            for &term in init {
+                self.emit_ir(arena, term, ValRepr::BoolI32)?;
+                self.body.local_tee(res_i32);
+                if op == LogicOp::And {
+                    self.body.i32_eqz();
+                }
+                self.body.br_if(0);
             }
+            self.emit_ir(arena, last, ValRepr::BoolI32)?;
+            self.body.local_set(res_i32);
             self.body.end();
             self.wasm_depth -= 1;
+            self.body.local_get(res_i32);
+            self.free_i32_temp(res_i32);
             return Ok(());
         }
 
         let res_loc = self.alloc_i64_temp();
-        self.emit_ir(arena, lhs, ValRepr::JsVal)?;
-        self.body.local_set(res_loc);
-        match op {
-            LogicOp::And => {
-                self.emit_to_bool_i32_local(res_loc);
-            }
-            LogicOp::Or => {
-                self.emit_to_bool_i32_local(res_loc);
-                self.body.i32_eqz();
-            }
-            LogicOp::Nullish => {
-                self.body.local_get(res_loc);
-                self.body.i64_const(32);
-                self.body.i64_shr_u();
-                self.body.i32_wrap_i64();
-                self.body.i32_const(TAG_UNDEFINED as i32);
-                self.body.i32_sub();
-                self.body.i32_const(1);
-                self.body.i32_le_u();
-            }
-        }
-        self.body.if_void();
+        self.body.block_void();
         self.wasm_depth += 1;
+        for &term in init {
+            self.emit_ir(arena, term, ValRepr::JsVal)?;
+            self.body.local_set(res_loc);
+            match op {
+                LogicOp::And => {
+                    self.emit_to_bool_i32_local(res_loc);
+                    self.body.i32_eqz();
+                }
+                LogicOp::Or => {
+                    self.emit_to_bool_i32_local(res_loc);
+                }
+                LogicOp::Nullish => {
+                    self.body.local_get(res_loc);
+                    self.body.i64_const(32);
+                    self.body.i64_shr_u();
+                    self.body.i32_wrap_i64();
+                    self.body.i32_const(TAG_UNDEFINED as i32);
+                    self.body.i32_sub();
+                    self.body.i32_const(1);
+                    self.body.i32_gt_u();
+                }
+            }
+            self.body.br_if(0);
+        }
         if want == ValRepr::Discard {
-            self.emit_ir(arena, rhs, ValRepr::Discard)?;
+            self.emit_ir(arena, last, ValRepr::Discard)?;
         } else {
-            self.emit_ir(arena, rhs, ValRepr::JsVal)?;
+            self.emit_ir(arena, last, ValRepr::JsVal)?;
             self.body.local_set(res_loc);
         }
         self.body.end();
@@ -1318,8 +1432,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         want: ValRepr,
     ) -> CompileResult<()> {
         if !optional && !self.is_suspendable() {
+            let mut props = vec![name];
+            let mut base = obj_ast;
+            while let Expr::Member {
+                obj,
+                prop: MemberProp::Named(p),
+                optional: false,
+            } = base
+            {
+                props.push(p.as_str());
+                base = obj;
+            }
+            props.reverse();
             let res_loc = self.alloc_i64_temp();
-            self.emit_get_prop_ic_val_cse(obj_ast, name, res_loc)?;
+            self.emit_get_prop_ic_val_cse(base, props[0], res_loc)?;
+            for &prop in &props[1..] {
+                let sym = self.mc.intern_sym(prop);
+                self.emit_get_prop_ic_val(res_loc, sym, res_loc);
+            }
             self.emit_deliver_local(res_loc, want);
             self.free_i64_temp(res_loc);
             return Ok(());
@@ -1948,5 +2078,59 @@ mod tests {
             slots_neg <= 60,
             "generator unary neg frame bloated to {slots_neg} slots (expected <= 60)"
         );
+    }
+
+    #[test]
+    fn long_expr_chains_and_depth_guard() {
+        // 1. Fluent method chain `b.b(1).b(1)...` (800 calls).
+        let mut method_chain = String::from("let b = { b(x) { return this; } }; return b");
+        for _ in 0..800 {
+            method_chain.push_str(".b(1)");
+        }
+        let s_method = format!("(function(){{ {method_chain}; }})();");
+
+        // 2. Logical chain `b===2 || b===2 || ...` (1500 terms).
+        let mut logic_chain = String::from("b===2");
+        for _ in 1..1500 {
+            logic_chain.push_str("||b===2");
+        }
+        let s_logic = format!("(function(b){{ return {logic_chain}; }})(0);");
+
+        // 3. Arithmetic chain `0+b+b+...` (1500 terms).
+        let mut add_chain = String::from("0");
+        for _ in 0..1500 {
+            add_chain.push_str("+b");
+        }
+        let s_add = format!("(function(b){{ return {add_chain}; }})(1);");
+
+        // 4. String concat chain `""+b+"x"+b+"x"...` (800 pairs).
+        let mut str_chain = String::from("\"\"");
+        for _ in 0..800 {
+            str_chain.push_str("+b+\"x\"");
+        }
+        let s_str = format!("(function(b){{ return {str_chain}; }})(\"a\");");
+
+        for (label, src) in [
+            ("method_chain", s_method),
+            ("logic_chain", s_logic),
+            ("add_chain", s_add),
+            ("str_chain", s_str),
+        ] {
+            let len = compile_wasm_len(label, &src);
+            assert!(len > 0, "{label} produced empty WASM");
+        }
+
+        // 5. Non-flattened deep call chain `f()()()...` (600 deep) must fail
+        //    with a catchable RangeError rather than overflowing the stack.
+        let mut curried = String::from("f");
+        for _ in 0..600 {
+            curried.push_str("()");
+        }
+        let s_curried = format!("(function(f){{ return {curried}; }});");
+        let prog = parse_program(&s_curried, false).expect("parse curried");
+        let err = compile_program_portable(0, &prog)
+            .err()
+            .expect("expected depth RangeError");
+        assert_eq!(err.kind, crate::error::CompileErrorKind::Range);
     }
 }

@@ -568,6 +568,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         want: ValRepr,
     ) -> CompileResult<()> {
         if !optional && !self.is_suspendable() {
+            if self.try_emit_fluent_chain(callee, args, want)? {
+                return Ok(());
+            }
             if want == ValRepr::Discard {
                 if self.try_emit_fast_reg_call_val(callee, args, None)? {
                     return Ok(());
@@ -585,6 +588,137 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.with_dst_slot(want, |this, dst_slot| {
             this.emit_call_generic(callee, args, optional, dst_slot)
         })
+    }
+
+    /// Iteratively emits fluent method/property chains (`b.b(1).b(1)...` or
+    /// `a.x.m(1).y.n(2)...`) using a single receiver WASM local so arbitrarily
+    /// long builder chains compile in O(1) Rust stack and O(1) WASM locals.
+    fn try_emit_fluent_chain(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        want: ValRepr,
+    ) -> CompileResult<bool> {
+        enum Step<'a> {
+            Prop(&'a str),
+            Method(&'a str, Vec<&'a Expr>),
+        }
+
+        fn extract_fast_args(args: &[CallArg]) -> Option<Vec<&Expr>> {
+            if args.len() > 3 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                let CallArg::Expr(e) = a else {
+                    return None;
+                };
+                out.push(e);
+            }
+            Some(out)
+        }
+
+        if self.has_direct_eval || self.is_direct_eval {
+            return Ok(false);
+        }
+        let Expr::Member {
+            obj,
+            prop: MemberProp::Named(outer_prop),
+            optional: false,
+        } = callee
+        else {
+            return Ok(false);
+        };
+        let Some(outer_args) = extract_fast_args(args) else {
+            return Ok(false);
+        };
+        // Only engage the fluent-chain loop when there is at least one nested
+        // non-optional method call or named property link below the outer call.
+        if !matches!(
+            obj.as_ref(),
+            Expr::Call {
+                optional: false,
+                ..
+            } | Expr::Member {
+                optional: false,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+
+        let mut steps = vec![Step::Method(outer_prop.as_str(), outer_args)];
+        let mut base: &Expr = obj;
+        loop {
+            match base {
+                Expr::Call {
+                    callee: inner_callee,
+                    args: inner_args,
+                    optional: false,
+                } => {
+                    if let Expr::Member {
+                        obj: inner_obj,
+                        prop: MemberProp::Named(m),
+                        optional: false,
+                    } = inner_callee.as_ref()
+                        && let Some(e_args) = extract_fast_args(inner_args)
+                    {
+                        steps.push(Step::Method(m.as_str(), e_args));
+                        base = inner_obj;
+                        continue;
+                    }
+                    break;
+                }
+                Expr::Member {
+                    obj: inner_obj,
+                    prop: MemberProp::Named(p),
+                    optional: false,
+                } => {
+                    steps.push(Step::Prop(p.as_str()));
+                    base = inner_obj;
+                }
+                _ => break,
+            }
+        }
+        if steps.len() < 2 {
+            return Ok(false);
+        }
+        steps.reverse();
+
+        let mark = self.save_temps();
+        let recv_loc = self.alloc_i64_temp();
+        self.compile_expr_i64(base)?;
+        self.body.local_set(recv_loc);
+        let base_is_const = self.expr_is_const_local(base);
+        let last_idx = steps.len() - 1;
+        for (idx, step) in steps.into_iter().enumerate() {
+            match step {
+                Step::Prop(p) => {
+                    let sym = self.mc.intern_sym(p);
+                    self.emit_get_prop_ic_val(recv_loc, sym, recv_loc);
+                }
+                Step::Method(prop_name, expr_args) => {
+                    let out = if idx == last_idx && want == ValRepr::Discard {
+                        None
+                    } else {
+                        Some(recv_loc)
+                    };
+                    self.emit_fast_reg_method_on_recv(
+                        recv_loc,
+                        prop_name,
+                        &expr_args,
+                        out,
+                        idx == 0 && base_is_const,
+                    )?;
+                }
+            }
+        }
+        if want != ValRepr::Discard {
+            self.emit_deliver_local(recv_loc, want);
+        }
+        self.free_i64_temp(recv_loc);
+        self.restore_temps(mark);
+        Ok(true)
     }
 
     /// Emits a general slot-marshaled call (direct `eval`, method call with
@@ -940,6 +1074,43 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
         Ok(())
+    }
+
+    /// Emits `arg_locs` from `expr_args`, rooting each across any later
+    /// potentially-GCing argument.
+    pub(in super::super) fn eval_fast_call_args(
+        &mut self,
+        expr_args: &[&Expr],
+    ) -> CompileResult<Vec<u32>> {
+        let mut arg_locs = Vec::with_capacity(expr_args.len());
+        for (j, &arg_e) in expr_args.iter().enumerate() {
+            let loc = self.alloc_i64_temp();
+            self.compile_expr_i64(arg_e)?;
+            self.body.local_set(loc);
+            let later_can_gc = expr_args[j + 1..].iter().any(|e| !self.expr_cannot_gc(e));
+            if later_can_gc && !self.expr_is_const_local(arg_e) {
+                self.emit_root_i64_across_gc(loc);
+            }
+            arg_locs.push(loc);
+        }
+        Ok(arg_locs)
+    }
+
+    /// Checks a fast register-ABI call's return value (`V_EMPTY` sentinel) and
+    /// unwinds on exception.
+    pub(in super::super) fn emit_fast_call_check_throw(&mut self, res_loc: Option<u32>) {
+        let out_loc = res_loc.unwrap_or(self.l_tmp_i64_a);
+        self.body.local_tee(out_loc);
+        self.body.i64_const(crate::value::V_EMPTY as i64);
+        self.body.i64_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.i32_const(super::super::ABRUPT_THROW);
+        self.body.local_set(self.l_abrupt);
+        let target = self.nearest_unwind_depth();
+        self.body.br(self.wasm_depth - target);
+        self.body.end();
+        self.wasm_depth -= 1;
     }
 
     /// Stores register-evaluated `arg_locs` into a contiguous `ShadowStack`

@@ -1428,8 +1428,9 @@ struct FuncCompiler<'a, 'b> {
     /// `continue`/`throw` overrides cannot leak an abandoned return value into `P_RET`.
     ret_tmp_slot: u32,
 
-    // Control-flow nesting
+    // Control-flow & expression compilation nesting
     wasm_depth: u32,
+    expr_depth: u32,
     targets: Vec<CtrlTarget>,
     next_jump_id: i32,
     pending_label: Option<String>,
@@ -1602,14 +1603,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             max_slots: 0,
             ret_tmp_slot: 0,
             wasm_depth: 0,
+            expr_depth: 0,
             targets: Vec::new(),
             next_jump_id: 3,
             pending_label: None,
-            gen_blocks: if is_suspendable {
-                vec![Vec::new()]
-            } else {
-                Vec::new()
-            },
+            gen_blocks: vec![Vec::new(); usize::from(is_suspendable)],
             gen_cur_bb: 0,
             gen_targets: Vec::new(),
             gen_this_slot: 0,

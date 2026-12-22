@@ -3910,132 +3910,113 @@ fn validate_target_private_names(t: &AssignTarget, scopes: &[Vec<String>]) -> Co
     }
 }
 
-fn validate_expr_private_names(e: &Expr, scopes: &[Vec<String>]) -> CompileResult<()> {
-    match e {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::This
-        | Expr::NewTarget
-        | Expr::ImportMeta
-        | Expr::Ident(_) => Ok(()),
-        Expr::Function(f) | Expr::Arrow(f) => validate_func_private_names(f, scopes),
-        Expr::Class(c) => validate_class_private_names(c, scopes),
-        Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => {
-            validate_expr_private_names(a, scopes)
-        }
-        Expr::PrivateIn { name, rhs } => {
-            check_private_name_in_scope(name, scopes)?;
-            validate_expr_private_names(rhs, scopes)
-        }
-        Expr::Yield { arg, .. } => {
-            if let Some(a) = arg {
-                validate_expr_private_names(a, scopes)?;
+fn validate_expr_private_names(mut e: &Expr, scopes: &[Vec<String>]) -> CompileResult<()> {
+    loop {
+        match e {
+            Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => e = a,
+            Expr::PrivateIn { name, rhs } => {
+                check_private_name_in_scope(name, scopes)?;
+                e = rhs;
             }
-            Ok(())
-        }
-        Expr::Update { target, .. } => validate_target_private_names(target, scopes),
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
-            validate_expr_private_names(a, scopes)?;
-            validate_expr_private_names(b, scopes)
-        }
-        Expr::Assign { left, right, .. } => {
-            validate_target_private_names(left, scopes)?;
-            validate_expr_private_names(right, scopes)
-        }
-        Expr::Conditional { test, cons, alt } => {
-            validate_expr_private_names(test, scopes)?;
-            validate_expr_private_names(cons, scopes)?;
-            validate_expr_private_names(alt, scopes)
-        }
-        Expr::Sequence(es) => {
-            for x in es {
-                validate_expr_private_names(x, scopes)?;
+            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+                validate_expr_private_names(b, scopes)?;
+                e = a;
             }
-            Ok(())
-        }
-        Expr::Array(es) => {
-            for item in es {
-                if let ArrayElem::Expr(x) | ArrayElem::Spread(x) = item {
+            Expr::Assign { left, right, .. } => {
+                validate_target_private_names(left, scopes)?;
+                e = right;
+            }
+            Expr::Conditional { test, cons, alt } => {
+                validate_expr_private_names(test, scopes)?;
+                validate_expr_private_names(cons, scopes)?;
+                e = alt;
+            }
+            Expr::Member { obj, prop, .. } => {
+                match prop {
+                    MemberProp::Named(_) => {}
+                    MemberProp::Computed(x) => validate_expr_private_names(x, scopes)?,
+                    MemberProp::Private(name) => check_private_name_in_scope(name, scopes)?,
+                }
+                e = obj;
+            }
+            Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
                     validate_expr_private_names(x, scopes)?;
                 }
+                e = callee;
             }
-            Ok(())
-        }
-        Expr::Object(ps) => {
-            for p in ps {
-                match p {
-                    ObjProp::Prop(k, v) => {
-                        if let PropKey::Computed(x) = k {
-                            validate_expr_private_names(x, scopes)?;
-                        }
-                        validate_expr_private_names(v, scopes)?;
-                    }
-                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
-                        if let PropKey::Computed(x) = k {
-                            validate_expr_private_names(x, scopes)?;
-                        }
-                        validate_func_private_names(f, scopes)?;
-                    }
-                    ObjProp::Spread(v) | ObjProp::CoverInit(_, v) => {
-                        validate_expr_private_names(v, scopes)?;
-                    }
+            Expr::Yield { arg: Some(a), .. } | Expr::SuperMember(MemberProp::Computed(a)) => e = a,
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::This
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Ident(_)
+            | Expr::Yield { arg: None, .. }
+            | Expr::SuperMember(MemberProp::Named(_)) => return Ok(()),
+            Expr::Function(f) | Expr::Arrow(f) => return validate_func_private_names(f, scopes),
+            Expr::Class(c) => return validate_class_private_names(c, scopes),
+            Expr::Update { target, .. } => return validate_target_private_names(target, scopes),
+            Expr::Sequence(es) | Expr::Template { exprs: es, .. } => {
+                for x in es {
+                    validate_expr_private_names(x, scopes)?;
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::Template { exprs, .. } => {
-            for x in exprs {
-                validate_expr_private_names(x, scopes)?;
-            }
-            Ok(())
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            validate_expr_private_names(tag, scopes)?;
-            for x in exprs {
-                validate_expr_private_names(x, scopes)?;
-            }
-            Ok(())
-        }
-        Expr::Member { obj, prop, .. } => {
-            validate_expr_private_names(obj, scopes)?;
-            match prop {
-                MemberProp::Named(_) => Ok(()),
-                MemberProp::Computed(x) => validate_expr_private_names(x, scopes),
-                MemberProp::Private(name) => check_private_name_in_scope(name, scopes),
-            }
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            validate_expr_private_names(callee, scopes)?;
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
+            Expr::Array(es) => {
+                for item in es {
+                    if let ArrayElem::Expr(x) | ArrayElem::Spread(x) = item {
                         validate_expr_private_names(x, scopes)?;
                     }
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::SuperCall(args) => {
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
-                        validate_expr_private_names(x, scopes)?;
+            Expr::Object(ps) => {
+                for p in ps {
+                    match p {
+                        ObjProp::Prop(k, v) => {
+                            if let PropKey::Computed(x) = k {
+                                validate_expr_private_names(x, scopes)?;
+                            }
+                            validate_expr_private_names(v, scopes)?;
+                        }
+                        ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                            if let PropKey::Computed(x) = k {
+                                validate_expr_private_names(x, scopes)?;
+                            }
+                            validate_func_private_names(f, scopes)?;
+                        }
+                        ObjProp::Spread(v) | ObjProp::CoverInit(_, v) => {
+                            validate_expr_private_names(v, scopes)?;
+                        }
                     }
                 }
+                return Ok(());
             }
-            Ok(())
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                for x in exprs {
+                    validate_expr_private_names(x, scopes)?;
+                }
+                e = tag;
+            }
+            Expr::SuperCall(args) => {
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
+                    validate_expr_private_names(x, scopes)?;
+                }
+                return Ok(());
+            }
+            Expr::SuperMember(MemberProp::Private(name)) => {
+                return Err(syntax_err(format!(
+                    "Private field `{name}` cannot be accessed on `super`"
+                )));
+            }
         }
-        Expr::SuperMember(p) => match p {
-            MemberProp::Computed(x) => validate_expr_private_names(x, scopes),
-            MemberProp::Named(_) => Ok(()),
-            MemberProp::Private(name) => Err(syntax_err(format!(
-                "Private field `{name}` cannot be accessed on `super`"
-            ))),
-        },
     }
 }
 
@@ -4360,169 +4341,145 @@ fn harvest_target_preparse(
 }
 
 fn harvest_expr_preparse(
-    e: &Expr,
+    mut e: &Expr,
     track_arrow_this: bool,
     acc: &mut PreParseAccum,
 ) -> CompileResult<()> {
-    match e {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::NewTarget
-        | Expr::ImportMeta => Ok(()),
-        Expr::This => {
-            if track_arrow_this {
-                acc.arrow_uses_this = true;
+    loop {
+        match e {
+            Expr::DynamicImport(a)
+            | Expr::Unary(_, a)
+            | Expr::Await(a)
+            | Expr::Yield { arg: Some(a), .. }
+            | Expr::SuperMember(MemberProp::Computed(a)) => e = a,
+            Expr::PrivateIn { name, rhs } => {
+                acc.private_refs.insert(name.clone());
+                e = rhs;
             }
-            Ok(())
-        }
-        Expr::Ident(n) => {
-            if n == "arguments" {
-                acc.uses_arguments = true;
+            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+                harvest_expr_preparse(b, track_arrow_this, acc)?;
+                e = a;
             }
-            acc.free_idents.insert(n.clone());
-            Ok(())
-        }
-        Expr::Function(f) | Expr::Arrow(f) => harvest_func_preparse(f, track_arrow_this, acc),
-        Expr::Class(c) => harvest_class_preparse(c, track_arrow_this, acc),
-        Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => {
-            harvest_expr_preparse(a, track_arrow_this, acc)
-        }
-        Expr::PrivateIn { name, rhs } => {
-            acc.private_refs.insert(name.clone());
-            harvest_expr_preparse(rhs, track_arrow_this, acc)
-        }
-        Expr::Yield { arg, .. } => {
-            if let Some(a) = arg {
-                harvest_expr_preparse(a, track_arrow_this, acc)?;
+            Expr::Assign { left, right, .. } => {
+                harvest_target_preparse(left, track_arrow_this, acc)?;
+                e = right;
             }
-            Ok(())
-        }
-        Expr::Update { target, .. } => harvest_target_preparse(target, track_arrow_this, acc),
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
-            harvest_expr_preparse(a, track_arrow_this, acc)?;
-            harvest_expr_preparse(b, track_arrow_this, acc)
-        }
-        Expr::Assign { left, right, .. } => {
-            harvest_target_preparse(left, track_arrow_this, acc)?;
-            harvest_expr_preparse(right, track_arrow_this, acc)
-        }
-        Expr::Conditional { test, cons, alt } => {
-            harvest_expr_preparse(test, track_arrow_this, acc)?;
-            harvest_expr_preparse(cons, track_arrow_this, acc)?;
-            harvest_expr_preparse(alt, track_arrow_this, acc)
-        }
-        Expr::Sequence(es) => {
-            for x in es {
-                harvest_expr_preparse(x, track_arrow_this, acc)?;
+            Expr::Conditional { test, cons, alt } => {
+                harvest_expr_preparse(test, track_arrow_this, acc)?;
+                harvest_expr_preparse(cons, track_arrow_this, acc)?;
+                e = alt;
             }
-            Ok(())
-        }
-        Expr::Array(elems) => {
-            for el in elems {
-                match el {
-                    ArrayElem::Hole => {}
-                    ArrayElem::Expr(x) | ArrayElem::Spread(x) => {
+            Expr::Member { obj, prop, .. } => {
+                match prop {
+                    MemberProp::Computed(x) => harvest_expr_preparse(x, track_arrow_this, acc)?,
+                    MemberProp::Private(name) => {
+                        acc.private_refs.insert(name.clone());
+                    }
+                    MemberProp::Named(_) => {}
+                }
+                e = obj;
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                if !optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") {
+                    acc.has_direct_eval = true;
+                }
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
+                }
+                e = callee;
+            }
+            Expr::New { callee, args } => {
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
+                }
+                e = callee;
+            }
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Yield { arg: None, .. }
+            | Expr::SuperMember(_) => return Ok(()),
+            Expr::This => {
+                if track_arrow_this {
+                    acc.arrow_uses_this = true;
+                }
+                return Ok(());
+            }
+            Expr::Ident(n) => {
+                if n == "arguments" {
+                    acc.uses_arguments = true;
+                }
+                acc.free_idents.insert(n.clone());
+                return Ok(());
+            }
+            Expr::Function(f) | Expr::Arrow(f) => {
+                return harvest_func_preparse(f, track_arrow_this, acc);
+            }
+            Expr::Class(c) => return harvest_class_preparse(c, track_arrow_this, acc),
+            Expr::Update { target, .. } => {
+                return harvest_target_preparse(target, track_arrow_this, acc);
+            }
+            Expr::Sequence(es) | Expr::Template { exprs: es, .. } => {
+                for x in es {
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
+                }
+                return Ok(());
+            }
+            Expr::Array(elems) => {
+                for el in elems {
+                    if let ArrayElem::Expr(x) | ArrayElem::Spread(x) = el {
                         harvest_expr_preparse(x, track_arrow_this, acc)?;
                     }
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::Object(props) => {
-            for p in props {
-                match p {
-                    ObjProp::Prop(k, v) => {
-                        if let PropKey::Computed(x) = k {
-                            harvest_expr_preparse(x, track_arrow_this, acc)?;
+            Expr::Object(props) => {
+                for p in props {
+                    match p {
+                        ObjProp::Prop(k, v) => {
+                            if let PropKey::Computed(x) = k {
+                                harvest_expr_preparse(x, track_arrow_this, acc)?;
+                            }
+                            harvest_expr_preparse(v, track_arrow_this, acc)?;
                         }
-                        harvest_expr_preparse(v, track_arrow_this, acc)?;
-                    }
-                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
-                        if let PropKey::Computed(x) = k {
-                            harvest_expr_preparse(x, track_arrow_this, acc)?;
+                        ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                            if let PropKey::Computed(x) = k {
+                                harvest_expr_preparse(x, track_arrow_this, acc)?;
+                            }
+                            harvest_func_preparse(f, false, acc)?;
                         }
-                        harvest_func_preparse(f, false, acc)?;
-                    }
-                    ObjProp::Spread(x) => harvest_expr_preparse(x, track_arrow_this, acc)?,
-                    ObjProp::CoverInit(_, _) => {
-                        return Err(syntax_err("invalid shorthand property initializer"));
-                    }
-                }
-            }
-            Ok(())
-        }
-        Expr::Template { exprs, .. } => {
-            for x in exprs {
-                harvest_expr_preparse(x, track_arrow_this, acc)?;
-            }
-            Ok(())
-        }
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            harvest_expr_preparse(tag, track_arrow_this, acc)?;
-            for x in exprs {
-                harvest_expr_preparse(x, track_arrow_this, acc)?;
-            }
-            Ok(())
-        }
-        Expr::Member { obj, prop, .. } => {
-            harvest_expr_preparse(obj, track_arrow_this, acc)?;
-            match prop {
-                MemberProp::Computed(x) => harvest_expr_preparse(x, track_arrow_this, acc),
-                MemberProp::Private(name) => {
-                    acc.private_refs.insert(name.clone());
-                    Ok(())
-                }
-                MemberProp::Named(_) => Ok(()),
-            }
-        }
-        Expr::Call {
-            callee,
-            args,
-            optional,
-        } => {
-            if !optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") {
-                acc.has_direct_eval = true;
-            }
-            harvest_expr_preparse(callee, track_arrow_this, acc)?;
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
-                        harvest_expr_preparse(x, track_arrow_this, acc)?;
+                        ObjProp::Spread(x) => harvest_expr_preparse(x, track_arrow_this, acc)?,
+                        ObjProp::CoverInit(_, _) => {
+                            return Err(syntax_err("invalid shorthand property initializer"));
+                        }
                     }
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::New { callee, args } => {
-            harvest_expr_preparse(callee, track_arrow_this, acc)?;
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
-                        harvest_expr_preparse(x, track_arrow_this, acc)?;
-                    }
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                for x in exprs {
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
                 }
+                e = tag;
             }
-            Ok(())
-        }
-        Expr::SuperCall(args) => {
-            for a in args {
-                match a {
-                    CallArg::Expr(x) | CallArg::Spread(x) => {
-                        harvest_expr_preparse(x, track_arrow_this, acc)?;
-                    }
+            Expr::SuperCall(args) => {
+                for a in args {
+                    let (CallArg::Expr(x) | CallArg::Spread(x)) = a;
+                    harvest_expr_preparse(x, track_arrow_this, acc)?;
                 }
+                return Ok(());
             }
-            Ok(())
-        }
-        Expr::SuperMember(p) => {
-            if let MemberProp::Computed(x) = p {
-                harvest_expr_preparse(x, track_arrow_this, acc)?;
-            }
-            Ok(())
         }
     }
 }
