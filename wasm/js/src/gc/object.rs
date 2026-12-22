@@ -363,10 +363,12 @@ impl Default for AsyncContextSnapshot {
     }
 }
 
-/// Per-`Runtime` active async context register and monotonic async ID counter.
-#[derive(Clone, Copy, Debug)]
+/// Per-`Runtime` active async context register, GC-rooted saved stack across
+/// nested callback invocations, and monotonic async ID counter.
+#[derive(Clone, Debug)]
 pub struct AsyncContextState {
     pub current: AsyncContextSnapshot,
+    pub saved: Vec<AsyncContextSnapshot>,
     pub next_id: u64,
 }
 
@@ -379,6 +381,7 @@ impl AsyncContextState {
                 async_id: 1,
                 trigger_async_id: 0,
             },
+            saved: Vec::new(),
             next_id: 2,
         }
     }

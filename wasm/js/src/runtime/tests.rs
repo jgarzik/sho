@@ -981,3 +981,51 @@ fn async_context_survives_gc_across_promise_microtask_and_timer_queues() {
     assert_eq!(rt.to_string_rust(seen2).unwrap(), "req-42");
     rt.shadow.pop_to(base_sp);
 }
+
+#[test]
+fn saved_outer_async_context_survives_gc_during_callback_execution() {
+    let mut rt = Runtime::new();
+    let base_sp = rt.shadow.sp();
+
+    // Schedule a microtask and a timer while the active async context is UNDEFINED.
+    let gc_cb_id = rt.register_host_fn(|rt, _this, _args, _is_ctor| {
+        rt.gc_collect();
+        // Allocate fresh objects so any swept slot from the saved outer context is reused.
+        for _ in 0..8 {
+            let _ = rt.alloc_ordinary_object();
+        }
+        Ok(JsValue::UNDEFINED)
+    });
+    let gc_cb = JsValue::from_object(rt.alloc_host_fn("triggerGc", gc_cb_id, 0, false));
+    rt.root_push(gc_cb).unwrap();
+    rt.queue_microtask_cb(gc_cb);
+    rt.schedule_timer(gc_cb, Vec::new(), 0, None, true);
+
+    // Install an outer async context held ONLY by `rt.async_ctx.current` (simulating `als.enterWith`).
+    let outer = rt.alloc_ordinary_object();
+    let outer_ref = outer.as_object_ref().unwrap();
+    rt.set_async_context(outer);
+    let sym = rt.interner.intern("outerId");
+    let val = rt.alloc_string("outer-99");
+    rt.define_own_data_property(outer_ref, sym, val, PropertyAttrs::DATA_DEFAULT);
+
+    // Run microtask + timer whose callback triggers GC while `outer` is saved on the call stack.
+    rt.drain_microtasks();
+    let restored1 = rt.async_context();
+    assert!(
+        restored1.is_object(),
+        "outer async context must remain an object after microtask GC"
+    );
+    let prop1 = rt.get_property_sym(restored1, sym).unwrap();
+    assert_eq!(rt.to_string_rust(prop1).unwrap(), "outer-99");
+
+    rt.run_event_loop().unwrap();
+    let restored2 = rt.async_context();
+    assert!(
+        restored2.is_object(),
+        "outer async context must remain an object after timer GC"
+    );
+    let prop2 = rt.get_property_sym(restored2, sym).unwrap();
+    assert_eq!(rt.to_string_rust(prop2).unwrap(), "outer-99");
+    rt.shadow.pop_to(base_sp);
+}

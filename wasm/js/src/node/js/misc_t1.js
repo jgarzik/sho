@@ -516,7 +516,11 @@
       if (this._subscribers.length === 0) return;
       const list = this._subscribers.slice();
       for (let i = 0; i < list.length; i++) {
-        list[i](message, this.name);
+        try {
+          list[i](message, this.name);
+        } catch (err) {
+          g.process.nextTick(() => { throw err; });
+        }
       }
     }
 

@@ -1135,6 +1135,25 @@ try {
   errCaught = e.message;
 }
 
+// Throwing diagnostics subscribers must not break publisher, remaining subscribers, or traced fn.
+const uncaughtMsgs = [];
+const onUncaught = (e) => uncaughtMsgs.push(e.message);
+process.on('uncaughtException', onUncaught);
+const throwCh = dc.channel('app:throw');
+const throwOrder = [];
+throwCh.subscribe(() => { throwOrder.push('sub1'); throw new Error('sub1-boom'); });
+throwCh.subscribe(() => { throwOrder.push('sub2'); });
+throwCh.publish({ ok: true });
+throwOrder.push('after-pub');
+
+const tcThrow = dc.tracingChannel('app:trace-throw');
+tcThrow.subscribe({
+  start: () => { throw new Error('start-boom'); },
+});
+const tracedResult = tcThrow.traceSync(() => 123, {});
+await new Promise((r) => setTimeout(r, 20));
+process.off('uncaughtException', onUncaught);
+
 console.log(JSON.stringify({
   syncLog,
   snapRes,
@@ -1155,6 +1174,9 @@ console.log(JSON.stringify({
   asyncVal,
   errCaught,
   traceLog,
+  throwOrder,
+  tracedResult,
+  uncaughtMsgs,
 }));
 }
 main().catch((err) => { console.error(err); process.exit(1); });

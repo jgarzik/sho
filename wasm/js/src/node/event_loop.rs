@@ -274,9 +274,9 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
             }
         }
         let res = if ok {
-            let prev_ctx = rt.enter_async_context(async_ctx);
+            rt.push_async_context(async_ctx);
             let r = rt.call_value(cb, JsValue::UNDEFINED, &args).map(|_| ());
-            rt.restore_async_context(prev_ctx);
+            rt.pop_async_context();
             r
         } else {
             Ok(())
@@ -520,12 +520,12 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     }
                 }
                 let res = if ok {
-                    let prev_ctx = rt.enter_async_context(imm.async_ctx);
+                    rt.push_async_context(imm.async_ctx);
                     let global_this = JsValue::from_object(rt.global_obj);
                     let r = rt
                         .call_value(imm.callback, global_this, &imm.args)
                         .map(|_| ());
-                    rt.restore_async_context(prev_ctx);
+                    rt.pop_async_context();
                     r
                 } else {
                     Ok(())
@@ -796,7 +796,7 @@ fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
     }
     let mut cb_res: JsResult<()> = Ok(());
     if root_ok {
-        let prev_ctx = rt.enter_async_context(entry.async_ctx);
+        rt.push_async_context(entry.async_ctx);
         rt.pending_exception = JsValue::UNDEFINED;
         if rt.is_callable(entry.callback) {
             let global_this = JsValue::from_object(rt.global_obj);
@@ -816,7 +816,7 @@ fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
                 Err(JsThrow) => cb_res = Err(JsThrow),
             }
         }
-        rt.restore_async_context(prev_ctx);
+        rt.pop_async_context();
     }
     rt.shadow.pop_to(saved_sp);
     if cb_res.is_err() {
@@ -853,9 +853,9 @@ fn dispatch_async_cqe(rt: &mut Runtime, cqe: GuestCqe) -> JsResult<()> {
         rt.root(op.js_aux)?;
         rt.root(op.js_extra)?;
         rt.root(async_ctx.context)?;
-        let prev_ctx = rt.enter_async_context(async_ctx);
+        rt.push_async_context(async_ctx);
         let r = cb(&mut rt, cqe.user_data, cqe, &mut op);
-        rt.restore_async_context(prev_ctx);
+        rt.pop_async_context();
         r
     };
     if keep && let Some(node) = node_state_mut(rt) {

@@ -57,17 +57,29 @@ impl Runtime {
         }
     }
 
-    /// Enters `snap` as the active async execution context and returns the
-    /// prior snapshot for restoration via [`Self::restore_async_context`].
+    /// Enters `snap` as the active async execution context, pushing the prior
+    /// snapshot onto the GC-rooted `async_ctx.saved` stack so a GC during the
+    /// callback can never sweep the outer context before [`Self::pop_async_context`].
+    #[inline]
+    pub fn push_async_context(&mut self, snap: AsyncContextSnapshot) {
+        let prev = std::mem::replace(&mut self.async_ctx.current, snap);
+        self.async_ctx.saved.push(prev);
+    }
+
+    /// Restores the async execution context pushed by [`Self::push_async_context`].
+    #[inline]
+    pub fn pop_async_context(&mut self) {
+        if let Some(prev) = self.async_ctx.saved.pop() {
+            self.async_ctx.current = prev;
+        }
+    }
+
+    /// Swaps `snap` into the active async execution context and returns the
+    /// prior snapshot for callers that immediately return it into JS (e.g.
+    /// `AsyncLocalStorage.run` / `AsyncResource.runInAsyncScope`).
     #[inline]
     pub fn enter_async_context(&mut self, snap: AsyncContextSnapshot) -> AsyncContextSnapshot {
         std::mem::replace(&mut self.async_ctx.current, snap)
-    }
-
-    /// Restores the async execution context returned by [`Self::enter_async_context`].
-    #[inline]
-    pub fn restore_async_context(&mut self, prev: AsyncContextSnapshot) {
-        self.async_ctx.current = prev;
     }
 
     /// Enqueues a `queueMicrotask` callback capturing the current async context.
@@ -103,10 +115,15 @@ impl Runtime {
         id
     }
 
-    /// Collects GC roots for active async context, microtask queue, and timers.
+    /// Collects GC roots for active and saved async contexts, microtask queue, and timers.
     pub(super) fn collect_async_roots(&self, roots: &mut Vec<GcRoot>) {
         if let Some(r) = self.async_ctx.current.context.as_gc_root() {
             roots.push(r);
+        }
+        for saved in &self.async_ctx.saved {
+            if let Some(r) = saved.context.as_gc_root() {
+                roots.push(r);
+            }
         }
         for job in &self.microtasks {
             match job {
@@ -645,11 +662,11 @@ impl Runtime {
                             self.pending_exception = saved_exc;
                             break;
                         }
-                        let prev_ctx = self.enter_async_context(async_ctx);
+                        self.push_async_context(async_ctx);
                         let call_res = self.call_value(then_fn, thenable, &[res_fn, rej_fn]);
                         if call_res.is_err() {
                             if self.is_exiting() {
-                                self.restore_async_context(prev_ctx);
+                                self.pop_async_context();
                                 self.shadow.pop_to(saved_sp);
                                 self.pending_exception = JsValue::UNDEFINED;
                                 return;
@@ -658,7 +675,7 @@ impl Runtime {
                             self.pending_exception = JsValue::UNDEFINED;
                             let _ = self.call_value(rej_fn, JsValue::UNDEFINED, &[err]);
                         }
-                        self.restore_async_context(prev_ctx);
+                        self.pop_async_context();
                     }
                     Microtask::Reaction { reaction, argument } => {
                         let root_ok = self.try_root_push(argument).is_some()
@@ -678,7 +695,7 @@ impl Runtime {
                             self.pending_exception = saved_exc;
                             break;
                         }
-                        let prev_ctx = self.enter_async_context(reaction.async_ctx);
+                        self.push_async_context(reaction.async_ctx);
                         let (is_reject_out, out_val) = if reaction.handler.is_undefined() {
                             (!reaction.is_fulfill, argument)
                         } else {
@@ -687,7 +704,7 @@ impl Runtime {
                                 Ok(v) => (false, v),
                                 Err(JsThrow) => {
                                     if self.is_exiting() {
-                                        self.restore_async_context(prev_ctx);
+                                        self.pop_async_context();
                                         self.shadow.pop_to(saved_sp);
                                         self.pending_exception = JsValue::UNDEFINED;
                                         return;
@@ -720,7 +737,7 @@ impl Runtime {
                                 }
                             }
                         }
-                        self.restore_async_context(prev_ctx);
+                        self.pop_async_context();
                     }
                     Microtask::Callback { cb, async_ctx } => {
                         if self.try_root_push(cb).is_none()
@@ -730,10 +747,10 @@ impl Runtime {
                             self.pending_exception = saved_exc;
                             break;
                         }
-                        let prev_ctx = self.enter_async_context(async_ctx);
+                        self.push_async_context(async_ctx);
                         if self.call_value(cb, JsValue::UNDEFINED, &[]).is_err() {
                             if self.is_exiting() {
-                                self.restore_async_context(prev_ctx);
+                                self.pop_async_context();
                                 self.shadow.pop_to(saved_sp);
                                 self.pending_exception = JsValue::UNDEFINED;
                                 return;
@@ -744,7 +761,7 @@ impl Runtime {
                                 hook(self, exc);
                             }
                         }
-                        self.restore_async_context(prev_ctx);
+                        self.pop_async_context();
                         self.pending_exception = JsValue::UNDEFINED;
                     }
                     Microtask::FinalizationCleanup(fr_ref) => {
@@ -956,7 +973,7 @@ impl Runtime {
             }
             let mut cb_res: JsResult<()> = Ok(());
             if root_ok {
-                let prev_ctx = self.enter_async_context(entry.async_ctx);
+                self.push_async_context(entry.async_ctx);
                 self.pending_exception = JsValue::UNDEFINED;
                 if self.is_callable(entry.callback) {
                     let global_this = JsValue::from_object(self.global_obj);
@@ -976,7 +993,7 @@ impl Runtime {
                         Err(JsThrow) => cb_res = Err(JsThrow),
                     }
                 }
-                self.restore_async_context(prev_ctx);
+                self.pop_async_context();
             }
             self.shadow.pop_to(saved_sp);
             if cb_res.is_err() {
