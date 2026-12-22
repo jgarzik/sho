@@ -2715,23 +2715,12 @@ pub fn call_typed_array_native(
                 rt.root_push(resolve_fn)?;
                 let timer_id = if timeout.is_finite() {
                     let timed_out_str = rt.alloc_string("timed-out");
-                    let now = crate::host::host_clock_now_ms();
                     let delay_ms = if timeout >= i64::MAX as f64 {
                         i64::MAX
                     } else {
                         (timeout.ceil() as i64).max(0)
                     };
-                    let id = rt.next_timer_id;
-                    rt.next_timer_id = rt.next_timer_id.wrapping_add(1).max(1);
-                    rt.timers.push(crate::runtime::TimerEntry {
-                        id,
-                        callback: resolve_fn,
-                        args: vec![timed_out_str],
-                        due_ms: now.saturating_add(delay_ms),
-                        interval_ms: None,
-                        refed: true,
-                    });
-                    Some(id)
+                    Some(rt.schedule_timer(resolve_fn, vec![timed_out_str], delay_ms, None, true))
                 } else {
                     None
                 };

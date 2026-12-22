@@ -4,10 +4,11 @@ use crate::gc::ObjectKind;
 use crate::host::{
     FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
     FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE,
-    FS_UNLINK_DIR, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_FSYNC, OP_FS_LINK, OP_FS_MKDIR,
-    OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_READLINK, OP_FS_RENAME, OP_FS_STAT,
-    OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK, OP_FS_UTIMENS, OP_FS_WRITE, OP_IO_CLOSE,
-    RING_EBUFFER_TOO_SMALL, RING_EIO, RING_EPERM, RING_OK, host_ring_submit_one,
+    FS_UNLINK_DIR, FS_WRITE_NONBLOCK, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_CHMOD,
+    OP_FS_FSYNC, OP_FS_LINK, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_READLINK,
+    OP_FS_RENAME, OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK, OP_FS_UTIMENS,
+    OP_FS_WRITE, OP_IO_CLOSE, RING_EBUFFER_TOO_SMALL, RING_EIO, RING_EPERM, RING_OK,
+    host_ring_submit_one,
 };
 use crate::node::{
     PendingAsyncOp, RingFd, StatRecord, flush_queued_sqes_nonblocking, queue_fire_and_forget_sqe,
@@ -215,6 +216,47 @@ pub(super) fn b_fs_write_sync(
         Ok(total) => Ok(JsValue::from_number(total as f64)),
         Err(cqe) => Err(throw_sys_error(rt, cqe_err(cqe), "write", None)),
     }
+}
+
+/// Non-blocking stream write (`OP_FS_WRITE` with `FS_WRITE_NONBLOCK`).
+/// Returns bytes written (`>= 0`), `-1` on `EAGAIN`/`EINTR`, or throws on
+/// fatal errors (`EPIPE`, `ECONNRESET`, `EBADF`, etc.).
+pub(super) fn b_fs_write_nonblock(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let buf_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let owned: Vec<u8>;
+    let slice: &[u8] = if let Some((bref, base, base_end)) = borrow_js_bytes(rt, buf_val) {
+        js_buf_slice(rt, bref, base, base_end)
+    } else {
+        owned = extract_bytes(rt, buf_val)?;
+        &owned
+    };
+    if slice.is_empty() {
+        return Ok(JsValue::from_i32(0));
+    }
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_WRITE,
+        flags: FS_WRITE_NONBLOCK,
+        handle: fd,
+        ptr: slice.as_ptr() as u32,
+        len: slice.len().min(MAX_IO_CHUNK_BYTES) as u32,
+        arg: u64::MAX,
+        ..GuestSqe::default()
+    });
+    if cqe.status < 0 {
+        let err = cqe_err(cqe);
+        if err == 11 || err == 4 {
+            // Linux EAGAIN (11) / EINTR (4): caller should enqueue async write.
+            return Ok(JsValue::from_i32(-1));
+        }
+        return Err(throw_sys_error(rt, err, "write", None));
+    }
+    Ok(JsValue::from_i32(cqe.status))
 }
 
 pub(super) fn b_fs_read_file_sync(
@@ -590,6 +632,176 @@ pub(super) fn b_fs_fsync_sync(
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "fsync", None));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+pub(super) fn b_fs_symlink_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let target = arg_str(rt, args, 0)?;
+    let link_raw = arg_str(rt, args, 1)?;
+    let (dir_h, link_rel, _) = resolve_cap_for_js(rt, &link_raw, "symlink")?;
+    let mut desc = [0u8; 16];
+    desc[0..4].copy_from_slice(&(target.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(target.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(link_rel.as_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(link_rel.len() as u32).to_le_bytes());
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_SYMLINK,
+        handle: dir_h,
+        ptr: desc.as_ptr() as u32,
+        len: 16,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(
+            rt,
+            cqe_err(cqe),
+            "symlink",
+            Some(&link_raw),
+        ));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+pub(super) fn b_fs_readlink_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let raw = arg_str(rt, args, 0)?;
+    let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "readlink")?;
+    let max_cap = 4096usize;
+    let mut out = vec![0u8; max_cap];
+    let mut desc = [0u8; 16];
+    desc[0..4].copy_from_slice(&(rel.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(rel.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(max_cap as u32).to_le_bytes());
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_READLINK,
+        handle: dir_h,
+        ptr: desc.as_ptr() as u32,
+        len: 16,
+        ..GuestSqe::default()
+    });
+    if cqe.status < 0 {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "readlink", Some(&raw)));
+    }
+    out.truncate((cqe.status as usize).min(max_cap));
+    alloc_buffer(rt, out)
+}
+
+pub(super) fn b_fs_link_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let old_raw = arg_str(rt, args, 0)?;
+    let new_raw = arg_str(rt, args, 1)?;
+    let (old_dir, old_rel, _) = resolve_cap_for_js(rt, &old_raw, "link")?;
+    let (new_dir, new_rel, _) = resolve_cap_for_js(rt, &new_raw, "link")?;
+    let mut desc = [0u8; 16];
+    desc[0..4].copy_from_slice(&(old_rel.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(old_rel.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(new_rel.as_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(new_rel.len() as u32).to_le_bytes());
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_LINK,
+        flags: 0,
+        handle: old_dir,
+        ptr: desc.as_ptr() as u32,
+        len: 16,
+        arg: u64::from(new_dir),
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "link", Some(&old_raw)));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+pub(super) fn b_fs_utimes_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let raw = arg_str(rt, args, 0)?;
+    let a_sec = arg_i64_val(rt, args, 1, 0)?;
+    let a_ns = arg_i64_val(rt, args, 2, 0)?;
+    let m_sec = arg_i64_val(rt, args, 3, 0)?;
+    let m_ns = arg_i64_val(rt, args, 4, 0)?;
+    let nofollow = arg_bool(rt, args, 5);
+    let syscall = if nofollow { "lutimes" } else { "utimes" };
+    let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, syscall)?;
+    let mut payload = Vec::with_capacity(32 + rel.len());
+    payload.extend_from_slice(&a_sec.to_le_bytes());
+    payload.extend_from_slice(&a_ns.to_le_bytes());
+    payload.extend_from_slice(&m_sec.to_le_bytes());
+    payload.extend_from_slice(&m_ns.to_le_bytes());
+    payload.extend_from_slice(rel.as_bytes());
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_UTIMENS,
+        flags: if nofollow { FS_STAT_NOFOLLOW } else { 0 },
+        handle: dir_h,
+        ptr: payload.as_ptr() as u32,
+        len: payload.len() as u32,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(cqe), syscall, Some(&raw)));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+pub(super) fn b_fs_chmod_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let raw = arg_str(rt, args, 0)?;
+    let mode = u64::from(arg_u32(rt, args, 1, 0o644)? & 0o7777);
+    let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "chmod")?;
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_CHMOD,
+        handle: dir_h,
+        ptr: rel.as_ptr() as u32,
+        len: rel.len() as u32,
+        arg: mode,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "chmod", Some(&raw)));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+pub(super) fn b_fs_fchmod_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 0)?;
+    let mode = u64::from(arg_u32(rt, args, 1, 0o644)? & 0o7777);
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_CHMOD,
+        handle: fd,
+        ptr: 0,
+        len: 0,
+        arg: mode,
+        ..GuestSqe::default()
+    });
+    if cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "fchmod", None));
     }
     Ok(JsValue::UNDEFINED)
 }

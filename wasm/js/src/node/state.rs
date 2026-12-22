@@ -2,7 +2,7 @@
 
 use std::any::Any;
 
-use crate::ext::{HostState, HostTracer};
+use crate::ext::{AsyncContextSnapshot, HostState, HostTracer};
 use crate::fxhash::FxHashMap;
 use crate::host::{
     GuestSqe, OP_PROC_INFO, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
@@ -21,6 +21,8 @@ pub struct NodeBootConfig {
     pub evt_rx: u32,
     pub parent_rx: u32,
     pub parent_tx: u32,
+    pub ipc_fd: u32,
+    pub ipc_serialization: String,
     pub worker_id: u32,
     pub worker_data_json: Option<String>,
     /// Preopened directory capabilities: `(cap_handle, canonical_mount_path)`.
@@ -29,6 +31,8 @@ pub struct NodeBootConfig {
     pub ro_dirs: Vec<u32>,
     pub conditions: Vec<String>,
     pub preloads: Vec<String>,
+    pub exec_argv: Vec<String>,
+    pub sandbox_argv: Vec<String>,
     pub entry_path: Option<String>,
     pub mode: String,
     pub print_result: bool,
@@ -53,6 +57,8 @@ impl NodeBootConfig {
                 "evt_rx" => cfg.evt_rx = v.parse().unwrap_or(0),
                 "parent_rx" => cfg.parent_rx = v.parse().unwrap_or(0),
                 "parent_tx" => cfg.parent_tx = v.parse().unwrap_or(0),
+                "ipc_fd" => cfg.ipc_fd = v.parse().unwrap_or(0),
+                "ipc_serialization" => cfg.ipc_serialization = v.to_owned(),
                 "worker_id" => cfg.worker_id = v.parse().unwrap_or(0),
                 "worker_data" => cfg.worker_data_json = Some(v.to_owned()),
                 "dir" => {
@@ -69,6 +75,8 @@ impl NodeBootConfig {
                 }
                 "cond" => cfg.conditions.push(v.to_owned()),
                 "require" => cfg.preloads.push(v.to_owned()),
+                "exec_arg" => cfg.exec_argv.push(v.to_owned()),
+                "sandbox_arg" => cfg.sandbox_argv.push(v.to_owned()),
                 "entry" => {
                     if !v.is_empty() {
                         cfg.entry_path = Some(v.to_owned());
@@ -447,13 +455,23 @@ impl NodeState {
     }
 
     #[inline]
-    pub(crate) fn push_next_tick(&mut self, cb: JsValue, args: Vec<JsValue>) {
-        self.event_loop.push_next_tick(cb, args);
+    pub(crate) fn push_next_tick(
+        &mut self,
+        cb: JsValue,
+        args: Vec<JsValue>,
+        async_ctx: AsyncContextSnapshot,
+    ) {
+        self.event_loop.push_next_tick(cb, args, async_ctx);
     }
 
     #[inline]
-    pub(crate) fn schedule_immediate(&mut self, cb: JsValue, args: Vec<JsValue>) -> u32 {
-        self.event_loop.schedule_immediate(cb, args)
+    pub(crate) fn schedule_immediate(
+        &mut self,
+        cb: JsValue,
+        args: Vec<JsValue>,
+        async_ctx: AsyncContextSnapshot,
+    ) -> u32 {
+        self.event_loop.schedule_immediate(cb, args, async_ctx)
     }
 
     #[inline]

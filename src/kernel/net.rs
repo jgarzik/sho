@@ -6,22 +6,26 @@ use super::io_ctx::{
 use super::ring::validate_guest_range;
 use super::{
     GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6,
-    NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_BROADCAST, NET_OPT_IP_TTL, NET_OPT_IPV6_UNICAST_HOPS,
-    NET_OPT_IPV6_V6ONLY, NET_OPT_KEEPALIVE, NET_OPT_NODELAY, NET_OPT_RCVBUF, NET_OPT_REUSEADDR,
-    NET_OPT_REUSEPORT, NET_OPT_SNDBUF, NET_OPT_SO_ERROR, NET_OPT_TCP_KEEPCNT, NET_OPT_TCP_KEEPIDLE,
-    NET_OPT_TCP_KEEPINTVL, NET_RECV_NONBLOCK, NET_SEND_NONBLOCK, NET_SHUT_RD, NET_SHUT_RDWR,
-    NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR,
-    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL,
-    RING_ELIMIT, RING_EPERM,
+    NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_BROADCAST, NET_OPT_IP_ADD_MEMBERSHIP,
+    NET_OPT_IP_DROP_MEMBERSHIP, NET_OPT_IP_MULTICAST_IF, NET_OPT_IP_MULTICAST_LOOP,
+    NET_OPT_IP_MULTICAST_TTL, NET_OPT_IP_TTL, NET_OPT_IPV6_ADD_MEMBERSHIP,
+    NET_OPT_IPV6_DROP_MEMBERSHIP, NET_OPT_IPV6_MULTICAST_HOPS, NET_OPT_IPV6_MULTICAST_IF,
+    NET_OPT_IPV6_MULTICAST_LOOP, NET_OPT_IPV6_UNICAST_HOPS, NET_OPT_IPV6_V6ONLY, NET_OPT_KEEPALIVE,
+    NET_OPT_NODELAY, NET_OPT_RCVBUF, NET_OPT_REUSEADDR, NET_OPT_REUSEPORT, NET_OPT_SNDBUF,
+    NET_OPT_SO_ERROR, NET_OPT_TCP_KEEPCNT, NET_OPT_TCP_KEEPIDLE, NET_OPT_TCP_KEEPINTVL,
+    NET_RECV_NONBLOCK, NET_SEND_NONBLOCK, NET_SHUT_RD, NET_SHUT_RDWR, NET_SHUT_WR, NET_SOCK_DGRAM,
+    NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR,
+    NET_SOCKOPT_SET, RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM,
 };
 use crate::io::{
     BlockingReadError, MAX_SOCKADDR_WIRE_BYTES, decode_sockaddr_wire, encode_sockaddr_wire,
     resolve_dns_blocking,
 };
-use crate::ipc::{CapHandle, CapTable, Rights, lock_unpoisoned};
+use crate::ipc::{CapHandle, CapTable, NetPolicy, Rights, lock_unpoisoned};
 use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller};
 use crate::trap::Trap;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 
@@ -380,7 +384,41 @@ pub(super) fn handle_guest_net_connect(
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
     let addr_len = sqe.len as usize;
-    if addr_len == 0 || addr_len > MAX_SOCKADDR_WIRE_BYTES {
+    let handle = CapHandle::from_raw(sqe.handle);
+    if addr_len == 0 {
+        // `len == 0` on a `SOCK_DGRAM` socket disconnects its peer via `AF_UNSPEC`.
+        let (fd, sock_type) = {
+            let table = lock_unpoisoned(caps);
+            match table.get_socket(handle, Rights::NET_CONNECT) {
+                Ok((fd, _, sock_type, _)) => (fd, sock_type),
+                Err(e) => {
+                    return Some(GuestCqe::new(sqe.user_data, cap_err_to_status(e), 0));
+                }
+            }
+        };
+        if sock_type != libc::SOCK_DGRAM {
+            return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
+        }
+        // SAFETY: `sockaddr` is POD; `AF_UNSPEC` disconnects a datagram socket peer.
+        let mut unspec: libc::sockaddr = unsafe { std::mem::zeroed() };
+        unspec.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+        // SAFETY: Valid UDP socket fd and initialized `sockaddr` with `AF_UNSPEC`.
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&raw const unspec).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let errno = crate::io::last_errno();
+            if errno != libc::EAFNOSUPPORT {
+                return Some(os_errno_to_cqe(sqe.user_data, errno));
+            }
+        }
+        return Some(GuestCqe::ok(sqe.user_data, 0));
+    }
+    if addr_len > MAX_SOCKADDR_WIRE_BYTES {
         return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
     }
     let Some(addr_bytes) = read_guest_bytes_checked(caller, sqe.ptr, addr_len) else {
@@ -390,7 +428,6 @@ pub(super) fn handle_guest_net_connect(
         Ok(d) => d,
         Err(errno) => return Some(os_errno_to_cqe(sqe.user_data, errno)),
     };
-    let handle = CapHandle::from_raw(sqe.handle);
     let (fd, domain, sock_type, bound, unix_parent) = {
         let table = lock_unpoisoned(caps);
         let (fd, domain, sock_type, bound) = match table.get_socket(handle, Rights::NET_CONNECT) {
@@ -888,6 +925,147 @@ pub(super) fn map_net_sockopt(opt_id: u64) -> Option<(i32, i32)> {
         NET_OPT_TCP_KEEPINTVL => Some((libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)),
         NET_OPT_TCP_KEEPCNT => Some((libc::IPPROTO_TCP, libc::TCP_KEEPCNT)),
         NET_OPT_SO_ERROR => Some((libc::SOL_SOCKET, libc::SO_ERROR)),
+        NET_OPT_IP_MULTICAST_TTL => Some((libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)),
+        NET_OPT_IP_MULTICAST_LOOP => Some((libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)),
+        NET_OPT_IPV6_MULTICAST_HOPS => Some((libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS)),
+        NET_OPT_IPV6_MULTICAST_LOOP => Some((libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_LOOP)),
+        NET_OPT_IPV6_MULTICAST_IF => Some((libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF)),
+        _ => None,
+    }
+}
+
+fn check_multicast_policy(policy: &NetPolicy, mcast_ip: IpAddr) -> bool {
+    if !policy.allow_udp {
+        return false;
+    }
+    if !policy.allowed_connect_addrs.is_empty()
+        && !policy
+            .allowed_connect_addrs
+            .iter()
+            .any(|rule| rule.matches_ip(mcast_ip))
+    {
+        return false;
+    }
+    true
+}
+
+fn handle_guest_multicast_set(
+    caller: &HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    raw_fd: RawFd,
+    sqe: &GuestSqe,
+) -> Option<GuestCqe> {
+    match sqe.arg {
+        NET_OPT_IP_MULTICAST_IF => {
+            if sqe.len != 4 {
+                return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
+            }
+            let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, 4) else {
+                return Some(GuestCqe::err(sqe.user_data, RING_EFAULT));
+            };
+            let addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(bytes.try_into().unwrap()),
+            };
+            // SAFETY: Valid socket fd and 4-byte `libc::in_addr`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    raw_fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_MULTICAST_IF,
+                    (&raw const addr).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::in_addr>() as libc::socklen_t,
+                )
+            };
+            Some(if rc < 0 {
+                os_errno_to_cqe(sqe.user_data, crate::io::last_errno())
+            } else {
+                GuestCqe::ok(sqe.user_data, 0)
+            })
+        }
+        NET_OPT_IP_ADD_MEMBERSHIP | NET_OPT_IP_DROP_MEMBERSHIP => {
+            if sqe.len != 8 {
+                return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
+            }
+            let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, 8) else {
+                return Some(GuestCqe::err(sqe.user_data, RING_EFAULT));
+            };
+            let mcast = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+            if sqe.arg == NET_OPT_IP_ADD_MEMBERSHIP
+                && !check_multicast_policy(lock_unpoisoned(caps).net_policy(), IpAddr::V4(mcast))
+            {
+                return Some(GuestCqe::err(sqe.user_data, RING_EPERM));
+            }
+            let mreq = libc::ip_mreq {
+                imr_multiaddr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(bytes[0..4].try_into().unwrap()),
+                },
+                imr_interface: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
+                },
+            };
+            let optname = if sqe.arg == NET_OPT_IP_ADD_MEMBERSHIP {
+                libc::IP_ADD_MEMBERSHIP
+            } else {
+                libc::IP_DROP_MEMBERSHIP
+            };
+            // SAFETY: Valid socket fd and initialized `libc::ip_mreq`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    raw_fd,
+                    libc::IPPROTO_IP,
+                    optname,
+                    (&raw const mreq).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::ip_mreq>() as libc::socklen_t,
+                )
+            };
+            Some(if rc < 0 {
+                os_errno_to_cqe(sqe.user_data, crate::io::last_errno())
+            } else {
+                GuestCqe::ok(sqe.user_data, 0)
+            })
+        }
+        NET_OPT_IPV6_ADD_MEMBERSHIP | NET_OPT_IPV6_DROP_MEMBERSHIP => {
+            if sqe.len != 20 {
+                return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
+            }
+            let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, 20) else {
+                return Some(GuestCqe::err(sqe.user_data, RING_EFAULT));
+            };
+            let mcast_octets: [u8; 16] = bytes[0..16].try_into().unwrap();
+            let mcast = Ipv6Addr::from(mcast_octets);
+            if sqe.arg == NET_OPT_IPV6_ADD_MEMBERSHIP
+                && !check_multicast_policy(lock_unpoisoned(caps).net_policy(), IpAddr::V6(mcast))
+            {
+                return Some(GuestCqe::err(sqe.user_data, RING_EPERM));
+            }
+            let ifindex = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+            let mreq = libc::ipv6_mreq {
+                ipv6mr_multiaddr: libc::in6_addr {
+                    s6_addr: mcast_octets,
+                },
+                ipv6mr_interface: ifindex,
+            };
+            let optname = if sqe.arg == NET_OPT_IPV6_ADD_MEMBERSHIP {
+                libc::IPV6_ADD_MEMBERSHIP
+            } else {
+                libc::IPV6_DROP_MEMBERSHIP
+            };
+            // SAFETY: Valid socket fd and initialized `libc::ipv6_mreq`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    raw_fd,
+                    libc::IPPROTO_IPV6,
+                    optname,
+                    (&raw const mreq).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::ipv6_mreq>() as libc::socklen_t,
+                )
+            };
+            Some(if rc < 0 {
+                os_errno_to_cqe(sqe.user_data, crate::io::last_errno())
+            } else {
+                GuestCqe::ok(sqe.user_data, 0)
+            })
+        }
         _ => None,
     }
 }
@@ -908,6 +1086,9 @@ pub(super) fn handle_guest_net_sockopt(
         NET_SOCKOPT_SET => {
             if sqe.arg == NET_OPT_SO_ERROR {
                 return GuestCqe::err(sqe.user_data, RING_EINVAL);
+            }
+            if let Some(cqe) = handle_guest_multicast_set(caller, caps, fd.as_raw_fd(), sqe) {
+                return cqe;
             }
             let Some((level, optname)) = map_net_sockopt(sqe.arg) else {
                 return GuestCqe::err(sqe.user_data, RING_EINVAL);

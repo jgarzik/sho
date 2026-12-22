@@ -340,6 +340,67 @@ pub enum PromiseTarget {
     Capability { resolve: JsValue, reject: JsValue },
 }
 
+/// Compact VM async execution context snapshot captured when scheduling an
+/// async continuation and restored around its invocation.
+///
+/// Matches V8 `AsyncContextFrame` / TC39 `AsyncContext`: a single GC-traced
+/// `JsValue` (`UNDEFINED` when empty) paired with lightweight causal IDs.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncContextSnapshot {
+    pub context: JsValue,
+    pub async_id: u64,
+    pub trigger_async_id: u64,
+}
+
+impl Default for AsyncContextSnapshot {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            context: JsValue::UNDEFINED,
+            async_id: 1,
+            trigger_async_id: 0,
+        }
+    }
+}
+
+/// Per-`Runtime` active async context register, GC-rooted saved stack across
+/// nested callback invocations, and monotonic async ID counter.
+#[derive(Clone, Debug)]
+pub struct AsyncContextState {
+    pub current: AsyncContextSnapshot,
+    pub saved: Vec<AsyncContextSnapshot>,
+    pub next_id: u64,
+}
+
+impl AsyncContextState {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            current: AsyncContextSnapshot {
+                context: JsValue::UNDEFINED,
+                async_id: 1,
+                trigger_async_id: 0,
+            },
+            saved: Vec::new(),
+            next_id: 2,
+        }
+    }
+
+    #[inline]
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(2);
+        id
+    }
+}
+
+impl Default for AsyncContextState {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Reaction record registered on a `Promise` via `.then()`.
 #[derive(Clone, Copy, Debug)]
 pub struct PromiseReaction {
@@ -348,6 +409,8 @@ pub struct PromiseReaction {
     /// `onFulfilled` / `onRejected` callback (`JsValue::UNDEFINED` for identity/thrower).
     pub handler: JsValue,
     pub is_fulfill: bool,
+    /// Captured VM async context from the `.then()` / `await` attachment site.
+    pub async_ctx: AsyncContextSnapshot,
 }
 
 /// Heap-allocated, GC-traced state for an ES6 `Promise` object.

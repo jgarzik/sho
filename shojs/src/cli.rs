@@ -340,6 +340,63 @@ impl Cli {
             self.entry_and_args.get(1..).unwrap_or(&[])
         }
     }
+
+    /// Reconstructs runtime CLI flags (corresponding to Node.js `process.execArgv`)
+    /// so `process.execArgv` and `child_process.fork()` propagate preloads,
+    /// export conditions, compiler/runtime toggles, and active sandbox flags.
+    pub(crate) fn exec_argv(&self, policy: &crate::sandbox::SandboxPolicy) -> Vec<String> {
+        let mut out = Vec::new();
+        for req in &self.require {
+            out.push("-r".to_owned());
+            out.push(req.clone());
+        }
+        for cond in &self.conditions {
+            out.push("-C".to_owned());
+            out.push(cond.clone());
+        }
+        if let Some(it) = self.input_type {
+            let name = match it {
+                InputType::Js => "js",
+                InputType::Commonjs => "commonjs",
+                InputType::Module => "module",
+                InputType::Wasm => "wasm",
+            };
+            out.push(format!("--input-type={name}"));
+        }
+        if let Some(fuel) = self.fuel {
+            out.push(format!("--fuel={fuel}"));
+        }
+        if self.workers != 1 {
+            out.push(format!("--workers={}", self.workers));
+        }
+        if self.no_builtins {
+            out.push("--no-builtins".to_owned());
+        }
+        for nb in &self.no_builtin {
+            out.push(format!("--no-builtin={nb}"));
+        }
+        for ov in &self.builtin {
+            out.push(format!(
+                "--builtin={}={}",
+                ov.name,
+                ov.path.to_string_lossy()
+            ));
+        }
+        if self.no_code_cache {
+            out.push("--no-code-cache".to_owned());
+        }
+        if self.no_osr {
+            out.push("--no-osr".to_owned());
+        }
+        if self.no_strip_types {
+            out.push("--no-strip-types".to_owned());
+        }
+        if let Some(ref dir) = self.code_cache_dir {
+            out.push(format!("--code-cache-dir={}", dir.to_string_lossy()));
+        }
+        out.extend(policy.to_cli_args());
+        out
+    }
 }
 
 pub(crate) struct BuiltinRegistry {

@@ -11,6 +11,8 @@ use std::any::Any;
 use crate::runtime::Runtime;
 use crate::value::{GcRef, GcRoot, JsResult, JsValue, SymId};
 
+pub use crate::gc::AsyncContextSnapshot;
+
 /// Registered host object class identifier returned by [`Runtime::register_host_class`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostClassId(pub u32);
@@ -824,8 +826,7 @@ mod tests {
                     let sym = rt.interner.intern("__test_noop");
                     let g = rt.global_obj;
                     if let Ok(cb) = rt.get_property_sym(JsValue::from_object(g), sym) {
-                        rt.microtasks
-                            .push_back(crate::runtime::Microtask::Callback(cb));
+                        rt.queue_microtask_cb(cb);
                     }
                 }
                 if n == 2 {

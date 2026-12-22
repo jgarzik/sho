@@ -4,11 +4,11 @@ use super::dynamic::{
     handle_guest_module_instantiate, handle_guest_module_unload, handle_guest_wasm_ctl,
 };
 use super::fs::{
-    handle_guest_fs_fsync, handle_guest_fs_link, handle_guest_fs_mkdir, handle_guest_fs_openat,
-    handle_guest_fs_read, handle_guest_fs_readdir, handle_guest_fs_readlink,
-    handle_guest_fs_rename, handle_guest_fs_stat, handle_guest_fs_symlink,
-    handle_guest_fs_truncate, handle_guest_fs_unlink, handle_guest_fs_utimens,
-    handle_guest_fs_write, handle_guest_io_close, handle_guest_io_poll,
+    handle_guest_fs_chmod, handle_guest_fs_fsync, handle_guest_fs_link, handle_guest_fs_mkdir,
+    handle_guest_fs_openat, handle_guest_fs_read, handle_guest_fs_readdir,
+    handle_guest_fs_readlink, handle_guest_fs_rename, handle_guest_fs_stat,
+    handle_guest_fs_symlink, handle_guest_fs_truncate, handle_guest_fs_unlink,
+    handle_guest_fs_utimens, handle_guest_fs_write, handle_guest_io_close, handle_guest_io_poll,
 };
 use super::io_ctx::{
     CompletedIo, DomainRingState, PendingGuestSqe, cancel_current_kernel_timer, cancel_worker_io,
@@ -26,20 +26,20 @@ use super::proc::{
 use super::sched::{BlockPrep, DomainSlot, KernelShared, current_domain_id, prepare_block_waiter};
 use super::{
     CLOCK_MONOTONIC_NS, CLOCK_MONOTONIC_RES, CLOCK_REALTIME_NS, CLOCK_REALTIME_RES, FS_FSYNC_DATA,
-    FS_LINK_FOLLOW, FS_STAT_NOFOLLOW, FS_UNLINK_DIR, FS_WRITE_APPEND, GuestCqe, GuestSqe,
+    FS_LINK_FOLLOW, FS_STAT_NOFOLLOW, FS_UNLINK_DIR, FS_WRITE_ALL_FLAGS, GuestCqe, GuestSqe,
     IPC_CALL_DRAIN_REPLY, MAX_BATCH_SQES, MAX_PENDING_GUEST_SQES, MAX_RANDOM_BYTES,
     MAX_READY_GUEST_CQES, MODULE_COMPILE_OPTIMIZE, MODULE_INSTANTIATE_NO_ENV, NET_ACCEPT_MULTISHOT,
     NET_AF_INET6, NET_MSG_ADDR, NET_RECV_NONBLOCK, NET_SEND_NONBLOCK, NET_SHUT_RDWR,
-    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL, OP_CLOCK_NOW, OP_DNS_RESOLVE, OP_FS_FSYNC,
-    OP_FS_LINK, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_READLINK, OP_FS_RENAME,
-    OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK, OP_FS_UTIMENS, OP_FS_WRITE,
-    OP_IO_CLOSE, OP_IO_POLL, OP_IPC_CALL, OP_IPC_RECV, OP_IPC_SEND, OP_LOG, OP_MODULE_CALL,
-    OP_MODULE_COMPILE, OP_MODULE_INSTANTIATE, OP_MODULE_UNLOAD, OP_NET_ACCEPT, OP_NET_BIND,
-    OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET,
-    OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT, OP_RANDOM_BYTES,
-    OP_TIMEOUT, OP_WASM_CTL, PROC_INFO_ARGV, PROC_INFO_STDIO, RING_EBUFFER_TOO_SMALL,
-    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_EPERM,
-    WASM_CTL_FIBER_DROP, WASM_CTL_MEM_NEW,
+    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL, OP_CLOCK_NOW, OP_DNS_RESOLVE, OP_FS_CHMOD,
+    OP_FS_FSYNC, OP_FS_LINK, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_READLINK,
+    OP_FS_RENAME, OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK, OP_FS_UTIMENS,
+    OP_FS_WRITE, OP_IO_CLOSE, OP_IO_POLL, OP_IPC_CALL, OP_IPC_RECV, OP_IPC_SEND, OP_LOG,
+    OP_MODULE_CALL, OP_MODULE_COMPILE, OP_MODULE_INSTANTIATE, OP_MODULE_UNLOAD, OP_NET_ACCEPT,
+    OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN,
+    OP_NET_SOCKET, OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT,
+    OP_RANDOM_BYTES, OP_TIMEOUT, OP_WASM_CTL, PROC_INFO_ARGV, PROC_INFO_STDIO,
+    RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_ELIMIT,
+    RING_ENOENT, RING_EPERM, WASM_CTL_FIBER_DROP, WASM_CTL_MEM_NEW,
 };
 use crate::binary::ValType;
 use crate::ipc::{
@@ -373,7 +373,7 @@ const GUEST_OP_SPECS: &[GuestOpSpec] = &[
     },
     GuestOpSpec {
         opcode: OP_FS_WRITE,
-        flags: FlagRule::Bitmask(FS_WRITE_APPEND),
+        flags: FlagRule::Bitmask(FS_WRITE_ALL_FLAGS),
         handler: |ctx| {
             Ok(OpOutcome::from_opt_uring(handle_guest_fs_write(
                 ctx.caller,
@@ -515,6 +515,19 @@ const GUEST_OP_SPECS: &[GuestOpSpec] = &[
         flags: FlagRule::ZeroOnly,
         handler: |ctx| {
             Ok(OpOutcome::from_opt_blocking(handle_guest_fs_readlink(
+                ctx.caller,
+                ctx.caps,
+                ctx.ring_state,
+                ctx.sqe,
+                ctx.sync_direct,
+            )?))
+        },
+    },
+    GuestOpSpec {
+        opcode: OP_FS_CHMOD,
+        flags: FlagRule::ZeroOnly,
+        handler: |ctx| {
+            Ok(OpOutcome::from_opt_blocking(handle_guest_fs_chmod(
                 ctx.caller,
                 ctx.caps,
                 ctx.ring_state,
@@ -687,7 +700,7 @@ const GUEST_OP_SPECS: &[GuestOpSpec] = &[
     },
 ];
 
-const MAX_GUEST_OPCODE: usize = OP_FS_READLINK as usize;
+const MAX_GUEST_OPCODE: usize = OP_FS_CHMOD as usize;
 const UNMAPPED_OP_INDEX: u8 = u8::MAX;
 
 /// Compile-time O(1) dispatch index mapping opcode `u16` -> `GUEST_OP_SPECS` slot.
@@ -1880,6 +1893,22 @@ mod tests {
         assert!(!sqe_flags_valid(&mk(
             OP_NET_SEND,
             NET_MSG_ADDR | NET_SEND_NONBLOCK
+        )));
+        assert!(sqe_flags_valid(&mk(OP_FS_CHMOD, 0)));
+        assert!(!sqe_flags_valid(&mk(OP_FS_CHMOD, 1)));
+        assert!(sqe_flags_valid(&mk(
+            OP_FS_WRITE,
+            super::super::FS_WRITE_APPEND
+        )));
+        assert!(sqe_flags_valid(&mk(
+            OP_FS_WRITE,
+            super::super::FS_WRITE_NONBLOCK
+        )));
+        assert!(!sqe_flags_valid(&mk(OP_FS_WRITE, FS_WRITE_ALL_FLAGS + 1)));
+        assert!(sqe_flags_valid(&mk(OP_PROC_SPAWN, PROC_SPAWN_ALL_FLAGS)));
+        assert!(!sqe_flags_valid(&mk(
+            OP_PROC_SPAWN,
+            PROC_SPAWN_ALL_FLAGS + 1
         )));
         assert!(!sqe_flags_valid(&mk(0, 0)));
         assert!(!sqe_flags_valid(&mk(999, 0)));

@@ -213,6 +213,7 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         policy: &ctx.policy,
         fuel: ctx.fuel,
         argv,
+        exec_argv: ctx.exec_argv.clone(),
         cwd_override: worker_cwd,
         attach_stdio: true,
         stdio_override: None,

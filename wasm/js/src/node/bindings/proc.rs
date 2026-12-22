@@ -4,8 +4,10 @@ use crate::gc::ObjectKind;
 use crate::host::{
     FS_OPEN_DIRECTORY, FS_OPEN_READ, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_OPENAT,
     OP_FS_READ, OP_FS_WRITE, OP_IO_CLOSE, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT,
-    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT,
-    RING_OK, host_next_sync_ud, host_ring_enter, host_ring_submit_one, host_stash_cqes,
+    PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_INHERIT_STDERR, PROC_SPAWN_INHERIT_STDIN,
+    PROC_SPAWN_INHERIT_STDOUT, PROC_SPAWN_IPC_CHANNEL, PROC_SPAWN_PIPE_STDERR,
+    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, RING_OK, host_next_sync_ud, host_ring_enter,
+    host_ring_submit_one, host_stash_cqes,
 };
 use crate::node::{PendingAsyncOp, RingFd, submit_async_op};
 use crate::runtime::Runtime;
@@ -94,24 +96,47 @@ pub(super) fn b_proc_spawn(
         && crate::node::node_state(rt)
             .is_none_or(|n| !n.boot().dirs.iter().any(|(h, _)| *h == cwd_handle));
 
-    let pipe_in = arg_bool(rt, args, 4);
-    let pipe_out = arg_bool(rt, args, 5);
-    let pipe_err = arg_bool(rt, args, 6);
+    let parse_stdio = |rt: &mut Runtime, idx: usize| -> JsResult<u8> {
+        let Some(&v) = args.get(idx) else {
+            return Ok(0);
+        };
+        if v.is_undefined() || v.is_null() {
+            return Ok(0);
+        }
+        if v.is_bool() {
+            return Ok(u8::from(rt.to_boolean(v)));
+        }
+        Ok(rt.to_number(v)?.clamp(0.0, 2.0) as u8)
+    };
+    let stdio_in = parse_stdio(rt, 4)?;
+    let stdio_out = parse_stdio(rt, 5)?;
+    let stdio_err = parse_stdio(rt, 6)?;
+    let ipc_channel = arg_bool(rt, args, 7);
     let mut flags: u16 = 0;
-    if pipe_in {
+    if stdio_in == 1 {
         flags |= PROC_SPAWN_PIPE_STDIN;
+    } else if stdio_in == 2 {
+        flags |= PROC_SPAWN_INHERIT_STDIN;
     }
-    if pipe_out {
+    if stdio_out == 1 {
         flags |= PROC_SPAWN_PIPE_STDOUT;
+    } else if stdio_out == 2 {
+        flags |= PROC_SPAWN_INHERIT_STDOUT;
     }
-    if pipe_err {
+    if stdio_err == 1 {
         flags |= PROC_SPAWN_PIPE_STDERR;
+    } else if stdio_err == 2 {
+        flags |= PROC_SPAWN_INHERIT_STDERR;
     }
     if inherit_env {
         flags |= PROC_SPAWN_INHERIT_ENV;
     }
+    if ipc_channel {
+        flags |= PROC_SPAWN_IPC_CHANNEL;
+    }
 
-    let mut out = [0u8; 20];
+    let out_size: u32 = if ipc_channel { 24 } else { 20 };
+    let mut out = [0u8; 24];
     let mut desc = [0u8; 40];
     desc[0..4].copy_from_slice(&(prog.as_ptr() as u32).to_le_bytes());
     desc[4..8].copy_from_slice(&(prog.len() as u32).to_le_bytes());
@@ -122,7 +147,7 @@ pub(super) fn b_proc_spawn(
     desc[24..28].copy_from_slice(&0u32.to_le_bytes());
     desc[28..32].copy_from_slice(&0u32.to_le_bytes());
     desc[32..36].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[36..40].copy_from_slice(&20u32.to_le_bytes());
+    desc[36..40].copy_from_slice(&out_size.to_le_bytes());
 
     let _cwd_guard = opened_cwd.then(|| RingFd::new(cwd_handle));
     let cqe = host_ring_submit_one(GuestSqe {
@@ -142,6 +167,11 @@ pub(super) fn b_proc_spawn(
     let stdin_fd = u32::from_le_bytes(out[8..12].try_into().unwrap());
     let stdout_fd = u32::from_le_bytes(out[12..16].try_into().unwrap());
     let stderr_fd = u32::from_le_bytes(out[16..20].try_into().unwrap());
+    let ipc_fd = if ipc_channel {
+        u32::from_le_bytes(out[20..24].try_into().unwrap())
+    } else {
+        0
+    };
 
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
@@ -160,6 +190,7 @@ pub(super) fn b_proc_spawn(
         "stderrFd",
         JsValue::from_number(f64::from(stderr_fd)),
     );
+    set_prop(rt, r, "ipcFd", JsValue::from_number(f64::from(ipc_fd)));
     Ok(obj)
 }
 

@@ -24,6 +24,7 @@ use shoken::{ChannelEndpoint, ServiceHandler};
 
 use crate::sandbox::SandboxPolicy;
 
+use self::os::SigwinchWatcher;
 use self::tls::TlsSession;
 use self::worker::SpawnedWorker;
 use self::zlib::ZlibStreamSession;
@@ -278,6 +279,16 @@ pub(crate) struct HostServiceBroker {
     spawn_ctx: Option<WorkerSpawnCtx>,
     parent_evt_tx: Option<ChannelEndpoint>,
     policy: SandboxPolicy,
+    /// True iff this domain's stdio descriptors 0..=2 map directly to the host
+    /// process's stdio (false for `--test` pipe-captured domains, `--check`,
+    /// detached workers, and WASI domains).
+    has_host_stdio: bool,
+    /// Original stdin `termios` saved before enabling TTY raw mode so shutdown,
+    /// drop, or terminating signals always restore the user's terminal state.
+    saved_termios: Option<libc::termios>,
+    /// Active `SIGWINCH` -> `EVT_TTY_RESIZE` watcher (started on demand when a
+    /// TTY guest attaches a `'resize'` listener).
+    sigwinch_watcher: Option<SigwinchWatcher>,
 }
 
 /// Thread-safe handle to a domain's [`HostServiceBroker`] shared between
@@ -332,11 +343,23 @@ impl HostServiceBroker {
             spawn_ctx,
             parent_evt_tx,
             policy,
+            has_host_stdio: false,
+            saved_termios: None,
+            sigwinch_watcher: None,
         }
     }
 
-    /// Drops child workers, TLS/zlib sessions, and cached configs on domain teardown.
+    pub(crate) fn with_host_stdio(mut self, has_host_stdio: bool) -> Self {
+        self.has_host_stdio = has_host_stdio;
+        self
+    }
+
+    /// Drops child workers, TLS/zlib sessions, and cached configs on domain teardown,
+    /// stops any `SIGWINCH` watcher, and restores stdin `termios` if TTY raw mode
+    /// was enabled.
     pub(crate) fn shutdown(&mut self) {
+        self.stop_sigwinch_watcher();
+        self.restore_tty_raw_mode();
         self.workers.clear();
         self.draining_workers.clear();
         self.tls_sessions = SessionTable::new(MAX_TLS_SESSIONS, "too many concurrent TLS sessions");
@@ -384,6 +407,10 @@ impl HostServiceBroker {
             }
             SVC_CHDIR => self.handle_chdir(body, out),
             SVC_REALPATH => self.handle_realpath(body, out),
+            SVC_TTY_INFO => self.handle_tty_info(body, out),
+            SVC_TTY_SET_RAW => self.handle_tty_set_raw(body, out),
+            SVC_NET_IF_RESOLVE => self.handle_net_if_resolve(body, out),
+            SVC_TTY_WATCH_RESIZE => self.handle_tty_watch_resize(),
             _ => Err(ServiceError::new(format!(
                 "unknown host service opcode {op}"
             ))),
@@ -396,6 +423,13 @@ impl HostServiceBroker {
             }
             Err(err) => write_err_frame(out, &err.0),
         }
+    }
+}
+
+impl Drop for HostServiceBroker {
+    fn drop(&mut self) {
+        self.stop_sigwinch_watcher();
+        self.restore_tty_raw_mode();
     }
 }
 

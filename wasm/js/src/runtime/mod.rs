@@ -26,8 +26,8 @@ use crate::ext::{
 };
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::{
-    Heap, JsEnv, JsFunction, JsObject, NativeFn, ObjectKind, PromiseReaction, PropertyAttrs,
-    ShadowStack, ShapeTable, WeakKey,
+    AsyncContextSnapshot, AsyncContextState, Heap, JsEnv, JsFunction, JsObject, NativeFn,
+    ObjectKind, PromiseReaction, PropertyAttrs, ShadowStack, ShapeTable, WeakKey,
 };
 use crate::host::host_module_unload;
 use crate::intern::{
@@ -90,8 +90,12 @@ pub enum Microtask {
         promise: GcRef,
         thenable: JsValue,
         then_fn: JsValue,
+        async_ctx: AsyncContextSnapshot,
     },
-    Callback(JsValue),
+    Callback {
+        cb: JsValue,
+        async_ctx: AsyncContextSnapshot,
+    },
     /// ES2021 `FinalizationRegistry` cleanup job for a registry with cleared target cells.
     FinalizationCleanup(GcRef),
 }
@@ -105,6 +109,7 @@ pub struct TimerEntry {
     pub due_ms: i64,
     pub interval_ms: Option<i64>,
     pub refed: bool,
+    pub async_ctx: AsyncContextSnapshot,
 }
 
 /// Active ES2024 `Atomics.waitAsync` waiter entry (GC-rooted).
@@ -368,6 +373,8 @@ pub struct Runtime {
     pub vm_active_lex: Option<HashMap<SymId, (JsValue, bool)>>,
     /// FIFO ECMAScript Promise microtask job queue.
     pub microtasks: VecDeque<Microtask>,
+    /// Active VM async execution context register & causal async IDs (GC-rooted).
+    pub async_ctx: AsyncContextState,
     /// Active macrotask timers scheduled by `setTimeout` / `setInterval` (GC-rooted).
     pub timers: Vec<TimerEntry>,
     /// Next positive timer handle ID returned by `setTimeout` / `setInterval`.
@@ -910,6 +917,7 @@ impl Runtime {
             global_lex_idx: HashMap::default(),
             vm_active_lex: None,
             microtasks: VecDeque::new(),
+            async_ctx: AsyncContextState::new(),
             timers: Vec::new(),
             next_timer_id: 1,
             eval_compiler: None,
@@ -1462,52 +1470,7 @@ impl Runtime {
                 }
             }
         }
-        for job in &self.microtasks {
-            match job {
-                Microtask::Reaction { reaction, argument } => {
-                    match reaction.target {
-                        crate::gc::PromiseTarget::Direct(child) => {
-                            roots.push(GcRoot::Object(child));
-                        }
-                        crate::gc::PromiseTarget::Capability { resolve, reject } => {
-                            if let Some(r) = resolve.as_gc_root() {
-                                roots.push(r);
-                            }
-                            if let Some(r) = reject.as_gc_root() {
-                                roots.push(r);
-                            }
-                        }
-                    }
-                    if let Some(r) = reaction.handler.as_gc_root() {
-                        roots.push(r);
-                    }
-                    if let Some(r) = argument.as_gc_root() {
-                        roots.push(r);
-                    }
-                }
-                Microtask::ThenableJob {
-                    promise,
-                    thenable,
-                    then_fn,
-                } => {
-                    roots.push(GcRoot::Object(*promise));
-                    if let Some(r) = thenable.as_gc_root() {
-                        roots.push(r);
-                    }
-                    if let Some(r) = then_fn.as_gc_root() {
-                        roots.push(r);
-                    }
-                }
-                Microtask::Callback(cb) => {
-                    if let Some(r) = cb.as_gc_root() {
-                        roots.push(r);
-                    }
-                }
-                Microtask::FinalizationCleanup(fr) => {
-                    roots.push(GcRoot::Object(*fr));
-                }
-            }
-        }
+        self.collect_async_roots(&mut roots);
         for &wk in &self.kept_objects {
             if let WeakKey::Object(r) = wk {
                 roots.push(GcRoot::Object(r));
@@ -1517,16 +1480,6 @@ impl Runtime {
             roots.push(GcRoot::Object(w.buffer));
             if let Some(r) = w.resolve_fn.as_gc_root() {
                 roots.push(r);
-            }
-        }
-        for t in &self.timers {
-            if let Some(r) = t.callback.as_gc_root() {
-                roots.push(r);
-            }
-            for &a in &t.args {
-                if let Some(r) = a.as_gc_root() {
-                    roots.push(r);
-                }
             }
         }
         for &v in extra_vals {

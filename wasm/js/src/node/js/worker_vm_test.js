@@ -199,6 +199,8 @@
     };
     return decode(parsed.r);
   }
+  internal.serializeStructured = serializeStructured;
+  internal.deserializeStructured = deserializeStructured;
 
   // -------------------------------------------------------------------------
   // node:worker_threads (SMP domains over HostServiceBroker + IPC)

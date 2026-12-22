@@ -18,29 +18,33 @@ use encoding::{
     b_random_bytes, b_random_fill,
 };
 use fs::{
-    b_fs_close_sync, b_fs_fstat_sync, b_fs_fsync_sync, b_fs_link_at_sync, b_fs_mkdir_at_sync,
-    b_fs_mkdir_sync, b_fs_open_at_sync, b_fs_open_dir_sync, b_fs_open_sync, b_fs_read_async,
-    b_fs_read_file_async, b_fs_read_file_sync, b_fs_read_sync, b_fs_readdir_fd_sync,
-    b_fs_readdir_sync, b_fs_readlink_at_sync, b_fs_rename_at_sync, b_fs_rename_sync,
-    b_fs_stat_async, b_fs_stat_at_sync, b_fs_stat_sync, b_fs_symlink_at_sync,
-    b_fs_truncate_fd_sync, b_fs_unlink_at_sync, b_fs_unlink_sync, b_fs_utimens_sync,
-    b_fs_write_async, b_fs_write_file_sync, b_fs_write_sync,
+    b_fs_chmod_sync, b_fs_close_sync, b_fs_fchmod_sync, b_fs_fstat_sync, b_fs_fsync_sync,
+    b_fs_link_at_sync, b_fs_link_sync, b_fs_mkdir_at_sync, b_fs_mkdir_sync, b_fs_open_at_sync,
+    b_fs_open_dir_sync, b_fs_open_sync, b_fs_read_async, b_fs_read_file_async, b_fs_read_file_sync,
+    b_fs_read_sync, b_fs_readdir_fd_sync, b_fs_readdir_sync, b_fs_readlink_at_sync,
+    b_fs_readlink_sync, b_fs_rename_at_sync, b_fs_rename_sync, b_fs_stat_async, b_fs_stat_at_sync,
+    b_fs_stat_sync, b_fs_symlink_at_sync, b_fs_symlink_sync, b_fs_truncate_fd_sync,
+    b_fs_unlink_at_sync, b_fs_unlink_sync, b_fs_utimens_sync, b_fs_utimes_sync, b_fs_write_async,
+    b_fs_write_file_sync, b_fs_write_nonblock, b_fs_write_sync,
 };
 use http::{
     b_http_collect_headers, b_http_format_head, b_http_frame_chunk, b_http_parse_chunked,
     b_http_parse_head, b_http_validate_header, b_ws_decode_frame, b_ws_encode_frame,
 };
 use net::{
+    b_dgram_bind, b_dgram_connect, b_dgram_recv, b_dgram_send, b_dgram_socket, b_dgram_sockopt,
     b_dns_resolve, b_io_cancel, b_io_set_ref, b_net_accept_start, b_net_addr, b_net_connect,
     b_net_listen, b_net_recv, b_net_send, b_net_set_opt, b_net_shutdown, decode_sockaddr_wire_one,
+    format_decoded_addr,
 };
 use proc::{b_proc_kill, b_proc_run_sync, b_proc_spawn, b_proc_wait_async, b_proc_wait_sync};
 use svc::{
     b_crypto_cipher, b_crypto_dh, b_crypto_hash, b_crypto_hkdf, b_crypto_hmac, b_crypto_keygen,
     b_crypto_pbkdf2, b_crypto_scrypt, b_crypto_sign, b_crypto_verify, b_fs_is_dir_writable,
     b_fs_realpath_sync, b_os_info, b_tls_client_new, b_tls_close, b_tls_feed, b_tls_server_new,
-    b_worker_parent_post, b_worker_post, b_worker_set_handler, b_worker_set_ref, b_worker_spawn,
-    b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op, b_zlib_open,
+    b_tty_info, b_tty_set_raw, b_tty_watch_resize, b_worker_parent_post, b_worker_post,
+    b_worker_set_handler, b_worker_set_ref, b_worker_spawn, b_worker_terminate, b_zlib_close,
+    b_zlib_feed, b_zlib_op, b_zlib_open,
 };
 use vm::{
     b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_is_file_esm,
@@ -48,7 +52,7 @@ use vm::{
     b_vm_run_in_this_context,
 };
 
-use crate::ext::{HostClassOps, HostPropDescriptor, HostPropResult};
+use crate::ext::{AsyncContextSnapshot, HostClassOps, HostPropDescriptor, HostPropResult};
 use crate::gc::{
     ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayData, TypedArrayKind,
 };
@@ -59,10 +63,10 @@ use crate::host::{
     host_clock_now_ms, host_clock_read_u64, host_poll_sync, host_ring_submit_one,
 };
 use crate::node::{
-    EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, PendingAsyncOp, SVC_CHDIR, StatRecord,
-    arm_ipc_recv_with_size, normalize_posix_path,
+    EVT_TTY_RESIZE, EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, PendingAsyncOp, SVC_CHDIR,
+    StatRecord, arm_ipc_recv_with_size, normalize_posix_path,
 };
-use crate::runtime::{Runtime, TimerEntry};
+use crate::runtime::Runtime;
 use crate::typed_array::typed_array_live_len;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
@@ -777,7 +781,9 @@ pub(super) fn on_async_dns_cb(
     let mut items = Vec::new();
     let saved = rt.shadow.sp();
     while pos < total {
-        let Some((addr, _port, fam, step)) = decode_sockaddr_wire_one(&op.buf[pos..total]) else {
+        let Some((addr, _port, fam, scope_id, step)) =
+            decode_sockaddr_wire_one(&op.buf[pos..total])
+        else {
             break;
         };
         pos += step;
@@ -786,7 +792,8 @@ pub(super) fn on_async_dns_cb(
         if rt.try_root_push(rec).is_none() {
             break;
         }
-        let s = rt.alloc_string(addr);
+        let formatted_addr = format_decoded_addr(rt, addr, fam, scope_id);
+        let s = rt.alloc_string(formatted_addr);
         set_prop(rt, rec_ref, "address", s);
         set_prop(
             rt,
@@ -855,8 +862,18 @@ pub(super) fn on_worker_evt_ipc(
     let n = (cqe.status as usize).min(op.buf.len());
     let payload = op.buf[..n].to_vec();
 
-    // Re-arm BEFORE dispatching so nested worker calls stay live.
+    // Re-arm BEFORE dispatching so nested worker/resize events stay live.
     rearm(rt, 64 * 1024);
+
+    if !is_parent_rx && payload.len() >= 5 && payload[0] == EVT_TTY_RESIZE {
+        let resize_cb = crate::node::node_state(rt)
+            .and_then(|n| n.root("ttyResizeHandler"))
+            .unwrap_or(JsValue::UNDEFINED);
+        if rt.is_callable(resize_cb) {
+            return invoke_js_cb(rt, resize_cb, &[]);
+        }
+        return Ok(());
+    }
 
     let handler = crate::node::node_state(rt)
         .and_then(|n| n.root("workerEventHandler"))
@@ -965,6 +982,13 @@ fn b_boot_config(
         "stdinHandle",
         JsValue::from_number(f64::from(stdin_h)),
     );
+    set_prop(rt, r, "ipcFd", JsValue::from_number(f64::from(boot.ipc_fd)));
+    let ipc_ser = rt.alloc_string(if boot.ipc_serialization.is_empty() {
+        "json".to_owned()
+    } else {
+        boot.ipc_serialization
+    });
+    set_prop(rt, r, "ipcSerialization", ipc_ser);
     let wd_v = match boot.worker_data_json {
         Some(s) => rt.alloc_string(s),
         None => JsValue::NULL,
@@ -988,6 +1012,24 @@ fn b_boot_config(
     }
     let preloads = rt.alloc_array(preload_vals);
     set_prop(rt, r, "preloads", preloads);
+
+    let mut exec_vals = Vec::with_capacity(boot.exec_argv.len());
+    for a in &boot.exec_argv {
+        let s = rt.alloc_string(a.clone());
+        rt.root_push(s)?;
+        exec_vals.push(s);
+    }
+    let exec_argv = rt.alloc_array(exec_vals);
+    set_prop(rt, r, "execArgv", exec_argv);
+
+    let mut sandbox_vals = Vec::with_capacity(boot.sandbox_argv.len());
+    for a in &boot.sandbox_argv {
+        let s = rt.alloc_string(a.clone());
+        rt.root_push(s)?;
+        sandbox_vals.push(s);
+    }
+    let sandbox_argv = rt.alloc_array(sandbox_vals);
+    set_prop(rt, r, "sandboxArgv", sandbox_argv);
 
     Ok(obj)
 }
@@ -1288,8 +1330,9 @@ fn b_next_tick(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
     } else {
         Vec::new()
     };
+    let async_ctx = rt.capture_async_context();
     if let Some(node) = crate::node::node_state_mut(rt) {
-        node.push_next_tick(cb, rest);
+        node.push_next_tick(cb, rest, async_ctx);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1305,8 +1348,7 @@ fn b_queue_microtask(
         rt.throw_type_error("Callback must be a function");
         return Err(JsThrow);
     }
-    rt.microtasks
-        .push_back(crate::runtime::Microtask::Callback(cb));
+    rt.queue_microtask_cb(cb);
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1327,22 +1369,12 @@ fn b_set_timer(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
     } else {
         Vec::new()
     };
-    let id = rt.next_timer_id;
-    rt.next_timer_id = rt.next_timer_id.wrapping_add(1).max(1);
-    let now = host_clock_now_ms();
     let iv = if is_interval {
         Some(delay_ms.max(1))
     } else {
         None
     };
-    rt.timers.push(TimerEntry {
-        id,
-        callback: cb,
-        args: cb_args,
-        due_ms: now.saturating_add(delay_ms),
-        interval_ms: iv,
-        refed: true,
-    });
+    let id = rt.schedule_timer(cb, cb_args, delay_ms, iv, true);
     Ok(JsValue::from_number(f64::from(id)))
 }
 
@@ -1388,8 +1420,79 @@ fn b_set_immediate(
     } else {
         Vec::new()
     };
-    let id = crate::node::node_state_mut(rt).map_or(0, |n| n.schedule_immediate(cb, cb_args));
+    let async_ctx = rt.capture_async_context();
+    let id =
+        crate::node::node_state_mut(rt).map_or(0, |n| n.schedule_immediate(cb, cb_args, async_ctx));
     Ok(JsValue::from_number(f64::from(id)))
+}
+
+fn b_async_ctx_get(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    Ok(rt.async_context())
+}
+
+fn b_async_ctx_set(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(rt.set_async_context(val))
+}
+
+fn b_async_exec_id(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from_number(rt.execution_async_id() as f64))
+}
+
+fn b_async_trigger_id(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from_number(rt.trigger_async_id() as f64))
+}
+
+fn b_async_next_id(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from_number(rt.alloc_async_id() as f64))
+}
+
+fn b_async_scope_swap(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let ctx = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let async_id = arg_f64(rt, args, 1, 1.0)?.max(0.0) as u64;
+    let trigger_async_id = arg_f64(rt, args, 2, 0.0)?.max(0.0) as u64;
+    let prev = rt.enter_async_context(AsyncContextSnapshot {
+        context: ctx,
+        async_id,
+        trigger_async_id,
+    });
+    let mut rt = rt.shadow_scope();
+    rt.root(prev.context)?;
+    Ok(rt.alloc_array(vec![
+        prev.context,
+        JsValue::from_number(prev.async_id as f64),
+        JsValue::from_number(prev.trigger_async_id as f64),
+    ]))
 }
 
 fn b_clear_immediate(
@@ -1475,6 +1578,12 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "setImmediate", b_set_immediate, 2);
     register_binding_fn(rt, r, "clearImmediate", b_clear_immediate, 1);
     register_binding_fn(rt, r, "setImmediateRef", b_set_immediate_ref, 2);
+    register_binding_fn(rt, r, "asyncCtxGet", b_async_ctx_get, 0);
+    register_binding_fn(rt, r, "asyncCtxSet", b_async_ctx_set, 1);
+    register_binding_fn(rt, r, "asyncExecId", b_async_exec_id, 0);
+    register_binding_fn(rt, r, "asyncTriggerId", b_async_trigger_id, 0);
+    register_binding_fn(rt, r, "asyncNextId", b_async_next_id, 0);
+    register_binding_fn(rt, r, "asyncScopeSwap", b_async_scope_swap, 3);
 
     // Encoding / Buffer / Random
     register_binding_fn(rt, r, "encodeString", b_encode_string, 2);
@@ -1491,6 +1600,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "fsCloseSync", b_fs_close_sync, 1);
     register_binding_fn(rt, r, "fsReadSync", b_fs_read_sync, 5);
     register_binding_fn(rt, r, "fsWriteSync", b_fs_write_sync, 5);
+    register_binding_fn(rt, r, "fsWriteNonblock", b_fs_write_nonblock, 2);
     register_binding_fn(rt, r, "fsReadFileSync", b_fs_read_file_sync, 1);
     register_binding_fn(rt, r, "fsWriteFileSync", b_fs_write_file_sync, 4);
     register_binding_fn(rt, r, "fsStatSync", b_fs_stat_sync, 2);
@@ -1500,6 +1610,12 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "fsUnlinkSync", b_fs_unlink_sync, 2);
     register_binding_fn(rt, r, "fsRenameSync", b_fs_rename_sync, 2);
     register_binding_fn(rt, r, "fsFsyncSync", b_fs_fsync_sync, 2);
+    register_binding_fn(rt, r, "fsSymlinkSync", b_fs_symlink_sync, 2);
+    register_binding_fn(rt, r, "fsReadlinkSync", b_fs_readlink_sync, 1);
+    register_binding_fn(rt, r, "fsLinkSync", b_fs_link_sync, 2);
+    register_binding_fn(rt, r, "fsUtimesSync", b_fs_utimes_sync, 6);
+    register_binding_fn(rt, r, "fsChmodSync", b_fs_chmod_sync, 2);
+    register_binding_fn(rt, r, "fsFchmodSync", b_fs_fchmod_sync, 2);
     register_binding_fn(rt, r, "fsOpenDirSync", b_fs_open_dir_sync, 1);
     register_binding_fn(rt, r, "fsOpenAtSync", b_fs_open_at_sync, 4);
     register_binding_fn(rt, r, "fsStatAtSync", b_fs_stat_at_sync, 3);
@@ -1531,6 +1647,12 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "ioCancel", b_io_cancel, 1);
     register_binding_fn(rt, r, "ioSetRef", b_io_set_ref, 2);
     register_binding_fn(rt, r, "dnsResolve", b_dns_resolve, 3);
+    register_binding_fn(rt, r, "dgramSocket", b_dgram_socket, 5);
+    register_binding_fn(rt, r, "dgramBind", b_dgram_bind, 4);
+    register_binding_fn(rt, r, "dgramConnect", b_dgram_connect, 5);
+    register_binding_fn(rt, r, "dgramSend", b_dgram_send, 6);
+    register_binding_fn(rt, r, "dgramRecv", b_dgram_recv, 4);
+    register_binding_fn(rt, r, "dgramSockopt", b_dgram_sockopt, 5);
 
     // HTTP/1.1 native parser & wire framing + RFC 6455 WebSocket frames
     register_binding_fn(rt, r, "httpValidateHeader", b_http_validate_header, 2);
@@ -1543,7 +1665,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "wsDecodeFrame", b_ws_decode_frame, 3);
 
     // Subprocess
-    register_binding_fn(rt, r, "procSpawn", b_proc_spawn, 7);
+    register_binding_fn(rt, r, "procSpawn", b_proc_spawn, 8);
     register_binding_fn(rt, r, "procWaitAsync", b_proc_wait_async, 3);
     register_binding_fn(rt, r, "procWaitSync", b_proc_wait_sync, 1);
     register_binding_fn(rt, r, "procKill", b_proc_kill, 2);
@@ -1551,6 +1673,9 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
 
     // Service Broker: OS / Zlib / Crypto / TLS / Workers
     register_binding_fn(rt, r, "osInfo", b_os_info, 0);
+    register_binding_fn(rt, r, "ttyInfo", b_tty_info, 1);
+    register_binding_fn(rt, r, "ttySetRaw", b_tty_set_raw, 2);
+    register_binding_fn(rt, r, "ttyWatchResize", b_tty_watch_resize, 0);
     register_binding_fn(rt, r, "zlibOp", b_zlib_op, 3);
     register_binding_fn(rt, r, "zlibOpen", b_zlib_open, 2);
     register_binding_fn(rt, r, "zlibFeed", b_zlib_feed, 3);

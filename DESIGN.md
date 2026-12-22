@@ -372,10 +372,16 @@ sharing wire contracts from a single source of truth:
     domain-per-file test execution on a shared SMP `Kernel` with per-domain
     stdio pipe capture, synchronous `require(esm)`, `import.meta.resolve`,
     HTTP/HTTPS keep-alive pooling and `upgrade`, RFC 6455 `WebSocket`,
-    `DOMException`, `Blob`/`File`/`FormData`, `CompressionStream`/
-    `DecompressionStream`, global `MessageChannel`/`MessagePort`,
-    `node:worker_threads`, WASI 0.2/0.3 HTTP serving (`--serve`), WIT
-    validation (`--wit`), and an interactive REPL.
+    `node:dgram` IPv4/IPv6 UDP (unicast, connected, broadcast, multicast),
+    `node:async_hooks` (`AsyncLocalStorage`/`AsyncResource` backed by a
+    first-class per-`Runtime` `AsyncContext` register),
+    `node:diagnostics_channel`, `node:tty` (brokered `isatty`/`TIOCGWINSZ`/
+    raw-mode termios with restore-on-exit), `node:readline`/`readline/promises`,
+    `child_process.fork()` over kernel `AF_UNIX` `socketpair` IPC, `fs` links/
+    utimes/chmod, `DOMException`, `Blob`/`File`/`FormData`,
+    `CompressionStream`/`DecompressionStream`, global
+    `MessageChannel`/`MessagePort`, `node:worker_threads`, WASI 0.2/0.3 HTTP
+    serving (`--serve`), WIT validation (`--wit`), and an interactive REPL.
 - **`wasm/wasi`:** Standalone `wasm32-unknown-unknown` WASI 0.1 (46 calls),
   WASI 0.2, and WASI 0.3 Component Model runtime layered over `sho.ring_enter`
   and `OP_WASM_CTL`.
@@ -413,8 +419,10 @@ sharing wire contracts from a single source of truth:
   - **Host extension interface (`ext.rs`) and opt-in Node host (`node/`):**
     Core JS runtime and compiler hold zero `crate::node` references,
     communicating with optional host layers strictly through
-    `HostRuntimeHooks`, opaque `HostState` (traced via GC hooks), and
-    `HostClassId` objects; Node globals, declarative `node/manifest.rs`
+    `HostRuntimeHooks`, opaque `HostState` (traced via GC hooks),
+    `HostClassId` objects, and the per-`Runtime` `AsyncContext` register
+    (`AsyncContextSnapshot`, propagated across Promises, microtasks, timers,
+    and host async continuations); Node globals, declarative `node/manifest.rs`
     bundles, and `node/*` modules remain inactive for pure ECMA-262 embedders.
   - **Compiler (`compiler/{ir,ir_emit,driver,ic_emit,builtins_inline,fast_ops,...}`):**
     Single-parser `PreParser` lazy compilation, compile-time `RtFn` import

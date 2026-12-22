@@ -654,11 +654,62 @@
   }
   internal.getOsInfo = getOsInfo;
 
+  let ttyResizeWatching = false;
+  function ensureTtyResizeWatch() {
+    if (!ttyResizeWatching) {
+      ttyResizeWatching = true;
+      b.ttyWatchResize();
+    }
+  }
+
   function makeStdioWritable(fd) {
     const s = new EventEmitter();
     s.fd = fd;
-    s.isTTY = false;
     s.writable = true;
+    const initialTty = b.ttyInfo(fd);
+    if (initialTty.isTTY) {
+      s.isTTY = true;
+      Object.defineProperty(s, 'columns', {
+        enumerable: true,
+        configurable: true,
+        get() { return s.isTTY ? b.ttyInfo(fd).columns : undefined; },
+      });
+      Object.defineProperty(s, 'rows', {
+        enumerable: true,
+        configurable: true,
+        get() { return s.isTTY ? b.ttyInfo(fd).rows : undefined; },
+      });
+      s.getWindowSize = function getWindowSize() {
+        const t = b.ttyInfo(fd);
+        return [t.columns, t.rows];
+      };
+      s.getColorDepth = function getColorDepth(env = g.process.env) {
+        return internal.computeColorDepth(env, Boolean(s.isTTY));
+      };
+      s.hasColors = function hasColors(count, env) {
+        if (typeof count === 'object' && count !== null) { env = count; count = 16; }
+        const depth = s.getColorDepth(env || g.process.env);
+        const needed = count === undefined ? 16 : Number(count);
+        return (1 << depth) >= needed;
+      };
+      s.cursorTo = function cursorTo(x, y, cb) { return internal.ansiCursorTo(s, x, y, cb); };
+      s.moveCursor = function moveCursor(dx, dy, cb) { return internal.ansiMoveCursor(s, dx, dy, cb); };
+      s.clearLine = function clearLine(dir, cb) { return internal.ansiClearLine(s, dir, cb); };
+      s.clearScreenDown = function clearScreenDown(cb) { return internal.ansiClearScreenDown(s, cb); };
+      const origAdd = EventEmitter.prototype.addListener.bind(s);
+      const origPrepend = EventEmitter.prototype.prependListener.bind(s);
+      s.addListener = function addListener(type, listener) {
+        origAdd(type, listener);
+        if (type === 'resize') ensureTtyResizeWatch();
+        return s;
+      };
+      s.on = s.addListener;
+      s.prependListener = function prependListener(type, listener) {
+        origPrepend(type, listener);
+        if (type === 'resize') ensureTtyResizeWatch();
+        return s;
+      };
+    }
     s.write = function write(chunk, encoding, cb) {
       if (typeof encoding === 'function') {
         cb = encoding;
@@ -678,10 +729,82 @@
     return s;
   }
 
+  internal.computeColorDepth = function computeColorDepth(env, isTTY) {
+    const e = env || {};
+    if (e.FORCE_COLOR !== undefined && e.FORCE_COLOR !== '') {
+      const fc = String(e.FORCE_COLOR).toLowerCase();
+      if (fc === '0' || fc === 'false') return 1;
+      if (fc === '1' || fc === 'true') return 4;
+      if (fc === '2') return 8;
+      if (fc === '3') return 24;
+      return 4;
+    }
+    if (e.NO_COLOR !== undefined && e.NO_COLOR !== '') return 1;
+    if (e.NODE_DISABLE_COLORS !== undefined && e.NODE_DISABLE_COLORS !== '') return 1;
+    if (!isTTY) return 1;
+    const ct = String(e.COLORTERM || '').toLowerCase();
+    if (ct === 'truecolor' || ct === '24bit') return 24;
+    const term = String(e.TERM || '').toLowerCase();
+    if (term === 'dumb') return 1;
+    if (term.includes('256color')) return 8;
+    if (term.includes('color') || term.includes('xterm') || term.includes('screen') || term.includes('vt100') || term.includes('ansi')) return 4;
+    return 4;
+  };
+  internal.ansiCursorTo = function ansiCursorTo(stream, x, y, cb) {
+    if (typeof y === 'function') { cb = y; y = undefined; }
+    if (stream === null || stream === undefined) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    if (typeof x !== 'number') throw new TypeError('The "x" argument must be of type number');
+    const seq = typeof y === 'number' ? `\x1b[${y + 1};${x + 1}H` : `\x1b[${x + 1}G`;
+    return stream.write(seq, cb);
+  };
+  internal.ansiMoveCursor = function ansiMoveCursor(stream, dx, dy, cb) {
+    if (stream === null || stream === undefined) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    let seq = '';
+    if (dx < 0) seq += `\x1b[${-dx}D`;
+    else if (dx > 0) seq += `\x1b[${dx}C`;
+    if (dy < 0) seq += `\x1b[${-dy}A`;
+    else if (dy > 0) seq += `\x1b[${dy}B`;
+    if (!seq) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    return stream.write(seq, cb);
+  };
+  internal.ansiClearLine = function ansiClearLine(stream, dir, cb) {
+    if (stream === null || stream === undefined) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    const seq = dir < 0 ? '\x1b[1K' : dir > 0 ? '\x1b[0K' : '\x1b[2K';
+    return stream.write(seq, cb);
+  };
+  internal.ansiClearScreenDown = function ansiClearScreenDown(stream, cb) {
+    if (stream === null || stream === undefined) {
+      if (typeof cb === 'function') g.process.nextTick(cb);
+      return true;
+    }
+    return stream.write('\x1b[0J', cb);
+  };
+
   function makeStdinReadable() {
     const s = new EventEmitter();
     s.fd = 0;
-    s.isTTY = false;
+    if (b.ttyInfo(0).isTTY) {
+      s.isTTY = true;
+      s.isRaw = false;
+      s.setRawMode = function setRawMode(flag) {
+        const en = Boolean(flag);
+        b.ttySetRaw(0, en);
+        s.isRaw = en;
+        return s;
+      };
+    }
     s.readable = true;
     s.readableEnded = false;
     s.destroyed = false;
@@ -837,7 +960,8 @@
   proc.argv = argvList;
   proc.argv0 = argvList[0] || 'shojs';
   proc.execPath = argvList[0] || 'shojs';
-  proc.execArgv = [];
+  proc.execArgv = Array.isArray(boot.execArgv) ? boot.execArgv.slice() : [];
+  internal.sandboxArgv = Array.isArray(boot.sandboxArgv) ? boot.sandboxArgv.slice() : [];
   proc.env = b.createEnvProxy();
   proc.platform = 'linux';
   proc.arch = 'x64';
@@ -847,6 +971,10 @@
   proc.stdout = makeStdioWritable(1);
   proc.stderr = makeStdioWritable(2);
   proc.stdin = makeStdinReadable();
+  b.setNodeHook('ttyResizeHandler', () => {
+    if (proc.stdout.isTTY) proc.stdout.emit('resize');
+    if (proc.stderr.isTTY) proc.stderr.emit('resize');
+  });
   Object.defineProperty(proc, 'pid', {
     enumerable: true,
     get() { return getOsInfo().pid || 1; },
@@ -891,6 +1019,332 @@
   proc.emitWarning = function emitWarning(warning) {
     proc.stderr.write(`Warning: ${warning instanceof Error ? warning.message : String(warning)}\n`);
   };
+
+  // Shared newline-delimited JSON / structured-clone IPC channel over an
+  // `AF_UNIX` `SOCK_STREAM` socketpair fd (used by `child_process.fork()` and
+  // forked child `process.{send,disconnect,connected,channel}`).
+  internal.attachIpcChannel = function attachIpcChannel(fd, emitter, serialization, initialRefed, opts) {
+    const autoRef = Boolean(opts && opts.autoRefOnListener);
+    const onChannelClose = opts && typeof opts.onClose === 'function' ? opts.onClose : null;
+    const isAdv = serialization === 'advanced';
+    let connected = true;
+    let closing = false;
+    let fdClosed = false;
+    let disconnectEmitted = false;
+    let refed = Boolean(initialRefed);
+    let readUd = 0;
+    const recvChunks = [];
+    const pendingMessages = [];
+    let flushScheduled = false;
+    const writeQueue = [];
+    let writing = false;
+
+    const makeClosedErr = () => {
+      const err = new Error('Channel closed');
+      err.code = 'ERR_IPC_CHANNEL_CLOSED';
+      return err;
+    };
+
+    const failPendingWrites = () => {
+      while (writeQueue.length > 0) {
+        const queued = writeQueue.shift();
+        if (queued.cb) {
+          const err = makeClosedErr();
+          g.process.nextTick(() => queued.cb(err));
+        }
+      }
+    };
+
+    const emitDisconnectOnce = () => {
+      if (disconnectEmitted) return;
+      disconnectEmitted = true;
+      g.process.nextTick(() => {
+        emitter.emit('disconnect');
+        if (onChannelClose) onChannelClose();
+      });
+    };
+
+    const closeFdNow = () => {
+      if (fdClosed) return;
+      fdClosed = true;
+      if (readUd) {
+        const ud = readUd;
+        readUd = 0;
+        b.ioCancel(ud);
+      }
+      try { b.fsCloseSync(fd); } catch (_) {}
+    };
+
+    const finishDisconnect = () => {
+      if (!connected && fdClosed) return;
+      connected = false;
+      closing = true;
+      emitter.connected = false;
+      closeFdNow();
+      failPendingWrites();
+      emitDisconnectOnce();
+    };
+
+    const flushPendingMessages = () => {
+      flushScheduled = false;
+      while (pendingMessages.length > 0 && emitter.listenerCount('message') > 0) {
+        const msg = pendingMessages.shift();
+        emitter.emit('message', msg, undefined);
+      }
+    };
+
+    const schedulePendingFlush = () => {
+      if (pendingMessages.length > 0 && !flushScheduled) {
+        flushScheduled = true;
+        g.process.nextTick(flushPendingMessages);
+      }
+    };
+
+    const encodeMsg = (msg) => {
+      if (isAdv) {
+        if (!internal.serializeStructured) internal.loadBuiltin('worker_threads');
+        return internal.serializeStructured(msg) + '\n';
+      }
+      return JSON.stringify(msg) + '\n';
+    };
+
+    const decodeLine = (line) => {
+      if (isAdv) {
+        if (!internal.deserializeStructured) internal.loadBuiltin('worker_threads');
+        return internal.deserializeStructured(line);
+      }
+      return JSON.parse(line);
+    };
+
+    const pumpWrite = () => {
+      if (writing) return;
+      if (writeQueue.length === 0) {
+        if (closing && !fdClosed) {
+          closeFdNow();
+          emitDisconnectOnce();
+        }
+        return;
+      }
+      writing = true;
+      const item = writeQueue.shift();
+      const buf = item.buf;
+      let off = 0;
+      const step = () => {
+        if (fdClosed) {
+          writing = false;
+          const err = makeClosedErr();
+          if (item.cb) item.cb(err);
+          failPendingWrites();
+          return;
+        }
+        if (off >= buf.length) {
+          writing = false;
+          if (item.cb) item.cb(null);
+          pumpWrite();
+          return;
+        }
+        const slice = off === 0 ? buf : buf.subarray(off);
+        b.fsWriteAsync(fd, slice, null, (st, osErrno) => {
+          if (st <= 0) {
+            writing = false;
+            const err = st < 0 ? internal.makeRingError(st, 'write', osErrno) : makeClosedErr();
+            if (st === 0) err.code = 'ERR_IPC_CHANNEL_CLOSED';
+            if (item.cb) item.cb(err);
+            else emitter.emit('error', err);
+            finishDisconnect();
+            return;
+          }
+          off += st;
+          step();
+        });
+      };
+      step();
+    };
+
+    const pumpRead = () => {
+      if (!connected || closing || fdClosed || readUd) return;
+      readUd = b.fsReadAsync(fd, 65536, null, (status, data, osErrno) => {
+        readUd = 0;
+        if (!connected || closing || fdClosed) return;
+        if (status < 0) {
+          if (status === -7) return; // canceled
+          // Linux AF_UNIX stream sockets return ECONNRESET (104) when peer closes
+          // with unread data; treat peer-closed errors as clean disconnect (matching Node).
+          if (status === -2 || osErrno === 104 || osErrno === 32 || osErrno === 107 || osErrno === 108) {
+            finishDisconnect();
+            return;
+          }
+          emitter.emit('error', internal.makeRingError(status, 'read', osErrno));
+          finishDisconnect();
+          return;
+        }
+        if (status === 0) {
+          finishDisconnect();
+          return;
+        }
+        const chunk = internal.wrapBuf(data);
+        if (chunk.indexOf(0x0a) === -1) {
+          recvChunks.push(chunk);
+          pumpRead();
+          return;
+        }
+        const full = recvChunks.length === 0 ? chunk : Buffer.concat([...recvChunks, chunk]);
+        recvChunks.length = 0;
+        let nl;
+        let offset = 0;
+        while ((nl = full.indexOf(0x0a, offset)) !== -1) {
+          const line = full.subarray(offset, nl).toString('utf8');
+          offset = nl + 1;
+          if (!line) continue;
+          let msg;
+          try {
+            msg = decodeLine(line);
+          } catch (e) {
+            emitter.emit('error', e);
+            continue;
+          }
+          if (emitter.listenerCount('message') > 0 && pendingMessages.length === 0) {
+            emitter.emit('message', msg, undefined);
+            if (!connected || closing || fdClosed) return;
+          } else {
+            pendingMessages.push(msg);
+          }
+        }
+        if (offset < full.length) {
+          recvChunks.push(Buffer.from(full.subarray(offset)));
+        }
+        pumpRead();
+      }, refed);
+    };
+
+    const channel = {
+      fd,
+      ref() {
+        refed = true;
+        if (readUd) b.ioSetRef(readUd, true);
+        return channel;
+      },
+      unref() {
+        refed = false;
+        if (readUd) b.ioSetRef(readUd, false);
+        return channel;
+      },
+      close() {
+        emitter.disconnect();
+      },
+    };
+
+    const syncListenerState = (ev) => {
+      if (ev !== undefined && ev !== 'message') return;
+      if (emitter.listenerCount('message') > 0) {
+        if (autoRef && connected) channel.ref();
+        schedulePendingFlush();
+      } else if (autoRef && connected) {
+        channel.unref();
+      }
+    };
+    const origAdd = emitter.addListener.bind(emitter);
+    const origPrepend = emitter.prependListener.bind(emitter);
+    const origRemove = emitter.removeListener.bind(emitter);
+    const origRemoveAll = emitter.removeAllListeners.bind(emitter);
+    emitter.addListener = function addListener(ev, fn) {
+      origAdd(ev, fn);
+      syncListenerState(ev);
+      return emitter;
+    };
+    emitter.on = emitter.addListener;
+    emitter.prependListener = function prependListener(ev, fn) {
+      origPrepend(ev, fn);
+      syncListenerState(ev);
+      return emitter;
+    };
+    emitter.removeListener = function removeListener(ev, fn) {
+      origRemove(ev, fn);
+      syncListenerState(ev);
+      return emitter;
+    };
+    emitter.off = emitter.removeListener;
+    emitter.removeAllListeners = function removeAllListeners(ev) {
+      origRemoveAll(ev);
+      syncListenerState(ev);
+      return emitter;
+    };
+
+    emitter.connected = true;
+    emitter.channel = channel;
+    emitter.send = function send(message, sendHandle, options, callback) {
+      if (typeof sendHandle === 'function') { callback = sendHandle; sendHandle = undefined; options = undefined; }
+      else if (typeof options === 'function') { callback = options; options = undefined; }
+      if (message === undefined) {
+        const err = new TypeError('The "message" argument must be specified');
+        err.code = 'ERR_MISSING_ARGS';
+        throw err;
+      }
+      if (!connected || closing || fdClosed) {
+        const err = makeClosedErr();
+        if (typeof callback === 'function') {
+          g.process.nextTick(() => callback(err));
+          return false;
+        }
+        g.process.nextTick(() => emitter.emit('error', err));
+        return false;
+      }
+      const line = encodeMsg(message);
+      const buf = Buffer.from(line, 'utf8');
+      const cb = typeof callback === 'function' ? callback : null;
+      // Attempt synchronous non-blocking write when the queue is empty (matching
+      // libuv `uv_try_write`) so sequential `process.send(...)` calls before
+      // `process.exit()` are already flushed into the kernel socket buffer.
+      let off = 0;
+      if (!writing && writeQueue.length === 0) {
+        try {
+          while (off < buf.length) {
+            const slice = off === 0 ? buf : buf.subarray(off);
+            const n = b.fsWriteNonblock(fd, slice);
+            if (n <= 0) break;
+            off += n;
+          }
+        } catch (err) {
+          if (cb) g.process.nextTick(() => cb(err));
+          else g.process.nextTick(() => emitter.emit('error', err));
+          finishDisconnect();
+          return false;
+        }
+        if (off >= buf.length) {
+          if (cb) g.process.nextTick(() => cb(null));
+          return true;
+        }
+      }
+      writeQueue.push({ buf: off === 0 ? buf : buf.subarray(off), cb });
+      pumpWrite();
+      return true;
+    };
+    emitter.disconnect = function disconnect() {
+      if (!connected || closing) return;
+      connected = false;
+      closing = true;
+      emitter.connected = false;
+      if (readUd) {
+        const ud = readUd;
+        readUd = 0;
+        b.ioCancel(ud);
+      }
+      if (!writing && writeQueue.length === 0) {
+        closeFdNow();
+        emitDisconnectOnce();
+      }
+    };
+
+    pumpRead();
+    return channel;
+  };
+
+  if (boot.ipcFd > 0) {
+    internal.attachIpcChannel(boot.ipcFd, proc, boot.ipcSerialization || 'json', false, {
+      autoRefOnListener: true,
+    });
+  }
+
   g.process = proc;
   g.global = g;
 

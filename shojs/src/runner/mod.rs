@@ -7,14 +7,15 @@ mod wasi;
 mod workers;
 
 use std::io::{self, Write};
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use shoken::{
-    CapTable, ChannelEndpoint, DomainHandle, DomainOutcome, DomainSpec, InstanceConfig, Kernel, Val,
+    CapTable, ChannelEndpoint, DomainHandle, DomainOutcome, DomainSpec, InstanceConfig, Kernel,
+    Rights, Val,
 };
 
 use crate::cli::{BuiltinRegistry, CliError, InputType, JsModules, WasiDirMap, detect_input_type};
@@ -37,6 +38,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) workers: usize,
     pub(crate) policy: &'a SandboxPolicy,
     pub(crate) argv: Vec<String>,
+    pub(crate) exec_argv: &'a [String],
     pub(crate) conditions: &'a [String],
     pub(crate) preloads: &'a [String],
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
@@ -147,6 +149,7 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) policy: &'a SandboxPolicy,
     pub(super) fuel: u64,
     pub(super) argv: Vec<String>,
+    pub(super) exec_argv: Vec<String>,
     pub(super) cwd_override: Option<String>,
     pub(super) attach_stdio: bool,
     pub(super) stdio_override: Option<(RawFd, RawFd)>,
@@ -170,6 +173,68 @@ pub(super) enum BootOutcome {
     ChannelClosed,
 }
 
+/// Claims an inherited `NODE_CHANNEL_FD` `AF_UNIX` `SOCK_STREAM` IPC socketpair
+/// descriptor (once per process for the main domain), validates its socket type
+/// so spoofed env vars cannot steal unrelated fds, and duplicates it with
+/// `O_CLOEXEC` while closing the raw inherited descriptor.
+fn claim_inherited_ipc_channel() -> Option<(OwnedFd, String)> {
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    let fd_str = std::env::var("NODE_CHANNEL_FD").ok()?;
+    let raw_fd: RawFd = fd_str.trim().parse().ok()?;
+    if raw_fd < 3 {
+        return None;
+    }
+    if CLAIMED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    // Validate that `raw_fd` is an actual open `AF_UNIX` `SOCK_STREAM` socket.
+    let mut domain: libc::c_int = 0;
+    let mut dom_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: Read-only `getsockopt(SO_DOMAIN)` probe on candidate inherited fd.
+    let rc_dom = unsafe {
+        libc::getsockopt(
+            raw_fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&raw mut domain).cast::<libc::c_void>(),
+            &raw mut dom_len,
+        )
+    };
+    let mut sock_type: libc::c_int = 0;
+    let mut type_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: Read-only `getsockopt(SO_TYPE)` probe on candidate inherited fd.
+    let rc_type = unsafe {
+        libc::getsockopt(
+            raw_fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut sock_type).cast::<libc::c_void>(),
+            &raw mut type_len,
+        )
+    };
+    if rc_dom != 0 || rc_type != 0 || domain != libc::AF_UNIX || sock_type != libc::SOCK_STREAM {
+        return None;
+    }
+    // Duplicate with `O_CLOEXEC` and close the raw inherited fd so grandchildren
+    // never accidentally inherit the parent's IPC socket.
+    // SAFETY: `F_DUPFD_CLOEXEC` on validated open socket fd `raw_fd`.
+    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if dup_fd < 0 {
+        return None;
+    }
+    // SAFETY: Closing the original inherited fd after successful duplication.
+    unsafe {
+        libc::close(raw_fd);
+    }
+    // SAFETY: `dup_fd` is a fresh owned close-on-exec socket descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+    let mode = match std::env::var("NODE_CHANNEL_SERIALIZATION_MODE").as_deref() {
+        Ok("advanced") => "advanced".to_owned(),
+        _ => "json".to_owned(),
+    };
+    Some((owned, mode))
+}
+
 /// RAII wrapper around a running Node-compatible `shomado_js` guest domain and
 /// its paired inline [`SharedServiceBroker`].
 ///
@@ -186,6 +251,10 @@ pub(super) struct NodeDomain {
     h_evt_rx: u32,
     h_parent_rx: u32,
     h_parent_tx: u32,
+    h_ipc_fd: u32,
+    ipc_serialization: String,
+    exec_argv: Vec<String>,
+    sandbox_argv: Vec<String>,
     dirs: Vec<(u32, String, bool)>,
     no_strip_types: bool,
     test_name_pattern: Option<String>,
@@ -231,6 +300,7 @@ impl NodeDomain {
             .insert(evt_rx)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
 
+        let is_worker = cfg.worker_parent_channels.is_some();
         let (h_parent_rx, h_parent_tx) = if let Some((prx, ptx)) = cfg.worker_parent_channels {
             let hr = caps
                 .insert(prx)
@@ -245,23 +315,40 @@ impl NodeDomain {
             (0, 0)
         };
 
+        let (h_ipc_fd, ipc_serialization) = if !is_worker
+            && cfg.attach_stdio
+            && let Some((ipc_fd, mode)) = claim_inherited_ipc_channel()
+        {
+            let h = caps
+                .insert_pipe_fd(ipc_fd, Rights::FS_READ.union(Rights::FS_WRITE))
+                .map_err(|e| CliError::Runtime(e.to_string()))?
+                .raw();
+            (h, mode)
+        } else {
+            (0, String::new())
+        };
+
         let spawn_ctx = WorkerSpawnCtx {
             kernel: Arc::clone(&cfg.kernel),
             modules: cfg.modules.clone(),
             policy: cfg.policy.clone(),
             fuel: cfg.fuel,
+            exec_argv: cfg.exec_argv.clone(),
             conditions: cfg.conditions,
             active_workers: cfg.active_workers,
             code_cache: cfg.code_cache.clone(),
             no_osr: cfg.no_osr,
             no_strip_types: cfg.no_strip_types,
         };
-        let broker = SharedServiceBroker::new(HostServiceBroker::new(
-            Instant::now(),
-            cfg.policy.clone(),
-            Some(spawn_ctx),
-            Some(evt_tx),
-        ));
+        let broker = SharedServiceBroker::new(
+            HostServiceBroker::new(
+                Instant::now(),
+                cfg.policy.clone(),
+                Some(spawn_ctx),
+                Some(evt_tx),
+            )
+            .with_host_stdio(attach_host_stdio),
+        );
         let h_svc = caps
             .insert_service(broker.clone(), 16 * 1024 * 1024, 16 * 1024 * 1024)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -291,6 +378,10 @@ impl NodeDomain {
         spec.config = InstanceConfig {
             fuel_budget: cfg.fuel,
             background_osr: !cfg.no_osr,
+            // Node.js apps routinely allocate multi-tens-of-MiB buffers/JSON
+            // payloads (e.g. >16 MiB IPC messages) that exceed the 64 MiB
+            // micro-domain default; pages are demand-allocated on Linux.
+            max_memory_pages: 8192,
             ..spec.config
         };
 
@@ -311,6 +402,10 @@ impl NodeDomain {
             h_evt_rx: h_evt_rx.raw(),
             h_parent_rx,
             h_parent_tx,
+            h_ipc_fd,
+            ipc_serialization,
+            exec_argv: cfg.exec_argv,
+            sandbox_argv: cfg.policy.to_cli_args(),
             dirs,
             no_strip_types: cfg.no_strip_types,
             test_name_pattern: cfg.test_name_pattern,
@@ -326,6 +421,10 @@ impl NodeDomain {
         push_boot_kv(&mut out, "evt_rx", &self.h_evt_rx.to_string());
         push_boot_kv(&mut out, "parent_rx", &self.h_parent_rx.to_string());
         push_boot_kv(&mut out, "parent_tx", &self.h_parent_tx.to_string());
+        if self.h_ipc_fd != 0 {
+            push_boot_kv(&mut out, "ipc_fd", &self.h_ipc_fd.to_string());
+            push_boot_kv(&mut out, "ipc_serialization", &self.ipc_serialization);
+        }
         push_boot_kv(&mut out, "worker_id", &params.worker_id.to_string());
         if let Some(wd) = params.worker_data {
             push_boot_kv(&mut out, "worker_data", wd);
@@ -341,6 +440,12 @@ impl NodeDomain {
         }
         for r in params.preloads {
             push_boot_kv(&mut out, "require", r);
+        }
+        for ea in &self.exec_argv {
+            push_boot_kv(&mut out, "exec_arg", ea);
+        }
+        for sa in &self.sandbox_argv {
+            push_boot_kv(&mut out, "sandbox_arg", sa);
         }
         if let Some(ep) = params.entry_path {
             push_boot_kv(&mut out, "entry", ep);
@@ -558,6 +663,7 @@ pub(crate) fn run_js_script(
         policy: opts.policy,
         fuel: opts.fuel,
         argv: opts.argv,
+        exec_argv: opts.exec_argv.to_vec(),
         cwd_override: None,
         attach_stdio: true,
         stdio_override: None,

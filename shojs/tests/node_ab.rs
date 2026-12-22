@@ -998,3 +998,1322 @@ console.log(JSON.stringify({
     .unwrap();
     assert_ab_file(&ambig_entry, &[], 0, None);
 }
+
+#[test]
+fn ab_async_hooks_and_diagnostics_channel() {
+    let tmp = TempDir::new("async_hooks_diag");
+    let data_file = tmp.path().join("sample.txt");
+    fs::write(&data_file, "als-io-ok").unwrap();
+
+    let script = tmp.path().join("async_hooks_ab.mjs");
+    fs::write(
+        &script,
+        r#"
+import {
+  AsyncLocalStorage,
+  AsyncResource,
+  executionAsyncId,
+  triggerAsyncId,
+} from 'node:async_hooks';
+import dc from 'node:diagnostics_channel';
+import fs from 'node:fs';
+
+const als = new AsyncLocalStorage();
+const als2 = new AsyncLocalStorage();
+
+// 1. Nested run / exit / enterWith / disable / snapshot / bind
+const syncLog = [];
+syncLog.push(als.getStore() === undefined);
+als.run('outer', () => {
+  syncLog.push(als.getStore());
+  als.run('inner', () => {
+    syncLog.push(als.getStore());
+    als.exit(() => syncLog.push(als.getStore() === undefined));
+    syncLog.push(als.getStore());
+  });
+  syncLog.push(als.getStore());
+});
+syncLog.push(als.getStore() === undefined);
+
+// Snapshot & bind capture context at creation time
+let snap, bound;
+als.run('captured', () => {
+  snap = AsyncLocalStorage.snapshot();
+  bound = AsyncLocalStorage.bind((x) => `${als.getStore()}:${x}`);
+});
+const snapRes = als.run('other', () => [snap(() => als.getStore()), bound(7)]);
+
+// 2. Concurrent async propagation across await, Promise.then, queueMicrotask, nextTick, setTimeout, setImmediate, fs.readFile
+async function work(tag) {
+  return als.run(tag, async () => {
+    const seen = [als.getStore()];
+    await Promise.resolve();
+    seen.push(als.getStore());
+    await new Promise((r) => queueMicrotask(() => { seen.push(als.getStore()); r(); }));
+    await new Promise((r) => process.nextTick(() => { seen.push(als.getStore()); r(); }));
+    await new Promise((r) => setTimeout(() => { seen.push(als.getStore()); r(); }, 5));
+    await new Promise((r) => setImmediate(() => { seen.push(als.getStore()); r(); }));
+    const content = await new Promise((resolve, reject) => {
+      fs.readFile(process.argv[2], 'utf8', (err, data) => {
+        if (err) reject(err);
+        else { seen.push(als.getStore()); resolve(data); }
+      });
+    });
+    seen.push(content);
+    return seen;
+  });
+}
+
+async function main() {
+const [wA, wB] = await Promise.all([work('req-A'), work('req-B')]);
+
+// 3. enterWith inside a tick callback does not leak outside
+const enterRes = await new Promise((resolve) => {
+  process.nextTick(() => {
+    als.enterWith('entered');
+    Promise.resolve().then(() => resolve(als.getStore()));
+  });
+});
+const afterEnter = als.getStore() === undefined;
+
+// 4. disable() invalidates existing contexts, re-enables on subsequent run()
+let disabledSeen = null;
+als2.run('live', () => {
+  als2.disable();
+  disabledSeen = als2.getStore() === undefined;
+});
+const reenabledSeen = als2.run('again', () => als2.getStore());
+
+// 5. AsyncResource bind & runInAsyncScope & causal IDs
+let resObj;
+als.run('res-ctx', () => {
+  resObj = new AsyncResource('MyOp', { triggerAsyncId: 77 });
+});
+const arOut = resObj.runInAsyncScope(function(v) {
+  return {
+    store: als.getStore(),
+    thisVal: this.k,
+    arg: v,
+    sameId: executionAsyncId() === resObj.asyncId(),
+    sameTrig: triggerAsyncId() === 77 && resObj.triggerAsyncId() === 77,
+  };
+}, { k: 99 }, 'ok');
+const arBound = resObj.bind((x) => `${als.getStore()}-${x}`);
+const arBoundOut = arBound(3);
+
+// 6. diagnostics_channel: channel, subscribe/unsubscribe, bindStore/runStores, tracingChannel
+const events = [];
+const ch = dc.channel('app:req');
+const onMsg = (msg, name) => events.push(`${name}:${msg.id}`);
+dc.subscribe('app:req', onMsg);
+const hasSubBefore = dc.hasSubscribers('app:req');
+ch.publish({ id: 1 });
+const unsubOk = dc.unsubscribe('app:req', onMsg);
+const hasSubAfter = dc.hasSubscribers('app:req');
+ch.publish({ id: 2 });
+
+const storeCh = dc.channel('app:store');
+storeCh.bindStore(als, (ctx) => `tx:${ctx.id}`);
+const runStoreVal = storeCh.runStores({ id: 77 }, () => als.getStore());
+storeCh.unbindStore(als);
+
+const tc = dc.tracingChannel('app:trace');
+const traceLog = [];
+tc.subscribe({
+  start: (c) => traceLog.push(`start:${c.op}`),
+  end: (c) => traceLog.push(`end:${c.op}:${c.result ?? 'none'}`),
+  asyncStart: (c) => traceLog.push(`asyncStart:${c.op}:${c.result ?? c.error?.message}`),
+  asyncEnd: (c) => traceLog.push(`asyncEnd:${c.op}`),
+  error: (c) => traceLog.push(`error:${c.op}:${c.error?.message}`),
+});
+const syncVal = tc.traceSync((a, b) => a + b, { op: 'add' }, null, 20, 22);
+const asyncVal = await tc.tracePromise(async () => 'done', { op: 'fetch' });
+let errCaught = null;
+try {
+  await tc.tracePromise(async () => { throw new Error('boom'); }, { op: 'fail' });
+} catch (e) {
+  errCaught = e.message;
+}
+
+// Throwing diagnostics subscribers must not break publisher, remaining subscribers, or traced fn.
+const uncaughtMsgs = [];
+const onUncaught = (e) => uncaughtMsgs.push(e.message);
+process.on('uncaughtException', onUncaught);
+const throwCh = dc.channel('app:throw');
+const throwOrder = [];
+throwCh.subscribe(() => { throwOrder.push('sub1'); throw new Error('sub1-boom'); });
+throwCh.subscribe(() => { throwOrder.push('sub2'); });
+throwCh.publish({ ok: true });
+throwOrder.push('after-pub');
+
+const tcThrow = dc.tracingChannel('app:trace-throw');
+tcThrow.subscribe({
+  start: () => { throw new Error('start-boom'); },
+});
+const tracedResult = tcThrow.traceSync(() => 123, {});
+await new Promise((r) => setTimeout(r, 20));
+process.off('uncaughtException', onUncaught);
+
+console.log(JSON.stringify({
+  syncLog,
+  snapRes,
+  wA,
+  wB,
+  enterRes,
+  afterEnter,
+  disabledSeen,
+  reenabledSeen,
+  arOut,
+  arBoundOut,
+  events,
+  hasSubBefore,
+  unsubOk,
+  hasSubAfter,
+  runStoreVal,
+  syncVal,
+  asyncVal,
+  errCaught,
+  traceLog,
+  throwOrder,
+  tracedResult,
+  uncaughtMsgs,
+}));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[data_file.to_str().unwrap()], 0, None);
+
+    // Explicit failure check: `async_hooks.createHook()` must fail with ERR_NOT_IMPLEMENTED.
+    let hook_out = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            "const ah = require('node:async_hooks'); try { ah.createHook({}); console.log('NO'); } catch (e) { console.log(e.code); }",
+        ],
+        None,
+    );
+    assert_eq!(hook_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&hook_out.stdout).trim(),
+        "ERR_NOT_IMPLEMENTED"
+    );
+}
+
+#[test]
+fn ab_fs_links_utimes_and_chmod() {
+    let tmp = TempDir::new("fs_links_chmod");
+    let script = tmp.path().join("fs_ops.mjs");
+    fs::write(
+        &script,
+        r#"
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+
+async function main() {
+  const dir = process.argv[2];
+  const orig = path.join(dir, 'orig.txt');
+  const hard = path.join(dir, 'hard.txt');
+  const sym = path.join(dir, 'sym.txt');
+  const sym2 = path.join(dir, 'sym2.txt');
+
+  fs.writeFileSync(orig, 'hello-fs');
+
+  // Hard link shares inode & content
+  fs.linkSync(orig, hard);
+  const stOrig = fs.statSync(orig);
+  const stHard = fs.statSync(hard);
+  const sameIno = stOrig.ino === stHard.ino && stOrig.nlink >= 2;
+  const hardContent = fs.readFileSync(hard, 'utf8');
+
+  // Symlink + readlink (utf8 and buffer) + lstat vs stat
+  fs.symlinkSync('orig.txt', sym);
+  const linkTarget = fs.readlinkSync(sym);
+  const linkBuf = fs.readlinkSync(sym, 'buffer');
+  const isSym = fs.lstatSync(sym).isSymbolicLink();
+  const symContent = fs.readFileSync(sym, 'utf8');
+
+  // Async promises symlink/readlink/link
+  await fsp.symlink('orig.txt', sym2);
+  const linkTarget2 = await fsp.readlink(sym2);
+
+  // utimesSync + lutimesSync + futimesSync
+  const t1 = 1_700_000_123;
+  fs.utimesSync(orig, t1, t1 + 10);
+  const mtime1 = Math.floor(fs.statSync(orig).mtimeMs / 1000);
+
+  const t2 = new Date(1_700_000_500_000);
+  await fsp.lutimes(sym, t2, t2);
+  const symMtime = Math.floor(fs.lstatSync(sym).mtimeMs / 1000);
+  const origMtimeUnchanged = Math.floor(fs.statSync(orig).mtimeMs / 1000) === t1 + 10;
+
+  // chmodSync (numeric & octal string) + fchmodSync + FileHandle.{chmod, utimes}
+  fs.chmodSync(orig, 0o750);
+  const mode1 = fs.statSync(orig).mode & 0o777;
+  await fsp.chmod(orig, '640');
+  const mode2 = fs.statSync(orig).mode & 0o777;
+
+  const fh = await fsp.open(orig, 'r+');
+  await fh.chmod(0o600);
+  await fh.utimes(t1 + 20, t1 + 30);
+  const fhStat = await fh.stat();
+  await fh.close();
+  const mode3 = fhStat.mode & 0o777;
+  const mtime3 = Math.floor(fhStat.mtimeMs / 1000);
+
+  // Callback fs.chmod + fs.readlink + sticky bit on directory
+  const stickyDir = path.join(dir, 'sticky');
+  fs.mkdirSync(stickyDir);
+  fs.chmodSync(stickyDir, 0o1777);
+  const stickyMode = fs.statSync(stickyDir).mode & 0o1777;
+
+  const cbRes = await new Promise((resolve, reject) => {
+    fs.chmod(orig, 0o644, (err) => {
+      if (err) return reject(err);
+      fs.readlink(sym, (e2, target) => {
+        if (e2) return reject(e2);
+        resolve({ mode: fs.statSync(orig).mode & 0o777, target });
+      });
+    });
+  });
+
+  console.log(JSON.stringify({
+    sameIno,
+    hardContent,
+    linkTarget,
+    linkBufIsBuf: Buffer.isBuffer(linkBuf),
+    linkBufStr: linkBuf.toString('utf8'),
+    isSym,
+    symContent,
+    linkTarget2,
+    mtime1,
+    symMtime,
+    origMtimeUnchanged,
+    mode1,
+    mode2,
+    mode3,
+    mtime3,
+    stickyMode,
+    cbRes,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    let work_sho = tmp.path().join("sho_work");
+    let work_node = tmp.path().join("node_work");
+    fs::create_dir_all(&work_sho).unwrap();
+    fs::create_dir_all(&work_node).unwrap();
+
+    let sho_out = run_bin(
+        shojs_bin(),
+        &[script.to_str().unwrap(), work_sho.to_str().unwrap()],
+        None,
+    );
+    let node_out = run_bin(
+        "node",
+        &[script.to_str().unwrap(), work_node.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        sho_out.status.code(),
+        Some(0),
+        "shojs stderr: {}",
+        String::from_utf8_lossy(&sho_out.stderr)
+    );
+    assert_eq!(
+        node_out.status.code(),
+        Some(0),
+        "node stderr: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sho_out.stdout),
+        String::from_utf8_lossy(&node_out.stdout),
+        "A/B mismatch for fs links/utimes/chmod"
+    );
+
+    // Explicit failure check: SUID/SGID chmod bits must fail with EPERM in shojs.
+    let suid_target = work_sho.join("orig.txt");
+    let suid_out = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            "const fs = require('node:fs'); try { fs.chmodSync(process.argv[1], 0o4755); console.log('NO'); } catch (e) { console.log(e.code); }",
+            suid_target.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(suid_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&suid_out.stdout).trim(), "EPERM");
+}
+
+#[test]
+fn ab_dgram_udp_unicast_connected_broadcast_and_multicast() {
+    let tmp = TempDir::new("dgram_udp");
+    let script = tmp.path().join("dgram_test.mjs");
+    fs::write(
+        &script,
+        r#"
+import dgram from 'node:dgram';
+
+async function main() {
+  const server = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  const received = [];
+  server.on('message', (msg, rinfo) => {
+    received.push({ text: msg.toString('utf8'), family: rinfo.family, size: rinfo.size });
+    server.send(Buffer.from(`echo:${msg.toString('utf8')}`), rinfo.port, rinfo.address);
+  });
+  await new Promise((res) => server.bind(0, '127.0.0.1', res));
+  const srvAddr = server.address();
+
+  // 1. Unconnected send + slice offset/len + array-of-buffers + echo reply
+  const client = dgram.createSocket('udp4');
+  const replies = [];
+  client.on('message', (msg) => replies.push(msg.toString('utf8')));
+  await new Promise((res) => client.bind(0, '127.0.0.1', res));
+
+  await new Promise((res, rej) => client.send(Buffer.from('XXhelloYY'), 2, 5, srvAddr.port, '127.0.0.1', (e) => e ? rej(e) : res()));
+  await new Promise((res, rej) => client.send(['part1-', Buffer.from('part2')], srvAddr.port, '127.0.0.1', (e) => e ? rej(e) : res()));
+
+  // Wait for 2 echo replies
+  await new Promise((res) => {
+    const check = () => { if (replies.length >= 2) res(); else setTimeout(check, 5); };
+    check();
+  });
+
+  // 2. Connected UDP socket + remoteAddress + disconnect + error codes
+  await new Promise((res) => client.connect(srvAddr.port, '127.0.0.1', res));
+  const rem = client.remoteAddress();
+  await new Promise((res, rej) => client.send('connected-msg', (e) => e ? rej(e) : res()));
+  await new Promise((res) => {
+    const check = () => { if (replies.length >= 3) res(); else setTimeout(check, 5); };
+    check();
+  });
+
+  let connSendErr = null;
+  try {
+    client.send('bad', 0, 3, srvAddr.port, '127.0.0.1');
+  } catch (e) {
+    connSendErr = e.code;
+  }
+  client.disconnect();
+  let notConnErr = null;
+  try {
+    client.remoteAddress();
+  } catch (e) {
+    notConnErr = e.code;
+  }
+
+  // 3. Socket options: broadcast, TTL, bufsize, multicast TTL/loopback/membership
+  client.setBroadcast(true);
+  const ttl = client.setTTL(32);
+  const mttl = client.setMulticastTTL(2);
+  const mloop = client.setMulticastLoopback(true);
+  client.setMulticastInterface('127.0.0.1');
+  client.addMembership('224.0.0.251', '127.0.0.1');
+  client.dropMembership('224.0.0.251', '127.0.0.1');
+  const rcvSize = client.getRecvBufferSize();
+  const sndSize = client.getSendBufferSize();
+
+  await Promise.all([
+    new Promise((res) => client.close(res)),
+    new Promise((res) => server.close(res)),
+  ]);
+
+  // 4. IPv6 loopback UDP roundtrip + IPv6 multicast interface scope ('::%lo') + scoped send ('::1%lo')
+  const srv6 = dgram.createSocket('udp6');
+  const cli6 = dgram.createSocket('udp6');
+  await new Promise((res) => srv6.bind(0, '::1', res));
+  srv6.setMulticastInterface('::%lo');
+  const got6 = new Promise((res) => srv6.once('message', (m, r) => res({ text: m.toString(), fam: r.family })));
+  cli6.send('v6-ok', srv6.address().port, '::1%lo');
+  const v6Res = await got6;
+  await Promise.all([
+    new Promise((res) => cli6.close(res)),
+    new Promise((res) => srv6.close(res)),
+  ]);
+
+  // 5. Implicit 'listening' on send() & connect(), string port in 5-arg send(),
+  //    bind(port, 'localhost') followed immediately by send(), double-bind error,
+  //    aborting signal after close(), and recv recovery after ECONNREFUSED.
+  const srv5 = dgram.createSocket('udp4');
+  await new Promise((res) => srv5.bind(0, '127.0.0.1', res));
+  const srv5Port = srv5.address().port;
+  const got5 = [];
+  srv5.on('message', (m, r) => {
+    got5.push(m.toString());
+    srv5.send(Buffer.from('ok:' + m.toString()), r.port, r.address);
+  });
+
+  // 5a. Implicit 'listening' + string port in 5-arg send(buf, off, len, 'port', host)
+  const implSend = dgram.createSocket('udp4');
+  let implSendListening = false;
+  implSend.on('listening', () => { implSendListening = true; });
+  const implSendReply = new Promise((res) => implSend.once('message', (m) => res(m.toString())));
+  implSend.send(Buffer.from('__strport__'), 2, 7, String(srv5Port), '127.0.0.1');
+  const strPortReply = await implSendReply;
+  await new Promise((res) => implSend.close(res));
+
+  // 5b. Implicit 'listening' on connect()
+  const implConn = dgram.createSocket('udp4');
+  let implConnListening = false;
+  implConn.on('listening', () => { implConnListening = true; });
+  await new Promise((res) => implConn.connect(srv5Port, '127.0.0.1', res));
+  await new Promise((res) => implConn.close(res));
+
+  // 5c. bind(0, 'localhost') immediately followed by send() + double-bind error
+  const hostBind = dgram.createSocket('udp4');
+  let doubleBindErr = null;
+  hostBind.bind(0, 'localhost');
+  try { hostBind.bind(0, '127.0.0.1'); } catch (e) { doubleBindErr = e.code; }
+  const hostBindReply = new Promise((res) => hostBind.once('message', (m) => res(m.toString())));
+  hostBind.send('after-host-bind', srv5Port, '127.0.0.1');
+  const afterHostBind = await hostBindReply;
+  const hostBindAddr = hostBind.address().address;
+  await new Promise((res) => hostBind.close(res));
+
+  // 5d. Aborting signal after close() must not throw and must allow subsequent listeners
+  const ac = new AbortController();
+  let afterSignalRan = false;
+  const sigSock = dgram.createSocket({ type: 'udp4', signal: ac.signal });
+  ac.signal.addEventListener('abort', () => { afterSignalRan = true; });
+  await new Promise((res) => sigSock.close(res));
+  ac.abort();
+
+  // 5e. Connected UDP recv recovers after ECONNREFUSED from a closed port
+  const tmpSrv = dgram.createSocket('udp4');
+  await new Promise((res) => tmpSrv.bind(0, '127.0.0.1', res));
+  const deadPort = tmpSrv.address().port;
+  await new Promise((res) => tmpSrv.close(res));
+
+  const recClient = dgram.createSocket('udp4');
+  let sawConnRefused = false;
+  recClient.on('error', (e) => { if (e.code === 'ECONNREFUSED') sawConnRefused = true; });
+  await new Promise((res) => recClient.connect(deadPort, '127.0.0.1', res));
+  recClient.send('ping-dead');
+  await new Promise((res) => setTimeout(res, 40));
+  recClient.disconnect();
+  const recoveredReply = new Promise((res) => recClient.once('message', (m) => res(m.toString())));
+  recClient.send('ping-live', srv5Port, '127.0.0.1');
+  const recMsg = await recoveredReply;
+  await Promise.all([
+    new Promise((res) => recClient.close(res)),
+    new Promise((res) => srv5.close(res)),
+  ]);
+
+  console.log(JSON.stringify({
+    srvFam: srvAddr.family,
+    received,
+    replies,
+    remMatches: rem.address === '127.0.0.1' && rem.port === srvAddr.port,
+    connSendErr,
+    notConnErr,
+    ttl,
+    mttl,
+    mloop,
+    bufsPositive: rcvSize > 0 && sndSize > 0,
+    v6Res,
+    implSendListening,
+    strPortReply,
+    implConnListening,
+    doubleBindErr,
+    afterHostBind,
+    hostBindAddr,
+    afterSignalRan,
+    sawConnRefused,
+    recMsg,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+
+    // Explicit failure check: unknown IPv6 multicast interface scope must error instead of falling back to 0.
+    let bad_if = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            "const dgram = require('node:dgram'); const s = dgram.createSocket('udp6'); s.bind(0, '::', () => { let bad1 = false, bad2 = false; try { s.setMulticastInterface('::%no_such_iface_99'); } catch (_) { bad1 = true; } try { s.addMembership('ff02::fb', '::%no_such_iface_99'); } catch (_) { bad2 = true; } console.log(bad1, bad2); s.close(); });",
+        ],
+        None,
+    );
+    assert_eq!(bad_if.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&bad_if.stdout).trim(), "true true");
+}
+
+#[test]
+fn ab_tty_and_readline() {
+    let tmp = TempDir::new("tty_readline");
+    let script = tmp.path().join("tty_rl.mjs");
+    fs::write(
+        &script,
+        r#"
+import fs from 'node:fs';
+import tty from 'node:tty';
+import readline from 'node:readline';
+import readlineP from 'node:readline/promises';
+import { PassThrough } from 'node:stream';
+
+async function main() {
+  const tenLinesFile = process.argv[2];
+  // 1. node:tty isatty (non-TTY under piped test runner) & TTY-only stdio properties
+  const isTtyOut = {
+    fd0: tty.isatty(0),
+    fd1: tty.isatty(1),
+    fdNeg: tty.isatty(-1),
+    fdHigh: tty.isatty(9999),
+    fdStr: tty.isatty('0'),
+    procStdoutTty: process.stdout.isTTY === undefined,
+    procStdinTty: process.stdin.isTTY === undefined,
+    stdinSetRawUndef: process.stdin.setRawMode === undefined,
+    stdoutClearLineUndef: process.stdout.clearLine === undefined,
+    stdoutGetWinUndef: process.stdout.getWindowSize === undefined,
+  };
+
+  // 2. readline chunked line splitting (\r\n split across chunks, split multi-byte UTF-8, \r, \n, empty line, trailing partial)
+  const src1 = new PassThrough();
+  const rl1 = readline.createInterface({ input: src1, crlfDelay: Infinity });
+  const lines1 = [];
+  const closed1 = new Promise((res) => rl1.once('close', res));
+  rl1.on('line', (l) => lines1.push(l));
+  src1.write('first\r');
+  src1.write('\nsecond\n\nthird\r');
+  src1.write(Buffer.from([0x66, 0x6f, 0x75, 0x72, 0x20, 0xf0, 0x9f]));
+  src1.write(Buffer.from([0x9a, 0x80]));
+  src1.end();
+  await closed1;
+
+  // 3. for-await async iterator over readline Interface
+  const src2 = new PassThrough();
+  const rl2 = readline.createInterface({ input: src2 });
+  queueMicrotask(() => src2.end('alpha\nbeta\r\ngamma'));
+  const iterLines = [];
+  for await (const line of rl2) {
+    iterLines.push(line);
+  }
+
+  // 4. readline/promises question() + AbortSignal
+  const qIn = new PassThrough();
+  const qOut = new PassThrough();
+  const qOutChunks = [];
+  qOut.on('data', (c) => qOutChunks.push(c.toString()));
+  const rlQ = readlineP.createInterface({ input: qIn, output: qOut });
+  const pAns = rlQ.question('Name? ');
+  qIn.write('Ada\n');
+  const ans1 = await pAns;
+
+  const ac = new AbortController();
+  const pAborted = rlQ.question('Skip? ', { signal: ac.signal });
+  ac.abort();
+  let abortCode = null;
+  try {
+    await pAborted;
+  } catch (e) {
+    abortCode = e.code;
+  }
+  rlQ.close();
+
+  // 5. ANSI cursor/clear helpers & emitKeypressEvents
+  const ansiOut = new PassThrough();
+  const ansiBuf = [];
+  ansiOut.on('data', (c) => ansiBuf.push(c.toString()));
+  readline.cursorTo(ansiOut, 4, 2);
+  readline.moveCursor(ansiOut, 2, -1);
+  readline.clearLine(ansiOut, 0);
+  readline.clearScreenDown(ansiOut);
+
+  const kpStream = new PassThrough();
+  const keys = [];
+  readline.emitKeypressEvents(kpStream);
+  kpStream.on('keypress', (s, k) => keys.push({
+    s: s === undefined ? null : s,
+    name: k.name || null,
+    seq: k.sequence,
+    ctrl: k.ctrl,
+    meta: k.meta,
+    shift: k.shift,
+  }));
+  kpStream.write('a\r\x03\x1b[A\x1b[1;5C\x1b[3~\x1bOH\x1bOF\x1ba\x1b\r\x1b[Z😀');
+  kpStream.end();
+
+  // 6. Async pause/resume inside 'line' handler over fs.createReadStream must deliver all 10 lines
+  const pausedLines = [];
+  const rlPause = readline.createInterface({ input: fs.createReadStream(tenLinesFile) });
+  await new Promise((resolve) => {
+    rlPause.on('line', (line) => {
+      pausedLines.push(line);
+      rlPause.pause();
+      setTimeout(() => { if (!rlPause.closed) rlPause.resume(); }, 2);
+    });
+    rlPause.on('close', resolve);
+  });
+
+  console.log(JSON.stringify({
+    isTtyOut,
+    lines1,
+    iterLines,
+    ans1,
+    qOutStr: qOutChunks.join(''),
+    abortCode,
+    ansi: ansiBuf.join(''),
+    keys,
+    pausedLines,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    let ten_lines = tmp.path().join("ten_lines.txt");
+    fs::write(
+        &ten_lines,
+        (1..=10)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    assert_ab_file(&script, &[ten_lines.to_str().unwrap()], 0, None);
+}
+
+#[test]
+fn tty_real_pty_detects_tty_size_and_restores_raw_mode_on_exit() {
+    use std::ffi::CStr;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::{Command, Stdio};
+
+    // Allocate a Linux PTY pair using pure POSIX libc calls (`posix_openpt` / `grantpt` / `unlockpt` / `ptsname_r`).
+    // SAFETY: Standard POSIX PTY master open.
+    let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(master_raw >= 0, "posix_openpt failed");
+    // SAFETY: Valid owned PTY master fd.
+    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+    // SAFETY: Valid PTY master fd for `grantpt`/`unlockpt`.
+    assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+    // SAFETY: Valid PTY master fd for `unlockpt`.
+    assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+
+    let mut name_buf = [0 as libc::c_char; 128];
+    // SAFETY: Valid PTY master fd and stack buffer for `ptsname_r`.
+    let rc_pts =
+        unsafe { libc::ptsname_r(master.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len()) };
+    assert_eq!(rc_pts, 0);
+    // SAFETY: `ptsname_r` wrote a NUL-terminated path into `name_buf`.
+    let slave_path = unsafe { CStr::from_ptr(name_buf.as_ptr()) };
+    // SAFETY: Valid NUL-terminated slave PTY path.
+    let slave_raw = unsafe { libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(slave_raw >= 0, "open slave pty failed");
+    // SAFETY: Valid owned PTY slave fd.
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+    let ws = libc::winsize {
+        ws_row: 33,
+        ws_col: 111,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: Valid PTY slave fd and `winsize` struct for `TIOCSWINSZ`.
+    let rc_ws = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &raw const ws) };
+    assert_eq!(rc_ws, 0);
+
+    // Record initial slave termios (`ICANON | ECHO` enabled).
+    // SAFETY: `libc::termios` is POD and filled by `tcgetattr`.
+    let mut before: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid slave PTY fd.
+    let rc_before = unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut before) };
+    assert_eq!(rc_before, 0);
+    assert_ne!(before.c_lflag & libc::ICANON, 0);
+
+    let slave_for_in = slave.try_clone().unwrap();
+    let slave_for_out = slave.try_clone().unwrap();
+    let script = r#"
+const tty = require('node:tty');
+process.stdin.setRawMode(true);
+const ok = tty.isatty(0) && tty.isatty(1) && process.stdin.isTTY && process.stdout.isTTY
+  && process.stdin.isRaw === true
+  && process.stdout.columns === 111 && process.stdout.rows === 33;
+process.exit(ok ? 0 : 2);
+"#;
+    let status = Command::new(shojs_bin())
+        .args(["-e", script])
+        .stdin(Stdio::from(slave_for_in))
+        .stdout(Stdio::from(slave_for_out))
+        .stderr(Stdio::piped())
+        .status()
+        .expect("spawn shojs on pty");
+    assert_eq!(status.code(), Some(0), "shojs PTY check failed");
+
+    // Verify `HostServiceBroker::shutdown`/`Drop` restored canonical & echo mode!
+    // SAFETY: `libc::termios` is POD and filled by `tcgetattr`.
+    let mut after: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid slave PTY fd (still open).
+    let rc_after = unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut after) };
+    assert_eq!(rc_after, 0);
+    assert_ne!(
+        after.c_lflag & libc::ICANON,
+        0,
+        "HostServiceBroker must restore ICANON on exit after setRawMode(true)"
+    );
+    assert_ne!(
+        after.c_lflag & libc::ECHO,
+        0,
+        "HostServiceBroker must restore ECHO on exit after setRawMode(true)"
+    );
+
+    // 2. Verify raw mode is also restored when shojs is killed by SIGTERM!
+    let slave_sig_in = slave.try_clone().unwrap();
+    let slave_sig_out = slave.try_clone().unwrap();
+    let mut sig_child = Command::new(shojs_bin())
+        .args([
+            "-e",
+            "process.stdin.setRawMode(true); process.stdout.write('READY\\n'); setTimeout(() => {}, 10000);",
+        ])
+        .stdin(Stdio::from(slave_sig_in))
+        .stdout(Stdio::from(slave_sig_out))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shojs for SIGTERM raw mode test");
+    // Wait until child has enabled raw mode (ICANON cleared on slave PTY).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // SAFETY: `libc::termios` is POD.
+        let mut cur: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: Valid slave PTY fd.
+        if unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut cur) } == 0
+            && (cur.c_lflag & libc::ICANON) == 0
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child did not enter raw mode in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // SAFETY: Sending SIGTERM to our live child process.
+    let rc_kill = unsafe { libc::kill(sig_child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc_kill, 0);
+    let _ = sig_child.wait().expect("wait sig_child");
+    // SAFETY: `libc::termios` is POD.
+    let mut after_sig: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid slave PTY fd.
+    let rc_after_sig = unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut after_sig) };
+    assert_eq!(rc_after_sig, 0);
+    assert_ne!(
+        after_sig.c_lflag & libc::ICANON,
+        0,
+        "SIGTERM handler must restore ICANON on raw-mode terminal"
+    );
+    assert_ne!(
+        after_sig.c_lflag & libc::ECHO,
+        0,
+        "SIGTERM handler must restore ECHO on raw-mode terminal"
+    );
+
+    // 3. Verify dynamic columns/rows update and SIGWINCH 'resize' event!
+    let tmp = TempDir::new("tty_resize_and_test");
+    let resize_out_file = tmp.path().join("resize.txt");
+    let slave_rs_in = slave.try_clone().unwrap();
+    let slave_rs_out = slave.try_clone().unwrap();
+    let mut rs_child = Command::new(shojs_bin())
+        .args([
+            "-e",
+            "const fs = require('node:fs'); const out = process.argv[1]; const init = `${process.stdout.columns}x${process.stdout.rows}`; process.stdout.on('resize', () => { fs.writeFileSync(out, `${init}->${process.stdout.columns}x${process.stdout.rows}`); process.exit(0); }); fs.writeFileSync(out + '.ready', '1'); setTimeout(() => process.exit(3), 5000);",
+            resize_out_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::from(slave_rs_in))
+        .stdout(Stdio::from(slave_rs_out))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shojs for SIGWINCH test");
+    let ready_file = tmp.path().join("resize.txt.ready");
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready_file.exists() {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "SIGWINCH test child did not become ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let ws2 = libc::winsize {
+        ws_row: 44,
+        ws_col: 132,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: Valid PTY slave fd and `winsize` struct.
+    let rc_ws2 = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &raw const ws2) };
+    assert_eq!(rc_ws2, 0);
+    // SAFETY: Sending SIGWINCH to our live child process.
+    let rc_winch = unsafe { libc::kill(rs_child.id() as libc::pid_t, libc::SIGWINCH) };
+    assert_eq!(rc_winch, 0);
+    let rs_status = rs_child.wait().expect("wait rs_child");
+    assert_eq!(rs_status.code(), Some(0), "SIGWINCH resize child failed");
+    assert_eq!(
+        fs::read_to_string(&resize_out_file).unwrap(),
+        "111x33->132x44"
+    );
+
+    // 4. Verify `shojs --test` running attached to a real PTY reports non-TTY for captured test stdout!
+    let test_file = tmp.path().join("tty_capture.test.mjs");
+    fs::write(
+        &test_file,
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import tty from 'node:tty'; test('captured test stdout is not a TTY', () => { assert.equal(process.stdout.isTTY, undefined); assert.equal(tty.isatty(1), false); });\n",
+    )
+    .unwrap();
+    let slave_t_in = slave.try_clone().unwrap();
+    let slave_t_out = slave.try_clone().unwrap();
+    let test_status = Command::new(shojs_bin())
+        .args(["--test", test_file.to_str().unwrap()])
+        .stdin(Stdio::from(slave_t_in))
+        .stdout(Stdio::from(slave_t_out))
+        .stderr(Stdio::piped())
+        .status()
+        .expect("run shojs --test on PTY");
+    assert_eq!(
+        test_status.code(),
+        Some(0),
+        "shojs --test on PTY must report non-TTY for captured stdout"
+    );
+}
+
+#[test]
+fn ab_child_process_fork_ipc() {
+    let tmp = TempDir::new("fork_ipc");
+
+    // Child 1: bidirectional JSON IPC + disconnect
+    let child_json = tmp.path().join("child_json.mjs");
+    fs::write(
+        &child_json,
+        r#"
+const envHidden = process.env.NODE_CHANNEL_FD === undefined;
+process.on('message', (msg) => {
+  if (msg.type === 'ping') {
+    process.send({ type: 'pong', val: msg.val * 2, envHidden, arg: process.argv[2] });
+  } else if (msg.type === 'bye') {
+    process.send({ type: 'bye-ack' }, () => {
+      process.disconnect();
+    });
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    // Child 2: silent stdout capture + quick exit without message listener
+    let child_silent = tmp.path().join("child_silent.mjs");
+    fs::write(
+        &child_silent,
+        "console.log('silent-child-output', typeof process.send, process.connected);\n",
+    )
+    .unwrap();
+
+    // Child 3: advanced structured serialization (BigInt, Map, Set, Date, Uint8Array)
+    let child_adv = tmp.path().join("child_adv.mjs");
+    fs::write(
+        &child_adv,
+        r#"
+process.on('message', (msg) => {
+  process.send({
+    big: msg.big + 1n,
+    mapVal: msg.map.get('k'),
+    setHas: msg.set.has(42),
+    ts: msg.date.getTime(),
+    bytesSum: msg.bytes.reduce((a, b) => a + b, 0),
+    selfEq: msg.self === msg,
+  }, () => process.disconnect());
+});
+"#,
+    )
+    .unwrap();
+
+    let parent = tmp.path().join("parent.mjs");
+    fs::write(
+        &parent,
+        r#"
+import { fork } from 'node:child_process';
+import path from 'node:path';
+
+async function main() {
+  const dir = process.argv[2];
+
+  // 1. Bidirectional JSON IPC
+  const c1 = fork(path.join(dir, 'child_json.mjs'), ['hello-arg']);
+  const msgs1 = [];
+  let c1Disconnected = false;
+  c1.on('disconnect', () => { c1Disconnected = true; });
+  const c1Done = new Promise((res) => c1.on('close', (code) => res(code)));
+  c1.on('message', (m) => {
+    msgs1.push(m);
+    if (m.type === 'pong') c1.send({ type: 'bye' });
+  });
+  c1.send({ type: 'ping', val: 21 });
+  const code1 = await c1Done;
+
+  // 2. silent: true captures child stdout & child without message listener exits cleanly
+  const c2 = fork(path.join(dir, 'child_silent.mjs'), [], { silent: true });
+  const c2Out = [];
+  c2.stdout.on('data', (d) => c2Out.push(d.toString()));
+  const code2 = await new Promise((res) => c2.on('close', res));
+
+  // 3. serialization: 'advanced' (BigInt, Map, Set, Date, Uint8Array, cyclic graph)
+  const c3 = fork(path.join(dir, 'child_adv.mjs'), [], { serialization: 'advanced' });
+  const advReplyP = new Promise((res) => c3.once('message', res));
+  const code3P = new Promise((res) => c3.on('close', res));
+  const payload3 = {
+    big: 9007199254740993n,
+    map: new Map([['k', 'v']]),
+    set: new Set([42]),
+    date: new Date(1700000000000),
+    bytes: new Uint8Array([10, 20, 30]),
+  };
+  payload3.self = payload3;
+  c3.send(payload3);
+  const [advReply, code3] = await Promise.all([advReplyP, code3P]);
+
+  console.log(JSON.stringify({
+    msgs1,
+    c1Disconnected,
+    c1ConnectedAfter: c1.connected,
+    code1,
+    c2Out: c2Out.join('').trim(),
+    code2,
+    advBig: advReply.big.toString(),
+    advMapVal: advReply.mapVal,
+    advSetHas: advReply.setHas,
+    advTs: advReply.ts,
+    advBytesSum: advReply.bytesSum,
+    advSelfEq: advReply.selfEq,
+    code3,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&parent, &[tmp.path().to_str().unwrap()], 0, None);
+}
+
+#[test]
+fn ab_child_process_fork_edge_cases_stdio_buffering_and_sandbox() {
+    let tmp = TempDir::new("fork_edge");
+
+    // 1. Child that dies immediately before reading IPC (triggers ECONNRESET on Linux AF_UNIX)
+    let child_die = tmp.path().join("child_die.mjs");
+    fs::write(&child_die, "process.exit(7);\n").unwrap();
+
+    // 2a. Child that sends a 180 KB trailing payload (>64 KiB read chunk) and exits cleanly
+    let child_large_drain = tmp.path().join("child_large_drain.mjs");
+    fs::write(
+        &child_large_drain,
+        "process.send({ seq: 1, big: 'X'.repeat(180_000) }, () => process.disconnect());\n",
+    )
+    .unwrap();
+
+    // 2b. Child that calls process.send() twice synchronously then process.exit(0)
+    let child_multi_send = tmp.path().join("child_multi_send.mjs");
+    fs::write(
+        &child_multi_send,
+        "process.send({ progress: 100 });\nprocess.send({ result: 42 });\nprocess.exit(0);\n",
+    )
+    .unwrap();
+
+    // 3. Child that delays before registering process.on('message') (early message buffering)
+    let child_late = tmp.path().join("child_late.mjs");
+    fs::write(
+        &child_late,
+        r#"
+setTimeout(() => {
+  process.on('message', (msg) => {
+    process.send({ got: msg.job }, () => process.disconnect());
+  });
+}, 35);
+"#,
+    )
+    .unwrap();
+
+    // 4. Child for stdio array/string tests
+    let child_echo = tmp.path().join("child_echo.mjs");
+    fs::write(&child_echo, "process.stdout.write('ECHO_OUT');\n").unwrap();
+
+    // 5. Child that reads inherited stdin and sends it back over IPC
+    let child_stdin = tmp.path().join("child_stdin.mjs");
+    fs::write(
+        &child_stdin,
+        r#"
+let data = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => { data += c; });
+process.stdin.on('end', () => {
+  process.send({ stdinData: data });
+  process.exit(0);
+});
+"#,
+    )
+    .unwrap();
+
+    // 6. Child that sleeps for unref() test
+    let child_sleep = tmp.path().join("child_sleep.mjs");
+    fs::write(&child_sleep, "setTimeout(() => {}, 1500);\n").unwrap();
+
+    // 7. Child that sends a >16 MiB (17 MiB) IPC message
+    let child_huge = tmp.path().join("child_huge.mjs");
+    fs::write(
+        &child_huge,
+        "process.send({ huge: 'A'.repeat(1024).repeat(17 * 1024) }, () => process.disconnect());\n",
+    )
+    .unwrap();
+
+    // 8. Child that never reads IPC and gets killed while queued writes are pending
+    let child_sink = tmp.path().join("child_sink.mjs");
+    fs::write(&child_sink, "setTimeout(() => {}, 5000);\n").unwrap();
+
+    let parent = tmp.path().join("parent_edge.mjs");
+    fs::write(
+        &parent,
+        r#"
+import { fork } from 'node:child_process';
+import path from 'node:path';
+
+async function main() {
+  const dir = process.argv[2];
+
+  // 1. Dead child with unread IPC message must NOT crash parent with ECONNRESET
+  const cDie = fork(path.join(dir, 'child_die.mjs'));
+  const dieCloseP = new Promise((res) => cDie.on('close', (code) => res(code)));
+  cDie.send({ init: 1 });
+  const dieCode = await dieCloseP;
+
+  // 2a. Large trailing 180 KB message drained completely across child exit
+  const cDrain = fork(path.join(dir, 'child_large_drain.mjs'));
+  const drainMsgs = [];
+  const drainCloseP = new Promise((res) => cDrain.on('close', (code) => res(code)));
+  cDrain.on('message', (m) => drainMsgs.push({ seq: m.seq, bigLen: m.big.length }));
+  const drainCode = await drainCloseP;
+
+  // 2b. Multiple sequential process.send() calls immediately before process.exit(0)
+  const cMulti = fork(path.join(dir, 'child_multi_send.mjs'));
+  const multiMsgs = [];
+  const multiCloseP = new Promise((res) => cMulti.on('close', (code) => res(code)));
+  cMulti.on('message', (m) => multiMsgs.push(m));
+  const multiCode = await multiCloseP;
+
+  // 3. Early message sent before child registers process.on('message')
+  const cLate = fork(path.join(dir, 'child_late.mjs'));
+  const lateCloseP = new Promise((res) => cLate.on('close', res));
+  const lateReplyP = new Promise((res) => cLate.once('message', res));
+  cLate.send({ job: 99 });
+  const [lateReply] = await Promise.all([lateReplyP, lateCloseP]);
+
+  // 4. stdio options: array inherit, string 'pipe', and missing 'ipc' error
+  const cInh = fork(path.join(dir, 'child_echo.mjs'), [], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });
+  const inhStdoutNull = cInh.stdout === null;
+  await new Promise((res) => cInh.on('close', res));
+
+  const cPipe = fork(path.join(dir, 'child_echo.mjs'), [], { stdio: 'pipe' });
+  let pipeOut = '';
+  cPipe.stdout.on('data', (d) => { pipeOut += d.toString(); });
+  await new Promise((res) => cPipe.on('close', res));
+
+  let noIpcCode = null;
+  try {
+    fork(path.join(dir, 'child_echo.mjs'), [], { stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (e) {
+    noIpcCode = e.code;
+  }
+
+  // 5. Real stdin inheritance on default fork()
+  const cIn = fork(path.join(dir, 'child_stdin.mjs'));
+  const inCloseP = new Promise((res) => cIn.on('close', res));
+  const inReplyP = new Promise((res) => cIn.once('message', res));
+  const [stdinReply] = await Promise.all([inReplyP, inCloseP]);
+
+  // 6. >16 MiB (17 MiB) IPC message succeeds without crashing
+  const cHuge = fork(path.join(dir, 'child_huge.mjs'));
+  const hugeCloseP = new Promise((res) => cHuge.on('close', res));
+  const hugeMsgP = new Promise((res) => cHuge.once('message', res));
+  const [hugeMsg] = await Promise.all([hugeMsgP, hugeCloseP]);
+
+  // 7. Queued write callbacks settle when channel breaks / child is killed
+  const cSink = fork(path.join(dir, 'child_sink.mjs'));
+  cSink.on('error', () => {});
+  const sinkCloseP = new Promise((res) => cSink.on('close', res));
+  const bigStr = 'Z'.repeat(1024).repeat(1024);
+  const sendPromises = [];
+  for (let i = 0; i < 8; i++) {
+    sendPromises.push(new Promise((resolve) => {
+      cSink.send(bigStr, (err) => resolve(err ? 'err' : 'ok'));
+    }));
+  }
+  cSink.kill('SIGKILL');
+  const [sendSettled] = await Promise.all([Promise.all(sendPromises), sinkCloseP]);
+
+  console.log(JSON.stringify({
+    dieCode,
+    drainMsgs,
+    drainCode,
+    multiMsgs,
+    multiCode,
+    lateReply,
+    inhStdoutNull,
+    pipeOut,
+    noIpcCode,
+    stdinReply,
+    hugeLen: hugeMsg.huge.length,
+    allSendSettled: sendSettled.length === 8,
+  }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    let run_with_stdin = |bin: &str| {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(bin)
+            .args([parent.to_str().unwrap(), tmp.path().to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn parent_edge");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"stdin-passed-through")
+            .unwrap();
+        child.wait_with_output().expect("wait parent_edge")
+    };
+    let sho_out = run_with_stdin(shojs_bin());
+    let node_out = run_with_stdin("node");
+    assert_eq!(
+        sho_out.status.code(),
+        Some(0),
+        "shojs stderr: {}",
+        String::from_utf8_lossy(&sho_out.stderr)
+    );
+    assert_eq!(
+        node_out.status.code(),
+        Some(0),
+        "node stderr: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    let sho_stdout = String::from_utf8_lossy(&sho_out.stdout);
+    let node_stdout = String::from_utf8_lossy(&node_out.stdout);
+    assert_eq!(sho_stdout, node_stdout, "A/B mismatch for fork edge cases");
+    assert!(
+        sho_stdout.starts_with("ECHO_OUT{"),
+        "unexpected stdout: {sho_stdout}"
+    );
+    assert!(sho_stdout.contains("\"dieCode\":7"));
+    assert!(sho_stdout.contains("\"bigLen\":180000"));
+    assert!(sho_stdout.contains("\"multiMsgs\":[{\"progress\":100},{\"result\":42}]"));
+    assert!(sho_stdout.contains("\"got\":99"));
+    assert!(sho_stdout.contains("\"stdinData\":\"stdin-passed-through\""));
+    assert!(sho_stdout.contains("\"hugeLen\":17825792"));
+    assert!(sho_stdout.contains("\"allSendSettled\":true"));
+
+    // 8. Verify default fork() + disconnect() + unref() lets parent exit promptly without waiting for child
+    let unref_parent = tmp.path().join("unref_parent.mjs");
+    fs::write(
+        &unref_parent,
+        r#"
+import { fork } from 'node:child_process';
+import path from 'node:path';
+const c = fork(path.join(process.argv[2], 'child_sleep.mjs'));
+c.disconnect();
+c.unref();
+"#,
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    let unref_out = run_bin(
+        shojs_bin(),
+        &[unref_parent.to_str().unwrap(), tmp.path().to_str().unwrap()],
+        None,
+    );
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        unref_out.status.code(),
+        Some(0),
+        "unref parent failed: {}",
+        String::from_utf8_lossy(&unref_out.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(800),
+        "unref'd forked child kept parent alive ({elapsed:?})"
+    );
+
+    // 9. Verify process.execArgv and sandbox propagation (`--deny-net`, `-r`) into forked children,
+    //    even when caller overrides `execArgv: []`!
+    let preload = tmp.path().join("preload.cjs");
+    fs::write(&preload, "globalThis.__PRELOADED = 'yes';\n").unwrap();
+    let net_child = tmp.path().join("net_child.mjs");
+    fs::write(
+        &net_child,
+        r#"
+import dgram from 'node:dgram';
+let netDenied = false;
+try {
+  const s = dgram.createSocket('udp4');
+  s.close();
+} catch (e) {
+  netDenied = e.code === 'EACCES' || e.code === 'EPERM';
+}
+process.send({ preloaded: globalThis.__PRELOADED || null, netDenied, hasDenyNet: process.execArgv.includes('--deny-net') });
+process.exit(0);
+"#,
+    )
+    .unwrap();
+    let sandbox_parent = tmp.path().join("sandbox_parent.mjs");
+    fs::write(
+        &sandbox_parent,
+        r#"
+import { fork } from 'node:child_process';
+import path from 'node:path';
+async function main() {
+  const dir = process.argv[2];
+  const c1 = fork(path.join(dir, 'net_child.mjs'));
+  const c1CloseP = new Promise((res) => c1.on('close', res));
+  const c1MsgP = new Promise((res) => c1.once('message', res));
+  const [m1] = await Promise.all([c1MsgP, c1CloseP]);
+  const c2 = fork(path.join(dir, 'net_child.mjs'), [], { execArgv: ['--allow-net=all'] });
+  const c2CloseP = new Promise((res) => c2.on('close', res));
+  const c2MsgP = new Promise((res) => c2.once('message', res));
+  const [m2] = await Promise.all([c2MsgP, c2CloseP]);
+  console.log(JSON.stringify({ parentExecArgvHasDenyNet: process.execArgv.includes('--deny-net'), m1, m2 }));
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    let sb_out = run_bin(
+        shojs_bin(),
+        &[
+            "--deny-net",
+            "-r",
+            preload.to_str().unwrap(),
+            sandbox_parent.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        sb_out.status.code(),
+        Some(0),
+        "sandbox fork stderr: {}",
+        String::from_utf8_lossy(&sb_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sb_out.stdout).trim(),
+        r#"{"parentExecArgvHasDenyNet":true,"m1":{"preloaded":"yes","netDenied":true,"hasDenyNet":true},"m2":{"preloaded":null,"netDenied":true,"hasDenyNet":true}}"#
+    );
+}

@@ -66,6 +66,7 @@ pub const OP_FS_UTIMENS: u16 = 40;
 pub const OP_FS_LINK: u16 = 41;
 pub const OP_FS_SYMLINK: u16 = 42;
 pub const OP_FS_READLINK: u16 = 43;
+pub const OP_FS_CHMOD: u16 = 44;
 
 // ---------------------------------------------------------------------------
 // Flags & sub-opcodes
@@ -112,6 +113,8 @@ pub const FS_OPEN_ALL_FLAGS: u16 = FS_OPEN_READ
 
 pub const FS_STAT_NOFOLLOW: u16 = 1 << 0;
 pub const FS_WRITE_APPEND: u16 = 1 << 0;
+pub const FS_WRITE_NONBLOCK: u16 = 1 << 1;
+pub const FS_WRITE_ALL_FLAGS: u16 = FS_WRITE_APPEND | FS_WRITE_NONBLOCK;
 pub const FS_UNLINK_DIR: u16 = 1 << 0;
 pub const FS_FSYNC_DATA: u16 = 1 << 0;
 pub const FS_LINK_FOLLOW: u16 = 1 << 0;
@@ -127,10 +130,18 @@ pub const PROC_SPAWN_PIPE_STDIN: u16 = 1 << 0;
 pub const PROC_SPAWN_PIPE_STDOUT: u16 = 1 << 1;
 pub const PROC_SPAWN_PIPE_STDERR: u16 = 1 << 2;
 pub const PROC_SPAWN_INHERIT_ENV: u16 = 1 << 3;
+pub const PROC_SPAWN_IPC_CHANNEL: u16 = 1 << 4;
+pub const PROC_SPAWN_INHERIT_STDIN: u16 = 1 << 5;
+pub const PROC_SPAWN_INHERIT_STDOUT: u16 = 1 << 6;
+pub const PROC_SPAWN_INHERIT_STDERR: u16 = 1 << 7;
 pub const PROC_SPAWN_ALL_FLAGS: u16 = PROC_SPAWN_PIPE_STDIN
     | PROC_SPAWN_PIPE_STDOUT
     | PROC_SPAWN_PIPE_STDERR
-    | PROC_SPAWN_INHERIT_ENV;
+    | PROC_SPAWN_INHERIT_ENV
+    | PROC_SPAWN_IPC_CHANNEL
+    | PROC_SPAWN_INHERIT_STDIN
+    | PROC_SPAWN_INHERIT_STDOUT
+    | PROC_SPAWN_INHERIT_STDERR;
 
 pub const NET_AF_INET: u16 = 1;
 pub const NET_AF_INET6: u16 = 2;
@@ -162,6 +173,16 @@ pub const NET_OPT_TCP_KEEPIDLE: u64 = 11;
 pub const NET_OPT_TCP_KEEPINTVL: u64 = 12;
 pub const NET_OPT_TCP_KEEPCNT: u64 = 13;
 pub const NET_OPT_SO_ERROR: u64 = 14;
+pub const NET_OPT_IP_MULTICAST_TTL: u64 = 15;
+pub const NET_OPT_IP_MULTICAST_LOOP: u64 = 16;
+pub const NET_OPT_IP_MULTICAST_IF: u64 = 17;
+pub const NET_OPT_IP_ADD_MEMBERSHIP: u64 = 18;
+pub const NET_OPT_IP_DROP_MEMBERSHIP: u64 = 19;
+pub const NET_OPT_IPV6_MULTICAST_HOPS: u64 = 20;
+pub const NET_OPT_IPV6_MULTICAST_LOOP: u64 = 21;
+pub const NET_OPT_IPV6_MULTICAST_IF: u64 = 22;
+pub const NET_OPT_IPV6_ADD_MEMBERSHIP: u64 = 23;
+pub const NET_OPT_IPV6_DROP_MEMBERSHIP: u64 = 24;
 
 pub const WASM_CTL_MEM_NEW: u16 = 1;
 pub const WASM_CTL_MEM_GROW: u16 = 2;
