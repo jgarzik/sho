@@ -26,6 +26,7 @@ pub const HEADER_ERR_FORBIDDEN: u8 = 1;
 pub const HEADER_ERR_IMMUTABLE: u8 = 2;
 
 // `wasi:http/types::error-code` discriminants (subset used by client/server).
+pub const HTTP_ERR_DNS_TIMEOUT: u8 = 0;
 pub const HTTP_ERR_DNS_ERROR: u8 = 1;
 pub const HTTP_ERR_DESTINATION_IP_PROHIBITED: u8 = 4;
 pub const HTTP_ERR_CONNECTION_REFUSED: u8 = 6;

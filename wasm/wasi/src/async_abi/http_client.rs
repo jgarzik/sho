@@ -9,17 +9,18 @@ use sho_http::MAX_HTTP_HEADER_BYTES;
 use crate::host::{
     GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP,
     MAX_IO_CHUNK_BYTES, NET_AF_INET, NET_AF_INET6, NET_RECV_NONBLOCK, NET_SEND_NONBLOCK,
-    NET_SOCK_STREAM, OP_DNS_RESOLVE, OP_IO_POLL, OP_NET_CONNECT, OP_TIMEOUT, RING_EIO, RING_EPERM,
-    ring_enter,
+    NET_SOCK_STREAM, OP_DNS_RESOLVE, OP_IO_POLL, OP_NET_CONNECT, OP_TIMEOUT, RING_EIO, RING_ELIMIT,
+    RING_EPERM, ring_enter,
 };
 use crate::ops::close_cap_quiet;
 use crate::ops::http::{
     HTTP_ERR_CONNECTION_READ_TIMEOUT, HTTP_ERR_CONNECTION_REFUSED, HTTP_ERR_CONNECTION_TERMINATED,
     HTTP_ERR_CONNECTION_TIMEOUT, HTTP_ERR_DESTINATION_IP_PROHIBITED, HTTP_ERR_DNS_ERROR,
-    HTTP_ERR_HTTP_PROTOCOL_ERROR, HTTP_ERR_HTTP_REQUEST_DENIED, HTTP_ERR_HTTP_REQUEST_URI_INVALID,
-    HTTP_ERR_TLS_PROTOCOL_ERROR, MAX_HTTP_BODY_BYTES, ParsedHttpResponse,
-    is_response_framing_complete, parse_authority, parse_http1_response_checked,
-    parse_ip_literal_wire, serialize_http1_request, tls_client_close, tls_client_new, tls_feed,
+    HTTP_ERR_DNS_TIMEOUT, HTTP_ERR_HTTP_PROTOCOL_ERROR, HTTP_ERR_HTTP_REQUEST_DENIED,
+    HTTP_ERR_HTTP_REQUEST_URI_INVALID, HTTP_ERR_TLS_PROTOCOL_ERROR, MAX_HTTP_BODY_BYTES,
+    ParsedHttpResponse, is_response_framing_complete, parse_authority,
+    parse_http1_response_checked, parse_ip_literal_wire, serialize_http1_request, tls_client_close,
+    tls_client_new, tls_feed,
 };
 use crate::ops::net::{
     encode_msg_addr_desc, parse_dns_wire_addrs, socket_open, socket_recv, socket_send,
@@ -141,6 +142,7 @@ impl AsyncHttpClientOp {
 
     fn timeout_err(&self) -> u8 {
         match self.stage {
+            HttpClientStage::ResolvingDns { .. } => HTTP_ERR_DNS_TIMEOUT,
             HttpClientStage::Connecting { .. } => HTTP_ERR_CONNECTION_TIMEOUT,
             _ => HTTP_ERR_CONNECTION_READ_TIMEOUT,
         }
@@ -200,17 +202,6 @@ impl AsyncHttpClientOp {
             match &mut self.stage {
                 HttpClientStage::ResolvingDns { out_buf } => {
                     let Some(c) = pending_cqe.take() else {
-                        let desc = encode_msg_addr_desc(
-                            self.host.as_ptr() as u32,
-                            self.host.len() as u32,
-                            out_buf.as_mut_ptr() as u32,
-                            out_buf.len() as u32,
-                        );
-                        // Copy descriptor into a small stack buffer? No: OP_DNS_RESOLVE reads
-                        // the 16-byte descriptor synchronously in `handle_guest_dns_resolve`
-                        // during `ring_enter` submission! Only `out_buf` is written on CQE.
-                        // However, we pass `desc` directly in `submit_http_client_io`.
-                        let _ = desc;
                         return StepAction::Wait {
                             sqe: GuestSqe {
                                 opcode: OP_DNS_RESOLVE,
@@ -258,6 +249,9 @@ impl AsyncHttpClientOp {
                     };
                     if c.status < 0 {
                         close_cap_quiet(sock_cap);
+                        if c.status == RING_ELIMIT {
+                            return StepAction::Done(Err(HTTP_ERR_CONNECTION_TERMINATED));
+                        }
                         let err = if c.status == RING_EPERM {
                             HTTP_ERR_DESTINATION_IP_PROHIBITED
                         } else {
@@ -310,7 +304,11 @@ impl AsyncHttpClientOp {
                     }
                 }
                 HttpClientStage::PlainSending { sock_cap, send_off } => {
-                    let _ = pending_cqe.take();
+                    if let Some(c) = pending_cqe.take()
+                        && c.status < 0
+                    {
+                        return StepAction::Done(Err(HTTP_ERR_CONNECTION_TERMINATED));
+                    }
                     let cap = *sock_cap;
                     while *send_off < self.wire_req.len() {
                         let chunk = (self.wire_req.len() - *send_off).min(MAX_IO_CHUNK_BYTES);
@@ -341,7 +339,11 @@ impl AsyncHttpClientOp {
                     };
                 }
                 HttpClientStage::PlainReceiving { sock_cap, resp } => {
-                    let _ = pending_cqe.take();
+                    if let Some(c) = pending_cqe.take()
+                        && c.status < 0
+                    {
+                        return StepAction::Done(Err(HTTP_ERR_CONNECTION_TERMINATED));
+                    }
                     let cap = *sock_cap;
                     let mut buf = [0u8; 16_384];
                     loop {
@@ -391,7 +393,11 @@ impl AsyncHttpClientOp {
                     resp,
                     peer_eof,
                 } => {
-                    let _ = pending_cqe.take();
+                    if let Some(c) = pending_cqe.take()
+                        && c.status < 0
+                    {
+                        return StepAction::Done(Err(HTTP_ERR_TLS_PROTOCOL_ERROR));
+                    }
                     let cap = *sock_cap;
                     if let Some(action) = drain_nonblock_send(
                         cap,
@@ -461,7 +467,11 @@ impl AsyncHttpClientOp {
                     resp,
                     peer_eof,
                 } => {
-                    let _ = pending_cqe.take();
+                    if let Some(c) = pending_cqe.take()
+                        && c.status < 0
+                    {
+                        return StepAction::Done(Err(HTTP_ERR_CONNECTION_TERMINATED));
+                    }
                     let cap = *sock_cap;
                     if let Some(action) = drain_nonblock_send(
                         cap,
@@ -522,7 +532,11 @@ impl AsyncHttpClientOp {
                     resp,
                     peer_eof,
                 } => {
-                    let _ = pending_cqe.take();
+                    if let Some(c) = pending_cqe.take()
+                        && c.status < 0
+                    {
+                        return StepAction::Done(Err(HTTP_ERR_CONNECTION_TERMINATED));
+                    }
                     let cap = *sock_cap;
                     if let Some(action) = drain_nonblock_send(
                         cap,
@@ -780,12 +794,17 @@ impl AsyncState {
     pub(super) fn on_http_client_timeout_cqe(
         &mut self,
         sub_h: u32,
+        cqe: GuestCqe,
         resources: &mut ResourceTable,
     ) -> Result<(), String> {
         let Some(mut op) = self.http_client_ops.remove(&sub_h) else {
             return Ok(());
         };
-        let err = op.timeout_err();
+        let err = if cqe.status < 0 {
+            HTTP_ERR_CONNECTION_TERMINATED
+        } else {
+            op.timeout_err()
+        };
         op.timer_ud = None;
         self.cancel_and_cleanup_http_op(op);
         self.complete_http_client_subtask(sub_h, Err(err), resources)
@@ -823,103 +842,139 @@ impl AsyncState {
     fn apply_http_client_action(
         &mut self,
         sub_h: u32,
-        action: StepAction,
+        mut action: StepAction,
         resources: &mut ResourceTable,
     ) -> Result<bool, String> {
-        match action {
-            StepAction::Done(outcome) => {
-                if let Some(mut op) = self.http_client_ops.remove(&sub_h) {
-                    if let Some(tud) = op.timer_ud.take() {
-                        self.cancel_ring_op(tud);
-                    }
-                    op.close_transport();
-                }
-                self.complete_http_client_subtask(sub_h, outcome, resources)?;
-                Ok(true)
-            }
-            StepAction::Wait {
-                mut sqe,
-                timeout_ns,
-            } => {
-                let io_ud = self.alloc_ring_ud();
-                sqe.user_data = io_ud;
-                let dns_desc = if sqe.opcode == OP_DNS_RESOLVE {
-                    if let Some(op) = self.http_client_ops.get_mut(&sub_h)
-                        && let HttpClientStage::ResolvingDns { out_buf } = &mut op.stage
-                    {
-                        Some(encode_msg_addr_desc(
-                            op.host.as_ptr() as u32,
-                            op.host.len() as u32,
-                            out_buf.as_mut_ptr() as u32,
-                            out_buf.len() as u32,
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(ref desc) = dns_desc {
-                    sqe.ptr = desc.as_ptr() as u32;
-                }
-
-                let mut sqes = Vec::with_capacity(2);
-                sqes.push(sqe);
-                let timer_ud = timeout_ns.map(|ns| {
-                    let tud = self.alloc_ring_ud();
-                    sqes.push(GuestSqe {
-                        opcode: OP_TIMEOUT,
-                        arg: ns,
-                        user_data: tud,
-                        ..GuestSqe::default()
-                    });
-                    tud
-                });
-
-                let mut cqes = [GuestCqe::default(); 8];
-                let n = ring_enter(&sqes, &mut cqes, 0);
-                if n < 0 {
+        loop {
+            match action {
+                StepAction::Done(outcome) => {
                     if let Some(mut op) = self.http_client_ops.remove(&sub_h) {
+                        if let Some(tud) = op.timer_ud.take() {
+                            self.cancel_ring_op(tud);
+                        }
                         op.close_transport();
                     }
-                    self.complete_http_client_subtask(
-                        sub_h,
-                        Err(HTTP_ERR_CONNECTION_TERMINATED),
-                        resources,
-                    )?;
+                    self.complete_http_client_subtask(sub_h, outcome, resources)?;
                     return Ok(true);
                 }
+                StepAction::Wait {
+                    mut sqe,
+                    timeout_ns,
+                } => {
+                    let io_ud = self.alloc_ring_ud();
+                    sqe.user_data = io_ud;
+                    let dns_desc = if sqe.opcode == OP_DNS_RESOLVE {
+                        if let Some(op) = self.http_client_ops.get_mut(&sub_h)
+                            && let HttpClientStage::ResolvingDns { out_buf } = &mut op.stage
+                        {
+                            Some(encode_msg_addr_desc(
+                                op.host.as_ptr() as u32,
+                                op.host.len() as u32,
+                                out_buf.as_mut_ptr() as u32,
+                                out_buf.len() as u32,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ref desc) = dns_desc {
+                        sqe.ptr = desc.as_ptr() as u32;
+                    }
 
-                if let Some(op) = self.http_client_ops.get_mut(&sub_h) {
-                    op.io_ud = Some(io_ud);
-                    op.timer_ud = timer_ud;
-                }
-                self.pending_ring_ops.insert(
-                    io_ud,
-                    PendingRingOp::HttpClientIo {
-                        subtask_handle: sub_h,
-                    },
-                );
-                if let Some(tud) = timer_ud {
+                    let mut sqes = Vec::with_capacity(2);
+                    sqes.push(sqe);
+                    let timer_ud = timeout_ns.map(|ns| {
+                        let tud = self.alloc_ring_ud();
+                        sqes.push(GuestSqe {
+                            opcode: OP_TIMEOUT,
+                            arg: ns,
+                            user_data: tud,
+                            ..GuestSqe::default()
+                        });
+                        tud
+                    });
+
+                    let mut cqes = [GuestCqe::default(); 8];
+                    let n = ring_enter(&sqes, &mut cqes, 0);
+                    if n < 0 {
+                        if let Some(mut op) = self.http_client_ops.remove(&sub_h) {
+                            op.close_transport();
+                        }
+                        self.complete_http_client_subtask(
+                            sub_h,
+                            Err(HTTP_ERR_CONNECTION_TERMINATED),
+                            resources,
+                        )?;
+                        return Ok(true);
+                    }
+
+                    // Separate immediate synchronous completions for this op
+                    // from unrelated completions (which are stashed for poll_ring).
+                    let count = (n as usize).min(cqes.len());
+                    let mut sync_io_cqe: Option<GuestCqe> = None;
+                    let mut sync_timer_cqe: Option<GuestCqe> = None;
+                    for &cqe in &cqes[..count] {
+                        if cqe.user_data == io_ud {
+                            sync_io_cqe = Some(cqe);
+                        } else if Some(cqe.user_data) == timer_ud {
+                            sync_timer_cqe = Some(cqe);
+                        } else {
+                            crate::host::stash_async_cqe(cqe);
+                        }
+                    }
+
+                    if sync_io_cqe.is_none() && sync_timer_cqe.is_none() {
+                        if let Some(op) = self.http_client_ops.get_mut(&sub_h) {
+                            op.io_ud = Some(io_ud);
+                            op.timer_ud = timer_ud;
+                        }
+                        self.pending_ring_ops.insert(
+                            io_ud,
+                            PendingRingOp::HttpClientIo {
+                                subtask_handle: sub_h,
+                            },
+                        );
+                        if let Some(tud) = timer_ud {
+                            self.pending_ring_ops.insert(
+                                tud,
+                                PendingRingOp::HttpClientTimeout {
+                                    subtask_handle: sub_h,
+                                },
+                            );
+                        }
+                        return Ok(false);
+                    }
+
+                    if let Some(io_cqe) = sync_io_cqe {
+                        if let Some(tud) = timer_ud
+                            && sync_timer_cqe.is_none()
+                        {
+                            self.cancel_ring_op(tud);
+                        }
+                        let Some(op) = self.http_client_ops.get_mut(&sub_h) else {
+                            return Ok(true);
+                        };
+                        action = op.pump(Some(io_cqe));
+                        continue;
+                    }
+
+                    // Only the timer completed synchronously (e.g. rejected with
+                    // RING_ELIMIT or 0ns expiry) while `io_ud` remains in flight.
+                    let timer_cqe = sync_timer_cqe.expect("checked above");
+                    if let Some(op) = self.http_client_ops.get_mut(&sub_h) {
+                        op.io_ud = Some(io_ud);
+                    }
                     self.pending_ring_ops.insert(
-                        tud,
-                        PendingRingOp::HttpClientTimeout {
+                        io_ud,
+                        PendingRingOp::HttpClientIo {
                             subtask_handle: sub_h,
                         },
                     );
+                    self.on_http_client_timeout_cqe(sub_h, timer_cqe, resources)?;
+                    return Ok(true);
                 }
-
-                // Process any synchronous completions immediately (e.g. instant
-                // NetPolicy EPERM on connect or immediate ECONNREFUSED on loopback).
-                let count = (n as usize).min(cqes.len());
-                for cqe in &cqes[..count] {
-                    if cqe.user_data == io_ud || Some(cqe.user_data) == timer_ud {
-                        self.process_ring_cqe(*cqe, Some(resources))?;
-                    } else {
-                        crate::host::stash_async_cqe(*cqe);
-                    }
-                }
-                Ok(!self.http_client_ops.contains_key(&sub_h))
             }
         }
     }
@@ -962,5 +1017,112 @@ impl AsyncState {
         }
         self.transition_subtask(sub_h, SUBTASK_RETURNED);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_op(stage: HttpClientStage) -> AsyncHttpClientOp {
+        AsyncHttpClientOp {
+            svc_handle: 0,
+            host: "example.test".to_owned(),
+            port: 80,
+            is_https: false,
+            is_head: false,
+            wire_req: Vec::new(),
+            connect_timeout: Some(1_000_000_000),
+            first_byte_timeout: Some(1_000_000_000),
+            between_bytes_timeout: Some(1_000_000_000),
+            stage,
+            io_ud: None,
+            timer_ud: None,
+        }
+    }
+
+    #[test]
+    fn http_client_timeout_err_maps_dns_connect_and_read_stages() {
+        let dns_op = dummy_op(HttpClientStage::ResolvingDns {
+            out_buf: Box::new([0u8; 4096]),
+        });
+        assert_eq!(dns_op.timeout_err(), HTTP_ERR_DNS_TIMEOUT);
+
+        let conn_op = dummy_op(HttpClientStage::Connecting {
+            addrs: Vec::new(),
+            idx: 0,
+            sock_cap: 0,
+        });
+        assert_eq!(conn_op.timeout_err(), HTTP_ERR_CONNECTION_TIMEOUT);
+
+        let recv_op = dummy_op(HttpClientStage::PlainReceiving {
+            sock_cap: 0,
+            resp: Vec::new(),
+        });
+        assert_eq!(recv_op.timeout_err(), HTTP_ERR_CONNECTION_READ_TIMEOUT);
+    }
+
+    #[test]
+    fn http_client_rejected_poll_cqe_terminates_without_rearming() {
+        let rejected = GuestCqe::err(1, RING_ELIMIT);
+        let cases: [(HttpClientStage, u8); 5] = [
+            (
+                HttpClientStage::PlainSending {
+                    sock_cap: 0,
+                    send_off: 0,
+                },
+                HTTP_ERR_CONNECTION_TERMINATED,
+            ),
+            (
+                HttpClientStage::PlainReceiving {
+                    sock_cap: 0,
+                    resp: Vec::new(),
+                },
+                HTTP_ERR_CONNECTION_TERMINATED,
+            ),
+            (
+                HttpClientStage::TlsHandshake {
+                    sock_cap: 0,
+                    tls_id: 0,
+                    pending_send: Vec::new(),
+                    send_off: 0,
+                    resp: Vec::new(),
+                    peer_eof: false,
+                },
+                HTTP_ERR_TLS_PROTOCOL_ERROR,
+            ),
+            (
+                HttpClientStage::TlsSending {
+                    sock_cap: 0,
+                    tls_id: 0,
+                    req_off: 0,
+                    pending_send: Vec::new(),
+                    send_off: 0,
+                    resp: Vec::new(),
+                    peer_eof: false,
+                },
+                HTTP_ERR_CONNECTION_TERMINATED,
+            ),
+            (
+                HttpClientStage::TlsReceiving {
+                    sock_cap: 0,
+                    tls_id: 0,
+                    pending_send: Vec::new(),
+                    send_off: 0,
+                    resp: Vec::new(),
+                    peer_eof: false,
+                },
+                HTTP_ERR_CONNECTION_TERMINATED,
+            ),
+        ];
+
+        for (stage, expected_err) in cases {
+            let mut op = dummy_op(stage);
+            match op.pump(Some(rejected)) {
+                StepAction::Done(Err(code)) => assert_eq!(code, expected_err),
+                StepAction::Done(Ok(_)) => panic!("expected Err({expected_err}), got Ok"),
+                StepAction::Wait { .. } => panic!("rejected poll CQE must not re-arm"),
+            }
+        }
     }
 }

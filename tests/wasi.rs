@@ -6478,3 +6478,248 @@ fn cm_async_lifecycle_regressions() {
         "expected late-consumed body echoed back, got: {resp_str}"
     );
 }
+
+#[test]
+fn wasi03_http_rejected_poll_err() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let wasi_mod = build_and_load_wasi_module();
+    let kernel = Kernel::new(2);
+
+    // Local TCP server accepts one request, sends an incomplete HTTP response
+    // (Content-Length: 10 with only 1 body byte) so the first `OP_IO_POLL`
+    // completes in the kernel, freeing its pending slot. After the guest fills
+    // all 4,096 pending ring slots with timers, `PlainReceiving` reads the
+    // partial chunk, hits EAGAIN, and submits a second `OP_IO_POLL` that the
+    // kernel rejects with `RING_ELIMIT`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind partial-response server");
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let srv_thread = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nH");
+            let _ = sock.flush();
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    });
+
+    let auth = format!("127.0.0.1:{port}");
+    let auth_len = auth.len();
+    let wat = format!(
+        r#"(component
+      (type $t_err (variant (case "dns-timeout") (case "body-size" (option u64))))
+      (type $t_res_unit (result (error $t_err)))
+      (type $t_scheme (variant (case "HTTP") (case "HTTPS") (case "other" string)))
+      (type $t_opt_scheme (option $t_scheme))
+      (type $t_opt_str (option string))
+      (type $t_stream_u8 (stream u8))
+      (type $t_opt_stream (option $t_stream_u8))
+      (type $t_fut_unit (future $t_res_unit))
+
+      (import "wasi:clocks/monotonic-clock@0.3.0" (instance $mclk
+        (export "now" (func (result u64)))
+        (export "wait-for" (func async (param "how-long" u64)))
+      ))
+      (import "wasi:http/types@0.3.0" (instance $htypes
+        (export "fields" (type $fields (sub resource)))
+        (export "request-options" (type $req_opts (sub resource)))
+        (export "request" (type $request (sub resource)))
+        (export "response" (type $response (sub resource)))
+        (export "[constructor]fields" (func (result (own $fields))))
+        (export "[static]request.new" (func
+          (param "headers" (own $fields))
+          (param "contents" $t_opt_stream)
+          (param "trailers" (future (result (option (own $fields)) (error $t_err))))
+          (param "options" (option (own $req_opts)))
+          (result (tuple (own $request) $t_fut_unit))
+        ))
+        (export "[method]request.set-scheme" (func (param "self" (borrow $request)) (param "scheme" $t_opt_scheme) (result (result))))
+        (export "[method]request.set-authority" (func (param "self" (borrow $request)) (param "authority" $t_opt_str) (result (result))))
+        (export "[method]request.set-path-with-query" (func (param "self" (borrow $request)) (param "path" $t_opt_str) (result (result))))
+      ))
+      (alias export $htypes "request" (type $request_t))
+      (alias export $htypes "response" (type $response_t))
+      (type $t_res_resp (result (own $response_t) (error $t_err)))
+
+      (import "wasi:http/client@0.3.0" (instance $hclient
+        (export "send" (func async (param "request" (own $request_t)) (result $t_res_resp)))
+      ))
+
+      (core module $mem_mod
+        (memory (export "mem") 2)
+        (data (i32.const 64) "{auth}")
+        (data (i32.const 128) "/partial")
+      )
+      (core instance $mem_i (instantiate $mem_mod))
+      (alias core export $mem_i "mem" (core memory $mem))
+
+      (alias export $mclk "now" (func $f_now))
+      (alias export $mclk "wait-for" (func $f_wait_for))
+      (alias export $htypes "[constructor]fields" (func $f_fields_new))
+      (alias export $htypes "[static]request.new" (func $f_req_new))
+      (alias export $htypes "[method]request.set-scheme" (func $f_set_scheme))
+      (alias export $htypes "[method]request.set-authority" (func $f_set_auth))
+      (alias export $htypes "[method]request.set-path-with-query" (func $f_set_path))
+      (alias export $hclient "send" (func $f_send))
+
+      (core func $c_now (canon lower (func $f_now)))
+      (core func $c_wait_async (canon lower (func $f_wait_for) async))
+      (core func $c_fields_new (canon lower (func $f_fields_new)))
+      (core func $c_req_new (canon lower (func $f_req_new) (memory $mem)))
+      (core func $c_set_scheme (canon lower (func $f_set_scheme) (memory $mem)))
+      (core func $c_set_auth (canon lower (func $f_set_auth) (memory $mem)))
+      (core func $c_set_path (canon lower (func $f_set_path) (memory $mem)))
+      (core func $c_send (canon lower (func $f_send) async (memory $mem)))
+
+      (core func $tr (canon task.return (result (result))))
+      (core func $sd (canon subtask.drop))
+      (core func $wsn (canon waitable-set.new))
+      (core func $wj (canon waitable.join))
+      (core func $wsw (canon waitable-set.wait (memory $mem)))
+      (core func $wsd (canon waitable-set.drop))
+
+      (core module $app
+        (import "env" "mem" (memory 2))
+        (import "w" "now" (func $now (result i64)))
+        (import "w" "wait_async" (func $wait_async (param i64) (result i32)))
+        (import "w" "fields_new" (func $fields_new (result i32)))
+        (import "w" "req_new" (func $req_new (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "w" "set_scheme" (func $set_scheme (param i32 i32 i32 i32 i32) (result i32)))
+        (import "w" "set_auth" (func $set_auth (param i32 i32 i32 i32) (result i32)))
+        (import "w" "set_path" (func $set_path (param i32 i32 i32 i32) (result i32)))
+        (import "w" "send" (func $send (param i32 i32) (result i32)))
+        (import "cm" "tr" (func $tr (param i32)))
+        (import "cm" "sd" (func $sd (param i32)))
+        (import "cm" "wsn" (func $wsn (result i32)))
+        (import "cm" "wj" (func $wj (param i32 i32)))
+        (import "cm" "wsw" (func $wsw (param i32 i32) (result i32)))
+        (import "cm" "wsd" (func $wsd (param i32)))
+
+        (func (export "run")
+          (local $req i32) (local $st i32) (local $sub_h i32) (local $ws i32) (local $i i32)
+          (local $deadline i64)
+          ;; 1. Start outbound HTTP request (submits OP_NET_CONNECT on loopback).
+          (call $req_new (call $fields_new) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 256))
+          (local.set $req (i32.load (i32.const 256)))
+          (drop (call $set_scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+          (drop (call $set_auth (local.get $req) (i32.const 1) (i32.const 64) (i32.const {auth_len})))
+          (drop (call $set_path (local.get $req) (i32.const 1) (i32.const 128) (i32.const 8)))
+          (local.set $st (call $send (local.get $req) (i32.const 320)))
+          (local.set $sub_h (i32.shr_u (local.get $st) (i32.const 4)))
+
+          ;; 2. Spin briefly without calling poll_ring so loopback OP_NET_CONNECT
+          ;;    finishes on the kernel io_uring (freeing its pending slot), then
+          ;;    saturate all 4,096 pending ring slots with 60s async timers.
+          (local.set $deadline (i64.add (call $now) (i64.const 15000000)))
+          (loop $spin
+            (br_if $spin (i64.lt_u (call $now) (local.get $deadline)))
+          )
+          (local.set $i (i32.const 0))
+          (loop $fill
+            (drop (call $wait_async (i64.const 60000000000)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $fill (i32.lt_u (local.get $i) (i32.const 4096)))
+          )
+
+          ;; 3. Now drive the HTTP subtask: OP_NET_CONNECT completes, PlainSending
+          ;;    writes the request, PlainReceiving hits EAGAIN and submits OP_IO_POLL
+          ;;    under full pending quota -> RING_ELIMIT. Must return Err(7) cleanly!
+          (if (i32.ne (i32.and (local.get $st) (i32.const 0xF)) (i32.const 2))
+            (then
+              (local.set $ws (call $wsn))
+              (call $wj (local.get $sub_h) (local.get $ws))
+              (drop (call $wsw (local.get $ws) (i32.const 400)))
+              (call $wj (local.get $sub_h) (i32.const 0))
+              (call $sd (local.get $sub_h))
+              (call $wsd (local.get $ws))
+            )
+          )
+
+          ;; Verify Err discriminant == 1 and error code == HTTP_ERR_CONNECTION_TERMINATED (7).
+          (if (i32.and
+                (i32.eq (i32.load8_u (i32.const 320)) (i32.const 1))
+                (i32.eq (i32.load8_u (i32.const 328)) (i32.const 7)))
+            (then (call $tr (i32.const 0)))
+            (else (call $tr (i32.const 1)))
+          )
+        )
+      )
+
+      (core instance $env (export "mem" (memory $mem)))
+      (core instance $w
+        (export "now" (func $c_now))
+        (export "wait_async" (func $c_wait_async))
+        (export "fields_new" (func $c_fields_new))
+        (export "req_new" (func $c_req_new))
+        (export "set_scheme" (func $c_set_scheme))
+        (export "set_auth" (func $c_set_auth))
+        (export "set_path" (func $c_set_path))
+        (export "send" (func $c_send))
+      )
+      (core instance $cm
+        (export "tr" (func $tr))
+        (export "sd" (func $sd))
+        (export "wsn" (func $wsn))
+        (export "wj" (func $wj))
+        (export "wsw" (func $wsw))
+        (export "wsd" (func $wsd))
+      )
+      (core instance $app_i (instantiate $app (with "env" (instance $env)) (with "w" (instance $w)) (with "cm" (instance $cm))))
+      (alias core export $app_i "run" (core func $run_core))
+      (type $run_ty (func async (result (result))))
+      (func $run_lifted (type $run_ty) (canon lift (core func $run_core) async (memory $mem)))
+      (instance $cli_run (export "run" (func $run_lifted)))
+      (export "wasi:cli/run@0.3.0" (instance $cli_run))
+    )"#
+    );
+
+    let buf = wast::parser::ParseBuffer::new(&wat).expect("lex wat");
+    let mut parsed = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse wat");
+    let comp_bytes = parsed.encode().expect("encode wat");
+    let plan = decode_component(&comp_bytes)
+        .expect("decode component")
+        .encode_plan()
+        .expect("encode plan");
+
+    let (in_tx, in_rx) = kernel.create_channel(4, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    caps.set_net_policy(shoken::NetPolicy::loopback_only());
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut boot = encode_wasi_boot(1, "", &[], &plan);
+    boot.extend_from_slice(&0u32.to_le_bytes()); // svc_handle = 0
+    in_tx.send_blocking(boot).unwrap();
+
+    let mut spec = DomainSpec::new(wasi_mod, "wasi_run");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let dom = kernel.spawn(spec).unwrap();
+
+    let reply = out_rx.recv_blocking();
+    let outcome = dom.join();
+    let _ = done_tx.send(());
+    // Wake listener.accept() in case the component failed before connecting.
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = srv_thread.join();
+    drop(in_tx);
+
+    assert!(
+        outcome.result.is_ok(),
+        "HTTP client under full pending ring quota trapped: {outcome:?}"
+    );
+    let reply = reply.expect("component reply");
+    assert_eq!(
+        reply[0],
+        0,
+        "component failed: {}",
+        String::from_utf8_lossy(&reply[5..])
+    );
+    assert_eq!(i32::from_le_bytes(reply[1..5].try_into().unwrap()), 0);
+}
