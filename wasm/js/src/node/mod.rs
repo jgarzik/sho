@@ -18,6 +18,7 @@ pub mod loader;
 pub mod manifest;
 mod state;
 
+pub(crate) use boot::verify_cjs_wrapper_containment;
 pub use boot::{boot_node_host, check_syntax_request, install_node_host};
 pub use manifest::NODE_BUNDLE_SOURCES;
 pub use state::NodeBootConfig;

@@ -484,9 +484,17 @@ async function main() {
   const urlResp = new Response(new URLSearchParams({ a: '1', b: 'two words' }));
   const urlFd = await urlResp.formData();
 
-  // Blob via Response.blob()
+  // Blob via Response.blob() + Fetch bodyUsed single-consumption enforcement
   const blobResp = new Response(new Blob(['abc'], { type: 'text/plain' }));
   const gotBlob = await blobResp.blob();
+  let respDoubleErr = null;
+  try { await blobResp.text(); } catch (e) { respDoubleErr = e.name; }
+  let respCloneUsedErr = null;
+  try { blobResp.clone(); } catch (e) { respCloneUsedErr = e.name; }
+  const reqOnce = new Request('http://example.com', { method: 'POST', body: 'hi' });
+  await reqOnce.text();
+  let reqDoubleErr = null;
+  try { await reqOnce.text(); } catch (e) { reqDoubleErr = e.name; }
 
   // Global MessageChannel / MessagePort (EventTarget + Node EventEmitter compat)
   const mc = new MessageChannel();
@@ -519,6 +527,7 @@ async function main() {
     uploaded: [uploaded instanceof File, uploaded.name, uploaded.type, uploadedText],
     urlFd: [urlFd.get('a'), urlFd.get('b')],
     gotBlob: [gotBlob.type, await gotBlob.text()],
+    bodyUsedErrs: [respDoubleErr, respCloneUsedErr, reqDoubleErr],
     mcSame: MessageChannel === WtMC && MessagePort === WtMP,
     mcGot,
   }));
@@ -776,6 +785,9 @@ export function norm(p: Point): number {
 }
 
 export const wrap = <T,>(label: string, value: T): Labelled<T> => ({ label, value });
+export default function<T>(x: T): T { return x; }
+type TrailingAlias = Map<string, Array<Record<string, number>>>;
+export const checkTrailing = (m: TrailingAlias): number => m.size;
 "#,
     )
     .unwrap();
@@ -889,6 +901,28 @@ fn ab_require_esm_import_meta_resolve_and_esm_syntax_detection() {
         "await Promise.resolve();\nexport const asyncVal = 1;\n",
     )
     .unwrap();
+    // Side-effecting CJS dependency paired with a TLA sibling must NOT run when require(esm) rejects TLA.
+    fs::write(
+        tmp.path().join("side_tla.cjs"),
+        "globalThis.__TLA_SIDE__ = true; module.exports = { s: 1 };\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("mix_tla.mjs"),
+        "import s from './side_tla.cjs';\nimport { asyncVal } from './tla.mjs';\nexport const z = s.s + asyncVal;\n",
+    )
+    .unwrap();
+    // Live CJS -> ESM -> CJS cycle must throw ERR_REQUIRE_CYCLE_MODULE.
+    fs::write(
+        tmp.path().join("cyc_esm.mjs"),
+        "import b from './cyc_cjs.cjs';\nexport const v = b.v;\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("cyc_cjs.cjs"),
+        "const a = require('./cyc_esm.mjs');\nmodule.exports = { v: a.v };\n",
+    )
+    .unwrap();
     // Ambiguous `.js` without `"type": "module"` using ESM syntax
     fs::write(
         tmp.path().join("ambig.js"),
@@ -906,9 +940,15 @@ const tsEsm = require('./ts_esm.mts');
 const ambig = require('./ambig.js');
 let tlaCode = null;
 try {
-  require('./tla.mjs');
+  require('./mix_tla.mjs');
 } catch (e) {
   tlaCode = e.code;
+}
+let cycCode = null;
+try {
+  require('./cyc_esm.mjs');
+} catch (e) {
+  cycCode = e.code;
 }
 console.log(JSON.stringify({
   answer: syncMod.answer,
@@ -917,6 +957,8 @@ console.log(JSON.stringify({
   doubled: tsEsm.doubled(21),
   plusOne: ambig.plusOne,
   tlaCode,
+  tlaSideRan: Boolean(globalThis.__TLA_SIDE__),
+  cycCode,
 }));
 "#,
     )
@@ -931,6 +973,7 @@ console.log(JSON.stringify({
 import { plusOne } from './ambig.js';
 const detachedResolve = import.meta.resolve;
 const resolvedRel = detachedResolve('./sync_mod.mjs');
+const resolvedQueryHash = import.meta.resolve('./sync_mod.mjs?v=1#top');
 const resolvedMissingRel = import.meta.resolve('./does-not-exist-xyz.mjs');
 const resolvedFs = import.meta.resolve('node:fs');
 const resolvedPath = import.meta.resolve('path');
@@ -944,6 +987,7 @@ console.log(JSON.stringify({
   plusOne,
   relEnds: resolvedRel.endsWith('/sync_mod.mjs'),
   relFile: resolvedRel.startsWith('file://'),
+  queryHashEnds: resolvedQueryHash.endsWith('/sync_mod.mjs?v=1#top'),
   missingRelEnds: resolvedMissingRel.endsWith('/does-not-exist-xyz.mjs'),
   resolvedFs,
   resolvedPath,

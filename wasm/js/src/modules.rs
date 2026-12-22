@@ -932,13 +932,16 @@ fn check_graph_top_level_await(
     if rt.module_records.contains_key(spec) {
         return Ok(());
     }
-    if !rt.module_sources.contains_key(spec)
-        && let Some(load) = rt.host_hooks.on_load_module
-        && load(rt, spec)?
-    {
-        return Ok(());
-    }
-    let Some(raw_src) = rt.module_sources.get(spec).cloned() else {
+    // Read pure ES module source without executing CommonJS/side-effecting loaders
+    // so rejecting an async graph produces zero premature CJS side effects.
+    let raw_src = if let Some(src) = rt.module_sources.get(spec) {
+        src.clone()
+    } else if let Some(read_esm) = rt.host_hooks.on_read_esm_source {
+        match read_esm(rt, spec) {
+            Some(s) => s,
+            None => return Ok(()),
+        }
+    } else {
         return Ok(());
     };
     let src = if let Some(transform) = rt.host_hooks.on_transform_module_source {
@@ -971,6 +974,13 @@ fn check_graph_top_level_await(
 /// graphs with `ERR_REQUIRE_ASYNC_MODULE`. Returns the `'module.exports'`
 /// export value if explicitly exported, otherwise the Module Namespace Object.
 pub fn require_esm_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<JsValue> {
+    if rt.module_stack.iter().any(|s| s == entry_spec) {
+        return Err(throw_module_coded_error(
+            rt,
+            "ERR_REQUIRE_CYCLE_MODULE",
+            &format!("Cannot require() ES Module '{entry_spec}' in a cycle."),
+        ));
+    }
     if let Some(rec) = rt.module_records.get(entry_spec) {
         match rec.status {
             ModuleStatus::Linking | ModuleStatus::Evaluating => {
@@ -994,7 +1004,13 @@ pub fn require_esm_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<JsValue
 
     let mut visited = HashSet::default();
     check_graph_top_level_await(rt, entry_spec, &mut visited)?;
-    let ns_ref = evaluate_module_entry(rt, entry_spec)?;
+    // Track `entry_spec` on `module_stack` during parse/link so a CJS dependency
+    // executed inside `parse_graph` that calls `require(entry_spec)` immediately
+    // sees the live cycle instead of re-entering infinitely.
+    rt.module_stack.push(entry_spec.to_owned());
+    let eval_res = evaluate_module_entry(rt, entry_spec);
+    rt.module_stack.pop();
+    let ns_ref = eval_res?;
     extract_require_esm_result(rt, ns_ref)
 }
 

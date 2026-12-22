@@ -1076,12 +1076,45 @@ pub fn is_file_esm(rt: &Runtime, abs_path: &str) -> bool {
     })
 }
 
+/// Read-only ES module source reader used by `check_graph_top_level_await` so
+/// checking for top-level `await` never executes CommonJS modules or mutates
+/// runtime state prematurely.
+pub fn read_node_esm_source_readonly(rt: &mut Runtime, spec: &str) -> Option<String> {
+    if spec.starts_with("node:")
+        || spec.ends_with(".cjs")
+        || spec.ends_with(".cts")
+        || spec.ends_with(".json")
+        || spec.ends_with(".wasm")
+    {
+        return None;
+    }
+    let text = read_text_file(rt, spec)?;
+    let clean = strip_shebang(&text);
+    if spec.ends_with(".mjs") || spec.ends_with(".mts") || nearest_package_is_esm(rt, spec) {
+        return Some(clean.to_owned());
+    }
+    if crate::ts_strip::has_top_level_esm_syntax(clean)
+        || crate::ts_strip::has_top_level_await(clean)
+    {
+        return Some(clean.to_owned());
+    }
+    None
+}
+
+fn split_url_suffix(spec: &str) -> (&str, &str) {
+    match spec.find(['?', '#']) {
+        Some(idx) => (&spec[..idx], &spec[idx..]),
+        None => (spec, ""),
+    }
+}
+
 /// Implements `import.meta.resolve(specifier, parentUrl)` in Node mode.
 ///
 /// Matches WHATWG / Node 20+ semantics: relative and `file://` URL specifiers
-/// resolve lexically against `parent_url` without checking disk existence,
-/// while bare package specifiers and `#imports` resolve via `resolve_module`
-/// and throw `ERR_MODULE_NOT_FOUND` when unresolvable.
+/// resolve lexically against `parent_url` (preserving `?query` and `#hash`
+/// suffixes without checking disk existence), while bare package specifiers
+/// and `#imports` resolve via `resolve_module` and throw `ERR_MODULE_NOT_FOUND`
+/// when unresolvable.
 pub fn import_meta_resolve_node(
     rt: &mut Runtime,
     specifier: &str,
@@ -1093,7 +1126,14 @@ pub fn import_meta_resolve_node(
     if is_builtin_module(specifier) {
         return Ok(format!("node:{specifier}"));
     }
-    let parent_path = strip_file_url(parent_url);
+    if specifier.starts_with("http://")
+        || specifier.starts_with("https://")
+        || specifier.starts_with("data:")
+    {
+        return Ok(specifier.to_owned());
+    }
+    let (parent_base, _) = split_url_suffix(parent_url);
+    let parent_path = strip_file_url(parent_base);
     let parent_dir = if parent_path.starts_with('/') {
         dirname_posix(&parent_path).to_owned()
     } else {
@@ -1101,31 +1141,41 @@ pub fn import_meta_resolve_node(
             .map(|n| n.cwd().to_owned())
             .unwrap_or_else(|| "/".to_owned())
     };
-    if specifier.starts_with("file://") {
-        let norm = normalize_posix_path(&strip_file_url(specifier));
-        return Ok(crate::modules::path_to_file_url_string(&norm));
+    let (spec_path, suffix) = split_url_suffix(specifier);
+    if spec_path.starts_with("file://") {
+        let norm = normalize_posix_path(&strip_file_url(spec_path));
+        return Ok(format!(
+            "{}{suffix}",
+            crate::modules::path_to_file_url_string(&norm)
+        ));
     }
-    if specifier == "."
-        || specifier == ".."
-        || specifier.starts_with('/')
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
+    if spec_path == "."
+        || spec_path == ".."
+        || spec_path.starts_with('/')
+        || spec_path.starts_with("./")
+        || spec_path.starts_with("../")
     {
-        let joined = if specifier.starts_with('/') {
-            normalize_posix_path(specifier)
+        let joined = if spec_path.starts_with('/') {
+            normalize_posix_path(spec_path)
         } else if parent_dir == "/" {
-            normalize_posix_path(&format!("/{specifier}"))
+            normalize_posix_path(&format!("/{spec_path}"))
         } else {
-            normalize_posix_path(&format!("{parent_dir}/{specifier}"))
+            normalize_posix_path(&format!("{parent_dir}/{spec_path}"))
         };
-        return Ok(crate::modules::path_to_file_url_string(&joined));
+        return Ok(format!(
+            "{}{suffix}",
+            crate::modules::path_to_file_url_string(&joined)
+        ));
     }
-    match resolve_module(rt, specifier, &parent_dir, true) {
+    match resolve_module(rt, spec_path, &parent_dir, true) {
         Ok(resolved) => {
             if resolved.starts_with("node:") {
                 Ok(resolved)
             } else {
-                Ok(crate::modules::path_to_file_url_string(&resolved))
+                Ok(format!(
+                    "{}{suffix}",
+                    crate::modules::path_to_file_url_string(&resolved)
+                ))
             }
         }
         Err(err) => {

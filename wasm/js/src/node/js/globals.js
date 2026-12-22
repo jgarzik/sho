@@ -1275,6 +1275,18 @@
     if (Object.prototype.hasOwnProperty.call(CjsModule._cache, resolved)) {
       return CjsModule._cache[resolved].exports;
     }
+    if (b.isFileEsm(resolved)) {
+      const mod = new CjsModule(resolved, parent);
+      if (isMain) {
+        mod.id = '.';
+        CjsModule._main = mod;
+      }
+      if (parent && parent.children) parent.children.push(mod);
+      mod.exports = b.requireEsmSync(resolved);
+      mod.loaded = true;
+      CjsModule._cache[resolved] = mod;
+      return mod.exports;
+    }
     const mod = new CjsModule(resolved, parent);
     if (isMain) {
       mod.id = '.';
@@ -1283,14 +1295,10 @@
     CjsModule._cache[resolved] = mod;
     if (parent && parent.children) parent.children.push(mod);
     try {
-      if (b.isFileEsm(resolved)) {
-        mod.exports = b.requireEsmSync(resolved);
-      } else {
-        const dot = resolved.lastIndexOf('.');
-        const ext = dot !== -1 ? resolved.slice(dot) : '.js';
-        const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
-        loader(mod, resolved);
-      }
+      const dot = resolved.lastIndexOf('.');
+      const ext = dot !== -1 ? resolved.slice(dot) : '.js';
+      const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
+      loader(mod, resolved);
       mod.loaded = true;
     } catch (err) {
       delete CjsModule._cache[resolved];

@@ -688,24 +688,31 @@
       }
       this.bodyUsed = false;
     }
-    async arrayBuffer() {
+    async _consumeBytes() {
+      if (this.bodyUsed) throw new TypeError('Body is unusable');
       this.bodyUsed = true;
-      const buf = this._bodyBytes || Buffer.alloc(0);
+      return this._bodyBytes || Buffer.alloc(0);
+    }
+    async arrayBuffer() {
+      const buf = await this._consumeBytes();
       return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     }
-    async bytes() { this.bodyUsed = true; return new Uint8Array(this._bodyBytes || Buffer.alloc(0)); }
+    async bytes() { return new Uint8Array(await this._consumeBytes()); }
     async blob() {
-      this.bodyUsed = true;
+      const buf = await this._consumeBytes();
       const type = this.headers.get('content-type') || '';
-      return new g.Blob([this._bodyBytes || Buffer.alloc(0)], { type });
+      return new g.Blob([buf], { type });
     }
     async formData() {
-      this.bodyUsed = true;
-      return parseBodyFormData(this._bodyBytes || Buffer.alloc(0), this.headers.get('content-type'));
+      const buf = await this._consumeBytes();
+      return parseBodyFormData(buf, this.headers.get('content-type'));
     }
-    async text() { this.bodyUsed = true; return (this._bodyBytes || Buffer.alloc(0)).toString('utf8'); }
+    async text() { return (await this._consumeBytes()).toString('utf8'); }
     async json() { return JSON.parse(await this.text()); }
-    clone() { return new Request(this); }
+    clone() {
+      if (this.bodyUsed) throw new TypeError('Request body is already used');
+      return new Request(this);
+    }
   }
 
   class Response {
@@ -734,6 +741,7 @@
       }
     }
     async _consumeBytes() {
+      if (this.bodyUsed) throw new TypeError('Body is unusable');
       this.bodyUsed = true;
       if (this._bodyBytes !== null) return this._bodyBytes;
       const chunks = [];
@@ -777,6 +785,7 @@
     }
     async json() { return JSON.parse(await this.text()); }
     clone() {
+      if (this.bodyUsed) throw new TypeError('Response body is already used');
       if (this._bodyBytes === null) {
         throw new TypeError('Cannot clone a streaming Response body');
       }
@@ -818,6 +827,16 @@
   // -------------------------------------------------------------------------
   const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
   const WS_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+  const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
+
+  function hasUpgradeConnToken(hdr) {
+    if (!hdr) return false;
+    const parts = String(hdr).split(',');
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].trim().toLowerCase() === 'upgrade') return true;
+    }
+    return false;
+  }
 
   function isValidCloseCode(code) {
     if (code === 1000 || code === 1001 || code === 1002 || code === 1003
@@ -869,6 +888,7 @@
       this._rxOff = 0;
       this._fragOpcode = 0;
       this._fragChunks = null;
+      this._fragBytes = 0;
       this._closeSent = false;
       this._closeFired = false;
       this.onopen = null;
@@ -909,13 +929,12 @@
 
       req.on('upgrade', (res, socket, head) => {
         const upg = String(res.headers.upgrade || '').toLowerCase();
-        const conn = String(res.headers.connection || '').toLowerCase();
         const accept = String(res.headers['sec-websocket-accept'] || '').trim();
         const serverProto = res.headers['sec-websocket-protocol'] || '';
         const protoOk = protoList.length === 0
           ? !serverProto
           : (serverProto !== '' && seenProtos.has(serverProto));
-        if (upg !== 'websocket' || !conn.includes('upgrade') || accept !== expectedAccept || !protoOk) {
+        if (upg !== 'websocket' || !hasUpgradeConnToken(res.headers.connection) || accept !== expectedAccept || !protoOk) {
           socket.destroy();
           failHandshake();
           return;
@@ -1086,12 +1105,20 @@
             this._failProtocol(1002);
             return;
           }
+          this._fragBytes += payload.length;
+          if (this._fragBytes > MAX_WS_MESSAGE_BYTES) {
+            this._fragChunks = null;
+            this._fragBytes = 0;
+            this._failProtocol(1009);
+            return;
+          }
           this._fragChunks.push(payload);
           if (fin) {
             const full = Buffer.concat(this._fragChunks);
             const msgOp = this._fragOpcode;
             this._fragChunks = null;
             this._fragOpcode = 0;
+            this._fragBytes = 0;
             this._deliverMessage(msgOp, full);
           }
         } else if (opcode === 1 || opcode === 2) {
@@ -1104,6 +1131,7 @@
           } else {
             this._fragOpcode = opcode;
             this._fragChunks = [payload];
+            this._fragBytes = payload.length;
           }
         } else {
           this._failProtocol(1002);

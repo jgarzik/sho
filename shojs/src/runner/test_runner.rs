@@ -104,6 +104,12 @@ pub(crate) fn check_js_syntax(
 }
 
 fn has_supported_test_ext(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+            return false;
+        }
+    }
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         e.eq_ignore_ascii_case("js")
             || e.eq_ignore_ascii_case("mjs")

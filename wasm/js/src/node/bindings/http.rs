@@ -1191,7 +1191,15 @@ pub(super) fn b_ws_decode_frame(
         rt.throw_type_error("wsDecodeFrame: expected BufferSource");
         return Err(JsThrow);
     };
-    let off = arg_u32(rt, args, 1, 0)? as usize;
+    let raw_off = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => rt.to_number(v)?,
+        _ => 0.0,
+    };
+    if !raw_off.is_finite() || raw_off < 0.0 || raw_off > u32::MAX as f64 {
+        rt.throw_range_error("wsDecodeFrame: invalid offset");
+        return Err(JsThrow);
+    }
+    let off = raw_off as usize;
     let expect_masked = arg_bool(rt, args, 2);
     let data = js_buf_slice(rt, bref, blo, bhi);
     if off >= data.len() || data.len() - off < 2 {

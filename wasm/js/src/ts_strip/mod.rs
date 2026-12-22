@@ -29,12 +29,17 @@ impl fmt::Display for TsStripError {
     }
 }
 
-/// Returns true if `path` has a TypeScript source extension (`.ts`, `.mts`, `.cts`).
+/// Returns true if `path` has an executable TypeScript source extension
+/// (`.ts`, `.mts`, `.cts`), excluding ambient declaration files (`.d.ts`,
+/// `.d.mts`, `.d.cts`).
 pub fn is_typescript_path(path: &str) -> bool {
     let lower = path.as_bytes();
     let ends = |suf: &[u8]| {
         lower.len() >= suf.len() && lower[lower.len() - suf.len()..].eq_ignore_ascii_case(suf)
     };
+    if ends(b".d.ts") || ends(b".d.mts") || ends(b".d.cts") {
+        return false;
+    }
     ends(b".ts") || ends(b".mts") || ends(b".cts")
 }
 
@@ -1082,12 +1087,27 @@ impl<'a> Stripper<'a> {
                     "TypeScript `namespace` is not supported in strip-only mode",
                 ));
             }
-            // `export default ...` or `export const/let/var ...` -> continue normal scan at `i`.
-            if self.is_ident(i, "default")
-                || self.is_ident(i, "const")
-                || self.is_ident(i, "let")
-                || self.is_ident(i, "var")
-            {
+            // `export default [async] function ...` / `export default [abstract] class ...`
+            // handled directly so statement boundary stays true after closing `}`.
+            if self.is_ident(i, "default") {
+                let d = i + 1;
+                if self.is_ident(d, "async") && self.is_ident(d + 1, "function") {
+                    return self.strip_function(start, d + 1, false);
+                }
+                if self.is_ident(d, "function") {
+                    return self.strip_function(start, d, false);
+                }
+                if self.is_ident(d, "abstract") && self.is_ident(d + 1, "class") {
+                    self.blank_toks(d, d + 1);
+                    return self.strip_class(d + 1);
+                }
+                if self.is_ident(d, "class") {
+                    return self.strip_class(d);
+                }
+                return Ok(i);
+            }
+            // `export const/let/var ...` -> continue normal scan at `i`.
+            if self.is_ident(i, "const") || self.is_ident(i, "let") || self.is_ident(i, "var") {
                 return Ok(i);
             }
         }

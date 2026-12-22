@@ -458,11 +458,19 @@ fn check_syntax_validates_without_executing() {
         String::from_utf8_lossy(&out_ts.stderr)
     );
 
-    // 2. Broken JS and non-erasable TS fail `--check`.
+    // 2. Broken JS, CJS wrapper-escape syntax, and non-erasable TS fail `--check`.
     let bad_js = dir.path().join("bad.js");
     fs::write(&bad_js, "const = ;\n").unwrap();
     let out_bad = run_shojs(&["-c", bad_js.to_str().unwrap()], None);
     assert!(!out_bad.status.success());
+
+    let escape_js = dir.path().join("escape.js");
+    fs::write(&escape_js, "}); (function() {\n").unwrap();
+    let out_escape = run_shojs(&["-c", escape_js.to_str().unwrap()], None);
+    assert!(
+        !out_escape.status.success(),
+        "CJS wrapper-escape syntax must fail --check"
+    );
 
     let bad_ts = dir.path().join("bad.ts");
     fs::write(&bad_ts, "enum E { A = 1 }\n").unwrap();
@@ -477,6 +485,13 @@ fn test_runner_discovers_isolates_and_filters_domains() {
     fs::write(
         dir.path().join("node_modules/ignored.test.js"),
         "process.exit(99);\n",
+    )
+    .unwrap();
+    // Ambient `.d.ts` files inside `test/` must be skipped by discovery.
+    fs::create_dir_all(dir.path().join("test")).unwrap();
+    fs::write(
+        dir.path().join("test/types.d.ts"),
+        "export declare const ambientOnly: number;\n",
     )
     .unwrap();
 
