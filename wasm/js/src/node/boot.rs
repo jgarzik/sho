@@ -11,7 +11,9 @@ use crate::node::event_loop::{
 };
 use crate::node::globals::{ensure_node_globals_loaded, install_lazy_globals};
 use crate::node::io::{normalize_posix_path, strip_shebang};
-use crate::node::loader::{load_node_esm_or_synthetic, resolve_node_esm_specifier};
+use crate::node::loader::{
+    load_node_esm_or_synthetic, preprocess_ts_source, resolve_node_esm_specifier,
+};
 use crate::node::manifest::NODE_BUNDLE_SOURCES;
 use crate::node::state::{NodeBootConfig, NodeState, node_state, node_state_mut};
 use crate::runtime::Runtime;
@@ -39,6 +41,7 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     rt.host_hooks.on_load_module = Some(load_node_esm_or_synthetic);
     rt.host_hooks.import_meta_file_urls = true;
     rt.host_hooks.on_preprocess_source = Some(strip_shebang);
+    rt.host_hooks.on_transform_module_source = Some(preprocess_ts_source);
     rt.host_hooks.on_run_script_entry = Some(try_run_cjs_entry);
 
     let global_obj = rt.global_obj;
@@ -219,8 +222,9 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
     }
 
     let clean = strip_shebang(src);
+    let stripped = preprocess_ts_source(&mut rt, &entry_path, clean)?;
     let wrapped =
-        format!("(function(exports, require, module, __filename, __dirname) {{\n{clean}\n}})");
+        format!("(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})");
     let fn_val = eval_script_source(&mut rt, &wrapped, false)?;
     rt.root(fn_val)?;
     rt.call_value(

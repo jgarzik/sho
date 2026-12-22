@@ -143,6 +143,7 @@ pub(crate) struct WorkerSpawnCtx {
     pub(crate) active_workers: Arc<AtomicUsize>,
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
     pub(crate) no_osr: bool,
+    pub(crate) no_strip_types: bool,
 }
 
 impl HostServiceBroker {

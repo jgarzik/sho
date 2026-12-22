@@ -34,6 +34,7 @@ pub mod runtime;
 pub mod shadow_realm;
 pub(crate) mod slab_alloc;
 pub mod temporal;
+pub mod ts_strip;
 pub mod typed_array;
 pub mod value;
 pub mod wasm_api;

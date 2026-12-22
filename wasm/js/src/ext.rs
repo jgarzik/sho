@@ -163,6 +163,9 @@ pub struct HostRuntimeHooks {
     /// Preprocesses raw script/module source before parsing or registration
     /// (e.g. stripping Unix `#!` shebang lines in Node mode).
     pub on_preprocess_source: Option<fn(&str) -> &str>,
+    /// Optional module source transformer invoked before parsing an ES module
+    /// (e.g. erasable TypeScript type-stripping for `.ts`/`.mts` in Node mode).
+    pub on_transform_module_source: Option<fn(&mut Runtime, &str, &str) -> JsResult<String>>,
     /// Optional host script-entry interceptor (e.g. Node CommonJS entry wrapper).
     /// Returning `Ok(Some(val))` reports the entry result; `Ok(None)` falls
     /// through to standard script evaluation.

@@ -293,6 +293,10 @@ pub(crate) struct Cli {
     #[arg(long = "no-osr")]
     pub(crate) no_osr: bool,
 
+    /// Disable automatic erasable TypeScript type-stripping for `.ts`/`.mts`/`.cts` files
+    #[arg(long = "no-strip-types")]
+    pub(crate) no_strip_types: bool,
+
     /// Override the directory used for authenticated persistent code-cache artifacts
     /// (also configurable via `SHO_CODE_CACHE_DIR`)
     #[arg(long = "code-cache-dir", value_name = "DIR")]
@@ -532,13 +536,15 @@ pub(crate) fn detect_input_type(
         if ext.eq_ignore_ascii_case("wasm") {
             return InputType::Wasm;
         }
-        if ext.eq_ignore_ascii_case("mjs") {
+        if ext.eq_ignore_ascii_case("mjs") || ext.eq_ignore_ascii_case("mts") {
             return InputType::Module;
         }
-        if ext.eq_ignore_ascii_case("cjs") {
+        if ext.eq_ignore_ascii_case("cjs") || ext.eq_ignore_ascii_case("cts") {
             return InputType::Commonjs;
         }
-        if ext.eq_ignore_ascii_case("js") && nearest_package_is_esm(p) {
+        if (ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("ts"))
+            && nearest_package_is_esm(p)
+        {
             return InputType::Module;
         }
     }

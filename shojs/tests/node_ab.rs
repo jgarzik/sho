@@ -740,3 +740,119 @@ main().catch((e) => { console.error(e); process.exit(1); });
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_erasable_typescript_execution_and_rejection() {
+    let tmp = TempDir::new("ts_strip");
+    fs::write(
+        tmp.path().join("types.ts"),
+        r#"
+export interface Point { x: number; y: number; }
+export type Labelled<T> = { label: string; value: T };
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("helper.mts"),
+        r#"
+import type { Point, Labelled } from './types.ts';
+
+export function norm(p: Point): number {
+  return p.x * p.x + p.y * p.y;
+}
+
+export const wrap = <T,>(label: string, value: T): Labelled<T> => ({ label, value });
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("cjs_util.cts"),
+        r#"
+interface Config { factor: number; }
+function scale(n: number, cfg: Config): number {
+  return n * cfg.factor;
+}
+module.exports = { scale };
+"#,
+    )
+    .unwrap();
+
+    let entry_mts = tmp.path().join("app.mts");
+    fs::write(
+        &entry_mts,
+        r#"
+import type { Point } from './types.ts';
+import { norm, wrap } from './helper.mts';
+import cjsUtil from './cjs_util.cts';
+
+abstract class Shape {
+  abstract area(): number;
+  tag: string;
+}
+
+class Rect extends Shape {
+  private readonly w: number;
+  private readonly h: number;
+  constructor(w: number, h: number) {
+    super();
+    this.w = w;
+    this.h = h;
+    this.tag = 'rect';
+  }
+  public override area(this: Rect): number {
+    return (this.w * this.h) as number satisfies number;
+  }
+}
+
+const p: Point = { x: 3, y: 4 };
+const r = new Rect(6, 7);
+const m = new Map<string, number>([['k', 5]]);
+const wrapped = wrap<number>('sq', norm(p));
+console.log(JSON.stringify({
+  norm: norm(p),
+  wrapped,
+  scaled: cjsUtil.scale(4, { factor: 3 }),
+  area: r.area(),
+  hasTag: 'tag' in r,
+  mapVal: m.get('k')!,
+}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&entry_mts, &[], 0, None);
+
+    // Non-erasable TypeScript syntax (`enum`, parameter properties, `namespace`) must fail.
+    for (name, src) in [
+        ("bad_enum.ts", "enum E { A = 1 }\nconsole.log(E.A);\n"),
+        (
+            "bad_param.ts",
+            "class C { constructor(public x: number) {} }\nconsole.log(new C(1).x);\n",
+        ),
+        (
+            "bad_ns.ts",
+            "namespace N { export const x = 1; }\nconsole.log(N.x);\n",
+        ),
+    ] {
+        let p = tmp.path().join(name);
+        fs::write(&p, src).unwrap();
+        let out = run_bin(shojs_bin(), &[p.to_str().unwrap()], Some(tmp.path()));
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "expected non-erasable TS {name} to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not supported in") || stderr.contains("SyntaxError"),
+            "expected explicit TS error for {name}, got: {stderr}"
+        );
+    }
+
+    // `--no-strip-types` must reject `.mts` execution.
+    let disabled = run_bin(
+        shojs_bin(),
+        &["--no-strip-types", entry_mts.to_str().unwrap()],
+        Some(tmp.path()),
+    );
+    assert_ne!(disabled.status.code(), Some(0));
+}

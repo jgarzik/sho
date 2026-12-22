@@ -17,9 +17,15 @@ pub(super) fn b_compile_cjs_wrapper(
     _: bool,
 ) -> JsResult<JsValue> {
     let raw_src = arg_str(rt, args, 0)?;
+    let filename = if args.len() > 1 && !args[1].is_undefined() && !args[1].is_null() {
+        arg_str(rt, args, 1)?
+    } else {
+        String::new()
+    };
     let clean = crate::node::strip_shebang(&raw_src);
+    let stripped = crate::node::loader::preprocess_ts_source(rt, &filename, clean)?;
     let wrapped =
-        format!("(function(exports, require, module, __filename, __dirname) {{\n{clean}\n}})");
+        format!("(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})");
     crate::compiler::eval_script_source(rt, &wrapped, false)
 }
 

@@ -39,6 +39,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) preloads: &'a [String],
     pub(crate) code_cache: Option<Arc<dyn shoken::CodeCache>>,
     pub(crate) no_osr: bool,
+    pub(crate) no_strip_types: bool,
     pub(crate) wasi_dirs: &'a [WasiDirMap],
 }
 
@@ -155,6 +156,7 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) worker_parent_channels: Option<(ChannelEndpoint, ChannelEndpoint)>,
     pub(super) code_cache: Option<Arc<dyn shoken::CodeCache>>,
     pub(super) no_osr: bool,
+    pub(super) no_strip_types: bool,
 }
 
 pub(super) enum BootOutcome {
@@ -180,6 +182,7 @@ pub(super) struct NodeDomain {
     h_parent_rx: u32,
     h_parent_tx: u32,
     dirs: Vec<(u32, String, bool)>,
+    no_strip_types: bool,
 }
 
 pub(super) struct BootParams<'a> {
@@ -240,6 +243,7 @@ impl NodeDomain {
             active_workers: cfg.active_workers,
             code_cache: cfg.code_cache.clone(),
             no_osr: cfg.no_osr,
+            no_strip_types: cfg.no_strip_types,
         };
         let broker = SharedServiceBroker::new(HostServiceBroker::new(
             Instant::now(),
@@ -297,6 +301,7 @@ impl NodeDomain {
             h_parent_rx,
             h_parent_tx,
             dirs,
+            no_strip_types: cfg.no_strip_types,
         })
     }
 
@@ -307,6 +312,7 @@ impl NodeDomain {
             self.h_parent_rx,
             self.h_parent_tx,
             &self.dirs,
+            self.no_strip_types,
             params,
         )
     }
@@ -431,6 +437,7 @@ fn format_node_boot_envelope(
     parent_rx: u32,
     parent_tx: u32,
     dirs: &[(u32, String, bool)],
+    no_strip_types: bool,
     params: &BootParams<'_>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
@@ -466,6 +473,9 @@ fn format_node_boot_envelope(
         "print",
         if params.print_result { "1" } else { "0" },
     );
+    if no_strip_types {
+        push_boot_kv(&mut out, "strip_types", "0");
+    }
     out
 }
 
@@ -565,6 +575,7 @@ pub(crate) fn run_js_script(
         worker_parent_channels: None,
         code_cache: opts.code_cache,
         no_osr: opts.no_osr,
+        no_strip_types: opts.no_strip_types,
     })?;
 
     let entry_str = entry_path.map(|p| p.to_string_lossy().into_owned());

@@ -226,6 +226,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         preloads: &cli.require,
         code_cache,
         no_osr: cli.no_osr,
+        no_strip_types: cli.no_strip_types,
         wasi_dirs: &cli.dir,
     };
 
@@ -697,6 +698,7 @@ mod tests {
                 preloads: &[],
                 code_cache: None,
                 no_osr: false,
+                no_strip_types: false,
                 wasi_dirs: &[],
             },
         )
@@ -734,6 +736,7 @@ mod tests {
                 preloads: &[],
                 code_cache: None,
                 no_osr: false,
+                no_strip_types: false,
                 wasi_dirs: &[],
             },
         )
@@ -780,6 +783,7 @@ mod tests {
                 preloads: &[],
                 code_cache: None,
                 no_osr: false,
+                no_strip_types: false,
                 wasi_dirs: &[],
             },
         )

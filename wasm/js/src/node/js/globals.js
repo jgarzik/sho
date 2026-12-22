@@ -1250,6 +1250,8 @@
     fn.call(mod.exports, mod.exports, req, mod, filename, mod.path);
   };
   CjsModule._extensions['.cjs'] = CjsModule._extensions['.js'];
+  CjsModule._extensions['.ts'] = CjsModule._extensions['.js'];
+  CjsModule._extensions['.cts'] = CjsModule._extensions['.js'];
   CjsModule._extensions['.json'] = function loadJson(mod, filename) {
     const bytes = b.fsReadFileSync(filename);
     mod.exports = JSON.parse(b.decodeBytes(bytes, 0, bytes.length, 'utf8'));

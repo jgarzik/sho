@@ -232,9 +232,14 @@ fn parse_graph(
     {
         return Ok(());
     }
-    let Some(src) = rt.module_sources.get(spec).cloned() else {
+    let Some(raw_src) = rt.module_sources.get(spec).cloned() else {
         rt.throw_syntax_error(&format!("Cannot find module '{spec}'"));
         return Err(JsThrow);
+    };
+    let src = if let Some(transform) = rt.host_hooks.on_transform_module_source {
+        transform(rt, spec, &raw_src)?
+    } else {
+        raw_src
     };
     let prog = match parse_module_with_lazy(&src, rt.lazy_parse_config) {
         Ok(p) => p,

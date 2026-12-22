@@ -225,6 +225,7 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         worker_parent_channels: Some((from_parent_rx, from_worker_tx)),
         code_cache: ctx.code_cache.clone(),
         no_osr: ctx.no_osr,
+        no_strip_types: ctx.no_strip_types,
     })
     .map_err(|e| e.to_string())?;
 

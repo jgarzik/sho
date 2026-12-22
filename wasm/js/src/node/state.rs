@@ -32,9 +32,16 @@ pub struct NodeBootConfig {
     pub entry_path: Option<String>,
     pub mode: String,
     pub print_result: bool,
+    pub no_strip_types: bool,
 }
 
 impl NodeBootConfig {
+    /// Returns whether erasable TypeScript type-stripping is enabled (default `true`).
+    #[inline]
+    pub const fn strip_types(&self) -> bool {
+        !self.no_strip_types
+    }
+
     /// Parses a length-prefixed `(key, value)` payload from
     /// [`sho_abi::session::SessionReq::NodeHost`].
     pub fn parse_framed(payload: &[u8]) -> Self {
@@ -68,6 +75,7 @@ impl NodeBootConfig {
                 }
                 "mode" => cfg.mode = v.to_owned(),
                 "print" => cfg.print_result = v == "1",
+                "strip_types" => cfg.no_strip_types = v == "0",
                 _ => {}
             }
         }
