@@ -1298,6 +1298,8 @@
   internal.registerBuiltin('buffer', () => ({
     Buffer,
     SlowBuffer: Buffer,
+    get Blob() { return g.Blob; },
+    get File() { return g.File; },
     kMaxLength: 2147483647,
     constants: { MAX_LENGTH: 2147483647, MAX_STRING_LENGTH: 536870888 },
   }));

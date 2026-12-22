@@ -279,29 +279,14 @@
     unref() { if (this._refed) { this._refed = false; b.workerSetRef(false, -1); } }
   }
 
-  class MessagePort extends EventEmitter {
-    constructor() { super(); this._peer = null; }
-    postMessage(val) {
-      if (!this._peer) return;
-      const cloned = g.structuredClone(val);
-      g.process.nextTick(() => this._peer.emit('message', cloned));
-    }
-    close() { this._peer = null; this.emit('close'); }
-    start() {}
-    ref() {}
-    unref() {}
-  }
-  class MessageChannel {
-    constructor() {
-      this.port1 = new MessagePort();
-      this.port2 = new MessagePort();
-      this.port1._peer = this.port2;
-      this.port2._peer = this.port1;
-    }
-  }
-
   internal.registerBuiltin('worker_threads', () => ({
-    isMainThread, threadId, workerData, parentPort, Worker, MessageChannel, MessagePort,
+    isMainThread,
+    threadId,
+    workerData,
+    parentPort,
+    Worker,
+    MessageChannel: g.MessageChannel,
+    MessagePort: g.MessagePort,
   }));
 
   // -------------------------------------------------------------------------

@@ -13,7 +13,7 @@
     if (u === 'sha256') return 'sha256';
     if (u === 'sha384') return 'sha384';
     if (u === 'sha512') return 'sha512';
-    throw new Error(`Unsupported digest algorithm: ${name}`);
+    throw new g.DOMException(`Unsupported digest algorithm: ${name}`, 'NotSupportedError');
   }
 
   class CryptoKey {
@@ -33,15 +33,15 @@
       return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
     },
     async importKey(format, keyData, algorithm, extractable, usages) {
-      if (format !== 'raw') throw new Error(`Unsupported key format: ${format}`);
+      if (format !== 'raw') throw new g.DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
       const algObj = typeof algorithm === 'string' ? { name: algorithm } : Object.assign({}, algorithm);
       const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(keyData.buffer.slice(keyData.byteOffset, keyData.byteOffset + keyData.byteLength));
       const keyType = algObj.name === 'Ed25519' && usages.includes('verify') ? 'public' : 'secret';
       return new CryptoKey(keyType, Boolean(extractable), algObj, usages || [], raw);
     },
     async exportKey(format, key) {
-      if (format !== 'raw') throw new Error(`Unsupported key format: ${format}`);
-      if (!key.extractable) throw new Error('Key is not extractable');
+      if (format !== 'raw') throw new g.DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
+      if (!key.extractable) throw new g.DOMException('Key is not extractable', 'InvalidAccessError');
       return key._raw.buffer.slice(key._raw.byteOffset, key._raw.byteOffset + key._raw.byteLength);
     },
     async generateKey(algorithm, extractable, usages) {
@@ -62,7 +62,7 @@
           privateKey: new CryptoKey('private', Boolean(extractable), { name: 'Ed25519' }, ['sign'], kp.privateKey),
         };
       }
-      throw new Error(`Unsupported algorithm: ${algObj.name}`);
+      throw new g.DOMException(`Unsupported algorithm: ${algObj.name}`, 'NotSupportedError');
     },
     async sign(algorithm, key, data) {
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
@@ -74,7 +74,7 @@
         const out = b.cryptoSign(0, key._raw, data);
         return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
       }
-      throw new Error(`Unsupported sign algorithm: ${algName}`);
+      throw new g.DOMException(`Unsupported sign algorithm: ${algName}`, 'NotSupportedError');
     },
     async verify(algorithm, key, signature, data) {
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
@@ -89,7 +89,7 @@
       if (algName === 'ED25519') {
         return b.cryptoVerify(0, key._raw, data, signature);
       }
-      throw new Error(`Unsupported verify algorithm: ${algName}`);
+      throw new g.DOMException(`Unsupported verify algorithm: ${algName}`, 'NotSupportedError');
     },
     async encrypt(algorithm, key, data) {
       const name = String(algorithm.name).toUpperCase();
@@ -114,7 +114,7 @@
         const res = b.cryptoCipher(true, cipherName, key._raw, algorithm.counter, null, null, data);
         return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
       }
-      throw new Error(`Unsupported encrypt algorithm: ${name}`);
+      throw new g.DOMException(`Unsupported encrypt algorithm: ${name}`, 'NotSupportedError');
     },
     async decrypt(algorithm, key, data) {
       const name = String(algorithm.name).toUpperCase();
@@ -122,7 +122,7 @@
       if (name === 'AES-GCM') {
         const cipherName = bits === 128 ? 'aes-128-gcm' : 'aes-256-gcm';
         const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-        if (bytes.length < 16) throw new Error('OperationError: ciphertext shorter than authentication tag');
+        if (bytes.length < 16) throw new g.DOMException('ciphertext shorter than authentication tag', 'OperationError');
         const ct = bytes.subarray(0, bytes.length - 16);
         const tag = bytes.subarray(bytes.length - 16);
         const res = b.cryptoCipher(false, cipherName, key._raw, algorithm.iv, algorithm.additionalData || null, tag, ct);
@@ -138,7 +138,7 @@
         const res = b.cryptoCipher(false, cipherName, key._raw, algorithm.counter, null, null, data);
         return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
       }
-      throw new Error(`Unsupported decrypt algorithm: ${name}`);
+      throw new g.DOMException(`Unsupported decrypt algorithm: ${name}`, 'NotSupportedError');
     },
     async deriveBits(algorithm, baseKey, length) {
       const name = String(algorithm.name).toUpperCase();
@@ -151,7 +151,7 @@
         const out = b.cryptoHkdf(normHashAlg(algorithm.hash), baseKey._raw, algorithm.salt, algorithm.info, byteLen);
         return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
       }
-      throw new Error(`Unsupported deriveBits algorithm: ${name}`);
+      throw new g.DOMException(`Unsupported deriveBits algorithm: ${name}`, 'NotSupportedError');
     },
   };
 
@@ -168,7 +168,7 @@
     randomUUID,
     getRandomValues(typedArray) {
       if (!ArrayBuffer.isView(typedArray)) throw new TypeError('Expected TypedArray');
-      if (typedArray.byteLength > 65536) throw new Error('QuotaExceededError: max 65536 bytes');
+      if (typedArray.byteLength > 65536) throw new g.DOMException('max 65536 bytes', 'QuotaExceededError');
       b.randomFill(typedArray, 0, typedArray.byteLength);
       return typedArray;
     },
@@ -411,30 +411,168 @@
     forEach(cb, thisArg) { for (const [k, v] of this.entries()) cb.call(thisArg, v, k, this); }
   }
 
-  function bodyToBuffer(body) {
-    if (body === null || body === undefined) return Buffer.alloc(0);
-    if (Buffer.isBuffer(body)) return body;
-    if (typeof body === 'string') return Buffer.from(body, 'utf8');
-    if (body instanceof g.URLSearchParams) return Buffer.from(body.toString(), 'utf8');
-    if (body instanceof ArrayBuffer) return Buffer.from(body);
-    if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-    return Buffer.from(String(body), 'utf8');
+  function escapeMultipartParam(str) {
+    return String(str).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+  }
+
+  function serializeFormData(fd) {
+    const rand = b.decodeBytes(b.randomBytes(12), 0, 12, 'hex');
+    const boundary = `----shoFormBoundary${rand}`;
+    const parts = [];
+    for (const [name, value] of fd.entries()) {
+      const safeName = escapeMultipartParam(name);
+      if (value instanceof g.Blob) {
+        const fname = escapeMultipartParam(value instanceof g.File ? value.name : 'blob');
+        const ctype = value.type || 'application/octet-stream';
+        parts.push(Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`,
+          'utf8'
+        ));
+        parts.push(Buffer.from(value._bytes));
+        parts.push(Buffer.from('\r\n', 'utf8'));
+      } else {
+        parts.push(Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(value)}\r\n`,
+          'utf8'
+        ));
+      }
+    }
+    parts.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+    return {
+      bytes: Buffer.concat(parts),
+      contentType: `multipart/form-data; boundary=${boundary}`,
+    };
+  }
+
+  function parseMultipartFormData(bytes, boundary) {
+    const fd = new g.FormData();
+    const delim = Buffer.from(`--${boundary}`, 'utf8');
+    const crlf2 = Buffer.from('\r\n\r\n', 'utf8');
+    let pos = bytes.indexOf(delim);
+    if (pos === -1) throw new TypeError('Malformed multipart/form-data body');
+    while (pos !== -1) {
+      pos += delim.length;
+      if (pos + 1 < bytes.length && bytes[pos] === 0x2d && bytes[pos + 1] === 0x2d) {
+        break;
+      }
+      if (pos + 1 < bytes.length && bytes[pos] === 0x0d && bytes[pos + 1] === 0x0a) {
+        pos += 2;
+      } else if (pos < bytes.length && bytes[pos] === 0x0a) {
+        pos += 1;
+      }
+      const nextPos = bytes.indexOf(delim, pos);
+      if (nextPos === -1) break;
+      let partEnd = nextPos;
+      if (partEnd >= 2 && bytes[partEnd - 2] === 0x0d && bytes[partEnd - 1] === 0x0a) {
+        partEnd -= 2;
+      } else if (partEnd >= 1 && bytes[partEnd - 1] === 0x0a) {
+        partEnd -= 1;
+      }
+      const hdrEnd = bytes.indexOf(crlf2, pos);
+      if (hdrEnd === -1 || hdrEnd > partEnd) {
+        pos = nextPos;
+        continue;
+      }
+      const headerText = bytes.subarray(pos, hdrEnd).toString('utf8');
+      const payload = bytes.subarray(hdrEnd + 4, partEnd);
+      let fieldName = null;
+      let fileName = null;
+      let partType = '';
+      for (const line of headerText.split(/\r?\n/)) {
+        const colon = line.indexOf(':');
+        if (colon === -1) continue;
+        const hk = line.slice(0, colon).trim().toLowerCase();
+        const hv = line.slice(colon + 1).trim();
+        if (hk === 'content-disposition') {
+          const nm = /;\s*name="([^"]*)"/i.exec(hv);
+          if (nm) fieldName = nm[1];
+          const fm = /;\s*filename="([^"]*)"/i.exec(hv);
+          if (fm) fileName = fm[1];
+        } else if (hk === 'content-type') {
+          partType = hv;
+        }
+      }
+      if (fieldName !== null) {
+        if (fileName !== null) {
+          fd.append(fieldName, new g.File([payload], fileName, { type: partType || 'application/octet-stream' }));
+        } else {
+          fd.append(fieldName, payload.toString('utf8'));
+        }
+      }
+      pos = nextPos;
+    }
+    return fd;
+  }
+
+  function parseBodyFormData(bytes, contentTypeHeader) {
+    const ct = (contentTypeHeader || '').trim();
+    const semi = ct.indexOf(';');
+    const mime = (semi === -1 ? ct : ct.slice(0, semi)).trim().toLowerCase();
+    if (mime === 'application/x-www-form-urlencoded') {
+      const params = new g.URLSearchParams(bytes.toString('utf8'));
+      const fd = new g.FormData();
+      for (const [k, v] of params.entries()) fd.append(k, v);
+      return fd;
+    }
+    if (mime === 'multipart/form-data') {
+      const m = /boundary=(?:"([^"]+)"|([^\s;]+))/i.exec(ct);
+      if (!m) throw new TypeError('Missing boundary in multipart/form-data Content-Type');
+      return parseMultipartFormData(bytes, m[1] || m[2]);
+    }
+    throw new TypeError(`Cannot parse FormData for Content-Type: ${ct || '(none)'}`);
+  }
+
+  function bodyToPayload(body) {
+    if (body === null || body === undefined) return { bytes: Buffer.alloc(0), contentType: null };
+    if (body instanceof g.FormData) return serializeFormData(body);
+    if (body instanceof g.Blob) {
+      return { bytes: Buffer.from(body._bytes), contentType: body.type || null };
+    }
+    if (Buffer.isBuffer(body)) return { bytes: body, contentType: null };
+    if (typeof body === 'string') {
+      return { bytes: Buffer.from(body, 'utf8'), contentType: 'text/plain;charset=UTF-8' };
+    }
+    if (body instanceof g.URLSearchParams) {
+      return {
+        bytes: Buffer.from(body.toString(), 'utf8'),
+        contentType: 'application/x-www-form-urlencoded;charset=UTF-8',
+      };
+    }
+    if (body instanceof ArrayBuffer) return { bytes: Buffer.from(body), contentType: null };
+    if (ArrayBuffer.isView(body)) {
+      return { bytes: Buffer.from(body.buffer, body.byteOffset, body.byteLength), contentType: null };
+    }
+    return { bytes: Buffer.from(String(body), 'utf8'), contentType: 'text/plain;charset=UTF-8' };
   }
 
   class Request {
     constructor(input, init = {}) {
+      let bodyPayload = null;
       if (input instanceof Request) {
         this.url = input.url;
         this.method = (init.method || input.method || 'GET').toUpperCase();
         this.headers = new Headers(init.headers || input.headers);
-        this._bodyBytes = init.body !== undefined ? bodyToBuffer(init.body) : input._bodyBytes;
+        if (init.body !== undefined) {
+          bodyPayload = bodyToPayload(init.body);
+          this._bodyBytes = bodyPayload.bytes;
+        } else {
+          this._bodyBytes = input._bodyBytes;
+        }
         this.signal = init.signal || input.signal || null;
       } else {
         this.url = String(input);
         this.method = (init.method || 'GET').toUpperCase();
         this.headers = new Headers(init.headers);
-        this._bodyBytes = init.body !== undefined ? bodyToBuffer(init.body) : null;
+        if (init.body !== undefined) {
+          bodyPayload = bodyToPayload(init.body);
+          this._bodyBytes = bodyPayload.bytes;
+        } else {
+          this._bodyBytes = null;
+        }
         this.signal = init.signal || null;
+      }
+      if (bodyPayload && bodyPayload.contentType && !this.headers.has('content-type')) {
+        this.headers.set('content-type', bodyPayload.contentType);
       }
       this.bodyUsed = false;
     }
@@ -444,6 +582,15 @@
       return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     }
     async bytes() { this.bodyUsed = true; return new Uint8Array(this._bodyBytes || Buffer.alloc(0)); }
+    async blob() {
+      this.bodyUsed = true;
+      const type = this.headers.get('content-type') || '';
+      return new g.Blob([this._bodyBytes || Buffer.alloc(0)], { type });
+    }
+    async formData() {
+      this.bodyUsed = true;
+      return parseBodyFormData(this._bodyBytes || Buffer.alloc(0), this.headers.get('content-type'));
+    }
     async text() { this.bodyUsed = true; return (this._bodyBytes || Buffer.alloc(0)).toString('utf8'); }
     async json() { return JSON.parse(await this.text()); }
     clone() { return new Request(this); }
@@ -459,7 +606,15 @@
       this.type = 'default';
       this.bodyUsed = false;
       this._hasBody = body !== null && body !== undefined;
-      this._bodyBytes = this._hasBody ? bodyToBuffer(body) : Buffer.alloc(0);
+      if (this._hasBody) {
+        const payload = bodyToPayload(body);
+        this._bodyBytes = payload.bytes;
+        if (payload.contentType && !this.headers.has('content-type')) {
+          this.headers.set('content-type', payload.contentType);
+        }
+      } else {
+        this._bodyBytes = Buffer.alloc(0);
+      }
       this._bodyStream = undefined;
     }
     get body() {
@@ -480,6 +635,15 @@
       return this._bodyBytes.buffer.slice(this._bodyBytes.byteOffset, this._bodyBytes.byteOffset + this._bodyBytes.byteLength);
     }
     async bytes() { this.bodyUsed = true; return new Uint8Array(this._bodyBytes); }
+    async blob() {
+      this.bodyUsed = true;
+      const type = this.headers.get('content-type') || '';
+      return new g.Blob([this._bodyBytes], { type });
+    }
+    async formData() {
+      this.bodyUsed = true;
+      return parseBodyFormData(this._bodyBytes, this.headers.get('content-type'));
+    }
     async text() { this.bodyUsed = true; return this._bodyBytes.toString('utf8'); }
     async json() { return JSON.parse(await this.text()); }
     clone() {

@@ -428,3 +428,107 @@ main().catch((e) => { console.error(e); process.exit(1); });
     .unwrap();
     assert_ab_file(&exit_script, &[], 5, Some("exiting\n"));
 }
+
+#[test]
+fn ab_dom_exception_blob_file_formdata_and_message_channel() {
+    let tmp = TempDir::new("web_primitives");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import http from 'node:http';
+import { Blob as BufBlob, File as BufFile } from 'node:buffer';
+import { MessageChannel as WtMC, MessagePort as WtMP } from 'node:worker_threads';
+
+async function main() {
+  const domErr = new DOMException('aborted', 'AbortError');
+  const sig = AbortSignal.abort();
+  let atobErrName = null;
+  let atobIsDom = false;
+  try { atob('!!!'); } catch (e) { atobErrName = e.name; atobIsDom = e instanceof DOMException; }
+  let cloneErrName = null;
+  let cloneIsDom = false;
+  try { structuredClone(() => {}); } catch (e) { cloneErrName = e.name; cloneIsDom = e instanceof DOMException; }
+
+  const blob = new Blob(['Hello, ', new Uint8Array([119, 111, 114, 108, 100])], { type: 'Text/Plain' });
+  const sliced = blob.slice(7, 12, 'application/octet-stream');
+  const file = new File([blob, '!'], 'greet.txt', { type: 'text/plain', lastModified: 1700000000000 });
+  const clonedFile = structuredClone(file);
+
+  const fd = new FormData();
+  fd.append('k', 'v1');
+  fd.append('k', 'v2');
+  fd.set('single', 'first');
+  fd.append('single', 'dup');
+  fd.set('single', 'replaced');
+  fd.append('upload', file);
+
+  // Roundtrip multipart/form-data over HTTP + fetch
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': req.headers['content-type'] });
+      res.end(Buffer.concat(chunks));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const resp = await fetch(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: fd });
+  const parsedFd = await resp.formData();
+  const uploaded = parsedFd.get('upload');
+  const uploadedText = await uploaded.text();
+  await new Promise((r) => srv.close(r));
+
+  // URL-encoded FormData via Response.formData()
+  const urlResp = new Response(new URLSearchParams({ a: '1', b: 'two words' }));
+  const urlFd = await urlResp.formData();
+
+  // Blob via Response.blob()
+  const blobResp = new Response(new Blob(['abc'], { type: 'text/plain' }));
+  const gotBlob = await blobResp.blob();
+
+  // Global MessageChannel / MessagePort (EventTarget + Node EventEmitter compat)
+  const mc = new MessageChannel();
+  const mcGot = await new Promise((resolve) => {
+    const seen = [];
+    mc.port2.addEventListener('message', (ev) => {
+      seen.push(['ev', ev instanceof MessageEvent, ev.data.n]);
+      if (seen.length === 2) resolve(seen);
+    });
+    mc.port2.on('message', (val) => {
+      seen.push(['on', val.n]);
+      if (seen.length === 2) resolve(seen);
+    });
+    mc.port1.postMessage({ n: 42 });
+  });
+  mc.port1.close();
+  mc.port2.close();
+
+  const ce = new CloseEvent('close', { code: 1000, reason: 'bye', wasClean: true });
+
+  console.log(JSON.stringify({
+    domErr: [domErr instanceof Error, domErr.name, domErr.message, domErr.code, DOMException.ABORT_ERR],
+    sigAbort: [sig.reason instanceof DOMException, sig.reason.name],
+    atobErr: [atobErrName, atobIsDom],
+    cloneErr: [cloneErrName, cloneIsDom],
+    blobEq: Blob === BufBlob && File === BufFile,
+    blobInfo: [blob.size, blob.type, await blob.text(), await sliced.text(), sliced.type],
+    fileInfo: [file instanceof Blob, file.name, file.size, file.lastModified, await file.text()],
+    clonedFile: [clonedFile instanceof File, clonedFile.name, clonedFile.lastModified, await clonedFile.text()],
+    fdAllK: parsedFd.getAll('k'),
+    fdSingle: parsedFd.get('single'),
+    uploaded: [uploaded instanceof File, uploaded.name, uploaded.type, uploadedText],
+    urlFd: [urlFd.get('a'), urlFd.get('b')],
+    gotBlob: [gotBlob.type, await gotBlob.text()],
+    mcSame: MessageChannel === WtMC && MessagePort === WtMP,
+    mcGot,
+    ce: [ce.code, ce.reason, ce.wasClean],
+  }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
