@@ -186,6 +186,7 @@ pub const WEB_EXTRA_GLOBALS: &[&str] = &[
     "Request",
     "Response",
     "fetch",
+    "WebSocket",
 ];
 
 /// Single source of truth mapping negative `sho.ring_enter` status codes and

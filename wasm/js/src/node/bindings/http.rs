@@ -1095,3 +1095,224 @@ pub(super) fn b_http_frame_chunk(
     }
     alloc_buffer(rt, out)
 }
+
+/// Maximum single WebSocket frame payload accepted by `wsDecodeFrame` (64 MiB).
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Encodes a single RFC 6455 WebSocket frame.
+///
+/// Arguments: `(opcode: i32, payload: BufferSource | null, fin: bool, maskKey: BufferSource | null)`
+pub(super) fn b_ws_encode_frame(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let opcode = arg_u32(rt, args, 0, 0)?;
+    if opcode > 0x0f {
+        rt.throw_range_error("Invalid WebSocket opcode");
+        return Err(JsThrow);
+    }
+    let fin = arg_bool(rt, args, 2);
+    let payload_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let payload_borrowed = if payload_val.is_null() || payload_val.is_undefined() {
+        None
+    } else {
+        borrow_js_bytes(rt, payload_val)
+    };
+    let payload_len = payload_borrowed.map_or(0, |(_, lo, hi)| hi - lo);
+    if opcode >= 0x08 && (!fin || payload_len > 125) {
+        rt.throw_range_error("WebSocket control frames must be unfragmented and <= 125 bytes");
+        return Err(JsThrow);
+    }
+    let mask_val = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
+    let mask_key: Option<[u8; 4]> = if mask_val.is_null() || mask_val.is_undefined() {
+        None
+    } else if let Some((mref, mlo, mhi)) = borrow_js_bytes(rt, mask_val)
+        && mhi - mlo == 4
+    {
+        let s = js_buf_slice(rt, mref, mlo, mhi);
+        Some([s[0], s[1], s[2], s[3]])
+    } else {
+        rt.throw_type_error("WebSocket mask key must be 4 bytes");
+        return Err(JsThrow);
+    };
+
+    let mask_bit = if mask_key.is_some() { 0x80u8 } else { 0x00u8 };
+    let hdr_extra = if payload_len < 126 {
+        0
+    } else if payload_len <= 0xffff {
+        2
+    } else {
+        8
+    };
+    let mask_len = if mask_key.is_some() { 4 } else { 0 };
+    let mut out = Vec::with_capacity(2 + hdr_extra + mask_len + payload_len);
+    out.push((if fin { 0x80 } else { 0x00 }) | (opcode as u8));
+    if payload_len < 126 {
+        out.push(mask_bit | (payload_len as u8));
+    } else if payload_len <= 0xffff {
+        out.push(mask_bit | 126);
+        out.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    } else {
+        out.push(mask_bit | 127);
+        out.extend_from_slice(&(payload_len as u64).to_be_bytes());
+    }
+    if let Some(mk) = mask_key {
+        out.extend_from_slice(&mk);
+    }
+    if let Some((pref, plo, phi)) = payload_borrowed {
+        let src = js_buf_slice(rt, pref, plo, phi);
+        if let Some(mk) = mask_key {
+            let start = out.len();
+            out.extend_from_slice(src);
+            for (i, byte) in out[start..].iter_mut().enumerate() {
+                *byte ^= mk[i & 3];
+            }
+        } else {
+            out.extend_from_slice(src);
+        }
+    }
+    alloc_buffer(rt, out)
+}
+
+/// Decodes one RFC 6455 WebSocket frame from `buf[offset..]`.
+///
+/// Arguments: `(buf: BufferSource, offset: i32, expectMasked: bool)`
+/// Returns `null` if incomplete, or `{ fin, opcode, payload, nextOff }`.
+pub(super) fn b_ws_decode_frame(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let buf_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some((bref, blo, bhi)) = borrow_js_bytes(rt, buf_val) else {
+        rt.throw_type_error("wsDecodeFrame: expected BufferSource");
+        return Err(JsThrow);
+    };
+    let off = arg_u32(rt, args, 1, 0)? as usize;
+    let expect_masked = arg_bool(rt, args, 2);
+    let data = js_buf_slice(rt, bref, blo, bhi);
+    if off >= data.len() || data.len() - off < 2 {
+        return Ok(JsValue::NULL);
+    }
+    let slice = &data[off..];
+    let b0 = slice[0];
+    let b1 = slice[1];
+    let fin = (b0 & 0x80) != 0;
+    let rsv = b0 & 0x70;
+    let opcode = b0 & 0x0f;
+    let masked = (b1 & 0x80) != 0;
+
+    if rsv != 0 {
+        return Err(throw_msg_error(
+            rt,
+            "WebSocket protocol error: non-zero RSV bits",
+        ));
+    }
+    if matches!(opcode, 3..=7 | 11..=15) {
+        return Err(throw_msg_error(
+            rt,
+            "WebSocket protocol error: reserved opcode",
+        ));
+    }
+    if masked != expect_masked {
+        return Err(throw_msg_error(
+            rt,
+            "WebSocket protocol error: unexpected frame mask bit",
+        ));
+    }
+
+    let mut pos = 2usize;
+    let payload_len: usize = match b1 & 0x7f {
+        n @ 0..=125 => n as usize,
+        126 => {
+            if slice.len() < pos + 2 {
+                return Ok(JsValue::NULL);
+            }
+            let len = u16::from_be_bytes([slice[pos], slice[pos + 1]]) as usize;
+            pos += 2;
+            len
+        }
+        _ => {
+            if slice.len() < pos + 8 {
+                return Ok(JsValue::NULL);
+            }
+            let raw = u64::from_be_bytes([
+                slice[pos],
+                slice[pos + 1],
+                slice[pos + 2],
+                slice[pos + 3],
+                slice[pos + 4],
+                slice[pos + 5],
+                slice[pos + 6],
+                slice[pos + 7],
+            ]);
+            pos += 8;
+            if (raw & (1u64 << 63)) != 0 || raw > MAX_WS_FRAME_BYTES as u64 {
+                return Err(throw_msg_error(
+                    rt,
+                    "WebSocket protocol error: invalid or oversized payload length",
+                ));
+            }
+            raw as usize
+        }
+    };
+
+    if opcode >= 0x08 && (!fin || payload_len > 125) {
+        return Err(throw_msg_error(
+            rt,
+            "WebSocket protocol error: invalid control frame",
+        ));
+    }
+    if payload_len > MAX_WS_FRAME_BYTES {
+        return Err(throw_msg_error(
+            rt,
+            "WebSocket frame exceeds maximum allowed size",
+        ));
+    }
+
+    let mask_key = if masked {
+        if slice.len() < pos + 4 {
+            return Ok(JsValue::NULL);
+        }
+        let mk = [slice[pos], slice[pos + 1], slice[pos + 2], slice[pos + 3]];
+        pos += 4;
+        Some(mk)
+    } else {
+        None
+    };
+
+    let Some(frame_end) = pos.checked_add(payload_len) else {
+        return Err(throw_msg_error(rt, "WebSocket frame length overflow"));
+    };
+    if slice.len() < frame_end {
+        return Ok(JsValue::NULL);
+    }
+
+    let mut payload = slice[pos..frame_end].to_vec();
+    if let Some(mk) = mask_key {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mk[i & 3];
+        }
+    }
+    let next_off = off + frame_end;
+
+    let mut rt = rt.shadow_scope();
+    let payload_buf = alloc_buffer(&mut rt, payload)?;
+    rt.root(payload_buf)?;
+    let obj = rt.alloc_ordinary_object();
+    let obj_ref = obj.as_object_ref().unwrap();
+    rt.root(obj)?;
+    set_prop(&mut rt, obj_ref, "fin", JsValue::from_bool(fin));
+    set_prop(&mut rt, obj_ref, "opcode", JsValue::from_i32(opcode as i32));
+    set_prop(&mut rt, obj_ref, "payload", payload_buf);
+    set_prop(
+        &mut rt,
+        obj_ref,
+        "nextOff",
+        JsValue::from_number(next_off as f64),
+    );
+    Ok(obj)
+}

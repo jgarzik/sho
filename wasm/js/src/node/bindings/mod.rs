@@ -28,7 +28,7 @@ use fs::{
 };
 use http::{
     b_http_collect_headers, b_http_format_head, b_http_frame_chunk, b_http_parse_chunked,
-    b_http_parse_head, b_http_validate_header,
+    b_http_parse_head, b_http_validate_header, b_ws_decode_frame, b_ws_encode_frame,
 };
 use net::{
     b_dns_resolve, b_io_cancel, b_io_set_ref, b_net_accept_start, b_net_addr, b_net_connect,
@@ -1526,13 +1526,15 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "ioSetRef", b_io_set_ref, 2);
     register_binding_fn(rt, r, "dnsResolve", b_dns_resolve, 3);
 
-    // HTTP/1.1 native parser & wire framing
+    // HTTP/1.1 native parser & wire framing + RFC 6455 WebSocket frames
     register_binding_fn(rt, r, "httpValidateHeader", b_http_validate_header, 2);
     register_binding_fn(rt, r, "httpCollectHeaders", b_http_collect_headers, 1);
     register_binding_fn(rt, r, "httpParseHead", b_http_parse_head, 3);
     register_binding_fn(rt, r, "httpParseChunked", b_http_parse_chunked, 2);
     register_binding_fn(rt, r, "httpFormatHead", b_http_format_head, 5);
     register_binding_fn(rt, r, "httpFrameChunk", b_http_frame_chunk, 3);
+    register_binding_fn(rt, r, "wsEncodeFrame", b_ws_encode_frame, 4);
+    register_binding_fn(rt, r, "wsDecodeFrame", b_ws_decode_frame, 3);
 
     // Subprocess
     register_binding_fn(rt, r, "procSpawn", b_proc_spawn, 7);

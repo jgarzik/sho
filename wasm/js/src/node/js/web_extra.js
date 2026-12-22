@@ -804,4 +804,391 @@
     }
     return internal.fetchTransport(input, init);
   });
+
+  // -------------------------------------------------------------------------
+  // WHATWG RFC 6455 WebSocket Client (`ws://` and `wss://`)
+  // -------------------------------------------------------------------------
+  const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+  const WS_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+  function isValidCloseCode(code) {
+    if (code === 1000 || code === 1001 || code === 1002 || code === 1003
+        || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999)) {
+      return true;
+    }
+    return false;
+  }
+
+  class WebSocket extends g.EventTarget {
+    constructor(url, protocols = []) {
+      super();
+      let parsed;
+      try {
+        parsed = new g.URL(String(url));
+      } catch (_) {
+        throw new g.DOMException(`Invalid WebSocket URL: ${String(url)}`, 'SyntaxError');
+      }
+      if (parsed.hash) {
+        throw new g.DOMException('WebSocket URL must not contain a fragment', 'SyntaxError');
+      }
+      if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+      else if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+      if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+        throw new g.DOMException(`Unsupported WebSocket protocol: ${parsed.protocol}`, 'SyntaxError');
+      }
+
+      const protoList = typeof protocols === 'string'
+        ? [protocols]
+        : Array.from(protocols || [], (p) => String(p));
+      const seenProtos = new Set();
+      for (const p of protoList) {
+        if (!p || !WS_TOKEN_RE.test(p) || seenProtos.has(p)) {
+          throw new g.DOMException(`Invalid or duplicate WebSocket subprotocol: ${p}`, 'SyntaxError');
+        }
+        seenProtos.add(p);
+      }
+
+      this._url = parsed.href;
+      this._origin = parsed.origin;
+      this._readyState = 0; // CONNECTING
+      this._bufferedAmount = 0;
+      this._extensions = '';
+      this._protocol = '';
+      this._binaryType = 'blob';
+      this._socket = null;
+      this._req = null;
+      this._rxBuf = Buffer.alloc(0);
+      this._rxOff = 0;
+      this._fragOpcode = 0;
+      this._fragChunks = null;
+      this._closeSent = false;
+      this._closeFired = false;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+
+      const isWss = parsed.protocol === 'wss:';
+      const transport = internal.loadBuiltin(isWss ? 'https' : 'http');
+      const key = Buffer.from(b.randomBytes(16)).toString('base64');
+      const expectedAccept = Buffer.from(b.cryptoHash('sha1', key + WS_GUID)).toString('base64');
+      const headers = {
+        Upgrade: 'websocket',
+        Connection: 'Upgrade',
+        'Sec-WebSocket-Key': key,
+        'Sec-WebSocket-Version': '13',
+      };
+      if (protoList.length > 0) {
+        headers['Sec-WebSocket-Protocol'] = protoList.join(', ');
+      }
+
+      const req = transport.request({
+        protocol: isWss ? 'https:' : 'http:',
+        hostname: parsed.hostname,
+        port: parsed.port ? Number(parsed.port) : (isWss ? 443 : 80),
+        path: parsed.pathname + parsed.search,
+        method: 'GET',
+        headers,
+        agent: false,
+      });
+      this._req = req;
+
+      const failHandshake = () => {
+        if (this._closeFired) return;
+        this._fireError();
+        this._finishClose(1006, '', false);
+      };
+
+      req.on('upgrade', (res, socket, head) => {
+        const upg = String(res.headers.upgrade || '').toLowerCase();
+        const conn = String(res.headers.connection || '').toLowerCase();
+        const accept = String(res.headers['sec-websocket-accept'] || '').trim();
+        const serverProto = res.headers['sec-websocket-protocol'] || '';
+        const protoOk = protoList.length === 0
+          ? !serverProto
+          : (serverProto !== '' && seenProtos.has(serverProto));
+        if (upg !== 'websocket' || !conn.includes('upgrade') || accept !== expectedAccept || !protoOk) {
+          socket.destroy();
+          failHandshake();
+          return;
+        }
+        if (this._readyState === 2 || this._readyState === 3) {
+          socket.destroy();
+          this._finishClose(1006, '', false);
+          return;
+        }
+        this._socket = socket;
+        this._protocol = serverProto;
+        this._extensions = res.headers['sec-websocket-extensions'] || '';
+        this._readyState = 1; // OPEN
+
+        const openEv = new g.Event('open');
+        if (typeof this.onopen === 'function') this.onopen.call(this, openEv);
+        this.dispatchEvent(openEv);
+
+        socket.on('data', (chunk) => this._onSocketData(chunk));
+        socket.on('end', () => {
+          if (!this._closeFired) this._finishClose(1006, '', false);
+        });
+        socket.on('close', () => {
+          if (!this._closeFired) this._finishClose(1006, '', false);
+        });
+        socket.on('error', () => {
+          if (!this._closeFired) {
+            this._fireError();
+            this._finishClose(1006, '', false);
+          }
+        });
+        if (head && head.length > 0) {
+          this._onSocketData(head);
+        }
+      });
+
+      req.on('response', (res) => {
+        res.resume();
+        failHandshake();
+      });
+      req.on('error', () => {
+        failHandshake();
+      });
+      req.end();
+    }
+
+    get url() { return this._url; }
+    get readyState() { return this._readyState; }
+    get bufferedAmount() { return this._bufferedAmount; }
+    get extensions() { return this._extensions; }
+    get protocol() { return this._protocol; }
+    get binaryType() { return this._binaryType; }
+    set binaryType(v) {
+      if (v === 'blob' || v === 'arraybuffer') this._binaryType = v;
+    }
+
+    _fireError() {
+      const ev = new g.Event('error');
+      if (typeof this.onerror === 'function') this.onerror.call(this, ev);
+      this.dispatchEvent(ev);
+    }
+
+    _finishClose(code, reason, wasClean) {
+      if (this._closeFired) return;
+      this._closeFired = true;
+      this._readyState = 3; // CLOSED
+      if (this._socket) {
+        try { this._socket.destroy(); } catch (_) {}
+        this._socket = null;
+      }
+      const ev = new g.CloseEvent('close', { code, reason, wasClean });
+      if (typeof this.onclose === 'function') this.onclose.call(this, ev);
+      this.dispatchEvent(ev);
+    }
+
+    _sendFrame(opcode, payload, fin = true) {
+      if (!this._socket || this._socket.destroyed) return;
+      const mask = b.randomBytes(4);
+      const frame = b.wsEncodeFrame(opcode, payload, fin, mask);
+      const len = payload ? payload.byteLength : 0;
+      this._bufferedAmount += len;
+      this._socket.write(frame, () => {
+        this._bufferedAmount = Math.max(0, this._bufferedAmount - len);
+      });
+    }
+
+    _failProtocol(closeCode = 1002) {
+      if (this._readyState === 1 && !this._closeSent) {
+        this._closeSent = true;
+        const p = Buffer.alloc(2);
+        p.writeUInt16BE(closeCode, 0);
+        this._sendFrame(8, p, true);
+      }
+      this._fireError();
+      this._finishClose(1006, '', false);
+    }
+
+    _onSocketData(chunk) {
+      if (this._readyState === 3) return;
+      if (this._rxOff >= this._rxBuf.length) {
+        this._rxBuf = chunk;
+        this._rxOff = 0;
+      } else {
+        const rem = this._rxOff === 0 ? this._rxBuf : this._rxBuf.subarray(this._rxOff);
+        this._rxBuf = b.bufConcat([rem, chunk]);
+        this._rxOff = 0;
+      }
+
+      while (this._rxOff < this._rxBuf.length && this._readyState !== 3) {
+        let frame;
+        try {
+          frame = b.wsDecodeFrame(this._rxBuf, this._rxOff, false);
+        } catch (_) {
+          this._failProtocol(1002);
+          return;
+        }
+        if (!frame) break;
+        this._rxOff = frame.nextOff;
+        const { fin, opcode, payload } = frame;
+
+        if (opcode === 9) {
+          // Ping -> immediate Pong echoing payload
+          if (this._readyState === 1) this._sendFrame(10, payload, true);
+          continue;
+        }
+        if (opcode === 10) {
+          // Pong
+          continue;
+        }
+        if (opcode === 8) {
+          // Close frame
+          let code = 1005;
+          let reason = '';
+          if (payload.length === 1) {
+            this._failProtocol(1002);
+            return;
+          }
+          if (payload.length >= 2) {
+            code = payload.readUInt16BE(0);
+            if (!isValidCloseCode(code)) {
+              this._failProtocol(1002);
+              return;
+            }
+            if (payload.length > 2) {
+              try {
+                reason = new g.TextDecoder('utf-8', { fatal: true }).decode(payload.subarray(2));
+              } catch (_) {
+                this._failProtocol(1007);
+                return;
+              }
+            }
+          }
+          if (!this._closeSent) {
+            this._closeSent = true;
+            this._readyState = 2;
+            const reply = payload.length >= 2 ? payload.subarray(0, 2) : Buffer.alloc(0);
+            this._sendFrame(8, reply, true);
+            if (this._socket) {
+              try { this._socket.end(); } catch (_) {}
+            }
+          }
+          this._finishClose(code, reason, true);
+          return;
+        }
+
+        if (opcode === 0) {
+          if (!this._fragChunks) {
+            this._failProtocol(1002);
+            return;
+          }
+          this._fragChunks.push(payload);
+          if (fin) {
+            const full = Buffer.concat(this._fragChunks);
+            const msgOp = this._fragOpcode;
+            this._fragChunks = null;
+            this._fragOpcode = 0;
+            this._deliverMessage(msgOp, full);
+          }
+        } else if (opcode === 1 || opcode === 2) {
+          if (this._fragChunks) {
+            this._failProtocol(1002);
+            return;
+          }
+          if (fin) {
+            this._deliverMessage(opcode, payload);
+          } else {
+            this._fragOpcode = opcode;
+            this._fragChunks = [payload];
+          }
+        } else {
+          this._failProtocol(1002);
+          return;
+        }
+      }
+
+      if (this._rxOff >= this._rxBuf.length) {
+        this._rxBuf = Buffer.alloc(0);
+        this._rxOff = 0;
+      } else if (this._rxOff > 0 && this._rxOff * 2 >= this._rxBuf.length) {
+        this._rxBuf = Buffer.from(this._rxBuf.subarray(this._rxOff));
+        this._rxOff = 0;
+      }
+    }
+
+    _deliverMessage(opcode, payload) {
+      let data;
+      if (opcode === 1) {
+        try {
+          data = new g.TextDecoder('utf-8', { fatal: true }).decode(payload);
+        } catch (_) {
+          this._failProtocol(1007);
+          return;
+        }
+      } else if (this._binaryType === 'arraybuffer') {
+        data = payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+      } else {
+        data = new g.Blob([payload]);
+      }
+      const ev = new g.MessageEvent('message', { data, origin: this._origin });
+      if (typeof this.onmessage === 'function') this.onmessage.call(this, ev);
+      this.dispatchEvent(ev);
+    }
+
+    send(data) {
+      if (this._readyState === 0) {
+        throw new g.DOMException('WebSocket is still in CONNECTING state', 'InvalidStateError');
+      }
+      if (this._readyState !== 1) return;
+      if (typeof data === 'string') {
+        this._sendFrame(1, Buffer.from(data, 'utf8'), true);
+      } else if (data instanceof g.Blob) {
+        this._sendFrame(2, data._bytes, true);
+      } else if (data instanceof ArrayBuffer) {
+        this._sendFrame(2, new Uint8Array(data), true);
+      } else if (ArrayBuffer.isView(data)) {
+        this._sendFrame(2, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), true);
+      } else {
+        this._sendFrame(1, Buffer.from(String(data), 'utf8'), true);
+      }
+    }
+
+    close(code, reason) {
+      if (code !== undefined) {
+        const n = Number(code);
+        if (!Number.isInteger(n) || (n !== 1000 && (n < 3000 || n > 4999))) {
+          throw new g.DOMException(`Invalid WebSocket close code: ${code}`, 'InvalidAccessError');
+        }
+        code = n;
+      }
+      let reasonBytes = null;
+      if (reason !== undefined) {
+        reasonBytes = Buffer.from(String(reason), 'utf8');
+        if (reasonBytes.length > 123) {
+          throw new g.DOMException('WebSocket close reason exceeds 123 UTF-8 bytes', 'SyntaxError');
+        }
+      }
+      if (this._readyState === 2 || this._readyState === 3) return;
+      if (this._readyState === 0) {
+        this._readyState = 2;
+        if (this._req) {
+          try { this._req.destroy(); } catch (_) {}
+        }
+        return;
+      }
+      this._readyState = 2; // CLOSING
+      if (!this._closeSent) {
+        this._closeSent = true;
+        let payload = Buffer.alloc(0);
+        if (code !== undefined) {
+          const rLen = reasonBytes ? reasonBytes.length : 0;
+          payload = Buffer.alloc(2 + rLen);
+          payload.writeUInt16BE(code, 0);
+          if (reasonBytes && rLen > 0) reasonBytes.copy(payload, 2);
+        }
+        this._sendFrame(8, payload, true);
+      }
+    }
+  }
+  WebSocket.CONNECTING = WebSocket.prototype.CONNECTING = 0;
+  WebSocket.OPEN = WebSocket.prototype.OPEN = 1;
+  WebSocket.CLOSING = WebSocket.prototype.CLOSING = 2;
+  WebSocket.CLOSED = WebSocket.prototype.CLOSED = 3;
+  internal.installLazyGlobal('WebSocket', WebSocket);
 });

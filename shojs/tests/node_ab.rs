@@ -600,3 +600,143 @@ main().catch((e) => { console.error(e); process.exit(1); });
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_http_upgrade_and_websocket() {
+    let tmp = TempDir::new("ws_upgrade");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import http from 'node:http';
+import crypto from 'node:crypto';
+
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function encodeServerFrame(opcode, payload, fin = true) {
+  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  const b0 = (fin ? 0x80 : 0) | (opcode & 0x0f);
+  if (buf.length < 126) {
+    return Buffer.concat([Buffer.from([b0, buf.length]), buf]);
+  }
+  const hdr = Buffer.alloc(4);
+  hdr[0] = b0;
+  hdr[1] = 126;
+  hdr.writeUInt16BE(buf.length, 2);
+  return Buffer.concat([hdr, buf]);
+}
+
+function decodeClientFrame(buf) {
+  if (buf.length < 2) return null;
+  const opcode = buf[0] & 0x0f;
+  const masked = (buf[1] & 0x80) !== 0;
+  let len = buf[1] & 0x7f;
+  let off = 2;
+  if (len === 126) {
+    if (buf.length < 4) return null;
+    len = buf.readUInt16BE(2);
+    off = 4;
+  }
+  const need = off + (masked ? 4 : 0) + len;
+  if (buf.length < need) return null;
+  const out = Buffer.alloc(len);
+  if (masked) {
+    const mask = buf.subarray(off, off + 4);
+    off += 4;
+    for (let i = 0; i < len; i++) out[i] = buf[off + i] ^ mask[i & 3];
+  } else {
+    buf.copy(out, 0, off, off + len);
+  }
+  return { opcode, payload: out, consumed: need };
+}
+
+async function main() {
+  let sawPingPong = false;
+  const server = http.createServer();
+  server.on('upgrade', (req, socket, head) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+    const proto = (req.headers['sec-websocket-protocol'] || '').split(',')[0].trim();
+    const hdrs = [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+    ];
+    if (proto) hdrs.push(`Sec-WebSocket-Protocol: ${proto}`);
+    hdrs.push('', '');
+    socket.write(hdrs.join('\r\n'));
+
+    let rx = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+    // Send a ping immediately after upgrade to exercise client auto-pong
+    socket.write(encodeServerFrame(9, 'ping-check', true));
+
+    const handle = () => {
+      while (true) {
+        const f = decodeClientFrame(rx);
+        if (!f) break;
+        rx = rx.subarray(f.consumed);
+        if (f.opcode === 10) {
+          sawPingPong = f.payload.toString('utf8') === 'ping-check';
+        } else if (f.opcode === 1) {
+          // Reply with fragmented 2-frame text message
+          const txt = 'echo:' + f.payload.toString('utf8');
+          const mid = Math.floor(txt.length / 2);
+          socket.write(encodeServerFrame(1, txt.slice(0, mid), false));
+          socket.write(encodeServerFrame(0, txt.slice(mid), true));
+        } else if (f.opcode === 2) {
+          socket.write(encodeServerFrame(2, f.payload, true));
+        } else if (f.opcode === 8) {
+          socket.write(encodeServerFrame(8, f.payload, true));
+          socket.end();
+        }
+      }
+    };
+    socket.on('data', (c) => { rx = Buffer.concat([rx, c]); handle(); });
+    if (rx.length > 0) handle();
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+
+  const result = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/chat`, ['chat.v1', 'fallback']);
+    ws.binaryType = 'arraybuffer';
+    const received = [];
+    ws.addEventListener('open', () => {
+      ws.send('hello-ws');
+      ws.send(new Uint8Array([1, 2, 3, 4]));
+      ws.send(new Blob([new Uint8Array([9, 8, 7])]));
+    });
+    ws.addEventListener('message', (ev) => {
+      if (typeof ev.data === 'string') {
+        received.push(['text', ev.data]);
+      } else {
+        received.push(['bin', Array.from(new Uint8Array(ev.data))]);
+      }
+      if (received.length === 3) {
+        ws.close(1000, 'done');
+      }
+    });
+    ws.addEventListener('close', (ev) => {
+      resolve({
+        protocol: ws.protocol,
+        received,
+        closeCode: ev.code,
+        closeReason: ev.reason,
+        wasClean: ev.wasClean,
+        readyState: ws.readyState,
+      });
+    });
+    ws.addEventListener('error', (e) => reject(new Error('ws error: ' + e.type)));
+  });
+
+  await new Promise((r) => server.close(r));
+  console.log(JSON.stringify({ sawPingPong, result }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
