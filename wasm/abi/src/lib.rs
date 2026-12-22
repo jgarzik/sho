@@ -160,6 +160,17 @@ mod tests {
                 broker::SVC_REALPATH,
                 broker::SVC_TTY_INFO,
                 broker::SVC_TTY_SET_RAW,
+                broker::SVC_NET_IF_RESOLVE,
+                broker::SVC_TTY_WATCH_RESIZE,
+            ],
+        );
+        assert_unique(
+            "broker async event tag",
+            &[
+                broker::EVT_WORKER_MSG,
+                broker::EVT_WORKER_EXIT,
+                broker::EVT_WORKER_ERR,
+                broker::EVT_TTY_RESIZE,
             ],
         );
         assert_unique(

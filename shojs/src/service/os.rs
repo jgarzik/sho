@@ -23,13 +23,12 @@ static RAW_TERMIOS_LOCK: Mutex<()> = Mutex::new(());
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAVED_RAW_TERMIOS: SyncCell<MaybeUninit<libc::termios>> =
     SyncCell(UnsafeCell::new(MaybeUninit::uninit()));
-static PREV_RAW_SIGACTIONS: SyncCell<[MaybeUninit<libc::sigaction>; 3]> = SyncCell(UnsafeCell::new(
-    [
+static PREV_RAW_SIGACTIONS: SyncCell<[MaybeUninit<libc::sigaction>; 3]> =
+    SyncCell(UnsafeCell::new([
         MaybeUninit::uninit(),
         MaybeUninit::uninit(),
         MaybeUninit::uninit(),
-    ],
-));
+    ]));
 static RAW_SIGACTIONS_INSTALLED: SyncCell<[bool; 3]> = SyncCell(UnsafeCell::new([false; 3]));
 
 /// Async-signal-safe handler that restores saved stdin `termios` before
@@ -370,8 +369,12 @@ impl HostServiceBroker {
             return Err(ServiceError::new("EIO: failed to create SIGWINCH pipe"));
         }
         // SAFETY: Freshly opened owned pipe descriptors from `pipe2`.
-        let (sig_r, sig_w) =
-            unsafe { (OwnedFd::from_raw_fd(sig_fds[0]), OwnedFd::from_raw_fd(sig_fds[1])) };
+        let (sig_r, sig_w) = unsafe {
+            (
+                OwnedFd::from_raw_fd(sig_fds[0]),
+                OwnedFd::from_raw_fd(sig_fds[1]),
+            )
+        };
         let mut stop_fds = [0i32; 2];
         // SAFETY: Valid 2-element array passed to Linux `pipe2`.
         if unsafe { libc::pipe2(stop_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {

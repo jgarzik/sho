@@ -8,10 +8,9 @@ use super::{
     FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
     FS_OPEN_NOFOLLOW, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW,
     FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_UTIME_NOW, FS_UTIME_OMIT, FS_WRITE_ALL_FLAGS,
-    FS_WRITE_APPEND, FS_WRITE_NONBLOCK, GuestCqe,
-    GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT, IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES,
-    RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM,
-    RING_OK,
+    FS_WRITE_APPEND, FS_WRITE_NONBLOCK, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN,
+    IO_POLL_OUT, IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, RING_EBUFFER_TOO_SMALL, RING_ECANCELED,
+    RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_EPERM, RING_OK,
 };
 use crate::io::{
     BlockingReadError, MAX_FS_PATH_BYTES, OpenHow, RESOLVE_NO_MAGICLINKS, dir_resolve_flag_for,
@@ -499,7 +498,10 @@ pub(super) fn handle_guest_fs_write(
         if rc >= 0 {
             return Ok(Some(GuestCqe::new(sqe.user_data, rc as i32, rc as u32)));
         }
-        return Ok(Some(os_errno_to_cqe(sqe.user_data, crate::io::last_errno())));
+        return Ok(Some(os_errno_to_cqe(
+            sqe.user_data,
+            crate::io::last_errno(),
+        )));
     }
     let offset = sqe.arg;
     if sync_direct && is_regular_file {

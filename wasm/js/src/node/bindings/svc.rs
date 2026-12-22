@@ -6,9 +6,8 @@ use crate::node::{
     SVC_CRYPTO_KEYGEN, SVC_CRYPTO_PBKDF2, SVC_CRYPTO_SCRYPT, SVC_CRYPTO_SIGN, SVC_CRYPTO_VERIFY,
     SVC_OS_INFO, SVC_REALPATH, SVC_TLS_CLIENT_NEW, SVC_TLS_CLOSE, SVC_TLS_FEED, SVC_TLS_SERVER_NEW,
     SVC_TTY_INFO, SVC_TTY_SET_RAW, SVC_TTY_WATCH_RESIZE, SVC_WORKER_POST, SVC_WORKER_SPAWN,
-    SVC_WORKER_TERMINATE,
-    SVC_ZLIB_CLOSE, SVC_ZLIB_FEED, SVC_ZLIB_OP, SVC_ZLIB_OPEN, WireReader, WireWriter,
-    arm_ipc_recv, normalize_posix_path,
+    SVC_WORKER_TERMINATE, SVC_ZLIB_CLOSE, SVC_ZLIB_FEED, SVC_ZLIB_OP, SVC_ZLIB_OPEN, WireReader,
+    WireWriter, arm_ipc_recv, normalize_posix_path,
 };
 use crate::runtime::Runtime;
 use crate::value::{JsResult, JsValue};
@@ -100,13 +99,14 @@ pub(super) fn b_tty_watch_resize(
     let _ = call_svc(rt, SVC_TTY_WATCH_RESIZE, &[]);
     // Ensure `evt_rx` is armed (unrefed unless workers are active) so `EVT_TTY_RESIZE`
     // wakes the event loop without keeping the process alive on its own.
-    let (evt_rx, already_armed, refed) = crate::node::node_state(rt).map_or((0, true, false), |n| {
-        (
-            n.boot().evt_rx,
-            n.evt_rx_ud().is_some(),
-            n.active_refed_workers() > 0,
-        )
-    });
+    let (evt_rx, already_armed, refed) =
+        crate::node::node_state(rt).map_or((0, true, false), |n| {
+            (
+                n.boot().evt_rx,
+                n.evt_rx_ud().is_some(),
+                n.active_refed_workers() > 0,
+            )
+        });
     if evt_rx != 0 && !already_armed {
         let ud = arm_ipc_recv(rt, evt_rx, refed, on_worker_evt_ipc);
         if let Some(node) = crate::node::node_state_mut(rt) {

@@ -104,14 +104,32 @@
     throw err;
   }
 
+  const SANDBOX_VALUE_FLAGS = new Set([
+    '--allow-read', '--allow-write', '--allow-net', '--allow-run', '--allow-env', '--env-file',
+  ]);
+  const SANDBOX_BOOL_FLAGS = new Set([
+    '--deny-all', '--deny-fs', '--deny-net', '--deny-run', '--deny-env',
+  ]);
+
   function enforceSandboxArgv(execArgv) {
     const sb = internal.sandboxArgv;
     if (!Array.isArray(sb) || sb.length === 0) return execArgv;
-    const prefix = [];
-    for (const flag of sb) {
-      if (!execArgv.includes(flag)) prefix.push(flag);
+    // Strip any caller-supplied sandbox flags (both `--flag=val` and `--flag val`)
+    // before prepending the parent's authoritative `sandboxArgv`, so custom
+    // `opts.execArgv` can neither duplicate nor weaken the parent's sandbox.
+    const filtered = [];
+    for (let i = 0; i < execArgv.length; i++) {
+      const tok = execArgv[i];
+      if (SANDBOX_BOOL_FLAGS.has(tok)) continue;
+      if (SANDBOX_VALUE_FLAGS.has(tok)) {
+        i++; // skip paired value argument
+        continue;
+      }
+      const eq = tok.indexOf('=');
+      if (eq !== -1 && SANDBOX_VALUE_FLAGS.has(tok.slice(0, eq))) continue;
+      filtered.push(tok);
     }
-    return prefix.length > 0 ? prefix.concat(execArgv) : execArgv;
+    return sb.concat(filtered);
   }
 
   function makePipeReadable(fd, onEof) {

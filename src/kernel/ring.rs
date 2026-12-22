@@ -1896,8 +1896,14 @@ mod tests {
         )));
         assert!(sqe_flags_valid(&mk(OP_FS_CHMOD, 0)));
         assert!(!sqe_flags_valid(&mk(OP_FS_CHMOD, 1)));
-        assert!(sqe_flags_valid(&mk(OP_FS_WRITE, super::super::FS_WRITE_APPEND)));
-        assert!(sqe_flags_valid(&mk(OP_FS_WRITE, super::super::FS_WRITE_NONBLOCK)));
+        assert!(sqe_flags_valid(&mk(
+            OP_FS_WRITE,
+            super::super::FS_WRITE_APPEND
+        )));
+        assert!(sqe_flags_valid(&mk(
+            OP_FS_WRITE,
+            super::super::FS_WRITE_NONBLOCK
+        )));
         assert!(!sqe_flags_valid(&mk(OP_FS_WRITE, FS_WRITE_ALL_FLAGS + 1)));
         assert!(sqe_flags_valid(&mk(OP_PROC_SPAWN, PROC_SPAWN_ALL_FLAGS)));
         assert!(!sqe_flags_valid(&mk(

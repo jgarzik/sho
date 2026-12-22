@@ -2254,7 +2254,7 @@ async function main() {
   const c1 = fork(path.join(dir, 'net_child.mjs'));
   const m1 = await new Promise((res) => c1.once('message', res));
   await new Promise((res) => c1.on('close', res));
-  const c2 = fork(path.join(dir, 'net_child.mjs'), [], { execArgv: [] });
+  const c2 = fork(path.join(dir, 'net_child.mjs'), [], { execArgv: ['--allow-net=all'] });
   const m2 = await new Promise((res) => c2.once('message', res));
   await new Promise((res) => c2.on('close', res));
   console.log(JSON.stringify({ parentExecArgvHasDenyNet: process.execArgv.includes('--deny-net'), m1, m2 }));

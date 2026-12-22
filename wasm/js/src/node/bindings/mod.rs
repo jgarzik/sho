@@ -781,7 +781,8 @@ pub(super) fn on_async_dns_cb(
     let mut items = Vec::new();
     let saved = rt.shadow.sp();
     while pos < total {
-        let Some((addr, _port, fam, scope_id, step)) = decode_sockaddr_wire_one(&op.buf[pos..total])
+        let Some((addr, _port, fam, scope_id, step)) =
+            decode_sockaddr_wire_one(&op.buf[pos..total])
         else {
             break;
         };

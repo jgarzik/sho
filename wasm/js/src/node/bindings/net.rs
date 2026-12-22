@@ -58,8 +58,8 @@ fn resolve_ipv6_index_to_scope(rt: &Runtime, scope_id: u32) -> String {
     let mut body = [0u8; 5];
     body[0] = 1u8;
     body[1..5].copy_from_slice(&scope_id.to_le_bytes());
-    if let Some(bytes) = crate::node::node_state(rt)
-        .and_then(|n| n.service_call(SVC_NET_IF_RESOLVE, &body).ok())
+    if let Some(bytes) =
+        crate::node::node_state(rt).and_then(|n| n.service_call(SVC_NET_IF_RESOLVE, &body).ok())
         && !bytes.is_empty()
     {
         return String::from_utf8_lossy(&bytes).into_owned();
@@ -235,8 +235,8 @@ pub(super) fn b_net_listen(
     let backlog = u64::from(arg_u32(rt, args, 3, 511)?);
 
     // Encode address BEFORE creating the socket fd so invalid addresses cannot leak an fd.
-    let addr_wire = encode_sockaddr_wire(rt, family as u8, &host, port)
-        .map_err(|e| throw_msg_error(rt, &e))?;
+    let addr_wire =
+        encode_sockaddr_wire(rt, family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
 
     let sock_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_SOCKET,
@@ -379,8 +379,8 @@ pub(super) fn b_net_connect(
     let cb = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
 
     // Encode address BEFORE creating the socket fd so invalid addresses cannot leak an fd.
-    let addr_wire = encode_sockaddr_wire(rt, family as u8, &host, port)
-        .map_err(|e| throw_msg_error(rt, &e))?;
+    let addr_wire =
+        encode_sockaddr_wire(rt, family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
 
     let sock_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_SOCKET,
