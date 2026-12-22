@@ -1,42 +1,154 @@
 # sho
 
-`sho` aims to be the fastest WebAssembly kernel, Node.js-style engine, and
-WASM-based browser for `>= x86-64-v3` hardware.
+`sho` is a pure-Rust `>= x86-64-v3` WebAssembly microkernel and platform stack
+powering four tightly integrated components: an embeddable WebAssembly Core 3.0
+engine (`shoken`), modular zero-C `.wasm` runtime and browser components
+(`shomado`), a fast Node.js/TypeScript runtime (`shojs`), and a default-deny
+headless browser (`websho`).
 
-By targeting modern x86-64 instructions and native OS async I/O directly
-(`io_uring`, soon Windows `IOCP + RIO`), with zero C/C++ runtime dependencies,
-`sho` delivers instant startup, high-throughput I/O, and capability-based
-sandboxing in a small, auditable codebase.
+Instead of shipping separate C++ engines for WebAssembly, JavaScript, HTML,
+CSS, and I/O, `sho` builds every layer in pure Rust on one native kernel and
+runs language and browser subsystems as SFI-isolated WebAssembly components
+over a single completion-ring ABI (`sho.ring_enter`).
+
+```text
++----------------------------------------------------------------------------+
+| Applications & embedders                                                   |
+|   shojs (Node.js / TS / WASI CLI)    websho (sandboxed headless browser)   |
+|   Rust embedders (shoken::Engine, Store, Kernel, CompletionRing, aot)      |
++----------------------------------------------------------------------------+
+                                      |
++----------------------------------------------------------------------------+
+| shomado: modular zero-C .wasm platform components (SFI-isolated guests)    |
+|   js (ES2025/TS) | wasi (0.1-0.3) | dom | html | css | regexp | unicode    |
++----------------------------------------------------------------------------+
+                                      |
+         Shared wire ABI: sho-abi / sho.ring_enter (zero-copy DMA)
+                                      |
++----------------------------------------------------------------------------+
+| shoken: pure-Rust >= x86-64-v3 WebAssembly Core 3.0 microkernel            |
+|   T1 baseline JIT | Cranelift T2 + mid-loop OSR | Static ELF AOT           |
+|   Single-mapping W^X | 8 GiB / Memory64 guard slabs | Default-deny caps    |
+|   Work-stealing SMP fibers | Linux 6.1+ io_uring (Windows IOCP+RIO next)   |
++----------------------------------------------------------------------------+
+```
 
 ## Why sho
 
-- **Instant startup, native speed:** Runtime code pairs a single-pass
-  x86-64-v3 baseline JIT with optimizing Tier-2 compilation and an
-  authenticated disk code cache.
-- **Native async I/O and multicore scaling:** Isolated WebAssembly domains run
-  on preemptive fibers across work-stealing SMP workers backed directly by
-  per-core native async I/O (`io_uring` on Linux 6.1+, with Windows
+- **Zero C/C++ or external WASM runtimes:** Pure Rust from the x86-64-v3 code
+  emitter up through JS, HTML5, CSS, DOM, TLS 1.3, and Protobuf, eliminating
+  native build toolchains (`cc`, `cmake`, `bindgen`) and C++ memory-safety
+  attack surfaces.
+- **Instant startup with tiered native speed:** Built-in components compile
+  ahead of time into static ELF `.text` (`shoken::aot`), while dynamic modules
+  start immediately on a single-pass x86-64-v3 baseline JIT and promote hot
+  code via Cranelift Tier-2, mid-loop OSR, and an authenticated disk cache.
+- **Native async I/O and multicore fibers:** Isolated WebAssembly domains run
+  on preemptive fuel-metered fibers scheduled across work-stealing SMP workers
+  backed directly by per-core Linux 6.1+ `io_uring` (with native Windows
   `IOCP + RIO` planned).
-- **Default-deny capability security:** Strict single-mapping W^X memory,
-  hardware guard pages, and fine-grained filesystem, network, process, and
-  environment sandboxing (`--deny-*` / `--allow-*`).
-- **Standards-first, pure Rust:** Complete WebAssembly Core 3.0 support
-  (including WasmGC and exceptions) and standard ES2025 JavaScript compiled
-  directly to WebAssembly, verified against the official Wasm spec and upstream
-  TC39 Test262 suites.
+- **Default-deny capability security:** Single-mapping W^X arenas, 8 GiB and
+  Memory64 hardware guard slabs, and explicit capability tables enforce
+  fine-grained filesystem, network, process, and environment isolation without
+  ambient host authority.
+- **Standards-first verification:** Validated continuously against the official
+  WebAssembly Core 3.0 spec suite, upstream TC39 Test262, and WHATWG
+  `html5lib-tests` (including live `<script>` / `document.write()` fixtures).
 
-## What's inside
+## Components
 
-| Component | Path | Purpose |
-|---|---|---|
-| `shoken` | root crate | Embeddable WASM Core 3.0 engine and high performance I/O microkernel |
-| `shomado` | `wasm/` | Modular pure-Rust `.wasm` components (JS, WASI, RegExp, Unicode, DOM, HTML, CSS) |
-| `shojs` | `shojs/` | Node.js-compatible CLI runtime with CommonJS/ESM, `node:*` APIs, and sandboxing |
-| `websho` | `websho/` | Sandboxed pure-Rust headless browser (`shoken` + `shomado`) with CLI and WebSocket + Protobuf v1 server |
+### `shoken` — embeddable WASM Core 3.0 engine and I/O microkernel
+
+Root library crate (`shoken`) exposing a curated Rust embedding API (`Engine`,
+`Module`, `Store`, `Kernel`, `CompletionRing`, `CapTable`, `shoken::aot`).
+
+- **Complete WebAssembly Core 3.0:** 100% PIC x86-64-v3 baseline JIT, WasmGC
+  with precise stack-map GC, zero-cost `try_table` exceptions, tail calls,
+  fixed-width and relaxed SIMD, Memory64, and Component Model + WIT
+  validation.
+- **Three compilation tiers:** Zero-cold-start static ELF embedding
+  (`shoken::aot`), single-pass T1 JIT, and background Cranelift Tier-2 with
+  mid-loop OSR and fail-open cached artifacts.
+- **High-throughput async kernel:** Per-core single-issuer `io_uring` workers,
+  lockless `IORING_OP_MSG_RING` wakeups, zero-copy guest linear-memory DMA,
+  and inline `OP_IPC_CALL` service brokers.
+
+### `shomado` — modular pure-Rust `.wasm` platform components
+
+Standalone `wasm32-unknown-unknown` crates under `wasm/` with zero external
+Cargo dependencies on `wasm32`, linked inside `shoken` or embedded via AOT.
+
+- **JavaScript & WASI (`wasm/js`, `wasm/wasi`):** Compiled JS-to-WASM engine
+  supporting ES2025, erasable TypeScript, NaN-boxed GC with hidden-class
+  shapes, and a unified WASI 0.1 / 0.2 / 0.3 Component Model runtime.
+- **Document engine (`wasm/dom`, `wasm/html`, `wasm/css`):** Linked DOM tree,
+  Shadow DOM, MutationObserver, WHATWG HTML5 streaming tokenizer/tree builder,
+  and Selectors Level 4 cascade with incremental computed-style caching.
+- **Text & pattern engines (`wasm/unicode`, `wasm/regexp`):** Unicode 17.0.0
+  property/case-folding tables and an ES2025 RegExp bytecode VM with `v`-flag
+  set operations and strict DoS budgets.
+- **Shared `#![no_std]` wire crates (`wasm/abi`, `wasm/guest`, `wasm/http`):**
+  Single source of truth for ring, broker, SHCP, DOM, and HTTP/1.1 contracts.
+
+### `shojs` — fast, sandboxable Node.js and WASI CLI runtime
+
+Standalone binary (`shojs/`) for running JavaScript, TypeScript, and WASI HTTP
+services with low memory overhead and opt-in capability sandboxing.
+
+- **Node.js & TypeScript workflows:** CommonJS, ESM, automatic ESM detection,
+  synchronous `require(esm)`, built-in `.ts`/`.mts`/`.cts` type stripping,
+  `-c`/`--check` syntax checking, isolated SMP `--test` runner, and an
+  interactive REPL.
+- **Core `node:*` and Web APIs:** `fs`, `net`, `http`/`https` (keep-alive +
+  TLS 1.3 via `rustls`), RFC 6455 `WebSocket`, `dgram`, `crypto`, `zlib`,
+  `child_process.fork`, `worker_threads`, `async_hooks` (`AsyncLocalStorage`),
+  `tty`, `readline`, `fetch`, `Blob`/`File`/`FormData`, and compression
+  streams.
+- **WASI edge serving and sandboxing:** Serve `wasi:http/incoming-handler`
+  components across SMP workers (`--serve`, `--workers`, `--wit`) and restrict
+  any script with `--deny-*`, `--allow-*`, and `--fuel`.
+
+### `websho` — default-deny headless browser for automation and AI agents
+
+Standalone binary (`websho/`) assembling `shoken` with six AOT-embedded
+`shomado` modules (`unicode`, `regexp`, `dom`, `html`, `css`, and
+`js --features browser`).
+
+- **Strict per-navigation domain isolation:** Every navigation runs in a fresh
+  default-deny `shoken` domain with zero guest filesystem, process,
+  environment, or raw-socket capabilities; all HTTP/HTTPS fetches, cookies,
+  and storage flow through a host broker.
+- **Live scripted DOM & CSS:** Executes inline/external `<script>`,
+  `<script type="module">`, `document.write()`, `MutationObserver`,
+  `DOMParser`, `querySelector`, and `getComputedStyle`, passing 100% of
+  upstream `html5lib-tests` `scripted_*.dat` fixtures.
+- **CLI & typed remote control:** Inspect pages one-shot (`--dump-dom`,
+  `--eval`, `--query`, `--wait-idle`) or drive sessions over RFC 6455
+  WebSocket + Protobuf v1 (`--listen`, CSWSH `Origin` rejection, optional
+  `--auth-token`, schema in `interfaces/websho/v1/browser.proto`).
+
+## Performance and standards
+
+Measured on `x86-64-v3` Linux against Node.js `v26.15.0` with byte-exact
+output verification (ratios report `node / shojs`, `>1.0x` means `shojs` is
+faster; see [doc/benchmark.md](doc/benchmark.md) for hardware, methodology,
+sustained I/O, steady-state JIT trade-offs, and reproduction scripts):
+
+| Benchmark | `shojs` | `node` | Speedup |
+| :--- | ---: | ---: | ---: |
+| Cold startup (`print ok`) | 4.31 ms | 17.76 ms | 4.12x |
+| Cold CLI (18-case geomean) | 16.5–18.4 MiB RSS | 45–56 MiB RSS | 2.92x |
+| HTTP/1.1 loopback + `fetch` (50 reqs) | 15.38 ms | 59.14 ms | 3.85x |
+| Node.js workload suite (5/5 wins) | — | — | 1.99x–4.12x |
+| WASI 0.2 HTTP `--serve` (1 worker) | 30,085 req/s (33.2 µs/req) | — | — |
+
+On sustained in-process I/O, `shojs` reaches `0.81x` geomean of Node.js (up to
+`2.27x` faster on bulk loopback TCP); long-running steady-state JS loops trail
+V8 while Layer-A raw WebAssembly kernels reach `0.82x`–`0.84x` of V8 TurboFan.
 
 ## Quick start
 
-Requires Rust 1.96+ on `>= x86-64-v3` (currently Linux 6.1+) with the
+Requires Rust 1.96+ on `>= x86-64-v3` (Linux 6.1+) with the
 `wasm32-unknown-unknown` target:
 
 ```bash
@@ -44,9 +156,7 @@ rustup target add wasm32-unknown-unknown
 cargo build --workspace --release --locked
 ```
 
-Run JavaScript, TypeScript (`.ts`/`.mts`/`.cts`), ES modules, WASI
-0.1/0.2/0.3 components, raw `.wasm` binaries, WIT checks, test suites, or an
-interactive REPL:
+### Run JavaScript, TypeScript, and WASI services (`shojs`)
 
 ```bash
 target/release/shojs -p 'const sq = x => x * x; sq(7)'
@@ -60,40 +170,59 @@ target/release/shojs --wit wit/ --wit-world proxy --serve 127.0.0.1:8080 handler
 target/release/shojs --no-builtins module.wasm
 ```
 
-Run the sandboxed headless browser (`websho`) for one-shot inspection, JS
-evaluation, or remote control over WebSocket + Protobuf (`interfaces/websho/v1/browser.proto`):
+### Drive the sandboxed headless browser (`websho`)
 
 ```bash
 target/release/websho https://example.com --dump-dom
 target/release/websho https://example.com --eval 'document.title'
-target/release/websho --listen 127.0.0.1:9222
+target/release/websho https://example.com --query 'h1'
+target/release/websho --listen 127.0.0.1:9222 --auth-token "$TOKEN"
 ```
 
-Verify the workspace build and tests (see [CONTRIBUTING.md](CONTRIBUTING.md)
-for formatting, lints, and standalone `wasm/*` test commands):
+### Embed `shoken` in Rust
+
+```rust
+use shoken::{Engine, Imports, Instance, InstanceConfig, Val};
+
+let engine = Engine::new();
+let module = engine.compile(&wasm_bytes)?; // or compile_optimized(&wasm_bytes)?
+let mut inst = Instance::instantiate(
+    module,
+    &Imports::new(),
+    InstanceConfig::default(),
+)?;
+let out = inst.call("add", &[Val::I32(20), Val::I32(22)])?;
+assert_eq!(out, vec![Val::I32(42)]);
+```
+
+### Test and verify
 
 ```bash
 cargo test --workspace --release --locked
 ```
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the unified check runner
+(`tools/check.py`), lints, and standalone `wasm/*` test commands.
+
 ## Non-goals
 
 - CPU architectures other than `>= x86-64-v3` (no cross-architecture
   portability layers).
-- C/C++, `*-sys`, or external WebAssembly runtime dependencies in the core
-  engine.
+- C/C++, `*-sys`, native build scripts, or external WebAssembly runtime
+  dependencies in the core stack.
 - A desktop GUI shell.
 
 ## Documentation
 
 | Topic | Document |
-|---|---|
-| Architecture & invariants | [DESIGN.md](DESIGN.md) |
-| Developer setup & test matrix | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| :--- | :--- |
+| Architecture, invariants & boundaries | [DESIGN.md](DESIGN.md) |
+| Developer setup, lints & test matrix | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Benchmarks & Node.js A/B harness | [doc/benchmark.md](doc/benchmark.md) |
 | Open milestones & priorities | [doc/roadmap.md](doc/roadmap.md) |
 | Document engine (`dom`/`html`/`css`) | [doc/document-engine.md](doc/document-engine.md) |
 | Building `shomado` `.wasm` modules | [doc/wasm-modules.md](doc/wasm-modules.md) |
+| Headless browser Protobuf v1 schema | [interfaces/websho/v1/browser.proto](interfaces/websho/v1/browser.proto) |
 | Agent rules & repo invariants | [AGENTS.md](AGENTS.md) |
 
 ## License
