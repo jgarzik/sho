@@ -22,7 +22,8 @@ use crate::core_scan::scan_core_module;
 use crate::host::CoreVal;
 use crate::host::{guest_mem_write, module_call, module_compile, proc_stdio_handles};
 use crate::host_abi::{
-    HostInterface, WasiVersion, req_u32, strip_interface_version, validate_host_core_arity,
+    HostCallCtx, HostInterface, ResolvedHostOp, WasiHostOp, WasiVersion, req_u32,
+    strip_interface_version, validate_host_core_arity,
 };
 use crate::plan::{
     DecodedPlan, HostResourceKind, PlanAliasTarget, PlanCanon, PlanCompInstance, PlanComponent,
@@ -75,9 +76,7 @@ struct LiftedFunc {
 #[derive(Clone, Debug)]
 enum CompFunc {
     Host {
-        iface: HostInterface,
-        version: WasiVersion,
-        name: String,
+        op: ResolvedHostOp,
         sig: Option<ResolvedFuncType>,
     },
     Lifted(Box<LiftedFunc>),
@@ -110,9 +109,7 @@ enum BoundExtern {
 #[derive(Clone, Debug)]
 enum LoweredAction {
     HostCall {
-        iface: HostInterface,
-        version: WasiVersion,
-        name: String,
+        op: ResolvedHostOp,
         sig: Option<ResolvedFuncType>,
         mem_id: Option<u32>,
         realloc_slot: Option<u32>,
@@ -901,9 +898,7 @@ impl ComponentRuntime {
                     }
                 });
                 self.scopes[scope_idx].comp_funcs.push(CompFunc::Host {
-                    iface: HostInterface::Unknown,
-                    version: WasiVersion::V02,
-                    name: name.to_owned(),
+                    op: ResolvedHostOp::resolve(HostInterface::Unknown, WasiVersion::V02, name),
                     sig,
                 });
             }
@@ -1015,9 +1010,7 @@ impl ComponentRuntime {
                     ) => {
                         let sig = func_sigs.get(&name).cloned();
                         self.scopes[scope_idx].comp_funcs.push(CompFunc::Host {
-                            iface,
-                            version,
-                            name,
+                            op: ResolvedHostOp::resolve(iface, version, &name),
                             sig,
                         });
                     }
@@ -1234,15 +1227,8 @@ impl ComponentRuntime {
                 let mem_id = resolve_mem(scope, opts.memory);
                 let realloc_slot = resolve_fn(scope, opts.realloc);
                 let action = match cf {
-                    CompFunc::Host {
-                        iface,
-                        version,
-                        name,
-                        sig,
-                    } => LoweredAction::HostCall {
-                        iface,
-                        version,
-                        name,
+                    CompFunc::Host { op, sig } => LoweredAction::HostCall {
+                        op,
                         sig,
                         mem_id,
                         realloc_slot,
@@ -2427,9 +2413,7 @@ impl ComponentRuntime {
                 Ok(DispatchStep::Done(Vec::new()))
             }
             LoweredAction::HostCall {
-                iface,
-                version,
-                name,
+                op,
                 sig,
                 mem_id,
                 realloc_slot,
@@ -2437,16 +2421,8 @@ impl ComponentRuntime {
                 is_async,
             } => {
                 if let Some(ref s) = sig {
-                    validate_host_core_arity(
-                        s,
-                        is_async,
-                        args.len(),
-                        &format!("{iface:?}::{name}"),
-                    )?;
+                    validate_host_core_arity(s, is_async, args.len(), &op.display_label())?;
                 }
-                // For `canon lower ... async`, Canonical ABI spills params into
-                // a single indirect tuple pointer above `MAX_FLAT_ASYNC_PARAMS = 4`,
-                // and ALWAYS passes a trailing `retptr` whenever `sig.result` is Some.
                 let mut unpacked_buf: Option<Vec<CoreVal>> = None;
                 let mut async_retptr: Option<u32> = None;
                 if is_async && let Some(ref s) = sig {
@@ -2457,11 +2433,15 @@ impl ComponentRuntime {
                         } else {
                             1
                         };
-                        let rp = req_u32(args, rp_idx)
-                            .map_err(|_| format!("missing async retptr for `{iface:?}::{name}`"))?;
+                        let rp = req_u32(args, rp_idx).map_err(|_| {
+                            format!("missing async retptr for `{}`", op.display_label())
+                        })?;
                         let (_, ralign) = size_align(rty)?;
                         if !rp.is_multiple_of(ralign) {
-                            return Err(format!("misaligned async retptr for `{iface:?}::{name}`"));
+                            return Err(format!(
+                                "misaligned async retptr for `{}`",
+                                op.display_label()
+                            ));
                         }
                         Some(rp)
                     } else {
@@ -2470,7 +2450,10 @@ impl ComponentRuntime {
                     async_retptr = retptr;
                     if flat_param_len > MAX_FLAT_ASYNC_PARAMS {
                         let params_ptr = req_u32(args, 0).map_err(|_| {
-                            format!("missing indirect async params ptr for `{iface:?}::{name}`")
+                            format!(
+                                "missing indirect async params ptr for `{}`",
+                                op.display_label()
+                            )
                         })?;
                         unpacked_buf = Some(unpack_async_indirect_params_to_flat(
                             mem_id, &s.params, params_ptr, retptr,
@@ -2478,71 +2461,23 @@ impl ComponentRuntime {
                     }
                 }
                 let call_args: &[CoreVal] = unpacked_buf.as_deref().unwrap_or(args);
-
-                let step = if version == WasiVersion::V03 {
-                    if iface.is_http() {
-                        crate::http03::dispatch_wasi_http_03(
-                            self,
-                            iface,
-                            &name,
-                            mem_id,
-                            realloc_slot,
-                            encoding,
-                            is_async,
-                            call_args,
-                        )?
-                    } else {
-                        crate::wasi03::dispatch_wasi_03(
-                            self,
-                            iface,
-                            &name,
-                            mem_id,
-                            realloc_slot,
-                            encoding,
-                            is_async,
-                            call_args,
-                        )?
+                let host_op = match op {
+                    ResolvedHostOp::Supported(host_op) => host_op,
+                    ResolvedHostOp::Unsupported(label) => {
+                        return Err(format!("unsupported WASI host operation `{label}`"));
                     }
-                } else if iface.is_filesystem() {
-                    crate::fs::dispatch_wasi_filesystem(
-                        self,
-                        iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        call_args,
-                    )?
-                } else if iface.is_sockets() {
-                    crate::sockets::dispatch_wasi_sockets(
-                        self,
-                        iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        call_args,
-                    )?
-                } else if iface.is_http() {
-                    crate::http::dispatch_wasi_http(
-                        self,
-                        iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        call_args,
-                    )?
-                } else {
-                    dispatch_wasi_core(
-                        self,
-                        iface,
-                        &name,
-                        mem_id,
-                        realloc_slot,
-                        encoding,
-                        call_args,
-                    )?
+                };
+                let ctx = HostCallCtx::new(mem_id, realloc_slot, encoding, is_async, call_args);
+
+                let step = match host_op {
+                    WasiHostOp::Core(op) => dispatch_wasi_core(self, op, ctx)?,
+                    WasiHostOp::Fs(op) => crate::fs::dispatch_wasi_filesystem(self, op, ctx)?,
+                    WasiHostOp::Sockets(op) => {
+                        crate::sockets::dispatch_wasi_sockets(self, op, ctx)?
+                    }
+                    WasiHostOp::Http(op) => crate::http::dispatch_wasi_http(self, op, ctx)?,
+                    WasiHostOp::Wasi03(op) => crate::wasi03::dispatch_wasi_03(self, op, ctx)?,
+                    WasiHostOp::Http03(op) => crate::http03::dispatch_wasi_http_03(self, op, ctx)?,
                 };
 
                 if !is_async {

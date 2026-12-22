@@ -21,6 +21,6 @@
     "wasm/js/src/wasm_api.rs": 2864,
     "wasm/regexp/src/parser.rs": 2109,
     "wasm/wasi/src/canon.rs": 2408,
-    "wasm/wasi/src/component.rs": 2732
+    "wasm/wasi/src/component.rs": 2667
   }
 }

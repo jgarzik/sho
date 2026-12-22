@@ -13,7 +13,7 @@ use crate::host::{
     NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR,
     RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, guest_mem_read,
 };
-use crate::host_abi::{HostInterface, req_u32, req_u64};
+use crate::host_abi::{HostCallCtx, ResultWriter, SocketsOp, req_u32, req_u64};
 use crate::ops::net as ops_net;
 use crate::ops::{close_cap_quiet, fd_poll_ready_now};
 use crate::plan::StringEncoding;
@@ -97,41 +97,69 @@ pub fn close_dropped_socket(res: &HostResource) {
 
 pub fn dispatch_wasi_sockets(
     rt: &mut ComponentRuntime,
-    iface: HostInterface,
-    name: &str,
-    mem_id: Option<u32>,
-    realloc: Option<u32>,
-    encoding: StringEncoding,
-    args: &[CoreVal],
+    op: SocketsOp,
+    ctx: HostCallCtx<'_>,
 ) -> Result<DispatchStep, String> {
-    match (iface, name) {
-        (HostInterface::SocketsInstanceNetwork, "instance-network") => {
+    let mem_id = ctx.mem_id;
+    let realloc = ctx.realloc;
+    let encoding = ctx.encoding;
+    let args = ctx.args.as_slice();
+    match op {
+        SocketsOp::InstanceNetwork => {
             let h = rt.resources.insert(HostResource::Network)?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(h as i32)]))
         }
-        (HostInterface::SocketsNetwork, "[resource-drop]network") => {
+        SocketsOp::DropNetwork => {
             let h = req_u32(args, 0)?;
             let _ = rt
                 .resources
                 .drop_resource_matching(h, |r| matches!(r, HostResource::Network))?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        (HostInterface::SocketsIpNameLookup, _) => dispatch_dns(rt, name, mem_id, encoding, args),
-        (HostInterface::SocketsTcpCreateSocket, "create-tcp-socket") => {
+        SocketsOp::ResolveAddresses
+        | SocketsOp::ResolveNextAddress
+        | SocketsOp::ResolveSubscribe
+        | SocketsOp::DropResolveStream => dispatch_dns(rt, op, mem_id, encoding, args),
+        SocketsOp::CreateTcpSocket => {
             create_socket(rt, true, req_u32(args, 0)? as u8, mem_id, req_u32(args, 1)?)
         }
-        (HostInterface::SocketsUdpCreateSocket, "create-udp-socket") => create_socket(
+        SocketsOp::CreateUdpSocket => create_socket(
             rt,
             false,
             req_u32(args, 0)? as u8,
             mem_id,
             req_u32(args, 1)?,
         ),
-        (HostInterface::SocketsTcp, _) => dispatch_tcp(rt, name, mem_id, args),
-        (HostInterface::SocketsUdp, _) => dispatch_udp(rt, name, mem_id, realloc, args),
-        _ => Err(format!(
-            "unsupported WASI sockets interface `{iface:?}::{name}`"
-        )),
+        SocketsOp::DropTcpSocket
+        | SocketsOp::TcpStartBind
+        | SocketsOp::TcpFinishBind
+        | SocketsOp::TcpStartListen
+        | SocketsOp::TcpFinishListen
+        | SocketsOp::TcpStartConnect
+        | SocketsOp::TcpFinishConnect
+        | SocketsOp::TcpAccept
+        | SocketsOp::TcpLocalAddress
+        | SocketsOp::TcpRemoteAddress
+        | SocketsOp::TcpIsListening
+        | SocketsOp::TcpAddressFamily
+        | SocketsOp::TcpSetListenBacklogSize
+        | SocketsOp::TcpKeepAliveEnabled
+        | SocketsOp::TcpSetKeepAliveEnabled
+        | SocketsOp::TcpKeepAliveIdleTime
+        | SocketsOp::TcpSetKeepAliveIdleTime
+        | SocketsOp::TcpKeepAliveInterval
+        | SocketsOp::TcpSetKeepAliveInterval
+        | SocketsOp::TcpKeepAliveCount
+        | SocketsOp::TcpSetKeepAliveCount
+        | SocketsOp::TcpHopLimit
+        | SocketsOp::TcpSetHopLimit
+        | SocketsOp::TcpReceiveBufferSize
+        | SocketsOp::TcpSetReceiveBufferSize
+        | SocketsOp::TcpSendBufferSize
+        | SocketsOp::TcpSetSendBufferSize
+        | SocketsOp::TcpSubscribe
+        | SocketsOp::TcpShutdown => dispatch_tcp(rt, op, mem_id, args),
+        _ => dispatch_udp(rt, op, mem_id, realloc, args),
     }
 }
 
@@ -145,7 +173,9 @@ pub(crate) fn create_socket(
     let af = match family {
         FAMILY_IPV4 => NET_AF_INET,
         FAMILY_IPV6 => NET_AF_INET6,
-        _ => return write_res_err_u32(mem_id, retptr, SOCK_ERR_NOT_SUPPORTED),
+        _ => {
+            return ResultWriter { mem_id, retptr }.err_u32(SOCK_ERR_NOT_SUPPORTED);
+        }
     };
     let stype = if is_tcp {
         NET_SOCK_STREAM
@@ -154,7 +184,9 @@ pub(crate) fn create_socket(
     };
     let cap_handle = match ops_net::socket_open(af | stype) {
         Ok(cap) => cap,
-        Err(cqe) => return write_res_err_u32(mem_id, retptr, cqe_to_sock_error(cqe)),
+        Err(cqe) => {
+            return ResultWriter { mem_id, retptr }.err_u32(cqe_to_sock_error(cqe));
+        }
     };
     if family == FAMILY_IPV6 {
         let _ = set_sockopt_i32(cap_handle, NET_OPT_IPV6_V6ONLY, 1);
@@ -175,7 +207,7 @@ pub(crate) fn create_socket(
         }
     };
     match rt.resources.insert(res) {
-        Ok(h) => write_res_ok_u32(mem_id, retptr, h),
+        Ok(h) => ResultWriter { mem_id, retptr }.ok_u32(h),
         Err(e) => {
             close_cap_quiet(cap_handle);
             Err(e)
@@ -189,13 +221,13 @@ pub(crate) fn create_socket(
 
 fn dispatch_dns(
     rt: &mut ComponentRuntime,
-    name: &str,
+    op: SocketsOp,
     mem_id: Option<u32>,
     encoding: StringEncoding,
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
-    match name {
-        "resolve-addresses" => {
+    match op {
+        SocketsOp::ResolveAddresses => {
             let net_h = req_u32(args, 0)?;
             let host_ptr = req_u32(args, 1)?;
             let host_len = req_u32(args, 2)?;
@@ -206,18 +238,18 @@ fn dispatch_dns(
             let m = mem_id.ok_or_else(|| "missing memory for resolve-addresses".to_owned())?;
             let host = read_cabi_string(m, encoding, host_ptr, host_len)?;
             if host.is_empty() || host.len() > 255 || host.contains('\0') {
-                return write_res_err_u32(mem_id, retptr, SOCK_ERR_INVALID_ARGUMENT);
+                return ResultWriter { mem_id, retptr }.err_u32(SOCK_ERR_INVALID_ARGUMENT);
             }
             let (addrs, err) = resolve_host_to_wasi_ips(&host);
             if err == Some(SOCK_ERR_ACCESS_DENIED) {
-                return write_res_err_u32(mem_id, retptr, SOCK_ERR_ACCESS_DENIED);
+                return ResultWriter { mem_id, retptr }.err_u32(SOCK_ERR_ACCESS_DENIED);
             }
             let h =
                 rt.resources
                     .insert(HostResource::ResolveAddressStream { addrs, pos: 0, err })?;
-            write_res_ok_u32(mem_id, retptr, h)
+            ResultWriter { mem_id, retptr }.ok_u32(h)
         }
-        "[method]resolve-address-stream.resolve-next-address" => {
+        SocketsOp::ResolveNextAddress => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let mut ret = [0u8; 22];
@@ -242,7 +274,7 @@ fn dispatch_dns(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]resolve-address-stream.subscribe" => {
+        SocketsOp::ResolveSubscribe => {
             let h = req_u32(args, 0)?;
             if !matches!(
                 rt.resources.get(h),
@@ -255,16 +287,14 @@ fn dispatch_dns(
                 .insert(HostResource::Pollable(PollableKind::AlwaysReady))?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
         }
-        "[resource-drop]resolve-address-stream" => {
+        SocketsOp::DropResolveStream => {
             let h = req_u32(args, 0)?;
             let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::ResolveAddressStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        _ => Err(format!(
-            "unsupported WASI sockets interface `wasi:sockets/ip-name-lookup::{name}`"
-        )),
+        _ => unreachable!(),
     }
 }
 
@@ -304,12 +334,12 @@ pub(crate) fn resolve_host_to_wasi_ips(host: &str) -> (Vec<[u8; 18]>, Option<u8>
 
 fn dispatch_tcp(
     rt: &mut ComponentRuntime,
-    name: &str,
+    op: SocketsOp,
     mem_id: Option<u32>,
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
-    match name {
-        "[resource-drop]tcp-socket" => {
+    match op {
+        SocketsOp::DropTcpSocket => {
             let h = req_u32(args, 0)?;
             if let Some(res) = rt
                 .resources
@@ -319,7 +349,7 @@ fn dispatch_tcp(
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]tcp-socket.start-bind" => {
+        SocketsOp::TcpStartBind => {
             let h = req_u32(args, 0)?;
             let net_h = req_u32(args, 1)?;
             let retptr = req_u32(args, 14)?;
@@ -328,11 +358,13 @@ fn dispatch_tcp(
             }
             let (cap_handle, family, state) = get_tcp(rt, h)?;
             if state != TcpState::Unbound {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_STATE));
             }
             let wire = match decode_flat_sockaddr(args, 2, family) {
                 Ok(w) => w,
-                Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
+                Err(e) => {
+                    return ResultWriter { mem_id, retptr }.res_unit(Err(e));
+                }
             };
             let _ = set_sockopt_i32(cap_handle, NET_OPT_REUSEADDR, 1);
             let pending_err = ops_net::socket_bind(cap_handle, &wire)
@@ -341,9 +373,9 @@ fn dispatch_tcp(
             if let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) {
                 *state = TcpState::BindPending(pending_err);
             }
-            write_res_unit(mem_id, retptr, Ok(()))
+            ResultWriter { mem_id, retptr }.res_unit(Ok(()))
         }
-        "[method]tcp-socket.finish-bind" => {
+        SocketsOp::TcpFinishBind => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) else {
@@ -352,21 +384,21 @@ fn dispatch_tcp(
             match *state {
                 TcpState::BindPending(None) => {
                     *state = TcpState::Bound;
-                    write_res_unit(mem_id, retptr, Ok(()))
+                    ResultWriter { mem_id, retptr }.res_unit(Ok(()))
                 }
                 TcpState::BindPending(Some(e)) => {
                     *state = TcpState::Unbound;
-                    write_res_unit(mem_id, retptr, Err(e))
+                    ResultWriter { mem_id, retptr }.res_unit(Err(e))
                 }
-                _ => write_res_unit(mem_id, retptr, Err(SOCK_ERR_NOT_IN_PROGRESS)),
+                _ => ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_NOT_IN_PROGRESS)),
             }
         }
-        "[method]tcp-socket.start-listen" => {
+        SocketsOp::TcpStartListen => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, state, backlog) = get_tcp_full(rt, h)?;
             if state != TcpState::Bound {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_STATE));
             }
             let pending_err = ops_net::socket_listen(cap_handle, backlog)
                 .err()
@@ -374,9 +406,9 @@ fn dispatch_tcp(
             if let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) {
                 *state = TcpState::ListenPending(pending_err);
             }
-            write_res_unit(mem_id, retptr, Ok(()))
+            ResultWriter { mem_id, retptr }.res_unit(Ok(()))
         }
-        "[method]tcp-socket.finish-listen" => {
+        SocketsOp::TcpFinishListen => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) else {
@@ -385,16 +417,16 @@ fn dispatch_tcp(
             match *state {
                 TcpState::ListenPending(None) => {
                     *state = TcpState::Listening;
-                    write_res_unit(mem_id, retptr, Ok(()))
+                    ResultWriter { mem_id, retptr }.res_unit(Ok(()))
                 }
                 TcpState::ListenPending(Some(e)) => {
                     *state = TcpState::Bound;
-                    write_res_unit(mem_id, retptr, Err(e))
+                    ResultWriter { mem_id, retptr }.res_unit(Err(e))
                 }
-                _ => write_res_unit(mem_id, retptr, Err(SOCK_ERR_NOT_IN_PROGRESS)),
+                _ => ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_NOT_IN_PROGRESS)),
             }
         }
-        "[method]tcp-socket.start-connect" => {
+        SocketsOp::TcpStartConnect => {
             let h = req_u32(args, 0)?;
             let net_h = req_u32(args, 1)?;
             let retptr = req_u32(args, 14)?;
@@ -403,11 +435,13 @@ fn dispatch_tcp(
             }
             let (cap_handle, family, state) = get_tcp(rt, h)?;
             if !matches!(state, TcpState::Unbound | TcpState::Bound) {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_STATE));
             }
             let wire = match decode_flat_sockaddr(args, 2, family) {
                 Ok(w) => w,
-                Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
+                Err(e) => {
+                    return ResultWriter { mem_id, retptr }.res_unit(Err(e));
+                }
             };
             let pending_err = ops_net::socket_connect(cap_handle, &wire)
                 .err()
@@ -415,9 +449,9 @@ fn dispatch_tcp(
             if let Some(HostResource::TcpSocket { state, .. }) = rt.resources.get_mut(h) {
                 *state = TcpState::ConnectPending(pending_err);
             }
-            write_res_unit(mem_id, retptr, Ok(()))
+            ResultWriter { mem_id, retptr }.res_unit(Ok(()))
         }
-        "[method]tcp-socket.finish-connect" => {
+        SocketsOp::TcpFinishConnect => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, state) = match rt.resources.get(h) {
@@ -465,7 +499,7 @@ fn dispatch_tcp(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]tcp-socket.accept" => {
+        SocketsOp::TcpAccept => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, family, state) = get_tcp(rt, h)?;
@@ -538,7 +572,7 @@ fn dispatch_tcp(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]tcp-socket.local-address" => {
+        SocketsOp::TcpLocalAddress => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, state) = get_tcp(rt, h)?;
@@ -549,53 +583,47 @@ fn dispatch_tcp(
                     | TcpState::Listening
                     | TcpState::Connected
             ) {
-                return write_sockaddr_res(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.sockaddr_res(Err(SOCK_ERR_INVALID_STATE));
             }
-            write_sockaddr_res(
-                mem_id,
-                retptr,
-                get_sockaddr_wasi(cap_handle, NET_SOCKOPT_LOCAL_ADDR),
-            )
+            ResultWriter { mem_id, retptr }
+                .sockaddr_res(get_sockaddr_wasi(cap_handle, NET_SOCKOPT_LOCAL_ADDR))
         }
-        "[method]tcp-socket.remote-address" => {
+        SocketsOp::TcpRemoteAddress => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, state) = get_tcp(rt, h)?;
             if state != TcpState::Connected {
-                return write_sockaddr_res(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.sockaddr_res(Err(SOCK_ERR_INVALID_STATE));
             }
-            write_sockaddr_res(
-                mem_id,
-                retptr,
-                get_sockaddr_wasi(cap_handle, NET_SOCKOPT_PEER_ADDR),
-            )
+            ResultWriter { mem_id, retptr }
+                .sockaddr_res(get_sockaddr_wasi(cap_handle, NET_SOCKOPT_PEER_ADDR))
         }
-        "[method]tcp-socket.is-listening" => {
+        SocketsOp::TcpIsListening => {
             let h = req_u32(args, 0)?;
             let (_, _, state) = get_tcp(rt, h)?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(
                 state == TcpState::Listening,
             ))]))
         }
-        "[method]tcp-socket.address-family" => {
+        SocketsOp::TcpAddressFamily => {
             let h = req_u32(args, 0)?;
             let (_, family, _) = get_tcp(rt, h)?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(family))]))
         }
-        "[method]tcp-socket.set-listen-backlog-size" => {
+        SocketsOp::TcpSetListenBacklogSize => {
             let h = req_u32(args, 0)?;
             let val = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             if val == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let Some(HostResource::TcpSocket { backlog, .. }) = rt.resources.get_mut(h) else {
                 return Err(format!("invalid tcp-socket handle {h}"));
             };
             *backlog = val;
-            write_res_unit(mem_id, retptr, Ok(()))
+            ResultWriter { mem_id, retptr }.res_unit(Ok(()))
         }
-        "[method]tcp-socket.keep-alive-enabled" => {
+        SocketsOp::TcpKeepAliveEnabled => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_tcp(rt, h)?;
@@ -607,97 +635,89 @@ fn dispatch_tcp(
                 }
             }
         }
-        "[method]tcp-socket.set-keep-alive-enabled" => {
+        SocketsOp::TcpSetKeepAliveEnabled => {
             let h = req_u32(args, 0)?;
             let en = req_u32(args, 1)? != 0;
             let retptr = req_u32(args, 2)?;
             let (cap_handle, _, _) = get_tcp(rt, h)?;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, NET_OPT_KEEPALIVE, i32::from(en)),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                NET_OPT_KEEPALIVE,
+                i32::from(en),
+            ))
         }
-        "[method]tcp-socket.keep-alive-idle-time" => {
+        SocketsOp::TcpKeepAliveIdleTime => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_tcp(rt, h)?;
-            write_res_u64(
-                mem_id,
-                retptr,
+            ResultWriter { mem_id, retptr }.res_u64(
                 get_sockopt_i32(cap_handle, NET_OPT_TCP_KEEPIDLE)
                     .map(|s| (s.max(0) as u64).saturating_mul(1_000_000_000)),
             )
         }
-        "[method]tcp-socket.set-keep-alive-idle-time" => {
+        SocketsOp::TcpSetKeepAliveIdleTime => {
             let h = req_u32(args, 0)?;
             let ns = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             if ns == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, _, _) = get_tcp(rt, h)?;
             let secs = (ns.div_ceil(1_000_000_000)).clamp(1, i32::MAX as u64) as i32;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, NET_OPT_TCP_KEEPIDLE, secs),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                NET_OPT_TCP_KEEPIDLE,
+                secs,
+            ))
         }
-        "[method]tcp-socket.keep-alive-interval" => {
+        SocketsOp::TcpKeepAliveInterval => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_tcp(rt, h)?;
-            write_res_u64(
-                mem_id,
-                retptr,
+            ResultWriter { mem_id, retptr }.res_u64(
                 get_sockopt_i32(cap_handle, NET_OPT_TCP_KEEPINTVL)
                     .map(|s| (s.max(0) as u64).saturating_mul(1_000_000_000)),
             )
         }
-        "[method]tcp-socket.set-keep-alive-interval" => {
+        SocketsOp::TcpSetKeepAliveInterval => {
             let h = req_u32(args, 0)?;
             let ns = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             if ns == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, _, _) = get_tcp(rt, h)?;
             let secs = (ns.div_ceil(1_000_000_000)).clamp(1, i32::MAX as u64) as i32;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, NET_OPT_TCP_KEEPINTVL, secs),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                NET_OPT_TCP_KEEPINTVL,
+                secs,
+            ))
         }
-        "[method]tcp-socket.keep-alive-count" => {
+        SocketsOp::TcpKeepAliveCount => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_tcp(rt, h)?;
             match get_sockopt_i32(cap_handle, NET_OPT_TCP_KEEPCNT) {
-                Ok(v) => write_res_ok_u32(mem_id, retptr, v.max(0) as u32),
-                Err(e) => write_res_err_u32(mem_id, retptr, e),
+                Ok(v) => ResultWriter { mem_id, retptr }.ok_u32(v.max(0) as u32),
+                Err(e) => ResultWriter { mem_id, retptr }.err_u32(e),
             }
         }
-        "[method]tcp-socket.set-keep-alive-count" => {
+        SocketsOp::TcpSetKeepAliveCount => {
             let h = req_u32(args, 0)?;
             let cnt = req_u32(args, 1)?;
             let retptr = req_u32(args, 2)?;
             if cnt == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, _, _) = get_tcp(rt, h)?;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(
-                    cap_handle,
-                    NET_OPT_TCP_KEEPCNT,
-                    cnt.min(i32::MAX as u32) as i32,
-                ),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                NET_OPT_TCP_KEEPCNT,
+                cnt.min(i32::MAX as u32) as i32,
+            ))
         }
-        "[method]tcp-socket.hop-limit" => {
+        SocketsOp::TcpHopLimit => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, family, _) = get_tcp(rt, h)?;
@@ -710,69 +730,63 @@ fn dispatch_tcp(
                 }
             }
         }
-        "[method]tcp-socket.set-hop-limit" => {
+        SocketsOp::TcpSetHopLimit => {
             let h = req_u32(args, 0)?;
             let val = req_u32(args, 1)? as u8;
             let retptr = req_u32(args, 2)?;
             if val == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, family, _) = get_tcp(rt, h)?;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, hop_limit_opt(family), i32::from(val)),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                hop_limit_opt(family),
+                i32::from(val),
+            ))
         }
-        "[method]tcp-socket.receive-buffer-size" => {
+        SocketsOp::TcpReceiveBufferSize => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_tcp(rt, h)?;
-            write_res_u64(
-                mem_id,
-                retptr,
-                get_sockopt_i32(cap_handle, NET_OPT_RCVBUF).map(|v| v.max(0) as u64),
-            )
+            ResultWriter { mem_id, retptr }
+                .res_u64(get_sockopt_i32(cap_handle, NET_OPT_RCVBUF).map(|v| v.max(0) as u64))
         }
-        "[method]tcp-socket.set-receive-buffer-size" => {
+        SocketsOp::TcpSetReceiveBufferSize => {
             let h = req_u32(args, 0)?;
             let val = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             if val == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, _, _) = get_tcp(rt, h)?;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, NET_OPT_RCVBUF, val.min(i32::MAX as u64) as i32),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                NET_OPT_RCVBUF,
+                val.min(i32::MAX as u64) as i32,
+            ))
         }
-        "[method]tcp-socket.send-buffer-size" => {
+        SocketsOp::TcpSendBufferSize => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_tcp(rt, h)?;
-            write_res_u64(
-                mem_id,
-                retptr,
-                get_sockopt_i32(cap_handle, NET_OPT_SNDBUF).map(|v| v.max(0) as u64),
-            )
+            ResultWriter { mem_id, retptr }
+                .res_u64(get_sockopt_i32(cap_handle, NET_OPT_SNDBUF).map(|v| v.max(0) as u64))
         }
-        "[method]tcp-socket.set-send-buffer-size" => {
+        SocketsOp::TcpSetSendBufferSize => {
             let h = req_u32(args, 0)?;
             let val = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             if val == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, _, _) = get_tcp(rt, h)?;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, NET_OPT_SNDBUF, val.min(i32::MAX as u64) as i32),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                NET_OPT_SNDBUF,
+                val.min(i32::MAX as u64) as i32,
+            ))
         }
-        "[method]tcp-socket.subscribe" => {
+        SocketsOp::TcpSubscribe => {
             let h = req_u32(args, 0)?;
             let (cap_handle, _, state) = get_tcp(rt, h)?;
             let kind = match state {
@@ -785,34 +799,29 @@ fn dispatch_tcp(
             let ph = rt.resources.insert(HostResource::Pollable(kind))?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
         }
-        "[method]tcp-socket.shutdown" => {
+        SocketsOp::TcpShutdown => {
             let h = req_u32(args, 0)?;
             let how = match req_u32(args, 1)? {
                 0 => NET_SHUT_RD,
                 1 => NET_SHUT_WR,
                 2 => NET_SHUT_RDWR,
                 _ => {
-                    return write_res_unit(
+                    return ResultWriter {
                         mem_id,
-                        req_u32(args, 2)?,
-                        Err(SOCK_ERR_INVALID_ARGUMENT),
-                    );
+                        retptr: req_u32(args, 2)?,
+                    }
+                    .res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
                 }
             };
             let retptr = req_u32(args, 2)?;
             let (cap_handle, _, state) = get_tcp(rt, h)?;
             if state != TcpState::Connected {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_STATE));
             }
-            write_res_unit(
-                mem_id,
-                retptr,
-                ops_net::socket_shutdown(cap_handle, how).map_err(cqe_to_sock_error),
-            )
+            ResultWriter { mem_id, retptr }
+                .res_unit(ops_net::socket_shutdown(cap_handle, how).map_err(cqe_to_sock_error))
         }
-        _ => Err(format!(
-            "unsupported WASI sockets interface `wasi:sockets/tcp::{name}`"
-        )),
+        _ => unreachable!(),
     }
 }
 
@@ -822,13 +831,13 @@ fn dispatch_tcp(
 
 fn dispatch_udp(
     rt: &mut ComponentRuntime,
-    name: &str,
+    op: SocketsOp,
     mem_id: Option<u32>,
     realloc: Option<u32>,
     args: &[CoreVal],
 ) -> Result<DispatchStep, String> {
-    match name {
-        "[resource-drop]udp-socket" => {
+    match op {
+        SocketsOp::DropUdpSocket => {
             let h = req_u32(args, 0)?;
             if let Some(res) = rt
                 .resources
@@ -838,21 +847,21 @@ fn dispatch_udp(
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[resource-drop]incoming-datagram-stream" => {
+        SocketsOp::DropIncomingDatagramStream => {
             let h = req_u32(args, 0)?;
             let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::IncomingDatagramStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[resource-drop]outgoing-datagram-stream" => {
+        SocketsOp::DropOutgoingDatagramStream => {
             let h = req_u32(args, 0)?;
             let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::OutgoingDatagramStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]udp-socket.start-bind" => {
+        SocketsOp::UdpStartBind => {
             let h = req_u32(args, 0)?;
             let net_h = req_u32(args, 1)?;
             let retptr = req_u32(args, 14)?;
@@ -861,11 +870,13 @@ fn dispatch_udp(
             }
             let (cap_handle, family, state) = get_udp(rt, h)?;
             if state != UdpState::Unbound {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_STATE));
             }
             let wire = match decode_flat_sockaddr(args, 2, family) {
                 Ok(w) => w,
-                Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
+                Err(e) => {
+                    return ResultWriter { mem_id, retptr }.res_unit(Err(e));
+                }
             };
             let pending_err = ops_net::socket_bind(cap_handle, &wire)
                 .err()
@@ -873,9 +884,9 @@ fn dispatch_udp(
             if let Some(HostResource::UdpSocket { state, .. }) = rt.resources.get_mut(h) {
                 *state = UdpState::BindPending(pending_err);
             }
-            write_res_unit(mem_id, retptr, Ok(()))
+            ResultWriter { mem_id, retptr }.res_unit(Ok(()))
         }
-        "[method]udp-socket.finish-bind" => {
+        SocketsOp::UdpFinishBind => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let Some(HostResource::UdpSocket { state, .. }) = rt.resources.get_mut(h) else {
@@ -884,16 +895,16 @@ fn dispatch_udp(
             match *state {
                 UdpState::BindPending(None) => {
                     *state = UdpState::Bound;
-                    write_res_unit(mem_id, retptr, Ok(()))
+                    ResultWriter { mem_id, retptr }.res_unit(Ok(()))
                 }
                 UdpState::BindPending(Some(e)) => {
                     *state = UdpState::Unbound;
-                    write_res_unit(mem_id, retptr, Err(e))
+                    ResultWriter { mem_id, retptr }.res_unit(Err(e))
                 }
-                _ => write_res_unit(mem_id, retptr, Err(SOCK_ERR_NOT_IN_PROGRESS)),
+                _ => ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_NOT_IN_PROGRESS)),
             }
         }
-        "[method]udp-socket.stream" => {
+        SocketsOp::UdpStream => {
             let h = req_u32(args, 0)?;
             let has_remote = req_u32(args, 1)? != 0;
             let retptr = req_u32(args, 14)?;
@@ -966,20 +977,17 @@ fn dispatch_udp(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]udp-socket.local-address" => {
+        SocketsOp::UdpLocalAddress => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, state) = get_udp(rt, h)?;
             if !matches!(state, UdpState::Bound | UdpState::Connected) {
-                return write_sockaddr_res(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.sockaddr_res(Err(SOCK_ERR_INVALID_STATE));
             }
-            write_sockaddr_res(
-                mem_id,
-                retptr,
-                get_sockaddr_wasi(cap_handle, NET_SOCKOPT_LOCAL_ADDR),
-            )
+            ResultWriter { mem_id, retptr }
+                .sockaddr_res(get_sockaddr_wasi(cap_handle, NET_SOCKOPT_LOCAL_ADDR))
         }
-        "[method]udp-socket.remote-address" => {
+        SocketsOp::UdpRemoteAddress => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let Some(HostResource::UdpSocket {
@@ -989,17 +997,17 @@ fn dispatch_udp(
                 return Err(format!("invalid udp-socket handle {h}"));
             };
             if *state != UdpState::Connected {
-                return write_sockaddr_res(mem_id, retptr, Err(SOCK_ERR_INVALID_STATE));
+                return ResultWriter { mem_id, retptr }.sockaddr_res(Err(SOCK_ERR_INVALID_STATE));
             }
             let res = remote_addr.ok_or(SOCK_ERR_INVALID_STATE);
-            write_sockaddr_res(mem_id, retptr, res)
+            ResultWriter { mem_id, retptr }.sockaddr_res(res)
         }
-        "[method]udp-socket.address-family" => {
+        SocketsOp::UdpAddressFamily => {
             let h = req_u32(args, 0)?;
             let (_, family, _) = get_udp(rt, h)?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(family))]))
         }
-        "[method]udp-socket.unicast-hop-limit" => {
+        SocketsOp::UdpUnicastHopLimit => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, family, _) = get_udp(rt, h)?;
@@ -1011,69 +1019,63 @@ fn dispatch_udp(
                 }
             }
         }
-        "[method]udp-socket.set-unicast-hop-limit" => {
+        SocketsOp::UdpSetUnicastHopLimit => {
             let h = req_u32(args, 0)?;
             let val = req_u32(args, 1)? as u8;
             let retptr = req_u32(args, 2)?;
             if val == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, family, _) = get_udp(rt, h)?;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, hop_limit_opt(family), i32::from(val)),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                hop_limit_opt(family),
+                i32::from(val),
+            ))
         }
-        "[method]udp-socket.receive-buffer-size" => {
+        SocketsOp::UdpReceiveBufferSize => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_udp(rt, h)?;
-            write_res_u64(
-                mem_id,
-                retptr,
-                get_sockopt_i32(cap_handle, NET_OPT_RCVBUF).map(|v| v.max(0) as u64),
-            )
+            ResultWriter { mem_id, retptr }
+                .res_u64(get_sockopt_i32(cap_handle, NET_OPT_RCVBUF).map(|v| v.max(0) as u64))
         }
-        "[method]udp-socket.set-receive-buffer-size" => {
+        SocketsOp::UdpSetReceiveBufferSize => {
             let h = req_u32(args, 0)?;
             let val = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             if val == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, _, _) = get_udp(rt, h)?;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, NET_OPT_RCVBUF, val.min(i32::MAX as u64) as i32),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                NET_OPT_RCVBUF,
+                val.min(i32::MAX as u64) as i32,
+            ))
         }
-        "[method]udp-socket.send-buffer-size" => {
+        SocketsOp::UdpSendBufferSize => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_udp(rt, h)?;
-            write_res_u64(
-                mem_id,
-                retptr,
-                get_sockopt_i32(cap_handle, NET_OPT_SNDBUF).map(|v| v.max(0) as u64),
-            )
+            ResultWriter { mem_id, retptr }
+                .res_u64(get_sockopt_i32(cap_handle, NET_OPT_SNDBUF).map(|v| v.max(0) as u64))
         }
-        "[method]udp-socket.set-send-buffer-size" => {
+        SocketsOp::UdpSetSendBufferSize => {
             let h = req_u32(args, 0)?;
             let val = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             if val == 0 {
-                return write_res_unit(mem_id, retptr, Err(SOCK_ERR_INVALID_ARGUMENT));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(SOCK_ERR_INVALID_ARGUMENT));
             }
             let (cap_handle, _, _) = get_udp(rt, h)?;
-            write_res_unit(
-                mem_id,
-                retptr,
-                set_sockopt_i32(cap_handle, NET_OPT_SNDBUF, val.min(i32::MAX as u64) as i32),
-            )
+            ResultWriter { mem_id, retptr }.res_unit(set_sockopt_i32(
+                cap_handle,
+                NET_OPT_SNDBUF,
+                val.min(i32::MAX as u64) as i32,
+            ))
         }
-        "[method]udp-socket.subscribe" => {
+        SocketsOp::UdpSubscribe => {
             let h = req_u32(args, 0)?;
             let _ = get_udp(rt, h)?;
             let ph = rt
@@ -1081,7 +1083,7 @@ fn dispatch_udp(
                 .insert(HostResource::Pollable(PollableKind::AlwaysReady))?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
         }
-        "[method]incoming-datagram-stream.receive" => {
+        SocketsOp::IncomingDatagramReceive => {
             let m = mem_id.ok_or_else(|| "missing memory for udp receive".to_owned())?;
             let h = req_u32(args, 0)?;
             let max_results = req_u64(args, 1)?.min(MAX_DATAGRAM_BATCH as u64) as usize;
@@ -1147,7 +1149,7 @@ fn dispatch_udp(
                 val,
             ))
         }
-        "[method]incoming-datagram-stream.subscribe" => {
+        SocketsOp::IncomingDatagramSubscribe => {
             let h = req_u32(args, 0)?;
             let cap_handle = match rt.resources.get(h) {
                 Some(HostResource::IncomingDatagramStream { cap_handle, .. }) => *cap_handle,
@@ -1161,7 +1163,7 @@ fn dispatch_udp(
                 }))?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
         }
-        "[method]outgoing-datagram-stream.check-send" => {
+        SocketsOp::OutgoingDatagramCheckSend => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             if !matches!(
@@ -1170,9 +1172,9 @@ fn dispatch_udp(
             ) {
                 return Err(format!("invalid outgoing-datagram-stream handle {h}"));
             }
-            write_res_u64(mem_id, retptr, Ok(MAX_DATAGRAM_BATCH as u64))
+            ResultWriter { mem_id, retptr }.res_u64(Ok(MAX_DATAGRAM_BATCH as u64))
         }
-        "[method]outgoing-datagram-stream.send" => {
+        SocketsOp::OutgoingDatagramSend => {
             let m = mem_id.ok_or_else(|| "missing memory for udp send".to_owned())?;
             let h = req_u32(args, 0)?;
             let list_ptr = req_u32(args, 1)?;
@@ -1201,7 +1203,8 @@ fn dispatch_udp(
                 let has_addr = rec[8] != 0;
                 if data_len > MAX_DATAGRAM_BYTES {
                     if sent == 0 {
-                        return write_res_u64(mem_id, retptr, Err(SOCK_ERR_DATAGRAM_TOO_LARGE));
+                        return ResultWriter { mem_id, retptr }
+                            .res_u64(Err(SOCK_ERR_DATAGRAM_TOO_LARGE));
                     }
                     break;
                 }
@@ -1213,24 +1216,20 @@ fn dispatch_udp(
                     let wire = match decode_mem_sockaddr(&rec[12..44], family) {
                         Ok(w) => w,
                         Err(e) => {
-                            return write_res_u64(
-                                mem_id,
-                                retptr,
-                                if sent > 0 { Ok(sent) } else { Err(e) },
-                            );
+                            return ResultWriter { mem_id, retptr }.res_u64(if sent > 0 {
+                                Ok(sent)
+                            } else {
+                                Err(e)
+                            });
                         }
                     };
                     if let Some(expected_peer) = remote_addr {
                         if wire_to_wasi_sockaddr(&wire) != Some(expected_peer) {
-                            return write_res_u64(
-                                mem_id,
-                                retptr,
-                                if sent > 0 {
-                                    Ok(sent)
-                                } else {
-                                    Err(SOCK_ERR_INVALID_ARGUMENT)
-                                },
-                            );
+                            return ResultWriter { mem_id, retptr }.res_u64(if sent > 0 {
+                                Ok(sent)
+                            } else {
+                                Err(SOCK_ERR_INVALID_ARGUMENT)
+                            });
                         }
                         ops_net::socket_send(cap_handle, &payload, 0)
                     } else {
@@ -1239,27 +1238,24 @@ fn dispatch_udp(
                 } else if remote_addr.is_some() {
                     ops_net::socket_send(cap_handle, &payload, 0)
                 } else {
-                    return write_res_u64(
-                        mem_id,
-                        retptr,
-                        if sent > 0 {
-                            Ok(sent)
-                        } else {
-                            Err(SOCK_ERR_INVALID_ARGUMENT)
-                        },
-                    );
+                    return ResultWriter { mem_id, retptr }.res_u64(if sent > 0 {
+                        Ok(sent)
+                    } else {
+                        Err(SOCK_ERR_INVALID_ARGUMENT)
+                    });
                 };
                 if let Err(cqe) = send_res {
                     if sent == 0 {
-                        return write_res_u64(mem_id, retptr, Err(cqe_to_sock_error(cqe)));
+                        return ResultWriter { mem_id, retptr }
+                            .res_u64(Err(cqe_to_sock_error(cqe)));
                     }
                     break;
                 }
                 sent += 1;
             }
-            write_res_u64(mem_id, retptr, Ok(sent))
+            ResultWriter { mem_id, retptr }.res_u64(Ok(sent))
         }
-        "[method]outgoing-datagram-stream.subscribe" => {
+        SocketsOp::OutgoingDatagramSubscribe => {
             let h = req_u32(args, 0)?;
             let cap_handle = match rt.resources.get(h) {
                 Some(HostResource::OutgoingDatagramStream { cap_handle, .. }) => *cap_handle,
@@ -1273,9 +1269,7 @@ fn dispatch_udp(
                 }))?;
             Ok(DispatchStep::Done(vec![CoreVal::I32(ph as i32)]))
         }
-        _ => Err(format!(
-            "unsupported WASI sockets interface `wasi:sockets/udp::{name}`"
-        )),
+        _ => unreachable!(),
     }
 }
 
@@ -1468,73 +1462,4 @@ pub fn wire_to_wasi_ip(wire: &[u8]) -> Option<[u8; 18]> {
         }
         _ => None,
     }
-}
-
-fn write_res_unit(
-    mem_id: Option<u32>,
-    retptr: u32,
-    res: Result<(), u8>,
-) -> Result<DispatchStep, String> {
-    let bytes = match res {
-        Ok(()) => [0u8, 0u8],
-        Err(e) => [1u8, e],
-    };
-    write_retptr(mem_id, retptr, &bytes)?;
-    Ok(DispatchStep::Done(Vec::new()))
-}
-
-fn write_res_ok_u32(mem_id: Option<u32>, retptr: u32, val: u32) -> Result<DispatchStep, String> {
-    let mut ret = [0u8; 8];
-    ret[0] = 0;
-    ret[4..8].copy_from_slice(&val.to_le_bytes());
-    write_retptr(mem_id, retptr, &ret)?;
-    Ok(DispatchStep::Done(Vec::new()))
-}
-
-fn write_res_err_u32(mem_id: Option<u32>, retptr: u32, err: u8) -> Result<DispatchStep, String> {
-    let mut ret = [0u8; 8];
-    ret[0] = 1;
-    ret[4] = err;
-    write_retptr(mem_id, retptr, &ret)?;
-    Ok(DispatchStep::Done(Vec::new()))
-}
-
-fn write_res_u64(
-    mem_id: Option<u32>,
-    retptr: u32,
-    res: Result<u64, u8>,
-) -> Result<DispatchStep, String> {
-    let mut ret = [0u8; 16];
-    match res {
-        Ok(v) => {
-            ret[0] = 0;
-            ret[8..16].copy_from_slice(&v.to_le_bytes());
-        }
-        Err(e) => {
-            ret[0] = 1;
-            ret[8] = e;
-        }
-    }
-    write_retptr(mem_id, retptr, &ret)?;
-    Ok(DispatchStep::Done(Vec::new()))
-}
-
-fn write_sockaddr_res(
-    mem_id: Option<u32>,
-    retptr: u32,
-    res: Result<[u8; 32], u8>,
-) -> Result<DispatchStep, String> {
-    let mut ret = [0u8; 36];
-    match res {
-        Ok(addr) => {
-            ret[0] = 0;
-            ret[4..36].copy_from_slice(&addr);
-        }
-        Err(e) => {
-            ret[0] = 1;
-            ret[4] = e;
-        }
-    }
-    write_retptr(mem_id, retptr, &ret)?;
-    Ok(DispatchStep::Done(Vec::new()))
 }

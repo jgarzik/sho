@@ -11,7 +11,7 @@ use crate::host::{
     RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT,
     RING_EPERM, guest_mem_read,
 };
-use crate::host_abi::{HostInterface, req_u32, req_u64};
+use crate::host_abi::{FsOp, HostCallCtx, ResultWriter, req_u32, req_u64};
 use crate::ops::close_cap_quiet;
 use crate::ops::fs as ops_fs;
 use crate::ops::fs::Stat88;
@@ -178,15 +178,15 @@ pub fn close_dropped_descriptor(res: &HostResource) {
 
 pub fn dispatch_wasi_filesystem(
     rt: &mut ComponentRuntime,
-    iface: HostInterface,
-    name: &str,
-    mem_id: Option<u32>,
-    realloc: Option<u32>,
-    encoding: StringEncoding,
-    args: &[CoreVal],
+    op: FsOp,
+    ctx: HostCallCtx<'_>,
 ) -> Result<DispatchStep, String> {
-    match (iface, name) {
-        (HostInterface::FilesystemPreopens, "get-directories") => {
+    let mem_id = ctx.mem_id;
+    let realloc = ctx.realloc;
+    let encoding = ctx.encoding;
+    let args = ctx.args.as_slice();
+    match op {
+        FsOp::PreopensGetDirectories => {
             let m = mem_id.ok_or_else(|| "missing memory for get-directories".to_owned())?;
             let retptr = req_u32(args, 0)?;
             let mut items = Vec::with_capacity(rt.preopens.len());
@@ -227,25 +227,8 @@ pub fn dispatch_wasi_filesystem(
                 crate::canon::CanonVal::List(vals),
             ))
         }
-        (HostInterface::FilesystemTypes, _) => {
-            dispatch_fs_types(rt, name, mem_id, realloc, encoding, args)
-        }
-        _ => Err(format!(
-            "unsupported WASI filesystem interface `{iface:?}::{name}`"
-        )),
-    }
-}
 
-fn dispatch_fs_types(
-    rt: &mut ComponentRuntime,
-    name: &str,
-    mem_id: Option<u32>,
-    realloc: Option<u32>,
-    encoding: StringEncoding,
-    args: &[CoreVal],
-) -> Result<DispatchStep, String> {
-    match name {
-        "filesystem-error-code" => {
+        FsOp::FilesystemErrorCode => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let code = match rt.resources.get(h) {
@@ -259,7 +242,7 @@ fn dispatch_fs_types(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[resource-drop]descriptor" => {
+        FsOp::DropDescriptor => {
             let h = req_u32(args, 0)?;
             if let Some(res) = rt
                 .resources
@@ -269,31 +252,27 @@ fn dispatch_fs_types(
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[resource-drop]directory-entry-stream" => {
+        FsOp::DropDirectoryEntryStream => {
             let h = req_u32(args, 0)?;
             let _ = rt.resources.drop_resource_matching(h, |r| {
                 matches!(r, HostResource::DirectoryEntryStream { .. })
             })?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]descriptor.read-via-stream" => {
+        FsOp::ReadViaStream => {
             let h = req_u32(args, 0)?;
             let offset = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if is_dir || (flags & DFLAG_READ) == 0 {
-                return write_res_err_u32(
-                    mem_id,
-                    retptr,
-                    if is_dir {
-                        FS_ERR_IS_DIRECTORY
-                    } else {
-                        FS_ERR_BAD_DESCRIPTOR
-                    },
-                );
+                return ResultWriter { mem_id, retptr }.err_u32(if is_dir {
+                    FS_ERR_IS_DIRECTORY
+                } else {
+                    FS_ERR_BAD_DESCRIPTOR
+                });
             }
             if offset > i64::MAX as u64 {
-                return write_res_err_u32(mem_id, retptr, FS_ERR_INVALID);
+                return ResultWriter { mem_id, retptr }.err_u32(FS_ERR_INVALID);
             }
             let sh = rt.resources.insert(HostResource::InputStream {
                 kind: InputStreamKind::Fd {
@@ -302,26 +281,22 @@ fn dispatch_fs_types(
                 },
                 closed: false,
             })?;
-            write_res_ok_u32(mem_id, retptr, sh)
+            ResultWriter { mem_id, retptr }.ok_u32(sh)
         }
-        "[method]descriptor.write-via-stream" => {
+        FsOp::WriteViaStream => {
             let h = req_u32(args, 0)?;
             let offset = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if is_dir || (flags & DFLAG_WRITE) == 0 {
-                return write_res_err_u32(
-                    mem_id,
-                    retptr,
-                    if is_dir {
-                        FS_ERR_IS_DIRECTORY
-                    } else {
-                        FS_ERR_BAD_DESCRIPTOR
-                    },
-                );
+                return ResultWriter { mem_id, retptr }.err_u32(if is_dir {
+                    FS_ERR_IS_DIRECTORY
+                } else {
+                    FS_ERR_BAD_DESCRIPTOR
+                });
             }
             if offset > i64::MAX as u64 {
-                return write_res_err_u32(mem_id, retptr, FS_ERR_INVALID);
+                return ResultWriter { mem_id, retptr }.err_u32(FS_ERR_INVALID);
             }
             let sh = rt.resources.insert(HostResource::OutputStream {
                 kind: OutputStreamKind::Fd {
@@ -331,22 +306,18 @@ fn dispatch_fs_types(
                 },
                 closed: false,
             })?;
-            write_res_ok_u32(mem_id, retptr, sh)
+            ResultWriter { mem_id, retptr }.ok_u32(sh)
         }
-        "[method]descriptor.append-via-stream" => {
+        FsOp::AppendViaStream => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if is_dir || (flags & DFLAG_WRITE) == 0 {
-                return write_res_err_u32(
-                    mem_id,
-                    retptr,
-                    if is_dir {
-                        FS_ERR_IS_DIRECTORY
-                    } else {
-                        FS_ERR_BAD_DESCRIPTOR
-                    },
-                );
+                return ResultWriter { mem_id, retptr }.err_u32(if is_dir {
+                    FS_ERR_IS_DIRECTORY
+                } else {
+                    FS_ERR_BAD_DESCRIPTOR
+                });
             }
             let sh = rt.resources.insert(HostResource::OutputStream {
                 kind: OutputStreamKind::Fd {
@@ -356,30 +327,29 @@ fn dispatch_fs_types(
                 },
                 closed: false,
             })?;
-            write_res_ok_u32(mem_id, retptr, sh)
+            ResultWriter { mem_id, retptr }.ok_u32(sh)
         }
-        "[method]descriptor.advise" => {
+        FsOp::Advise => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 4)?;
             let _ = get_descriptor(rt, h)?;
-            write_res_unit(mem_id, retptr, Ok(()))
+            ResultWriter { mem_id, retptr }.res_unit(Ok(()))
         }
-        "[method]descriptor.sync-data" | "[method]descriptor.sync" => {
+        FsOp::Sync { data_only } => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
-            let res = ops_fs::fsync(cap_handle, name == "[method]descriptor.sync-data")
-                .map_err(cqe_to_fs_error);
-            write_res_unit(mem_id, retptr, res)
+            let res = ops_fs::fsync(cap_handle, data_only).map_err(cqe_to_fs_error);
+            ResultWriter { mem_id, retptr }.res_unit(res)
         }
-        "[method]descriptor.get-flags" => {
+        FsOp::GetFlags => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (_, flags, _) = get_descriptor(rt, h)?;
             write_retptr(mem_id, retptr, &[0u8, flags])?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]descriptor.get-type" => {
+        FsOp::GetType => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
@@ -389,29 +359,29 @@ fn dispatch_fs_types(
             }
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]descriptor.set-size" => {
+        FsOp::SetSize => {
             let h = req_u32(args, 0)?;
             let size = req_u64(args, 1)?;
             let retptr = req_u32(args, 2)?;
             let (cap_handle, flags, _) = get_descriptor(rt, h)?;
             if (flags & DFLAG_WRITE) == 0 {
-                return write_res_unit(mem_id, retptr, Err(FS_ERR_BAD_DESCRIPTOR));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(FS_ERR_BAD_DESCRIPTOR));
             }
             let res = ops_fs::truncate(cap_handle, size).map_err(cqe_to_fs_error);
-            write_res_unit(mem_id, retptr, res)
+            ResultWriter { mem_id, retptr }.res_unit(res)
         }
-        "[method]descriptor.set-times" => {
+        FsOp::SetTimes => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 7)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
             let times = match encode_new_timestamps(args, 1, 4) {
                 Ok(t) => t,
-                Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
+                Err(e) => return ResultWriter { mem_id, retptr }.res_unit(Err(e)),
             };
             let res = ops_fs::utimens(cap_handle, &times, None, false).map_err(cqe_to_fs_error);
-            write_res_unit(mem_id, retptr, res)
+            ResultWriter { mem_id, retptr }.res_unit(res)
         }
-        "[method]descriptor.read" => {
+        FsOp::Read => {
             let m = mem_id.ok_or_else(|| "missing memory for descriptor.read".to_owned())?;
             let h = req_u32(args, 0)?;
             let len = req_u64(args, 1)?.min(MAX_IO_CHUNK_BYTES as u64) as usize;
@@ -467,7 +437,7 @@ fn dispatch_fs_types(
                 }
             }
         }
-        "[method]descriptor.write" => {
+        FsOp::Write => {
             let m = mem_id.ok_or_else(|| "missing memory for descriptor.write".to_owned())?;
             let h = req_u32(args, 0)?;
             let ptr = req_u32(args, 1)?;
@@ -506,18 +476,18 @@ fn dispatch_fs_types(
             write_retptr(mem_id, retptr, &ret)?;
             Ok(DispatchStep::Done(Vec::new()))
         }
-        "[method]descriptor.read-directory" => {
+        FsOp::ReadDirectory => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, is_dir) = get_descriptor(rt, h)?;
             if !is_dir {
-                return write_res_err_u32(mem_id, retptr, FS_ERR_NOT_DIRECTORY);
+                return ResultWriter { mem_id, retptr }.err_u32(FS_ERR_NOT_DIRECTORY);
             }
             let mut cookie = 0u64;
             let mut entries = VecDeque::new();
             let mut eof = false;
             if let Err(e) = read_next_dir_batch(cap_handle, &mut cookie, &mut entries, &mut eof) {
-                return write_res_err_u32(mem_id, retptr, e);
+                return ResultWriter { mem_id, retptr }.err_u32(e);
             }
             let sh = rt.resources.insert(HostResource::DirectoryEntryStream {
                 cap_handle,
@@ -525,9 +495,9 @@ fn dispatch_fs_types(
                 entries,
                 eof,
             })?;
-            write_res_ok_u32(mem_id, retptr, sh)
+            ResultWriter { mem_id, retptr }.ok_u32(sh)
         }
-        "[method]directory-entry-stream.read-directory-entry" => {
+        FsOp::ReadDirectoryEntry => {
             let m = mem_id.ok_or_else(|| "missing memory for read-directory-entry".to_owned())?;
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
@@ -587,31 +557,25 @@ fn dispatch_fs_types(
                 }
             }
         }
-        "[method]descriptor.create-directory-at" => {
+        FsOp::CreateDirectoryAt => {
             let h = req_u32(args, 0)?;
             let path_ptr = req_u32(args, 1)?;
             let path_len = req_u32(args, 2)?;
             let retptr = req_u32(args, 3)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if !is_dir || (flags & DFLAG_MUTATE_DIRECTORY) == 0 {
-                return write_res_unit(
-                    mem_id,
-                    retptr,
-                    Err(if !is_dir {
-                        FS_ERR_NOT_DIRECTORY
-                    } else {
-                        FS_ERR_READ_ONLY
-                    }),
-                );
+                return ResultWriter { mem_id, retptr }.res_unit(Err(if !is_dir {
+                    FS_ERR_NOT_DIRECTORY
+                } else {
+                    FS_ERR_READ_ONLY
+                }));
             }
             let path = read_fs_path(mem_id, encoding, path_ptr, path_len)?;
-            write_res_unit(
-                mem_id,
-                retptr,
+            ResultWriter { mem_id, retptr }.res_unit(
                 ops_fs::mkdir(cap_handle, path.as_bytes(), 0o777).map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.stat" => {
+        FsOp::Stat => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
@@ -621,7 +585,7 @@ fn dispatch_fs_types(
                 ops_fs::stat(cap_handle, None, false).map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.stat-at" => {
+        FsOp::StatAt => {
             let h = req_u32(args, 0)?;
             let path_flags = req_u32(args, 1)? as u8;
             let path_ptr = req_u32(args, 2)?;
@@ -642,7 +606,7 @@ fn dispatch_fs_types(
                 ops_fs::stat(cap_handle, Some(path.as_bytes()), nofollow).map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.set-times-at" => {
+        FsOp::SetTimesAt => {
             let h = req_u32(args, 0)?;
             let path_flags = req_u32(args, 1)? as u8;
             let path_ptr = req_u32(args, 2)?;
@@ -650,33 +614,27 @@ fn dispatch_fs_types(
             let retptr = req_u32(args, 10)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if !is_dir || (flags & DFLAG_MUTATE_DIRECTORY) == 0 {
-                return write_res_unit(
-                    mem_id,
-                    retptr,
-                    Err(if !is_dir {
-                        FS_ERR_NOT_DIRECTORY
-                    } else {
-                        FS_ERR_READ_ONLY
-                    }),
-                );
+                return ResultWriter { mem_id, retptr }.res_unit(Err(if !is_dir {
+                    FS_ERR_NOT_DIRECTORY
+                } else {
+                    FS_ERR_READ_ONLY
+                }));
             }
             let path = read_fs_path(mem_id, encoding, path_ptr, path_len)?;
             if path.is_empty() {
-                return write_res_unit(mem_id, retptr, Err(FS_ERR_NO_ENTRY));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(FS_ERR_NO_ENTRY));
             }
             let times = match encode_new_timestamps(args, 4, 7) {
                 Ok(t) => t,
-                Err(e) => return write_res_unit(mem_id, retptr, Err(e)),
+                Err(e) => return ResultWriter { mem_id, retptr }.res_unit(Err(e)),
             };
             let nofollow = (path_flags & PFLAG_SYMLINK_FOLLOW) == 0;
-            write_res_unit(
-                mem_id,
-                retptr,
+            ResultWriter { mem_id, retptr }.res_unit(
                 ops_fs::utimens(cap_handle, &times, Some(path.as_bytes()), nofollow)
                     .map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.link-at" => {
+        FsOp::LinkAt => {
             let h = req_u32(args, 0)?;
             let old_pflags = req_u32(args, 1)? as u8;
             let old_ptr = req_u32(args, 2)?;
@@ -688,17 +646,15 @@ fn dispatch_fs_types(
             let (old_cap, _, old_is_dir) = get_descriptor(rt, h)?;
             let (new_cap, new_flags, new_is_dir) = get_descriptor(rt, new_h)?;
             if !old_is_dir || !new_is_dir {
-                return write_res_unit(mem_id, retptr, Err(FS_ERR_NOT_DIRECTORY));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(FS_ERR_NOT_DIRECTORY));
             }
             if (new_flags & DFLAG_MUTATE_DIRECTORY) == 0 {
-                return write_res_unit(mem_id, retptr, Err(FS_ERR_READ_ONLY));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(FS_ERR_READ_ONLY));
             }
             let old_path = read_fs_path(mem_id, encoding, old_ptr, old_len)?;
             let new_path = read_fs_path(mem_id, encoding, new_ptr, new_len)?;
             let follow = (old_pflags & PFLAG_SYMLINK_FOLLOW) != 0;
-            write_res_unit(
-                mem_id,
-                retptr,
+            ResultWriter { mem_id, retptr }.res_unit(
                 ops_fs::link(
                     old_cap,
                     old_path.as_bytes(),
@@ -709,7 +665,7 @@ fn dispatch_fs_types(
                 .map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.open-at" => {
+        FsOp::OpenAt => {
             let h = req_u32(args, 0)?;
             let path_flags = req_u32(args, 1)? as u8;
             let path_ptr = req_u32(args, 2)?;
@@ -719,24 +675,24 @@ fn dispatch_fs_types(
             let retptr = req_u32(args, 6)?;
             let (dir_cap, dir_flags, dir_is_dir) = get_descriptor(rt, h)?;
             if !dir_is_dir {
-                return write_res_err_u32(mem_id, retptr, FS_ERR_NOT_DIRECTORY);
+                return ResultWriter { mem_id, retptr }.err_u32(FS_ERR_NOT_DIRECTORY);
             }
             let path = read_fs_path(mem_id, encoding, path_ptr, path_len)?;
             if path.is_empty() {
-                return write_res_err_u32(mem_id, retptr, FS_ERR_NO_ENTRY);
+                return ResultWriter { mem_id, retptr }.err_u32(FS_ERR_NO_ENTRY);
             }
             let want_dir = (open_flags & OFLAG_DIRECTORY) != 0;
             if want_dir && (open_flags & (OFLAG_CREATE | OFLAG_TRUNCATE | OFLAG_EXCLUSIVE)) != 0 {
-                return write_res_err_u32(mem_id, retptr, FS_ERR_INVALID);
+                return ResultWriter { mem_id, retptr }.err_u32(FS_ERR_INVALID);
             }
             let want_create = (open_flags & OFLAG_CREATE) != 0;
             if want_create && (dir_flags & DFLAG_MUTATE_DIRECTORY) == 0 {
-                return write_res_err_u32(mem_id, retptr, FS_ERR_READ_ONLY);
+                return ResultWriter { mem_id, retptr }.err_u32(FS_ERR_READ_ONLY);
             }
             let want_write = !want_dir
                 && ((desc_flags & DFLAG_WRITE) != 0 || (open_flags & OFLAG_TRUNCATE) != 0);
             if want_write && (dir_flags & DFLAG_WRITE) == 0 {
-                return write_res_err_u32(mem_id, retptr, FS_ERR_READ_ONLY);
+                return ResultWriter { mem_id, retptr }.err_u32(FS_ERR_READ_ONLY);
             }
             let mut kflags = 0u16;
             if want_dir {
@@ -763,7 +719,7 @@ fn dispatch_fs_types(
             }
             let mut new_cap = match ops_fs::openat(dir_cap, path.as_bytes(), kflags, 0o666) {
                 Ok(cap) => cap,
-                Err(cqe) => return write_res_err_u32(mem_id, retptr, cqe_to_fs_error(cqe)),
+                Err(cqe) => return ResultWriter { mem_id, retptr }.err_u32(cqe_to_fs_error(cqe)),
             };
             let opened_is_dir = if want_dir {
                 true
@@ -781,7 +737,9 @@ fn dispatch_fs_types(
                     };
                 new_cap = match ops_fs::openat(dir_cap, path.as_bytes(), dir_kflags, 0) {
                     Ok(cap) => cap,
-                    Err(cqe) => return write_res_err_u32(mem_id, retptr, cqe_to_fs_error(cqe)),
+                    Err(cqe) => {
+                        return ResultWriter { mem_id, retptr }.err_u32(cqe_to_fs_error(cqe));
+                    }
                 };
             }
             let eff_flags = desc_flags & dir_flags;
@@ -801,9 +759,9 @@ fn dispatch_fs_types(
                     return Err(e);
                 }
             };
-            write_res_ok_u32(mem_id, retptr, new_h)
+            ResultWriter { mem_id, retptr }.ok_u32(new_h)
         }
-        "[method]descriptor.readlink-at" => {
+        FsOp::ReadlinkAt => {
             let m = mem_id.ok_or_else(|| "missing memory for readlink-at".to_owned())?;
             let h = req_u32(args, 0)?;
             let path_ptr = req_u32(args, 1)?;
@@ -848,32 +806,25 @@ fn dispatch_fs_types(
                 m, realloc, encoding, retptr, ty, val,
             ))
         }
-        "[method]descriptor.remove-directory-at" | "[method]descriptor.unlink-file-at" => {
+        FsOp::UnlinkAt { is_dir: rm_dir } => {
             let h = req_u32(args, 0)?;
             let path_ptr = req_u32(args, 1)?;
             let path_len = req_u32(args, 2)?;
             let retptr = req_u32(args, 3)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if !is_dir || (flags & DFLAG_MUTATE_DIRECTORY) == 0 {
-                return write_res_unit(
-                    mem_id,
-                    retptr,
-                    Err(if !is_dir {
-                        FS_ERR_NOT_DIRECTORY
-                    } else {
-                        FS_ERR_READ_ONLY
-                    }),
-                );
+                return ResultWriter { mem_id, retptr }.res_unit(Err(if !is_dir {
+                    FS_ERR_NOT_DIRECTORY
+                } else {
+                    FS_ERR_READ_ONLY
+                }));
             }
             let path = read_fs_path(mem_id, encoding, path_ptr, path_len)?;
-            let rm_dir = name == "[method]descriptor.remove-directory-at";
-            write_res_unit(
-                mem_id,
-                retptr,
+            ResultWriter { mem_id, retptr }.res_unit(
                 ops_fs::unlink(cap_handle, path.as_bytes(), rm_dir).map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.rename-at" => {
+        FsOp::RenameAt => {
             let h = req_u32(args, 0)?;
             let old_ptr = req_u32(args, 1)?;
             let old_len = req_u32(args, 2)?;
@@ -884,23 +835,21 @@ fn dispatch_fs_types(
             let (old_cap, old_flags, old_is_dir) = get_descriptor(rt, h)?;
             let (new_cap, new_flags, new_is_dir) = get_descriptor(rt, new_h)?;
             if !old_is_dir || !new_is_dir {
-                return write_res_unit(mem_id, retptr, Err(FS_ERR_NOT_DIRECTORY));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(FS_ERR_NOT_DIRECTORY));
             }
             if (old_flags & DFLAG_MUTATE_DIRECTORY) == 0
                 || (new_flags & DFLAG_MUTATE_DIRECTORY) == 0
             {
-                return write_res_unit(mem_id, retptr, Err(FS_ERR_READ_ONLY));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(FS_ERR_READ_ONLY));
             }
             let old_path = read_fs_path(mem_id, encoding, old_ptr, old_len)?;
             let new_path = read_fs_path(mem_id, encoding, new_ptr, new_len)?;
-            write_res_unit(
-                mem_id,
-                retptr,
+            ResultWriter { mem_id, retptr }.res_unit(
                 ops_fs::rename(old_cap, old_path.as_bytes(), new_cap, new_path.as_bytes())
                     .map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.symlink-at" => {
+        FsOp::SymlinkAt => {
             let h = req_u32(args, 0)?;
             let old_ptr = req_u32(args, 1)?;
             let old_len = req_u32(args, 2)?;
@@ -909,29 +858,23 @@ fn dispatch_fs_types(
             let retptr = req_u32(args, 5)?;
             let (cap_handle, flags, is_dir) = get_descriptor(rt, h)?;
             if !is_dir || (flags & DFLAG_MUTATE_DIRECTORY) == 0 {
-                return write_res_unit(
-                    mem_id,
-                    retptr,
-                    Err(if !is_dir {
-                        FS_ERR_NOT_DIRECTORY
-                    } else {
-                        FS_ERR_READ_ONLY
-                    }),
-                );
+                return ResultWriter { mem_id, retptr }.res_unit(Err(if !is_dir {
+                    FS_ERR_NOT_DIRECTORY
+                } else {
+                    FS_ERR_READ_ONLY
+                }));
             }
             let target = read_fs_path(mem_id, encoding, old_ptr, old_len)?;
             if target.starts_with('/') {
-                return write_res_unit(mem_id, retptr, Err(FS_ERR_NOT_PERMITTED));
+                return ResultWriter { mem_id, retptr }.res_unit(Err(FS_ERR_NOT_PERMITTED));
             }
             let linkpath = read_fs_path(mem_id, encoding, new_ptr, new_len)?;
-            write_res_unit(
-                mem_id,
-                retptr,
+            ResultWriter { mem_id, retptr }.res_unit(
                 ops_fs::symlink(cap_handle, target.as_bytes(), linkpath.as_bytes())
                     .map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.is-same-object" => {
+        FsOp::IsSameObject => {
             let h1 = req_u32(args, 0)?;
             let h2 = req_u32(args, 1)?;
             let (c1, _, _) = get_descriptor(rt, h1)?;
@@ -942,7 +885,7 @@ fn dispatch_fs_types(
             };
             Ok(DispatchStep::Done(vec![CoreVal::I32(i32::from(same))]))
         }
-        "[method]descriptor.metadata-hash" => {
+        FsOp::MetadataHash => {
             let h = req_u32(args, 0)?;
             let retptr = req_u32(args, 1)?;
             let (cap_handle, _, _) = get_descriptor(rt, h)?;
@@ -952,7 +895,7 @@ fn dispatch_fs_types(
                 ops_fs::stat(cap_handle, None, false).map_err(cqe_to_fs_error),
             )
         }
-        "[method]descriptor.metadata-hash-at" => {
+        FsOp::MetadataHashAt => {
             let h = req_u32(args, 0)?;
             let path_flags = req_u32(args, 1)? as u8;
             let path_ptr = req_u32(args, 2)?;
@@ -973,9 +916,6 @@ fn dispatch_fs_types(
                 ops_fs::stat(cap_handle, Some(path.as_bytes()), nofollow).map_err(cqe_to_fs_error),
             )
         }
-        _ => Err(format!(
-            "unsupported WASI filesystem interface `wasi:filesystem/types::{name}`"
-        )),
     }
 }
 
@@ -1003,35 +943,6 @@ fn read_fs_path(
         return Err("filesystem path exceeds maximum length".to_owned());
     }
     Ok(s)
-}
-
-fn write_res_unit(
-    mem_id: Option<u32>,
-    retptr: u32,
-    res: Result<(), u8>,
-) -> Result<DispatchStep, String> {
-    let bytes = match res {
-        Ok(()) => [0u8, 0u8],
-        Err(e) => [1u8, e],
-    };
-    write_retptr(mem_id, retptr, &bytes)?;
-    Ok(DispatchStep::Done(Vec::new()))
-}
-
-fn write_res_ok_u32(mem_id: Option<u32>, retptr: u32, val: u32) -> Result<DispatchStep, String> {
-    let mut ret = [0u8; 8];
-    ret[0] = 0;
-    ret[4..8].copy_from_slice(&val.to_le_bytes());
-    write_retptr(mem_id, retptr, &ret)?;
-    Ok(DispatchStep::Done(Vec::new()))
-}
-
-fn write_res_err_u32(mem_id: Option<u32>, retptr: u32, err: u8) -> Result<DispatchStep, String> {
-    let mut ret = [0u8; 8];
-    ret[0] = 1;
-    ret[4] = err;
-    write_retptr(mem_id, retptr, &ret)?;
-    Ok(DispatchStep::Done(Vec::new()))
 }
 
 fn encode_opt_datetime(out: &mut [u8], sec: i64, nsec: u32) {
