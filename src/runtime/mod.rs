@@ -12,6 +12,7 @@ mod instantiate;
 mod store;
 #[cfg(test)]
 mod tests;
+mod tier;
 mod val;
 
 /// Minimum `Store::call_args` slot floor guaranteed for `enter_jit` and `clif_to_t1_tramp`.
@@ -39,8 +40,9 @@ pub(crate) use self::helpers::{rt_call_host, rt_fuel_check, rt_memory_size, rt_t
 pub(crate) use self::host::DynamicExportItem;
 pub use self::host::HostCaller;
 pub(crate) use self::instantiate::eval_const_expr_slot;
-pub(crate) use self::store::{FiberExecSnapshot, try_reserve_code_bytes};
+pub(crate) use self::store::FiberExecSnapshot;
 pub use self::store::{Instance, Store};
+pub(crate) use self::tier::{TierAsyncOutcome, TierStats, TierSyncOutcome, mapped_code_bytes};
 pub use self::val::{
     ExnRef, ExternVal, FUEL_BYTES_PER_UNIT, FUEL_ELEMS_PER_UNIT, FuncHandle, GlobalHandle,
     GuestMemoryError, HostCallback, HostError, Imports, InstanceConfig, InstanceId, LinkError,

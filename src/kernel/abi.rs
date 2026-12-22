@@ -4,12 +4,12 @@ use crate::compile::CompiledModule;
 use crate::fiber::DEFAULT_FIBER_STACK_BYTES;
 use crate::io::FS_STAT_RECORD_BYTES;
 use crate::ipc::{CapError, CapTable, DomainId, lock_unpoisoned};
-use crate::runtime::{Imports, InstanceConfig, Val};
+use crate::runtime::{Imports, InstanceConfig, TierStats, Val};
 use crate::trap::Trap;
 use crate::uring::IoUringFd;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -317,121 +317,17 @@ impl DomainSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DynamicOptState {
-    Unoptimized,
-    Optimizing,
-    Optimized,
-    Ineligible,
-}
-
-/// Maximum concurrent background Tier-2 compilations allowed per domain.
-pub(super) const MAX_DOMAIN_INFLIGHT_BG_COMPILES: usize = 4;
-
-pub(super) enum BgTierUpOutcome {
-    Compiled {
-        module: Arc<CompiledModule>,
-        elapsed_ns: u64,
-        x64_code_bytes: u64,
-        mapped_bytes: usize,
-    },
-    Ineligible,
-    Failed,
-}
-
-pub(super) struct BgTierUpResult {
-    pub(super) mod_id: u32,
-    pub(super) outcome: BgTierUpOutcome,
-}
-
-#[derive(Default)]
-pub(super) struct BgMailboxInner {
-    pub(super) ready: VecDeque<BgTierUpResult>,
-    pub(super) in_flight: usize,
-}
-
-/// Per-domain lock-free-polled completion mailbox for background Cranelift
-/// Tier-2 compilation jobs.
-pub(super) struct BgTierUpMailbox {
-    /// Set to `true` by background worker threads when `ready` is non-empty.
-    pub(super) has_ready: AtomicBool,
-    /// Set to `true` when the owning domain is cancelled or torn down.
-    pub(super) cancelled: AtomicBool,
-    pub(super) inner: Mutex<BgMailboxInner>,
-}
-
-impl BgTierUpMailbox {
-    pub(super) fn new() -> Self {
-        Self {
-            has_ready: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            inner: Mutex::new(BgMailboxInner::default()),
-        }
-    }
-
-    #[inline]
-    pub(super) fn ready_flag_ptr(&self) -> *const AtomicBool {
-        &raw const self.has_ready
-    }
-
-    /// Attempts to reserve one per-domain background compile slot.
-    pub(super) fn try_reserve_slot(&self) -> bool {
-        let mut guard = lock_unpoisoned(&self.inner);
-        if guard.in_flight >= MAX_DOMAIN_INFLIGHT_BG_COMPILES {
-            return false;
-        }
-        guard.in_flight += 1;
-        true
-    }
-
-    /// Publishes a completed background compilation result.
-    pub(super) fn push_result(&self, result: BgTierUpResult) {
-        let mut guard = lock_unpoisoned(&self.inner);
-        guard.in_flight = guard.in_flight.saturating_sub(1);
-        if !self.cancelled.load(Ordering::Acquire) {
-            guard.ready.push_back(result);
-            self.has_ready.store(true, Ordering::Release);
-        }
-    }
-
-    /// Releases a reserved slot without pushing a result (e.g. cancelled before start).
-    pub(super) fn cancel_slot(&self) {
-        let mut guard = lock_unpoisoned(&self.inner);
-        guard.in_flight = guard.in_flight.saturating_sub(1);
-    }
-
-    /// Drains all currently ready results, resetting `has_ready` atomically
-    /// under the lock so concurrent worker completions are never missed.
-    pub(super) fn take_ready(&self) -> Vec<BgTierUpResult> {
-        let mut guard = lock_unpoisoned(&self.inner);
-        let drained: Vec<BgTierUpResult> = guard.ready.drain(..).collect();
-        self.has_ready.store(false, Ordering::Release);
-        drained
-    }
-}
-
 pub(super) struct DynamicModuleEntry {
-    pub(super) compiled: Arc<CompiledModule>,
     pub(super) allocated_slots: Vec<(u32, u32)>,
-    pub(super) instances: Vec<crate::runtime::InstanceId>,
-    pub(super) opt_state: DynamicOptState,
-    /// Optional cryptographic hash of the original dynamic `.wasm` bytes used
-    /// to key Cranelift Tier-2 code-cache lookups on `WASM_CTL_OPTIMIZE_MODULE`.
-    pub(super) wasm_hash: Option<[u8; 32]>,
 }
-
-/// Minimum mapped W^X page granularity charged per dynamic module compile
-/// (matches Linux x86-64 4 KiB page size and prevents VMA exhaustion via tiny
-/// or 0-byte-code modules).
-pub(super) const DYNAMIC_CODE_PAGE_BYTES: usize = 4096;
 
 /// Per-domain bounded dynamic WASM loader state.
 ///
-/// Tracks active compiled module handles, table slots registered for each
-/// module, recycled table slots on unload, cumulative instantiation counts and
-/// heap footprints, and cumulative native W^X mapped bytes emitted over the
-/// domain's lifetime (physical `CodeArena`s stay pinned until domain teardown
-/// so in-flight frames or closures can never UAF).
+/// Tracks active dynamic module handle IDs, table slots registered for each
+/// module, recycled table slots on unload, and cumulative instantiation counts
+/// and heap footprints. Compiled code artifacts, live instances, Tier-2/OSR
+/// optimization state, and the cumulative W^X code-byte budget live in
+/// `Store`'s [`crate::runtime::tier::TierManager`].
 pub(super) struct DomainDynamicCodeState {
     pub(super) next_id: u32,
     pub(super) next_res_id: u32,
@@ -450,14 +346,10 @@ pub(super) struct DomainDynamicCodeState {
     /// re-entrant unloads during dynamic `start` invalidate any in-flight
     /// taken `funcref_slot_cache` snapshot.
     pub(super) unload_epoch: u64,
-    /// Shared cumulative W^X mapped bytes across dynamic compiles, Tier-2
-    /// upgrades, and store OSR / auto-upgrade arenas.
-    pub(super) total_code_bytes: Arc<AtomicUsize>,
     pub(super) total_instances: usize,
     pub(super) total_instance_bytes: usize,
     pub(super) max_modules: usize,
     pub(super) max_module_bytes: usize,
-    pub(super) max_code_bytes: usize,
     pub(super) max_instances: usize,
     pub(super) max_instance_bytes: usize,
     pub(super) max_sub_fibers: usize,
@@ -470,15 +362,6 @@ pub(super) struct DomainDynamicCodeState {
     pub(super) compile_ns: u64,
     pub(super) instantiate_ns: u64,
     pub(super) unload_ns: u64,
-    pub(super) bg_compiles: u64,
-    pub(super) bg_mailbox: Arc<BgTierUpMailbox>,
-    pub(super) code_cache: Option<Arc<dyn crate::cache::CodeCache>>,
-}
-
-impl Drop for DomainDynamicCodeState {
-    fn drop(&mut self) {
-        self.bg_mailbox.cancelled.store(true, Ordering::Release);
-    }
 }
 
 impl DomainDynamicCodeState {
@@ -486,13 +369,11 @@ impl DomainDynamicCodeState {
     pub(super) fn new(
         max_modules: usize,
         max_module_bytes: usize,
-        max_code_bytes: usize,
         max_instances: usize,
         max_instance_bytes: usize,
         max_sub_fibers: usize,
         sub_fiber_stack_bytes: usize,
         precompiled_modules: Vec<(u32, PrecompiledModule, &'static [u8])>,
-        code_cache: Option<Arc<dyn crate::cache::CodeCache>>,
     ) -> Self {
         let mut precompiled = HashMap::with_capacity(precompiled_modules.len());
         for (id, m, meta) in precompiled_modules {
@@ -513,12 +394,10 @@ impl DomainDynamicCodeState {
             funcref_slot_cache: HashMap::new(),
             slot_owner: HashMap::new(),
             unload_epoch: 0,
-            total_code_bytes: Arc::new(AtomicUsize::new(0)),
             total_instances: 0,
             total_instance_bytes: 0,
             max_modules,
             max_module_bytes,
-            max_code_bytes,
             max_instances,
             max_instance_bytes,
             max_sub_fibers,
@@ -531,25 +410,22 @@ impl DomainDynamicCodeState {
             compile_ns: 0,
             instantiate_ns: 0,
             unload_ns: 0,
-            bg_compiles: 0,
-            bg_mailbox: Arc::new(BgTierUpMailbox::new()),
-            code_cache,
         }
     }
 
-    pub(super) fn snapshot_stats(&self, fuel_consumed: u64, osr_entries: u64) -> DomainStats {
+    pub(super) fn snapshot_stats(&self, fuel_consumed: u64, tier: TierStats) -> DomainStats {
         DomainStats {
             fuel_consumed,
             dynamic_compiles: self.compile_count,
             dynamic_instantiates: self.instantiate_count,
             dynamic_unloads: self.unload_count,
             dynamic_wasm_bytes: self.total_wasm_bytes,
-            dynamic_x64_bytes: self.total_x64_bytes,
-            dynamic_compile_ns: self.compile_ns,
+            dynamic_x64_bytes: self.total_x64_bytes.saturating_add(tier.tier2_x64_bytes),
+            dynamic_compile_ns: self.compile_ns.saturating_add(tier.tier2_compile_ns),
             dynamic_instantiate_ns: self.instantiate_ns,
             dynamic_unload_ns: self.unload_ns,
-            dynamic_bg_compiles: self.bg_compiles,
-            osr_entries,
+            dynamic_bg_compiles: tier.bg_compiles,
+            osr_entries: tier.osr_entries,
         }
     }
 }

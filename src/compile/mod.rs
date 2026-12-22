@@ -445,6 +445,30 @@ impl CompiledModule {
         }
     }
 
+    /// Iterates over all declared export names in module order (dynamic or static).
+    pub(crate) fn export_names(&self) -> impl Iterator<Item = &str> {
+        enum ExportNamesIter<'a> {
+            Dynamic(std::slice::Iter<'a, crate::binary::Export>),
+            Static(std::slice::Iter<'static, crate::aot::StaticExport>),
+        }
+        impl<'a> Iterator for ExportNamesIter<'a> {
+            type Item = &'a str;
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                match self {
+                    Self::Dynamic(it) => it.next().map(|e| e.name.as_str()),
+                    Self::Static(it) => it.next().map(|e| e.name),
+                }
+            }
+        }
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => {
+                ExportNamesIter::Dynamic(d.validated.module().exports.iter())
+            }
+            CompiledBacking::Static(s) => ExportNamesIter::Static(s.exports.iter()),
+        }
+    }
+
     /// Returns the number of exported memories, tables, and globals (upper bound
     /// on newly allocated dynamic resource IDs during instantiation).
     #[inline]

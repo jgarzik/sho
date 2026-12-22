@@ -1,7 +1,7 @@
 use super::abi::{DomainDynamicCodeState, LogBuffer, cap_err_to_status, os_errno_to_cqe};
 use super::dynamic::{
-    drain_bg_tierup_with_caller, handle_guest_module_call, handle_guest_module_compile,
-    handle_guest_module_instantiate, handle_guest_module_unload, handle_guest_wasm_ctl,
+    handle_guest_module_call, handle_guest_module_compile, handle_guest_module_instantiate,
+    handle_guest_module_unload, handle_guest_wasm_ctl,
 };
 use super::fs::{
     handle_guest_fs_fsync, handle_guest_fs_link, handle_guest_fs_mkdir, handle_guest_fs_openat,
@@ -1530,7 +1530,6 @@ pub(super) fn register_kernel_abi(
     ring_state: Arc<Mutex<DomainRingState>>,
     dynamic_code: Arc<Mutex<DomainDynamicCodeState>>,
 ) {
-    let bg_mailbox = Arc::clone(&lock_unpoisoned(&dynamic_code).bg_mailbox);
     imports.add_func(
         "sho",
         "ring_enter",
@@ -1543,9 +1542,7 @@ pub(super) fn register_kernel_abi(
         ],
         vec![ValType::I32],
         move |caller, args, rets| {
-            if bg_mailbox.has_ready.load(Ordering::Acquire) {
-                drain_bg_tierup_with_caller(caller, &dynamic_code);
-            }
+            caller.drain_tier_mailbox();
             let sq_ptr = args[0].as_i32().unwrap() as u32;
             let sq_len_i = args[1].as_i32().unwrap();
             let cq_ptr = args[2].as_i32().unwrap() as u32;

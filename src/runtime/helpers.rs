@@ -9,7 +9,6 @@ use crate::trap::{TrapCode, enter_jit_ret_addr, raise_trap, resume_catch};
 use crate::types::{CanonStorageType, CanonicalTypeId};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 // ---------------------------------------------------------------------------
 // Extern "C" runtime helpers invoked directly by JIT-compiled code.
@@ -139,11 +138,8 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
             let after = grant - 1;
             let rt = (*ctx).store_rt;
             (*rt).fuel_remaining = after;
-            if !(*rt).bg_ready_flag.is_null()
-                && (*(*rt).bg_ready_flag).load(Ordering::Acquire)
-                && let Some(drain) = (*rt).bg_drain_hook
-            {
-                drain(ctx);
+            if !(*rt).store.is_null() {
+                (*(*rt).store).drain_tier_mailbox();
             }
             Ok(after)
         })
@@ -171,12 +167,6 @@ pub(crate) unsafe extern "C" fn rt_loop_fuel_check(
             let after = grant - 1;
             let rt = (*ctx).store_rt;
             (*rt).fuel_remaining = after;
-            if !(*rt).bg_ready_flag.is_null()
-                && (*(*rt).bg_ready_flag).load(Ordering::Acquire)
-                && let Some(drain) = (*rt).bg_drain_hook
-            {
-                drain(ctx);
-            }
             let inst_idx = (*ctx).instance_id as usize;
             let store = &mut *(*rt).store;
             let call = store

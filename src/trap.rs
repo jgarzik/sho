@@ -1204,8 +1204,6 @@ mod tests {
             funcs_len: 0,
             gc_safepoint_rbp: 0,
             gc_safepoint_pc: 0,
-            bg_ready_flag: ptr::null(),
-            bg_drain_hook: None,
         };
         let mut vmctx = VmCtx {
             store_rt: &raw mut store_rt,
