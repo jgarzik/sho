@@ -81,6 +81,19 @@ impl<'a> ModuleCompiler<'a> {
         idx
     }
 
+    pub(super) fn ensure_lazy_enter(&mut self) -> usize {
+        if let Some(idx) = self.lazy_enter_fn {
+            return idx;
+        }
+        let ty = self.wasm.intern_type(FuncSig {
+            params: vec![WasmType::I32, WasmType::I32],
+            results: vec![WasmType::I32],
+        });
+        let idx = self.wasm.reserve_defined_func(String::new(), ty);
+        self.lazy_enter_fn = Some(idx);
+        idx
+    }
+
     pub(super) fn ensure_get_elem_slow(&mut self) -> usize {
         if let Some(idx) = self.get_elem_slow_fn {
             return idx;

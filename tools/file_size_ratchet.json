@@ -9,7 +9,7 @@
     "src/validate.rs": 3239,
     "wasm/html/src/tree.rs": 2029,
     "wasm/js/src/abi.rs": 3515,
-    "wasm/js/src/compiler/mod.rs": 3761,
+    "wasm/js/src/compiler/mod.rs": 3759,
     "wasm/js/src/intl.rs": 4326,
     "wasm/js/src/runtime/property.rs": 2815,
     "wasm/js/src/temporal.rs": 4829,

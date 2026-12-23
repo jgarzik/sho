@@ -911,3 +911,55 @@ console.log(testMathAndBitwise(200));
         r#"{"sum":-531075049,"froundOk":true,"minMaxOk":true,"edgeBitwise":[1,-1,0,0,-4,0,42,1.5,7,-5,1,3,42,32,31,0,32],"mutatedDirect":1005,"aliasedStillOrig":6}"#
     );
 }
+
+#[test]
+fn numeric_inference_unboxes_var_and_dynamic_for_bounds_safely() {
+    let script = r#"
+function dynLoop(n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s = (s + i) | 0;
+  return s;
+}
+function varKernel(a, b) {
+  var c, d = 0, i = 0;
+  c = (a + b) | 0;
+  for (i = 0; i < 16; i++) {
+    d = (d + ((c + i) | 0) + (~i)) | 0;
+  }
+  return d;
+}
+function hoistedVarBeforeInit() {
+  var x;
+  const before = x;
+  x = 42;
+  return [before === undefined, x];
+}
+function conditionalVarInit(flag) {
+  var y;
+  if (flag) y = 7;
+  return y === undefined ? "undef" : y;
+}
+console.log(JSON.stringify({
+  dynInt: dynLoop(10),
+  dynFloat: dynLoop(3.5),
+  dynNeg: dynLoop(-5),
+  dynNaN: dynLoop(NaN),
+  dynStr: dynLoop("4"),
+  varK: varKernel(100, 23),
+  hoisted: hoistedVarBeforeInit(),
+  condF: conditionalVarInit(false),
+  condT: conditionalVarInit(true),
+}));
+"#;
+    let out = run_shojs(&["-e", script], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "Numeric inference test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.trim(),
+        r#"{"dynInt":45,"dynFloat":6,"dynNeg":0,"dynNaN":0,"dynStr":6,"varK":1952,"hoisted":[true,42],"condF":"undef","condT":7}"#
+    );
+}

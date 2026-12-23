@@ -286,19 +286,6 @@ impl<'a> ModuleCompiler<'a> {
         })
     }
 
-    pub(super) fn ensure_lazy_enter(&mut self) -> usize {
-        if let Some(idx) = self.lazy_enter_fn {
-            return idx;
-        }
-        let ty = self.wasm.intern_type(FuncSig {
-            params: vec![WasmType::I32, WasmType::I32],
-            results: vec![WasmType::I32],
-        });
-        let idx = self.wasm.reserve_defined_func(String::new(), ty);
-        self.lazy_enter_fn = Some(idx);
-        idx
-    }
-
     pub(super) fn alloc_prop_ic(&mut self) -> u32 {
         let idx = self.prop_ic_count;
         self.prop_ic_count += 1;
@@ -651,13 +638,14 @@ impl<'a> ModuleCompiler<'a> {
         if arrow_uses_this && !func.is_arrow {
             return None;
         }
-        let unboxed_locals = num_analysis::infer_local_numeric_kinds(
+        let unboxed = num_analysis::infer_local_numeric_kinds(
             &func.params,
             None,
             &func.body,
             &captured_names,
+            func.name.as_deref(),
         );
-        let analysis = analyze_fast_func(&func.body, &unboxed_locals);
+        let analysis = analyze_fast_func(&func.body, &unboxed);
         if analysis.uses_new_target_or_super {
             return None;
         }
@@ -1112,15 +1100,21 @@ impl<'a> ModuleCompiler<'a> {
                 && !flags.is_direct_eval
                 && (flags.has_direct_eval || stmts_reference_ident(stmts, "arguments"));
 
-            let unboxed_locals = if !flags.is_generator
+            let unboxed = if !flags.is_generator
                 && !flags.is_async
                 && !flags.has_direct_eval
                 && !flags.is_direct_eval
                 && !flags.is_script
             {
-                num_analysis::infer_local_numeric_kinds(params, rest, stmts, &captured_names)
+                num_analysis::infer_local_numeric_kinds(
+                    params,
+                    rest,
+                    stmts,
+                    &captured_names,
+                    self_expr_name,
+                )
             } else {
-                HashMap::default()
+                num_analysis::NumericAnalysis::default()
             };
             let mut fc = FuncCompiler::new_with_fast(
                 self,
@@ -1131,7 +1125,7 @@ impl<'a> ModuleCompiler<'a> {
                 outer_direct_fns.clone(),
                 fast_reg,
             );
-            fc.unboxed_locals = unboxed_locals;
+            fc.unboxed = unboxed;
 
             fc.compile_body(
                 params,
@@ -1358,7 +1352,7 @@ struct FuncCompiler<'a, 'b> {
     /// Active loop-invariant and basic-block property-shape/slot caches keyed by `var_local`.
     prop_cse: HashMap<u32, prop_cse::CachedObjInfo>,
     /// Statically inferred unboxed numeric locals keyed by `VarDeclarator` AST pointer.
-    unboxed_locals: HashMap<usize, num_analysis::LocalNumKind>,
+    unboxed: num_analysis::NumericAnalysis,
 
     // Shadow-stack slot allocator (linear bump within function frame; peak size patched in prologue)
     next_slot: u32,
@@ -1538,7 +1532,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             free_i64_locals: Vec::new(),
             free_f64_locals: Vec::new(),
             prop_cse: HashMap::default(),
-            unboxed_locals: HashMap::default(),
+            unboxed: num_analysis::NumericAnalysis::default(),
             next_slot: 0,
             max_slots: 0,
             ret_tmp_slot: 0,
@@ -1830,8 +1824,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.free_f64_locals.push(loc);
     }
 
-    /// Allocates an unboxed numeric local (`UnboxedInt`/`UnboxedF64`) when
-    /// proven safe by `num_analysis`, otherwise falls back to `alloc_local_var`.
+    fn alloc_unboxed_kind(&mut self, kind: num_analysis::LocalNumKind, is_const: bool) -> VarStorage {
+        match kind {
+            num_analysis::LocalNumKind::Int => VarStorage::UnboxedInt {
+                wasm_local: self.body.add_local(self.param_count, WasmType::I64),
+                is_const,
+            },
+            num_analysis::LocalNumKind::F64 => VarStorage::UnboxedF64 {
+                wasm_local: self.body.add_local(self.param_count, WasmType::F64),
+                is_const,
+            },
+        }
+    }
+
     pub(super) fn alloc_local_var_for_decl(
         &mut self,
         is_const: bool,
@@ -1839,24 +1844,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         decl_id_opt: Option<usize>,
     ) -> VarStorage {
         if let Some(id) = decl_id_opt
-            && let Some(&kind) = self.unboxed_locals.get(&id)
+            && let Some(&kind) = self.unboxed.locals.get(&id)
         {
-            return match kind {
-                num_analysis::LocalNumKind::Int => {
-                    let wasm_local = self.body.add_local(self.param_count, WasmType::I64);
-                    VarStorage::UnboxedInt {
-                        wasm_local,
-                        is_const,
-                    }
-                }
-                num_analysis::LocalNumKind::F64 => {
-                    let wasm_local = self.body.add_local(self.param_count, WasmType::F64);
-                    VarStorage::UnboxedF64 {
-                        wasm_local,
-                        is_const,
-                    }
-                }
-            };
+            return self.alloc_unboxed_kind(kind, is_const);
         }
         self.alloc_local_var(is_const, tdz)
     }
@@ -3165,7 +3155,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 let is_const =
                     self_expr_name == Some(n.as_str()) && !shadowed_by_param && self.is_strict;
-                let storage = self.alloc_local_var(is_const, is_tdz_param);
+                let storage = if !is_const
+                    && !is_tdz_param
+                    && !shadowed_by_param
+                    && let Some(&kind) = self.unboxed.vars.get(n)
+                {
+                    self.alloc_unboxed_kind(kind, false)
+                } else {
+                    self.alloc_local_var(is_const, is_tdz_param)
+                };
                 self.declare_in_current_scope(n.clone(), storage);
             }
         }

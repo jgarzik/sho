@@ -1027,11 +1027,15 @@ impl<'ast> IrArena<'ast> {
                 if arg.flags.is_definitely_number() {
                     flags = flags.union(IrFlags::DEFINITELY_NUMBER);
                 }
+                if arg.flags.is_unboxed_int() {
+                    flags = flags.union(IrFlags::UNBOXED_INT);
+                }
             }
             _ => {}
         }
         let ty = match op {
             UnaryOp::Not => IrType::Bool,
+            UnaryOp::BitNot if flags.is_unboxed_int() => IrType::Int64,
             _ if flags.prefers_f64() => IrType::Float64,
             _ => IrType::Any,
         };
@@ -1040,6 +1044,29 @@ impl<'ast> IrArena<'ast> {
             ty,
             flags,
         })
+    }
+
+    /// Returns `true` when `id` can be evaluated directly as a signed `i64`
+    /// whose low 32 bits match exact ECMA-262 `ToInt32` (an `UnboxedInt` or a
+    /// bounded `Add`/`Sub` tree of `UnboxedInt`s staying strictly within `±2^52`).
+    pub(super) fn can_eval_i64_for_bitop(&self, id: IrId, depth: u8) -> bool {
+        let node = self.get(id);
+        if node.flags.is_unboxed_int() {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        if let IrKind::Binary {
+            op: BinOp::Add | BinOp::Sub,
+            lhs,
+            rhs,
+        } = node.kind
+        {
+            return self.can_eval_i64_for_bitop(lhs, depth - 1)
+                && self.can_eval_i64_for_bitop(rhs, depth - 1);
+        }
+        false
     }
 
     fn finish_binary(&mut self, op: BinOp, l_id: IrId, r_id: IrId) -> IrId {
@@ -1071,8 +1098,8 @@ impl<'ast> IrArena<'ast> {
         if matches!(
             op,
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
-        ) && l.flags.is_unboxed_int()
-            && r.flags.is_unboxed_int()
+        ) && self.can_eval_i64_for_bitop(l_id, 8)
+            && self.can_eval_i64_for_bitop(r_id, 8)
         {
             flags = flags.union(IrFlags::UNBOXED_INT);
         }

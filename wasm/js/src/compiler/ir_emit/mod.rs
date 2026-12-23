@@ -919,6 +919,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.free_i64_temp(arg_val);
                 Ok(())
             }
+            UnaryOp::BitNot if !self.is_suspendable() && arena.get(arg).flags.is_unboxed_int() => {
+                self.emit_ir(arena, arg, ValRepr::Int64)?;
+                self.body.i32_wrap_i64();
+                self.body.i32_const(-1);
+                self.body.i32_xor();
+                self.body.i64_extend_i32_s();
+                self.emit_deliver_stack(ValRepr::Int64, want);
+                Ok(())
+            }
             UnaryOp::Pos | UnaryOp::BitNot if !self.is_suspendable() => {
                 self.emit_ir_bitnot_or_pos(arena, op, arg, want)
             }
@@ -944,6 +953,29 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             UnaryOp::Delete => unreachable!("Delete lowered to IrKind::Delete"),
         }
+    }
+
+    /// Emits an operand of an unboxed `i32` bitwise op directly as a raw `i64`
+    /// (unrolling shallow `Add`/`Sub` trees of `UnboxedInt`s without NaN-boxing).
+    fn emit_i64_for_bitop(&mut self, arena: &IrArena<'_>, id: IrId) -> CompileResult<()> {
+        let node = *arena.get(id);
+        if !node.flags.is_unboxed_int()
+            && let IrKind::Binary {
+                op: op @ (BinOp::Add | BinOp::Sub),
+                lhs,
+                rhs,
+            } = node.kind
+        {
+            self.emit_i64_for_bitop(arena, lhs)?;
+            self.emit_i64_for_bitop(arena, rhs)?;
+            if op == BinOp::Add {
+                self.body.i64_add();
+            } else {
+                self.body.i64_sub();
+            }
+            return Ok(());
+        }
+        self.emit_ir(arena, id, ValRepr::Int64)
     }
 
     fn emit_ir_binary(
@@ -1017,21 +1049,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             return Ok(());
         }
 
-        // 2. Unboxed i32 bitwise ops on proven `Int64` operands.
+        // 2. Unboxed i32 bitwise ops on proven `Int64` operands (including shallow
+        //    `Add`/`Sub` chains of unboxed ints whose sum stays within `±2^52 < 2^53`).
         if node.ty == IrType::Int64
             && matches!(
                 op,
-                BinOp::BitAnd
-                    | BinOp::BitOr
-                    | BinOp::BitXor
-                    | BinOp::Shl
-                    | BinOp::Shr
-                    | BinOp::UShr
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
             )
         {
-            self.emit_ir(arena, lhs, ValRepr::Int64)?;
+            self.emit_i64_for_bitop(arena, lhs)?;
             self.body.i32_wrap_i64();
-            self.emit_ir(arena, rhs, ValRepr::Int64)?;
+            self.emit_i64_for_bitop(arena, rhs)?;
             self.body.i32_wrap_i64();
             emit_i32_bitop(&mut self.body, op);
             if matches!(op, BinOp::UShr) {
