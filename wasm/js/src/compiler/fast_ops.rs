@@ -1369,8 +1369,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         cold_slots: Option<(u32, u32, u32)>,
     ) {
         let code = binop_code(op);
-        let fast_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
-        let fast_cmp = is_fast_cmp(op);
 
         // ---- Fast path 1: Both operands are Int50: `(l & r) >=u V_INT_LO` ----
         self.body.local_get(l_val);
@@ -1590,77 +1588,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         self.body.else_op();
 
-        if fast_arith || fast_cmp {
-            // ---- Fast path 2: Both operands are f64: `(l | r) <u V_TAG_BASE` ----
-            self.body.local_get(l_val);
-            self.body.local_get(r_val);
-            self.body.i64_or();
-            self.body.i64_const(V_TAG_BASE as i64);
-            self.body.i64_lt_u();
-            self.body.if_void();
-            self.wasm_depth += 1;
-
-            self.body.local_get(l_val);
-            self.body.f64_reinterpret_i64();
-            self.body.local_get(r_val);
-            self.body.f64_reinterpret_i64();
-            if fast_arith {
-                emit_f64_arith_op(&mut self.body, op);
-                self.body.i64_reinterpret_f64();
-            } else {
-                emit_f64_cmp_op(&mut self.body, op);
-                self.body.i64_extend_i32_u();
-                self.body.i64_const(V_BOOL_FALSE as i64);
-                self.body.i64_or();
-            }
-            self.body.local_set(res_loc);
-
-            self.body.else_op();
-
-            // ---- Fast path 3: Mixed Int50 / f64 ----
-            const NON_NUM_SPAN: u64 = V_INT_LO - V_TAG_BASE;
-            self.body.local_get(l_val);
-            self.body.i64_const(V_TAG_BASE as i64);
-            self.body.i64_sub();
-            self.body.i64_const(NON_NUM_SPAN as i64);
-            self.body.i64_ge_u();
-            self.body.local_get(r_val);
-            self.body.i64_const(V_TAG_BASE as i64);
-            self.body.i64_sub();
-            self.body.i64_const(NON_NUM_SPAN as i64);
-            self.body.i64_ge_u();
-            self.body.i32_and();
-            self.body.if_void();
-            self.wasm_depth += 1;
-
-            emit_num_to_f64(&mut self.body, l_val);
-            emit_num_to_f64(&mut self.body, r_val);
-            if fast_arith {
-                emit_f64_arith_op(&mut self.body, op);
-                self.body.i64_reinterpret_f64();
-            } else {
-                emit_f64_cmp_op(&mut self.body, op);
-                self.body.i64_extend_i32_u();
-                self.body.i64_const(V_BOOL_FALSE as i64);
-                self.body.i64_or();
-            }
-            self.body.local_set(res_loc);
-
-            self.body.else_op();
-            self.emit_binop_cold_call(code, l_val, r_val, Some(res_loc), cold_slots);
-            self.body.end();
-            self.wasm_depth -= 1;
-
-            self.body.end();
-            self.wasm_depth -= 1;
-        } else if matches!(
-            op,
-            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
-        ) {
-            self.emit_bitwise_num_fallback(op, l_val, r_val, res_loc, cold_slots);
-        } else {
-            self.emit_binop_cold_call(code, l_val, r_val, Some(res_loc), cold_slots);
-        }
+        // Out-of-line slow path (`$__binop_slow` for non-suspendable functions,
+        // handling `both f64`, mixed `Int50`/`f64`, and `f64->i32` bitwise ops
+        // in WASM before falling back to `js_rt_binop`).
+        self.emit_binop_cold_call(code, l_val, r_val, Some(res_loc), cold_slots);
 
         self.body.end();
         self.wasm_depth -= 1;
@@ -1741,52 +1672,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         emit_int50_cmp_op(&mut self.body, op);
         self.body.else_op();
 
-        // Fast path 2: both f64
-        self.body.local_get(l_val);
-        self.body.i64_const(V_TAG_BASE as i64);
-        self.body.i64_lt_u();
-        self.body.local_get(r_val);
-        self.body.i64_const(V_TAG_BASE as i64);
-        self.body.i64_lt_u();
-        self.body.i32_and();
-        self.body.if_i32();
-        self.wasm_depth += 1;
-        self.body.local_get(l_val);
-        self.body.f64_reinterpret_i64();
-        self.body.local_get(r_val);
-        self.body.f64_reinterpret_i64();
-        emit_f64_cmp_op(&mut self.body, op);
-        self.body.else_op();
-
-        // Fast path 3: mixed Int50 / f64
-        const NON_NUM_SPAN: u64 = V_INT_LO - V_TAG_BASE;
-        self.body.local_get(l_val);
-        self.body.i64_const(V_TAG_BASE as i64);
-        self.body.i64_sub();
-        self.body.i64_const(NON_NUM_SPAN as i64);
-        self.body.i64_ge_u();
-        self.body.local_get(r_val);
-        self.body.i64_const(V_TAG_BASE as i64);
-        self.body.i64_sub();
-        self.body.i64_const(NON_NUM_SPAN as i64);
-        self.body.i64_ge_u();
-        self.body.i32_and();
-        self.body.if_i32();
-        self.wasm_depth += 1;
-        emit_num_to_f64(&mut self.body, l_val);
-        emit_num_to_f64(&mut self.body, r_val);
-        emit_f64_cmp_op(&mut self.body, op);
-        self.body.else_op();
-
-        // Cold fallback: call `js_rt_binop` and test `== V_BOOL_TRUE`.
+        // Out-of-line slow path (`$__binop_slow` handles f64/mixed numbers in WASM).
         self.emit_binop_cold_call(code, l_val, r_val, None, cold_slots);
         self.body.i64_const(V_BOOL_TRUE as i64);
         self.body.i64_eq();
 
-        self.body.end();
-        self.wasm_depth -= 1;
-        self.body.end();
-        self.wasm_depth -= 1;
         self.body.end();
         self.wasm_depth -= 1;
     }

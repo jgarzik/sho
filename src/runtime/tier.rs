@@ -16,7 +16,7 @@ use crate::cache::CodeCache;
 use crate::compile::{CompileConfig, CompileError, CompiledModule, debug_tierup};
 use crate::cranelift::{
     OsrEntry, can_compile_with_cranelift, compile_osr_entry, run_on_compiler_stack,
-    submit_bg_compile,
+    submit_bg_compile_prioritized,
 };
 use crate::memory::CodeArena;
 use crate::validate::ValidatedModule;
@@ -27,7 +27,7 @@ use crate::validate::ValidatedModule;
 pub(crate) const CODE_PAGE_BYTES: usize = 4096;
 
 /// Maximum concurrent background Tier-2 / OSR jobs per [`Store`].
-pub(super) const MAX_INFLIGHT_BG_JOBS: usize = 4;
+pub(super) const MAX_INFLIGHT_BG_JOBS: usize = 8;
 
 /// Default cumulative W^X code-byte limit for standalone [`Store`] OSR /
 /// tier-up allocations (overridden by `Kernel::spawn` via
@@ -820,8 +820,9 @@ impl Store {
             },
         }
 
+        let cost_instrs: usize = validated.module().codes.iter().map(|b| b.body.len()).sum();
         let worker_mailbox = Arc::clone(&mailbox);
-        let submitted = submit_bg_compile(move || {
+        let submitted = submit_bg_compile_prioritized(cost_instrs, move || {
             if worker_mailbox.is_cancelled() {
                 worker_mailbox.cancel_slot();
                 return;
@@ -1019,7 +1020,12 @@ impl Store {
         let max_module_bytes = self.tier.max_module_bytes;
         let use_epoch_preemption =
             self.store_rt.fuel_budget == u64::MAX && self.store_rt.fuel_slice == DEFAULT_FUEL_SLICE;
-        let submitted = submit_bg_compile(move || {
+        let job_cost = if skip_redundant_osr {
+            total_instrs
+        } else {
+            hot_instrs
+        };
+        let submitted = submit_bg_compile_prioritized(job_cost, move || {
             if mailbox.is_cancelled() {
                 mailbox.cancel_slot();
                 return;

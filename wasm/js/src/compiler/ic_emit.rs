@@ -1,9 +1,14 @@
 //! Polymorphic property inline-cache (IC) stub builders and slot-based
 //! monomorphic property/element fast-path emitters.
 
+use crate::abi::{
+    BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
+    BINOP_LE, BINOP_LT, BINOP_MUL, BINOP_NEQ, BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ,
+    BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR,
+};
 use crate::value::{
-    TAG_OBJECT, TAG_STRING, V_EMPTY, V_GC_LO, V_GC_RANGE, V_INT_BIAS, V_INT_LO, V_TAG_BASE,
-    V_UNDEFINED,
+    TAG_OBJECT, TAG_STRING, V_BOOL_FALSE, V_EMPTY, V_GC_LO, V_GC_RANGE, V_INT_BIAS, V_INT_LO,
+    V_TAG_BASE, V_UNDEFINED,
 };
 use crate::wasm_emit::{FuncBody, FuncSig, WasmType};
 
@@ -230,9 +235,14 @@ impl<'a> ModuleCompiler<'a> {
 
     /// Out-of-line `RtFn::Binop` helper `(rt, code, l, r) -> i64` returning the
     /// result `JsValue` on success or `V_POLY_THROW` on throw.
+    ///
+    /// Handles numeric `f64`/mixed `Int50` arithmetic, comparisons, and
+    /// `f64->i32` bitwise operations in WASM before falling back to `RtFn::Binop`,
+    /// keeping per-site binary operator code compact.
     pub(super) fn build_binop_slow_body(&mut self) -> FuncBody {
         let f_binop = self.import_rt(crate::rt_abi::RtFn::Binop);
         let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
+        let num_to_i32 = self.ensure_num_to_i32();
         const P_RT_H: u32 = 0;
         const P_CODE: u32 = 1;
         const P_L: u32 = 2;
@@ -244,6 +254,136 @@ impl<'a> ModuleCompiler<'a> {
         let l_base = b.add_local(4, WasmType::I32);
         let l_err = b.add_local(4, WasmType::I32);
         let l_res = b.add_local(4, WasmType::I64);
+        let l_r64 = b.add_local(4, WasmType::I64);
+        let l_lf = b.add_local(4, WasmType::F64);
+        let l_rf = b.add_local(4, WasmType::F64);
+
+        // Numeric fast paths when both `P_L` and `P_R` are JS Numbers (Int50 or f64).
+        const NON_NUM_SPAN: u64 = V_INT_LO - V_TAG_BASE;
+        b.local_get(P_L);
+        b.i64_const(V_TAG_BASE as i64);
+        b.i64_sub();
+        b.i64_const(NON_NUM_SPAN as i64);
+        b.i64_ge_u();
+        b.local_get(P_R);
+        b.i64_const(V_TAG_BASE as i64);
+        b.i64_sub();
+        b.i64_const(NON_NUM_SPAN as i64);
+        b.i64_ge_u();
+        b.i32_and();
+        b.if_void();
+
+        // Bitwise operators (`& | ^ << >> >>>`): coerce via `$__num_to_i32`.
+        b.local_get(P_CODE);
+        b.i32_const(BINOP_BIT_AND as i32);
+        b.i32_sub();
+        b.i32_const((BINOP_USHR - BINOP_BIT_AND) as i32);
+        b.i32_le_u();
+        b.if_void();
+        b.local_get(P_L);
+        b.call_defined(num_to_i32);
+        b.local_tee(l_res);
+        b.local_get(P_R);
+        b.call_defined(num_to_i32);
+        b.local_tee(l_r64);
+        b.i64_or();
+        b.i64_const(0);
+        b.i64_ge_s();
+        b.if_void();
+        let emit_bit_case =
+            |b: &mut FuncBody, code: u32, op_emit: fn(&mut FuncBody), is_ushr: bool| {
+                b.local_get(P_CODE);
+                b.i32_const(code as i32);
+                b.i32_eq();
+                b.if_void();
+                b.local_get(l_res);
+                b.i32_wrap_i64();
+                b.local_get(l_r64);
+                b.i32_wrap_i64();
+                op_emit(b);
+                if is_ushr {
+                    b.i64_extend_i32_u();
+                    b.i64_const(V_INT_BIAS as i64);
+                    b.i64_or();
+                } else {
+                    b.i64_extend_i32_s();
+                    b.i64_const(V_INT_BIAS as i64);
+                    b.i64_add();
+                }
+                b.return_op();
+                b.end();
+            };
+        emit_bit_case(&mut b, BINOP_BIT_AND, FuncBody::i32_and, false);
+        emit_bit_case(&mut b, BINOP_BIT_OR, FuncBody::i32_or, false);
+        emit_bit_case(&mut b, BINOP_BIT_XOR, FuncBody::i32_xor, false);
+        emit_bit_case(&mut b, BINOP_SHL, FuncBody::i32_shl, false);
+        emit_bit_case(&mut b, BINOP_SHR, FuncBody::i32_shr_s, false);
+        emit_bit_case(&mut b, BINOP_USHR, FuncBody::i32_shr_u, true);
+        b.end();
+        b.else_op();
+
+        // Convert both numeric operands to `f64`.
+        for (src, dst) in [(P_L, l_lf), (P_R, l_rf)] {
+            b.local_get(src);
+            b.i64_const(V_INT_LO as i64);
+            b.i64_ge_u();
+            b.if_f64();
+            b.local_get(src);
+            b.i64_const(V_INT_BIAS as i64);
+            b.i64_sub();
+            b.f64_convert_i64_s();
+            b.else_op();
+            b.local_get(src);
+            b.f64_reinterpret_i64();
+            b.end();
+            b.local_set(dst);
+        }
+
+        // Arithmetic (`+ - * /`).
+        for (code, op_emit) in [
+            (BINOP_ADD, FuncBody::f64_add as fn(&mut FuncBody)),
+            (BINOP_SUB, FuncBody::f64_sub),
+            (BINOP_MUL, FuncBody::f64_mul),
+            (BINOP_DIV, FuncBody::f64_div),
+        ] {
+            b.local_get(P_CODE);
+            b.i32_const(code as i32);
+            b.i32_eq();
+            b.if_void();
+            b.local_get(l_lf);
+            b.local_get(l_rf);
+            op_emit(&mut b);
+            b.i64_reinterpret_f64();
+            b.return_op();
+            b.end();
+        }
+
+        // Comparisons (`< <= > >= == != === !==`).
+        for (code, op_emit) in [
+            (BINOP_LT, FuncBody::f64_lt as fn(&mut FuncBody)),
+            (BINOP_LE, FuncBody::f64_le),
+            (BINOP_GT, FuncBody::f64_gt),
+            (BINOP_GE, FuncBody::f64_ge),
+            (BINOP_EQ, FuncBody::f64_eq),
+            (BINOP_STRICT_EQ, FuncBody::f64_eq),
+            (BINOP_NEQ, FuncBody::f64_ne),
+            (BINOP_STRICT_NEQ, FuncBody::f64_ne),
+        ] {
+            b.local_get(P_CODE);
+            b.i32_const(code as i32);
+            b.i32_eq();
+            b.if_void();
+            b.local_get(l_lf);
+            b.local_get(l_rf);
+            op_emit(&mut b);
+            b.i64_extend_i32_u();
+            b.i64_const(V_BOOL_FALSE as i64);
+            b.i64_or();
+            b.return_op();
+            b.end();
+        }
+        b.end(); // bitwise vs f64 arith/cmp
+        b.end(); // both numeric
 
         emit_helper_shadow_push(&mut b, f_overflow, 3, l_sp, l_tmp, l_base, |b| {
             b.i64_const(V_POLY_THROW as i64);

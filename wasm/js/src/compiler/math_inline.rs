@@ -7,13 +7,13 @@ use crate::abi::{
     MATH_BINOP_IMUL, MATH_BINOP_MIN, MATH_UNOP_ABS, MATH_UNOP_CEIL, MATH_UNOP_CLZ32,
     MATH_UNOP_FLOOR, MATH_UNOP_FROUND, MATH_UNOP_SQRT, MATH_UNOP_TRUNC, UNOP_BIT_NOT, UNOP_POS,
 };
-use crate::ast::{BinOp, Expr, MemberProp, UnaryOp};
+use crate::ast::{Expr, MemberProp, UnaryOp};
 use crate::error::CompileResult;
 use crate::value::{TAG_OBJECT, V_INT_BIAS, V_INT_LO, V_TAG_BASE};
 use crate::wasm_emit::{FuncBody, FuncSig, WasmType};
 
 use super::fast_ops::emit_num_to_f64;
-use super::ir::{IrArena, IrId, ValRepr, binop_code};
+use super::ir::{IrArena, IrId, ValRepr};
 use super::{FuncCompiler, ModuleCompiler, P_RT};
 
 /// Upper bound (`2^52`) of the exact fast `f64 -> ToInt32` conversion range.
@@ -159,63 +159,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         self.body.end();
         self.body.end();
-    }
-
-    /// Handles mixed `Int50`/`f64` operands for bitwise operators (`&`, `|`, `^`,
-    /// `<<`, `>>`, `>>>`) inline via `$__num_to_i32`, falling back to `js_rt_binop`
-    /// only for non-numeric or out-of-range values.
-    pub(super) fn emit_bitwise_num_fallback(
-        &mut self,
-        op: BinOp,
-        l_val: u32,
-        r_val: u32,
-        res_loc: u32,
-        cold_slots: Option<(u32, u32, u32)>,
-    ) {
-        let code = binop_code(op);
-        if cold_slots.is_some() || self.is_suspendable() {
-            self.emit_binop_cold_call(code, l_val, r_val, Some(res_loc), cold_slots);
-            return;
-        }
-        let num_to_i32 = self.mc.ensure_num_to_i32();
-        self.body.local_get(l_val);
-        self.body.call_defined(num_to_i32);
-        self.body.local_tee(self.l_tmp_i64_a);
-        self.body.local_get(r_val);
-        self.body.call_defined(num_to_i32);
-        self.body.local_tee(self.l_tmp_i64_b);
-        self.body.i64_or();
-        self.body.i64_const(0);
-        self.body.i64_ge_s();
-        self.body.if_void();
-        self.wasm_depth += 1;
-        self.body.local_get(self.l_tmp_i64_a);
-        self.body.i32_wrap_i64();
-        self.body.local_get(self.l_tmp_i64_b);
-        self.body.i32_wrap_i64();
-        match op {
-            BinOp::BitAnd => self.body.i32_and(),
-            BinOp::BitOr => self.body.i32_or(),
-            BinOp::BitXor => self.body.i32_xor(),
-            BinOp::Shl => self.body.i32_shl(),
-            BinOp::Shr => self.body.i32_shr_s(),
-            BinOp::UShr => self.body.i32_shr_u(),
-            _ => unreachable!(),
-        }
-        if op == BinOp::UShr {
-            self.body.i64_extend_i32_u();
-            self.body.i64_const(V_INT_BIAS as i64);
-            self.body.i64_or();
-        } else {
-            self.body.i64_extend_i32_s();
-            self.body.i64_const(V_INT_BIAS as i64);
-            self.body.i64_add();
-        }
-        self.body.local_set(res_loc);
-        self.body.else_op();
-        self.emit_binop_cold_call(code, l_val, r_val, Some(res_loc), None);
-        self.body.end();
-        self.wasm_depth -= 1;
     }
 
     /// Emits inline fast paths for unary `~x` (`BitNot`) and `+x` (`Pos`) in
