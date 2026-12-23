@@ -215,9 +215,8 @@ impl Interner {
         debug_assert!(!id.is_symbol());
         let rc: Rc<[u8]> = Rc::from(bytes);
         self.entries.push(Rc::clone(&rc));
-        self.array_indices.push(
-            crate::value::parse_array_index_str(s).map_or(u32::MAX, |n| n as u32),
-        );
+        self.array_indices
+            .push(crate::value::parse_array_index_str(s).map_or(u32::MAX, |n| n as u32));
         self.map.insert(rc, id);
         id
     }

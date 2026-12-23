@@ -1054,7 +1054,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if node.ty == IrType::Int64
             && matches!(
                 op,
-                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
+                BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::UShr
             )
         {
             self.emit_i64_for_bitop(arena, lhs)?;

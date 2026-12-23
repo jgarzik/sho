@@ -311,7 +311,8 @@ impl<'a> Collector<'a> {
                     self.disqualify_id(id);
                 }
             } else if let Some(info) = self.vars.get_mut(&id) {
-                info.writes.push(WriteKind::Assign(AssignOp::Assign, init_e));
+                info.writes
+                    .push(WriteKind::Assign(AssignOp::Assign, init_e));
             }
         } else if !initialized {
             // Uninitialized `var x;` stays `initialized = false` so a subsequent
@@ -340,10 +341,7 @@ impl<'a> Collector<'a> {
                 self.visit_expr(right);
                 if let Some((ScopeBinding::Tracked(id), initialized)) = self.resolve(name) {
                     if !initialized {
-                        let is_root_var = self
-                            .vars
-                            .get(&id)
-                            .is_some_and(|info| info.is_var);
+                        let is_root_var = self.vars.get(&id).is_some_and(|info| info.is_var);
                         if is_root_var {
                             if let Some(entry) = self.scopes[0].get_mut(name) {
                                 entry.1 = true;

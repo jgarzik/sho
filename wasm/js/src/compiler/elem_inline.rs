@@ -5,7 +5,7 @@
 use crate::value::{TAG_OBJECT, V_EMPTY, V_I32_LO, V_INT_BIAS, V_INT_LO, V_TAG_BASE};
 use crate::wasm_emit::{FuncBody, FuncSig, WasmType};
 
-use super::{FuncCompiler, ModuleCompiler, P_RT, V_POLY_THROW};
+use super::{FuncCompiler, ModuleCompiler, P_RT, SymRef, V_POLY_THROW};
 
 /// Canonical positive quiet NaN bit pattern safe under NaN-boxing (`< V_TAG_BASE`).
 const CANONICAL_NAN_BITS: i64 = 0x7FF8_0000_0000_0000u64 as i64;
@@ -899,5 +899,106 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.body.end();
         self.body.end();
+    }
+
+    /// Emits an inline read of a top-level global lexical cell (`Runtime::global_lex_cells`)
+    /// into `res_loc`, falling back to `js_rt_global_get` on TDZ (`V_EMPTY`),
+    /// undeclared cells, or `vm.runInContext` sandbox swaps (`global_lex_len == 0`).
+    pub(super) fn emit_global_lex_get_val(&mut self, sym: SymRef, cell_idx: u32, res_loc: u32) {
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::GlobalGet);
+        let byte_off = cell_idx * crate::gc::GLOBAL_LEX_CELL_STRIDE;
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.i32_const(cell_idx as i32);
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_LEN);
+        self.body.i32_lt_u();
+        self.body.if_void();
+
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_PTR);
+        self.body
+            .i64_load(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
+        self.body.local_tee(res_loc);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.br_if(1);
+
+        self.body.end();
+
+        let mark = self.save_temps();
+        let dst_slot = self.alloc_slot();
+        self.body.local_get(P_RT);
+        self.emit_sym_ref(sym);
+        self.emit_abs_slot(dst_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, dst_slot * 8);
+        self.body.local_set(res_loc);
+        self.restore_temps(mark);
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+    }
+
+    /// Emits an inline write of `val_loc` into a mutable top-level global lexical
+    /// cell (`flags == GLOBAL_LEX_LET` and `val != V_EMPTY`), falling back to
+    /// `js_rt_global_set` on `const` TypeError, TDZ, undeclared cells, or
+    /// `vm.runInContext`.
+    pub(super) fn emit_global_lex_set_val(&mut self, sym: SymRef, cell_idx: u32, val_loc: u32) {
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::GlobalSet);
+        let byte_off = cell_idx * crate::gc::GLOBAL_LEX_CELL_STRIDE;
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.i32_const(cell_idx as i32);
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_LEN);
+        self.body.i32_lt_u();
+        self.body.if_void();
+
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_PTR);
+        self.body.local_tee(self.l_tmp_i32_a);
+        self.body
+            .i64_load(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body
+            .i32_load(2, byte_off + crate::gc::GLOBAL_LEX_OFF_FLAGS);
+        self.body.i32_const(crate::gc::GLOBAL_LEX_LET as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.if_void();
+
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(val_loc);
+        self.body
+            .i64_store(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
+        self.body.br(2);
+
+        self.body.end();
+        self.body.end();
+
+        let mark = self.save_temps();
+        let src_slot = self.alloc_slot();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(val_loc);
+        self.body.i64_store(3, src_slot * 8);
+        self.body.local_get(P_RT);
+        self.emit_sym_ref(sym);
+        self.emit_abs_slot(src_slot);
+        self.body.i32_const(i32::from(self.is_strict));
+        self.body.call(f);
+        self.emit_check_throw();
+        self.restore_temps(mark);
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
     }
 }

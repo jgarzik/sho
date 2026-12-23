@@ -36,11 +36,11 @@ impl LazyParseConfig {
         min_func_tokens: usize::MAX,
     };
 
-    /// Production default: eager for small scripts (< 8 KiB) and tiny 1-line
-    /// helpers (<= 16 tokens), lazy for non-IIFE functions in larger scripts.
+    /// Production default: eager for small/medium modules (< 32 KiB) and
+    /// small helper functions (<= 48 tokens), lazy for large non-IIFE bodies.
     pub const DEFAULT: Self = Self {
-        min_script_bytes: 8 * 1024,
-        min_func_tokens: 16,
+        min_script_bytes: 32 * 1024,
+        min_func_tokens: 48,
     };
 
     /// Forces lazy pre-parsing on every eligible non-IIFE block function

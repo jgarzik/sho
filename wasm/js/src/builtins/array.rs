@@ -1454,9 +1454,7 @@ fn length_of_array_like(rt: &mut Runtime, obj: JsValue) -> JsResult<usize> {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len()),
             ObjectKind::TypedArray(ta) => {
-                return Ok(crate::typed_array::typed_array_effective_len(
-                    &rt.heap, *ta,
-                ));
+                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta));
             }
             _ => {}
         }

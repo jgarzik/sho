@@ -893,9 +893,11 @@ pub const RT_OFF_GLOBAL_LEX_LEN: u32 = 60;
 pub const RT_OFF_FAST_TA_VALID: u32 = 64;
 /// Cached `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID` if mutated).
 pub const RT_OFF_FAST_MATH_IMUL_FN: u32 = 68;
-pub const RT_OFF_OBJECTS_PTR: u32 = 72;
-pub const RT_OFF_ENVS_PTR: u32 = 104;
-pub const RT_OFF_STRINGS_PTR: u32 = 136;
+/// Raw `wasm32` pointer to `Runtime::script_fast_ok.as_ptr()` (`1` per Tier-2/AOT script).
+pub const RT_OFF_SCRIPT_FAST_OK_PTR: u32 = 72;
+pub const RT_OFF_OBJECTS_PTR: u32 = 80;
+pub const RT_OFF_ENVS_PTR: u32 = 112;
+pub const RT_OFF_STRINGS_PTR: u32 = 144;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;

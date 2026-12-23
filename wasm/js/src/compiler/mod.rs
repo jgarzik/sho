@@ -251,18 +251,7 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     pub(super) fn finish(mut self) -> CompiledProgram {
-        for (slot, body) in [
-            (self.ic_get_poly_fn, self.ic_get_poly_fn.map(|_| self.build_ic_get_poly_body())),
-            (self.ic_set_poly_fn, self.ic_set_poly_fn.map(|_| self.build_ic_set_poly_body())),
-            (self.to_f64_slow_fn, self.to_f64_slow_fn.map(|_| self.build_to_f64_slow_body())),
-            (self.binop_slow_fn, self.binop_slow_fn.map(|_| self.build_binop_slow_body())),
-            (self.get_elem_slow_fn, self.get_elem_slow_fn.map(|_| self.build_get_elem_slow_body())),
-            (self.set_elem_slow_fn, self.set_elem_slow_fn.map(|_| self.build_set_elem_slow_body())),
-        ] {
-            if let (Some(d), Some(b)) = (slot, body) {
-                self.wasm.set_defined_func_body(d, b);
-            }
-        }
+        self.finish_ic_helpers();
         self.finish_ta_helpers();
         self.finish_math_helpers();
         if let Some(d) = self.lazy_enter_fn {
@@ -1824,7 +1813,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.free_f64_locals.push(loc);
     }
 
-    fn alloc_unboxed_kind(&mut self, kind: num_analysis::LocalNumKind, is_const: bool) -> VarStorage {
+    fn alloc_unboxed_kind(
+        &mut self,
+        kind: num_analysis::LocalNumKind,
+        is_const: bool,
+    ) -> VarStorage {
         match kind {
             num_analysis::LocalNumKind::Int => VarStorage::UnboxedInt {
                 wasm_local: self.body.add_local(self.param_count, WasmType::I64),

@@ -90,7 +90,9 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     rt.heap.get_object_mut(rt.intrinsics.object_proto).is_proto = true;
     rt.heap.get_object_mut(rt.intrinsics.array_proto).is_proto = true;
     rt.heap.get_object_mut(rt.intrinsics.string_proto).is_proto = true;
-    rt.heap.get_object_mut(rt.intrinsics.typed_array_proto).is_proto = true;
+    rt.heap
+        .get_object_mut(rt.intrinsics.typed_array_proto)
+        .is_proto = true;
     for p in rt.intrinsics.typed_array_protos {
         rt.heap.get_object_mut(p).is_proto = true;
     }

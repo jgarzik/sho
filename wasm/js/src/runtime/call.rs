@@ -269,6 +269,7 @@ impl Runtime {
                 &self.heap.get_object(fn_ref).kind
             && cf.fast_table_slot != u32::MAX
             && cf.fast_arity <= 3
+            && self.is_script_fast_ok(cf.script_id)
         {
             let script_id = cf.script_id;
             let fast_table_slot = cf.fast_table_slot;

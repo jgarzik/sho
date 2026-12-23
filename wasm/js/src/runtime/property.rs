@@ -29,10 +29,7 @@ impl Runtime {
         attrs: PropertyAttrs,
     ) {
         self.note_obj_mutated(obj_ref, Some(key));
-        let is_index = self
-            .interner
-            .array_index(key)
-            .is_some();
+        let is_index = self.interner.array_index(key).is_some();
         let (is_dict, shape, is_proto) = {
             let obj = self.heap.get_object(obj_ref);
             (obj.is_dict(), obj.shape, obj.is_proto)
@@ -114,10 +111,7 @@ impl Runtime {
         attrs: PropertyAttrs,
     ) {
         self.note_obj_mutated(obj_ref, Some(key));
-        let is_index = self
-            .interner
-            .array_index(key)
-            .is_some();
+        let is_index = self.interner.array_index(key).is_some();
         let acc_attrs = PropertyAttrs::accessor(attrs.enumerable(), attrs.configurable());
         let (is_dict, shape, is_proto) = {
             let obj = self.heap.get_object(obj_ref);
@@ -682,7 +676,8 @@ impl Runtime {
         if matches!(
             self.heap.get_object(obj_ref).kind,
             ObjectKind::TypedArray(_)
-        ) && let Some(idx) = self.interner.array_index(key) {
+        ) && let Some(idx) = self.interner.array_index(key)
+        {
             crate::typed_array::write_typed_array_elem(self, obj_ref, idx, new_val)?;
             return Ok(true);
         }
@@ -1783,9 +1778,7 @@ impl Runtime {
                 }
                 if p.key.is_symbol() {
                     sym_props.push(p.key);
-                } else if check_idx
-                    && let Some(idx) = self.interner.array_index(p.key)
-                {
+                } else if check_idx && let Some(idx) = self.interner.array_index(p.key) {
                     idx_props.push((idx, p.key));
                     idx_unsorted = true;
                 } else {
@@ -2044,9 +2037,7 @@ impl Runtime {
                 }
                 if p.key.is_symbol() {
                     sym_keys.push(p.key);
-                } else if check_idx
-                    && let Some(idx) = self.interner.array_index(p.key)
-                {
+                } else if check_idx && let Some(idx) = self.interner.array_index(p.key) {
                     if seen_idx.insert(idx) {
                         idx_keys.push((idx, p.key));
                     }

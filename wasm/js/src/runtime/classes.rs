@@ -398,6 +398,7 @@ impl Runtime {
                 }
                 _ => {
                     script.hotness = u32::MAX;
+                    self.set_script_fast_ok(script_id, 1);
                     self.dec_unoptimized_scripts();
                 }
             }
@@ -644,7 +645,11 @@ impl Runtime {
                 self.maybe_tier_up_script(script_id, false, 1);
             }
             #[cfg(target_arch = "wasm32")]
-            if self.fast_call_disabled == 0 && fast_table_slot != u32::MAX && fast_arity <= 3 {
+            if self.fast_call_disabled == 0
+                && self.is_script_fast_ok(script_id)
+                && fast_table_slot != u32::MAX
+                && fast_arity <= 3
+            {
                 if item.as_gc_root().is_some() {
                     self.shadow.set(arg0_slot, item);
                 }

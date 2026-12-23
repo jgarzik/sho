@@ -4,8 +4,8 @@
 
 use crate::ast::{AssignOp, BinOp, CallArg, Expr, MemberProp};
 use crate::value::{
-    TAG_OBJECT, TAG_STRING, TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS,
-    V_INT_LO, V_TAG_BASE, V_UNDEFINED,
+    TAG_OBJECT, TAG_STRING, TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_INT_BIAS, V_INT_LO,
+    V_TAG_BASE, V_UNDEFINED,
 };
 
 use super::ir::binop_code;
@@ -56,6 +56,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(P_RT);
                 self.body.i32_load(2, crate::gc::RT_OFF_FAST_CALL_DISABLED);
                 self.body.i32_eqz();
+                self.body.local_get(P_RT);
+                self.body.i32_load(2, crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
+                self.body.i32_load8_u(0, self.mc.script_id);
+                self.body.i32_and();
                 self.body.if_void();
                 self.wasm_depth += 1;
 
@@ -223,18 +227,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_add();
         self.body.local_tee(self.l_tmp_i32_a);
 
-        // 3. Check `kind_tag == FUNCTION && func_tag == COMPILED && script_id == MY_SCRIPT && fast_arity == argc`.
+        // 3. Check `kind_tag == FUNCTION && func_tag == COMPILED && fast_arity == argc
+        //    && script_fast_ok[callee.script_id] != 0` (same-script OR cross-script!).
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.i32_const(crate::gc::OBJ_KIND_FUNCTION as i32);
         self.body.i32_eq();
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FUNC_TAG);
         self.body.i32_eqz();
-        self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
-        self.body.i32_const(self.mc.script_id as i32);
-        self.body.i32_eq();
         self.body.i32_and();
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FAST_ARITY);
@@ -244,31 +244,38 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.if_void();
         self.wasm_depth += 1;
 
-        // Keep `callee_loc` (and its captured `JsEnv`) GC-rooted if not already rooted
-        // and the callee carries a live environment (`env_raw != u32::MAX`).
-        let mut env_loaded = false;
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
+        self.body.local_tee(self.l_tmp_i32_b);
+        self.body.i32_add();
+        self.body.i32_load8_u(0, 0);
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        // Keep `callee_loc` (and its captured `JsEnv` and cross-script `script_id`)
+        // GC-rooted if not already rooted and either cross-script or carrying an env.
         if !callee_rooted {
+            self.body.local_get(self.l_tmp_i32_b);
+            self.body.i32_const(self.mc.script_id as i32);
+            self.body.i32_ne();
             self.body.local_get(self.l_tmp_i32_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
-            self.body.local_tee(self.l_tmp_i32_b);
             self.body.i32_const(-1);
             self.body.i32_ne();
+            self.body.i32_or();
             self.body.if_void();
             self.wasm_depth += 1;
             self.emit_root_i64_across_gc(callee_loc);
             self.body.end();
             self.wasm_depth -= 1;
-            env_loaded = true;
         }
 
         // 4. Direct register-ABI `call_indirect` into `$fn_fast`!
         self.body.local_get(P_RT);
-        if env_loaded {
-            self.body.local_get(self.l_tmp_i32_b);
-        } else {
-            self.body.local_get(self.l_tmp_i32_a);
-            self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
-        }
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
         self.body.local_get(this_loc);
         for &loc in &arg_locs {
             self.body.local_get(loc);
@@ -277,8 +284,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_load(2, crate::gc::OBJ_OFF_FN_FAST_TABLE_SLOT);
         self.body.call_indirect(self.mc.fast_reg_types[argc], 0);
         self.emit_fast_call_check_throw(res_loc);
-        self.body.br(2); // exit fast-arity if (0), tag if (1), $done (2)
+        self.body.br(3); // exit fast_ok if (0), fast_arity if (1), tag if (2), $done (3)
 
+        self.body.end();
+        self.wasm_depth -= 1;
         self.body.end();
         self.wasm_depth -= 1;
         self.body.end();
@@ -348,18 +357,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_add();
         self.body.local_tee(self.l_tmp_i32_a);
 
-        // 3. Check `kind_tag == FUNCTION && func_tag == COMPILED && script_id == MY_SCRIPT && (flags & SLOW_CALL_MASK) == 0`.
+        // 3. Check `kind_tag == FUNCTION && func_tag == COMPILED && (flags & SLOW_CALL_MASK) == 0
+        //    && sloppy-this-ok && script_fast_ok[callee.script_id] != 0` (same-script OR cross-script;
+        //    `callee_slot` is already GC-rooted on `ShadowStack`, pinning `callee.script_id`).
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.i32_const(crate::gc::OBJ_KIND_FUNCTION as i32);
         self.body.i32_eq();
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FUNC_TAG);
         self.body.i32_eqz();
-        self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
-        self.body.i32_const(self.mc.script_id as i32);
-        self.body.i32_eq();
         self.body.i32_and();
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
@@ -391,6 +397,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_lt_u();
         self.body.i32_or();
         self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
+        self.body.i32_add();
+        self.body.i32_load8_u(0, 0);
         self.body.if_void();
         self.wasm_depth += 1;
 
@@ -449,8 +464,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_tmp_i32_b);
         self.body.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
         self.emit_check_throw();
-        self.body.br(2);
+        self.body.br(3);
 
+        self.body.end();
+        self.wasm_depth -= 1;
         self.body.end();
         self.wasm_depth -= 1;
         self.body.end();
@@ -1330,107 +1347,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.wasm_depth -= 1;
         self.body.end();
-        self.wasm_depth -= 1;
-    }
-
-    /// Emits an inline read of a top-level global lexical cell (`Runtime::global_lex_cells`)
-    /// into `res_loc`, falling back to `js_rt_global_get` on TDZ (`V_EMPTY`),
-    /// undeclared cells, or `vm.runInContext` sandbox swaps (`global_lex_len == 0`).
-    pub(super) fn emit_global_lex_get_val(&mut self, sym: SymRef, cell_idx: u32, res_loc: u32) {
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::GlobalGet);
-        let byte_off = cell_idx * crate::gc::GLOBAL_LEX_CELL_STRIDE;
-
-        self.body.block_void();
-        self.wasm_depth += 1;
-
-        self.body.i32_const(cell_idx as i32);
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_LEN);
-        self.body.i32_lt_u();
-        self.body.if_void();
-
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_PTR);
-        self.body
-            .i64_load(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
-        self.body.local_tee(res_loc);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_ne();
-        self.body.br_if(1);
-
-        self.body.end();
-
-        let mark = self.save_temps();
-        let dst_slot = self.alloc_slot();
-        self.body.local_get(P_RT);
-        self.emit_sym_ref(sym);
-        self.emit_abs_slot(dst_slot);
-        self.body.call(f);
-        self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, dst_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark);
-
-        self.body.end(); // $done
-        self.wasm_depth -= 1;
-    }
-
-    /// Emits an inline write of `val_loc` into a mutable top-level global lexical
-    /// cell (`flags == GLOBAL_LEX_LET` and `val != V_EMPTY`), falling back to
-    /// `js_rt_global_set` on `const` TypeError, TDZ, undeclared cells, or
-    /// `vm.runInContext`.
-    pub(super) fn emit_global_lex_set_val(&mut self, sym: SymRef, cell_idx: u32, val_loc: u32) {
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::GlobalSet);
-        let byte_off = cell_idx * crate::gc::GLOBAL_LEX_CELL_STRIDE;
-
-        self.body.block_void();
-        self.wasm_depth += 1;
-
-        self.body.i32_const(cell_idx as i32);
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_LEN);
-        self.body.i32_lt_u();
-        self.body.if_void();
-
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_GLOBAL_LEX_PTR);
-        self.body.local_tee(self.l_tmp_i32_a);
-        self.body
-            .i64_load(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_ne();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body
-            .i32_load(2, byte_off + crate::gc::GLOBAL_LEX_OFF_FLAGS);
-        self.body.i32_const(crate::gc::GLOBAL_LEX_LET as i32);
-        self.body.i32_eq();
-        self.body.i32_and();
-        self.body.if_void();
-
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.local_get(val_loc);
-        self.body
-            .i64_store(3, byte_off + crate::gc::GLOBAL_LEX_OFF_VAL);
-        self.body.br(2);
-
-        self.body.end();
-        self.body.end();
-
-        let mark = self.save_temps();
-        let src_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(val_loc);
-        self.body.i64_store(3, src_slot * 8);
-        self.body.local_get(P_RT);
-        self.emit_sym_ref(sym);
-        self.emit_abs_slot(src_slot);
-        self.body.i32_const(i32::from(self.is_strict));
-        self.body.call(f);
-        self.emit_check_throw();
-        self.restore_temps(mark);
-
-        self.body.end(); // $done
         self.wasm_depth -= 1;
     }
 

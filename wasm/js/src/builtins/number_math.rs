@@ -247,9 +247,7 @@ pub(crate) fn rt_math_binary(
         return 1;
     };
     let val = match op {
-        crate::rt_abi::MATH_BINOP_IMUL => {
-            JsValue::from_i32(to_int32(a).wrapping_mul(to_int32(b)))
-        }
+        crate::rt_abi::MATH_BINOP_IMUL => JsValue::from_i32(to_int32(a).wrapping_mul(to_int32(b))),
         crate::rt_abi::MATH_BINOP_MIN => {
             let out = if a.is_nan() || b.is_nan() {
                 f64::NAN

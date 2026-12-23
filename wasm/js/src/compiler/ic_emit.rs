@@ -81,6 +81,33 @@ impl<'a> ModuleCompiler<'a> {
         idx
     }
 
+    pub(super) fn finish_ic_helpers(&mut self) {
+        if let Some(d) = self.ic_get_poly_fn {
+            let b = self.build_ic_get_poly_body();
+            self.wasm.set_defined_func_body(d, b);
+        }
+        if let Some(d) = self.ic_set_poly_fn {
+            let b = self.build_ic_set_poly_body();
+            self.wasm.set_defined_func_body(d, b);
+        }
+        if let Some(d) = self.to_f64_slow_fn {
+            let b = self.build_to_f64_slow_body();
+            self.wasm.set_defined_func_body(d, b);
+        }
+        if let Some(d) = self.binop_slow_fn {
+            let b = self.build_binop_slow_body();
+            self.wasm.set_defined_func_body(d, b);
+        }
+        if let Some(d) = self.get_elem_slow_fn {
+            let b = self.build_get_elem_slow_body();
+            self.wasm.set_defined_func_body(d, b);
+        }
+        if let Some(d) = self.set_elem_slow_fn {
+            let b = self.build_set_elem_slow_body();
+            self.wasm.set_defined_func_body(d, b);
+        }
+    }
+
     pub(super) fn ensure_lazy_enter(&mut self) -> usize {
         if let Some(idx) = self.lazy_enter_fn {
             return idx;

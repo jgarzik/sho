@@ -1611,9 +1611,7 @@ fn analyze_fast_expr(
                     }
                 }
             }
-            Expr::Update { target, .. } => {
-                analyze_fast_target(target, unboxed, in_arrow, out)
-            }
+            Expr::Update { target, .. } => analyze_fast_target(target, unboxed, in_arrow, out),
             Expr::Assign { left, right, .. } => {
                 analyze_fast_target(left, unboxed, in_arrow, out);
                 expr = right;

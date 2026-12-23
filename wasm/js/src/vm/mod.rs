@@ -427,21 +427,16 @@ mod tests {
         assert!(compile_direct_tier0(&mut rt, 0, &cap_eval, None).is_none());
 
         // Lazy child with direct `eval` inside a function bails the parent out of Tier-0.
-        let pad = " ".repeat(9000);
-        let lazy_eval_src = format!(
-            "{pad}(function () {{ var secret = 1; function peek() {{ let a=1,b=2,c=3,d=4; return eval('secret'); }} return peek(); }})()"
-        );
+        let lazy_eval_src = "(function () { var secret = 1; function peek() { let a=1,b=2,c=3,d=4; return eval('secret'); } return peek(); })()";
         let lazy_eval_prog =
-            parse_program_with_lazy(&lazy_eval_src, false, LazyParseConfig::DEFAULT)
+            parse_program_with_lazy(lazy_eval_src, false, LazyParseConfig::FORCE_ALL)
                 .expect("parse");
         assert!(compile_script_tier0(&mut rt, 0, &lazy_eval_prog).is_none());
 
         // Lazy arrow using `arguments` inside a function bails out of Tier-0.
-        let lazy_args_src = format!(
-            "{pad}(function () {{ const g = () => {{ let a=1,b=2,c=3,d=4; return arguments[0]; }}; return g(); }})(9)"
-        );
+        let lazy_args_src = "(function () { const g = () => { let a=1,b=2,c=3,d=4; return arguments[0]; }; return g(); })(9)";
         let lazy_args_prog =
-            parse_program_with_lazy(&lazy_args_src, false, LazyParseConfig::DEFAULT)
+            parse_program_with_lazy(lazy_args_src, false, LazyParseConfig::FORCE_ALL)
                 .expect("parse");
         assert!(compile_script_tier0(&mut rt, 0, &lazy_args_prog).is_none());
     }
@@ -534,10 +529,15 @@ mod tests {
         );
 
         // Lazy function `.length` stops at the first default parameter per ECMA-262 15.2.4.
-        let pad = " ".repeat(9000);
-        let def_src = format!(
-            "{pad}function withDefaults(a, b = 1, c) {{ let x = 1; let y = 2; let z = 3; return a + b + x + y + z; }} withDefaults.length;"
+        let def_src = "function withDefaults(a, b = 1, c) { let x = 1; let y = 2; let z = 3; return a + b + x + y + z; } withDefaults.length;";
+        let def_prog =
+            parse_program_with_lazy(def_src, false, LazyParseConfig::FORCE_ALL).expect("parse");
+        let def_bc = compile_script_tier0(&mut rt, 13, &def_prog).expect("tier0");
+        assert_eq!(
+            run_script_tier0(&mut rt, 13, def_src, def_bc)
+                .unwrap()
+                .as_int(),
+            Some(1)
         );
-        assert_eq!(eval_tier0(&mut rt, &def_src).as_int(), Some(1));
     }
 }
