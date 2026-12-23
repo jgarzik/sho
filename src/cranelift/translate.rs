@@ -10,13 +10,15 @@ use cranelift_codegen::ir::immediates::{Ieee32, Ieee64, Offset32};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, BlockCall, ExternalName, FuncRef, Function, GlobalValueData,
-    InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, TrapCode as ClifTrap, Type,
-    UserExternalName, UserFuncName, Value,
+    InstBuilder, InstructionData, JumpTableData, MemFlagsData, Opcode, SigRef, Signature,
+    TrapCode as ClifTrap, Type, UserExternalName, UserFuncName, Value, ValueDef,
 };
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
-use crate::binary::{BlockType, FuncType, Instr, MemArg, ValType};
+use crate::binary::{
+    BlockType, ElemItems, ElemMode, ExportKind, FuncType, Instr, MemArg, RefType, ValType,
+};
 use crate::runtime::{
     FuncTableEntry, IndirectDispatchEntry, MemoryView, ResolvedFunc, RuntimeHelpers, StoreRuntime,
     TableView, VmCtx,
@@ -221,6 +223,8 @@ fn emit_non_clif_dispatch(
 
     let t1_blk = builder.create_block();
     let host_blk = builder.create_block();
+    builder.set_cold_block(t1_blk);
+    builder.set_cold_block(host_blk);
     let is_t1 = builder.ins().icmp_imm_s(IntCC::NotEqual, callee_vmctx, 0);
     builder.ins().brif(is_t1, t1_blk, &[], host_blk, &[]);
 
@@ -761,8 +765,202 @@ struct OsrState {
     aborted: bool,
 }
 
+/// Maximum instruction count of a pure leaf local function eligible for
+/// compile-time inlining in Cranelift.
+const MAX_INLINE_LEAF_INSTRS: usize = 48;
+/// Maximum local variable count of a pure leaf local function eligible for inlining.
+const MAX_INLINE_LEAF_LOCALS: usize = 16;
+/// Maximum static table size tracked for immutable-table devirtualization.
+const MAX_STATIC_TABLE_ELEMS: usize = 4096;
+
+/// Module-wide static optimization facts computed once per Cranelift compile:
+/// - `static_tables`: local non-exported, never-mutated `funcref` tables with
+///   statically resolved initial function indices for `call_indirect` devirtualization.
+/// - `inlineable_leaves`: local acyclic leaf functions (`!non_leaf && !has_loops`,
+///   no runtime-helper bulk memory ops) safe to inline with exact 1:1 fuel parity.
+pub(super) struct ModuleOptInfo {
+    static_tables: HashMap<u32, Vec<Option<u32>>>,
+    inlineable_leaves: Vec<bool>,
+}
+
+impl ModuleOptInfo {
+    pub(super) fn empty() -> Self {
+        Self {
+            static_tables: HashMap::new(),
+            inlineable_leaves: Vec::new(),
+        }
+    }
+
+    pub(super) fn analyze(validated: &ValidatedModule) -> Self {
+        let module = validated.module();
+        let num_imported_tables = validated.num_imported_tables() as u32;
+
+        // 1. Identify local pure-leaf functions eligible for zero-fuel-change inlining.
+        let inlineable_leaves: Vec<bool> = module
+            .codes
+            .iter()
+            .map(|body| {
+                body.body.len() <= MAX_INLINE_LEAF_INSTRS
+                    && body.locals.len() <= MAX_INLINE_LEAF_LOCALS
+                    && !is_non_leaf(&body.body)
+                    && !has_loops(&body.body)
+                    && !body.body.iter().any(|i| {
+                        matches!(
+                            i,
+                            Instr::MemoryGrow(_)
+                                | Instr::MemoryCopy { .. }
+                                | Instr::MemoryFill(_)
+                                | Instr::MemoryInit { .. }
+                                | Instr::DataDrop(_)
+                        )
+                    })
+            })
+            .collect();
+
+        // 2. Identify local tables that are never exported and never mutated.
+        let mut exported_tables: Vec<u32> = Vec::new();
+        for exp in &module.exports {
+            if exp.kind == ExportKind::Table {
+                exported_tables.push(exp.index);
+            }
+        }
+        let mut mutated_tables: Vec<u32> = Vec::new();
+        for body in &module.codes {
+            for instr in &body.body {
+                match *instr {
+                    Instr::TableSet(t) | Instr::TableGrow(t) | Instr::TableFill(t) => {
+                        mutated_tables.push(t);
+                    }
+                    Instr::TableCopy { dst, .. } => mutated_tables.push(dst),
+                    Instr::TableInit { table_idx, .. } => mutated_tables.push(table_idx),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut static_tables: HashMap<u32, Vec<Option<u32>>> = HashMap::new();
+        for (local_t, tdef) in module.tables.iter().enumerate() {
+            let tidx = num_imported_tables + local_t as u32;
+            if tdef.ty.elem_type != RefType::FUNCREF
+                || tdef.ty.limits.is_64
+                || tdef.ty.limits.min > MAX_STATIC_TABLE_ELEMS as u64
+                || tdef.init.is_some()
+                || exported_tables.contains(&tidx)
+                || mutated_tables.contains(&tidx)
+            {
+                continue;
+            }
+            static_tables.insert(tidx, vec![None; tdef.ty.limits.min as usize]);
+        }
+
+        if !static_tables.is_empty() {
+            let mut disqualified: Vec<u32> = Vec::new();
+            for seg in &module.elements {
+                let ElemMode::Active { table_idx, offset } = &seg.mode else {
+                    continue;
+                };
+                let Some(slots) = static_tables.get_mut(table_idx) else {
+                    continue;
+                };
+                let off_i32 = match offset.as_slice() {
+                    [Instr::I32Const(v)] | [Instr::I32Const(v), Instr::End] if *v >= 0 => {
+                        *v as usize
+                    }
+                    _ => {
+                        disqualified.push(*table_idx);
+                        continue;
+                    }
+                };
+                match &seg.items {
+                    ElemItems::FuncIndices(funcs) => {
+                        let Some(end) = off_i32.checked_add(funcs.len()) else {
+                            disqualified.push(*table_idx);
+                            continue;
+                        };
+                        if end > slots.len() {
+                            disqualified.push(*table_idx);
+                            continue;
+                        }
+                        for (i, &fidx) in funcs.iter().enumerate() {
+                            slots[off_i32 + i] = Some(fidx);
+                        }
+                    }
+                    ElemItems::Exprs(exprs) => {
+                        let Some(end) = off_i32.checked_add(exprs.len()) else {
+                            disqualified.push(*table_idx);
+                            continue;
+                        };
+                        if end > slots.len() {
+                            disqualified.push(*table_idx);
+                            continue;
+                        }
+                        let mut ok = true;
+                        for (i, expr) in exprs.iter().enumerate() {
+                            match expr.as_slice() {
+                                [Instr::RefFunc(fidx)] | [Instr::RefFunc(fidx), Instr::End] => {
+                                    slots[off_i32 + i] = Some(*fidx);
+                                }
+                                [Instr::RefNull(_)] | [Instr::RefNull(_), Instr::End] => {
+                                    slots[off_i32 + i] = None;
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            disqualified.push(*table_idx);
+                        }
+                    }
+                }
+            }
+            for tidx in disqualified {
+                static_tables.remove(&tidx);
+            }
+        }
+
+        Self {
+            static_tables,
+            inlineable_leaves,
+        }
+    }
+
+    #[inline]
+    fn is_inlineable_leaf(&self, validated: &ValidatedModule, func_idx: u32) -> bool {
+        let Some(local_idx) = (func_idx as usize).checked_sub(validated.num_imported_funcs())
+        else {
+            return false;
+        };
+        self.inlineable_leaves
+            .get(local_idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn resolve_static_call_indirect(
+        &self,
+        table_idx: u32,
+        elem_idx: u32,
+        type_idx: u32,
+        validated: &ValidatedModule,
+    ) -> Option<u32> {
+        let slots = self.static_tables.get(&table_idx)?;
+        let callee_idx = (*slots.get(elem_idx as usize)?)?;
+        let canon = validated.canon_types();
+        let callee_ty_idx = *validated.func_types().get(callee_idx as usize)?;
+        if canon.get(callee_ty_idx as usize)? == canon.get(type_idx as usize)? {
+            Some(callee_idx)
+        } else {
+            None
+        }
+    }
+}
+
 struct Translator<'a> {
     validated: &'a ValidatedModule,
+    opt: &'a ModuleOptInfo,
     builder: FunctionBuilder<'a>,
     mf: Mf,
     vmctx: Value,
@@ -775,6 +973,9 @@ struct Translator<'a> {
     locals: Vec<Variable>,
     stack: Vec<Value>,
     ctrls: Vec<CtrlFrame>,
+    /// Index in `ctrls` of the current function's root frame (`0` at top level,
+    /// `> 0` while translating an inlined pure-leaf callee body).
+    inline_ctrl_base: usize,
     fuel_tramp: FuncRef,
     clif_to_t1: FuncRef,
     func_refs: HashMap<u32, FuncRef>,
@@ -804,6 +1005,61 @@ fn is_non_leaf(body: &[Instr]) -> bool {
     })
 }
 
+/// Checks whether `body` still contains any non-inlined calls after static
+/// table devirtualization and pure-leaf inlining, and collects any remaining
+/// dynamic `call_indirect` table/type indices for entry-block hoisting.
+fn analyze_remaining_calls(
+    body: &[Instr],
+    opt: &ModuleOptInfo,
+    validated: &ValidatedModule,
+    allow_inline: bool,
+) -> (bool, Vec<u32>, Vec<u32>) {
+    let mut has_call = false;
+    let mut tables_seen: Vec<u32> = Vec::new();
+    let mut types_seen: Vec<u32> = Vec::new();
+    let mut prev_i32_const: Option<u32> = None;
+
+    for instr in body {
+        match *instr {
+            Instr::Call(fidx) | Instr::ReturnCall(fidx) => {
+                if !(allow_inline && opt.is_inlineable_leaf(validated, fidx)) {
+                    has_call = true;
+                }
+                prev_i32_const = None;
+            }
+            Instr::CallIndirect {
+                type_idx,
+                table_idx,
+            }
+            | Instr::ReturnCallIndirect {
+                type_idx,
+                table_idx,
+            } => {
+                let devirt = prev_i32_const.and_then(|k| {
+                    opt.resolve_static_call_indirect(table_idx, k, type_idx, validated)
+                });
+                if let Some(callee) = devirt {
+                    if !(allow_inline && opt.is_inlineable_leaf(validated, callee)) {
+                        has_call = true;
+                    }
+                } else {
+                    has_call = true;
+                    if tables_seen.len() < 4 && !tables_seen.contains(&table_idx) {
+                        tables_seen.push(table_idx);
+                    }
+                    if types_seen.len() < 4 && !types_seen.contains(&type_idx) {
+                        types_seen.push(type_idx);
+                    }
+                }
+                prev_i32_const = None;
+            }
+            Instr::I32Const(v) => prev_i32_const = Some(v as u32),
+            _ => prev_i32_const = None,
+        }
+    }
+    (has_call, tables_seen, types_seen)
+}
+
 /// Pre-scans `body` to check whether the function contains any `loop` header.
 fn has_loops(body: &[Instr]) -> bool {
     body.iter().any(|i| matches!(i, Instr::Loop(_)))
@@ -813,6 +1069,7 @@ fn has_loops(body: &[Instr]) -> bool {
 /// into a finalized Cranelift [`Function`].
 pub(super) fn translate_function(
     validated: &ValidatedModule,
+    opt: &ModuleOptInfo,
     local_idx: usize,
     fb_ctx: &mut FunctionBuilderContext,
     frontend_config: TargetFrontendConfig,
@@ -868,8 +1125,10 @@ pub(super) fn translate_function(
         None
     };
     let has_loop = has_loops(&body.body);
-    let non_leaf = is_non_leaf(&body.body);
-    // Keep fuel in an SSA register only for pure leaf-loop functions:
+    let (non_leaf, tables_seen, types_seen) =
+        analyze_remaining_calls(&body.body, opt, validated, true);
+    // Keep fuel in an SSA register for pure leaf-loop functions (including
+    // functions whose only calls were devirtualized and inlined pure leaves):
     // zero calls means zero flush/reload overhead and no callee-saved register
     // pressure across calls, while eliminating the 5-cycle store-to-load stall
     // on hot compute/memory loops.
@@ -913,31 +1172,12 @@ pub(super) fn translate_function(
     }
 
     // Pre-hoist up to 4 distinct `TableView` pointers and canonical `type_ids`
-    // referenced by `call_indirect`/`return_call_indirect` into the entry block
-    // so inner loops avoid reloading immutable `VmCtx` metadata across calls.
+    // referenced by remaining dynamic `call_indirect`/`return_call_indirect`
+    // sites into the entry block so inner loops avoid reloading immutable `VmCtx`
+    // metadata across calls.
     let mut cached_table_views: HashMap<u32, Value> = HashMap::new();
     let mut cached_type_ids: HashMap<u32, Value> = HashMap::new();
     if non_leaf {
-        let mut tables_seen: Vec<u32> = Vec::new();
-        let mut types_seen: Vec<u32> = Vec::new();
-        for instr in &body.body {
-            if let Instr::CallIndirect {
-                type_idx,
-                table_idx,
-            }
-            | Instr::ReturnCallIndirect {
-                type_idx,
-                table_idx,
-            } = *instr
-            {
-                if tables_seen.len() < 4 && !tables_seen.contains(&table_idx) {
-                    tables_seen.push(table_idx);
-                }
-                if types_seen.len() < 4 && !types_seen.contains(&type_idx) {
-                    types_seen.push(type_idx);
-                }
-            }
-        }
         if !tables_seen.is_empty() {
             let tables_ptr =
                 builder
@@ -966,6 +1206,7 @@ pub(super) fn translate_function(
 
     let mut tr = Translator {
         validated,
+        opt,
         builder,
         mf,
         vmctx,
@@ -987,6 +1228,7 @@ pub(super) fn translate_function(
             unreachable: false,
             end_reachable: false,
         }],
+        inline_ctrl_base: 0,
         fuel_tramp,
         clif_to_t1,
         func_refs: HashMap::new(),
@@ -1022,6 +1264,7 @@ pub(super) fn translate_function(
 /// stack below it.
 pub(super) fn translate_function_osr(
     validated: &ValidatedModule,
+    opt: &ModuleOptInfo,
     local_idx: usize,
     target_loop_pc: u32,
     fb_ctx: &mut FunctionBuilderContext,
@@ -1192,6 +1435,7 @@ pub(super) fn translate_function_osr(
 
     let mut tr = Translator {
         validated,
+        opt,
         builder,
         mf,
         vmctx,
@@ -1213,6 +1457,7 @@ pub(super) fn translate_function_osr(
             unreachable: false,
             end_reachable: false,
         }],
+        inline_ctrl_base: 0,
         fuel_tramp,
         clif_to_t1,
         func_refs: HashMap::new(),
@@ -1522,6 +1767,120 @@ impl<'a> Translator<'a> {
         self.builder.ins().jump(br_block, &bargs);
     }
 
+    #[inline]
+    fn const_i32_value(&self, val: Value) -> Option<u32> {
+        let ValueDef::Result(inst, 0) = self.builder.func.dfg.value_def(val) else {
+            return None;
+        };
+        if let InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } = self.builder.func.dfg.insts[inst]
+        {
+            Some(imm.bits() as u32)
+        } else {
+            None
+        }
+    }
+
+    fn translate_inline_leaf_call(&mut self, func_idx: u32, wasm_args: &[Value], is_tail: bool) {
+        let num_imported = self.validated.num_imported_funcs();
+        let local_idx = (func_idx as usize) - num_imported;
+        let ft = self.validated.func_type(func_idx).clone();
+        let body = &self.validated.module().codes[local_idx];
+
+        let mut callee_locals = Vec::with_capacity(ft.params.len() + body.locals.len());
+        for (&ty, &arg) in ft.params.iter().zip(wasm_args.iter()) {
+            let var = self.builder.declare_var(clif_type(ty));
+            self.builder.def_var(var, arg);
+            callee_locals.push(var);
+        }
+        for &ty in &body.locals {
+            let var = self.builder.declare_var(clif_type(ty));
+            let zero = match ty {
+                ValType::I32 => self.builder.ins().iconst(I32, 0),
+                ValType::I64 => self.builder.ins().iconst(I64, 0),
+                ValType::F32 => self.builder.ins().f32const(Ieee32::with_bits(0)),
+                ValType::F64 => self.builder.ins().f64const(Ieee64::with_bits(0)),
+                _ => unreachable!(),
+            };
+            self.builder.def_var(var, zero);
+            callee_locals.push(var);
+        }
+
+        let end_block = self.builder.create_block();
+        for &r in &ft.results {
+            self.builder.append_block_param(end_block, clif_type(r));
+        }
+
+        let saved_locals = std::mem::replace(&mut self.locals, callee_locals);
+        let saved_inline_base = self.inline_ctrl_base;
+        let saved_pc = self.cur_pc;
+        let base_height = self.stack.len();
+
+        self.inline_ctrl_base = self.ctrls.len();
+        self.ctrls.push(CtrlFrame {
+            kind: CtrlKind::Block,
+            base_height,
+            param_tys: Vec::new(),
+            result_tys: ft.results.clone(),
+            br_block: end_block,
+            end_block,
+            else_block: None,
+            has_else: false,
+            entry_unreachable: false,
+            unreachable: false,
+            end_reachable: false,
+        });
+
+        for instr in &body.body {
+            self.translate_instr(instr);
+        }
+
+        self.locals = saved_locals;
+        self.inline_ctrl_base = saved_inline_base;
+        self.cur_pc = saved_pc;
+
+        if is_tail && !self.is_unreachable() {
+            let res = self.pop_n(ft.results.len());
+            self.flush_fuel();
+            self.builder.ins().return_(&res);
+            let base = self.ctrls.last().unwrap().base_height;
+            self.stack.truncate(base);
+            self.ctrls.last_mut().unwrap().unreachable = true;
+        }
+    }
+
+    fn translate_direct_call_with_args(
+        &mut self,
+        func_idx: u32,
+        wasm_args: Vec<Value>,
+        is_tail: bool,
+    ) {
+        if self.inline_ctrl_base == 0
+            && self.osr.is_none()
+            && self.opt.is_inlineable_leaf(self.validated, func_idx)
+        {
+            self.translate_inline_leaf_call(func_idx, &wasm_args, is_tail);
+            return;
+        }
+        debug_assert!(self.fuel_var.is_none());
+        let fref = self.get_func_ref(func_idx);
+        let mut call_args = Vec::with_capacity(wasm_args.len() + 1);
+        call_args.push(self.vmctx);
+        call_args.extend(wasm_args);
+        if is_tail {
+            self.builder.ins().return_call(fref, &call_args);
+            let base = self.ctrls.last().unwrap().base_height;
+            self.stack.truncate(base);
+            self.ctrls.last_mut().unwrap().unreachable = true;
+        } else {
+            let inst = self.builder.ins().call(fref, &call_args);
+            let rets: Vec<Value> = self.builder.inst_results(inst).to_vec();
+            self.stack.extend(rets);
+        }
+    }
+
     fn translate_call_indirect(&mut self, type_idx: u32, table_idx: u32, is_tail: bool) {
         let ft = self
             .validated
@@ -1531,6 +1890,19 @@ impl<'a> Translator<'a> {
             .clone();
         let elem_idx = self.pop();
         let wasm_args = self.pop_n(ft.params.len());
+
+        if let Some(const_idx) = self.const_i32_value(elem_idx)
+            && let Some(callee_func_idx) = self.opt.resolve_static_call_indirect(
+                table_idx,
+                const_idx,
+                type_idx,
+                self.validated,
+            )
+        {
+            self.translate_direct_call_with_args(callee_func_idx, wasm_args, is_tail);
+            return;
+        }
+
         let tail_sig_ref = self.get_tail_sig(type_idx);
 
         // Inline fast path via per-table direct dispatch array (`TableView::dispatch_ptr`):
@@ -1675,6 +2047,8 @@ impl<'a> Translator<'a> {
 
         let slow_clif_blk = self.builder.create_block();
         let slow_other_blk = self.builder.create_block();
+        self.builder.set_cold_block(slow_clif_blk);
+        self.builder.set_cold_block(slow_other_blk);
         let has_clif = self.builder.ins().icmp_imm_s(IntCC::NotEqual, res_clif, 0);
         self.builder
             .ins()
@@ -2043,38 +2417,30 @@ impl<'a> Translator<'a> {
                 self.ctrls.last_mut().unwrap().unreachable = true;
             }
             Instr::Return => {
-                let nres = self.ctrls[0].result_tys.len();
+                let nres = self.ctrls[self.inline_ctrl_base].result_tys.len();
                 let res = self.pop_n(nres);
-                self.flush_fuel();
-                self.builder.ins().return_(&res);
+                if self.inline_ctrl_base == 0 {
+                    self.flush_fuel();
+                    self.builder.ins().return_(&res);
+                } else {
+                    let ret_blk = self.ctrls[self.inline_ctrl_base].end_block;
+                    self.ctrls[self.inline_ctrl_base].end_reachable = true;
+                    let bargs: Vec<BlockArg> = res.into_iter().map(BlockArg::Value).collect();
+                    self.builder.ins().jump(ret_blk, &bargs);
+                }
                 let base = self.ctrls.last().unwrap().base_height;
                 self.stack.truncate(base);
                 self.ctrls.last_mut().unwrap().unreachable = true;
             }
             Instr::Call(func_idx) => {
-                debug_assert!(self.fuel_var.is_none());
                 let nparams = self.validated.func_type(func_idx).params.len();
                 let wasm_args = self.pop_n(nparams);
-                let fref = self.get_func_ref(func_idx);
-                let mut call_args = Vec::with_capacity(nparams + 1);
-                call_args.push(self.vmctx);
-                call_args.extend(wasm_args);
-                let inst = self.builder.ins().call(fref, &call_args);
-                let rets: Vec<Value> = self.builder.inst_results(inst).to_vec();
-                self.stack.extend(rets);
+                self.translate_direct_call_with_args(func_idx, wasm_args, false);
             }
             Instr::ReturnCall(func_idx) => {
-                debug_assert!(self.fuel_var.is_none());
                 let nparams = self.validated.func_type(func_idx).params.len();
                 let wasm_args = self.pop_n(nparams);
-                let fref = self.get_func_ref(func_idx);
-                let mut call_args = Vec::with_capacity(nparams + 1);
-                call_args.push(self.vmctx);
-                call_args.extend(wasm_args);
-                self.builder.ins().return_call(fref, &call_args);
-                let base = self.ctrls.last().unwrap().base_height;
-                self.stack.truncate(base);
-                self.ctrls.last_mut().unwrap().unreachable = true;
+                self.translate_direct_call_with_args(func_idx, wasm_args, true);
             }
             Instr::CallIndirect {
                 type_idx,
