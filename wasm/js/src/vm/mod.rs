@@ -162,7 +162,7 @@ pub(crate) fn try_compile_lazy_entry(
     parent_script_id: u32,
     lazy_idx: u32,
 ) -> Option<JsResult<Rc<BytecodeModule>>> {
-    let (src, entry) = {
+    let (src, entry, base_lazy_idx) = {
         let parent = rt
             .scripts
             .get(parent_script_id as usize)
@@ -183,7 +183,8 @@ pub(crate) fn try_compile_lazy_entry(
         {
             return None;
         }
-        (src, entry)
+        let base_lazy_idx = u32::try_from(parent.lazy_funcs.len()).ok()?;
+        (src, entry, base_lazy_idx)
     };
 
     let compiled_opt = crate::slab_alloc::with_compile_scratch(|| {
@@ -205,6 +206,7 @@ pub(crate) fn try_compile_lazy_entry(
             compile::try_compile_lazy_func(
                 rt,
                 parent_script_id,
+                base_lazy_idx,
                 &func,
                 entry.outer_envs.clone(),
                 entry.ctx.parent_strict,
@@ -224,9 +226,14 @@ pub(crate) fn try_compile_lazy_entry(
                 .scripts
                 .get_mut(parent_script_id as usize)
                 .and_then(|s| s.as_mut())
-                && let Some(slot) = parent.lazy_funcs.get_mut(lazy_idx as usize)
             {
-                slot.bytecode = Some(Rc::clone(&compiled.module));
+                if parent.lazy_funcs.len() != base_lazy_idx as usize {
+                    return None;
+                }
+                parent.lazy_funcs.extend(compiled.lazy_entries);
+                if let Some(slot) = parent.lazy_funcs.get_mut(lazy_idx as usize) {
+                    slot.bytecode = Some(Rc::clone(&compiled.module));
+                }
             }
             Some(Ok(compiled.module))
         }
@@ -399,5 +406,119 @@ mod tests {
         )
         .expect("parse");
         assert!(compile_script_tier0(&mut rt, 0, &rec_prog).is_none());
+
+        // Block-scoped `let`/`const` captured by a closure in script entry bails to WASM.
+        let cap_block = parse_program_with_lazy(
+            "if (true) { const el = { n: 1 }; globalThis.f = () => el.n; } f();",
+            false,
+            LazyParseConfig::DEFAULT,
+        )
+        .expect("parse");
+        assert!(compile_script_tier0(&mut rt, 0, &cap_block).is_none());
+
+        // Direct-eval top-level `let` captured by a closure bails to WASM.
+        let cap_eval = parse_eval_program_with_lazy(
+            "let k = 3; [1].map(x => x + k)",
+            false,
+            false,
+            LazyParseConfig::DEFAULT,
+        )
+        .expect("parse eval");
+        assert!(compile_direct_tier0(&mut rt, 0, &cap_eval, None).is_none());
+
+        // Lazy child with direct `eval` inside a function bails the parent out of Tier-0.
+        let pad = " ".repeat(9000);
+        let lazy_eval_src = format!(
+            "{pad}(function () {{ var secret = 1; function peek() {{ let a=1,b=2,c=3,d=4; return eval('secret'); }} return peek(); }})()"
+        );
+        let lazy_eval_prog =
+            parse_program_with_lazy(&lazy_eval_src, false, LazyParseConfig::DEFAULT)
+                .expect("parse");
+        assert!(compile_script_tier0(&mut rt, 0, &lazy_eval_prog).is_none());
+
+        // Lazy arrow using `arguments` inside a function bails out of Tier-0.
+        let lazy_args_src = format!(
+            "{pad}(function () {{ const g = () => {{ let a=1,b=2,c=3,d=4; return arguments[0]; }}; return g(); }})(9)"
+        );
+        let lazy_args_prog =
+            parse_program_with_lazy(&lazy_args_src, false, LazyParseConfig::DEFAULT)
+                .expect("parse");
+        assert!(compile_script_tier0(&mut rt, 0, &lazy_args_prog).is_none());
+    }
+
+    #[test]
+    fn tier0_template_single_expr_named_eval_small_loops_and_lazy_promotion_metadata() {
+        let mut rt = Runtime::new();
+
+        // Single-interpolation template literal converts non-strings to string.
+        assert_eq!(
+            eval_tier0(&mut rt, "typeof `${5}` === 'string'").as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            eval_tier0(&mut rt, "(`${1}` + 1) === '11'").as_bool(),
+            Some(true)
+        );
+
+        // ES6 NamedEvaluation for var decls, assignments, and object literals.
+        assert_eq!(
+            eval_tier0(
+                &mut rt,
+                "(() => { \
+                   const add = (a, b) => a + b; \
+                   let fn2; fn2 = function() {}; \
+                   let fn3 = null; fn3 ??= () => 1; \
+                   const obj = { m: function() {}, a: () => 2 }; \
+                   return add.name + ':' + fn2.name + ':' + fn3.name + ':' + obj.m.name + ':' + obj.a.name; \
+                 })()"
+            )
+            .as_string_ref()
+            .map(|r| rt.heap.get_string(r).to_rust_string_lossy()),
+            Some("add:fn2:fn3:m:a".to_owned())
+        );
+
+        // Eager Tier-0 closures record `parent_lazy` entries so hot closures can promote to WASM.
+        let fib_src = "const fib = (n) => (n < 2 ? n : fib(n - 1) + fib(n - 2)); fib(6);";
+        let fib_prog =
+            parse_program_with_lazy(fib_src, false, LazyParseConfig::DEFAULT).expect("parse");
+        let fib_bc = compile_script_tier0(&mut rt, 10, &fib_prog).expect("tier0");
+        assert!(
+            !fib_bc.lazy_entries.is_empty(),
+            "expected MakeClosure function to register a LazyFuncEntry for hot tier-up"
+        );
+        assert!(fib_bc.module.funcs[1].parent_lazy.is_some());
+        assert_eq!(
+            run_script_tier0(&mut rt, 10, fib_src, fib_bc)
+                .unwrap()
+                .as_int(),
+            Some(8)
+        );
+
+        // Lazy functions with variable-bound loops (`i < n`) bail out of Tier-0 to WASM/OSR,
+        // while provably small loops (`r < 4` or unmutated const array `.length`) stay in Tier-0.
+        let var_loop_src =
+            "function main(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }";
+        let var_prog =
+            parse_program_with_lazy(var_loop_src, false, LazyParseConfig::DISABLED).expect("parse");
+        let crate::ast::Stmt::FuncDecl(var_fn) = &var_prog.body[0] else {
+            panic!("expected FuncDecl");
+        };
+        assert!(
+            super::compile::try_compile_lazy_func(&mut rt, 11, 0, var_fn, Vec::new(), false)
+                .is_none(),
+            "variable-bound loop must bypass Tier-0 so WASM/OSR compiles it on call 1"
+        );
+
+        let small_loop_src = "function small(x) { const items = [1, 2, 3, x]; let s = 0; for (let i = 0; i < items.length; i++) s += items[i]; for (let r = 0; r < 4; r++) s += r; return s; }";
+        let small_prog = parse_program_with_lazy(small_loop_src, false, LazyParseConfig::DISABLED)
+            .expect("parse");
+        let crate::ast::Stmt::FuncDecl(small_fn) = &small_prog.body[0] else {
+            panic!("expected FuncDecl");
+        };
+        assert!(
+            super::compile::try_compile_lazy_func(&mut rt, 12, 0, small_fn, Vec::new(), false)
+                .is_some(),
+            "provably small loops should remain eligible for Tier-0 bytecode"
+        );
     }
 }

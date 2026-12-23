@@ -1476,11 +1476,7 @@ impl Store {
         }
     }
 
-    /// Returns total fuel units consumed so far (including under unlimited budgets).
-    ///
-    /// Note: non-leaf functions compiled with [`crate::CompileConfig::epoch_preemption`]
-    /// bypass per-check fuel decrements, so under epoch preemption this counter
-    /// reflects only baseline T1, leaf, and host-charged fuel.
+    /// Returns fuel consumed (baseline T1, leaf, and host-charged; non-leaf `epoch_preemption` code skips fuel checks).
     pub fn fuel_consumed(&self) -> u64 {
         self.store_rt
             .fuel_granted
@@ -2077,11 +2073,7 @@ impl Instance {
         self.store.fuel_remaining()
     }
 
-    /// Returns total fuel units consumed so far (including under unlimited budgets).
-    ///
-    /// Note: non-leaf functions compiled with [`crate::CompileConfig::epoch_preemption`]
-    /// bypass per-check fuel decrements, so under epoch preemption this counter
-    /// reflects only baseline T1, leaf, and host-charged fuel.
+    /// Returns fuel consumed (see [`Store::fuel_consumed`] for `epoch_preemption` caveat).
     pub fn fuel_consumed(&self) -> u64 {
         self.store.fuel_consumed()
     }

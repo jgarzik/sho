@@ -89,8 +89,15 @@ pub struct BytecodeFn {
     /// Initial value for each local slot (`true` = `V_EMPTY` TDZ, `false` = `V_UNDEFINED`).
     pub local_tdz: Vec<bool>,
     pub code: Vec<Op>,
+    /// Optional `(script_id, lazy_idx)` enabling hot eager Tier-0 closures
+    /// created via `Op::MakeClosure` to promote to compiled WASM on demand.
+    pub parent_lazy: Option<(u32, u32)>,
     /// Execution hotness counter incremented on calls and loop backedges.
     pub hotness: Cell<u32>,
+    /// Set to `true` after a failed WASM promotion (e.g. missing `CODE_LOAD`
+    /// or exhausted dynamic-code quota) so calls keep executing in Tier-0
+    /// without throwing or retrying compilation.
+    pub promotion_failed: Cell<bool>,
 }
 
 /// Compact stack-machine Tier-0 bytecode opcode.
@@ -166,6 +173,8 @@ pub enum Op {
     // --- Closures ---
     MakeClosure(u16),
     MakeLazyClosure(u16),
+    /// ES6 NamedEvaluation: peeks TOS and sets anonymous function `name` to `const_syms[u16]`.
+    SetFnName(u16),
 
     // --- Objects & arrays ---
     NewObject,

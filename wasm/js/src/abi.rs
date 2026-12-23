@@ -3173,35 +3173,7 @@ pub extern "C" fn js_rt_require_object_coercible(rt_ptr: u32, val_slot: u32) -> 
 pub extern "C" fn js_rt_set_fn_name(rt_ptr: u32, fn_slot: u32, sym_id: u32) {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(fn_slot as usize);
-        let Some(fn_ref) = val.as_object_ref() else {
-            return;
-        };
-        if !matches!(rt.heap.get_object(fn_ref).kind, ObjectKind::Function(_)) {
-            return;
-        }
-        // Only name anonymous functions/classes (do not clobber explicit `static name`).
-        if let Some(prop) = rt
-            .heap
-            .get_object(fn_ref)
-            .lookup_prop(&rt.shapes, crate::intern::SYM_NAME)
-        {
-            let cur = rt.heap.get_object(fn_ref).slots[prop.slot as usize];
-            if let Some(s_ref) = cur.as_string_ref() {
-                if !rt.heap.get_string(s_ref).is_empty() {
-                    return;
-                }
-            } else {
-                return;
-            }
-        }
-        let name_str = rt.interner.get(SymId(sym_id)).into_owned();
-        let name_val = rt.alloc_string(name_str);
-        rt.define_own_data_property(
-            fn_ref,
-            crate::intern::SYM_NAME,
-            name_val,
-            PropertyAttrs::new(false, false, true),
-        );
+        rt.set_fn_name_sym(val, SymId(sym_id));
     });
 }
 

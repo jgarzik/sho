@@ -20,8 +20,8 @@ use crate::value::{GcRef, JsValue, ShapeId, SymId};
 
 use super::analysis::{
     MAX_TIER0_AST_DEPTH, assign_compound_op, binop_to_vm, collect_func_top_bindings,
-    collect_idents_stmts, collect_nested_free_stmts, has_hoisted_var_or_func,
-    has_large_const_bound, is_array_index_str,
+    collect_idents_stmts, collect_nested_free_stmts, has_hoisted_var_or_func, is_anonymous_fn_expr,
+    is_array_index_str, is_provably_small_for_loop,
 };
 use super::bytecode::{BytecodeFn, BytecodeModule, LazyClosureDesc, Op};
 
@@ -35,6 +35,7 @@ pub(crate) struct CompiledBytecode {
 struct ModuleBuilder<'a> {
     rt: &'a mut Runtime,
     script_id: u32,
+    base_lazy_idx: u32,
     const_vals: Vec<JsValue>,
     const_strings: Vec<GcRef>,
     const_syms: Vec<SymId>,
@@ -48,9 +49,14 @@ struct ModuleBuilder<'a> {
 
 impl<'a> ModuleBuilder<'a> {
     fn new(rt: &'a mut Runtime, script_id: u32) -> Self {
+        Self::new_with_lazy_base(rt, script_id, 0)
+    }
+
+    fn new_with_lazy_base(rt: &'a mut Runtime, script_id: u32, base_lazy_idx: u32) -> Self {
         Self {
             rt,
             script_id,
+            base_lazy_idx,
             const_vals: Vec::new(),
             const_strings: Vec::new(),
             const_syms: Vec::new(),
@@ -112,7 +118,8 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     fn finish(self) -> CompiledBytecode {
-        let lazy_owner_script_id = (!self.lazy_descs.is_empty()).then_some(self.script_id);
+        let lazy_owner_script_id = (!self.lazy_descs.is_empty() || !self.lazy_entries.is_empty())
+            .then_some(self.script_id);
         CompiledBytecode {
             module: Rc::new(BytecodeModule {
                 const_vals: self.const_vals,
@@ -161,6 +168,8 @@ struct FnCompiler<'a, 'b> {
     scopes: Vec<FxHashMap<String, BindingLoc>>,
     /// Own `JsEnv` slot layout `(name, slot, is_const)` for building `LazyFuncEntry::outer_envs`.
     own_env_entries: Vec<(String, u32, bool)>,
+    /// Local `const` array-literal lengths tracked for provably small `for` loops.
+    const_array_lens: FxHashMap<String, usize>,
     local_tdz: Vec<bool>,
     code: Vec<Op>,
     loops: Vec<LoopCtx>,
@@ -367,6 +376,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 if !self.loops.is_empty() {
                                     self.emit(Op::ResetLocalTdz(slot));
                                 }
+                                self.const_array_lens.remove(name);
                                 block_scope
                                     .insert(name.clone(), BindingLoc::Local { slot, is_const });
                             }
@@ -394,7 +404,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         return None;
                     }
                     if let Some(init) = &d.init {
-                        self.compile_expr(init)?;
+                        if *kind == VarKind::Const
+                            && !self.is_script_entry
+                            && self.scopes.len() == 1
+                            && let Expr::Array(elems) = init
+                            && elems.len() < 1000
+                            && !elems.iter().any(|e| matches!(e, ArrayElem::Spread(_)))
+                        {
+                            self.const_array_lens.insert(name.clone(), elems.len());
+                        }
+                        self.compile_expr_named(init, name)?;
                     } else {
                         if *kind == VarKind::Var {
                             continue;
@@ -465,48 +484,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
                 Some(())
             }
-            Stmt::While { test, body } => {
-                if !self.allow_loops || has_large_const_bound(test) {
-                    return None;
-                }
-                let head = self.code.len();
-                self.compile_expr(test)?;
-                let j_exit = self.emit(Op::JumpIfFalse(0));
-                self.loops.push(LoopCtx::default());
-                self.compile_stmt(body, false)?;
-                let lctx = self.loops.pop().unwrap();
-                for p in lctx.continue_patches {
-                    self.patch_jump(p, head);
-                }
-                self.emit(Op::Backedge(head as u32));
-                let end = self.code.len();
-                self.patch_jump(j_exit, end);
-                for p in lctx.break_patches {
-                    self.patch_jump(p, end);
-                }
-                Some(())
-            }
-            Stmt::DoWhile { body, test } => {
-                if !self.allow_loops || has_large_const_bound(test) {
-                    return None;
-                }
-                let head = self.code.len();
-                self.loops.push(LoopCtx::default());
-                self.compile_stmt(body, false)?;
-                let lctx = self.loops.pop().unwrap();
-                let cont = self.code.len();
-                for p in lctx.continue_patches {
-                    self.patch_jump(p, cont);
-                }
-                self.compile_expr(test)?;
-                let j_false = self.emit(Op::JumpIfFalse(0));
-                self.emit(Op::Backedge(head as u32));
-                let end = self.code.len();
-                self.patch_jump(j_false, end);
-                for p in lctx.break_patches {
-                    self.patch_jump(p, end);
-                }
-                Some(())
+            Stmt::While { .. } | Stmt::DoWhile { .. } => {
+                // Route unbounded/variable-condition loops straight to WASM + OSR.
+                None
             }
             Stmt::For {
                 init,
@@ -514,11 +494,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 update,
                 body,
             } => {
-                if !self.allow_loops {
-                    return None;
-                }
-                if let Some(t) = test
-                    && has_large_const_bound(t)
+                if !self.allow_loops
+                    || !is_provably_small_for_loop(
+                        init.as_deref(),
+                        test.as_deref(),
+                        update.as_deref(),
+                        body.as_ref(),
+                        &self.const_array_lens,
+                    )
                 {
                     return None;
                 }
@@ -535,7 +518,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                     return None;
                                 };
                                 if let Some(init_e) = &d.init {
-                                    self.compile_expr(init_e)?;
+                                    self.compile_expr_named(init_e, name)?;
                                     self.emit_set_ident(name)?;
                                     self.emit(Op::Pop);
                                 }
@@ -552,6 +535,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                     return None;
                                 }
                                 let slot = self.alloc_local(true)?;
+                                self.const_array_lens.remove(name);
                                 fscope.insert(name.clone(), BindingLoc::Local { slot, is_const });
                             }
                             self.scopes.push(fscope);
@@ -561,7 +545,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                     return None;
                                 };
                                 if let Some(init_e) = &d.init {
-                                    self.compile_expr(init_e)?;
+                                    self.compile_expr_named(init_e, name)?;
                                 } else {
                                     self.emit(Op::Undef);
                                 }
@@ -694,25 +678,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     return Some(());
                 }
                 let mut keys: Vec<SymId> = Vec::with_capacity(props.len());
+                let mut key_names: Vec<String> = Vec::with_capacity(props.len());
                 let mut seen: FxHashSet<SymId> = FxHashSet::default();
                 let mut vals: Vec<&Expr> = Vec::with_capacity(props.len());
                 for p in props {
                     let ObjProp::Prop(key, val_e) = p else {
                         return None;
                     };
-                    let sym = match key {
+                    let (sym, name_s) = match key {
                         PropKey::Ident(k) => {
                             if k == "__proto__" || is_array_index_str(k) {
                                 return None;
                             }
-                            self.mb.rt.interner.intern(k)
+                            (self.mb.rt.interner.intern(k), k.clone())
                         }
                         PropKey::Str(s) => {
                             let rust_s = s.to_rust_string_lossy();
                             if rust_s == "__proto__" || is_array_index_str(&rust_s) {
                                 return None;
                             }
-                            self.mb.rt.interner.intern_js_string(s)
+                            (self.mb.rt.interner.intern_js_string(s), rust_s)
                         }
                         _ => return None,
                     };
@@ -720,6 +705,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         return None;
                     }
                     keys.push(sym);
+                    key_names.push(name_s);
                     vals.push(val_e);
                 }
                 let count = u16::try_from(vals.len()).ok()?;
@@ -727,14 +713,15 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     return None;
                 }
                 let shape_idx = self.mb.add_shape(&keys)?;
-                for e in vals {
-                    self.compile_expr(e)?;
+                for (e, kname) in vals.into_iter().zip(key_names.iter()) {
+                    self.compile_expr_named(e, kname)?;
                 }
                 self.emit(Op::NewObjectShape { shape_idx, count });
                 Some(())
             }
             Expr::Template { quasis, exprs } => {
                 let mut parts: u16 = 0;
+                let mut single_is_expr = false;
                 for (i, q) in quasis.iter().enumerate() {
                     if !q.is_empty() {
                         let idx = self.mb.add_string(q.clone())?;
@@ -744,12 +731,15 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     if let Some(e) = exprs.get(i) {
                         self.compile_expr(e)?;
                         parts = parts.checked_add(1)?;
+                        if parts == 1 {
+                            single_is_expr = true;
+                        }
                     }
                 }
                 if parts == 0 {
                     let idx = self.mb.add_str_ascii("")?;
                     self.emit(Op::ConstStr(idx));
-                } else if parts > 1 {
+                } else if parts > 1 || single_is_expr {
                     self.emit(Op::ConcatStrings(parts));
                 }
                 Some(())
@@ -998,6 +988,15 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         }
     }
 
+    fn compile_expr_named(&mut self, expr: &Expr, name: &str) -> Option<()> {
+        self.compile_expr(expr)?;
+        if is_anonymous_fn_expr(expr) {
+            let sym = self.mb.intern_sym(name)?;
+            self.emit(Op::SetFnName(sym));
+        }
+        Some(())
+    }
+
     fn compile_assign(&mut self, op: AssignOp, left: &AssignTarget, right: &Expr) -> Option<()> {
         match left {
             AssignTarget::Ident(name) => {
@@ -1010,7 +1009,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
                 match op {
                     AssignOp::Assign => {
-                        self.compile_expr(right)?;
+                        self.compile_expr_named(right, name)?;
                         self.emit_set_ident(name)?;
                         Some(())
                     }
@@ -1023,7 +1022,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             _ => unreachable!(),
                         };
                         self.emit(Op::Pop);
-                        self.compile_expr(right)?;
+                        self.compile_expr_named(right, name)?;
                         self.emit_set_ident(name)?;
                         let end = self.code.len();
                         self.patch_jump(j, end);
@@ -1088,8 +1087,23 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         if lb.arrow_uses_this {
             return None;
         }
+        // A lazy child using direct `eval` can dynamically read/write any
+        // enclosing local binding (not just statically named `free_idents`),
+        // and a lazy arrow using `arguments` captures the enclosing function's
+        // `arguments` object. Bail out to WASM whenever local bindings exist.
+        if lb.has_direct_eval
+            && (!self.is_script_entry || self.is_direct_eval || self.scopes.len() > 1)
+        {
+            return None;
+        }
+        if f.is_arrow && lb.uses_arguments {
+            return None;
+        }
         let is_constructor = !f.is_arrow && !f.is_method && !f.is_generator && !f.is_async;
-        let lazy_idx = self.mb.lazy_entries.len() as u32;
+        let lazy_idx = self
+            .mb
+            .base_lazy_idx
+            .checked_add(u32::try_from(self.mb.lazy_entries.len()).ok()?)?;
         let name_s = f.name.as_deref().unwrap_or("");
         let name_sym = self.mb.rt.interner.intern(name_s);
         let name_str_idx = self.mb.add_str_ascii(name_s)?;
@@ -1153,6 +1167,42 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
     fn compile_nested_func(&mut self, f: &FuncNode) -> Option<u16> {
         let child_outer = self.child_outer_envs();
+        let parent_lazy = if let Some((params_start, body_start, body_end)) = f.source_span {
+            let lazy_idx = self
+                .mb
+                .base_lazy_idx
+                .checked_add(u32::try_from(self.mb.lazy_entries.len()).ok()?)?;
+            let is_constructor = !f.is_arrow && !f.is_method && !f.is_generator && !f.is_async;
+            self.mb.lazy_entries.push(LazyFuncEntry {
+                func_idx: lazy_idx,
+                params_start,
+                body_start,
+                body_end,
+                ctx: LazyFuncContext {
+                    name: f.name.clone(),
+                    is_arrow: f.is_arrow,
+                    is_method: f.is_method,
+                    is_generator: f.is_generator,
+                    is_async: f.is_async,
+                    parent_strict: self.is_strict,
+                    is_module: false,
+                    in_method: false,
+                    in_derived_ctor: false,
+                    allow_new_target: !self.is_script_entry,
+                },
+                outer_envs: self.lazy_outer_envs(),
+                module_imports: Vec::new(),
+                module_ns_imports: Vec::new(),
+                self_expr_name: None,
+                is_constructor,
+                in_static_class_member: false,
+                compiled: None,
+                bytecode: None,
+            });
+            Some((self.mb.script_id, lazy_idx))
+        } else {
+            None
+        };
         let fidx = u16::try_from(self.mb.funcs.len()).ok()?;
         // Reserve slot so recursive calls or index ordering stays valid.
         let placeholder_name = self.mb.rt.interner.intern("");
@@ -1172,10 +1222,13 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             local_params: Vec::new(),
             local_tdz: Vec::new(),
             code: Vec::new(),
+            parent_lazy: None,
             hotness: Cell::new(0),
+            promotion_failed: Cell::new(false),
         });
-        let compiled_fn =
+        let mut compiled_fn =
             compile_func_node(self.mb, f, self.is_strict, self.allow_loops, child_outer)?;
+        compiled_fn.parent_lazy = parent_lazy;
         self.mb.funcs[fidx as usize] = compiled_fn;
         Some(fidx)
     }
@@ -1334,6 +1387,7 @@ fn compile_func_node(
         outer_envs,
         scopes: vec![top_scope],
         own_env_entries,
+        const_array_lens: FxHashMap::default(),
         local_tdz,
         code: Vec::new(),
         loops: Vec::new(),
@@ -1394,7 +1448,9 @@ fn compile_func_node(
         local_params,
         local_tdz: fc.local_tdz,
         code: fc.code,
+        parent_lazy: None,
         hotness: Cell::new(0),
+        promotion_failed: Cell::new(false),
     })
 }
 
@@ -1527,6 +1583,22 @@ pub(crate) fn try_compile_program(
         }
     }
 
+    // Run capture analysis on the entry body so closures capturing block-scoped
+    // `let`/`const` (or direct-eval top-level `let`/`const`/strict `var`) route
+    // to the WASM compiler instead of reading VM locals as globals.
+    let mut entry_nested_free: FxHashSet<String> = FxHashSet::default();
+    let mut entry_uses_this = false;
+    let mut entry_has_captured_block_let = false;
+    collect_nested_free_stmts(
+        &prog.body,
+        &mut entry_nested_free,
+        &mut entry_uses_this,
+        &mut entry_has_captured_block_let,
+    )?;
+    if entry_has_captured_block_let {
+        return None;
+    }
+
     let mut mb = ModuleBuilder::new(rt, script_id);
     let entry_name_sym = mb.rt.interner.intern("");
     let entry_name_str_idx = mb.add_str_ascii("")?;
@@ -1547,7 +1619,9 @@ pub(crate) fn try_compile_program(
         local_params: Vec::new(),
         local_tdz: Vec::new(),
         code: Vec::new(),
+        parent_lazy: None,
         hotness: Cell::new(0),
+        promotion_failed: Cell::new(false),
     });
 
     let outer_envs: Vec<Vec<OuterEnvEntry>> = outer_env_specs
@@ -1576,7 +1650,10 @@ pub(crate) fn try_compile_program(
                     let Pattern::Ident(name) = &d.pat else {
                         return None;
                     };
-                    if name == "arguments" || entry_scope.contains_key(name) {
+                    if name == "arguments"
+                        || entry_scope.contains_key(name)
+                        || entry_nested_free.contains(name)
+                    {
                         return None;
                     }
                     let slot = u16::try_from(local_tdz.len()).ok()?;
@@ -1597,6 +1674,7 @@ pub(crate) fn try_compile_program(
         outer_envs,
         scopes: vec![entry_scope],
         own_env_entries: Vec::new(),
+        const_array_lens: FxHashMap::default(),
         local_tdz,
         code: Vec::new(),
         loops: Vec::new(),
@@ -1656,11 +1734,12 @@ pub(crate) fn try_compile_program(
 pub(crate) fn try_compile_lazy_func(
     rt: &mut Runtime,
     parent_script_id: u32,
+    base_lazy_idx: u32,
     f: &FuncNode,
     outer_env_specs: Vec<Vec<(String, u32, bool)>>,
     parent_strict: bool,
 ) -> Option<CompiledBytecode> {
-    let mut mb = ModuleBuilder::new(rt, parent_script_id);
+    let mut mb = ModuleBuilder::new_with_lazy_base(rt, parent_script_id, base_lazy_idx);
     let outer_envs: Vec<Vec<OuterEnvEntry>> = outer_env_specs
         .into_iter()
         .map(|fr| {
@@ -1690,12 +1769,13 @@ pub(crate) fn try_compile_lazy_func(
         local_params: Vec::new(),
         local_tdz: Vec::new(),
         code: Vec::new(),
+        parent_lazy: None,
         hotness: Cell::new(0),
+        promotion_failed: Cell::new(false),
     });
     let compiled = compile_func_node(&mut mb, f, parent_strict, true, outer_envs)?;
     mb.funcs[0] = compiled;
-    // Lazy function delazification doesn't emit nested lazy entries onto the parent script.
-    if !mb.lazy_entries.is_empty() {
+    if !mb.lazy_descs.is_empty() {
         return None;
     }
     Some(mb.finish())

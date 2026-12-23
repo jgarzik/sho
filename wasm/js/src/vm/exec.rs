@@ -316,9 +316,8 @@ fn run_frame(
             }
 
             Op::MakeClosure(fidx) => {
-                let f = &module.funcs[fidx as usize];
-                let fn_ref = alloc_bytecode_fn(rt, module, fidx as u32, cur_env, None);
-                let _ = f;
+                let parent_lazy = module.funcs[fidx as usize].parent_lazy;
+                let fn_ref = alloc_bytecode_fn(rt, module, fidx as u32, cur_env, parent_lazy);
                 rt.vm_stack.push(JsValue::from_object(fn_ref));
             }
             Op::MakeLazyClosure(desc_idx) => {
@@ -345,6 +344,11 @@ fn run_frame(
                     guard.alloc_compiled_fn_meta(d.script_id, meta, cur_env)
                 };
                 rt.vm_stack.push(JsValue::from_object(fn_ref));
+            }
+            Op::SetFnName(sym_idx) => {
+                let sym = module.const_syms[sym_idx as usize];
+                let val = *rt.vm_stack.last().unwrap();
+                rt.set_fn_name_sym(val, sym);
             }
 
             Op::NewObject => {

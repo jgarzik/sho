@@ -3,9 +3,9 @@
 
 use crate::ast::{
     ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, Expr, ForInit, FuncNode, MemberProp,
-    ObjProp, Pattern, Stmt, VarKind,
+    ObjProp, Pattern, Stmt, UpdateOp, VarKind,
 };
-use crate::fxhash::FxHashSet;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::bytecode::Op;
 
@@ -17,25 +17,374 @@ const MAX_TIER0_CONST_LOOP_BOUND: f64 = 1000.0;
 /// bailing out cleanly to the iterative WASM IR compiler (protects `wasm32` stack).
 pub(super) const MAX_TIER0_AST_DEPTH: usize = 48;
 
-pub(super) fn has_large_const_bound(test: &Expr) -> bool {
-    if let Expr::Binary(
-        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Neq | BinOp::StrictNeq,
-        lhs,
-        rhs,
-    ) = test
-    {
-        if let Expr::Number(n) = rhs.as_ref()
-            && *n >= MAX_TIER0_CONST_LOOP_BOUND
-        {
-            return true;
-        }
-        if let Expr::Number(n) = lhs.as_ref()
-            && *n >= MAX_TIER0_CONST_LOOP_BOUND
-        {
-            return true;
-        }
+pub(super) fn is_anonymous_fn_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Arrow(_) => true,
+        Expr::Function(f) => f.name.is_none(),
+        _ => false,
     }
-    false
+}
+
+/// Returns `true` only when a `for` loop is provably bounded to fewer than
+/// `MAX_TIER0_CONST_LOOP_BOUND` iterations (monotonic numeric counter starting
+/// in `[0, 1000)` with a constant bound `< 1000` or `.length` of an unmutated
+/// local `const` array literal `< 1000`, and counter never mutated in `body`).
+/// Any variable/unbounded loop returns `false` so it routes straight to WASM + OSR.
+pub(super) fn is_provably_small_for_loop(
+    init: Option<&ForInit>,
+    test: Option<&Expr>,
+    update: Option<&Expr>,
+    body: &Stmt,
+    const_array_lens: &FxHashMap<String, usize>,
+) -> bool {
+    let Some(ForInit::Var(VarKind::Let | VarKind::Var, decls)) = init else {
+        return false;
+    };
+    if decls.len() != 1 {
+        return false;
+    }
+    let Pattern::Ident(counter) = &decls[0].pat else {
+        return false;
+    };
+    let Some(Expr::Number(start)) = decls[0].init.as_ref() else {
+        return false;
+    };
+    if !start.is_finite() || *start < 0.0 || *start >= MAX_TIER0_CONST_LOOP_BOUND {
+        return false;
+    }
+
+    // Check monotonic positive increment on `counter` in `update`.
+    let valid_update = match update {
+        Some(Expr::Update {
+            op: UpdateOp::Inc,
+            target: AssignTarget::Ident(uvar),
+            ..
+        }) => uvar == counter,
+        Some(Expr::Assign {
+            op: AssignOp::Add,
+            left: AssignTarget::Ident(uvar),
+            right,
+        }) => {
+            uvar == counter
+                && matches!(
+                    right.as_ref(),
+                    Expr::Number(step) if step.is_finite() && *step > 0.0
+                )
+        }
+        _ => false,
+    };
+    if !valid_update {
+        return false;
+    }
+
+    // Check upper bound on `counter` in `test`.
+    let bound_expr = match test {
+        Some(Expr::Binary(BinOp::Lt | BinOp::Le, lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(v) if v == counter) => {
+            rhs.as_ref()
+        }
+        Some(Expr::Binary(BinOp::Gt | BinOp::Ge, lhs, rhs)) if matches!(rhs.as_ref(), Expr::Ident(v) if v == counter) => {
+            lhs.as_ref()
+        }
+        _ => return false,
+    };
+
+    let bound_ok = match bound_expr {
+        Expr::Number(n) => n.is_finite() && *n < MAX_TIER0_CONST_LOOP_BOUND,
+        Expr::Member {
+            obj,
+            prop: MemberProp::Named(p),
+            optional: false,
+        } if p == "length" => {
+            if let Expr::Ident(arr_name) = obj.as_ref()
+                && const_array_lens
+                    .get(arr_name)
+                    .is_some_and(|&len| (len as f64) < MAX_TIER0_CONST_LOOP_BOUND)
+            {
+                stmt_ident_only_read_indexed(body, arr_name, 0)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if !bound_ok {
+        return false;
+    }
+
+    !stmt_mutates_ident(body, counter, 0)
+}
+
+fn stmt_mutates_ident(stmt: &Stmt, target: &str, depth: usize) -> bool {
+    if depth > MAX_TIER0_AST_DEPTH {
+        return true;
+    }
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(None) => false,
+        Stmt::Expr(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
+            expr_mutates_ident(e, target, depth + 1)
+        }
+        Stmt::VarDecl { decls, .. } => decls.iter().any(|d| {
+            d.init
+                .as_ref()
+                .is_some_and(|e| expr_mutates_ident(e, target, depth + 1))
+        }),
+        Stmt::Block(stmts) => stmts
+            .iter()
+            .any(|s| stmt_mutates_ident(s, target, depth + 1)),
+        Stmt::If { test, cons, alt } => {
+            expr_mutates_ident(test, target, depth + 1)
+                || stmt_mutates_ident(cons, target, depth + 1)
+                || alt
+                    .as_deref()
+                    .is_some_and(|a| stmt_mutates_ident(a, target, depth + 1))
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            expr_mutates_ident(test, target, depth + 1)
+                || stmt_mutates_ident(body, target, depth + 1)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            let init_mut = init.as_deref().is_some_and(|fi| match fi {
+                ForInit::Expr(e) => expr_mutates_ident(e, target, depth + 1),
+                ForInit::Var(_, decls) => decls.iter().any(|d| {
+                    d.init
+                        .as_ref()
+                        .is_some_and(|e| expr_mutates_ident(e, target, depth + 1))
+                }),
+            });
+            init_mut
+                || test
+                    .as_ref()
+                    .is_some_and(|e| expr_mutates_ident(e, target, depth + 1))
+                || update
+                    .as_ref()
+                    .is_some_and(|e| expr_mutates_ident(e, target, depth + 1))
+                || stmt_mutates_ident(body, target, depth + 1)
+        }
+        // Conservatively assume nested functions/unsupported statements could mutate `target`.
+        _ => true,
+    }
+}
+
+fn expr_mutates_ident(expr: &Expr, target: &str, depth: usize) -> bool {
+    if depth > MAX_TIER0_AST_DEPTH {
+        return true;
+    }
+    match expr {
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::Ident(_) => false,
+        Expr::Assign { left, right, .. } => {
+            let lhs_mut = match left {
+                AssignTarget::Ident(n) => n == target,
+                AssignTarget::Member { obj, prop } => {
+                    expr_mutates_ident(obj, target, depth + 1)
+                        || matches!(prop, MemberProp::Computed(k) if expr_mutates_ident(k, target, depth + 1))
+                }
+                AssignTarget::Pattern(_) => true,
+            };
+            lhs_mut || expr_mutates_ident(right, target, depth + 1)
+        }
+        Expr::Update {
+            target: upd_target, ..
+        } => match upd_target {
+            AssignTarget::Ident(n) => n == target,
+            AssignTarget::Member { obj, prop } => {
+                expr_mutates_ident(obj, target, depth + 1)
+                    || matches!(prop, MemberProp::Computed(k) if expr_mutates_ident(k, target, depth + 1))
+            }
+            AssignTarget::Pattern(_) => true,
+        },
+        Expr::Unary(_, e) => expr_mutates_ident(e, target, depth + 1),
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            expr_mutates_ident(a, target, depth + 1) || expr_mutates_ident(b, target, depth + 1)
+        }
+        Expr::Conditional { test, cons, alt } => {
+            expr_mutates_ident(test, target, depth + 1)
+                || expr_mutates_ident(cons, target, depth + 1)
+                || expr_mutates_ident(alt, target, depth + 1)
+        }
+        Expr::Member { obj, prop, .. } => {
+            expr_mutates_ident(obj, target, depth + 1)
+                || matches!(prop, MemberProp::Computed(k) if expr_mutates_ident(k, target, depth + 1))
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_mutates_ident(callee, target, depth + 1)
+                || args.iter().any(|a| {
+                    let (CallArg::Expr(e) | CallArg::Spread(e)) = a;
+                    expr_mutates_ident(e, target, depth + 1)
+                })
+        }
+        Expr::Array(es) => es.iter().any(|e| match e {
+            ArrayElem::Expr(x) | ArrayElem::Spread(x) => expr_mutates_ident(x, target, depth + 1),
+            ArrayElem::Hole => false,
+        }),
+        Expr::Object(ps) => ps.iter().any(|p| match p {
+            ObjProp::Prop(_, v) | ObjProp::Spread(v) | ObjProp::CoverInit(_, v) => {
+                expr_mutates_ident(v, target, depth + 1)
+            }
+            _ => true,
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs
+            .iter()
+            .any(|e| expr_mutates_ident(e, target, depth + 1)),
+        _ => true,
+    }
+}
+
+/// Returns `true` only if every reference to `arr_name` in `stmt` is a read of
+/// `arr_name.length` or `arr_name[idx]` (never mutated, aliased, or passed to calls).
+fn stmt_ident_only_read_indexed(stmt: &Stmt, arr_name: &str, depth: usize) -> bool {
+    if depth > MAX_TIER0_AST_DEPTH {
+        return false;
+    }
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(None) => true,
+        Stmt::Expr(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
+            expr_ident_only_read_indexed(e, arr_name, depth + 1)
+        }
+        Stmt::VarDecl { decls, .. } => decls.iter().all(|d| {
+            d.init
+                .as_ref()
+                .is_none_or(|e| expr_ident_only_read_indexed(e, arr_name, depth + 1))
+        }),
+        Stmt::Block(stmts) => stmts
+            .iter()
+            .all(|s| stmt_ident_only_read_indexed(s, arr_name, depth + 1)),
+        Stmt::If { test, cons, alt } => {
+            expr_ident_only_read_indexed(test, arr_name, depth + 1)
+                && stmt_ident_only_read_indexed(cons, arr_name, depth + 1)
+                && alt
+                    .as_deref()
+                    .is_none_or(|a| stmt_ident_only_read_indexed(a, arr_name, depth + 1))
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            let init_ok = init.as_deref().is_none_or(|fi| match fi {
+                ForInit::Expr(e) => expr_ident_only_read_indexed(e, arr_name, depth + 1),
+                ForInit::Var(_, decls) => decls.iter().all(|d| {
+                    d.init
+                        .as_ref()
+                        .is_none_or(|e| expr_ident_only_read_indexed(e, arr_name, depth + 1))
+                }),
+            });
+            init_ok
+                && test
+                    .as_ref()
+                    .is_none_or(|e| expr_ident_only_read_indexed(e, arr_name, depth + 1))
+                && update
+                    .as_ref()
+                    .is_none_or(|e| expr_ident_only_read_indexed(e, arr_name, depth + 1))
+                && stmt_ident_only_read_indexed(body, arr_name, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn expr_ident_only_read_indexed(expr: &Expr, arr_name: &str, depth: usize) -> bool {
+    if depth > MAX_TIER0_AST_DEPTH {
+        return false;
+    }
+    match expr {
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This => true,
+        Expr::Ident(n) => n != arr_name,
+        Expr::Member { obj, prop, .. } => {
+            if matches!(obj.as_ref(), Expr::Ident(n) if n == arr_name) {
+                match prop {
+                    MemberProp::Named(p) => p == "length",
+                    MemberProp::Computed(k) => expr_ident_only_read_indexed(k, arr_name, depth + 1),
+                    MemberProp::Private(_) => false,
+                }
+            } else {
+                expr_ident_only_read_indexed(obj, arr_name, depth + 1)
+                    && match prop {
+                        MemberProp::Computed(k) => {
+                            expr_ident_only_read_indexed(k, arr_name, depth + 1)
+                        }
+                        _ => true,
+                    }
+            }
+        }
+        Expr::Assign { left, right, .. } => {
+            let lhs_ok = match left {
+                AssignTarget::Ident(n) => n != arr_name,
+                AssignTarget::Member { obj, prop } => {
+                    expr_ident_only_read_indexed(obj, arr_name, depth + 1)
+                        && match prop {
+                            MemberProp::Computed(k) => {
+                                expr_ident_only_read_indexed(k, arr_name, depth + 1)
+                            }
+                            _ => true,
+                        }
+                }
+                AssignTarget::Pattern(_) => false,
+            };
+            lhs_ok && expr_ident_only_read_indexed(right, arr_name, depth + 1)
+        }
+        Expr::Update { target, .. } => match target {
+            AssignTarget::Ident(n) => n != arr_name,
+            AssignTarget::Member { obj, prop } => {
+                expr_ident_only_read_indexed(obj, arr_name, depth + 1)
+                    && match prop {
+                        MemberProp::Computed(k) => {
+                            expr_ident_only_read_indexed(k, arr_name, depth + 1)
+                        }
+                        _ => true,
+                    }
+            }
+            AssignTarget::Pattern(_) => false,
+        },
+        Expr::Unary(_, e) => expr_ident_only_read_indexed(e, arr_name, depth + 1),
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            expr_ident_only_read_indexed(a, arr_name, depth + 1)
+                && expr_ident_only_read_indexed(b, arr_name, depth + 1)
+        }
+        Expr::Conditional { test, cons, alt } => {
+            expr_ident_only_read_indexed(test, arr_name, depth + 1)
+                && expr_ident_only_read_indexed(cons, arr_name, depth + 1)
+                && expr_ident_only_read_indexed(alt, arr_name, depth + 1)
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_ident_only_read_indexed(callee, arr_name, depth + 1)
+                && args.iter().all(|a| {
+                    let (CallArg::Expr(e) | CallArg::Spread(e)) = a;
+                    expr_ident_only_read_indexed(e, arr_name, depth + 1)
+                })
+        }
+        Expr::Array(es) => es.iter().all(|e| match e {
+            ArrayElem::Expr(x) | ArrayElem::Spread(x) => {
+                expr_ident_only_read_indexed(x, arr_name, depth + 1)
+            }
+            ArrayElem::Hole => true,
+        }),
+        Expr::Object(ps) => ps.iter().all(|p| match p {
+            ObjProp::Prop(_, v) | ObjProp::Spread(v) | ObjProp::CoverInit(_, v) => {
+                expr_ident_only_read_indexed(v, arr_name, depth + 1)
+            }
+            _ => false,
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs
+            .iter()
+            .all(|e| expr_ident_only_read_indexed(e, arr_name, depth + 1)),
+        _ => false,
+    }
 }
 
 pub(super) fn has_hoisted_var_or_func(stmts: &[Stmt]) -> bool {

@@ -62,7 +62,9 @@ impl Runtime {
             .and_then(|e| e.bytecode.clone());
 
         let module = if let Some(bm) = cached_bm {
-            if bm.funcs[0].hotness.get() >= crate::vm::TIER0_TIERUP_HOTNESS {
+            if !bm.funcs[0].promotion_failed.get()
+                && bm.funcs[0].hotness.get() >= crate::vm::TIER0_TIERUP_HOTNESS
+            {
                 return Ok(None);
             }
             bm
@@ -95,6 +97,39 @@ impl Runtime {
             *slot = JsFunction::Bytecode(bf.clone());
         }
         Ok(Some(bf))
+    }
+
+    /// ES6 `SetFunctionName` for anonymous functions/classes without clobbering
+    /// an already non-empty `name` property.
+    pub(crate) fn set_fn_name_sym(&mut self, val: JsValue, sym: crate::value::SymId) {
+        let Some(fn_ref) = val.as_object_ref() else {
+            return;
+        };
+        if !matches!(self.heap.get_object(fn_ref).kind, ObjectKind::Function(_)) {
+            return;
+        }
+        if let Some(prop) = self
+            .heap
+            .get_object(fn_ref)
+            .lookup_prop(&self.shapes, crate::intern::SYM_NAME)
+        {
+            let cur = self.heap.get_object(fn_ref).slots[prop.slot as usize];
+            if let Some(s_ref) = cur.as_string_ref() {
+                if !self.heap.get_string(s_ref).is_empty() {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        let name_str = self.interner.get(sym).into_owned();
+        let name_val = self.alloc_string(name_str);
+        self.define_own_data_property(
+            fn_ref,
+            crate::intern::SYM_NAME,
+            name_val,
+            PropertyAttrs::new(false, false, true),
+        );
     }
 
     /// Promotes a hot [`JsFunction::Bytecode`] closure (with `parent_lazy`) to
@@ -752,33 +787,41 @@ impl Runtime {
                     crate::wasm_api::call_wasm_export_fn(self, w.table_slot, &w.sig, args)
                 }
                 JsFunction::Bytecode(bf) => {
+                    let bfn = &bf.module.funcs[bf.func_idx as usize];
                     if let Some((parent_script_id, lazy_idx)) = bf.parent_lazy
-                        && bf.module.funcs[bf.func_idx as usize].hotness.get()
-                            >= crate::vm::TIER0_TIERUP_HOTNESS
+                        && !bfn.promotion_failed.get()
+                        && bfn.hotness.get() >= crate::vm::TIER0_TIERUP_HOTNESS
                     {
-                        let cf =
-                            self.promote_bytecode_fn(fn_ref, &bf, parent_script_id, lazy_idx)?;
-                        let effective_this =
-                            if !cf.is_strict() && !cf.is_arrow() && !this_arg.is_object() {
-                                self.bind_sloppy_this(this_arg)
-                            } else {
-                                this_arg
-                            };
-                        let pushed_nt = !cf.is_arrow();
-                        if pushed_nt {
-                            self.new_target_stack.push(JsValue::UNDEFINED);
+                        match self.promote_bytecode_fn(fn_ref, &bf, parent_script_id, lazy_idx) {
+                            Ok(cf) => {
+                                let effective_this =
+                                    if !cf.is_strict() && !cf.is_arrow() && !this_arg.is_object() {
+                                        self.bind_sloppy_this(this_arg)
+                                    } else {
+                                        this_arg
+                                    };
+                                let pushed_nt = !cf.is_arrow();
+                                if pushed_nt {
+                                    self.new_target_stack.push(JsValue::UNDEFINED);
+                                }
+                                let call_res = self.invoke_compiled(
+                                    cf.script_id,
+                                    cf.table_slot,
+                                    effective_this,
+                                    args,
+                                    cf.env(),
+                                );
+                                if pushed_nt {
+                                    self.new_target_stack.pop();
+                                }
+                                call_res
+                            }
+                            Err(JsThrow) => {
+                                let _ = self.take_exception();
+                                bfn.promotion_failed.set(true);
+                                crate::vm::call_bytecode_fn(self, &bf, this_arg, args)
+                            }
                         }
-                        let call_res = self.invoke_compiled(
-                            cf.script_id,
-                            cf.table_slot,
-                            effective_this,
-                            args,
-                            cf.env(),
-                        );
-                        if pushed_nt {
-                            self.new_target_stack.pop();
-                        }
-                        call_res
                     } else {
                         crate::vm::call_bytecode_fn(self, &bf, this_arg, args)
                     }
@@ -964,20 +1007,26 @@ impl Runtime {
                     )
                 }
                 JsFunction::Bytecode(bf) => {
+                    let bfn = &bf.module.funcs[bf.func_idx as usize];
                     if let Some((parent_script_id, lazy_idx)) = bf.parent_lazy
-                        && bf.module.funcs[bf.func_idx as usize].hotness.get()
-                            >= crate::vm::TIER0_TIERUP_HOTNESS
+                        && !bfn.promotion_failed.get()
+                        && bfn.hotness.get() >= crate::vm::TIER0_TIERUP_HOTNESS
                     {
-                        let cf =
-                            self.promote_bytecode_fn(fn_ref, &bf, parent_script_id, lazy_idx)?;
-                        self.construct_compiled(
-                            new_target,
-                            cf.script_id,
-                            cf.table_slot,
-                            cf.env(),
-                            cf.is_constructor(),
-                            args,
-                        )
+                        match self.promote_bytecode_fn(fn_ref, &bf, parent_script_id, lazy_idx) {
+                            Ok(cf) => self.construct_compiled(
+                                new_target,
+                                cf.script_id,
+                                cf.table_slot,
+                                cf.env(),
+                                cf.is_constructor(),
+                                args,
+                            ),
+                            Err(JsThrow) => {
+                                let _ = self.take_exception();
+                                bfn.promotion_failed.set(true);
+                                crate::vm::construct_bytecode_fn(self, &bf, new_target, args)
+                            }
+                        }
                     } else {
                         crate::vm::construct_bytecode_fn(self, &bf, new_target, args)
                     }
