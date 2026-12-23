@@ -448,7 +448,7 @@ fn collect_all_idents_in_func(
     Some(())
 }
 
-fn collect_idents_stmts(
+pub(super) fn collect_idents_stmts(
     stmts: &[Stmt],
     depth: usize,
     out: &mut FxHashSet<String>,

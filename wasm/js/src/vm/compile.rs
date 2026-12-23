@@ -20,7 +20,8 @@ use crate::value::{GcRef, JsValue, ShapeId, SymId};
 
 use super::analysis::{
     MAX_TIER0_AST_DEPTH, assign_compound_op, binop_to_vm, collect_func_top_bindings,
-    collect_nested_free_stmts, has_hoisted_var_or_func, has_large_const_bound, is_array_index_str,
+    collect_idents_stmts, collect_nested_free_stmts, has_hoisted_var_or_func,
+    has_large_const_bound, is_array_index_str,
 };
 use super::bytecode::{BytecodeFn, BytecodeModule, LazyClosureDesc, Op};
 
@@ -1175,6 +1176,16 @@ fn compile_func_node(
 ) -> Option<BytecodeFn> {
     if f.is_generator || f.is_async || f.rest.is_some() || f.lazy.is_some() {
         return None;
+    }
+    // Eager scripts (`!allow_loops`) route unbounded control flow to compiled
+    // WASM; self-recursive functions are the recursive equivalent of loops.
+    if !allow_loops && let Some(fname) = f.name.as_deref() {
+        let mut refs = FxHashSet::default();
+        let mut dummy_this = false;
+        collect_idents_stmts(&f.body, 0, &mut refs, &mut dummy_this)?;
+        if refs.contains(fname) {
+            return None;
+        }
     }
     let is_strict = f.is_strict || parent_strict;
     let is_constructor = !f.is_arrow && !f.is_method;

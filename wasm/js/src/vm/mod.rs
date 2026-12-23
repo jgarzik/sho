@@ -371,5 +371,13 @@ mod tests {
         )
         .expect("parse");
         assert!(compile_script_tier0(&mut rt, 0, &gen_prog).is_none());
+
+        let rec_prog = parse_program_with_lazy(
+            "(() => { function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } return fib(10); })()",
+            false,
+            LazyParseConfig::DISABLED,
+        )
+        .expect("parse");
+        assert!(compile_script_tier0(&mut rt, 0, &rec_prog).is_none());
     }
 }
