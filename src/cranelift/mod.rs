@@ -421,6 +421,7 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
         clif_deltas,
         traps: pb.traps,
         fuel_in_r13: false,
+        epoch_preemption: config.epoch_preemption,
         try_tables: Vec::new(),
         try_spans: Vec::new(),
         catch_clauses: Vec::new(),
@@ -525,6 +526,7 @@ impl CompiledModule {
                 clif_deltas: pic.clif_deltas,
                 traps: pic.traps,
                 fuel_in_r13: pic.fuel_in_r13,
+                epoch_preemption: pic.epoch_preemption,
                 try_tables: pic.try_tables,
                 try_spans: pic.try_spans,
                 catch_clauses: pic.catch_clauses,
@@ -1775,6 +1777,17 @@ mod tests {
             CodeCacheKey::for_cranelift([0u8; 32], cfg),
         );
         let module = CompiledModule::compile_optimized_with_config(validated, cfg).unwrap();
+        assert!(module.epoch_preemption());
+
+        // Instantiating an epoch_preemption module in a finite-fuel store must fail explicitly.
+        let mut finite_store = Store::new(InstanceConfig {
+            fuel_budget: 10_000,
+            ..InstanceConfig::default()
+        });
+        assert_eq!(
+            finite_store.instantiate(Arc::clone(&module), &Imports::new()),
+            Err(crate::runtime::LinkError::IncompatibleFuelMode)
+        );
 
         let mut store = Store::new(InstanceConfig::default());
         let inst = store

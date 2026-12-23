@@ -1002,8 +1002,11 @@ impl Store {
             .map_or(0, |b| b.body.len());
         let total_instrs: usize = validated.module().codes.iter().map(|b| b.body.len()).sum();
         // When a large monolithic function dominates its multi-function module,
-        // compiling a standalone OSR stub and immediately recompiling the full
-        // module duplicates most Cranelift compile latency and JIT code bytes.
+        // promote the full module directly instead of compiling an OSR stub
+        // first: repeated calls immediately run Tier-2 without duplicate
+        // Cranelift work. If the initial T1 loop is still running after the
+        // full-module install completes, leaving the site unrecorded lets the
+        // next fuel refill fall back to compiling a targeted OSR entry.
         let skip_redundant_osr =
             should_skip_redundant_osr(want_module_upgrade, hot_instrs, total_instrs);
         inst.osr_in_flight = true;
@@ -1146,9 +1149,10 @@ impl Store {
 }
 
 /// Returns true when a hot OSR function is large enough and accounts for at
-/// least half of its multi-function module's bytecode, making a direct full-
-/// module Tier-2 compile strictly cheaper than compiling OSR + full module
-/// back-to-back.
+/// least half of its multi-function module's bytecode, so queuing the full-
+/// module Tier-2 compile directly avoids compiling the same monolithic function
+/// twice across repeated calls (while still permitting OSR fallback if the
+/// initial T1 loop outlives the full-module compile).
 const OSR_DIRECT_UPGRADE_MIN_INSTRS: usize = 1024;
 
 #[inline]

@@ -754,6 +754,9 @@ impl Store {
         compiled: Arc<CompiledModule>,
         imports: &Imports,
     ) -> Result<InstanceId, LinkError> {
+        if compiled.epoch_preemption() && self.store_rt.fuel_budget != u64::MAX {
+            return Err(LinkError::IncompatibleFuelMode);
+        }
         install_signal_handler().map_err(LinkError::Memory)?;
         let link = ModuleLinkView::new(&compiled);
 

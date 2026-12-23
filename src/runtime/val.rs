@@ -199,6 +199,7 @@ pub enum LinkError {
         index: usize,
     },
     GcQuotaExceeded,
+    IncompatibleFuelMode,
     ReservedModuleName(String),
     Memory(MemoryError),
     Trap(Trap),
@@ -254,6 +255,10 @@ impl fmt::Display for LinkError {
                 )
             }
             Self::GcQuotaExceeded => write!(f, "store WasmGC heap quota exceeded"),
+            Self::IncompatibleFuelMode => write!(
+                f,
+                "module compiled with epoch_preemption requires unlimited fuel_budget (u64::MAX)"
+            ),
             Self::ReservedModuleName(name) => {
                 write!(
                     f,

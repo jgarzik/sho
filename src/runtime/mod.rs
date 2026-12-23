@@ -22,7 +22,7 @@ pub(crate) const MIN_CALL_RETS_SLOTS: usize = 4;
 
 pub use self::abi::Table;
 pub(crate) use self::abi::{
-    EPOCH_CANCELLED, FuncTableEntry, IndirectDispatchEntry, MemoryView, ResolvedFunc,
+    EPOCH_CANCELLED, EPOCH_YIELD, FuncTableEntry, IndirectDispatchEntry, MemoryView, ResolvedFunc,
     RuntimeHelpers, StoreRuntime, TableView, VmCtx,
 };
 #[cfg(test)]

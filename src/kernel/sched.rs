@@ -9,7 +9,7 @@ use super::subfiber::abort_all_sub_fibers;
 use super::{DomainHandle, DomainOutcome, DomainSpec};
 use crate::fiber::{FiberStack, fiber_switch};
 use crate::ipc::{CapTable, ChannelEndpoint, DomainId, WakeFn, lock_unpoisoned};
-use crate::runtime::{EPOCH_CANCELLED, Instance, LinkError, Val, VmCtx};
+use crate::runtime::{EPOCH_CANCELLED, EPOCH_YIELD, Instance, LinkError, Val, VmCtx};
 use crate::trap::{
     Trap, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
 };
@@ -217,6 +217,11 @@ impl WorkerQueue {
     }
 }
 
+pub(super) struct EpochTickerState {
+    pub(super) live_count: usize,
+    pub(super) shutdown: bool,
+}
+
 pub(super) struct KernelShared {
     pub(super) workers: Vec<WorkerQueue>,
     pub(super) live_domains: Mutex<HashMap<DomainId, Arc<DomainSlot>>>,
@@ -226,6 +231,7 @@ pub(super) struct KernelShared {
     pub(super) next_io_id: AtomicU64,
     pub(super) dns_blocking_pool: OnceLock<BlockingPool>,
     pub(super) fs_blocking_pool: OnceLock<BlockingPool>,
+    pub(super) epoch_state: (Mutex<EpochTickerState>, Condvar),
     pub(super) shutdown: AtomicBool,
     pub(super) next_domain_id: AtomicU64,
 }
@@ -537,9 +543,55 @@ extern "C" fn fiber_entry(arg: *mut u8) -> ! {
 pub struct Kernel {
     pub(super) shared: Arc<KernelShared>,
     pub(super) threads: Vec<JoinHandle<()>>,
+    epoch_ticker: Mutex<Option<JoinHandle<()>>>,
+}
+
+const EPOCH_PREEMPT_QUANTUM: Duration = Duration::from_millis(2);
+
+fn epoch_ticker_loop(shared: Arc<KernelShared>) {
+    let (lock, cv) = &shared.epoch_state;
+    let mut st = lock_unpoisoned(lock);
+    loop {
+        if st.shutdown {
+            return;
+        }
+        if st.live_count < 2 {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let (next_st, _) = cv
+            .wait_timeout(st, EPOCH_PREEMPT_QUANTUM)
+            .unwrap_or_else(|e| e.into_inner());
+        st = next_st;
+        if st.shutdown {
+            return;
+        }
+        if st.live_count >= 2 {
+            drop(st);
+            let live = lock_unpoisoned(&shared.live_domains);
+            for slot in live.values() {
+                slot.epoch_interrupt
+                    .fetch_or(EPOCH_YIELD, Ordering::Release);
+            }
+            drop(live);
+            st = lock_unpoisoned(lock);
+        }
+    }
 }
 
 impl Kernel {
+    fn ensure_epoch_ticker(&self) {
+        let mut slot = lock_unpoisoned(&self.epoch_ticker);
+        if slot.is_none() {
+            let shared = Arc::clone(&self.shared);
+            let handle = thread::Builder::new()
+                .name("sho-epoch".to_owned())
+                .spawn(move || epoch_ticker_loop(shared))
+                .expect("spawn kernel epoch ticker thread");
+            *slot = Some(handle);
+        }
+    }
+
     /// Starts a kernel with `num_workers` per-core SMP worker threads.
     pub fn new(num_workers: usize) -> Self {
         install_signal_handler().expect("install SIGSEGV trap handler");
@@ -561,6 +613,13 @@ impl Kernel {
             next_io_id: AtomicU64::new(1),
             dns_blocking_pool: OnceLock::new(),
             fs_blocking_pool: OnceLock::new(),
+            epoch_state: (
+                Mutex::new(EpochTickerState {
+                    live_count: 0,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            ),
             shutdown: AtomicBool::new(false),
             next_domain_id: AtomicU64::new(1),
         });
@@ -579,7 +638,11 @@ impl Kernel {
         // Wait until every worker thread has initialized its `io_uring` fd.
         ready.wait();
 
-        Self { shared, threads }
+        Self {
+            shared,
+            threads,
+            epoch_ticker: Mutex::new(None),
+        }
     }
 
     /// Creates a kernel sized to the host's available CPU parallelism.
@@ -703,6 +766,20 @@ impl Kernel {
         });
 
         lock_unpoisoned(&self.shared.live_domains).insert(id, Arc::clone(&slot));
+        let need_ticker = {
+            let (lock, cv) = &self.shared.epoch_state;
+            let mut st = lock_unpoisoned(lock);
+            st.live_count = st.live_count.saturating_add(1);
+            if st.live_count >= 2 {
+                cv.notify_one();
+                true
+            } else {
+                false
+            }
+        };
+        if need_ticker {
+            self.ensure_epoch_ticker();
+        }
         let handle = DomainHandle {
             id,
             slot: Arc::downgrade(&slot),
@@ -717,6 +794,12 @@ impl Kernel {
 impl Drop for Kernel {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        {
+            let (lock, cv) = &self.shared.epoch_state;
+            let mut st = lock_unpoisoned(lock);
+            st.shutdown = true;
+            cv.notify_all();
+        }
         let live: Vec<Arc<DomainSlot>> = lock_unpoisoned(&self.shared.live_domains)
             .values()
             .cloned()
@@ -729,6 +812,9 @@ impl Drop for Kernel {
         }
         self.shared.wake_all_workers();
         for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        if let Some(handle) = lock_unpoisoned(&self.epoch_ticker).take() {
             let _ = handle.join();
         }
         // Detach blocking helper threads on shutdown so a hung libc `getaddrinfo`
@@ -873,6 +959,11 @@ pub(super) fn finish_domain(
         live.remove(&slot.id);
         live.len()
     };
+    {
+        let (lock, _) = &shared.epoch_state;
+        let mut st = lock_unpoisoned(lock);
+        st.live_count = st.live_count.saturating_sub(1);
+    }
     let ring_waiters = {
         let (lock, cv) = &*slot.completion;
         let mut comp = lock_unpoisoned(lock);

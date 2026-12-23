@@ -927,6 +927,10 @@ fn run_sho_wasm(
     }
 }
 
+// Note: `run_sho_wasm` compiles with `epoch_preemption: true`, so non-leaf
+// Cranelift functions skip per-check fuel accounting (`fuel_per_call` reflects
+// leaf/host-charged fuel only).
+
 fn median(mut xs: Vec<f64>) -> f64 {
     xs.sort_by(|a, b| a.total_cmp(b));
     let n = xs.len();

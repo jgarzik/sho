@@ -332,6 +332,7 @@ pub struct StaticModuleData {
     pub clif_deltas: &'static [i32],
     pub traps: &'static [TrapSite],
     pub fuel_in_r13: bool,
+    pub epoch_preemption: bool,
     pub types: &'static [StaticFuncType],
     pub func_types: &'static [u32],
     pub imports: &'static [StaticImport],
@@ -989,6 +990,7 @@ fn emit_static_module_descriptor(
     writeln!(src, "    clif_deltas: CLIF_DELTAS,").unwrap();
     writeln!(src, "    traps: TRAPS,").unwrap();
     writeln!(src, "    fuel_in_r13: {},", pic.fuel_in_r13).unwrap();
+    writeln!(src, "    epoch_preemption: {},", pic.epoch_preemption).unwrap();
     writeln!(src, "    types: TYPES,").unwrap();
     writeln!(src, "    func_types: FUNC_TYPES,").unwrap();
     writeln!(src, "    imports: IMPORTS,").unwrap();
@@ -1397,6 +1399,7 @@ mod tests {
             clif_deltas: &[],
             traps: &[],
             fuel_in_r13: true,
+            epoch_preemption: false,
             types: TYPES,
             func_types: FUNC_TYPES,
             imports: &[],
@@ -1442,6 +1445,7 @@ mod tests {
             clif_deltas: &[],
             traps: &[],
             fuel_in_r13: true,
+            epoch_preemption: false,
             types: TYPES,
             func_types: FUNC_TYPES,
             imports: &[],
