@@ -123,6 +123,9 @@ pub struct Heap {
     /// Tenured weak containers (`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`)
     /// checked during minor GC for ephemeron liveness and dead-young pruning.
     old_weak_objects: Vec<GcRef>,
+    /// Set when `ClearKeptObjects` drops previously pinned weak targets so the
+    /// next scheduled collection upgrades to major and reclaims any tenured ones.
+    old_weak_dirty: bool,
     /// Tenured `HostObject`s traced during minor GC via `HostClassOps::trace`.
     old_host_objects: Vec<GcRef>,
     old_live_count: usize,
@@ -190,6 +193,7 @@ impl Heap {
             remembered_envs: Vec::new(),
             remembered_accessors: Vec::new(),
             old_weak_objects: Vec::new(),
+            old_weak_dirty: false,
             old_host_objects: Vec::new(),
             old_live_count: 0,
             major_gc_threshold: MAJOR_GC_MIN_THRESHOLD,
@@ -275,12 +279,18 @@ impl Heap {
     }
 
     #[inline]
+    pub fn mark_weak_dirty(&mut self) {
+        self.old_weak_dirty = true;
+    }
+
+    #[inline]
     pub fn needs_major_gc(&self) -> bool {
         if self.gc_stress && (self.collections % 4 == 3) {
             return true;
         }
         if !self.old_weak_objects.is_empty()
-            && self.minor_collections_since_major >= WEAK_MAJOR_GC_MINOR_INTERVAL
+            && (self.old_weak_dirty
+                || self.minor_collections_since_major >= WEAK_MAJOR_GC_MINOR_INTERVAL)
         {
             return true;
         }
@@ -1270,6 +1280,7 @@ impl Heap {
         self.collections += 1;
         self.major_collections += 1;
         self.minor_collections_since_major = 0;
+        self.old_weak_dirty = false;
         self.young_bytes = 0;
         self.old_bytes_since_major = 0;
         self.major_gc_threshold =

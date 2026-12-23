@@ -905,7 +905,10 @@ impl Runtime {
             }
         }
         // ECMA-262 ClearKeptObjects at end of execution turn / job drain.
-        self.kept_objects.clear();
+        if !self.kept_objects.is_empty() {
+            self.kept_objects.clear();
+            self.heap.mark_weak_dirty();
+        }
     }
 
     #[inline]
