@@ -106,6 +106,7 @@ unsafe extern "C" {
     fn css_environment(handle: NodeId, scope: NodeId, width: i32, container: i32) -> i64;
     fn css_viewport(handle: NodeId, width: i32, height: i32) -> i64;
     fn css_get(handle: NodeId, node: NodeId) -> i64;
+    fn css_get_pseudo(handle: NodeId, node: NodeId, pseudo: i32) -> i64;
     fn css_clear_cache(handle: NodeId) -> i64;
     fn css_free(handle: NodeId) -> i64;
 }
@@ -920,6 +921,30 @@ impl DocEngine {
             self.css.refresh(handle)?;
             let sheet = self.css.sheets.get_mut(&handle).ok_or(DomError::Stale)?;
             sheet.get(&self.dom, node, property)
+        }
+    }
+
+    /// Computes CSS `property` on pseudo-element `pseudo` (`1..=4`) of `node`.
+    pub fn css_get_pseudo(
+        &mut self,
+        handle: NodeId,
+        node: NodeId,
+        pseudo: i32,
+        property: &str,
+    ) -> Result<String, DomError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            stage_css_bytes(property.as_bytes())?;
+            // SAFETY: `css_get_pseudo` is a scalar `shomado-css` WASM import.
+            let len = check_rc(unsafe { css_get_pseudo(handle, node, pseudo) })?;
+            pull_css_string(len)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let pseudo = shomado_css::Pseudo::from_i32(pseudo).ok_or(DomError::Invalid)?;
+            self.css.refresh(handle)?;
+            let sheet = self.css.sheets.get_mut(&handle).ok_or(DomError::Stale)?;
+            sheet.get_pseudo(&self.dom, node, pseudo, property)
         }
     }
 

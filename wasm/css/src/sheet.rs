@@ -1165,15 +1165,21 @@ impl Sheet {
     /// Computed value of CSS property `key` on element `node`.
     pub fn get(&mut self, dom: &impl DomRead, node: NodeId, key: &str) -> PeerResult<String> {
         let (values, _) = self.node_values(dom, node)?;
-        if key.starts_with("--") {
-            let raw = values.get(key).ok_or(DomError::Missing)?;
-            let mut steps = MAX_VAR_STEPS;
-            return resolve_vars(raw, values, &mut Vec::new(), &mut steps).ok_or(DomError::Missing);
-        }
-        let rtl = values.get("direction").is_some_and(|d| d == "rtl");
-        let key = physical(alias(key), rtl);
-        let meta = lookup_property(key).ok_or(DomError::Missing)?;
-        Ok(used_value(values, key, meta).to_owned())
+        extract_property_value(values, key)
+    }
+
+    /// Computed value of CSS property `key` on a pseudo-element of `node`.
+    pub fn get_pseudo(
+        &mut self,
+        dom: &impl DomRead,
+        node: NodeId,
+        pseudo: Pseudo,
+        key: &str,
+    ) -> PeerResult<String> {
+        let (parent, root_size) = self.node_values(dom, node)?;
+        let parent = parent.clone();
+        let generated = self.compute_node(dom, node, &parent, Some(root_size), Some(pseudo))?;
+        extract_property_value(&generated, key)
     }
 
     /// Appends one record per property of `set` whose computed value on `node`
@@ -1441,4 +1447,16 @@ fn parse_px(v: Option<&String>) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|n| n.is_finite())
+}
+
+fn extract_property_value(values: &Values, key: &str) -> PeerResult<String> {
+    if key.starts_with("--") {
+        let raw = values.get(key).ok_or(DomError::Missing)?;
+        let mut steps = MAX_VAR_STEPS;
+        return resolve_vars(raw, values, &mut Vec::new(), &mut steps).ok_or(DomError::Missing);
+    }
+    let rtl = values.get("direction").is_some_and(|d| d == "rtl");
+    let key = physical(alias(key), rtl);
+    let meta = lookup_property(key).ok_or(DomError::Missing)?;
+    Ok(used_value(values, key, meta).to_owned())
 }

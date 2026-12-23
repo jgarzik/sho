@@ -676,6 +676,8 @@
   let lastStyleRevision = -1;
   let lastImgSyncRevision = -1;
   let layoutFontsBooted = false;
+  let viewportScrollX = 0;
+  let viewportScrollY = 0;
   const imgNaturalState = new Map();
   const cssImageAttempted = new Set();
   const decodedUrlCache = new Map();
@@ -747,6 +749,29 @@
 
   const fetchedStylesheetCache = new Map();
 
+  function rewriteCssUrls(cssText, baseUrl) {
+    if (!cssText || !baseUrl || (!cssText.includes("url(") && !cssText.includes("URL("))) {
+      return cssText;
+    }
+    return cssText.replace(
+      /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi,
+      (full, dq, sq, bare) => {
+        const raw = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+        if (!raw) return full;
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+          return full;
+        }
+        try {
+          const abs = new URL(trimmed, baseUrl).href;
+          return 'url("' + abs.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '")';
+        } catch (_) {
+          return full;
+        }
+      }
+    );
+  }
+
   function syncDocumentStyles(docId) {
     const rev = B.domRevision();
     const master = ensureMasterSheet();
@@ -771,7 +796,7 @@
           try {
             const resp = syncHostFetch({ method: "GET", url: resolved, headers: {} });
             if (resp && resp.status >= 200 && resp.status < 300) {
-              cssText = resp.body || "";
+              cssText = rewriteCssUrls(resp.body || "", resp.url || resolved);
               fetchedStylesheetCache.set(resolved, cssText);
             }
           } catch (_) {}
@@ -900,7 +925,25 @@
       B.layoutInvalidate();
       B.layoutUpdate(master, targetDoc);
     }
+    const pageSize = B.layoutPageSize();
+    const maxSX = Math.max(0, pageSize[0] - BOOT.viewportW);
+    const maxSY = Math.max(0, pageSize[1] - BOOT.viewportH);
+    if (viewportScrollX > maxSX) viewportScrollX = maxSX;
+    if (viewportScrollY > maxSY) viewportScrollY = maxSY;
     return master;
+  }
+
+  function setViewportScroll(nx, ny) {
+    if (!currentDocument) return;
+    ensureLayout(currentDocument._id);
+    const pageSize = B.layoutPageSize();
+    const maxSX = Math.max(0, pageSize[0] - BOOT.viewportW);
+    const maxSY = Math.max(0, pageSize[1] - BOOT.viewportH);
+    const cx = Math.max(0, Math.min(Number.isFinite(nx) ? nx : 0, maxSX));
+    const cy = Math.max(0, Math.min(Number.isFinite(ny) ? ny : 0, maxSY));
+    B.layoutScroll(0, cx, cy);
+    viewportScrollX = cx;
+    viewportScrollY = cy;
   }
 
   class DOMRectReadOnly {
@@ -1010,6 +1053,14 @@
   ]);
 
   const REPLACED_TAGS = new Set(["img", "input", "button", "select", "textarea", "canvas", "video", "iframe"]);
+  const BLOCK_CONTAINER_DISPLAYS = new Set([
+    "block",
+    "flow-root",
+    "list-item",
+    "inline-block",
+    "table-cell",
+    "table-caption",
+  ]);
 
   function resolveUsedLayoutProperty(master, el, key, computedVal) {
     if (!LAYOUT_RESOLVED_PROPS.has(key)) return computedVal;
@@ -1021,18 +1072,39 @@
     const padding = B.layoutRects(el._id, RECT_PADDING);
     if (padding.length < 4) return computedVal;
 
-    if (key === "padding-left") return formatCssPx(Math.max(0, content[0] - padding[0]));
-    if (key === "padding-top") return formatCssPx(Math.max(0, content[1] - padding[1]));
-    if (key === "padding-right") {
-      return formatCssPx(Math.max(0, (padding[0] + padding[2]) - (content[0] + content[2])));
-    }
-    if (key === "padding-bottom") {
+    const display = B.cssGet(master, el._id, "display");
+    const isNonReplacedInline = display === "inline" && !REPLACED_TAGS.has(el.localName);
+
+    if (
+      key === "padding-left" ||
+      key === "padding-top" ||
+      key === "padding-right" ||
+      key === "padding-bottom"
+    ) {
+      // Wrapped inline boxes split leading/trailing padding across fragments; keep
+      // computed values for non-replaced inline elements unless resolving a %.
+      if (isNonReplacedInline) {
+        if (!computedVal.endsWith("%")) return computedVal;
+        const pct = parseFloat(computedVal.slice(0, -1));
+        if (Number.isFinite(pct)) {
+          const parentId = B.domGet(el._id, GET_PARENT);
+          if (parentId > 0 && B.domGet(parentId, GET_KIND) === KIND_ELEMENT) {
+            const pContent = B.layoutRects(parentId, RECT_CONTENT);
+            if (pContent.length >= 4) return formatCssPx((pct / 100) * pContent[2]);
+          }
+        }
+        return computedVal;
+      }
+      if (key === "padding-left") return formatCssPx(Math.max(0, content[0] - padding[0]));
+      if (key === "padding-top") return formatCssPx(Math.max(0, content[1] - padding[1]));
+      if (key === "padding-right") {
+        return formatCssPx(Math.max(0, (padding[0] + padding[2]) - (content[0] + content[2])));
+      }
       return formatCssPx(Math.max(0, (padding[1] + padding[3]) - (content[1] + content[3])));
     }
 
     if (key === "width" || key === "height") {
-      const display = B.cssGet(master, el._id, "display");
-      if (display === "inline" && !REPLACED_TAGS.has(el.localName)) {
+      if (isNonReplacedInline) {
         return computedVal;
       }
       const boxSizing = B.cssGet(master, el._id, "box-sizing");
@@ -1097,33 +1169,35 @@
       }
     }
 
-    // Auto margins on normal-flow blocks resolve from containing block width (immune to scroll/relative offsets).
+    // Auto margins on normal-flow blocks inside a block container resolve from containing block width.
     if (computedVal === "auto") {
       const position = B.cssGet(master, el._id, "position");
       const floatVal = B.cssGet(master, el._id, "float");
       if ((position === "static" || position === "relative") && floatVal === "none") {
+        const parentId = B.domGet(el._id, GET_PARENT);
+        const parentIsBlock =
+          parentId > 0 &&
+          B.domGet(parentId, GET_KIND) === KIND_ELEMENT &&
+          BLOCK_CONTAINER_DISPLAYS.has(B.cssGet(master, parentId, "display"));
+        if (!parentIsBlock) return computedVal;
         if (key === "margin-top" || key === "margin-bottom") return "0px";
         if (key === "margin-left" || key === "margin-right") {
-          const display = B.cssGet(master, el._id, "display");
           if (display === "inline" || display === "inline-block") return "0px";
-          const parentId = B.domGet(el._id, GET_PARENT);
-          if (parentId > 0 && B.domGet(parentId, GET_KIND) === KIND_ELEMENT) {
-            const pContent = B.layoutRects(parentId, RECT_CONTENT);
-            if (pContent.length >= 4) {
-              const bl = parsePxNumber(B.cssGet(master, el._id, "border-left-width"));
-              const br = parsePxNumber(B.cssGet(master, el._id, "border-right-width"));
-              const borderW = padding[2] + bl + br;
-              const otherKey = key === "margin-left" ? "margin-right" : "margin-left";
-              const otherVal = B.cssGet(master, el._id, otherKey);
-              if (otherVal === "auto") {
-                return formatCssPx(Math.max(0, (pContent[2] - borderW) / 2));
-              }
-              const otherPx = otherVal.endsWith("%")
-                ? (parseFloat(otherVal.slice(0, -1)) / 100) * pContent[2]
-                : parsePxNumber(otherVal);
-              if (Number.isFinite(otherPx)) {
-                return formatCssPx(Math.max(0, pContent[2] - borderW - otherPx));
-              }
+          const pContent = B.layoutRects(parentId, RECT_CONTENT);
+          if (pContent.length >= 4) {
+            const bl = parsePxNumber(B.cssGet(master, el._id, "border-left-width"));
+            const br = parsePxNumber(B.cssGet(master, el._id, "border-right-width"));
+            const borderW = padding[2] + bl + br;
+            const otherKey = key === "margin-left" ? "margin-right" : "margin-left";
+            const otherVal = B.cssGet(master, el._id, otherKey);
+            if (otherVal === "auto") {
+              return formatCssPx(Math.max(0, (pContent[2] - borderW) / 2));
+            }
+            const otherPx = otherVal.endsWith("%")
+              ? (parseFloat(otherVal.slice(0, -1)) / 100) * pContent[2]
+              : parsePxNumber(otherVal);
+            if (Number.isFinite(otherPx)) {
+              return formatCssPx(Math.max(0, pContent[2] - borderW - otherPx));
             }
           }
         }
@@ -1216,17 +1290,31 @@
     });
   }
 
+  function parsePseudoId(pseudo) {
+    if (pseudo === undefined || pseudo === null) return 0;
+    const s = String(pseudo).trim().toLowerCase();
+    if (s === "") return 0;
+    if (s === "::before" || s === ":before") return 1;
+    if (s === "::after" || s === ":after") return 2;
+    if (s === "::marker") return 3;
+    if (s === "::placeholder") return 4;
+    return -1;
+  }
+
   function createComputedStyleProxy(el, pseudo) {
     const docId = currentDocument ? currentDocument._id : B.domGet(el._id, GET_OWNER_DOC);
-    const hasPseudo = pseudo !== undefined && pseudo !== null && String(pseudo) !== "";
+    const pseudoId = parsePseudoId(pseudo);
     const target = {
       getPropertyValue(prop) {
-        if (!el || typeof el._id !== "number") return "";
+        if (!el || typeof el._id !== "number" || pseudoId < 0) return "";
         const master = syncDocumentStyles(docId || el._id);
         const key = prop.startsWith("--") ? prop : String(prop).toLowerCase();
         try {
+          if (pseudoId > 0) {
+            return B.cssGetPseudo(master, el._id, pseudoId, key);
+          }
           const val = B.cssGet(master, el._id, key);
-          if (!hasPseudo && LAYOUT_RESOLVED_PROPS.has(key)) {
+          if (LAYOUT_RESOLVED_PROPS.has(key)) {
             return resolveUsedLayoutProperty(master, el, key, val);
           }
           return val;
@@ -1953,32 +2041,66 @@
     get clientTop() { const m = this._metrics(); return m ? m[6] : 0; }
     get clientWidth() { const m = this._metrics(); return m ? m[7] : 0; }
     get clientHeight() { const m = this._metrics(); return m ? m[8] : 0; }
-    get scrollLeft() { const m = this._scrollMetrics(); return m ? m[9] : 0; }
+    get scrollLeft() {
+      if (currentDocument && currentDocument.scrollingElement === this) {
+        ensureLayout(currentDocument._id);
+        return viewportScrollX;
+      }
+      const m = this._scrollMetrics();
+      return m ? m[9] : 0;
+    }
     set scrollLeft(x) {
+      const nx = Number(x);
+      if (this._scrollTargetId() === 0) {
+        setViewportScroll(Number.isFinite(nx) ? nx : 0, viewportScrollY);
+        return;
+      }
       const m = this._scrollMetrics();
       const sy = m ? m[10] : 0;
-      const nx = Number(x);
-      B.layoutScroll(this._scrollTargetId(), Number.isFinite(nx) ? nx : 0, sy);
+      B.layoutScroll(this._id, Number.isFinite(nx) ? nx : 0, sy);
     }
-    get scrollTop() { const m = this._scrollMetrics(); return m ? m[10] : 0; }
+    get scrollTop() {
+      if (currentDocument && currentDocument.scrollingElement === this) {
+        ensureLayout(currentDocument._id);
+        return viewportScrollY;
+      }
+      const m = this._scrollMetrics();
+      return m ? m[10] : 0;
+    }
     set scrollTop(y) {
+      const ny = Number(y);
+      if (this._scrollTargetId() === 0) {
+        setViewportScroll(viewportScrollX, Number.isFinite(ny) ? ny : 0);
+        return;
+      }
       const m = this._scrollMetrics();
       const sx = m ? m[9] : 0;
-      const ny = Number(y);
-      B.layoutScroll(this._scrollTargetId(), sx, Number.isFinite(ny) ? ny : 0);
+      B.layoutScroll(this._id, sx, Number.isFinite(ny) ? ny : 0);
     }
     get scrollWidth() { const m = this._scrollMetrics(); return m ? m[11] : 0; }
     get scrollHeight() { const m = this._scrollMetrics(); return m ? m[12] : 0; }
     scrollTo(xOrOpts, y) {
+      if (this._scrollTargetId() === 0) {
+        ensureLayout(currentDocument._id);
+        const [nx, ny] = parseScrollArgs(xOrOpts, y, viewportScrollX, viewportScrollY, false);
+        setViewportScroll(nx, ny);
+        return;
+      }
       const m = this._scrollMetrics();
       const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, false);
-      B.layoutScroll(this._scrollTargetId(), nx, ny);
+      B.layoutScroll(this._id, nx, ny);
     }
     scroll(xOrOpts, y) { this.scrollTo(xOrOpts, y); }
     scrollBy(xOrOpts, y) {
+      if (this._scrollTargetId() === 0) {
+        ensureLayout(currentDocument._id);
+        const [nx, ny] = parseScrollArgs(xOrOpts, y, viewportScrollX, viewportScrollY, true);
+        setViewportScroll(nx, ny);
+        return;
+      }
       const m = this._scrollMetrics();
       const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, true);
-      B.layoutScroll(this._scrollTargetId(), nx, ny);
+      B.layoutScroll(this._id, nx, ny);
     }
   }
 
@@ -2003,7 +2125,10 @@
       if (this._propValue !== undefined) return this._propValue;
       return this.getAttribute("value") || "";
     }
-    set value(v) { this._propValue = String(v); }
+    set value(v) {
+      this._propValue = String(v);
+      B.layoutControlValue(this._id, this._propValue);
+    }
     get checked() {
       if (this._propChecked !== undefined) return this._propChecked;
       return this.hasAttribute("checked");
@@ -2011,6 +2136,7 @@
     set checked(v) {
       this._propChecked = Boolean(v);
       this._syncStateBit(STATE_CHECKED, this._propChecked);
+      B.layoutControlChecked(this._id, this._propChecked ? 1 : 0);
     }
     get href() {
       const raw = this.getAttribute("href");
@@ -2146,6 +2272,7 @@
       return this._quirks === 2 ? this.body : this.documentElement;
     }
     elementFromPoint(x, y) {
+      if (this !== currentDocument) return null;
       const nx = Number(x);
       const ny = Number(y);
       if (!Number.isFinite(nx) || !Number.isFinite(ny) || nx < 0 || ny < 0) return null;
@@ -2154,11 +2281,16 @@
       return id > 0 ? wrapNode(id) : null;
     }
     elementsFromPoint(x, y) {
+      if (this !== currentDocument) return [];
+      const nx = Number(x);
+      const ny = Number(y);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny) || nx < 0 || ny < 0) return [];
+      ensureLayout(this._id);
+      const ids = B.layoutHits(nx, ny);
       const out = [];
-      let cur = this.elementFromPoint(x, y);
-      while (cur) {
-        out.push(cur);
-        cur = cur.parentElement;
+      for (let i = 0; i < ids.length; i++) {
+        const el = wrapNode(ids[i]);
+        if (el) out.push(el);
       }
       return out;
     }
@@ -2801,6 +2933,8 @@
     cssImageAttempted.clear();
     decodedUrlCache.clear();
     lastImgSyncRevision = -1;
+    viewportScrollX = 0;
+    viewportScrollY = 0;
     B.layoutScroll(0, 0, 0);
     B.layoutInvalidate();
     B.wrapClear();
@@ -2952,19 +3086,15 @@
     scrollTo(xOrOpts, y) {
       if (!currentDocument) return;
       ensureLayout(currentDocument._id);
-      const root = currentDocument.documentElement;
-      const m = root ? B.layoutMetrics(root._id) : null;
-      const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, false);
-      B.layoutScroll(0, nx, ny);
+      const [nx, ny] = parseScrollArgs(xOrOpts, y, viewportScrollX, viewportScrollY, false);
+      setViewportScroll(nx, ny);
     },
     scroll(xOrOpts, y) { G.scrollTo(xOrOpts, y); },
     scrollBy(xOrOpts, y) {
       if (!currentDocument) return;
       ensureLayout(currentDocument._id);
-      const root = currentDocument.documentElement;
-      const m = root ? B.layoutMetrics(root._id) : null;
-      const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, true);
-      B.layoutScroll(0, nx, ny);
+      const [nx, ny] = parseScrollArgs(xOrOpts, y, viewportScrollX, viewportScrollY, true);
+      setViewportScroll(nx, ny);
     },
     innerWidth: BOOT.viewportW,
     innerHeight: BOOT.viewportH,
@@ -2975,18 +3105,13 @@
     G[k] = globals[k];
   }
 
-  function viewportScrollAxis(idx) {
-    if (!currentDocument) return 0;
-    ensureLayout(currentDocument._id);
-    const root = currentDocument.documentElement;
-    if (!root) return 0;
-    const m = B.layoutMetrics(root._id);
-    return m ? m[idx] : 0;
-  }
-
-  for (const [name, idx] of [["scrollX", 9], ["pageXOffset", 9], ["scrollY", 10], ["pageYOffset", 10]]) {
+  for (const [name, isY] of [["scrollX", false], ["pageXOffset", false], ["scrollY", true], ["pageYOffset", true]]) {
     Object.defineProperty(G, name, {
-      get() { return viewportScrollAxis(idx); },
+      get() {
+        if (!currentDocument) return 0;
+        ensureLayout(currentDocument._id);
+        return isY ? viewportScrollY : viewportScrollX;
+      },
       enumerable: true,
       configurable: true,
     });
@@ -3060,10 +3185,8 @@
       const selector = hasOwn.call(opts, "selector") && opts.selector ? String(opts.selector) : "";
       const fullPage = hasOwn.call(opts, "fullPage") && Boolean(opts.fullPage);
       ensureLayout(currentDocument._id);
-      const root = currentDocument.documentElement;
-      const m = root ? B.layoutMetrics(root._id) : null;
-      const sx = m ? m[9] : 0;
-      const sy = m ? m[10] : 0;
+      const sx = viewportScrollX;
+      const sy = viewportScrollY;
       const rawSize = B.layoutPageSize();
       const pageW = Math.max(rawSize[0], BOOT.viewportW);
       const pageH = Math.max(rawSize[1], BOOT.viewportH);
@@ -3071,18 +3194,29 @@
       if (selector) {
         const el = currentDocument.querySelector(selector);
         if (!el) throw new Error("screenshot selector not found: " + selector);
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) {
-          throw new Error("screenshot target has zero size: " + selector);
+        // Reset scroll to (0, 0) so canvas background covers elements scrolled
+        // above or left of the viewport, then restore exact unrounded scroll.
+        if (sx !== 0 || sy !== 0) B.layoutScroll(0, 0, 0);
+        try {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) {
+            throw new Error("screenshot target has zero size: " + selector);
+          }
+          B.hostSubmitPaint(pageW, pageH);
+          return JSON.stringify({
+            pageW,
+            pageH,
+            viewportW: BOOT.viewportW,
+            viewportH: BOOT.viewportH,
+            clip: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
+          });
+        } finally {
+          if (sx !== 0 || sy !== 0) {
+            B.layoutScroll(0, sx, sy);
+            viewportScrollX = sx;
+            viewportScrollY = sy;
+          }
         }
-        B.hostSubmitPaint(pageW, pageH);
-        return JSON.stringify({
-          pageW,
-          pageH,
-          viewportW: BOOT.viewportW,
-          viewportH: BOOT.viewportH,
-          clip: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
-        });
       }
 
       if (fullPage) {
@@ -3090,7 +3224,11 @@
         try {
           B.hostSubmitPaint(pageW, pageH);
         } finally {
-          if (sx !== 0 || sy !== 0) B.layoutScroll(0, sx, sy);
+          if (sx !== 0 || sy !== 0) {
+            B.layoutScroll(0, sx, sy);
+            viewportScrollX = sx;
+            viewportScrollY = sy;
+          }
         }
       } else {
         B.hostSubmitPaint(pageW, pageH);

@@ -46,6 +46,9 @@ unsafe extern "C" {
     fn layout_metrics(node: NodeId) -> i64;
     fn layout_scroll(node: NodeId, x: i32, y: i32) -> i64;
     fn layout_hit(x: i32, y: i32) -> i64;
+    fn layout_hits(x: i32, y: i32) -> i64;
+    fn layout_control_value(node: NodeId, clear: i32) -> i64;
+    fn layout_control_checked(node: NodeId, state: i32) -> i64;
     fn layout_page_size() -> i64;
     fn layout_paint() -> i64;
 }
@@ -473,6 +476,82 @@ impl DocEngine {
         }
     }
 
+    /// Returns all elements at viewport `(x, y)` CSS pixels, topmost first.
+    pub fn layout_hits(&self, x: f64, y: f64) -> Result<Vec<NodeId>, DomError> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Ok(Vec::new());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let fx = (x * LAYOUT_FIXED_ONE)
+                .floor()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
+            let fy = (y * LAYOUT_FIXED_ONE)
+                .floor()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
+            // SAFETY: `layout_hits` is a scalar `shomado-layout` WASM import.
+            let count = check_rc(unsafe { layout_hits(fx, fy) })?;
+            pull_layout_words(count)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(self.layout.hits(x, y))
+        }
+    }
+
+    /// Sets or clears a form control's live value override in layout.
+    pub fn layout_control_value(
+        &mut self,
+        node: NodeId,
+        value: Option<&str>,
+    ) -> Result<(), DomError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            match value {
+                Some(v) => {
+                    stage_layout_bytes(v.as_bytes())?;
+                    // SAFETY: `layout_control_value` is a scalar `shomado-layout` WASM import.
+                    check_rc(unsafe { layout_control_value(node, 0) })?;
+                }
+                None => {
+                    // SAFETY: `layout_control_value` is a scalar `shomado-layout` WASM import.
+                    check_rc(unsafe { layout_control_value(node, 1) })?;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.layout
+                .set_control_value(node, value.map(str::to_owned));
+            Ok(())
+        }
+    }
+
+    /// Sets or clears a checkbox/radio control's live checkedness override.
+    pub fn layout_control_checked(
+        &mut self,
+        node: NodeId,
+        checked: Option<bool>,
+    ) -> Result<(), DomError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let state = match checked {
+                None => -1,
+                Some(false) => 0,
+                Some(true) => 1,
+            };
+            // SAFETY: `layout_control_checked` is a scalar `shomado-layout` WASM import.
+            check_rc(unsafe { layout_control_checked(node, state) })?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.layout.set_control_checked(node, checked);
+            Ok(())
+        }
+    }
+
     /// Returns the scrollable page size `(width, height)` in whole CSS pixels.
     pub fn layout_page_size(&self) -> Result<(i32, i32), DomError> {
         #[cfg(target_arch = "wasm32")]
@@ -581,6 +660,20 @@ fn b_css_viewport(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> Js
     match res {
         Ok(()) => Ok(JsValue::UNDEFINED),
         Err(e) => Err(throw_dom_err(rt, "cssViewport", e)),
+    }
+}
+
+fn b_css_get_pseudo(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let handle = arg_i64(rt, args, 0)?;
+    let node = arg_i64(rt, args, 1)?;
+    let pseudo = arg_i32(rt, args, 2)?;
+    let prop = arg_str(rt, args, 3)?;
+    let res = require_state_mut(rt)?
+        .doc_engine
+        .css_get_pseudo(handle, node, pseudo, &prop);
+    match res {
+        Ok(val) => Ok(rt.alloc_string(val)),
+        Err(e) => Err(throw_dom_err(rt, "cssGetPseudo", e)),
     }
 }
 
@@ -712,6 +805,57 @@ fn b_layout_hit(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> JsRe
     match res {
         Ok(node) => Ok(JsValue::from_i64(node)),
         Err(e) => Err(throw_dom_err(rt, "layoutHit", e)),
+    }
+}
+
+fn b_layout_hits(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let x = arg_f64(rt, args, 0)?;
+    let y = arg_f64(rt, args, 1)?;
+    let nodes = match require_state(rt)?.doc_engine.layout_hits(x, y) {
+        Ok(n) => n,
+        Err(e) => return Err(throw_dom_err(rt, "layoutHits", e)),
+    };
+    let vals: Vec<JsValue> = nodes.into_iter().map(JsValue::from_i64).collect();
+    Ok(rt.alloc_array(vals))
+}
+
+fn b_layout_control_value(
+    rt: &mut Runtime,
+    _: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let node = arg_i64(rt, args, 0)?;
+    let val_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let value = if val_arg.is_null() || val_arg.is_undefined() {
+        None
+    } else {
+        Some(rt.to_string_rust(val_arg)?)
+    };
+    let res = require_state_mut(rt)?
+        .doc_engine
+        .layout_control_value(node, value.as_deref());
+    match res {
+        Ok(()) => Ok(JsValue::UNDEFINED),
+        Err(e) => Err(throw_dom_err(rt, "layoutControlValue", e)),
+    }
+}
+
+fn b_layout_control_checked(
+    rt: &mut Runtime,
+    _: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let node = arg_i64(rt, args, 0)?;
+    let state = arg_i32(rt, args, 1)?;
+    let checked = if state < 0 { None } else { Some(state != 0) };
+    let res = require_state_mut(rt)?
+        .doc_engine
+        .layout_control_checked(node, checked);
+    match res {
+        Ok(()) => Ok(JsValue::UNDEFINED),
+        Err(e) => Err(throw_dom_err(rt, "layoutControlChecked", e)),
     }
 }
 
@@ -858,6 +1002,7 @@ fn b_host_submit_paint(
 pub fn register_visual_bindings(rt: &mut Runtime, obj: GcRef) {
     register_fn(rt, obj, "cssUaSheet", b_css_ua_sheet, 0);
     register_fn(rt, obj, "cssViewport", b_css_viewport, 3);
+    register_fn(rt, obj, "cssGetPseudo", b_css_get_pseudo, 4);
     register_fn(rt, obj, "layoutViewport", b_layout_viewport, 2);
     register_fn(rt, obj, "layoutNatural", b_layout_natural, 4);
     register_fn(rt, obj, "layoutImage", b_layout_image, 4);
@@ -868,6 +1013,9 @@ pub fn register_visual_bindings(rt: &mut Runtime, obj: GcRef) {
     register_fn(rt, obj, "layoutMetrics", b_layout_metrics, 1);
     register_fn(rt, obj, "layoutScroll", b_layout_scroll, 3);
     register_fn(rt, obj, "layoutHit", b_layout_hit, 2);
+    register_fn(rt, obj, "layoutHits", b_layout_hits, 2);
+    register_fn(rt, obj, "layoutControlValue", b_layout_control_value, 2);
+    register_fn(rt, obj, "layoutControlChecked", b_layout_control_checked, 2);
     register_fn(rt, obj, "layoutPageSize", b_layout_page_size, 0);
     register_fn(rt, obj, "hostBootFonts", b_host_boot_fonts, 0);
     register_fn(rt, obj, "hostLoadImage", b_host_load_image, 1);

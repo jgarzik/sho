@@ -126,6 +126,8 @@ pub struct Layout {
     cache: StyleCache,
     naturals: HashMap<NodeId, Natural>,
     images: HashMap<String, Natural>,
+    control_values: HashMap<NodeId, String>,
+    control_checked: HashMap<NodeId, bool>,
     scrolls: Scrolls,
     /// Document and DOM revision of the current result.
     current: Option<(NodeId, u64)>,
@@ -167,6 +169,35 @@ impl Layout {
         self.images.insert(url.to_owned(), natural);
     }
 
+    /// Sets or clears a form control's live value override (e.g. `input.value`).
+    pub fn set_control_value(&mut self, node: NodeId, value: Option<String>) {
+        let changed = match value {
+            Some(v) => {
+                if self.control_values.get(&node) == Some(&v) {
+                    false
+                } else {
+                    self.control_values.insert(node, v);
+                    true
+                }
+            }
+            None => self.control_values.remove(&node).is_some(),
+        };
+        if changed {
+            self.current = None;
+        }
+    }
+
+    /// Sets or clears a checkbox/radio control's live checked state override.
+    pub fn set_control_checked(&mut self, node: NodeId, checked: Option<bool>) {
+        let changed = match checked {
+            Some(v) => self.control_checked.insert(node, v) != Some(v),
+            None => self.control_checked.remove(&node).is_some(),
+        };
+        if changed {
+            self.current = None;
+        }
+    }
+
     /// Forces the next [`Self::update`] to run, as after a stylesheet change.
     pub fn invalidate(&mut self) {
         self.current = None;
@@ -192,6 +223,8 @@ impl Layout {
             styles,
             cache: &mut self.cache,
             naturals: &self.naturals,
+            control_values: &self.control_values,
+            control_checked: &self.control_checked,
         };
         self.tree = tree::build(src, doc)?;
         self.root = Engine::new(&self.tree, &mut self.fonts, fonts).run(self.size.0, self.size.1);
@@ -416,6 +449,35 @@ impl Layout {
             id = self.tree.boxes[id].parent;
         }
         self.tree.boxes[id].node
+    }
+
+    /// All elements at a viewport point in paint order (topmost first),
+    /// ending with the root element when inside the viewport.
+    pub fn hits(&self, x: f64, y: f64) -> Vec<NodeId> {
+        let inside = |v: f64, side: Au| v >= 0.0 && v < side.to_px();
+        let Some(root) = self.tree.root else {
+            return Vec::new();
+        };
+        if !inside(x, self.size.0) || !inside(y, self.size.1) {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for ix in self.scene.hits(&self.tree, x as f32, y as f32) {
+            let mut id = self.scene.nodes[ix].frag.id;
+            while id != root && (self.tree.boxes[id].is_text() || self.tree.boxes[id].node == 0) {
+                id = self.tree.boxes[id].parent;
+            }
+            let node = self.tree.boxes[id].node;
+            if node != 0 && seen.insert(node) {
+                out.push(node);
+            }
+        }
+        let root_node = self.tree.boxes[root].node;
+        if root_node != 0 && seen.insert(root_node) {
+            out.push(root_node);
+        }
+        out
     }
 
     /// Stylesheet image URLs in use that have no image yet, sorted.

@@ -537,4 +537,26 @@ mod tests {
         assert_eq!(keys("*.k")?, [".k"]);
         Ok(())
     }
+
+    #[test]
+    fn get_pseudo_returns_pseudo_element_styles_and_inherits() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let a = dom.create(NodeKind::Element, Namespace::Html, "a")?;
+        let mut s = Sheet::parse(
+            "a { color: rgb(1, 2, 3); } a::before { content: \"hi\"; color: rgb(9, 8, 7); }",
+        )?;
+        assert_eq!(s.get(&dom, a, "color")?, "rgb(1, 2, 3)");
+        assert_eq!(
+            s.get_pseudo(&dom, a, Pseudo::Before, "color")?,
+            "rgb(9, 8, 7)"
+        );
+        assert_eq!(s.get_pseudo(&dom, a, Pseudo::Before, "content")?, "\"hi\"");
+        // Unstyled `::after` inherits `color` from the originating element and has initial `content: normal`.
+        assert_eq!(
+            s.get_pseudo(&dom, a, Pseudo::After, "color")?,
+            "rgb(1, 2, 3)"
+        );
+        assert_eq!(s.get_pseudo(&dom, a, Pseudo::After, "content")?, "normal");
+        Ok(())
+    }
 }
