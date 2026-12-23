@@ -129,8 +129,10 @@ sub-evaluations. `css_environment(sheet, scope, width, container)` sets the
 default scope and viewport/container widths. `css_get(sheet, node)` computes a
 staged property name using a compile-time property table, bounded `var()`
 expansion steps, `:root`-based `rem` resolution, and a bounded per-node style
-cache invalidated from `dom_revision()` / `dom_change()`. `css_clear_cache`,
-`css_unsupported`, `css_free`, and `css_live_count` manage cache and lifetime.
+cache invalidated from `dom_revision()` / `dom_change()`;
+`css_get_pseudo(sheet, node, pseudo)` computes the same for a pseudo-element
+(`1..=4`). `css_clear_cache`, `css_unsupported`, `css_free`, and
+`css_live_count` manage cache and lifetime.
 
 `css_viewport(sheet, width, height)` sets both viewport axes for media queries
 and viewport units. `css_ua_sheet()` returns a new sheet holding the default

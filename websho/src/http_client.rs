@@ -120,7 +120,19 @@ impl HttpClient {
         req: &FetchRequest,
         allow_file_url: bool,
     ) -> Result<FetchResponse, String> {
-        let deadline = Instant::now() + self.timeout;
+        self.fetch_with_policy_and_timeout(req, allow_file_url, self.timeout)
+    }
+
+    /// Executes `req` with an explicit `allow_file_url` policy and per-request
+    /// `timeout` deadline (used for subresources such as images so a stalling
+    /// server cannot exhaust the enclosing script's timeout).
+    pub fn fetch_with_policy_and_timeout(
+        &self,
+        req: &FetchRequest,
+        allow_file_url: bool,
+        timeout: Duration,
+    ) -> Result<FetchResponse, String> {
+        let deadline = Instant::now() + timeout;
         let mut current_url = req.url.trim().to_owned();
         let mut method = req.method.to_ascii_uppercase();
         let mut headers = req.headers.clone();
@@ -130,7 +142,7 @@ impl HttpClient {
             if Instant::now() >= deadline {
                 return Err(format!(
                     "HTTP fetch timed out after {} ms",
-                    self.timeout.as_millis()
+                    timeout.as_millis()
                 ));
             }
             if current_url.eq_ignore_ascii_case("about:blank") {

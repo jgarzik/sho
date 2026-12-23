@@ -120,6 +120,9 @@ shaping call per distinct run and no writes to page state.
 | `layout_metrics(node)` | `offset*`, `client*`, and `scroll*` values |
 | `layout_scroll(node, x, y)` | Scroll a box or, for `0`, the viewport |
 | `layout_hit(x, y)` | Topmost element at a point |
+| `layout_hits(x, y)` | All elements at a point, topmost first |
+| `layout_control_value(node, clear)` | Live form-control text value override |
+| `layout_control_checked(node, state)` | Live checkbox/radio checked override |
 | `layout_page_size()` | Scrollable page size |
 | `layout_paint()` | Display list for `raster` |
 

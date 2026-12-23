@@ -494,24 +494,7 @@ fn handle_client(
             }
             WS_OP_BINARY => {
                 let (resp, should_close) = dispatch_request(&mut page, &payload);
-                let resp_id = resp.id;
-                let env = BrowserEnvelope {
-                    kind: Some(browser_envelope::Kind::Response(resp)),
-                };
-                let mut encoded = env.encode_to_vec();
-                if encoded.len() > MAX_WS_FRAME_BYTES {
-                    let err_env = BrowserEnvelope {
-                        kind: Some(browser_envelope::Kind::Response(BrowserResponse {
-                            id: resp_id,
-                            error: format!(
-                                "response exceeds {} MiB WebSocket frame limit",
-                                MAX_WS_FRAME_BYTES / (1024 * 1024)
-                            ),
-                            result: None,
-                        })),
-                    };
-                    encoded = err_env.encode_to_vec();
-                }
+                let encoded = encode_bounded_response(resp, MAX_WS_FRAME_BYTES);
                 {
                     let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
                     write_ws_frame(&mut *guard, WS_OP_BINARY, &encoded, false)?;
@@ -639,4 +622,64 @@ fn dispatch_request(page: &mut BrowserPage, payload: &[u8]) -> (BrowserResponse,
         },
     };
     (resp, close_after)
+}
+
+/// Encodes `resp` inside a [`BrowserEnvelope`], replacing it with a structured
+/// error response preserving `resp.id` if the encoded frame exceeds `max_bytes`.
+fn encode_bounded_response(resp: BrowserResponse, max_bytes: usize) -> Vec<u8> {
+    let resp_id = resp.id;
+    let env = BrowserEnvelope {
+        kind: Some(browser_envelope::Kind::Response(resp)),
+    };
+    let encoded = env.encode_to_vec();
+    if encoded.len() <= max_bytes {
+        return encoded;
+    }
+    let err_env = BrowserEnvelope {
+        kind: Some(browser_envelope::Kind::Response(BrowserResponse {
+            id: resp_id,
+            error: format!(
+                "response exceeds {} MiB WebSocket frame limit",
+                MAX_WS_FRAME_BYTES / (1024 * 1024)
+            ),
+            result: None,
+        })),
+    };
+    err_env.encode_to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use crate::protocol::{
+        BrowserEnvelope, BrowserResponse, ScreenshotResp, browser_envelope, browser_response,
+    };
+    use crate::ws_server::encode_bounded_response;
+
+    #[test]
+    fn oversized_ws_response_becomes_error_envelope_preserving_id() {
+        let resp = BrowserResponse {
+            id: 99,
+            error: String::new(),
+            result: Some(browser_response::Result::Screenshot(ScreenshotResp {
+                png: vec![0xAB; 256],
+                width: 16,
+                height: 16,
+            })),
+        };
+        let encoded = encode_bounded_response(resp, 128);
+        assert!(encoded.len() <= 128);
+        let decoded = BrowserEnvelope::decode(encoded.as_slice()).expect("decode error envelope");
+        let Some(browser_envelope::Kind::Response(r)) = decoded.kind else {
+            panic!("expected BrowserResponse");
+        };
+        assert_eq!(r.id, 99);
+        assert!(r.result.is_none());
+        assert!(
+            r.error.contains("WebSocket frame limit"),
+            "got: {}",
+            r.error
+        );
+    }
 }

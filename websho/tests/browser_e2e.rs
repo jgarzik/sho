@@ -1529,3 +1529,263 @@ fn websocket_protobuf_v1_screenshot_rpc_modes_and_errors() {
     assert!(close_resp.error.is_empty());
     srv_thread.join().expect("ws screenshot server finished");
 }
+
+#[test]
+fn visual_edge_cases_slow_image_stylesheet_urls_scrolled_selector_forms_pseudos_and_hit_stack() {
+    let hero_png = make_solid_png(16, 16, [0, 180, 90, 255]);
+
+    // Local HTTP server serving:
+    // - `/static/css/site.css` referencing `url(../img/hero.png)`
+    // - `/static/img/hero.png` (green PNG)
+    // - `/stall.png` (accepts TCP connection and stalls longer than image budget)
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind edge-case HTTP server");
+    let addr = listener.local_addr().expect("edge server addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let hero_srv = hero_png.clone();
+    let srv = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/stall.png" {
+                        let stop_wait = Arc::clone(&stop_bg);
+                        thread::spawn(move || {
+                            let _hold = stream;
+                            for _ in 0..40 {
+                                if stop_wait.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        });
+                        continue;
+                    }
+                    let (status, ct, body): (&str, &str, &[u8]) = match path {
+                        "/static/css/site.css" => (
+                            "200 OK",
+                            "text/css",
+                            b"#hero { width: 20px; height: 20px; background-image: url(../img/hero.png); }",
+                        ),
+                        "/static/img/hero.png" => ("200 OK", "image/png", &hero_srv),
+                        _ => ("404 Not Found", "text/plain", b"not found"),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Short 2s page timeout -> image fetch cap is 500ms, so `/stall.png` fails
+    // soft well before the 2s script deadline!
+    let mut page = BrowserPage::new(BrowserConfig {
+        viewport_w: 160,
+        viewport_h: 240,
+        timeout_ms: 2_000,
+        ..BrowserConfig::default()
+    })
+    .expect("spawn page");
+
+    let html = format!(
+        r#"<!doctype html><html><head>
+            <link rel="stylesheet" href="http://{addr}/static/css/site.css">
+            <style>
+                html, body {{ margin: 0; background: rgb(17, 17, 17); color: rgb(238, 238, 238); }}
+                #header {{ width: 40px; height: 20px; }}
+                #pwrap {{ width: 50px; }}
+                #inl {{ padding: 0 10px; }}
+                #pseudo {{ color: rgb(1, 2, 3); }}
+                #pseudo::before {{ content: "tag"; color: rgb(200, 10, 20); }}
+                #flex {{ display: flex; width: 120px; }}
+                #flex-a {{ width: 40px; }}
+                #flex-b {{ width: 20px; margin-left: auto; }}
+                #stack-wrap {{ position: relative; height: 40px; }}
+                #under {{ position: absolute; left: 0; top: 0; width: 40px; height: 40px; z-index: 1; }}
+                #overlay {{ position: absolute; left: 0; top: 0; width: 40px; height: 40px; z-index: 2; }}
+                #tail {{ height: 300px; }}
+            </style>
+        </head><body>
+            <div id="header"></div>
+            <div id="hero"></div>
+            <img id="stalled" src="http://{addr}/stall.png">
+            <div id="pwrap"><span id="inl">word1 word2 word3 word4</span></div>
+            <div id="pseudo"></div>
+            <div id="flex"><div id="flex-a"></div><div id="flex-b"></div></div>
+            <div id="stack-wrap"><button id="under"></button><div id="overlay"></div></div>
+            <input id="user" value=""><input id="agree" type="checkbox">
+            <div id="tail"></div>
+        </body></html>"#
+    );
+
+    page.load_html(&html, &format!("http://{addr}/blog/post.html"))
+        .expect("load html");
+
+    // 1. Stalled image fails soft without killing layout or the page domain;
+    //    check wrapped inline padding, ::before pseudo style, flex auto margin,
+    //    inert DOMParser elementFromPoint, and paint-order elementsFromPoint!
+    let checks = page
+        .eval(
+            r#"(() => {
+                const inl = document.getElementById("inl");
+                const pseudo = document.getElementById("pseudo");
+                const flexB = document.getElementById("flex-b");
+                const under = document.getElementById("under");
+                const overlay = document.getElementById("overlay");
+                const ovRect = overlay.getBoundingClientRect();
+                const hitStack = document.elementsFromPoint(ovRect.left + 10, ovRect.top + 10)
+                    .map(e => e.id || e.localName);
+                const inertDoc = new DOMParser().parseFromString("<div id=x style='width:50px;height:50px'></div>", "text/html");
+                return JSON.stringify({
+                    stalledW: document.getElementById("stalled").naturalWidth,
+                    headerW: document.getElementById("header").offsetWidth,
+                    inlPadRight: getComputedStyle(inl).paddingRight,
+                    pseudoColor: getComputedStyle(pseudo, "::before").color,
+                    pseudoContent: getComputedStyle(pseudo, "::before").content,
+                    flexBMarginLeft: getComputedStyle(flexB).marginLeft,
+                    inertHit: inertDoc.elementFromPoint(5, 5),
+                    hitOverlayFirst: hitStack[0] === "overlay",
+                    hitContainsUnder: hitStack.includes("under"),
+                });
+            })()"#,
+        )
+        .expect("eval visual edge checks");
+    assert!(checks.contains("\"stalledW\":0"), "got: {checks}");
+    assert!(checks.contains("\"headerW\":40"), "got: {checks}");
+    assert!(checks.contains("\"inlPadRight\":\"10px\""), "got: {checks}");
+    assert!(
+        checks.contains("\"pseudoColor\":\"rgb(200, 10, 20)\""),
+        "got: {checks}"
+    );
+    assert!(
+        checks.contains("\"pseudoContent\":\"\\\"tag\\\"\""),
+        "got: {checks}"
+    );
+    assert!(
+        checks.contains("\"flexBMarginLeft\":\"auto\""),
+        "got: {checks}"
+    );
+    assert!(checks.contains("\"inertHit\":null"), "got: {checks}");
+    assert!(checks.contains("\"hitOverlayFirst\":true"), "got: {checks}");
+    assert!(
+        checks.contains("\"hitContainsUnder\":true"),
+        "got: {checks}"
+    );
+
+    // 2. External stylesheet relative `url(../img/hero.png)` resolved to `/static/img/hero.png` and painted!
+    let hero_shot = page
+        .screenshot(&ScreenshotOptions {
+            selector: Some("#hero".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .expect("hero selector screenshot");
+    let dec_hero = decode_image_isolated(&hero_shot.png).expect("decode hero");
+    assert_eq!(&dec_hero.rgba[0..4], &[0, 180, 90, 255]);
+
+    // 3. Fractional scroll (60.5) is preserved across full-page AND scrolled selector screenshots,
+    //    and scrolled-above `#header` retains the dark `#111` body canvas background!
+    page.eval("window.scrollTo(0, 60.5);")
+        .expect("fractional scroll");
+    let hdr_shot = page
+        .screenshot(&ScreenshotOptions {
+            selector: Some("#header".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .expect("scrolled selector screenshot");
+    let dec_hdr = decode_image_isolated(&hdr_shot.png).expect("decode header");
+    assert_eq!(
+        &dec_hdr.rgba[0..4],
+        &[17, 17, 17, 255],
+        "scrolled selector crop must retain dark canvas background"
+    );
+    assert_eq!(
+        page.eval("String(window.scrollY)")
+            .expect("scrollY after selector"),
+        "60.5",
+        "fractional scroll must not be rounded by screenshot"
+    );
+    let _ = page
+        .screenshot(&ScreenshotOptions {
+            full_page: true,
+            ..ScreenshotOptions::default()
+        })
+        .expect("full-page screenshot");
+    assert_eq!(
+        page.eval("String(window.scrollY)")
+            .expect("scrollY after full-page"),
+        "60.5"
+    );
+
+    // 4. Live form state (`value` and `checked`) changes painted output while keeping attributes unchanged.
+    let before_user = page
+        .screenshot(&ScreenshotOptions {
+            selector: Some("#user".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .expect("user before");
+    let before_agree = page
+        .screenshot(&ScreenshotOptions {
+            selector: Some("#agree".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .expect("agree before");
+    let form_attrs = page
+        .eval(
+            r#"(() => {
+                const u = document.getElementById("user");
+                const a = document.getElementById("agree");
+                u.value = "alice";
+                a.checked = true;
+                return JSON.stringify({
+                    valAttr: u.getAttribute("value"),
+                    chkAttr: a.getAttribute("checked"),
+                });
+            })()"#,
+        )
+        .expect("set live form state");
+    assert!(form_attrs.contains("\"valAttr\":\"\""), "got: {form_attrs}");
+    assert!(form_attrs.contains("\"chkAttr\":null"), "got: {form_attrs}");
+    let after_user = page
+        .screenshot(&ScreenshotOptions {
+            selector: Some("#user".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .expect("user after");
+    let after_agree = page
+        .screenshot(&ScreenshotOptions {
+            selector: Some("#agree".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .expect("agree after");
+    assert_ne!(
+        before_user.png, after_user.png,
+        "input.value mutation must render in screenshot"
+    );
+    assert_ne!(
+        before_agree.png, after_agree.png,
+        "checkbox.checked mutation must render in screenshot"
+    );
+
+    page.close();
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}

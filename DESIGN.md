@@ -413,7 +413,8 @@ sharing wire contracts from a single source of truth:
     `shomado_font`+`shomado_raster` `Store`, returning only `(handle, width,
     height)` metadata to `shomado_layout`. Bundled SIL-OFL Liberation TTFs
     load in identical order on both sides for 1:1 font handle alignment, and
-    non-visual runs never instantiate the rasterizer or load fonts.
+    runs that do not query layout geometry or screenshots never instantiate
+    the rasterizer or load fonts.
   - Implements pure-Rust HTTP/1.1 + HTTPS fetch over `sho-http`, `rustls`
     (sharing `shojs/src/tls_provider.rs` + `webpki-roots`), and `flate2`,
     an RFC 6265 in-memory cookie jar (`HttpOnly`, `Secure`, `Path`, `Domain`,
