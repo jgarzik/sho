@@ -295,6 +295,12 @@ impl Painter<'_> {
                 colors: [CONTROL_GRAY; 4],
                 styles: [LineStyle::Solid; 4],
             });
+        } else if frag.collapsed.is_some() {
+            // Each cell owns half of a shared line but paints all of it, since
+            // halves would fall between pixels.
+            let half = frag.border.px();
+            let lines = px_rect(n.x, n.y, frag.w, frag.h).inset(half.map(|w| -w));
+            self.border(style, frag, &snap(lines), &corners);
         } else {
             self.sided_border(ix, style, frag, &rect, &corners);
         }
@@ -403,15 +409,12 @@ impl Painter<'_> {
         if collapsed_table || colors.iter().all(|c| c.alpha() == 0) {
             return;
         }
-        let (mut rect, mut widths) = (*rect, frag.border.px());
+        let mut widths = frag.border.px();
         if frag.collapsed.is_some() {
-            // Each cell owns half of a shared line but paints all of it, since
-            // halves would fall between pixels.
-            rect = snap(rect.inset(widths.map(|w| -w)));
             widths = widths.map(|w| w * 2.0);
         }
         self.out.push(&Command::Border {
-            rect,
+            rect: *rect,
             radii: *radii,
             widths,
             colors,

@@ -608,4 +608,14 @@ fn painted_boxes_sit_on_whole_pixels() {
         }
     }
     assert_eq!(borders, 2);
+    // A line centered on x = 0.5 covers the first pixel, not the second.
+    let p = page(
+        "td { border: 1px solid } table { border-collapse: collapse }",
+        "<table><tr><td>a</table>",
+    );
+    let border = p.paint().into_iter().find_map(|c| match c {
+        Command::Border { rect, .. } => Some((rect.x, rect.y)),
+        _ => None,
+    });
+    assert_eq!(border, Some((0.0, 0.0)));
 }
