@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "shomado-raster"
+version = "0.1.0"
+edition = "2024"
+description = "Sandboxed pure-Rust display-list rasterizer and PNG encoder for shomado"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sho-gfx = { path = "../gfx" }
+sho-guest = { path = "../guest" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
