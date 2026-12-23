@@ -453,14 +453,17 @@ impl DocEngine {
 
     /// Returns the topmost element at viewport `(x, y)` CSS pixels, or `0`.
     pub fn layout_hit(&self, x: f64, y: f64) -> Result<NodeId, DomError> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Ok(0);
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let fx = (x * LAYOUT_FIXED_ONE)
-                .round()
-                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+                .floor()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
             let fy = (y * LAYOUT_FIXED_ONE)
-                .round()
-                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+                .floor()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
             // SAFETY: `layout_hit` is a scalar `shomado-layout` WASM import.
             check_rc(unsafe { layout_hit(fx, fy) })
         }
@@ -764,11 +767,15 @@ fn decode_host_font_payload(payload: &[u8]) -> Result<HostFontPayload<'_>, Strin
 }
 
 fn b_host_boot_fonts(rt: &mut Runtime, _: JsValue, _: &[JsValue], _: bool) -> JsResult<JsValue> {
-    if require_state(rt)?.boot.svc_call == 0 {
-        return Ok(JsValue::from_i64(0));
-    }
-    let mut loaded = 0i64;
-    for idx in 0..MAX_BOOT_FONTS {
+    let start_idx = {
+        let st = require_state(rt)?;
+        if st.boot.svc_call == 0 {
+            return Ok(JsValue::from_i64(0));
+        }
+        st.booted_fonts
+    };
+    let mut loaded = i64::from(start_idx);
+    for idx in start_idx..MAX_BOOT_FONTS {
         let payload = match require_state(rt)?.service_call(SVC_BROWSER_FONT, &[idx]) {
             Ok(bytes) => bytes,
             Err(msg) => return Err(throw_err(rt, &msg)),
@@ -777,12 +784,18 @@ fn b_host_boot_fonts(rt: &mut Runtime, _: JsValue, _: &[JsValue], _: bool) -> Js
             break;
         }
         let font = decode_host_font_payload(&payload).map_err(|e| throw_err(rt, &e))?;
+        let expected_handle = (1i64 << 32) | i64::from(idx);
         let font_res = {
-            let eng = &mut require_state_mut(rt)?.doc_engine;
+            let st = require_state_mut(rt)?;
+            let eng = &mut st.doc_engine;
             eng.font_open(font.ttf_bytes, 0).and_then(|handle| {
+                if handle != expected_handle {
+                    return Err(DomError::Invalid);
+                }
                 for family in &font.families {
                     eng.layout_font(family, handle, font.weight, font.italic)?;
                 }
+                st.booted_fonts = idx.saturating_add(1);
                 Ok(())
             })
         };

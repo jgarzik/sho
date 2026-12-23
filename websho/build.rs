@@ -95,7 +95,11 @@ fn main() {
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/guest");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/http");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/gfx");
-    emit_rerun_for_dir(&manifest_dir.join("../wasm/font/fonts"));
+    let fonts_dir = manifest_dir
+        .join("../wasm/font/fonts")
+        .canonicalize()
+        .expect("canonicalize ../wasm/font/fonts directory");
+    emit_rerun_for_dir(&fonts_dir);
 
     build_and_emit_builtin(
         &manifest_dir,

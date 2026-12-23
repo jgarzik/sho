@@ -494,10 +494,24 @@ fn handle_client(
             }
             WS_OP_BINARY => {
                 let (resp, should_close) = dispatch_request(&mut page, &payload);
+                let resp_id = resp.id;
                 let env = BrowserEnvelope {
                     kind: Some(browser_envelope::Kind::Response(resp)),
                 };
-                let encoded = env.encode_to_vec();
+                let mut encoded = env.encode_to_vec();
+                if encoded.len() > MAX_WS_FRAME_BYTES {
+                    let err_env = BrowserEnvelope {
+                        kind: Some(browser_envelope::Kind::Response(BrowserResponse {
+                            id: resp_id,
+                            error: format!(
+                                "response exceeds {} MiB WebSocket frame limit",
+                                MAX_WS_FRAME_BYTES / (1024 * 1024)
+                            ),
+                            result: None,
+                        })),
+                    };
+                    encoded = err_env.encode_to_vec();
+                }
                 {
                     let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
                     write_ws_frame(&mut *guard, WS_OP_BINARY, &encoded, false)?;

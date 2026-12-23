@@ -1,5 +1,6 @@
 //! Sandboxed headless browser page backed by a default-deny `shoken` domain
-//! linking `unicode`, `regexp`, `dom`, `html`, `css`, and browser `js`.
+//! linking `unicode`, `regexp`, `dom`, `html`, `css`, `font`, `layout`, and
+//! browser `js`, paired with an isolated host compositor (`image`, `raster`).
 //!
 //! Every top-level navigation respawns a fresh isolated `shoken` domain on the
 //! page's `Kernel` while carrying over only host-side origin-partitioned
@@ -108,8 +109,9 @@ pub struct BrowserPage {
 }
 
 impl BrowserPage {
-    /// Spawns a fresh default-deny browser domain linked with all 6 AOT-compiled
-    /// `shomado` guest modules (`unicode`, `regexp`, `dom`, `html`, `css`, `js`).
+    /// Spawns a fresh default-deny browser domain linked with all 8 AOT-compiled
+    /// renderer modules (`unicode`, `regexp`, `dom`, `html`, `css`, `font`,
+    /// `layout`, `js`), backed by the isolated host compositor (`image`, `raster`).
     pub fn new(config: BrowserConfig) -> Result<Self, String> {
         let timeout = Duration::from_millis(config.timeout_ms.max(100));
         let cookies = Arc::new(Mutex::new(CookieJar::default()));
@@ -400,11 +402,13 @@ impl BrowserPage {
             .round()
             .max(1.0) as i32;
 
+        // Clear any prior paint snapshot so we never consume stale guest data.
+        let _ = self.broker_state.take_last_paint();
+
+        let has_selector = opts.selector.as_deref().is_some_and(|s| !s.is_empty());
         let mut opts_json = String::from("{\"fullPage\":");
         opts_json.push_str(if opts.full_page { "true" } else { "false" });
-        if let Some(sel) = &opts.selector
-            && !sel.is_empty()
-        {
+        if let Some(sel) = opts.selector.as_deref().filter(|s| !s.is_empty()) {
             opts_json.push_str(",\"selector\":");
             json::push_escaped(&mut opts_json, sel);
         }
@@ -422,32 +426,45 @@ impl BrowserPage {
             .ok_or_else(|| "page domain did not submit a display list".to_owned())?;
 
         let scale_ratio = f64::from(scale_fixed) / f64::from(SCALE_ONE);
-        let (tx, ty, tw, th) = if let Some(clip) = meta.get("clip") {
-            let cx = clip.get_f64("x").unwrap_or(0.0);
-            let cy = clip.get_f64("y").unwrap_or(0.0);
-            let cw = clip.get_f64("w").unwrap_or(0.0);
-            let ch = clip.get_f64("h").unwrap_or(0.0);
-            let x0 = (cx * scale_ratio).floor() as i32;
-            let y0 = (cy * scale_ratio).floor() as i32;
-            let x1 = ((cx + cw) * scale_ratio).ceil() as i32;
-            let y1 = ((cy + ch) * scale_ratio).ceil() as i32;
-            (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+        let (tx, ty, tw, th) = if has_selector {
+            let clip = meta
+                .get("clip")
+                .ok_or_else(|| "selector screenshot missing clip rectangle".to_owned())?;
+            let cx = clip
+                .get_f64("x")
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "invalid screenshot clip x".to_owned())?;
+            let cy = clip
+                .get_f64("y")
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "invalid screenshot clip y".to_owned())?;
+            let cw = clip
+                .get_f64("w")
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| "invalid screenshot clip width".to_owned())?;
+            let ch = clip
+                .get_f64("h")
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| "invalid screenshot clip height".to_owned())?;
+            checked_scaled_rect(cx, cy, cw, ch, scale_ratio)?
         } else if opts.full_page {
-            let pw = meta.get_f64("pageW").unwrap_or(f64::from(snap.page_w));
-            let ph = meta.get_f64("pageH").unwrap_or(f64::from(snap.page_h));
-            let w = (pw * scale_ratio).ceil().max(1.0) as i32;
-            let h = (ph * scale_ratio).ceil().max(1.0) as i32;
-            (0, 0, w, h)
+            let pw = meta
+                .get_f64("pageW")
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(f64::from(snap.page_w));
+            let ph = meta
+                .get_f64("pageH")
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(f64::from(snap.page_h));
+            checked_scaled_rect(0.0, 0.0, pw, ph, scale_ratio)?
         } else {
-            let vw = meta
-                .get_f64("viewportW")
-                .unwrap_or(f64::from(self.config.viewport_w));
-            let vh = meta
-                .get_f64("viewportH")
-                .unwrap_or(f64::from(self.config.viewport_h));
-            let w = (vw * scale_ratio).ceil().max(1.0) as i32;
-            let h = (vh * scale_ratio).ceil().max(1.0) as i32;
-            (0, 0, w, h)
+            checked_scaled_rect(
+                0.0,
+                0.0,
+                f64::from(self.config.viewport_w),
+                f64::from(self.config.viewport_h),
+                scale_ratio,
+            )?
         };
 
         let bg = if opts.omit_background {
@@ -570,4 +587,42 @@ fn encode_browser_boot(pairs: &[(&str, &str)]) -> Vec<u8> {
         out.extend_from_slice(v.as_bytes());
     }
     out
+}
+
+/// Converts a CSS-pixel rectangle into checked device-pixel tile bounds
+/// without risking signed integer overflow on huge or adversarial inputs.
+fn checked_scaled_rect(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    scale_ratio: f64,
+) -> Result<(i32, i32, i32, i32), String> {
+    let limit = f64::from(i32::MAX / 2);
+    let sx0 = (x * scale_ratio).floor();
+    let sy0 = (y * scale_ratio).floor();
+    let sx1 = ((x + w) * scale_ratio).ceil();
+    let sy1 = ((y + h) * scale_ratio).ceil();
+    for v in [sx0, sy0, sx1, sy1] {
+        if !v.is_finite() || v.abs() > limit {
+            return Err("screenshot rectangle coordinates out of range".to_owned());
+        }
+    }
+    let x0 = sx0 as i64;
+    let y0 = sy0 as i64;
+    let x1 = sx1 as i64;
+    let y1 = sy1 as i64;
+    let tw = x1
+        .checked_sub(x0)
+        .filter(|&d| d > 0)
+        .and_then(|d| i32::try_from(d).ok())
+        .ok_or_else(|| "screenshot width out of range".to_owned())?;
+    let th = y1
+        .checked_sub(y0)
+        .filter(|&d| d > 0)
+        .and_then(|d| i32::try_from(d).ok())
+        .ok_or_else(|| "screenshot height out of range".to_owned())?;
+    let tx = i32::try_from(x0).map_err(|_| "screenshot x out of range".to_owned())?;
+    let ty = i32::try_from(y0).map_err(|_| "screenshot y out of range".to_owned())?;
+    Ok((tx, ty, tw, th))
 }

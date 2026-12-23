@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sha2::{Digest, Sha256};
 use shoken::{Imports, InstanceConfig, InstanceId, Store, Val};
 
 /// `raster_render` fixed-point unit for scale `1.0` (1/1024ths).
@@ -25,12 +26,14 @@ pub const BG_TRANSPARENT: i32 = 0;
 const MAX_IMAGE_PIXELS: i64 = 1 << 24;
 /// Fuel cap for a single disposable image decode store.
 const IMAGE_DECODE_FUEL: u64 = 250_000_000;
-/// Fuel cap for a single raster render + PNG encode store.
-const RASTER_FUEL_LIMIT: u64 = 2_000_000_000;
 /// Maximum cached decoded images per page.
 const MAX_CACHED_IMAGES: usize = 512;
 /// Maximum cached failed image URLs per page.
 const MAX_FAILED_IMAGES: usize = 512;
+
+fn url_digest(url: &str) -> [u8; 32] {
+    Sha256::digest(url.as_bytes()).into()
+}
 
 /// Bundled SIL-OFL Liberation font descriptor shared by renderer and compositor.
 struct BundledFont {
@@ -109,11 +112,14 @@ struct RasterStore {
 
 /// Isolated host compositor owning lazy `shomado_font` + `shomado_raster`
 /// execution and per-page decoded image caches.
+///
+/// Cache keys are fixed 32-byte SHA-256 digests so arbitrarily large `data:`
+/// URLs cannot amplify host heap memory.
 #[derive(Default)]
 pub struct Compositor {
     raster: Option<RasterStore>,
-    images: BTreeMap<String, ImageHandleInfo>,
-    failed_urls: BTreeSet<String>,
+    images: BTreeMap<[u8; 32], ImageHandleInfo>,
+    failed_urls: BTreeSet<[u8; 32]>,
 }
 
 impl Compositor {
@@ -126,18 +132,18 @@ impl Compositor {
 
     /// Looks up a previously decoded image URL without triggering I/O or decode.
     pub fn cached_image(&self, url: &str) -> Option<ImageHandleInfo> {
-        self.images.get(url).copied()
+        self.images.get(&url_digest(url)).copied()
     }
 
     /// Returns `true` if `url` already failed to load or decode on this page.
     pub fn is_failed_image(&self, url: &str) -> bool {
-        self.failed_urls.contains(url)
+        self.failed_urls.contains(&url_digest(url))
     }
 
     /// Marks `url` as failed on this page so layout queries do not re-fetch it.
     pub fn mark_failed_image(&mut self, url: &str) {
         if self.failed_urls.len() < MAX_FAILED_IMAGES {
-            self.failed_urls.insert(url.to_owned());
+            self.failed_urls.insert(url_digest(url));
         }
     }
 
@@ -149,7 +155,8 @@ impl Compositor {
         url: &str,
         raw_bytes: &[u8],
     ) -> Result<ImageHandleInfo, String> {
-        if let Some(&info) = self.images.get(url) {
+        let key = url_digest(url);
+        if let Some(&info) = self.images.get(&key) {
             return Ok(info);
         }
         if self.images.len() >= MAX_CACHED_IMAGES {
@@ -172,7 +179,7 @@ impl Compositor {
             width: decoded.width,
             height: decoded.height,
         };
-        self.images.insert(url.to_owned(), info);
+        self.images.insert(key, info);
         Ok(info)
     }
 
@@ -224,10 +231,13 @@ impl Compositor {
 
     fn ensure_raster(&mut self) -> Result<&mut RasterStore, String> {
         if self.raster.is_none() {
+            // `shomado_raster` enforces per-render `MAX_WORK`, `MAX_PIXELS`,
+            // and `MAX_IMAGE_BYTES` limits, so the persistent compositor store
+            // uses default unlimited fuel and never wedges across repeated
+            // screenshots in one session.
             let cfg = InstanceConfig {
                 max_memory_pages: 8192,
                 stack_bytes: 1 << 20,
-                fuel_budget: RASTER_FUEL_LIMIT,
                 ..InstanceConfig::default()
             };
             let mut store = Store::new(cfg);
@@ -236,11 +246,14 @@ impl Compositor {
                 .map_err(|e| format!("instantiate compositor font: {e:?}"))?;
             // Open bundled fonts in identical order to the page domain so
             // font handles in display lists match 1:1.
-            for bf in BUNDLED_FONTS {
+            for (idx, bf) in BUNDLED_FONTS.iter().enumerate() {
                 stage_bytes(&mut store, font, "font", bf.bytes)?;
                 let handle = call_i64(&mut store, font, "font_open", &[Val::I32(0)])?;
-                if handle <= 0 {
-                    return Err(format!("compositor font_open failed (code {handle})"));
+                let expected = (1i64 << 32) | (idx as i64);
+                if handle != expected {
+                    return Err(format!(
+                        "compositor font_open handle mismatch: got {handle}, expected {expected}"
+                    ));
                 }
             }
             let mut imports = Imports::new();

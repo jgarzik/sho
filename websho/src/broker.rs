@@ -2,9 +2,12 @@
 //!
 //! Mediates all guest-initiated network (`SVC_BROWSER_FETCH`), cookie
 //! (`SVC_BROWSER_COOKIE`), origin storage (`SVC_BROWSER_STORAGE`), console
-//! (`SVC_BROWSER_CONSOLE`), and navigation requests using host-authoritative
-//! document URL/origin state so compromised page scripts can never spoof
-//! another origin's cookies/storage or read local files from remote pages.
+//! (`SVC_BROWSER_CONSOLE`), navigation (`SVC_BROWSER_NAVIGATE`), bundled font
+//! (`SVC_BROWSER_FONT`), isolated image decode (`SVC_BROWSER_IMAGE`), and
+//! display-list paint handoff (`SVC_BROWSER_PAINT`) requests using
+//! host-authoritative document URL/origin state so compromised page scripts
+//! can never spoof another origin's cookies/storage or read local files from
+//! remote pages.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -273,11 +276,18 @@ impl BrowserServiceBroker {
     }
 
     fn handle_paint(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        const MAX_PAINT_BYTES: usize = 16 * 1024 * 1024;
         if body.len() < 8 {
             return Err("truncated paint payload".to_owned());
         }
+        if body.len() > MAX_PAINT_BYTES {
+            return Err("display list exceeds 16 MiB limit".to_owned());
+        }
         let page_w = i32::from_le_bytes(body[0..4].try_into().expect("4 bytes"));
         let page_h = i32::from_le_bytes(body[4..8].try_into().expect("4 bytes"));
+        if page_w <= 0 || page_h <= 0 {
+            return Err(format!("invalid paint page size {page_w}x{page_h}"));
+        }
         let snap = PaintSnapshot {
             page_w,
             page_h,

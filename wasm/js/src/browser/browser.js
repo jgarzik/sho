@@ -674,6 +674,7 @@
   let adoptedAuthorSheets = [];
   let stylesDirty = true;
   let lastStyleRevision = -1;
+  let lastImgSyncRevision = -1;
   let layoutFontsBooted = false;
   const imgNaturalState = new Map();
   const cssImageAttempted = new Set();
@@ -877,7 +878,11 @@
     if (!targetDoc) return 0;
     ensureLayoutFonts();
     const master = syncDocumentStyles(targetDoc);
-    syncImgElements(targetDoc);
+    const rev = B.domRevision();
+    if (lastImgSyncRevision !== rev) {
+      syncImgElements(targetDoc);
+      lastImgSyncRevision = rev;
+    }
     B.layoutUpdate(master, targetDoc);
     const missing = B.layoutMissingImages();
     let loadedAny = false;
@@ -1044,7 +1049,41 @@
       return formatCssPx(key === "width" ? content[2] : content[3]);
     }
 
-    // Percentage or auto margins/insets resolve against containing block when laid out.
+    // Percentage insets only resolve on positioned elements against their real containing block.
+    if (key === "top" || key === "right" || key === "bottom" || key === "left") {
+      if (!computedVal.endsWith("%")) return computedVal;
+      const position = B.cssGet(master, el._id, "position");
+      if (position === "static") return computedVal;
+      const pct = parseFloat(computedVal.slice(0, -1));
+      if (!Number.isFinite(pct)) return computedVal;
+      const vertical = key === "top" || key === "bottom";
+      let basis = null;
+      if (position === "fixed") {
+        basis = vertical ? BOOT.viewportH : BOOT.viewportW;
+      } else if (position === "absolute") {
+        let cur = B.domGet(el._id, GET_PARENT);
+        while (cur > 0 && B.domGet(cur, GET_KIND) === KIND_ELEMENT) {
+          if (B.cssGet(master, cur, "position") !== "static") {
+            const pPad = B.layoutRects(cur, RECT_PADDING);
+            if (pPad.length >= 4) {
+              basis = vertical ? pPad[3] : pPad[2];
+            }
+            break;
+          }
+          cur = B.domGet(cur, GET_PARENT);
+        }
+        if (basis === null) basis = vertical ? BOOT.viewportH : BOOT.viewportW;
+      } else {
+        const parentId = B.domGet(el._id, GET_PARENT);
+        if (parentId > 0 && B.domGet(parentId, GET_KIND) === KIND_ELEMENT) {
+          const pContent = B.layoutRects(parentId, RECT_CONTENT);
+          if (pContent.length >= 4) basis = vertical ? pContent[3] : pContent[2];
+        }
+      }
+      return basis !== null ? formatCssPx((pct / 100) * basis) : computedVal;
+    }
+
+    // Margin percentages always resolve against containing block width (CSS 2.1 §8.3).
     if (computedVal.endsWith("%")) {
       const pct = parseFloat(computedVal.slice(0, -1));
       if (Number.isFinite(pct)) {
@@ -1052,23 +1091,41 @@
         if (parentId > 0 && B.domGet(parentId, GET_KIND) === KIND_ELEMENT) {
           const pContent = B.layoutRects(parentId, RECT_CONTENT);
           if (pContent.length >= 4) {
-            const basis = (key === "top" || key === "bottom") ? pContent[3] : pContent[2];
-            return formatCssPx((pct / 100) * basis);
+            return formatCssPx((pct / 100) * pContent[2]);
           }
         }
       }
     }
-    if ((key === "margin-left" || key === "margin-right") && computedVal === "auto") {
-      const parentId = B.domGet(el._id, GET_PARENT);
-      if (parentId > 0 && B.domGet(parentId, GET_KIND) === KIND_ELEMENT) {
-        const pContent = B.layoutRects(parentId, RECT_CONTENT);
-        const bl = parsePxNumber(B.cssGet(master, el._id, "border-left-width"));
-        const br = parsePxNumber(B.cssGet(master, el._id, "border-right-width"));
-        if (pContent.length >= 4) {
-          const borderLeftX = padding[0] - bl;
-          const borderRightX = padding[0] + padding[2] + br;
-          if (key === "margin-left") return formatCssPx(Math.max(0, borderLeftX - pContent[0]));
-          return formatCssPx(Math.max(0, (pContent[0] + pContent[2]) - borderRightX));
+
+    // Auto margins on normal-flow blocks resolve from containing block width (immune to scroll/relative offsets).
+    if (computedVal === "auto") {
+      const position = B.cssGet(master, el._id, "position");
+      const floatVal = B.cssGet(master, el._id, "float");
+      if ((position === "static" || position === "relative") && floatVal === "none") {
+        if (key === "margin-top" || key === "margin-bottom") return "0px";
+        if (key === "margin-left" || key === "margin-right") {
+          const display = B.cssGet(master, el._id, "display");
+          if (display === "inline" || display === "inline-block") return "0px";
+          const parentId = B.domGet(el._id, GET_PARENT);
+          if (parentId > 0 && B.domGet(parentId, GET_KIND) === KIND_ELEMENT) {
+            const pContent = B.layoutRects(parentId, RECT_CONTENT);
+            if (pContent.length >= 4) {
+              const bl = parsePxNumber(B.cssGet(master, el._id, "border-left-width"));
+              const br = parsePxNumber(B.cssGet(master, el._id, "border-right-width"));
+              const borderW = padding[2] + bl + br;
+              const otherKey = key === "margin-left" ? "margin-right" : "margin-left";
+              const otherVal = B.cssGet(master, el._id, otherKey);
+              if (otherVal === "auto") {
+                return formatCssPx(Math.max(0, (pContent[2] - borderW) / 2));
+              }
+              const otherPx = otherVal.endsWith("%")
+                ? (parseFloat(otherVal.slice(0, -1)) / 100) * pContent[2]
+                : parsePxNumber(otherVal);
+              if (Number.isFinite(otherPx)) {
+                return formatCssPx(Math.max(0, pContent[2] - borderW - otherPx));
+              }
+            }
+          }
         }
       }
     }
@@ -1879,36 +1936,49 @@
       }
       return list;
     }
+    _scrollTargetId() {
+      if (currentDocument && currentDocument.scrollingElement === this) return 0;
+      return this._id;
+    }
+    _scrollMetrics() {
+      if (!currentDocument) return null;
+      ensureLayout(currentDocument._id);
+      if (currentDocument.scrollingElement === this) {
+        const root = currentDocument.documentElement;
+        return root ? B.layoutMetrics(root._id) : null;
+      }
+      return B.layoutMetrics(this._id);
+    }
     get clientLeft() { const m = this._metrics(); return m ? m[5] : 0; }
     get clientTop() { const m = this._metrics(); return m ? m[6] : 0; }
     get clientWidth() { const m = this._metrics(); return m ? m[7] : 0; }
     get clientHeight() { const m = this._metrics(); return m ? m[8] : 0; }
-    get scrollLeft() { const m = this._metrics(); return m ? m[9] : 0; }
+    get scrollLeft() { const m = this._scrollMetrics(); return m ? m[9] : 0; }
     set scrollLeft(x) {
-      const m = this._metrics();
+      const m = this._scrollMetrics();
       const sy = m ? m[10] : 0;
       const nx = Number(x);
-      B.layoutScroll(this._id, Number.isFinite(nx) ? nx : 0, sy);
+      B.layoutScroll(this._scrollTargetId(), Number.isFinite(nx) ? nx : 0, sy);
     }
-    get scrollTop() { const m = this._metrics(); return m ? m[10] : 0; }
+    get scrollTop() { const m = this._scrollMetrics(); return m ? m[10] : 0; }
     set scrollTop(y) {
-      const m = this._metrics();
+      const m = this._scrollMetrics();
       const sx = m ? m[9] : 0;
       const ny = Number(y);
-      B.layoutScroll(this._id, sx, Number.isFinite(ny) ? ny : 0);
+      B.layoutScroll(this._scrollTargetId(), sx, Number.isFinite(ny) ? ny : 0);
     }
-    get scrollWidth() { const m = this._metrics(); return m ? m[11] : 0; }
-    get scrollHeight() { const m = this._metrics(); return m ? m[12] : 0; }
+    get scrollWidth() { const m = this._scrollMetrics(); return m ? m[11] : 0; }
+    get scrollHeight() { const m = this._scrollMetrics(); return m ? m[12] : 0; }
     scrollTo(xOrOpts, y) {
-      const m = this._metrics();
+      const m = this._scrollMetrics();
       const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, false);
-      B.layoutScroll(this._id, nx, ny);
+      B.layoutScroll(this._scrollTargetId(), nx, ny);
     }
     scroll(xOrOpts, y) { this.scrollTo(xOrOpts, y); }
     scrollBy(xOrOpts, y) {
-      const m = this._metrics();
+      const m = this._scrollMetrics();
       const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, true);
-      B.layoutScroll(this._id, nx, ny);
+      B.layoutScroll(this._scrollTargetId(), nx, ny);
     }
   }
 
@@ -2076,8 +2146,11 @@
       return this._quirks === 2 ? this.body : this.documentElement;
     }
     elementFromPoint(x, y) {
+      const nx = Number(x);
+      const ny = Number(y);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny) || nx < 0 || ny < 0) return null;
       ensureLayout(this._id);
-      const id = B.layoutHit(Number(x), Number(y));
+      const id = B.layoutHit(nx, ny);
       return id > 0 ? wrapNode(id) : null;
     }
     elementsFromPoint(x, y) {
@@ -2727,6 +2800,7 @@
     imgNaturalState.clear();
     cssImageAttempted.clear();
     decodedUrlCache.clear();
+    lastImgSyncRevision = -1;
     B.layoutScroll(0, 0, 0);
     B.layoutInvalidate();
     B.wrapClear();
@@ -2982,6 +3056,9 @@
     preparePaint(optsJson) {
       if (!currentDocument) throw new Error("no active document");
       const opts = typeof optsJson === "string" && optsJson ? JSON.parse(optsJson) : (optsJson || {});
+      const hasOwn = Object.prototype.hasOwnProperty;
+      const selector = hasOwn.call(opts, "selector") && opts.selector ? String(opts.selector) : "";
+      const fullPage = hasOwn.call(opts, "fullPage") && Boolean(opts.fullPage);
       ensureLayout(currentDocument._id);
       const root = currentDocument.documentElement;
       const m = root ? B.layoutMetrics(root._id) : null;
@@ -2991,12 +3068,12 @@
       const pageW = Math.max(rawSize[0], BOOT.viewportW);
       const pageH = Math.max(rawSize[1], BOOT.viewportH);
 
-      if (opts.selector) {
-        const el = currentDocument.querySelector(String(opts.selector));
-        if (!el) throw new Error("screenshot selector not found: " + opts.selector);
+      if (selector) {
+        const el = currentDocument.querySelector(selector);
+        if (!el) throw new Error("screenshot selector not found: " + selector);
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) {
-          throw new Error("screenshot target has zero size: " + opts.selector);
+          throw new Error("screenshot target has zero size: " + selector);
         }
         B.hostSubmitPaint(pageW, pageH);
         return JSON.stringify({
@@ -3008,7 +3085,7 @@
         });
       }
 
-      if (opts.fullPage) {
+      if (fullPage) {
         if (sx !== 0 || sy !== 0) B.layoutScroll(0, 0, 0);
         try {
           B.hostSubmitPaint(pageW, pageH);

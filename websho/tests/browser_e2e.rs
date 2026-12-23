@@ -1037,6 +1037,18 @@ fn cssom_view_geometry_ua_sheet_scroll_hit_test_and_used_computed_lengths() {
     assert!(snap.page_h >= 1000);
     assert!(!snap.display_list.is_empty());
 
+    // Verify NaN and tiny negative coordinates return null from elementFromPoint.
+    assert_eq!(
+        page.eval("String(document.elementFromPoint(NaN, NaN))")
+            .expect("hit NaN"),
+        "null"
+    );
+    assert_eq!(
+        page.eval("String(document.elementFromPoint(-0.001, 0))")
+            .expect("hit neg"),
+        "null"
+    );
+
     // Default UA stylesheet (wasm/css ua.css) applies 8px body margin when unstyled.
     page.load_html(
         "<!doctype html><html><body><p id='p'>hello</p></body></html>",
@@ -1282,7 +1294,46 @@ fn screenshot_viewport_full_page_scale_transparent_selector_and_images_with_host
         .is_err()
     );
 
-    // 5. CLI `--screenshot` binary test with `--scale`, `--omit-background`, and cleanup.
+    // 5. Prototype pollution on Object.prototype.selector must not hijack viewport screenshots.
+    page.eval("Object.prototype.selector = '#red';")
+        .expect("pollute Object.prototype");
+    let unhijacked = page
+        .screenshot(&ScreenshotOptions::default())
+        .expect("viewport screenshot after prototype pollution");
+    assert_eq!((unhijacked.width, unhijacked.height), (120, 80));
+    page.eval("delete Object.prototype.selector;")
+        .expect("clean prototype");
+
+    // 6. Remote http:// page with allow_file=true must still be blocked from loading file:// images.
+    let secret_png = std::env::temp_dir().join(format!("websho_secret_{}.png", std::process::id()));
+    std::fs::write(&secret_png, &green_png).expect("write secret png");
+    let file_img_url = format!("file://{}", secret_png.display());
+    let mut file_page = BrowserPage::new(BrowserConfig {
+        viewport_w: 80,
+        viewport_h: 60,
+        allow_file: true,
+        ..BrowserConfig::default()
+    })
+    .expect("spawn allow_file page");
+    file_page
+        .load_html(
+            &format!(
+                "<!doctype html><html><body style='margin:0'><img id='sec' src='{file_img_url}'></body></html>"
+            ),
+            &format!("http://{addr}/remote"),
+        )
+        .expect("load remote page");
+    assert_eq!(
+        file_page
+            .eval("String(document.getElementById('sec').naturalWidth)")
+            .expect("secret img width"),
+        "0",
+        "http:// page must not load file:// images even with --allow-file"
+    );
+    file_page.close();
+    let _ = std::fs::remove_file(&secret_png);
+
+    // 7. CLI `--screenshot` binary test with `--scale`, `--omit-background`, and cleanup.
     let bin = env!("CARGO_BIN_EXE_websho");
     let out_path = std::env::temp_dir().join(format!(
         "websho_cli_shot_{}_{}.png",
