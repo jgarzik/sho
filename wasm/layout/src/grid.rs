@@ -131,15 +131,15 @@ impl Template {
                     continue;
                 }
                 let from = self.tracks.len();
-                let count = match count.trim() {
-                    kind @ ("auto-fill" | "auto-fit") => {
-                        let to = (from + unit.tracks.len()).min(MAX_TRACKS);
-                        self.auto = Some((from, to, kind == "auto-fit"));
-                        1
-                    }
-                    n => n.parse().unwrap_or(0),
-                };
-                for _ in 0..count {
+                let count = count.trim();
+                if matches!(count, "auto-fill" | "auto-fit") {
+                    self.append(&unit);
+                    // The list may have filled up partway through.
+                    let to = self.tracks.len();
+                    self.auto = (from < to).then_some((from, to, count == "auto-fit"));
+                    continue;
+                }
+                for _ in 0..count.parse().unwrap_or(0) {
                     if !self.append(&unit) {
                         return;
                     }
@@ -1182,5 +1182,16 @@ mod tests {
         let t = Template::parse(&format!("repeat(1000, {names} 1px)"));
         let count: usize = t.tracks.iter().map(|(n, _)| n.len()).sum();
         assert!((2000..20_000).contains(&count), "{count}");
+    }
+
+    #[test]
+    fn auto_repetition_cut_short_covers_only_real_tracks() {
+        // The outer names leave room for some of the repeated tracks only.
+        let name = format!("[{}] 1px ", "n".repeat(60_000));
+        let list = format!("{} repeat(auto-fill, {})", name.repeat(3), name.repeat(8));
+        let t = Template::parse(&list);
+        let (from, to, _) = t.auto.unwrap();
+        assert_eq!((from, to), (3, t.tracks.len()));
+        assert!(to > from);
     }
 }
