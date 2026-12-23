@@ -295,33 +295,6 @@ impl<'a> ModuleCompiler<'a> {
         idx
     }
 
-    pub(super) fn ensure_ic_get_poly(&mut self) -> usize {
-        if let Some(idx) = self.ic_get_poly_fn {
-            return idx;
-        }
-        self.wasm.enable_table_import();
-        let ty = self.wasm.intern_type(FuncSig {
-            params: vec![WasmType::I32, WasmType::I32, WasmType::I64],
-            results: vec![WasmType::I64],
-        });
-        let idx = self.wasm.reserve_defined_func(String::new(), ty);
-        self.ic_get_poly_fn = Some(idx);
-        idx
-    }
-
-    pub(super) fn ensure_ic_set_poly(&mut self) -> usize {
-        if let Some(idx) = self.ic_set_poly_fn {
-            return idx;
-        }
-        let ty = self.wasm.intern_type(FuncSig {
-            params: vec![WasmType::I32, WasmType::I32, WasmType::I32, WasmType::I32],
-            results: vec![WasmType::I32],
-        });
-        let idx = self.wasm.reserve_defined_func(String::new(), ty);
-        self.ic_set_poly_fn = Some(idx);
-        idx
-    }
-
     pub(super) fn alloc_prop_ic(&mut self) -> u32 {
         let idx = self.prop_ic_count;
         self.prop_ic_count += 1;

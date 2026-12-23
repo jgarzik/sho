@@ -1208,3 +1208,79 @@ fn tier0_bytecode_eval_and_lazy_hotness_tierup_preserve_semantics() {
     // final shared=45; evalSum = sum_{i=0..9}(i + 45) = 45 + 450 = 495.
     assert_eq!(replies[1], "[11,13,45,944,7,39,495]");
 }
+
+#[test]
+fn polymorphic_ic_getters_setters_and_compound_barriers() {
+    let script = r#"(() => {
+        // 1. Polymorphic prototype getters: mix stateless getter, closure-capturing
+        //    getter that triggers minor GC mid-call, and throwing getter across shapes.
+        let bias = 7;
+        const pStateless = { get v() { return this.x * 2; } };
+        const pClosure = {
+            get v() {
+                let trash = [];
+                for (let k = 0; k < 200; k++) trash.push({ k });
+                return this.x + bias + trash.length - 200;
+            }
+        };
+        const pThrow = { get v() { throw new RangeError("getter-boom"); } };
+        const o1 = Object.create(pStateless); o1.x = 5;
+        const o2 = Object.create(pClosure);   o2.x = 11; o2.a = 1;
+        const o3 = { v: 100, b: 2 };
+        const o4 = { c: 3, v: 200 };
+        const o5 = Object.create(pThrow);     o5.d = 4;
+
+        function readV(arr) {
+            let s = 0;
+            for (let i = 0; i < arr.length; i++) s += arr[i].v;
+            return s;
+        }
+        const mix = [o1, o2, o3, o4];
+        let getterSum = 0;
+        for (let r = 0; r < 10; r++) getterSum += readV(mix);
+        let caughtGetter = false;
+        try { readV([o5]); } catch (e) { caughtGetter = e instanceof RangeError; }
+
+        // 2. Polymorphic SET across 4 shapes + megamorphic 5th + strict frozen throw.
+        const targets = [
+            { z: 0 },
+            { a: 1, z: 0 },
+            { b: 2, z: 0 },
+            { c: 3, z: 0 },
+            { d: 4, z: 0 },
+        ];
+        function writeZ(list, val) {
+            "use strict";
+            for (let i = 0; i < list.length; i++) list[i].z = val + i;
+        }
+        writeZ(targets, 10);
+        writeZ(targets, 20);
+        let caughtFrozen = false;
+        try { writeZ([Object.freeze({ e: 5, z: 0 })], 1); } catch (e) { caughtFrozen = e instanceof TypeError; }
+
+        // 3. Compound `+=` on an old-gen object with both numeric and string-concat
+        //    values must preserve young string pointers across minor GC.
+        const box = { n: 1.5, s: "ok" };
+        for (let i = 0; i < 4000; i++) { let _ = { i }; } // promote `box` to old gen
+        for (let i = 0; i < 4; i++) {
+            box.n += 2.5;
+            box.n -= 0.5;
+            box.s += 1.5;
+        }
+        for (let i = 0; i < 4000; i++) { let _ = { i }; } // minor GC after stores
+
+        return JSON.stringify([
+            getterSum,
+            caughtGetter,
+            targets.map(t => t.z),
+            caughtFrozen,
+            box.n,
+            box.s,
+        ]);
+    })()"#;
+    let reply = eval_batch(&[script]);
+    assert_eq!(
+        reply[0],
+        r#"[3280,true,[20,21,22,23,24],true,9.5,"ok1.51.51.51.5"]"#
+    );
+}
