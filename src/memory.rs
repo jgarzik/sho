@@ -299,6 +299,34 @@ impl MmapRegion {
         };
     }
 
+    /// Discards physical pages backing `[offset, offset + len)` via Linux
+    /// `MADV_DONTNEED`, guaranteeing subsequent reads return zero-filled pages
+    /// while keeping the VMA intact. Returns `true` only if `madvise` succeeded.
+    ///
+    /// Takes `&mut self` to ensure exclusive ownership (zero active stack frames
+    /// or live slices referencing the scrubbed range).
+    pub(crate) fn advise_dontneed(&mut self, offset: usize, len: usize) -> bool {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        // SAFETY: `[self.base + offset, self.base + end)` lies inside this
+        // exclusively-owned anonymous private mapping (`&mut self`).
+        let rc = unsafe {
+            libc::madvise(
+                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+                len,
+                libc::MADV_DONTNEED,
+            )
+        };
+        rc == 0
+    }
+
     /// Maps `len` bytes (`len > 0`) from an open file descriptor (`MAP_SHARED | MAP_POPULATE`),
     /// such as a Linux `io_uring` ring buffer at `IORING_OFF_*`.
     pub(crate) fn map_shared_fd(

@@ -13,7 +13,7 @@ use super::{
     FIBER_STATUS_FINISHED, FIBER_STATUS_YIELDED, GuestCqe, GuestSqe, MAX_MODULE_CALL_ARGS,
     RING_EBUFFER_TOO_SMALL, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_ETRAP,
 };
-use crate::fiber::{FiberStack, fiber_switch};
+use crate::fiber::{FiberStack, FiberStackPool, fiber_switch};
 use crate::ipc::lock_unpoisoned;
 use crate::runtime::{FiberExecSnapshot, Store};
 use crate::runtime::{HostCaller, Val};
@@ -30,7 +30,8 @@ pub(super) enum SubFiberState {
 
 /// Heap-pinned cooperative sub-fiber owned by [`DomainDynamicCodeState`].
 pub(super) struct SubFiberExec {
-    stack: FiberStack,
+    stack: Option<FiberStack>,
+    stack_pool: Arc<FiberStackPool>,
     state: SubFiberState,
     saved_rsp: usize,
     parent_rsp: usize,
@@ -51,6 +52,14 @@ pub(super) struct SubFiberExec {
 // currently running its owning domain (`DomainExec`), and `store_ptr` is
 // cleared before yielding or parking the domain across workers.
 unsafe impl Send for SubFiberExec {}
+
+impl Drop for SubFiberExec {
+    fn drop(&mut self) {
+        if let Some(stack) = self.stack.take() {
+            self.stack_pool.release(stack);
+        }
+    }
+}
 
 /// Heap-pinned raw owner for [`SubFiberExec`] (`Box::into_raw` + `Drop`),
 /// preserving stable pointer provenance across `HashMap` moves and fiber
@@ -141,12 +150,13 @@ pub(super) fn handle_wasm_ctl_fiber_spawn(
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
     let err = |status: i32, aux: u32| Ok(GuestCqe::new(sqe.user_data, status, aux));
-    let (max_fibers, live_fibers, stack_bytes) = {
+    let (max_fibers, live_fibers, stack_bytes, stack_pool) = {
         let dc = lock_unpoisoned(dynamic_code);
         (
             dc.fibers.max_fibers,
             dc.fibers.fibers.len(),
             dc.fibers.stack_bytes,
+            Arc::clone(&dc.fibers.stack_pool),
         )
     };
     if live_fibers >= max_fibers {
@@ -217,13 +227,14 @@ pub(super) fn handle_wasm_ctl_fiber_spawn(
         None
     };
 
-    let stack = match FiberStack::new(stack_bytes) {
+    let stack = match stack_pool.acquire(stack_bytes) {
         Ok(s) => s,
         Err(_) => return err(RING_ELIMIT, 0),
     };
 
     let sf = RawSubFiberExec::new(SubFiberExec {
-        stack,
+        stack: Some(stack),
+        stack_pool,
         state: SubFiberState::Ready,
         saved_rsp: 0,
         parent_rsp: 0,
@@ -244,6 +255,8 @@ pub(super) fn handle_wasm_ctl_fiber_spawn(
     unsafe {
         (*sf_raw).saved_rsp = (*sf_raw)
             .stack
+            .as_mut()
+            .expect("live sub-fiber stack")
             .init_frame(sub_fiber_entry, sf_raw.cast::<u8>());
     }
 
@@ -321,7 +334,13 @@ pub(super) fn handle_wasm_ctl_fiber_resume(
         SubFiberState::Ready => {
             // SAFETY: `sf_ptr` is heap-pinned in `dc.fibers.fibers` and exclusively
             // owned by this resume call while in `SubFiberState::Running`.
-            let bounds = unsafe { (*sf_ptr).stack.bounds() };
+            let bounds = unsafe {
+                (*sf_ptr)
+                    .stack
+                    .as_ref()
+                    .expect("live sub-fiber stack")
+                    .bounds()
+            };
             caller.enter_fresh_sub_fiber_ctx(bounds);
             caller.resume_active_jit_chain(fiber_id);
         }
@@ -567,10 +586,12 @@ pub(super) fn handle_wasm_ctl_fiber_drop(
         caller.drop_suspended_jit_chain(fiber_id);
     }
 
-    let _ = lock_unpoisoned(dynamic_code)
+    let removed = lock_unpoisoned(dynamic_code)
         .fibers
         .fibers
         .remove(&fiber_id);
+    // Drop outside `dynamic_code` lock so stack scrubbing (`MADV_DONTNEED`) runs unlocked.
+    drop(removed);
     Ok(GuestCqe::ok(sqe.user_data, 0))
 }
 
@@ -580,6 +601,7 @@ pub(super) fn abort_all_sub_fibers(
     store: &mut Store,
     dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
 ) {
+    let mut drained = Vec::new();
     loop {
         let next = {
             let mut dc = lock_unpoisoned(dynamic_code);
@@ -596,7 +618,7 @@ pub(super) fn abort_all_sub_fibers(
                     Some((id, sf_ptr))
                 }
                 None => {
-                    dc.fibers.fibers.clear();
+                    drained.extend(dc.fibers.fibers.drain().map(|(_, sf)| sf));
                     dc.fibers.active_stack.clear();
                     None
                 }
@@ -606,6 +628,8 @@ pub(super) fn abort_all_sub_fibers(
             break;
         };
         unwind_suspended_sub_fiber_on_store(store, dynamic_code, fid, sf_ptr);
-        let _ = lock_unpoisoned(dynamic_code).fibers.fibers.remove(&fid);
+        let removed = lock_unpoisoned(dynamic_code).fibers.fibers.remove(&fid);
+        drop(removed);
     }
+    drop(drained);
 }

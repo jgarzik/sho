@@ -23,6 +23,7 @@ use super::{
     WASM_CTL_TABLE_GET, WASM_CTL_TABLE_GROW, WASM_CTL_TABLE_NEW, WASM_CTL_TABLE_SET,
     WASM_CTL_TABLE_SIZE,
 };
+use crate::fiber::FiberStackPool;
 use crate::ipc::{CapTable, lock_unpoisoned};
 use crate::runtime::{GlobalHandle, HostCaller, MemoryHandle, TableHandle, TierStats};
 use crate::trap::Trap;
@@ -284,16 +285,18 @@ pub(in crate::kernel) struct SubFiberTable {
     pub(in crate::kernel) active_stack: Vec<u32>,
     pub(in crate::kernel) max_fibers: usize,
     pub(in crate::kernel) stack_bytes: usize,
+    pub(in crate::kernel) stack_pool: Arc<FiberStackPool>,
 }
 
 impl SubFiberTable {
-    fn new(max_fibers: usize, stack_bytes: usize) -> Self {
+    fn new(max_fibers: usize, stack_bytes: usize, stack_pool: Arc<FiberStackPool>) -> Self {
         Self {
             next_fiber_id: 1,
             fibers: HashMap::new(),
             active_stack: Vec::new(),
             max_fibers,
             stack_bytes,
+            stack_pool,
         }
     }
 }
@@ -383,12 +386,13 @@ impl DomainDynamicCodeState {
         max_sub_fibers: usize,
         sub_fiber_stack_bytes: usize,
         precompiled_modules: Vec<(u32, PrecompiledModule, &'static [u8])>,
+        stack_pool: Arc<FiberStackPool>,
     ) -> Self {
         Self {
             registry: ModuleRegistry::new(precompiled_modules),
             slots: TableSlotPool::default(),
             resources: DynamicResourceTable::new(),
-            fibers: SubFiberTable::new(max_sub_fibers, sub_fiber_stack_bytes),
+            fibers: SubFiberTable::new(max_sub_fibers, sub_fiber_stack_bytes, stack_pool),
             quotas: DynamicQuotas::new(
                 max_modules,
                 max_module_bytes,
