@@ -257,8 +257,20 @@ impl FuncBody {
         push_uleb32(&mut self.code, offset);
     }
 
+    pub fn i32_load8_s(&mut self, align: u32, offset: u32) {
+        self.op(0x2C);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
     pub fn i32_load8_u(&mut self, align: u32, offset: u32) {
         self.op(0x2D);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i32_load16_s(&mut self, align: u32, offset: u32) {
+        self.op(0x2E);
         push_uleb32(&mut self.code, align);
         push_uleb32(&mut self.code, offset);
     }
@@ -275,6 +287,12 @@ impl FuncBody {
         push_uleb32(&mut self.code, offset);
     }
 
+    pub fn f32_load(&mut self, align: u32, offset: u32) {
+        self.op(0x2A);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
     pub fn f64_load(&mut self, align: u32, offset: u32) {
         self.op(0x2B);
         push_uleb32(&mut self.code, align);
@@ -287,8 +305,26 @@ impl FuncBody {
         push_uleb32(&mut self.code, offset);
     }
 
+    pub fn i32_store8(&mut self, align: u32, offset: u32) {
+        self.op(0x3A);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i32_store16(&mut self, align: u32, offset: u32) {
+        self.op(0x3B);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
     pub fn i64_store(&mut self, align: u32, offset: u32) {
         self.op(0x37);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn f32_store(&mut self, align: u32, offset: u32) {
+        self.op(0x38);
         push_uleb32(&mut self.code, align);
         push_uleb32(&mut self.code, offset);
     }
@@ -545,6 +581,18 @@ impl FuncBody {
 
     pub fn f64_div(&mut self) {
         self.op(0xA3);
+    }
+
+    pub fn i64_trunc_f64_s(&mut self) {
+        self.op(0xB0);
+    }
+
+    pub fn f32_demote_f64(&mut self) {
+        self.op(0xB6);
+    }
+
+    pub fn f64_promote_f32(&mut self) {
+        self.op(0xBB);
     }
 
     pub fn encode_with_base(&self, base_func_idx: u32) -> Vec<u8> {

@@ -738,3 +738,117 @@ p.then((ns) => {
         "expected SyntaxError in stderr, got: {bad_stderr:?}"
     );
 }
+
+#[test]
+fn typed_array_inline_element_access_and_cache_invalidation() {
+    let script = r#"
+function testAllKinds() {
+  const i8 = new Int8Array(4);
+  const u8 = new Uint8Array(4);
+  const u8c = new Uint8ClampedArray(6);
+  const i16 = new Int16Array(4);
+  const u16 = new Uint16Array(4);
+  const i32 = new Int32Array(4);
+  const u32 = new Uint32Array(4);
+  const f32 = new Float32Array(4);
+  const f64 = new Float64Array(4);
+
+  for (let i = 0; i < 4; i++) {
+    i8[i] = i === 0 ? -128 : i === 1 ? 127 : i === 2 ? 255 : 128.9;
+    u8[i] = i === 0 ? 0 : i === 1 ? 255 : i === 2 ? -1 : 257.7;
+    i16[i] = i === 0 ? -32768 : i === 1 ? 32767 : i === 2 ? 65535 : -32769;
+    u16[i] = i === 0 ? 0 : i === 1 ? 65535 : i === 2 ? -1 : 65538;
+    i32[i] = i === 0 ? -2147483648 : i === 1 ? 2147483647 : i === 2 ? 0x80000000 : 0xffffffff;
+    u32[i] = i === 0 ? 0 : i === 1 ? 0x80000000 : i === 2 ? 0xffffffff : -1;
+    f32[i] = i === 0 ? -0 : i === 1 ? 1.5 : i === 2 ? NaN : 1e20;
+    f64[i] = i === 0 ? -0 : i === 1 ? Math.PI : i === 2 ? NaN : -1e100;
+  }
+  const clampedInputs = [-10, 300, 0.5, 1.5, 2.5, NaN];
+  for (let i = 0; i < clampedInputs.length; i++) u8c[i] = clampedInputs[i];
+
+  // Adversarial NaN payload via aliased Uint8Array view must stay NaN-box safe.
+  const shared = new ArrayBuffer(16);
+  const bytes = new Uint8Array(shared);
+  bytes.fill(0xff);
+  const f64Alias = new Float64Array(shared);
+  const f32Alias = new Float32Array(shared);
+  const nanOk = Number.isNaN(f64Alias[0]) && Number.isNaN(f32Alias[0]) && typeof f64Alias[0] === 'number';
+
+  // Out-of-bounds reads and writes.
+  const oob = u8[4] === undefined && u8[-1] === undefined;
+  u8[4] = 99;
+
+  // Detach via ArrayBuffer.prototype.transfer invalidates cached live_len/data_ptr.
+  const detBuf = new ArrayBuffer(8);
+  const detView = new Uint32Array(detBuf);
+  detView[0] = 0xdeadbeef;
+  const beforeDet = [detView.length, detView[0]];
+  detBuf.transfer();
+  const afterDet = [detView.length, detView[0]];
+
+  // Resizable ArrayBuffer shrink/grow updates both fixed and length-tracking views.
+  const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+  const fixed = new Uint32Array(rab, 0, 3);
+  const auto = new Uint32Array(rab);
+  fixed[2] = 77;
+  rab.resize(8);
+  const shrunk = [fixed.length, fixed[0], auto.length, auto[1]];
+  rab.resize(24);
+  auto[5] = 12345;
+  const grown = [fixed.length, fixed[2], auto.length, auto[5]];
+
+  // SharedArrayBuffer grow updates length-tracking view.
+  const sab = new SharedArrayBuffer(8, { maxByteLength: 16 });
+  const sabView = new Int32Array(sab);
+  sabView[1] = -42;
+  sab.grow(16);
+  sabView[3] = 999;
+  const sabRes = [sabView.length, sabView[1], sabView[3]];
+
+  // Prototype `.length` getter override invalidates fast_ta_valid.
+  const lenTarget = new Uint8Array(7);
+  const lenBefore = lenTarget.length;
+  const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const origDesc = Object.getOwnPropertyDescriptor(taProto, 'length');
+  Object.defineProperty(taProto, 'length', { get() { return 999; }, configurable: true });
+  const lenOverridden = lenTarget.length;
+  Object.defineProperty(taProto, 'length', origDesc);
+
+  return JSON.stringify({
+    i8: Array.from(i8),
+    u8: Array.from(u8),
+    u8c: Array.from(u8c),
+    i16: Array.from(i16),
+    u16: Array.from(u16),
+    i32: Array.from(i32),
+    u32: Array.from(u32),
+    f32NegZero: Object.is(f32[0], -0),
+    f32Val: f32[1],
+    f32NaN: Number.isNaN(f32[2]),
+    f64NegZero: Object.is(f64[0], -0),
+    f64NaN: Number.isNaN(f64[2]),
+    nanOk,
+    oob,
+    beforeDet,
+    afterDet,
+    shrunk,
+    grown,
+    sabRes,
+    lenBefore,
+    lenOverridden,
+  });
+}
+console.log(testAllKinds());
+"#;
+    let out = run_shojs(&["-e", script], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "TypedArray inline test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.trim(),
+        r#"{"i8":[-128,127,-1,-128],"u8":[0,255,255,1],"u8c":[0,255,0,2,2,0],"i16":[-32768,32767,-1,32767],"u16":[0,65535,65535,2],"i32":[-2147483648,2147483647,-2147483648,-1],"u32":[0,2147483648,4294967295,4294967295],"f32NegZero":true,"f32Val":1.5,"f32NaN":true,"f64NegZero":true,"f64NaN":true,"nanOk":true,"oob":true,"beforeDet":[2,3735928559],"afterDet":[0,null],"shrunk":[0,null,2,0],"grown":[3,0,6,12345],"sabRes":[4,-42,999],"lenBefore":7,"lenOverridden":999}"#
+    );
+}

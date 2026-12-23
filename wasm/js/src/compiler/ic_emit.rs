@@ -1175,7 +1175,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_add();
         self.body.local_set(self.l_tmp_i32_a);
 
-        // 2b. Fast inline `Array.length` when property key is statically `"length"`.
+        // 2b. Fast inline `Array.length` and `TypedArray.length` for `"length"`.
         if matches!(sym, SymRef::Direct(id) if id == crate::intern::SYM_LENGTH.0) {
             self.body.local_get(self.l_tmp_i32_a);
             self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
@@ -1185,6 +1185,28 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(self.l_faddr);
             self.body.local_get(self.l_tmp_i32_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
+            self.body.i64_extend_i32_u();
+            self.body.i64_const(V_INT_BIAS as i64);
+            self.body.i64_add();
+            self.body.i64_store(3, dst_slot * 8);
+            self.body.br(2);
+            self.body.end();
+
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+            self.body.i32_const(crate::gc::OBJ_KIND_TYPED_ARRAY as i32);
+            self.body.i32_eq();
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+            self.body.i32_eqz();
+            self.body.i32_and();
+            self.body.local_get(P_RT);
+            self.body.i32_load(2, crate::gc::RT_OFF_FAST_TA_VALID);
+            self.body.i32_and();
+            self.body.if_void();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_TA_LIVE_LEN);
             self.body.i64_extend_i32_u();
             self.body.i64_const(V_INT_BIAS as i64);
             self.body.i64_add();
@@ -1432,6 +1454,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // 4. Load element (`ARRAY_ELEM_I32` 4-byte or `BOXED`/`F64` 8-byte + non-hole check).
         self.emit_dense_array_get_body(self.l_tmp_i64_a, None, Some(dst_slot));
 
+        if !self.is_suspendable() {
+            self.body.else_op();
+            self.emit_typed_array_get_branch(self.l_tmp_i64_a, None, Some(dst_slot), 3);
+        }
         self.body.end();
         self.body.end();
 
@@ -1507,6 +1533,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_set(self.l_tmp_i64_b);
         self.emit_dense_array_set_body(self.l_tmp_i64_a, self.l_tmp_i64_b);
 
+        if !self.is_suspendable() {
+            self.body.else_op();
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, val_slot * 8);
+            self.body.local_set(self.l_tmp_i64_b);
+            self.emit_typed_array_set_branch(self.l_tmp_i64_a, self.l_tmp_i64_b, 3);
+        }
         self.body.end();
         self.body.end();
 

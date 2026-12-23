@@ -53,9 +53,7 @@ use vm::{
 };
 
 use crate::ext::{AsyncContextSnapshot, HostClassOps, HostPropDescriptor, HostPropResult};
-use crate::gc::{
-    ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayData, TypedArrayKind,
-};
+use crate::gc::{ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayKind};
 use crate::host::{
     CLOCK_MONOTONIC_NS, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
     IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, OP_FS_READ, OP_IO_POLL, OP_TIMEOUT, RING_EBUFFER_TOO_SMALL,
@@ -107,13 +105,13 @@ fn alloc_u8_with_proto(rt: &mut Runtime, data: Vec<u8>, proto: GcRef) -> JsResul
     let saved = rt.shadow.sp();
     rt.root_push(JsValue::from_object(ab_ref))?;
     let mut ta_obj = JsObject::new_ordinary(Some(proto));
-    ta_obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
-        buffer: ab_ref,
-        kind: TypedArrayKind::Uint8,
-        byte_offset: 0,
-        length: len,
-        auto_length: false,
-    }));
+    ta_obj.kind = ObjectKind::TypedArray(rt.heap.make_typed_array_data(
+        ab_ref,
+        TypedArrayKind::Uint8,
+        0,
+        len,
+        false,
+    ));
     let ta_ref = rt.heap.alloc_object(ta_obj);
     rt.shadow.pop_to(saved);
     Ok(JsValue::from_object(ta_ref))
@@ -125,7 +123,7 @@ pub(super) fn borrow_js_bytes(rt: &Runtime, val: JsValue) -> Option<(GcRef, usiz
     let r = val.as_object_ref()?;
     match &rt.heap.get_object(r).kind {
         ObjectKind::TypedArray(ta) => {
-            let ta = **ta;
+            let ta = *ta;
             let len = typed_array_live_len(&rt.heap, ta)?;
             let byte_len = len * ta.kind.elem_size();
             let start = ta.byte_offset;
@@ -199,7 +197,7 @@ pub(crate) fn extract_bytes(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>>
     if let Some(r) = val.as_object_ref() {
         match &rt.heap.get_object(r).kind {
             ObjectKind::TypedArray(ta) => {
-                let ta = **ta;
+                let ta = *ta;
                 let Some(len) = typed_array_live_len(&rt.heap, ta) else {
                     return Ok(Vec::new());
                 };
@@ -265,7 +263,7 @@ pub(super) fn write_into_js_bytes(
     };
     let (buf_ref, base, cap) = match &rt.heap.get_object(r).kind {
         ObjectKind::TypedArray(ta) => {
-            let ta = **ta;
+            let ta = *ta;
             let len = typed_array_live_len(&rt.heap, ta).unwrap_or(0);
             (ta.buffer, ta.byte_offset, len * ta.kind.elem_size())
         }

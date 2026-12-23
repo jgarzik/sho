@@ -345,10 +345,16 @@ pub struct Runtime {
     /// `vm.runInContext`, offset 56 = `RT_OFF_GLOBAL_LEX_PTR`).
     pub global_lex_ptr: u32,
     /// Number of entries in `global_lex_cells` (`0` during `vm.runInContext`,
-    /// offset 60 = `RT_OFF_GLOBAL_LEX_LEN`, keeping `heap` 8-byte aligned at 64).
+    /// offset 60 = `RT_OFF_GLOBAL_LEX_LEN`).
     pub global_lex_len: u32,
-    /// Kept at offset 64 (`RT_OFF_OBJECTS_PTR` = 64, `RT_OFF_ENVS_PTR` = 96,
-    /// `RT_OFF_STRINGS_PTR` = 128) so inline property ICs, array ops, `JsEnv`,
+    /// Non-zero while `%TypedArray%.prototype`, typed-array prototypes, and
+    /// `Object.prototype` remain unmutated (offset 64 = `RT_OFF_FAST_TA_VALID`).
+    pub fast_ta_valid: u32,
+    /// Cached `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID` if
+    /// mutated, offset 68 = `RT_OFF_FAST_MATH_IMUL_FN`, keeping `heap` 8-byte aligned at 72).
+    pub fast_math_imul_fn: u32,
+    /// Kept at offset 72 (`RT_OFF_OBJECTS_PTR` = 72, `RT_OFF_ENVS_PTR` = 104,
+    /// `RT_OFF_STRINGS_PTR` = 136) so inline property ICs, array ops, `JsEnv`,
     /// `String`, and `call_indirect` fast paths index GC arenas directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
@@ -537,6 +543,8 @@ const _: () = {
     );
     assert!(offset_of!(Runtime, global_lex_ptr) == crate::gc::RT_OFF_GLOBAL_LEX_PTR as usize);
     assert!(offset_of!(Runtime, global_lex_len) == crate::gc::RT_OFF_GLOBAL_LEX_LEN as usize);
+    assert!(offset_of!(Runtime, fast_ta_valid) == crate::gc::RT_OFF_FAST_TA_VALID as usize);
+    assert!(offset_of!(Runtime, fast_math_imul_fn) == crate::gc::RT_OFF_FAST_MATH_IMUL_FN as usize);
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
     assert!(
         std::mem::size_of::<crate::gc::GlobalLexCell>()
@@ -913,6 +921,8 @@ impl Runtime {
             fast_promise_proto: crate::gc::FAST_BUILTIN_INVALID,
             global_lex_ptr: 0,
             global_lex_len: 0,
+            fast_ta_valid: 0,
+            fast_math_imul_fn: crate::gc::FAST_BUILTIN_INVALID,
             heap,
             shapes,
             interner,
@@ -1542,6 +1552,13 @@ impl Runtime {
         {
             self.fast_promise_proto = crate::gc::FAST_BUILTIN_INVALID;
         }
+        if self.fast_ta_valid != 0
+            && (obj_ref == self.intrinsics.typed_array_proto
+                || obj_ref == self.intrinsics.object_proto
+                || self.intrinsics.typed_array_protos.contains(&obj_ref))
+        {
+            self.fast_ta_valid = 0;
+        }
     }
 
     /// Updates `obj_ref`'s prototype pointer, marks `proto` as a prototype, and
@@ -1550,6 +1567,9 @@ impl Runtime {
     #[inline]
     pub fn set_object_proto(&mut self, obj_ref: GcRef, proto: Option<GcRef>) {
         self.note_obj_mutated(obj_ref, None);
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::TypedArray(_)) {
+            self.fast_ta_valid = 0;
+        }
         let was_proto = self.heap.get_object(obj_ref).is_proto;
         if let Some(p) = proto {
             self.heap.get_object_mut(p).is_proto = true;

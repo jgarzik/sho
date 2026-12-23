@@ -15,6 +15,7 @@ mod aot_meta;
 mod builtins_inline;
 mod capture;
 mod driver;
+mod elem_inline;
 mod fast_ops;
 mod gen_cfg;
 mod ic_emit;
@@ -177,6 +178,8 @@ pub(super) struct ModuleCompiler<'a> {
     binop_slow_fn: Option<usize>,
     get_elem_slow_fn: Option<usize>,
     set_elem_slow_fn: Option<usize>,
+    pub(super) ta_get_fn: Option<usize>,
+    pub(super) ta_set_fn: Option<usize>,
     lazy_enter_fn: Option<usize>,
     pub(super) module_imports: Vec<String>,
     pub(super) module_ns_imports: Vec<String>,
@@ -203,37 +206,14 @@ impl<'a> ModuleCompiler<'a> {
             ],
             results: vec![WasmType::I32],
         });
-        let fast_reg_types = [
+        let fast_reg_types = [0usize, 1, 2, 3].map(|arity| {
+            let mut params = vec![WasmType::I32, WasmType::I32, WasmType::I64];
+            params.resize(3 + arity, WasmType::I64);
             wasm.intern_type(FuncSig {
-                params: vec![WasmType::I32, WasmType::I32, WasmType::I64],
+                params,
                 results: vec![WasmType::I64],
-            }),
-            wasm.intern_type(FuncSig {
-                params: vec![WasmType::I32, WasmType::I32, WasmType::I64, WasmType::I64],
-                results: vec![WasmType::I64],
-            }),
-            wasm.intern_type(FuncSig {
-                params: vec![
-                    WasmType::I32,
-                    WasmType::I32,
-                    WasmType::I64,
-                    WasmType::I64,
-                    WasmType::I64,
-                ],
-                results: vec![WasmType::I64],
-            }),
-            wasm.intern_type(FuncSig {
-                params: vec![
-                    WasmType::I32,
-                    WasmType::I32,
-                    WasmType::I64,
-                    WasmType::I64,
-                    WasmType::I64,
-                    WasmType::I64,
-                ],
-                results: vec![WasmType::I64],
-            }),
-        ];
+            })
+        });
         Self {
             rt,
             script_id,
@@ -259,6 +239,8 @@ impl<'a> ModuleCompiler<'a> {
             binop_slow_fn: None,
             get_elem_slow_fn: None,
             set_elem_slow_fn: None,
+            ta_get_fn: None,
+            ta_set_fn: None,
             lazy_enter_fn: None,
             module_imports: Vec::new(),
             module_ns_imports: Vec::new(),
@@ -266,34 +248,35 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     pub(super) fn finish(mut self) -> CompiledProgram {
-        if let Some(def_idx) = self.ic_get_poly_fn {
-            let body = self.build_ic_get_poly_body();
-            self.wasm.set_defined_func_body(def_idx, body);
+        if let Some(d) = self.ic_get_poly_fn {
+            let b = self.build_ic_get_poly_body();
+            self.wasm.set_defined_func_body(d, b);
         }
-        if let Some(def_idx) = self.ic_set_poly_fn {
-            let body = self.build_ic_set_poly_body();
-            self.wasm.set_defined_func_body(def_idx, body);
+        if let Some(d) = self.ic_set_poly_fn {
+            let b = self.build_ic_set_poly_body();
+            self.wasm.set_defined_func_body(d, b);
         }
-        if let Some(def_idx) = self.to_f64_slow_fn {
-            let body = self.build_to_f64_slow_body();
-            self.wasm.set_defined_func_body(def_idx, body);
+        if let Some(d) = self.to_f64_slow_fn {
+            let b = self.build_to_f64_slow_body();
+            self.wasm.set_defined_func_body(d, b);
         }
-        if let Some(def_idx) = self.binop_slow_fn {
-            let body = self.build_binop_slow_body();
-            self.wasm.set_defined_func_body(def_idx, body);
+        if let Some(d) = self.binop_slow_fn {
+            let b = self.build_binop_slow_body();
+            self.wasm.set_defined_func_body(d, b);
         }
-        if let Some(def_idx) = self.get_elem_slow_fn {
-            let body = self.build_get_elem_slow_body();
-            self.wasm.set_defined_func_body(def_idx, body);
+        if let Some(d) = self.get_elem_slow_fn {
+            let b = self.build_get_elem_slow_body();
+            self.wasm.set_defined_func_body(d, b);
         }
-        if let Some(def_idx) = self.set_elem_slow_fn {
-            let body = self.build_set_elem_slow_body();
-            self.wasm.set_defined_func_body(def_idx, body);
+        if let Some(d) = self.set_elem_slow_fn {
+            let b = self.build_set_elem_slow_body();
+            self.wasm.set_defined_func_body(d, b);
         }
-        if let Some(def_idx) = self.lazy_enter_fn {
+        self.finish_ta_helpers();
+        if let Some(d) = self.lazy_enter_fn {
             let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
-            let body = ic_emit::build_lazy_enter_body(f_overflow);
-            self.wasm.set_defined_func_body(def_idx, body);
+            self.wasm
+                .set_defined_func_body(d, ic_emit::build_lazy_enter_body(f_overflow));
         }
         let num_exports = self.wasm.export_count();
         crate::slab_alloc::with_scratch_paused(|| CompiledProgram {

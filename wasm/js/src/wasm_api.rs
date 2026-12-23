@@ -383,7 +383,7 @@ fn extract_buffer_source(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> {
             Ok(ab.data[off..off + len].to_vec())
         }
         ObjectKind::TypedArray(ta) => {
-            let Some(live_len) = crate::typed_array::typed_array_live_len(&rt.heap, **ta) else {
+            let Some(live_len) = crate::typed_array::typed_array_live_len(&rt.heap, *ta) else {
                 rt.throw_type_error("Buffer view is detached or out of bounds");
                 return Err(JsThrow);
             };
@@ -1064,10 +1064,9 @@ fn sync_single_memory_from_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()
     let byte_len = (cur_pages as usize).saturating_mul(65536);
     if cur_pages != old_pages {
         if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(old_buf).kind {
-            ab.detached = true;
-            ab.wasm_memory = None;
-            ab.data = Vec::new();
+            (ab.detached, ab.wasm_memory, ab.data) = (true, None, Vec::new());
         }
+        rt.heap.sync_typed_array_views(old_buf);
         let mut data = match try_alloc_zeroed_bytes(byte_len) {
             Some(d) => d,
             None => {
@@ -2129,33 +2128,33 @@ pub fn wasm_memory_grow(
     let target_pages = old_pages.saturating_add(delta);
     let target_bytes = (target_pages as usize).saturating_mul(65536);
     if delta > 0 {
-        let can_reserve =
-            if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(old_buf).kind {
-                ab.data
-                    .try_reserve_exact(target_bytes.saturating_sub(ab.data.len()))
-                    .is_ok()
-            } else {
-                true
-            };
+        let can_reserve = match &mut rt.heap.get_object_mut(old_buf).kind {
+            ObjectKind::ArrayBuffer(ab) => ab
+                .data
+                .try_reserve_exact(target_bytes.saturating_sub(ab.data.len()))
+                .is_ok(),
+            _ => true,
+        };
         if !can_reserve {
             let saved = rt.shadow.sp();
             if rt.try_root_push(JsValue::from_object(r)).is_some() {
                 rt.gc_collect();
                 rt.shadow.pop_to(saved);
             }
-            let retry_ok =
-                if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(old_buf).kind {
-                    ab.data
-                        .try_reserve_exact(target_bytes.saturating_sub(ab.data.len()))
-                        .is_ok()
-                } else {
-                    true
-                };
+            let retry_ok = match &mut rt.heap.get_object_mut(old_buf).kind {
+                ObjectKind::ArrayBuffer(ab) => ab
+                    .data
+                    .try_reserve_exact(target_bytes.saturating_sub(ab.data.len()))
+                    .is_ok(),
+                _ => true,
+            };
             if !retry_ok {
                 rt.throw_range_error("WebAssembly.Memory.grow exceeds memory limit");
                 return Err(JsThrow);
             }
         }
+        // `try_reserve_exact` may have reallocated `old_buf`'s backing Vec.
+        rt.heap.sync_typed_array_views(old_buf);
     }
     let old_pages = if let Some(hid) = host_id {
         sync_single_memory_to_host(rt, r);
@@ -2183,6 +2182,7 @@ pub fn wasm_memory_grow(
         }
         _ => Vec::new(),
     };
+    rt.heap.sync_typed_array_views(old_buf);
     let new_bytes = (new_pages as usize).saturating_mul(65536);
     if new_bytes > data.len() && data.try_reserve_exact(new_bytes - data.len()).is_err() {
         rt.throw_range_error("WebAssembly.Memory.grow exceeds memory limit");

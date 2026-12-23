@@ -1327,7 +1327,7 @@ impl Runtime {
         if let ObjectKind::TypedArray(ta) = &obj.kind
             && let Some(key_str) = self.interner.try_get(key)
             && let Some(idx) = parse_array_index_str(key_str)
-            && idx < crate::typed_array::typed_array_effective_len(&self.heap, **ta)
+            && idx < crate::typed_array::typed_array_effective_len(&self.heap, *ta)
         {
             return true;
         }
@@ -1729,7 +1729,7 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                let len = crate::typed_array::typed_array_effective_len(&self.heap, **ta);
+                let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
                 for i in 0..len {
                     array_indices.push(i);
                 }
@@ -1861,7 +1861,7 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                let len = crate::typed_array::typed_array_effective_len(&self.heap, **ta);
+                let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
                 for i in 0..len {
                     idx_keys.push((i, JsString::from(i.to_string())));
                 }
@@ -1993,7 +1993,7 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                (0..crate::typed_array::typed_array_effective_len(&self.heap, **ta)).collect()
+                (0..crate::typed_array::typed_array_effective_len(&self.heap, *ta)).collect()
             }
             ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
                 let s_ref = inner.as_string_ref().unwrap();
@@ -2483,7 +2483,7 @@ impl Runtime {
             if let ObjectKind::TypedArray(ta) = &self.heap.get_object(obj_ref).kind
                 && let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < crate::typed_array::typed_array_effective_len(&self.heap, **ta)
+                && idx < crate::typed_array::typed_array_effective_len(&self.heap, *ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
                 let d = self.alloc_ordinary_object();
@@ -2579,7 +2579,7 @@ impl Runtime {
             if let ObjectKind::TypedArray(ta) = &self.heap.get_object(obj_ref).kind
                 && let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < crate::typed_array::typed_array_effective_len(&self.heap, **ta)
+                && idx < crate::typed_array::typed_array_effective_len(&self.heap, *ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
                 let d = self.alloc_ordinary_object();
