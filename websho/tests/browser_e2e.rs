@@ -23,8 +23,8 @@ use websho::compositor::{BG_WHITE, Compositor, SCALE_ONE, decode_image_isolated}
 use websho::page::{BrowserConfig, BrowserPage, ScreenshotOptions};
 use websho::protocol::{
     BrowserEnvelope, BrowserRequest, ClickReq, CloseReq, EvalReq, GetComputedStyleReq,
-    GetCookiesReq, GetHtmlReq, GetStorageReq, NavigateReq, QuerySelectorReq, browser_envelope,
-    browser_event, browser_request, browser_response,
+    GetCookiesReq, GetHtmlReq, GetStorageReq, NavigateReq, QuerySelectorReq, ScreenshotReq,
+    browser_envelope, browser_event, browser_request, browser_response,
 };
 use websho::ws_server::{
     WS_OP_BINARY, WS_OP_CONT, WS_OP_PING, WS_OP_PONG, WsAuthConfig, WsControlServer,
@@ -1319,4 +1319,162 @@ fn screenshot_viewport_full_page_scale_transparent_selector_and_images_with_host
     page.close();
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
+}
+
+#[test]
+fn websocket_protobuf_v1_screenshot_rpc_modes_and_errors() {
+    let cfg = BrowserConfig {
+        viewport_w: 100,
+        viewport_h: 60,
+        ..BrowserConfig::default()
+    };
+    let ws = WsControlServer::bind("127.0.0.1:0", cfg).expect("bind ws screenshot server");
+    let ws_addr = ws.local_addr().expect("ws addr");
+    let srv_thread = thread::spawn(move || {
+        ws.accept_one().expect("accept screenshot ws client");
+    });
+
+    let mut client = TcpStream::connect(ws_addr).expect("connect ws");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let upgrade = format!(
+        "GET / HTTP/1.1\r\nHost: {ws_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    client.write_all(upgrade.as_bytes()).expect("send upgrade");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).expect("read upgrade head");
+        head.push(byte[0]);
+    }
+    let head_str = String::from_utf8_lossy(&head);
+    assert!(head_str.contains("101 Switching Protocols"), "{head_str}");
+    assert!(head_str.contains(&compute_ws_accept(key)));
+
+    let send_rpc =
+        |stream: &mut TcpStream, req: BrowserRequest| -> websho::protocol::BrowserResponse {
+            write_ws_frame(stream, WS_OP_BINARY, &req.encode_to_vec(), true).expect("send rpc");
+            loop {
+                let (op, payload) = read_ws_message(stream, false)
+                    .expect("read ws")
+                    .expect("ws frame");
+                assert_eq!(op, WS_OP_BINARY);
+                let env = BrowserEnvelope::decode(payload.as_slice()).expect("decode env");
+                if let Some(browser_envelope::Kind::Response(resp)) = env.kind {
+                    return resp;
+                }
+            }
+        };
+
+    // Navigate to a styled data: page.
+    let nav_resp = send_rpc(
+        &mut client,
+        BrowserRequest {
+            id: 1,
+            command: Some(browser_request::Command::Navigate(NavigateReq {
+                url: "data:text/html,<style>body{margin:0}#card{width:30px;height:20px;background:rgb(12,34,56)}#tail{height:120px}</style><div id=card></div><div id=tail></div>".to_owned(),
+            })),
+        },
+    );
+    assert!(nav_resp.error.is_empty(), "nav err: {}", nav_resp.error);
+
+    // 1. Default scale (0.0 -> 1.0) viewport screenshot.
+    let vp_resp = send_rpc(
+        &mut client,
+        BrowserRequest {
+            id: 2,
+            command: Some(browser_request::Command::Screenshot(ScreenshotReq {
+                full_page: false,
+                scale: 0.0,
+                omit_background: false,
+                selector: String::new(),
+            })),
+        },
+    );
+    assert!(vp_resp.error.is_empty(), "vp err: {}", vp_resp.error);
+    let Some(browser_response::Result::Screenshot(vp)) = vp_resp.result else {
+        panic!("expected ScreenshotResp");
+    };
+    assert_eq!((vp.width, vp.height), (100, 60));
+    let dec_vp = decode_image_isolated(&vp.png).expect("decode ws vp png");
+    assert_eq!(&dec_vp.rgba[0..4], &[12, 34, 56, 255]);
+
+    // 2. Selector crop + 2x scale + transparent background.
+    let crop_resp = send_rpc(
+        &mut client,
+        BrowserRequest {
+            id: 3,
+            command: Some(browser_request::Command::Screenshot(ScreenshotReq {
+                full_page: false,
+                scale: 2.0,
+                omit_background: true,
+                selector: "#card".to_owned(),
+            })),
+        },
+    );
+    assert!(crop_resp.error.is_empty(), "crop err: {}", crop_resp.error);
+    let Some(browser_response::Result::Screenshot(crop)) = crop_resp.result else {
+        panic!("expected ScreenshotResp");
+    };
+    assert_eq!((crop.width, crop.height), (60, 40));
+    let dec_crop = decode_image_isolated(&crop.png).expect("decode ws crop png");
+    assert!(
+        dec_crop
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&px| px == [12, 34, 56, 255])
+    );
+
+    // 3. Full-page screenshot captures total height >= 140.
+    let full_resp = send_rpc(
+        &mut client,
+        BrowserRequest {
+            id: 4,
+            command: Some(browser_request::Command::Screenshot(ScreenshotReq {
+                full_page: true,
+                scale: 1.0,
+                omit_background: false,
+                selector: String::new(),
+            })),
+        },
+    );
+    assert!(full_resp.error.is_empty(), "full err: {}", full_resp.error);
+    let Some(browser_response::Result::Screenshot(full)) = full_resp.result else {
+        panic!("expected ScreenshotResp");
+    };
+    assert_eq!(full.width, 100);
+    assert!(
+        full.height >= 140,
+        "expected full height >= 140, got {}",
+        full.height
+    );
+
+    // 4. Unknown selector returns RPC error without closing session.
+    let err_resp = send_rpc(
+        &mut client,
+        BrowserRequest {
+            id: 5,
+            command: Some(browser_request::Command::Screenshot(ScreenshotReq {
+                full_page: false,
+                scale: 1.0,
+                omit_background: false,
+                selector: "#missing".to_owned(),
+            })),
+        },
+    );
+    assert!(!err_resp.error.is_empty());
+
+    let close_resp = send_rpc(
+        &mut client,
+        BrowserRequest {
+            id: 6,
+            command: Some(browser_request::Command::Close(CloseReq {})),
+        },
+    );
+    assert!(close_resp.error.is_empty());
+    srv_thread.join().expect("ws screenshot server finished");
 }

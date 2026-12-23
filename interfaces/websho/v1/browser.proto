@@ -15,6 +15,7 @@ message BrowserRequest {
     GetCookiesReq get_cookies = 8;
     GetStorageReq get_storage = 9;
     CloseReq close = 10;
+    ScreenshotReq screenshot = 11;
   }
 }
 
@@ -39,6 +40,7 @@ message BrowserResponse {
     GetCookiesResp get_cookies = 9;
     GetStorageResp get_storage = 10;
     CloseResp close = 11;
+    ScreenshotResp screenshot = 12;
   }
 }
 
@@ -115,6 +117,19 @@ message GetStorageResp {
 message CloseReq {}
 
 message CloseResp {}
+
+message ScreenshotReq {
+  bool full_page = 1;
+  float scale = 2; // 0 defaults to 1.0
+  bool omit_background = 3;
+  string selector = 4; // empty captures viewport or full page
+}
+
+message ScreenshotResp {
+  bytes png = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+}
 
 message ConsoleEvent {
   string level = 1;

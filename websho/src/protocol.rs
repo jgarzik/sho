@@ -12,7 +12,7 @@ pub struct BrowserRequest {
     pub id: u64,
     #[prost(
         oneof = "browser_request::Command",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
     )]
     pub command: Option<browser_request::Command>,
 }
@@ -22,7 +22,7 @@ pub mod browser_request {
 
     use super::{
         ClickReq, CloseReq, EvalReq, GetComputedStyleReq, GetCookiesReq, GetHtmlReq, GetStorageReq,
-        NavigateReq, QuerySelectorReq,
+        NavigateReq, QuerySelectorReq, ScreenshotReq,
     };
 
     #[derive(Clone, PartialEq, Oneof)]
@@ -45,6 +45,8 @@ pub mod browser_request {
         GetStorage(GetStorageReq),
         #[prost(message, tag = "10")]
         Close(CloseReq),
+        #[prost(message, tag = "11")]
+        Screenshot(ScreenshotReq),
     }
 }
 
@@ -78,7 +80,7 @@ pub struct BrowserResponse {
     pub error: String,
     #[prost(
         oneof = "browser_response::Result",
-        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11"
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
     )]
     pub result: Option<browser_response::Result>,
 }
@@ -88,7 +90,7 @@ pub mod browser_response {
 
     use super::{
         ClickResp, CloseResp, EvalResp, GetComputedStyleResp, GetCookiesResp, GetHtmlResp,
-        GetStorageResp, NavigateResp, QuerySelectorResp,
+        GetStorageResp, NavigateResp, QuerySelectorResp, ScreenshotResp,
     };
 
     #[derive(Clone, PartialEq, Oneof)]
@@ -111,6 +113,8 @@ pub mod browser_response {
         GetStorage(GetStorageResp),
         #[prost(message, tag = "11")]
         Close(CloseResp),
+        #[prost(message, tag = "12")]
+        Screenshot(ScreenshotResp),
     }
 }
 
@@ -238,6 +242,28 @@ pub struct CloseReq {}
 pub struct CloseResp {}
 
 #[derive(Clone, PartialEq, Message)]
+pub struct ScreenshotReq {
+    #[prost(bool, tag = "1")]
+    pub full_page: bool,
+    #[prost(float, tag = "2")]
+    pub scale: f32,
+    #[prost(bool, tag = "3")]
+    pub omit_background: bool,
+    #[prost(string, tag = "4")]
+    pub selector: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ScreenshotResp {
+    #[prost(bytes = "vec", tag = "1")]
+    pub png: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub width: u32,
+    #[prost(uint32, tag = "3")]
+    pub height: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct ConsoleEvent {
     #[prost(string, tag = "1")]
     pub level: String,
@@ -251,7 +277,8 @@ mod tests {
 
     use super::{
         BrowserEnvelope, BrowserEvent, BrowserRequest, BrowserResponse, ConsoleEvent, NavigateReq,
-        NavigateResp, browser_envelope, browser_event, browser_request, browser_response,
+        NavigateResp, ScreenshotReq, ScreenshotResp, browser_envelope, browser_event,
+        browser_request, browser_response,
     };
 
     #[test]
@@ -293,6 +320,36 @@ mod tests {
         assert_eq!(
             BrowserEnvelope::decode(ev_bytes.as_slice()).expect("decode event"),
             ev
+        );
+
+        let shot_req = BrowserRequest {
+            id: 8,
+            command: Some(browser_request::Command::Screenshot(ScreenshotReq {
+                full_page: true,
+                scale: 2.0,
+                omit_background: true,
+                selector: "#hero".to_owned(),
+            })),
+        };
+        assert_eq!(
+            BrowserRequest::decode(shot_req.encode_to_vec().as_slice()).expect("decode shot req"),
+            shot_req
+        );
+
+        let shot_env = BrowserEnvelope {
+            kind: Some(browser_envelope::Kind::Response(BrowserResponse {
+                id: 8,
+                error: String::new(),
+                result: Some(browser_response::Result::Screenshot(ScreenshotResp {
+                    png: vec![0x89, b'P', b'N', b'G'],
+                    width: 200,
+                    height: 100,
+                })),
+            })),
+        };
+        assert_eq!(
+            BrowserEnvelope::decode(shot_env.encode_to_vec().as_slice()).expect("decode shot env"),
+            shot_env
         );
     }
 }

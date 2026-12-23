@@ -24,12 +24,12 @@ use sho_http::{
     HeadParseOpts, MAX_HTTP_HEADER_BYTES, MAX_SAFE_INT_U64, has_conn_token, parse_head,
 };
 
-use crate::page::{BrowserConfig, BrowserPage};
+use crate::page::{BrowserConfig, BrowserPage, ScreenshotOptions};
 use crate::protocol::{
     BrowserEnvelope, BrowserEvent, BrowserRequest, BrowserResponse, ClickResp, CloseResp,
     ConsoleEvent, EvalResp, GetComputedStyleResp, GetCookiesResp, GetHtmlResp, GetStorageResp,
-    NavigateResp, QuerySelectorResp, browser_envelope, browser_event, browser_request,
-    browser_response,
+    NavigateResp, QuerySelectorResp, ScreenshotResp, browser_envelope, browser_event,
+    browser_request, browser_response,
 };
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -592,6 +592,23 @@ fn dispatch_request(page: &mut BrowserPage, payload: &[u8]) -> (BrowserResponse,
         browser_request::Command::Close(_) => {
             close_after = true;
             Ok(browser_response::Result::Close(CloseResp {}))
+        }
+        browser_request::Command::Screenshot(r) => {
+            let scale = if r.scale == 0.0 { 1.0 } else { r.scale };
+            let selector = (!r.selector.is_empty()).then_some(r.selector);
+            page.screenshot(&ScreenshotOptions {
+                full_page: r.full_page,
+                scale,
+                omit_background: r.omit_background,
+                selector,
+            })
+            .map(|shot| {
+                browser_response::Result::Screenshot(ScreenshotResp {
+                    png: shot.png,
+                    width: shot.width,
+                    height: shot.height,
+                })
+            })
         }
     };
 

@@ -33,17 +33,13 @@ for multi-origin untrusted web content without changing guest WASM code:
 ## 3. Expanding `websho` and `shomado` browser modules
 
 The Browser MVP foundation (`wasm/js --features browser` Web IDL DOM/Events/
-CSS/MutationObserver/DOMParser/live `<script>` + `document.write()` passing
-100% of upstream `html5lib-tests` `scripted_*.dat`, plus the default-deny
-`websho` CLI and WebSocket + Protobuf v1 server under
-`interfaces/websho/v1/browser.proto`) is in place. Remaining browser milestones:
+CSS/CSSOM View geometry/MutationObserver/DOMParser/live `<script>` +
+`document.write()` passing 100% of upstream `html5lib-tests` `scripted_*.dat`,
+plus the default-deny `websho` CLI with `--screenshot`, isolated host
+compositor, and WebSocket + Protobuf v1 server under
+`interfaces/websho/v1/browser.proto`) is in place. Remaining browser
+milestones:
 
-- **Connect the visual pipeline to `websho`:** `wasm/{layout,font,image,raster}`
-  render HTML to PNG on their own (see
-  [doc/visual-pipeline.md](visual-pipeline.md)). Bind geometry to
-  `getBoundingClientRect`, `offset*`, `client*`, `scroll*`, `elementFromPoint`,
-  and `getComputedStyle` lengths, add `--screenshot`, and share the
-  user-agent stylesheet in `wasm/css` instead of a second one in `browser.js`.
 - **Layout and text coverage:** Bidirectional text and complex-script shaping,
   `@font-face`, `@import`, counters, multi-column layout, subgrid, and
   percentage heights in table cells.
