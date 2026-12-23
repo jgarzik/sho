@@ -2043,3 +2043,152 @@ console.log("CTOR_IC_6A1_OK");
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "CTOR_IC_6A1_OK\n");
 }
+
+#[test]
+fn inline_class_fields_shape_and_define_semantics() {
+    let dir = TempDir::new("shojs_ic_6a2");
+    let script = dir.path().join("class_fields.js");
+    fs::write(
+        &script,
+        r#"
+const assert = require("node:assert");
+
+// 1. 4-field pure-constant base class (inline WASM fast path + fast_reg ctor).
+class Fields4 {
+  a = 1;
+  b = -2;
+  c = true;
+  d = null;
+}
+let sum4 = 0;
+for (let i = 0; i < 3000; i++) {
+  const f = new Fields4();
+  sum4 += f.a + f.b;
+  if (i === 2999) {
+    assert.strictEqual(f.c, true);
+    assert.strictEqual(f.d, null);
+    assert.deepStrictEqual(Object.keys(f), ["a", "b", "c", "d"]);
+  }
+}
+assert.strictEqual(sum4, -3000);
+
+// 2. 4-field TypeScript-style class with constructor overwriting all 4 fields.
+class Slice {
+  buf;
+  off;
+  len;
+  cap;
+  constructor(buf, off, len, cap) {
+    this.buf = buf;
+    this.off = off;
+    this.len = len;
+    this.cap = cap;
+  }
+}
+for (let i = 0; i < 1000; i++) {
+  const s = new Slice("x", i, i + 1, i + 2);
+  assert.strictEqual(s.buf, "x");
+  assert.strictEqual(s.off, i);
+  assert.strictEqual(s.len, i + 1);
+  assert.strictEqual(s.cap, i + 2);
+}
+
+// 3. >4-field (8-field) base class with strings & primitives (`InitFieldsShape` bulk path).
+class Wide8 {
+  f0 = 0;
+  f1 = "hello";
+  f2;
+  f3 = false;
+  f4 = null;
+  f5 = 5;
+  f6 = "world";
+  f7 = -7;
+}
+for (let i = 0; i < 500; i++) {
+  const w = new Wide8();
+  assert.strictEqual(w.f0, 0);
+  assert.strictEqual(w.f1, "hello");
+  assert.strictEqual(w.f2, undefined);
+  assert.strictEqual(w.f3, false);
+  assert.strictEqual(w.f4, null);
+  assert.strictEqual(w.f5, 5);
+  assert.strictEqual(w.f6, "world");
+  assert.strictEqual(w.f7, -7);
+}
+assert.deepStrictEqual(Object.keys(new Wide8()), ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"]);
+
+// 4. [[DefineOwnProperty]] semantics: prototype setters MUST NOT be invoked by fields.
+let setterCalled = 0;
+class ShadowBase {
+  x = 10;
+  y = 20;
+}
+Object.defineProperty(ShadowBase.prototype, "x", {
+  set() { setterCalled++; },
+  configurable: true,
+});
+class ShadowSub extends ShadowBase {
+  z = 30;
+}
+Object.defineProperty(ShadowSub.prototype, "y", {
+  set() { setterCalled++; },
+  configurable: true,
+});
+const sb = new ShadowBase();
+assert.strictEqual(sb.x, 10);
+assert.strictEqual(sb.y, 20);
+const ss = new ShadowSub();
+assert.strictEqual(ss.x, 10);
+assert.strictEqual(ss.y, 20);
+assert.strictEqual(ss.z, 30);
+const rc = Reflect.construct(ShadowBase, [], ShadowSub);
+assert.strictEqual(rc.x, 10);
+assert.strictEqual(rc.y, 20);
+assert.strictEqual(Object.getPrototypeOf(rc), ShadowSub.prototype);
+assert.strictEqual(setterCalled, 0);
+
+// 5. Numeric index field key preserves array-index property order.
+class Indexed {
+  b = 2;
+  0 = "zero";
+  a = 1;
+}
+const idx = new Indexed();
+assert.strictEqual(idx[0], "zero");
+assert.deepStrictEqual(Object.keys(idx), ["0", "b", "a"]);
+
+// 6. Non-pure field referencing outer scope (not constructor param) + duplicate field key.
+const outerX = 99;
+class OuterScope {
+  a = outerX;
+  constructor(outerX) {
+    this.b = outerX;
+  }
+}
+const os = new OuterScope(7);
+assert.strictEqual(os.a, 99);
+assert.strictEqual(os.b, 7);
+
+class DupField {
+  x = 1;
+  x = 2;
+}
+assert.strictEqual(new DupField().x, 2);
+
+console.log("CLASS_FIELDS_6A2_OK");
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "inline_class_fields_shape_and_define_semantics failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "CLASS_FIELDS_6A2_OK\n"
+    );
+}

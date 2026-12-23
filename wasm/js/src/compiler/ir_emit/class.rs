@@ -3,16 +3,105 @@
 
 use crate::ast::{
     ArrayElem, AssignTarget, CallArg, ClassElem, ClassElemKind, ClassNode, ExportDefaultKind, Expr,
-    ForEachLeft, ForInit, FuncNode, MemberProp, ObjProp, Pattern, PropKey, Stmt,
+    ForEachLeft, ForInit, FuncNode, MemberProp, ObjProp, Pattern, PropKey, Stmt, UnaryOp,
 };
 use crate::error::CompileResult;
 use crate::fxhash::FxHashSet as HashSet;
+use crate::value::{JsValue, TAG_OBJECT, V_BOOL_FALSE, V_BOOL_TRUE, V_NULL, V_UNDEFINED};
 
 use super::super::capture::{collect_captures_in_expr, expr_has_direct_eval};
 use super::super::{
     ABRUPT_NORMAL, ABRUPT_THROW, CtrlTarget, EnvVarInfo, FuncCompileFlags, FuncCompiler,
-    ModuleCompiler, P_ENV, P_RT, PendingFuncMeta,
+    ModuleCompiler, P_ENV, P_FAST_THIS, P_RT, PendingFuncMeta, SymRef,
 };
+
+/// Compile-time pure constant value for a public instance class field.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) enum PureFieldVal {
+    ConstBits(u64),
+    ConstStr(u32),
+}
+
+/// Static-key, pure-constant public instance field eligible for pre-built shape
+/// initialization directly in a base class constructor prologue.
+#[derive(Clone, Debug)]
+pub(in super::super) struct PureClassField {
+    pub key: String,
+    pub val: PureFieldVal,
+    pub is_index: bool,
+}
+
+const MAX_PURE_INLINE_FIELDS: usize = 32;
+
+fn try_eval_pure_field_init(
+    mc: &mut ModuleCompiler<'_>,
+    init: Option<&Expr>,
+) -> Option<PureFieldVal> {
+    match init {
+        None => Some(PureFieldVal::ConstBits(V_UNDEFINED)),
+        Some(Expr::Null) => Some(PureFieldVal::ConstBits(V_NULL)),
+        Some(Expr::Bool(b)) => Some(PureFieldVal::ConstBits(if *b {
+            V_BOOL_TRUE
+        } else {
+            V_BOOL_FALSE
+        })),
+        Some(Expr::Number(n)) => Some(PureFieldVal::ConstBits(JsValue::from_number(*n).to_bits())),
+        Some(Expr::Unary(UnaryOp::Neg, inner)) => {
+            if let Expr::Number(n) = inner.as_ref() {
+                Some(PureFieldVal::ConstBits(JsValue::from_number(-*n).to_bits()))
+            } else {
+                None
+            }
+        }
+        Some(Expr::Unary(UnaryOp::Pos, inner)) => {
+            if let Expr::Number(n) = inner.as_ref() {
+                Some(PureFieldVal::ConstBits(JsValue::from_number(*n).to_bits()))
+            } else {
+                None
+            }
+        }
+        Some(Expr::Str(s)) => Some(PureFieldVal::ConstStr(mc.intern_js_str_const(s))),
+        _ => None,
+    }
+}
+
+fn try_collect_pure_inline_fields(
+    mc: &mut ModuleCompiler<'_>,
+    elems: &[ClassElem],
+) -> Option<Vec<PureClassField>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::default();
+    for el in elems {
+        let ClassElem::Field {
+            key,
+            init,
+            is_static: false,
+            is_private,
+        } = el
+        else {
+            continue;
+        };
+        if *is_private {
+            return None;
+        }
+        let name = match key {
+            PropKey::Ident(s) => s.clone(),
+            PropKey::Str(s) => s.to_rust_string_lossy(),
+            _ => return None,
+        };
+        if !seen.insert(name.clone()) || out.len() >= MAX_PURE_INLINE_FIELDS {
+            return None;
+        }
+        let val = try_eval_pure_field_init(mc, init.as_ref())?;
+        let is_index = crate::value::parse_array_index_str(&name).is_some();
+        out.push(PureClassField {
+            key: name,
+            val,
+            is_index,
+        });
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
 
 /// Returns true if a function body or parameter list directly reads `new.target`
 /// or `super`, or contains a nested arrow function (which inherits `new.target`
@@ -469,7 +558,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
 
-        let needs_instance_init = has_instance_brand || has_instance_fields;
+        let pure_inline_fields = if !has_super && !has_instance_brand && has_instance_fields {
+            try_collect_pure_inline_fields(self.mc, &class.elems)
+        } else {
+            None
+        };
+        let needs_instance_init =
+            has_instance_brand || (has_instance_fields && pure_inline_fields.is_none());
 
         let mut scope_vars: Vec<(String, bool)> = Vec::new();
         if has_super {
@@ -478,7 +573,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if let Some(name) = &class.name {
             scope_vars.push((name.clone(), true));
         }
-        scope_vars.push(("\0init_fields".to_owned(), false));
+        if needs_instance_init || has_super {
+            scope_vars.push(("\0init_fields".to_owned(), false));
+        }
         if has_instance_brand {
             scope_vars.push(("\0brand".to_owned(), false));
         }
@@ -493,9 +590,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if has_super {
             self.emit_var_init("$super", sup_slot)?;
         }
-        let undef_slot = self.alloc_slot();
-        self.emit_store_undefined(undef_slot);
-        self.emit_var_init("\0init_fields", undef_slot)?;
+        if needs_instance_init || has_super {
+            let undef_slot = self.alloc_slot();
+            self.emit_store_undefined(undef_slot);
+            self.emit_var_init("\0init_fields", undef_slot)?;
+        }
 
         let brand_slot = self.alloc_slot();
         if has_instance_brand {
@@ -539,7 +638,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         };
         let env_snap = self.all_envs_snapshot();
         let direct_snap = self.all_direct_fns_snapshot();
-        let ctor_idx = self.mc.compile_nested_function_full(
+        let allow_fast_reg = !has_super
+            && match &pure_inline_fields {
+                None => true,
+                Some(fs) => {
+                    fs.len() <= crate::gc::INLINE_PROP_SLOTS
+                        && self.mc.rt.is_some()
+                        && fs
+                            .iter()
+                            .all(|f| !f.is_index && matches!(f.val, PureFieldVal::ConstBits(_)))
+                }
+            };
+        let ctor_idx = self.mc.compile_nested_function_with_fields(
             ctor_node,
             &env_snap,
             &direct_snap,
@@ -547,8 +657,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             false,
             false,
             !has_super && needs_instance_init,
-            has_super,
+            !allow_fast_reg,
             None,
+            pure_inline_fields.as_deref(),
         )?;
         let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
         self.body.local_get(P_RT);
@@ -830,5 +941,188 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         self.pop_scope();
         Ok(())
+    }
+
+    /// Emits pre-built shape initialization for pure-constant public instance
+    /// fields directly inside a base class constructor prologue.
+    ///
+    /// For `<= 4` primitive-constant non-index fields in direct mode, stamps
+    /// `obj.shape`, `obj.slots.len`, and `obj.slots.inline[0..N]` directly in
+    /// WASM registers with zero host calls (falling back to `InitFieldsShape`
+    /// only if `this` is non-empty, non-ordinary, or non-extensible).
+    pub(in super::super) fn emit_inline_pure_class_fields(&mut self, fields: &[PureClassField]) {
+        let keys: Vec<SymRef> = fields.iter().map(|f| self.mc.intern_sym(&f.key)).collect();
+        let shape_expr: Result<u32, u32> = if let Some(rt) = self.mc.rt.as_mut() {
+            let shape_id = crate::slab_alloc::with_scratch_paused(|| {
+                let mut sid = crate::gc::ShapeTable::EMPTY;
+                for &s in &keys {
+                    let id = match s {
+                        SymRef::Direct(id) => id,
+                        SymRef::Portable(_) => unreachable!(),
+                    };
+                    sid = rt
+                        .shapes
+                        .transition_add(
+                            sid,
+                            crate::value::SymId(id),
+                            crate::gc::PropertyAttrs::DATA_DEFAULT,
+                        )
+                        .0;
+                }
+                sid
+            });
+            Err(shape_id.0)
+        } else {
+            let sym_idxs: Vec<u32> = keys
+                .iter()
+                .map(|&s| match s {
+                    SymRef::Portable(idx) => idx,
+                    SymRef::Direct(_) => unreachable!(),
+                })
+                .collect();
+            let shape_idx = self.mc.const_shapes.len() as u32;
+            self.mc.const_shapes.push(sym_idxs);
+            Ok(shape_idx)
+        };
+
+        let all_const_bits = fields
+            .iter()
+            .all(|f| !f.is_index && matches!(f.val, PureFieldVal::ConstBits(_)));
+        if let Err(shape_id) = shape_expr
+            && fields.len() <= crate::gc::INLINE_PROP_SLOTS
+            && all_const_bits
+            && !self.is_suspendable()
+        {
+            // Load `this_val` into `self.l_tmp_i64_a`.
+            if self.is_fast_reg {
+                self.body.local_get(P_FAST_THIS);
+            } else {
+                self.body.local_get(self.l_sbase);
+                self.emit_p_this();
+                self.body.i32_const(3);
+                self.body.i32_shl();
+                self.body.i32_add();
+                self.body.i64_load(3, 0);
+            }
+            self.body.local_tee(self.l_tmp_i64_a);
+            self.body.i64_const(32);
+            self.body.i64_shr_u();
+            self.body.i32_wrap_i64();
+            self.body.i32_const(TAG_OBJECT as i32);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+
+            // l_tmp_i32_a = objects_ptr + ((this_val as i32) << OBJ_SLOT_SHIFT)
+            self.body.local_get(P_RT);
+            self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+            self.body.local_get(self.l_tmp_i64_a);
+            self.body.i32_wrap_i64();
+            self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+            self.body.i32_shl();
+            self.body.i32_add();
+            self.body.local_tee(self.l_tmp_i32_a);
+
+            // Guard: shape == EMPTY && kind_tag == 0 && flags == WRITABLE && heap_ptr == 0.
+            self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
+            self.body.i32_const(crate::gc::ShapeTable::EMPTY.0 as i32);
+            self.body.i32_eq();
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+            self.body.i32_eqz();
+            self.body.i32_and();
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_FLAGS_U32);
+            self.body
+                .i32_const(crate::gc::OBJ_FLAGS_WRITABLE_ARRAY as i32);
+            self.body.i32_eq();
+            self.body.i32_and();
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+            self.body.i32_eqz();
+            self.body.i32_and();
+            self.body.if_void();
+            self.wasm_depth += 1;
+
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_const(shape_id as i32);
+            self.body.i32_store(2, crate::gc::OBJ_OFF_SHAPE);
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_const(fields.len() as i32);
+            self.body.i32_store(2, crate::gc::OBJ_OFF_SLOTS_LEN);
+            for (i, f) in fields.iter().enumerate() {
+                let PureFieldVal::ConstBits(bits) = f.val else {
+                    unreachable!();
+                };
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i64_const(bits as i64);
+                self.body
+                    .i64_store(3, crate::gc::OBJ_OFF_SLOTS_INLINE + (i as u32) * 8);
+            }
+
+            self.body.else_op();
+            self.emit_init_fields_shape_call(fields, Err(shape_id));
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.body.else_op();
+            self.emit_init_fields_shape_call(fields, Err(shape_id));
+            self.body.end();
+            self.wasm_depth -= 1;
+            return;
+        }
+
+        self.emit_init_fields_shape_call(fields, shape_expr);
+    }
+
+    fn emit_init_fields_shape_call(
+        &mut self,
+        fields: &[PureClassField],
+        shape_expr: Result<u32, u32>,
+    ) {
+        let this_slot = self.alloc_slot();
+        if self.is_fast_reg {
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(P_FAST_THIS);
+            self.body.i64_store(3, this_slot * 8);
+        } else {
+            self.emit_copy_this_to_rel(this_slot);
+        }
+        let vals_base = self.alloc_temp_block(fields.len() as u32);
+        for (i, f) in fields.iter().enumerate() {
+            let slot = vals_base + i as u32;
+            match f.val {
+                PureFieldVal::ConstBits(bits) => {
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_const(bits as i64);
+                    self.body.i64_store(3, slot * 8);
+                }
+                PureFieldVal::ConstStr(idx) => {
+                    let f_str = self.mc.import_rt(crate::rt_abi::RtFn::ConstStr);
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(self.mc.script_id as i32);
+                    self.body.i32_const(idx as i32);
+                    self.emit_abs_slot(slot);
+                    self.body.call(f_str);
+                }
+            }
+        }
+        let f_init = self.mc.import_rt(crate::rt_abi::RtFn::InitFieldsShape);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(this_slot);
+        match shape_expr {
+            Err(shape_id) => self.body.i32_const(shape_id as i32),
+            Ok(shape_idx) => {
+                let f_sh = self.mc.import_rt(crate::rt_abi::RtFn::ScriptShape);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(shape_idx as i32);
+                self.body.call(f_sh);
+            }
+        }
+        self.emit_abs_slot(vals_base);
+        self.body.i32_const(fields.len() as i32);
+        self.body.call(f_init);
+        self.emit_check_throw();
     }
 }

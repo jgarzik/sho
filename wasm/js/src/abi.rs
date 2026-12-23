@@ -2098,6 +2098,19 @@ pub extern "C" fn js_rt_define_data_prop(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_init_fields_shape(
+    rt_ptr: u32,
+    this_slot: u32,
+    shape_id: u32,
+    vals_base: u32,
+    count: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        rt.init_fields_shape(this_slot, shape_id, vals_base, count)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_define_class_method(
     rt_ptr: u32,
     obj_slot: u32,

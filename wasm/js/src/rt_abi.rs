@@ -202,6 +202,7 @@ define_rt_abi! {
     PrivateSet => js_rt_private_set(u32, u32, u32, u32) -> i32;
     PrivateHas => js_rt_private_has(u32, u32, u32, u32) -> i32;
     DefineDataProp => js_rt_define_data_prop(u32, u32, u32, u32) -> i32;
+    InitFieldsShape => js_rt_init_fields_shape(u32, u32, u32, u32, u32) -> i32;
     DefineClassMethod => js_rt_define_class_method(u32, u32, u32, u32) -> i32;
     ToPropKeyVal => js_rt_to_prop_key_val(u32, u32, u32) -> i32;
     ForInKeys => js_rt_for_in_keys(u32, u32, u32) -> i32;
@@ -258,6 +259,6 @@ mod tests {
             assert!(f.name().starts_with("js_rt_"));
             assert!(seen.insert(f.name()), "duplicate rt abi name {}", f.name());
         }
-        assert_eq!(RtFn::ALL.len(), 123);
+        assert_eq!(RtFn::ALL.len(), 124);
     }
 }

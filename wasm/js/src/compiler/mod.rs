@@ -745,6 +745,34 @@ impl<'a> ModuleCompiler<'a> {
         disallow_fast_reg: bool,
         pre_reserved: Option<(u32, usize, usize, u8)>,
     ) -> CompileResult<u32> {
+        self.compile_nested_function_with_fields(
+            func,
+            outer_envs,
+            outer_direct_fns,
+            is_constructor,
+            is_fn_expr,
+            in_static_class_member,
+            base_ctor_init_fields,
+            disallow_fast_reg,
+            pre_reserved,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_nested_function_with_fields(
+        &mut self,
+        func: &FuncNode,
+        outer_envs: &[Vec<EnvVarInfo>],
+        outer_direct_fns: &HashMap<String, DirectFnInfo>,
+        is_constructor: bool,
+        is_fn_expr: bool,
+        in_static_class_member: bool,
+        base_ctor_init_fields: bool,
+        disallow_fast_reg: bool,
+        pre_reserved: Option<(u32, usize, usize, u8)>,
+        inline_pure_fields: Option<&[ir_emit::class::PureClassField]>,
+    ) -> CompileResult<u32> {
         // ECMA-262 ExpectedArgumentCount: count params before the first default initializer.
         let arity = func
             .params
@@ -862,8 +890,8 @@ impl<'a> ModuleCompiler<'a> {
         };
 
         if let Some((fast_slot_idx, fast_arity, analysis)) = fast_info {
-            let is_leaf = !analysis.has_calls;
-            let fast_body = self.compile_function_body(
+            let is_leaf = !analysis.has_calls && inline_pure_fields.is_none();
+            let fast_body = self.compile_function_body_with_fields(
                 fn_idx,
                 &func.params,
                 None,
@@ -881,6 +909,7 @@ impl<'a> ModuleCompiler<'a> {
                 outer_envs,
                 outer_direct_fns,
                 Some((fast_arity, analysis)),
+                inline_pure_fields,
             )?;
             self.wasm.set_defined_func_body(fast_slot_idx, fast_body);
             let thunk = ic_emit::build_fast_abi_thunk(fast_slot_idx, fast_arity, is_leaf);
@@ -888,7 +917,7 @@ impl<'a> ModuleCompiler<'a> {
             return Ok(fn_idx);
         }
 
-        let body = self.compile_function_body(
+        let body = self.compile_function_body_with_fields(
             fn_idx,
             &func.params,
             func.rest.as_deref(),
@@ -910,6 +939,7 @@ impl<'a> ModuleCompiler<'a> {
             outer_envs,
             outer_direct_fns,
             None,
+            inline_pure_fields,
         )?;
         self.wasm.set_defined_func_body(abi_slot_idx, body);
         Ok(fn_idx)
@@ -922,11 +952,39 @@ impl<'a> ModuleCompiler<'a> {
         params: &[Pattern],
         rest: Option<&Pattern>,
         stmts: &[Stmt],
+        flags: FuncCompileFlags,
+        self_expr_name: Option<&str>,
+        outer_envs: &[Vec<EnvVarInfo>],
+        outer_direct_fns: &HashMap<String, DirectFnInfo>,
+        fast_reg: Option<(u8, capture::FastFuncAnalysis)>,
+    ) -> CompileResult<FuncBody> {
+        self.compile_function_body_with_fields(
+            fn_idx,
+            params,
+            rest,
+            stmts,
+            flags,
+            self_expr_name,
+            outer_envs,
+            outer_direct_fns,
+            fast_reg,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_function_body_with_fields(
+        &mut self,
+        fn_idx: u32,
+        params: &[Pattern],
+        rest: Option<&Pattern>,
+        stmts: &[Stmt],
         mut flags: FuncCompileFlags,
         self_expr_name: Option<&str>,
         outer_envs: &[Vec<EnvVarInfo>],
         outer_direct_fns: &HashMap<String, DirectFnInfo>,
         fast_reg: Option<(u8, capture::FastFuncAnalysis)>,
+        inline_pure_fields: Option<&[ir_emit::class::PureClassField]>,
     ) -> CompileResult<FuncBody> {
         crate::slab_alloc::with_scratch_checkpoint(|| {
             // Analyze names referenced inside nested functions to decide which
@@ -991,6 +1049,7 @@ impl<'a> ModuleCompiler<'a> {
                 self_expr_name,
                 uses_arguments,
                 arrow_uses_this,
+                inline_pure_fields,
             )?;
             let needs_outer_env = fc.needs_outer_env;
             let body = crate::slab_alloc::with_scratch_paused(|| fc.finish())?;
@@ -2740,6 +2799,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Function Body Prologue / Epilogue & Compilation
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_body(
         &mut self,
         params: &[Pattern],
@@ -2748,6 +2808,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self_expr_name: Option<&str>,
         uses_arguments: bool,
         arrow_uses_this: bool,
+        inline_pure_fields: Option<&[ir_emit::class::PureClassField]>,
     ) -> CompileResult<()> {
         // Reserve the prologue placeholder by compiling the body into `self.body`
         // and prepending the exact inline shadow-stack prologue in `finish()`.
@@ -2917,7 +2978,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Base class constructor: initialize instance fields & private brands on `this`
         // before parameter defaults and constructor body per ECMA-262 [[Construct]].
-        if self.base_ctor_init_fields && self.resolve_var("\0init_fields").is_some() {
+        if let Some(pure_fields) = inline_pure_fields {
+            self.emit_inline_pure_class_fields(pure_fields);
+        } else if self.base_ctor_init_fields && self.resolve_var("\0init_fields").is_some() {
             let init_fn_slot = self.alloc_slot();
             let this_copy = self.alloc_slot();
             let dummy_dst = self.alloc_slot();
