@@ -1207,7 +1207,7 @@ impl Store {
         let Some(state) = self.instances.get(inst_idx) else {
             return Err(LinkError::ExportNotFound(format!("instance {}", inst.id)));
         };
-        let total_funcs = opt_compiled.func_ptrs().len();
+        let total_funcs = opt_compiled.func_count();
         if total_funcs != state.func_addrs.len() {
             return Err(LinkError::ExportNotFound("func count mismatch".to_owned()));
         }
@@ -1231,11 +1231,11 @@ impl Store {
         // T1 frames on the call stack continue to resolve stack maps and EH tables.
         self.instances[inst_idx].compiled = Arc::clone(&opt_compiled);
 
-        let func_ptrs = opt_compiled.func_ptrs();
         let clif_deltas = opt_compiled.clif_deltas();
         let mut upgraded_any = false;
 
-        for (func_idx, &entry_ptr) in func_ptrs.iter().enumerate().skip(num_imported) {
+        for func_idx in num_imported..total_funcs {
+            let entry_ptr = opt_compiled.func_ptr(func_idx).expect("checked func_idx");
             let func_addr = self.instances[inst_idx].func_addrs[func_idx];
             let clif_delta = clif_deltas.get(func_idx).copied().unwrap_or(0);
             let clif_entry_ptr = if clif_delta == 0 {
@@ -1548,7 +1548,7 @@ impl Store {
         }
     }
 
-    /// Executes a function by local `(inst, func_idx)` via `inst`'s compiled `func_ptrs`
+    /// Executes a function by local `(inst, func_idx)` via `inst`'s compiled module
     /// (preserving `inst`'s `VmCtx` when invoking a re-exported or imported host callback).
     pub(super) fn exec_instance_func_idx_unchecked(
         &mut self,
@@ -1560,7 +1560,7 @@ impl Store {
         debug_assert_eq!(inst.store_id, self.id);
         let state = &mut self.instances[inst.id as usize];
         let func_addr = state.func_addrs[func_idx as usize];
-        let entry_ptr = state.compiled.func_ptrs()[func_idx as usize];
+        let entry_ptr = state.compiled.func_ptr(func_idx as usize).unwrap();
         let vmctx = &raw mut *state.ctx;
         let mem0_base = state.ctx.mem0_base;
         self.exec_wasm_entry_unchecked(func_addr, entry_ptr, vmctx, mem0_base, args, results)

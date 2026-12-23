@@ -1,5 +1,5 @@
 //! Build-time AOT compilation of WebAssembly modules directly into ELF
-//! `.text`, `.data.rel.ro`, and `.rodata` sections.
+//! `.text` and `.rodata` sections.
 //!
 //! Downstream Rust binaries (such as `shojs`) add `shoken` to both
 //! `[dependencies]` and `[build-dependencies]`, invoke [`emit_builtin`] inside
@@ -42,7 +42,7 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 13); // format version
+    h = fnv_mix(h, 14); // format version
     h = fnv_mix(h, crate::memory::GUARD_SLAB_BYTES as u64);
     h = fnv_mix(h, size_of::<ValSlot>() as u64);
     h = fnv_mix(h, offset_of!(ValSlot, lo) as u64);
@@ -327,8 +327,7 @@ pub struct StaticModuleData {
     pub abi_version: u64,
     pub code_start: *const u8,
     pub code_len: usize,
-    pub func_ptrs_ptr: *const *const u8,
-    pub func_count: usize,
+    pub func_offsets: &'static [u32],
     pub clif_deltas: &'static [i32],
     pub traps: &'static [TrapSite],
     pub fuel_in_r13: bool,
@@ -359,26 +358,24 @@ pub struct StaticModuleData {
     pub max_results: usize,
 }
 
-// SAFETY: `code_start` points to an immutable `'static` ELF `.text` section and
-// `func_ptrs_ptr` points to a linker-relocated immutable `.data.rel.ro` table.
+// SAFETY: `code_start` points to an immutable `'static` ELF `.text` section
+// and all remaining fields are immutable `'static` slices or plain values.
 unsafe impl Send for StaticModuleData {}
-// SAFETY: `StaticModuleData` contains only immutable `'static` slices and function pointers.
+// SAFETY: `StaticModuleData` contains only immutable `'static` slices and a read-only code pointer.
 unsafe impl Sync for StaticModuleData {}
 
 impl StaticModuleData {
-    /// Returns the linker-resolved function pointer slice.
-    ///
-    /// Precondition: `self` must be a compiler-generated descriptor produced by
-    /// [`emit_builtin`] whose `func_ptrs_ptr` points to a valid `'static` table
-    /// of `self.func_count` pointers.
+    /// Returns the number of compiled functions (imports followed by locals).
     #[inline]
-    pub fn func_ptrs(&self) -> &'static [*const u8] {
-        if self.func_count == 0 {
-            &[]
-        } else {
-            // SAFETY: Generated `.data.rel.ro` table has `self.func_count` valid pointers.
-            unsafe { std::slice::from_raw_parts(self.func_ptrs_ptr, self.func_count) }
-        }
+    pub fn func_count(&self) -> usize {
+        self.func_offsets.len()
+    }
+
+    /// Resolves the executable entry pointer for `idx` relative to [`Self::code_start`].
+    #[inline]
+    pub fn func_ptr(&self, idx: usize) -> Option<*const u8> {
+        let &off = self.func_offsets.get(idx)?;
+        Some(self.code_start.wrapping_add(off as usize))
     }
 
     /// Resolves an export by name using binary search on compile-time sorted `.rodata`.
@@ -613,9 +610,8 @@ fn emit_asm_sections(
     pic: &PicCompilation,
     code_bin_str: &str,
     data_bin_str: &str,
-) -> Result<(String, String), AotError> {
+) -> Result<String, AotError> {
     let code_sym = format!("__shoken_builtin_{name}_code");
-    let ptrs_sym = format!("__shoken_builtin_{name}_func_ptrs");
     let code_bin_escaped = escape_asm_string(code_bin_str)?;
     writeln!(src, "::core::arch::global_asm!(").unwrap();
     writeln!(
@@ -634,42 +630,18 @@ fn emit_asm_sections(
     }
     writeln!(src, "    \".size {code_sym}, . - {code_sym}\",").unwrap();
     writeln!(src, "    \".popsection\",").unwrap();
-    if !pic.func_offsets.is_empty() {
-        writeln!(
-            src,
-            "    \".pushsection .data.rel.ro.shoken_builtin_{name},\\\"aw\\\",@progbits\","
-        )
-        .unwrap();
-        writeln!(src, "    \".balign 8\",").unwrap();
-        writeln!(src, "    \".globl {ptrs_sym}\",").unwrap();
-        writeln!(src, "    \".hidden {ptrs_sym}\",").unwrap();
-        writeln!(src, "    \"{ptrs_sym}:\",").unwrap();
-        for off in &pic.func_offsets {
-            writeln!(src, "    \".quad {code_sym} + {}\",", off.as_usize()).unwrap();
-        }
-        writeln!(src, "    \".size {ptrs_sym}, . - {ptrs_sym}\",").unwrap();
-        writeln!(src, "    \".popsection\",").unwrap();
-    }
     writeln!(src, ");").unwrap();
 
     let code_arr_len = pic.code.len().max(1);
     writeln!(src, "unsafe extern \"C\" {{").unwrap();
     writeln!(src, "    static {code_sym}: [u8; {code_arr_len}];").unwrap();
-    if !pic.func_offsets.is_empty() {
-        writeln!(
-            src,
-            "    static {ptrs_sym}: [*const u8; {}];",
-            pic.func_offsets.len()
-        )
-        .unwrap();
-    }
     writeln!(src, "}}").unwrap();
     writeln!(
         src,
         "static DATA_BLOB: &[u8] = include_bytes!({data_bin_str:?});"
     )
     .unwrap();
-    Ok((code_sym, ptrs_sym))
+    Ok(code_sym)
 }
 
 fn emit_metadata_tables(
@@ -677,7 +649,19 @@ fn emit_metadata_tables(
     validated: &ValidatedModule,
     pic: &PicCompilation,
     folded: &FoldedAotModule<'_>,
-) {
+) -> Result<(), AotError> {
+    writeln!(src, "static FUNC_OFFSETS: &[u32] = &[").unwrap();
+    for chunk in pic.func_offsets.chunks(16) {
+        write!(src, "    ").unwrap();
+        for off in chunk {
+            let off_u32 = u32::try_from(off.as_usize())
+                .map_err(|_| CompileError::LimitExceeded("AOT code offset exceeds u32::MAX"))?;
+            write!(src, "{off_u32},").unwrap();
+        }
+        writeln!(src).unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
     let module = validated.module();
     writeln!(src, "static TYPES: &[::shoken::aot::StaticFuncType] = &[").unwrap();
     for st in &module.types {
@@ -961,22 +945,17 @@ fn emit_metadata_tables(
         }
     }
     writeln!(src, "];").unwrap();
+    Ok(())
 }
 
 fn emit_static_module_descriptor(
     src: &mut String,
     code_sym: &str,
-    ptrs_sym: &str,
     pic: &PicCompilation,
     start: Option<u32>,
     max_params: usize,
     max_results: usize,
 ) {
-    let func_ptrs_expr = if pic.func_offsets.is_empty() {
-        "::core::ptr::null()".to_owned()
-    } else {
-        format!("(&raw const {ptrs_sym}).cast::<*const u8>()")
-    };
     writeln!(
         src,
         "pub static STATIC_MODULE: ::shoken::aot::StaticModuleData = ::shoken::aot::StaticModuleData {{"
@@ -985,8 +964,7 @@ fn emit_static_module_descriptor(
     writeln!(src, "    abi_version: {:#x}u64,", AOT_ABI_VERSION).unwrap();
     writeln!(src, "    code_start: (&raw const {code_sym}).cast::<u8>(),").unwrap();
     writeln!(src, "    code_len: {},", pic.code.len()).unwrap();
-    writeln!(src, "    func_ptrs_ptr: {func_ptrs_expr},").unwrap();
-    writeln!(src, "    func_count: {},", pic.func_offsets.len()).unwrap();
+    writeln!(src, "    func_offsets: FUNC_OFFSETS,").unwrap();
     writeln!(src, "    clif_deltas: CLIF_DELTAS,").unwrap();
     writeln!(src, "    traps: TRAPS,").unwrap();
     writeln!(src, "    fuel_in_r13: {},", pic.fuel_in_r13).unwrap();
@@ -1033,7 +1011,7 @@ fn emit_static_module_descriptor(
     writeln!(src, "    ::std::sync::Arc::clone(CACHED.get_or_init(|| {{").unwrap();
     writeln!(
         src,
-        "        // SAFETY: Generated `.text` and `.data.rel.ro` symbols are linked into this binary."
+        "        // SAFETY: Generated `.text` and `.rodata` symbols are linked into this binary."
     )
     .unwrap();
     writeln!(
@@ -1113,12 +1091,11 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "#[allow(dead_code)]").unwrap();
     writeln!(src, "const _AOT_CODE_HASH: u64 = {code_hash:#018x}u64;").unwrap();
 
-    let (code_sym, ptrs_sym) = emit_asm_sections(&mut src, name, &pic, code_bin_str, data_bin_str)?;
-    emit_metadata_tables(&mut src, &validated, &pic, &folded);
+    let code_sym = emit_asm_sections(&mut src, name, &pic, code_bin_str, data_bin_str)?;
+    emit_metadata_tables(&mut src, &validated, &pic, &folded)?;
     emit_static_module_descriptor(
         &mut src,
         &code_sym,
-        &ptrs_sym,
         &pic,
         validated.module().start,
         folded.max_params,
@@ -1337,7 +1314,8 @@ mod tests {
         let rs_path = emit_builtin_from_bytes("sample_add", wasm, &tmp).expect("emit_builtin");
         let rs = fs::read_to_string(&rs_path).expect("read generated rs");
         assert!(rs.contains(".pushsection .text.shoken_builtin_sample_add"));
-        assert!(rs.contains(".pushsection .data.rel.ro.shoken_builtin_sample_add"));
+        assert!(!rs.contains(".data.rel.ro"));
+        assert!(rs.contains("static FUNC_OFFSETS: &[u32]"));
         assert!(rs.contains("STATIC_MODULE"));
         assert!(rs.contains("name: \"add\""));
         assert!(tmp.join("shoken_builtin_sample_add_code.bin").exists());
@@ -1372,10 +1350,10 @@ mod tests {
         let pic = compile_to_pic(&vm, CompileConfig::default()).unwrap();
         // Publish PIC bytes once into a leaked `'static` RX arena to simulate ELF `.text`.
         let arena: &'static CodeArena = Box::leak(Box::new(CodeArena::publish(&pic.code).unwrap()));
-        let ptrs: &'static [*const u8] = Box::leak(
+        let offsets: &'static [u32] = Box::leak(
             pic.func_offsets
                 .iter()
-                .map(|&off| arena.ptr_at(off))
+                .map(|off| u32::try_from(off.as_usize()).unwrap())
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         );
@@ -1394,8 +1372,7 @@ mod tests {
             abi_version: AOT_ABI_VERSION,
             code_start: arena.base(),
             code_len: arena.code_len(),
-            func_ptrs_ptr: ptrs.as_ptr(),
-            func_count: ptrs.len(),
+            func_offsets: offsets,
             clif_deltas: &[],
             traps: &[],
             fuel_in_r13: true,
@@ -1424,7 +1401,7 @@ mod tests {
             max_results: 4,
         }));
 
-        // SAFETY: `static_data` is a freshly constructed valid `StaticCompiledData` fixture.
+        // SAFETY: `static_data` is a freshly constructed valid `StaticModuleData` fixture.
         let compiled =
             unsafe { CompiledModule::from_static(static_data) }.expect("valid static module");
         assert!(compiled.is_static());
@@ -1440,8 +1417,7 @@ mod tests {
             abi_version: AOT_ABI_VERSION ^ 1,
             code_start: arena.base(),
             code_len: arena.code_len(),
-            func_ptrs_ptr: ptrs.as_ptr(),
-            func_count: ptrs.len(),
+            func_offsets: offsets,
             clif_deltas: &[],
             traps: &[],
             fuel_in_r13: true,
@@ -1473,6 +1449,46 @@ mod tests {
             // SAFETY: `bad_data` is a valid `'static` descriptor intentionally testing ABI mismatch.
             unsafe { CompiledModule::from_static(bad_data) },
             Err(CompileError::AbiVersionMismatch { .. })
+        ));
+
+        // Out-of-bounds function offset must fail explicitly.
+        let oob_offsets: &'static [u32] = Box::leak(Box::new([arena.code_len() as u32]));
+        let oob_data: &'static StaticModuleData = Box::leak(Box::new(StaticModuleData {
+            abi_version: AOT_ABI_VERSION,
+            code_start: arena.base(),
+            code_len: arena.code_len(),
+            func_offsets: oob_offsets,
+            clif_deltas: &[],
+            traps: &[],
+            fuel_in_r13: true,
+            epoch_preemption: false,
+            types: TYPES,
+            func_types: FUNC_TYPES,
+            imports: &[],
+            exports: EXPORTS,
+            export_name_order: &[0],
+            memories: &[],
+            tables: &[],
+            tags: &[],
+            globals: &[],
+            try_tables: &[],
+            try_spans: &[],
+            catch_clauses: &[],
+            stack_maps: &[],
+            stack_map_offsets: &[],
+            active_elems: &[],
+            passive_elems: &[],
+            data_blob: &[],
+            active_data: &[],
+            passive_data: &[],
+            start: None,
+            max_params: 6,
+            max_results: 4,
+        }));
+        assert!(matches!(
+            // SAFETY: `oob_data` is a valid `'static` descriptor intentionally testing offset bounds.
+            unsafe { CompiledModule::from_static(oob_data) },
+            Err(CompileError::LimitExceeded(_))
         ));
     }
 }

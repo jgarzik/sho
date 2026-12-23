@@ -519,18 +519,12 @@ impl CompiledModule {
             compiled
         };
         let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
-        let func_ptrs: Box<[*const u8]> = pic
-            .func_offsets
-            .iter()
-            .map(|&off| arena.ptr_at(off))
-            .collect();
 
         Ok(Self::from_parts(
             arena,
             CompiledBacking::Dynamic(Box::new(DynamicCompiledData {
                 validated,
                 func_offsets: pic.func_offsets,
-                func_ptrs,
                 clif_deltas: pic.clif_deltas,
                 traps: pic.traps,
                 fuel_in_r13: pic.fuel_in_r13,

@@ -125,7 +125,7 @@ pub(super) fn emit_perfmap_for_module(module: &CompiledModule) {
 
     let seq = next_perfmap_mod_seq();
     let prefix = if is_static { "sho_aot" } else { "sho_jit" };
-    let ptrs = module.func_ptrs();
+    let func_count = module.func_count();
     let code_end = module.arena().end();
 
     // Build per-function display names: prefer export name, then WASM `"name"`
@@ -167,8 +167,11 @@ pub(super) fn emit_perfmap_for_module(module: &CompiledModule) {
     }
 
     let clif_deltas = module.clif_deltas();
-    let mut regions: Vec<(usize, String)> = Vec::with_capacity(ptrs.len() * 2);
-    for (i, &ptr) in ptrs.iter().enumerate() {
+    let mut regions: Vec<(usize, String)> = Vec::with_capacity(func_count * 2);
+    for i in 0..func_count {
+        let Some(ptr) = module.func_ptr(i) else {
+            continue;
+        };
         let base_label = match names.get(&(i as u32)) {
             Some(n) => format!("{prefix}#{seq}::{n}"),
             None => format!("{prefix}#{seq}::fn_{i}"),
