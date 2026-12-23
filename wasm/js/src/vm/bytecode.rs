@@ -57,6 +57,10 @@ pub struct BytecodeModule {
     pub env_metas: Vec<Vec<(SymId, bool)>>,
     /// Lazy closure descriptors referencing the parent `CompiledScript`.
     pub lazy_descs: Vec<LazyClosureDesc>,
+    /// Owning `CompiledScript` id kept alive whenever `lazy_descs` is non-empty
+    /// so eager Tier-0 closures executing `Op::MakeLazyClosure` never observe
+    /// an unloaded or reused parent script slot.
+    pub lazy_owner_script_id: Option<u32>,
     /// Compiled functions (`funcs[0]` is the script/eval/lazy entry).
     pub funcs: Vec<BytecodeFn>,
 }

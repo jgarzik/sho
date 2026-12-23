@@ -80,6 +80,12 @@ const MAJOR_GC_MIN_THRESHOLD: usize = 32_768;
 /// exceed tight guest memory caps).
 const MAJOR_GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
 
+/// Number of minor collections between periodic major-GC upgrades when tenured
+/// weak containers (`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`) are
+/// present, bounding tenured weak-target reclamation without degrading nursery
+/// throughput into back-to-back full collections.
+const WEAK_MAJOR_GC_MINOR_INTERVAL: u64 = 16;
+
 #[inline]
 fn is_weak_container(kind: &ObjectKind) -> bool {
     matches!(
@@ -253,11 +259,19 @@ impl Heap {
     }
 
     #[inline]
+    fn needs_major_gc_immediate(&self) -> bool {
+        self.old_live_count >= self.major_gc_threshold
+            || self.old_bytes_since_major >= MAJOR_GC_BYTES_THRESHOLD
+            || self.old_bytes_since_major.saturating_add(self.young_bytes)
+                >= MAJOR_GC_BYTES_THRESHOLD
+    }
+
+    #[inline]
     pub fn should_collect(&self) -> bool {
         self.gc_stress
             || self.young_count() >= MINOR_GC_THRESHOLD
             || self.young_bytes >= MINOR_GC_BYTES_THRESHOLD
-            || self.needs_major_gc()
+            || self.needs_major_gc_immediate()
     }
 
     #[inline]
@@ -265,20 +279,19 @@ impl Heap {
         if self.gc_stress && (self.collections % 4 == 3) {
             return true;
         }
-        if !self.old_weak_objects.is_empty() && self.minor_collections_since_major >= 1 {
+        if !self.old_weak_objects.is_empty()
+            && self.minor_collections_since_major >= WEAK_MAJOR_GC_MINOR_INTERVAL
+        {
             return true;
         }
-        self.old_live_count >= self.major_gc_threshold
-            || self.old_bytes_since_major >= MAJOR_GC_BYTES_THRESHOLD
-            || self.old_bytes_since_major.saturating_add(self.young_bytes)
-                >= MAJOR_GC_BYTES_THRESHOLD
+        self.needs_major_gc_immediate()
     }
 
     /// Charges heap growth (e.g. pushing elements into a live `Array`) toward the
-    /// byte-budget GC trigger so repeated array-building calls reclaim garbage promptly.
+    /// major-GC byte budget so repeated container growth reclaims garbage promptly
+    /// without double-counting against `young_bytes`.
     #[inline]
     pub fn charge_bytes(&mut self, bytes: usize) {
-        self.young_bytes = self.young_bytes.saturating_add(bytes);
         self.old_bytes_since_major = self.old_bytes_since_major.saturating_add(bytes);
     }
 
@@ -1279,6 +1292,9 @@ impl Heap {
                     if let Some((sid, _)) = bf.parent_lazy {
                         out.push(sid);
                     }
+                    if let Some(sid) = bf.module.lazy_owner_script_id {
+                        out.push(sid);
+                    }
                 }
                 ObjectKind::Generator(g) if g.status != GenStatus::Completed => {
                     out.push(g.script_id);
@@ -1969,5 +1985,83 @@ mod tests {
         } else {
             panic!("expected ObjectKind::Array");
         }
+    }
+
+    #[test]
+    fn tenured_weak_container_paces_major_gc_without_back_to_back_triggers() {
+        let mut heap = Heap::new();
+        let mut wm_obj = JsObject::new_ordinary(None);
+        wm_obj.kind = ObjectKind::WeakMap(Box::default());
+        let wm = heap.alloc_object(wm_obj);
+        let roots = [GcRoot::Object(wm)];
+        // Promote the WeakMap into old generation with one minor GC.
+        heap.collect_minor(&roots, &[]);
+        assert_eq!(heap.minor_collections, 1);
+        assert_eq!(heap.major_collections, 0);
+        // Must NOT immediately trigger a back-to-back major GC after a single minor GC.
+        assert!(!heap.should_collect());
+        assert!(!heap.needs_major_gc());
+
+        // Run minors up to WEAK_MAJOR_GC_MINOR_INTERVAL - 1: still no major upgrade.
+        for _ in 1..WEAK_MAJOR_GC_MINOR_INTERVAL {
+            assert!(!heap.needs_major_gc());
+            heap.collect_minor(&roots, &[]);
+        }
+        // After WEAK_MAJOR_GC_MINOR_INTERVAL minors, the next scheduled collection upgrades
+        // to major, while `should_collect()` still waits for normal nursery pressure.
+        assert!(!heap.should_collect());
+        assert!(heap.needs_major_gc());
+    }
+
+    #[test]
+    fn charge_bytes_does_not_double_count_major_gc_threshold() {
+        let mut heap = Heap::new();
+        // Charging half the major budget (2 MiB) must not prematurely trigger a 4 MiB major GC.
+        heap.charge_bytes(2 * 1024 * 1024);
+        assert!(!heap.should_collect());
+        assert!(!heap.needs_major_gc());
+
+        // Charging another 2 MiB reaches the full 4 MiB budget and triggers major GC.
+        heap.charge_bytes(2 * 1024 * 1024);
+        assert!(heap.should_collect());
+        assert!(heap.needs_major_gc());
+    }
+
+    #[test]
+    fn eager_bytecode_closure_reports_lazy_owner_script_id_as_live() {
+        use std::rc::Rc;
+
+        let mut heap = Heap::new();
+        let module = Rc::new(crate::vm::BytecodeModule {
+            const_vals: Vec::new(),
+            const_strings: Vec::new(),
+            const_syms: Vec::new(),
+            const_shapes: Vec::new(),
+            env_metas: Vec::new(),
+            lazy_descs: Vec::new(),
+            lazy_owner_script_id: Some(77),
+            funcs: Vec::new(),
+        });
+        let bf = Box::new(crate::vm::BytecodeFnData {
+            module,
+            func_idx: 0,
+            env: None,
+            parent_lazy: None,
+            name: crate::value::SymId(0),
+            arity: 0,
+            is_strict: false,
+            is_arrow: true,
+            is_constructor: false,
+        });
+        let mut fn_obj = JsObject::new_ordinary(None);
+        fn_obj.kind = ObjectKind::Function(JsFunction::Bytecode(bf));
+        let _fn_ref = heap.alloc_object(fn_obj);
+
+        let mut live_ids = Vec::new();
+        heap.collect_live_script_ids(&mut live_ids);
+        assert!(
+            live_ids.contains(&77),
+            "expected lazy_owner_script_id 77 to be reported live, got {live_ids:?}"
+        );
     }
 }

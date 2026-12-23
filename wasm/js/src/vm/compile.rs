@@ -112,6 +112,7 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     fn finish(self) -> CompiledBytecode {
+        let lazy_owner_script_id = (!self.lazy_descs.is_empty()).then_some(self.script_id);
         CompiledBytecode {
             module: Rc::new(BytecodeModule {
                 const_vals: self.const_vals,
@@ -120,6 +121,7 @@ impl<'a> ModuleBuilder<'a> {
                 const_shapes: self.const_shapes,
                 env_metas: self.env_metas,
                 lazy_descs: self.lazy_descs,
+                lazy_owner_script_id,
                 funcs: self.funcs,
             }),
             lazy_entries: self.lazy_entries,
