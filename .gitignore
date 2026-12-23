@@ -6,6 +6,7 @@
 /wasm/dom/target
 /wasm/html/target
 /wasm/css/target
+/wasm/gfx/target
 /wasm/wasi/target
 __pycache__/
 *.pyc

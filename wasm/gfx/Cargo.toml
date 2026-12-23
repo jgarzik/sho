@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "sho-gfx"
+version = "0.1.0"
+edition = "2024"
+description = "Shared zero-dependency wire contracts and primitives for shomado visual modules"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["rlib"]

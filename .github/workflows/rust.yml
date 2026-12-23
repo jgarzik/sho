@@ -38,6 +38,7 @@ jobs:
             wasm/dom
             wasm/html
             wasm/css
+            wasm/gfx
             wasm/unicode
             wasm/regexp
             wasm/wasi
@@ -76,6 +77,7 @@ jobs:
             wasm/dom
             wasm/html
             wasm/css
+            wasm/gfx
             wasm/unicode
             wasm/regexp
             wasm/wasi
@@ -120,6 +122,7 @@ jobs:
             wasm/dom
             wasm/html
             wasm/css
+            wasm/gfx
             wasm/unicode
             wasm/regexp
             wasm/wasi
