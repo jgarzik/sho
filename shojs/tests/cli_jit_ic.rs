@@ -1781,3 +1781,150 @@ fn large_script_exceeding_1mib_dynamic_wasm_compiles_and_runs() {
     // Each f_i returns (10 + 20 + 1 + 3 + i) = 34 + i; sum_{i=0..499} (34 + i) = 500*34 + 499*500/2 = 141750.
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "141750\n");
 }
+
+#[test]
+fn cross_script_getter_typed_array_and_namespace_ics() {
+    let dir = TempDir::new("shojs_ic_5b");
+
+    // Module A: exported class with getters (plain + closure-capturing + self-deleting)
+    // and live mutable ESM exports.
+    let mod_a = dir.path().join("mod_a.mjs");
+    fs::write(
+        &mod_a,
+        r#"
+export let count = 10;
+export function inc(delta) {
+  count += delta;
+  return count;
+}
+export function tag() { return "A"; }
+
+export function makeBoxClass(factor) {
+  return class Box {
+    constructor(x) { this._x = x; }
+    get val() { return this._x + 1; }
+    get scaled() { return this._x * factor; }
+  };
+}
+
+export class Volatile {
+  constructor(v) { this._v = v; }
+  get boom() {
+    if (this._v === 500) {
+      delete Volatile.prototype.boom;
+      // Allocate to exercise GC while getter is on the stack.
+      const trash = [];
+      for (let i = 0; i < 64; i++) trash.push({ i });
+      return trash.length + 1000;
+    }
+    return this._v;
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // Module B: IDENTICAL export names (`count`, `inc`, `tag`) so namespace shape
+    // matches `mod_a.mjs` exactly — proves receiver-pinned namespace IC never aliases!
+    let mod_b = dir.path().join("mod_b.mjs");
+    fs::write(
+        &mod_b,
+        r#"
+export let count = 1000;
+export function inc(delta) {
+  count += delta * 2;
+  return count;
+}
+export function tag() { return "B"; }
+"#,
+    )
+    .unwrap();
+
+    let main = dir.path().join("main.mjs");
+    fs::write(
+        &main,
+        r#"
+import assert from "node:assert";
+import * as nsA from "./mod_a.mjs";
+import * as nsB from "./mod_b.mjs";
+import { makeBoxClass, Volatile } from "./mod_a.mjs";
+
+// 1. Cross-script prototype getters (no-env and closure-capturing).
+const Box = makeBoxClass(3);
+const box = new Box(7);
+let sumVal = 0;
+let sumScaled = 0;
+for (let i = 0; i < 4000; i++) {
+  sumVal += box.val;
+  sumScaled += box.scaled;
+}
+assert.strictEqual(sumVal, 4000 * 8);
+assert.strictEqual(sumScaled, 4000 * 21);
+
+// Self-deleting cross-script getter + GC safety.
+let vSum = 0;
+for (let i = 0; i < 600; i++) {
+  const v = new Volatile(i);
+  const r = v.boom;
+  vSum += r === undefined ? 0 : r;
+}
+// 0..499 sum = 124750, i=500 returns 1064, 501..599 returns undefined (deleted).
+assert.strictEqual(vSum, 124750 + 1064);
+
+// 2. TypedArray prototype method ICs + prototype mutation invalidation.
+const u8 = new Uint8Array([1, 2, 3, 4, 5, 6]);
+const i32 = new Int32Array([10, 20, 30, 40]);
+let taSum = 0;
+for (let i = 0; i < 2000; i++) {
+  const s1 = u8.subarray(1, 4);
+  const s2 = i32.subarray(1, 3);
+  taSum += s1[0] + s1.length + s2[0] + s2.length;
+}
+assert.strictEqual(taSum, 2000 * (2 + 3 + 20 + 2));
+
+const origSubarray = Object.getPrototypeOf(Uint8Array.prototype).subarray;
+Object.getPrototypeOf(Uint8Array.prototype).subarray = function() { return [99]; };
+assert.strictEqual(u8.subarray(0, 1)[0], 99);
+Object.getPrototypeOf(Uint8Array.prototype).subarray = origSubarray;
+assert.strictEqual(u8.subarray(2, 4)[0], 3);
+
+// 3. ESM namespace live-binding IC + polymorphic identical-shape namespaces
+//    + null-prototype ordinary object at the same callsite.
+function probeNs(obj, d) {
+  const before = obj.count;
+  const after = obj.inc(d);
+  return obj.tag() + ":" + before + "->" + after;
+}
+const nullObj = Object.create(null);
+nullObj.count = 5;
+nullObj.inc = (d) => { nullObj.count += d * 10; return nullObj.count; };
+nullObj.tag = () => "N";
+
+let lastA = "";
+let lastB = "";
+let lastN = "";
+for (let i = 0; i < 2000; i++) {
+  lastA = probeNs(nsA, 1);
+  lastB = probeNs(nsB, 1);
+  lastN = probeNs(nullObj, 1);
+}
+assert.strictEqual(lastA, "A:2009->2010");
+assert.strictEqual(lastB, "B:4998->5000");
+assert.strictEqual(lastN, "N:19995->20005");
+assert.strictEqual(nsA.count, 2010);
+assert.strictEqual(nsB.count, 5000);
+
+console.log("IC_5B_OK");
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[main.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "cross_script_getter_typed_array_and_namespace_ics failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "IC_5B_OK\n");
+}

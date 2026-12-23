@@ -916,8 +916,8 @@ pub const OBJ_KIND_SET: u32 = 4;
 pub const OBJ_KIND_PROMISE: u32 = 5;
 pub const OBJ_KIND_TYPED_ARRAY: u32 = 6;
 /// Maximum `ObjectKind` discriminant eligible for prototype-chain property IC
-/// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5`).
-pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 5;
+/// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5, TypedArray=6`).
+pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 6;
 pub const OBJ_OFF_ARRAY_PTR: u32 = 72;
 pub const OBJ_OFF_ARRAY_LEN: u32 = 76;
 pub const OBJ_OFF_ARRAY_CAP: u32 = 80;
@@ -956,9 +956,14 @@ pub const FAST_IC_OFF_PROTO_EPOCH: u32 = 64;
 /// own-data checks (`obj.shape == entry0.shape`) never match proto entries
 /// without loading `slot_kind` first.
 pub const FAST_IC_SHAPE_PROTO_BIT: u32 = 0x8000_0000;
+/// High bit set on `FastIcEntry::proto_ref` for null-prototype receiver-pinned
+/// entries (such as ES module namespace `ModuleGetter` bindings), distinguishing
+/// exact receiver `GcRef` keys from prototype `GcRef` keys.
+pub const FAST_IC_NS_RECEIVER_BIT: u32 = 0x8000_0000;
 pub const FAST_IC_KIND_OWN_DATA: u32 = 0;
 pub const FAST_IC_KIND_PROTO_DATA: u32 = 1;
 pub const FAST_IC_KIND_PROTO_GETTER: u32 = 2;
+pub const FAST_IC_KIND_MODULE_GETTER: u32 = 3;
 
 /// Maximum own property slots stored inline inside [`JsObject`] without a
 /// separate heap allocation. Covers small object literals (`{ a, b, c }`,

@@ -549,7 +549,16 @@ impl<'a> ModuleCompiler<'a> {
         b.local_set(l_proto_shape);
         b.local_get(l_obj_ptr);
         b.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
+        b.local_tee(l_proto_raw);
+        b.i32_const(-1);
+        b.i32_eq();
+        b.if_void();
+        b.local_get(P_OBJ_VAL);
+        b.i32_wrap_i64();
+        b.i32_const(crate::gc::FAST_IC_NS_RECEIVER_BIT as i32);
+        b.i32_or();
         b.local_set(l_proto_raw);
+        b.end();
 
         b.block_void(); // $proto_hit (l_holder_ref and l_sk populated)
         for idx in 0u32..4 {
@@ -609,6 +618,32 @@ impl<'a> ModuleCompiler<'a> {
         b.return_op();
         b.else_op();
         b.local_get(l_kind);
+        b.i32_const(crate::gc::FAST_IC_KIND_MODULE_GETTER as i32);
+        b.i32_eq();
+        b.if_void();
+        b.local_get(P_RT_H);
+        b.i32_load(2, crate::gc::RT_OFF_ENVS_PTR);
+        b.local_get(l_holder_ref);
+        b.i32_const(crate::gc::ENV_SLOT_SHIFT as i32);
+        b.i32_shl();
+        b.i32_add();
+        b.i32_load(2, crate::gc::ENV_OFF_SLOTS_PTR);
+        b.local_get(l_sk);
+        b.i32_const(0xFFFF);
+        b.i32_and();
+        b.i32_const(3);
+        b.i32_shl();
+        b.i32_add();
+        b.i64_load(3, 0);
+        b.local_tee(l_val);
+        b.i64_const(V_EMPTY as i64);
+        b.i64_ne();
+        b.if_void();
+        b.local_get(l_val);
+        b.return_op();
+        b.end();
+        b.else_op();
+        b.local_get(l_kind);
         b.i32_const(crate::gc::FAST_IC_KIND_PROTO_GETTER as i32);
         b.i32_eq();
         b.local_get(P_RT_H);
@@ -631,10 +666,13 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_load8_u(0, crate::gc::OBJ_OFF_FUNC_TAG);
         b.i32_eqz();
         b.i32_and();
+        b.local_get(P_RT_H);
+        b.i32_load(2, crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
         b.local_get(l_tmp);
         b.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
-        b.i32_const(self.script_id as i32);
-        b.i32_eq();
+        b.local_tee(l_tmp2);
+        b.i32_add();
+        b.i32_load8_u(0, 0);
         b.i32_and();
         b.local_get(l_tmp);
         b.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
@@ -660,6 +698,10 @@ impl<'a> ModuleCompiler<'a> {
         b.local_tee(l_env_raw);
         b.i32_const(-1);
         b.i32_eq();
+        b.local_get(l_tmp2);
+        b.i32_const(self.script_id as i32);
+        b.i32_eq();
+        b.i32_and();
         b.if_void();
         b.local_get(P_RT_H);
         b.local_get(l_depth);
@@ -837,7 +879,8 @@ impl<'a> ModuleCompiler<'a> {
         b.end(); // standard getter depth/shadow guard
         b.end(); // fn valid
         b.end(); // proto getter guard
-        b.end(); // proto data vs getter
+        b.end(); // module getter vs proto getter
+        b.end(); // proto data vs getter/module
         b.end(); // proto_ok if
         b.end(); // hi32 == TAG_OBJECT
 
