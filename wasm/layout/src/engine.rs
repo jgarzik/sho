@@ -34,6 +34,9 @@ pub struct Space {
     /// Border-box size imposed by a flex, grid, or table parent.
     pub width: Option<Au>,
     pub height: Option<Au>,
+    /// The box is being measured for its container, so percentage widths
+    /// have nothing to resolve against yet and behave as `auto` or `none`.
+    pub measuring: bool,
 }
 
 impl Space {
@@ -46,6 +49,7 @@ impl Space {
             fit: false,
             width: None,
             height: None,
+            measuring: false,
         }
     }
 }
@@ -461,14 +465,21 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        self.limit_width(id, width, space.cb_width, space.avail, edges)
+        self.limit_width(id, width, Some(space.cb_width), space.avail, edges)
     }
 
     /// Clamps border-box `width` by `min-width` and `max-width`.
-    pub fn limit_width(&mut self, id: BoxId, width: Au, cb: Au, avail: Au, edges: Au) -> Au {
+    pub fn limit_width(
+        &mut self,
+        id: BoxId,
+        width: Au,
+        cb: Option<Au>,
+        avail: Au,
+        edges: Au,
+    ) -> Au {
         let style = self.style(id);
-        let max = self.width_of(id, &style.max[0], Some(cb), avail, edges);
-        let min = self.width_of(id, &style.min[0], Some(cb), avail, edges);
+        let max = self.width_of(id, &style.max[0], cb, avail, edges);
+        let min = self.width_of(id, &style.min[0], cb, avail, edges);
         let width = max.map_or(width, |m| width.min(m));
         min.map_or(width, |m| width.max(m)).max(edges)
     }
@@ -564,9 +575,10 @@ impl<'a> Engine<'a> {
             (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
             _ => None,
         });
+        let basis = (!space.measuring).then_some(space.cb_width);
         let limit_w = |w: Au, e: &mut Self| {
             content(
-                e.limit_width(id, w + edges.h(), space.cb_width, space.avail, edges.h()),
+                e.limit_width(id, w + edges.h(), basis, space.avail, edges.h()),
                 edges.h(),
             )
         };
@@ -575,14 +587,12 @@ impl<'a> Engine<'a> {
 
         let fixed_w = space
             .width
-            .or_else(|| {
-                let basis = Some(space.cb_width);
-                match &style.width {
-                    Size::Length(_) | Size::Stretch => {
-                        self.width_of(id, &style.width, basis, space.avail, edges.h())
-                    }
-                    _ => None,
+            .or_else(|| match &style.width {
+                Size::Stretch if space.measuring => None,
+                Size::Length(_) | Size::Stretch => {
+                    self.width_of(id, &style.width, basis, space.avail, edges.h())
                 }
+                _ => None,
             })
             .map(|w| content(w, edges.h()));
         let fixed_h = space
@@ -671,7 +681,7 @@ impl<'a> Engine<'a> {
             (Kind::Replaced(_), ..) => {
                 // Lay out unconstrained so ratios and limits apply.
                 let mut space = Space::fill(Au::ZERO, None, Au::MAX);
-                space.fit = true;
+                (space.fit, space.measuring) = (true, true);
                 let frag = self.layout(id, &space);
                 let w = (frag.w - frag.border.h() - frag.padding.h()).clamp0();
                 (w, w)

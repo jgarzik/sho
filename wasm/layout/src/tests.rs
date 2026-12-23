@@ -481,6 +481,55 @@ fn fonts_that_delete_glyphs_cannot_break_layout() {
 }
 
 #[test]
+fn percentages_on_images_do_not_collapse_shrink_to_fit_parents() {
+    // Parent width, then image size, as measured in Chromium.
+    let cases = [
+        ("float: left", "max-width: 100%", [120.0, 120.0, 80.0]),
+        ("float: left", "width: 50%", [120.0, 60.0, 40.0]),
+        ("float: left", "max-width: 50%", [120.0, 60.0, 40.0]),
+        (
+            "float: left",
+            "min-width: 50%; width: 10px",
+            [10.0, 10.0, 7.0],
+        ),
+        (
+            "float: left; width: 60px",
+            "max-width: 100%",
+            [60.0, 60.0, 40.0],
+        ),
+        (
+            "display: inline-block",
+            "max-width: 100%",
+            [120.0, 120.0, 80.0],
+        ),
+        (
+            "position: absolute",
+            "max-width: 100%",
+            [120.0, 120.0, 80.0],
+        ),
+        (
+            "display: table-cell",
+            "max-width: 100%",
+            [120.0, 120.0, 80.0],
+        ),
+    ];
+    for (parent, image, want) in cases {
+        let html = format!("<div id=p style='{parent}'><img id=a style='{image}'></div>");
+        let mut p = page("img { display: block }", &html);
+        let natural = Natural {
+            width: Some(120.0),
+            height: Some(80.0),
+            image: 0,
+        };
+        p.layout.set_natural(p.find("a"), natural);
+        p.update().unwrap();
+        let (outer, inner) = (p.rect("p"), p.rect("a"));
+        let got = [outer[2], inner[2], inner[3].round()];
+        assert_eq!(got, want, "{parent} / {image}");
+    }
+}
+
+#[test]
 fn deep_nesting_of_every_display_type_finishes() {
     let displays = [
         "block",

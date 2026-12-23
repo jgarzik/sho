@@ -77,6 +77,7 @@ impl Engine<'_> {
             fit: true,
             width,
             height,
+            measuring: false,
         };
         self.layout(id, &space)
     }
@@ -359,7 +360,7 @@ impl Engine<'_> {
             && !(before || after)
             && !self.style(f.id).wrap
         {
-            return self.limit_width(item.id, avail, f.width, avail, edges);
+            return self.limit_width(item.id, avail, Some(f.width), avail, edges);
         }
         if matches!(self.node(item.id).kind, Kind::Replaced(_)) {
             return self.flex_item(item.id, f, avail, None, None).w;
@@ -564,7 +565,7 @@ impl Engine<'_> {
         }
         let edges = self.border(item.id) + self.padding(item.id, f.width);
         let size = if column {
-            self.limit_width(item.id, size, f.width, size, edges.h())
+            self.limit_width(item.id, size, Some(f.width), size, edges.h())
         } else {
             let (min, max) = self.height_limits(item.id, f.height, edges.v());
             size.min(max).max(min)

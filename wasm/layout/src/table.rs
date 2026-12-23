@@ -527,7 +527,7 @@ impl Engine<'_> {
             None => max.min(space.avail),
         };
         if space.width.is_none() {
-            width = self.limit_width(id, width, space.cb_width, space.avail, edges.h());
+            width = self.limit_width(id, width, Some(space.cb_width), space.avail, edges.h());
         }
         if !fixed {
             width = width.max(min);
