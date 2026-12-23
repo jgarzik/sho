@@ -27,8 +27,8 @@ mod inner {
     const MAX_SMALL: usize = 16 << (NUM_CLASSES - 1); // 2048 B
     const SLAB_ALIGN: usize = 4096;
 
-    /// Fixed-size contiguous warm bump arena (512 KiB, L2-friendly, O(1) check).
-    const SCRATCH_CAP: usize = 512 * 1024;
+    /// Fixed-size contiguous warm bump arena (2 MiB, O(1) range check).
+    const SCRATCH_CAP: usize = 2 * 1024 * 1024;
     /// Individual allocations above 64 KiB stay on `System` so bulk buffers do
     /// not crowd out high-frequency AST/IR/compiler temporaries.
     const MAX_SCRATCH_ALLOC: usize = 64 * 1024;

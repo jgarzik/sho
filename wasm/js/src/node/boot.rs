@@ -1,7 +1,7 @@
 //! Node.js host bootstrap (`boot_node_host` / `install_node_host`) and fast
 //! CommonJS entry wrapper (`try_run_cjs_entry`).
 
-use crate::compiler::eval_script_source;
+use crate::compiler::eval_cjs_wrapper_source;
 use crate::ext::HostFnCallback;
 use crate::gc::PropertyAttrs;
 use crate::node::console::install_fast_console;
@@ -28,8 +28,12 @@ pub fn boot_node_host(rt: &mut Runtime, payload: &[u8]) -> JsResult<()> {
 /// Validates that wrapping CommonJS source inside `(function(...) {\n...\n})`
 /// produces exactly one function expression (preventing unmatched `}` / `)` from
 /// closing the CJS wrapper early).
-pub(crate) fn verify_cjs_wrapper_containment(wrapped: &str) -> Result<(), String> {
-    let prog = crate::parser::parse_program(wrapped, false).map_err(|e| e.to_string())?;
+pub(crate) fn verify_cjs_wrapper_containment(
+    wrapped: &str,
+    lazy_cfg: crate::parser::LazyParseConfig,
+) -> Result<(), String> {
+    let prog = crate::parser::parse_program_with_lazy(wrapped, false, lazy_cfg)
+        .map_err(|e| e.to_string())?;
     if prog.body.len() == 1
         && matches!(
             &prog.body[0],
@@ -60,14 +64,14 @@ pub fn check_syntax_request(
         }
     };
     if is_module {
-        crate::parser::parse_module(&stripped)
+        crate::parser::parse_module_with_lazy(&stripped, rt.lazy_parse_config)
             .map(|_| ())
             .map_err(|e| e.to_string())
     } else {
         let wrapped = format!(
             "(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})"
         );
-        verify_cjs_wrapper_containment(&wrapped)
+        verify_cjs_wrapper_containment(&wrapped, rt.lazy_parse_config)
     }
 }
 
@@ -274,11 +278,7 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
     let stripped = preprocess_ts_source(&mut rt, &entry_path, clean)?;
     let wrapped =
         format!("(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})");
-    if let Err(msg) = verify_cjs_wrapper_containment(&wrapped) {
-        rt.throw_syntax_error(&msg);
-        return Err(crate::value::JsThrow);
-    }
-    let fn_val = eval_script_source(&mut rt, &wrapped, false)?;
+    let fn_val = eval_cjs_wrapper_source(&mut rt, &wrapped)?;
     let cjs_script_id = fn_val.as_object_ref().and_then(|r| {
         if let crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) =
             &rt.heap.get_object(r).kind

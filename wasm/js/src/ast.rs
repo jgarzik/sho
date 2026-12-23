@@ -437,8 +437,35 @@ pub enum Expr {
     Await(Box<Expr>),
 }
 
+#[inline]
+fn is_leaf_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::This
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Ident(_)
+    )
+}
+
+#[inline]
+fn push_if_non_leaf(slot: &mut Expr, out: &mut Vec<Expr>) {
+    if !is_leaf_expr(slot) {
+        out.push(core::mem::replace(slot, Expr::Null));
+    }
+}
+
 impl Drop for Expr {
     fn drop(&mut self) {
+        if is_leaf_expr(self) {
+            return;
+        }
         let mut stack: Vec<Expr> = Vec::new();
         drain_expr_children(self, &mut stack);
         while let Some(mut child) = stack.pop() {
@@ -447,57 +474,62 @@ impl Drop for Expr {
     }
 }
 
-/// Moves nested child [`Expr`] subtrees out of `expr` into `out` (replacing
-/// them with [`Expr::Null`]) so dropping arbitrarily deep left-associative
-/// chains (`a+b+...`, `b.b(1).b(1)...`, `a||b||...`) uses O(1) call stack.
+/// Moves nested non-leaf child [`Expr`] subtrees out of `expr` into `out`
+/// (replacing them with [`Expr::Null`]) so dropping arbitrarily deep
+/// left-associative chains (`a+b+...`, `b.b(1).b(1)...`, `a||b||...`) uses
+/// O(1) call stack while shallow leaf expressions drop with zero `Vec` allocs.
 fn drain_expr_children(expr: &mut Expr, out: &mut Vec<Expr>) {
     match expr {
         Expr::DynamicImport(a)
         | Expr::Unary(_, a)
         | Expr::PrivateIn { rhs: a, .. }
         | Expr::Await(a) => {
-            out.push(core::mem::replace(a.as_mut(), Expr::Null));
+            push_if_non_leaf(a.as_mut(), out);
         }
         Expr::Yield { arg: Some(a), .. } => {
-            out.push(core::mem::replace(a.as_mut(), Expr::Null));
+            push_if_non_leaf(a.as_mut(), out);
         }
         Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
-            out.push(core::mem::replace(a.as_mut(), Expr::Null));
-            out.push(core::mem::replace(b.as_mut(), Expr::Null));
+            push_if_non_leaf(a.as_mut(), out);
+            push_if_non_leaf(b.as_mut(), out);
         }
         Expr::Conditional { test, cons, alt } => {
-            out.push(core::mem::replace(test.as_mut(), Expr::Null));
-            out.push(core::mem::replace(cons.as_mut(), Expr::Null));
-            out.push(core::mem::replace(alt.as_mut(), Expr::Null));
+            push_if_non_leaf(test.as_mut(), out);
+            push_if_non_leaf(cons.as_mut(), out);
+            push_if_non_leaf(alt.as_mut(), out);
         }
         Expr::Member { obj, prop, .. } => {
-            out.push(core::mem::replace(obj.as_mut(), Expr::Null));
+            push_if_non_leaf(obj.as_mut(), out);
             if let MemberProp::Computed(k) = prop {
-                out.push(core::mem::replace(k.as_mut(), Expr::Null));
+                push_if_non_leaf(k.as_mut(), out);
             }
         }
         Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            out.push(core::mem::replace(callee.as_mut(), Expr::Null));
-            for a in args.drain(..) {
+            push_if_non_leaf(callee.as_mut(), out);
+            for a in args.iter_mut() {
                 let (CallArg::Expr(e) | CallArg::Spread(e)) = a;
-                out.push(e);
+                push_if_non_leaf(e, out);
             }
         }
         Expr::Assign { left, right, .. } => {
-            out.push(core::mem::replace(right.as_mut(), Expr::Null));
+            push_if_non_leaf(right.as_mut(), out);
             if let AssignTarget::Member { obj, prop } = left {
-                out.push(core::mem::replace(obj.as_mut(), Expr::Null));
+                push_if_non_leaf(obj.as_mut(), out);
                 if let MemberProp::Computed(k) = prop {
-                    out.push(core::mem::replace(k.as_mut(), Expr::Null));
+                    push_if_non_leaf(k.as_mut(), out);
                 }
             }
         }
         Expr::TaggedTemplate { tag, exprs, .. } => {
-            out.push(core::mem::replace(tag.as_mut(), Expr::Null));
-            out.append(exprs);
+            push_if_non_leaf(tag.as_mut(), out);
+            for e in exprs.iter_mut() {
+                push_if_non_leaf(e, out);
+            }
         }
         Expr::Sequence(es) | Expr::Template { exprs: es, .. } => {
-            out.append(es);
+            for e in es.iter_mut() {
+                push_if_non_leaf(e, out);
+            }
         }
         _ => {}
     }

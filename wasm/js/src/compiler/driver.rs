@@ -236,6 +236,22 @@ fn instantiate_and_run_compiled(
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
 /// executes natively on `shoken`'s x86-64-v3 backend, and returns the completion value.
 pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
+    eval_script_source_inner(rt, src, force_strict, false)
+}
+
+/// Parses, verifies CommonJS wrapper containment (a single top-level function
+/// expression, preventing `}); ... (function(){` breakout), compiles, and
+/// returns the compiled CommonJS wrapper closure in a single parse pass.
+pub fn eval_cjs_wrapper_source(rt: &mut Runtime, wrapped: &str) -> JsResult<JsValue> {
+    eval_script_source_inner(rt, wrapped, false, true)
+}
+
+fn eval_script_source_inner(
+    rt: &mut Runtime,
+    src: &str,
+    force_strict: bool,
+    require_cjs_wrapper: bool,
+) -> JsResult<JsValue> {
     let script_id = reserve_script_id(rt);
     let lazy_cfg = rt.lazy_parse_config;
     enum ScriptPlan {
@@ -245,6 +261,17 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
     let plan = crate::slab_alloc::with_compile_scratch(|| {
         let prog = parse_program_with_lazy(src, force_strict, lazy_cfg)
             .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+        if require_cjs_wrapper
+            && !(prog.body.len() == 1
+                && matches!(
+                    &prog.body[0],
+                    crate::ast::Stmt::Expr(crate::ast::Expr::Function(_))
+                ))
+        {
+            return Err(crate::slab_alloc::with_scratch_paused(|| {
+                crate::error::CompileError::syntax("Unexpected token '}'")
+            }));
+        }
         if let Some(bc) = crate::slab_alloc::with_scratch_paused(|| {
             crate::vm::compile_script_tier0(rt, script_id, &prog)
         }) {

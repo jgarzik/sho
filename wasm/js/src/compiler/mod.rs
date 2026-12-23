@@ -27,8 +27,8 @@ mod stmt;
 
 pub use aot_meta::{DecodedProgramMeta, decode_program_meta, encode_program_meta};
 pub use driver::{
-    compile_and_instantiate_module, delazify_function, eval_direct_source, eval_precompiled_script,
-    eval_script_source,
+    compile_and_instantiate_module, delazify_function, eval_cjs_wrapper_source, eval_direct_source,
+    eval_precompiled_script, eval_script_source,
 };
 
 use capture::{

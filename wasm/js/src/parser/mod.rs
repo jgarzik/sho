@@ -6,10 +6,12 @@ mod expr;
 mod stmt;
 mod validate;
 
+use std::collections::VecDeque;
+
 use crate::ast::{FuncNode, LazyFuncBody, Pattern, Program, PropKey, Stmt};
-use crate::error::{CompileResult, syntax_err};
+use crate::error::{CompileError, CompileResult, syntax_err};
 use crate::fxhash::FxHashSet;
-use crate::lexer::{Token, TokenKind, tokenize};
+use crate::lexer::{Lexer, Token, TokenKind};
 
 use self::validate::{validate_function_early_errors_with_lex, validate_stmts_private_names};
 
@@ -96,8 +98,7 @@ pub fn parse_eval_program_with_lazy(
     allow_new_target: bool,
     lazy: LazyParseConfig,
 ) -> CompileResult<Program> {
-    let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens, src.len(), 0, force_strict, false, lazy);
+    let mut parser = Parser::new(src, src.len(), 0, force_strict, false, lazy)?;
     if allow_new_target {
         parser.in_function = 1;
     }
@@ -109,8 +110,7 @@ pub fn parse_module(src: &str) -> CompileResult<Program> {
 }
 
 pub fn parse_module_with_lazy(src: &str, lazy: LazyParseConfig) -> CompileResult<Program> {
-    let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens, src.len(), 0, true, true, lazy);
+    let mut parser = Parser::new(src, src.len(), 0, true, true, lazy)?;
     parser.parse_program()
 }
 
@@ -136,15 +136,14 @@ pub fn parse_lazy_func_slice(
     let body_src = &src[bs..be];
 
     // 1. Parse parameter list from `params_src`.
-    let param_tokens = tokenize(params_src)?;
     let mut p_parser = Parser::new(
-        param_tokens,
+        params_src,
         src.len(),
         params_start,
         ctx.parent_strict,
         ctx.is_module,
         LazyParseConfig::DISABLED,
-    );
+    )?;
     p_parser.in_method = ctx.in_method;
     p_parser.in_derived_ctor = ctx.in_derived_ctor;
     p_parser.allow_new_target = ctx.allow_new_target;
@@ -163,6 +162,7 @@ pub fn parse_lazy_func_slice(
     } else {
         p_parser.parse_param_list(ctx.is_async, ctx.is_generator)?
     };
+    p_parser.check_lex_err()?;
     if !matches!(p_parser.cur_kind(), TokenKind::Eof) {
         return Err(syntax_err(
             "unexpected trailing token in lazy parameter list",
@@ -171,15 +171,14 @@ pub fn parse_lazy_func_slice(
 
     // 2. Parse this function's own body eagerly (nested cold functions inside
     //    `body_src` may still be pre-parsed lazily with `base_offset = body_start`).
-    let body_tokens = tokenize(body_src)?;
     let mut b_parser = Parser::new(
-        body_tokens,
+        body_src,
         src.len(),
         body_start,
         ctx.parent_strict,
         ctx.is_module,
         lazy,
-    );
+    )?;
     b_parser.in_method = ctx.in_method;
     b_parser.in_derived_ctor = ctx.in_derived_ctor;
     b_parser.allow_new_target = ctx.allow_new_target;
@@ -205,6 +204,7 @@ pub fn parse_lazy_func_slice(
             )?;
             (p.stmts, p.top_lex_names, p.is_strict, p.body_has_use_strict)
         };
+    b_parser.check_lex_err()?;
     if !matches!(b_parser.cur_kind(), TokenKind::Eof) {
         return Err(syntax_err(
             "unexpected trailing token in lazy function body",
@@ -298,14 +298,16 @@ pub(super) struct PreParseAccum {
     pub(super) uses_arguments: bool,
 }
 
-pub(super) struct Parser {
-    pub(super) tokens: Vec<Token>,
+pub(super) struct Parser<'a> {
+    pub(super) lexer: Lexer<'a>,
+    pub(super) buf: VecDeque<Token>,
+    pub(super) lex_err: Option<CompileError>,
+    pub(super) last_end: u32,
     pub(super) src_len: usize,
     pub(super) base_offset: u32,
     pub(super) lazy_config: LazyParseConfig,
     pub(super) preparse_depth: usize,
     pub(super) eager_next_func: bool,
-    pub(super) pos: usize,
     pub(super) depth: usize,
     pub(super) in_function: usize,
     pub(super) in_generator: bool,
@@ -324,23 +326,25 @@ pub(super) struct Parser {
     pub(super) allow_in: bool,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn new(
-        tokens: Vec<Token>,
+        src: &'a str,
         src_len: usize,
         base_offset: u32,
         strict: bool,
         is_module: bool,
         lazy_config: LazyParseConfig,
-    ) -> Self {
-        Self {
-            tokens,
+    ) -> CompileResult<Self> {
+        let mut p = Self {
+            lexer: Lexer::new(src),
+            buf: VecDeque::with_capacity(8),
+            lex_err: None,
+            last_end: 0,
             src_len,
             base_offset,
             lazy_config,
             preparse_depth: 0,
             eager_next_func: false,
-            pos: 0,
             depth: 0,
             in_function: 0,
             in_generator: false,
@@ -357,20 +361,58 @@ impl Parser {
             strict,
             is_module,
             allow_in: true,
+        };
+        p.ensure_buffered(0);
+        p.check_lex_err()?;
+        Ok(p)
+    }
+
+    #[inline]
+    fn ensure_buffered(&mut self, offset: usize) {
+        while self.buf.len() <= offset {
+            if self
+                .buf
+                .back()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Eof))
+                || self.lex_err.is_some()
+            {
+                break;
+            }
+            match self.lexer.next_token() {
+                Ok(tok) => self.buf.push_back(tok),
+                Err(e) => {
+                    let end = self.last_end;
+                    self.lex_err = Some(e);
+                    self.buf.push_back(Token {
+                        kind: TokenKind::Eof,
+                        newline_before: false,
+                        escaped_ident: false,
+                        start: end,
+                        end,
+                    });
+                    break;
+                }
+            }
         }
+    }
+
+    #[inline]
+    pub(super) fn check_lex_err(&mut self) -> CompileResult<()> {
+        if let Some(e) = self.lex_err.take() {
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// O(1) bounded lookahead at `{` checking whether a block body has more
     /// than `min_tokens` interior tokens (or contains nested `{`).
-    pub(super) fn body_exceeds_min_tokens(&self, min_tokens: usize) -> bool {
+    pub(super) fn body_exceeds_min_tokens(&mut self, min_tokens: usize) -> bool {
         if min_tokens == 0 {
             return true;
         }
-        let mut idx = self.pos + 1;
-        let limit = (idx + min_tokens).min(self.tokens.len());
         let mut depth = 1usize;
-        while idx < limit {
-            match self.tokens[idx].kind {
+        for offset in 1..=min_tokens {
+            match self.peek_kind(offset) {
                 TokenKind::LBrace => {
                     depth += 1;
                     // Nested blocks/functions indicate a non-trivial body.
@@ -387,13 +429,12 @@ impl Parser {
                 TokenKind::Eof => return false,
                 _ => {}
             }
-            idx += 1;
         }
         true
     }
 
     #[inline]
-    pub(super) fn should_preparse_body(&self, allow_lazy: bool) -> bool {
+    pub(super) fn should_preparse_body(&mut self, allow_lazy: bool) -> bool {
         if self.preparse_depth > 0 {
             return true;
         }
@@ -409,12 +450,14 @@ impl Parser {
     }
 
     #[inline]
-    pub(super) fn peek_tok(&self, offset: usize) -> &Token {
-        &self.tokens[(self.pos + offset).min(self.tokens.len() - 1)]
+    pub(super) fn peek_tok(&mut self, offset: usize) -> &Token {
+        self.ensure_buffered(offset);
+        let idx = offset.min(self.buf.len() - 1);
+        &self.buf[idx]
     }
 
     #[inline]
-    pub(super) fn is_async_function_ahead(&self) -> bool {
+    pub(super) fn is_async_function_ahead(&mut self) -> bool {
         self.is_contextual("async")
             && matches!(self.peek_kind(1), TokenKind::Function)
             && !self.peek_tok(1).newline_before
@@ -444,25 +487,27 @@ impl Parser {
 
     #[inline]
     pub(super) fn cur(&self) -> &Token {
-        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+        &self.buf[0]
     }
 
     #[inline]
     pub(super) fn cur_kind(&self) -> &TokenKind {
-        &self.cur().kind
+        &self.buf[0].kind
     }
 
     #[inline]
-    pub(super) fn peek_kind(&self, offset: usize) -> &TokenKind {
-        &self.tokens[(self.pos + offset).min(self.tokens.len() - 1)].kind
+    pub(super) fn peek_kind(&mut self, offset: usize) -> &TokenKind {
+        &self.peek_tok(offset).kind
     }
 
     #[inline]
     pub(super) fn bump(&mut self) -> Token {
-        let tok = self.cur().clone();
-        if self.pos + 1 < self.tokens.len() {
-            self.pos += 1;
+        if matches!(self.buf[0].kind, TokenKind::Eof) {
+            return self.buf[0].clone();
         }
+        let tok = self.buf.pop_front().unwrap();
+        self.last_end = tok.end;
+        self.ensure_buffered(0);
         tok
     }
 
@@ -471,6 +516,7 @@ impl Parser {
             self.bump();
             Ok(())
         } else {
+            self.check_lex_err()?;
             Err(syntax_err(format!(
                 "unexpected token {:?}, expected {:?}",
                 self.cur_kind(),
@@ -495,8 +541,9 @@ impl Parser {
         if matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof)
             || self.cur().newline_before
         {
-            return Ok(());
+            return self.check_lex_err();
         }
+        self.check_lex_err()?;
         Err(syntax_err(format!(
             "expected `;`, found {:?}",
             self.cur_kind()
@@ -512,10 +559,7 @@ impl Parser {
                 if matches!(
                     self.peek_kind(1),
                     TokenKind::Semi | TokenKind::Eof | TokenKind::RBrace
-                ) || self
-                    .tokens
-                    .get(self.pos + 1)
-                    .is_some_and(|t| t.newline_before)
+                ) || self.peek_tok(1).newline_before
                 {
                     saw_strict = true;
                     self.strict = true;
@@ -524,24 +568,22 @@ impl Parser {
                 in_prologue = false;
             }
             if self.is_module {
-                match self.cur_kind() {
-                    TokenKind::Import
-                        if !matches!(self.peek_kind(1), TokenKind::LParen | TokenKind::Dot) =>
-                    {
-                        in_prologue = false;
-                        body.push(self.parse_import_decl()?);
-                        continue;
-                    }
-                    TokenKind::Export => {
-                        in_prologue = false;
-                        body.push(self.parse_export_decl()?);
-                        continue;
-                    }
-                    _ => {}
+                if matches!(self.cur_kind(), TokenKind::Import)
+                    && !matches!(self.peek_kind(1), TokenKind::LParen | TokenKind::Dot)
+                {
+                    in_prologue = false;
+                    body.push(self.parse_import_decl()?);
+                    continue;
+                }
+                if matches!(self.cur_kind(), TokenKind::Export) {
+                    in_prologue = false;
+                    body.push(self.parse_export_decl()?);
+                    continue;
                 }
             }
             body.push(self.parse_stmt()?);
         }
+        self.check_lex_err()?;
         if self.is_module || self.in_function == 0 {
             validate_stmts_private_names(&body, &[])?;
         }

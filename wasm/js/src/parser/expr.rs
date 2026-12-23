@@ -13,7 +13,7 @@ use super::validate::{
 };
 use super::{ParsedMethodBody, Parser, make_method_func, prop_key_fn_name};
 
-impl Parser {
+impl<'a> Parser<'a> {
     // -----------------------------------------------------------------------
     // Expressions
     // -----------------------------------------------------------------------
@@ -115,8 +115,7 @@ impl Parser {
         {
             return self.parse_single_ident_arrow();
         }
-        if matches!(self.cur_kind(), TokenKind::LParen) && self.has_arrow_after_parens_at(self.pos)
-        {
+        if matches!(self.cur_kind(), TokenKind::LParen) && self.has_arrow_after_parens_at(0) {
             return self.parse_paren_arrow();
         }
         self.parse_cond_expr()
@@ -185,9 +184,7 @@ impl Parser {
                 .parse_arrow_body(vec![Pattern::Ident(name)], None, true, params_start)
                 .map(Some);
         }
-        if matches!(self.peek_kind(1), TokenKind::LParen)
-            && self.has_arrow_after_parens_at(self.pos + 1)
-        {
+        if matches!(self.peek_kind(1), TokenKind::LParen) && self.has_arrow_after_parens_at(1) {
             self.bump(); // async
             let params_start = self.base_offset + self.cur().start;
             let (params, rest) = self.parse_param_list(true, false)?;
@@ -230,11 +227,11 @@ impl Parser {
         self.parse_arrow_body(params, rest, false, params_start)
     }
 
-    fn has_arrow_after_parens_at(&self, start: usize) -> bool {
+    fn has_arrow_after_parens_at(&mut self, start_offset: usize) -> bool {
         let mut depth = 0usize;
-        let mut idx = start;
-        while idx < self.tokens.len() {
-            match self.tokens[idx].kind {
+        let mut offset = start_offset;
+        loop {
+            match self.peek_kind(offset) {
                 TokenKind::LParen => depth += 1,
                 TokenKind::RParen => {
                     if depth == 0 {
@@ -242,18 +239,15 @@ impl Parser {
                     }
                     depth -= 1;
                     if depth == 0 {
-                        let next = idx + 1;
-                        return next < self.tokens.len()
-                            && matches!(self.tokens[next].kind, TokenKind::Arrow)
-                            && !self.tokens[next].newline_before;
+                        let next = self.peek_tok(offset + 1);
+                        return matches!(next.kind, TokenKind::Arrow) && !next.newline_before;
                     }
                 }
                 TokenKind::Eof => return false,
                 _ => {}
             }
-            idx += 1;
+            offset += 1;
         }
-        false
     }
 
     fn parse_arrow_body(
@@ -303,14 +297,8 @@ impl Parser {
         } else {
             let body_start = self.base_offset + self.cur().start;
             self.parse_assign_expr().map(|expr| {
-                let body_end = self
-                    .pos
-                    .checked_sub(1)
-                    .and_then(|i| self.tokens.get(i))
-                    .map(|t| self.base_offset + t.end);
-                let span = body_end
-                    .filter(|&be| be >= body_start)
-                    .map(|be| (params_start, body_start, be));
+                let body_end = self.base_offset + self.last_end;
+                let span = (body_end >= body_start).then_some((params_start, body_start, body_end));
                 (
                     vec![Stmt::Return(Some(expr))],
                     None,
@@ -379,12 +367,12 @@ impl Parser {
                         && matches!(self.peek_kind(2), TokenKind::Arrow)
                         && !self.peek_tok(2).newline_before)
                         || (matches!(self.peek_kind(1), TokenKind::LParen)
-                            && self.has_arrow_after_parens_at(self.pos + 1))))
+                            && self.has_arrow_after_parens_at(1))))
                 || (matches!(self.cur_kind(), TokenKind::Ident(_))
                     && matches!(self.peek_kind(1), TokenKind::Arrow)
                     && !self.peek_tok(1).newline_before)
                 || (matches!(self.cur_kind(), TokenKind::LParen)
-                    && self.has_arrow_after_parens_at(self.pos))
+                    && self.has_arrow_after_parens_at(0))
             {
                 break self.parse_assign_expr()?;
             }
@@ -983,7 +971,7 @@ impl Parser {
                     || self.is_async_function_ahead()
                     || (self.is_contextual("async") && !self.peek_tok(1).newline_before)
                     || (matches!(self.cur_kind(), TokenKind::LParen)
-                        && self.has_arrow_after_parens_at(self.pos))
+                        && self.has_arrow_after_parens_at(0))
                     || (matches!(self.cur_kind(), TokenKind::Ident(_))
                         && matches!(self.peek_kind(1), TokenKind::Arrow)
                         && !self.peek_tok(1).newline_before);

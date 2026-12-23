@@ -15,7 +15,7 @@ use super::validate::{
 };
 use super::{ParamList, ParsedFuncBody, Parser, PreParseAccum, make_method_func};
 
-impl Parser {
+impl<'a> Parser<'a> {
     pub(super) fn parse_import_decl(&mut self) -> CompileResult<Stmt> {
         self.bump(); // consume `import`
         // Side-effect import: `import "mod";`
@@ -156,20 +156,21 @@ impl Parser {
         }
 
         // `export var / let / const / function / async function / class ...`
-        let decl = match self.cur_kind() {
-            TokenKind::Var => self.parse_var_stmt(VarKind::Var)?,
-            TokenKind::Let => self.parse_var_stmt(VarKind::Let)?,
-            TokenKind::Const => self.parse_var_stmt(VarKind::Const)?,
-            TokenKind::Function => Stmt::FuncDecl(self.parse_function(true, false, false)?),
-            TokenKind::Ident(_) if self.is_async_function_ahead() => {
-                self.bump();
-                Stmt::FuncDecl(self.parse_function(true, false, true)?)
-            }
-            TokenKind::Class => Stmt::ClassDecl(self.parse_class(true)?),
-            other => {
-                return Err(syntax_err(format!(
-                    "unexpected token after `export`: {other:?}"
-                )));
+        let decl = if self.is_async_function_ahead() {
+            self.bump();
+            Stmt::FuncDecl(self.parse_function(true, false, true)?)
+        } else {
+            match self.cur_kind() {
+                TokenKind::Var => self.parse_var_stmt(VarKind::Var)?,
+                TokenKind::Let => self.parse_var_stmt(VarKind::Let)?,
+                TokenKind::Const => self.parse_var_stmt(VarKind::Const)?,
+                TokenKind::Function => Stmt::FuncDecl(self.parse_function(true, false, false)?),
+                TokenKind::Class => Stmt::ClassDecl(self.parse_class(true)?),
+                other => {
+                    return Err(syntax_err(format!(
+                        "unexpected token after `export`: {other:?}"
+                    )));
+                }
             }
         };
         Ok(Stmt::ExportNamed {
@@ -188,23 +189,26 @@ impl Parser {
                 "async function declaration cannot appear in a single-statement context".to_owned(),
             ));
         }
-        match self.cur_kind() {
-            TokenKind::Let | TokenKind::Const | TokenKind::Class => {
-                return Err(syntax_err(
-                    "lexical declaration cannot appear in a single-statement context".to_owned(),
-                ));
-            }
-            TokenKind::Function if self.strict || matches!(self.peek_kind(1), TokenKind::Star) => {
-                return Err(syntax_err(
-                    "function or generator declaration cannot appear in a single-statement context"
-                        .to_owned(),
-                ));
-            }
-            _ => {}
+        if matches!(
+            self.cur_kind(),
+            TokenKind::Let | TokenKind::Const | TokenKind::Class
+        ) {
+            return Err(syntax_err(
+                "lexical declaration cannot appear in a single-statement context".to_owned(),
+            ));
+        }
+        if matches!(self.cur_kind(), TokenKind::Function)
+            && (self.strict || matches!(self.peek_kind(1), TokenKind::Star))
+        {
+            return Err(syntax_err(
+                "function or generator declaration cannot appear in a single-statement context"
+                    .to_owned(),
+            ));
         }
         self.parse_stmt()
     }
     pub(super) fn parse_stmt(&mut self) -> CompileResult<Stmt> {
+        self.check_lex_err()?;
         self.parse_stmt_inner()
     }
 

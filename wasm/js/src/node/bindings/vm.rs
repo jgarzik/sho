@@ -26,11 +26,7 @@ pub(super) fn b_compile_cjs_wrapper(
     let stripped = crate::node::loader::preprocess_ts_source(rt, &filename, clean)?;
     let wrapped =
         format!("(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})");
-    if let Err(msg) = crate::node::verify_cjs_wrapper_containment(&wrapped) {
-        rt.throw_syntax_error(&msg);
-        return Err(JsThrow);
-    }
-    let fn_val = crate::compiler::eval_script_source(rt, &wrapped, false)?;
+    let fn_val = crate::compiler::eval_cjs_wrapper_source(rt, &wrapped)?;
     if !filename.is_empty() {
         let cjs_script_id = fn_val.as_object_ref().and_then(|r| {
             if let crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) =
