@@ -4,13 +4,13 @@
 //! compiled-module registry, and one cumulative W^X code-byte budget.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::abi::VmCtx;
-use super::store::Store;
-use super::val::InstanceId;
+use super::abi::{EPOCH_TIER_READY, VmCtx};
+use super::store::{Instance, Store};
+use super::val::{DEFAULT_FUEL_SLICE, InstanceId};
 use crate::binary::DecodeConfig;
 use crate::cache::CodeCache;
 use crate::compile::{CompileConfig, CompileError, CompiledModule, debug_tierup};
@@ -180,14 +180,16 @@ struct TierMailboxInner {
 pub(super) struct TierMailbox {
     has_ready: AtomicBool,
     cancelled: AtomicBool,
+    epoch_interrupt: Arc<AtomicU64>,
     inner: Mutex<TierMailboxInner>,
 }
 
 impl TierMailbox {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(epoch_interrupt: Arc<AtomicU64>) -> Self {
         Self {
             has_ready: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            epoch_interrupt,
             inner: Mutex::new(TierMailboxInner::default()),
         }
     }
@@ -224,6 +226,8 @@ impl TierMailbox {
         if !self.cancelled.load(Ordering::Acquire) {
             g.ready.push_back(res);
             self.has_ready.store(true, Ordering::Release);
+            self.epoch_interrupt
+                .fetch_or(EPOCH_TIER_READY, Ordering::Release);
         }
     }
 
@@ -256,11 +260,15 @@ pub(super) struct TierManager {
 }
 
 impl TierManager {
-    pub(super) fn new(osr_enabled: bool, osr_fuel_threshold: u64) -> Self {
+    pub(super) fn new(
+        osr_enabled: bool,
+        osr_fuel_threshold: u64,
+        epoch_interrupt: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             osr_enabled,
             osr_fuel_threshold: osr_fuel_threshold.max(1),
-            mailbox: Arc::new(TierMailbox::new()),
+            mailbox: Arc::new(TierMailbox::new(epoch_interrupt)),
             osr_state_buf: Vec::new(),
             osr_code_arenas: Vec::new(),
             modules: HashMap::new(),
@@ -341,6 +349,11 @@ enum TierInstallResult {
 }
 
 impl Store {
+    /// Returns a cloned handle to this store's atomic epoch-interrupt word.
+    pub(crate) fn epoch_interrupt_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.epoch_interrupt)
+    }
+
     /// Configures cumulative code-byte quota, module decode cap, and optional
     /// persistent code cache for this store's [`TierManager`].
     pub(crate) fn configure_tiering(
@@ -702,12 +715,15 @@ impl Store {
         let fuel_units = (validated_ref.module().codes.len() as u64)
             .max(1)
             .saturating_mul(8);
+        let use_epoch_preemption =
+            self.store_rt.fuel_budget == u64::MAX && self.store_rt.fuel_slice == DEFAULT_FUEL_SLICE;
         let compile_cfg = CompileConfig {
             decode: DecodeConfig {
                 max_module_bytes: self.tier.max_module_bytes,
                 ..DecodeConfig::default()
             },
             max_code_bytes: remaining_code_bytes,
+            epoch_preemption: use_epoch_preemption,
             ..CompileConfig::default()
         };
         TierPrepare::Ready(Box::new(TierCompilePlan {
@@ -977,17 +993,68 @@ impl Store {
         if want_module_upgrade {
             inst.osr_module_upgrade_requested = true;
         }
+        let func_idx = site.func_idx;
+        let loop_pc = site.loop_pc;
+        let num_imported = validated.num_imported_funcs();
+        let hot_instrs = (func_idx as usize)
+            .checked_sub(num_imported)
+            .and_then(|li| validated.module().codes.get(li))
+            .map_or(0, |b| b.body.len());
+        let total_instrs: usize = validated.module().codes.iter().map(|b| b.body.len()).sum();
+        // When a large monolithic function dominates its multi-function module,
+        // promote the full module directly instead of compiling an OSR stub
+        // first: repeated calls immediately run Tier-2 without duplicate
+        // Cranelift work. If the initial T1 loop is still running after the
+        // full-module install completes, leaving the site unrecorded lets the
+        // next fuel refill fall back to compiling a targeted OSR entry.
+        let skip_redundant_osr =
+            should_skip_redundant_osr(want_module_upgrade, hot_instrs, total_instrs);
         inst.osr_in_flight = true;
-        inst.osr_sites_state.insert(key, OsrSiteState::Compiling);
+        if !skip_redundant_osr {
+            inst.osr_sites_state.insert(key, OsrSiteState::Compiling);
+        }
 
         let mailbox = Arc::clone(&self.tier.mailbox);
         let code_cache = self.tier.code_cache.clone();
         let max_module_bytes = self.tier.max_module_bytes;
-        let func_idx = site.func_idx;
-        let loop_pc = site.loop_pc;
+        let use_epoch_preemption =
+            self.store_rt.fuel_budget == u64::MAX && self.store_rt.fuel_slice == DEFAULT_FUEL_SLICE;
         let submitted = submit_bg_compile(move || {
             if mailbox.is_cancelled() {
                 mailbox.cancel_slot();
+                return;
+            }
+            if skip_redundant_osr {
+                if let Some(target) = upgrade_target {
+                    let cfg = CompileConfig {
+                        decode: DecodeConfig {
+                            max_module_bytes,
+                            ..DecodeConfig::default()
+                        },
+                        max_code_bytes: rem_bytes,
+                        epoch_preemption: use_epoch_preemption,
+                        ..CompileConfig::default()
+                    };
+                    let mod_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        compile_tier2_timed(validated, cfg, code_cache.as_deref(), wasm_hash)
+                    }));
+                    let outcome = match mod_res {
+                        Ok(Ok(Some(artifact))) => TierCompileOutcome::Compiled(artifact),
+                        Ok(Ok(None)) => TierCompileOutcome::Ineligible,
+                        Ok(Err(_)) | Err(_) => TierCompileOutcome::Failed,
+                    };
+                    mailbox.push_result(
+                        TierJobResult::ModuleCompiled {
+                            target,
+                            origin_inst: Some(inst_idx),
+                            count_bg_stat: true,
+                            outcome,
+                        },
+                        true,
+                    );
+                } else {
+                    mailbox.cancel_slot();
+                }
                 return;
             }
             let t0 = Instant::now();
@@ -1029,6 +1096,7 @@ impl Store {
                         ..DecodeConfig::default()
                     },
                     max_code_bytes: mod_rem,
+                    epoch_preemption: use_epoch_preemption,
                     ..CompileConfig::default()
                 };
                 let mod_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1066,11 +1134,70 @@ impl Store {
                 }
             }
         } else if debug_tierup() {
-            eprintln!(
-                "shoken[tierup]: queued OSR inst={inst_idx} fn={func_idx} loop_pc={loop_pc} mod_upgrade={want_module_upgrade}"
-            );
+            if skip_redundant_osr {
+                eprintln!(
+                    "shoken[tierup]: queued direct Tier-2 upgrade inst={inst_idx} fn={func_idx} hot_instrs={hot_instrs}/{total_instrs}"
+                );
+            } else {
+                eprintln!(
+                    "shoken[tierup]: queued OSR inst={inst_idx} fn={func_idx} loop_pc={loop_pc} mod_upgrade={want_module_upgrade}"
+                );
+            }
         }
         None
+    }
+}
+
+/// Returns true when a hot OSR function is large enough and accounts for at
+/// least half of its multi-function module's bytecode, so queuing the full-
+/// module Tier-2 compile directly avoids compiling the same monolithic function
+/// twice across repeated calls (while still permitting OSR fallback if the
+/// initial T1 loop outlives the full-module compile).
+const OSR_DIRECT_UPGRADE_MIN_INSTRS: usize = 1024;
+
+#[inline]
+fn should_skip_redundant_osr(
+    want_module_upgrade: bool,
+    hot_instrs: usize,
+    total_instrs: usize,
+) -> bool {
+    want_module_upgrade
+        && hot_instrs >= OSR_DIRECT_UPGRADE_MIN_INSTRS
+        && hot_instrs.saturating_mul(2) >= total_instrs
+}
+
+impl Instance {
+    /// Installs the kernel's atomic cancellation flag pointer on the store.
+    pub(crate) fn set_cancelled_flag(&mut self, flag: *const AtomicBool) {
+        self.store.store_rt.cancelled = flag;
+    }
+
+    /// Returns a cloned handle to this instance's atomic epoch-interrupt word so
+    /// the kernel can wake epoch-preemption JIT code on cancellation or yield.
+    pub(crate) fn epoch_interrupt_handle(&self) -> Arc<AtomicU64> {
+        self.store.epoch_interrupt_handle()
+    }
+
+    /// Installs a fuel-slice preemption hook and opaque user data pointer (used by scheduler).
+    pub(crate) fn set_fuel_yield_hook(
+        &mut self,
+        hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
+        user_data: *mut u8,
+    ) {
+        self.store.store_rt.fuel_yield_hook = hook;
+        self.store.store_rt.yield_user_data = user_data;
+    }
+
+    /// Configures cumulative W^X code quota, module size limit, and optional
+    /// persistent code cache on this instance's store [`TierManager`].
+    pub(crate) fn configure_tiering(
+        &mut self,
+        max_module_bytes: usize,
+        max_code_bytes: usize,
+        code_cache: Option<Arc<dyn CodeCache>>,
+    ) {
+        self.store
+            .configure_tiering(max_module_bytes, max_code_bytes, code_cache);
     }
 }
 
@@ -1198,5 +1325,19 @@ mod tests {
             store.prepare_module_tier2(9, false),
             TierPrepare::AlreadyOptimized
         ));
+    }
+
+    #[test]
+    fn direct_module_upgrade_skips_redundant_osr_only_for_dominant_large_functions() {
+        // Small hot loops always use OSR for low-latency mid-loop promotion.
+        assert!(!should_skip_redundant_osr(true, 200, 300));
+        assert!(!should_skip_redundant_osr(true, 1023, 1500));
+        // Without a module upgrade target (e.g. single-function modules), keep OSR.
+        assert!(!should_skip_redundant_osr(false, 2500, 2500));
+        // Large function in a much larger library keeps targeted OSR so cold siblings don't block it.
+        assert!(!should_skip_redundant_osr(true, 1500, 5000));
+        // Large monolithic function dominating its module promotes the full module directly.
+        assert!(should_skip_redundant_osr(true, 1024, 2048));
+        assert!(should_skip_redundant_osr(true, 2400, 3000));
     }
 }

@@ -880,7 +880,11 @@ fn run_sho_wasm(
 ) -> WasmRunResult {
     let bytes = (case.build)();
     let t_compile = Instant::now();
-    let module = Engine::new()
+    let cfg = shoken::CompileConfig {
+        epoch_preemption: true,
+        ..shoken::CompileConfig::default()
+    };
+    let module = Engine::with_config(cfg)
         .compile_optimized(&bytes)
         .expect("compile raw wasm");
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
@@ -922,6 +926,10 @@ fn run_sho_wasm(
         result: last_res,
     }
 }
+
+// Note: `run_sho_wasm` compiles with `epoch_preemption: true`, so non-leaf
+// Cranelift functions skip per-check fuel accounting (`fuel_per_call` reflects
+// leaf/host-charged fuel only).
 
 fn median(mut xs: Vec<f64>) -> f64 {
     xs.sort_by(|a, b| a.total_cmp(b));

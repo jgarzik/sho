@@ -255,6 +255,7 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
             is_generator: (flags & 8) != 0,
             is_async: (flags & 16) != 0,
             has_direct_eval: (flags & 32) != 0,
+            needs_outer_env: true,
             fast_arity,
             export_idx,
             fast_export_idx,

@@ -6,6 +6,8 @@
 //! fast baseline T1 emitter and `enter_jit`.
 
 mod bg;
+mod opt;
+mod stubs;
 mod thunks;
 mod translate;
 
@@ -32,13 +34,18 @@ use crate::memory::{CodeArena, CodeOffset};
 use crate::trap::TrapSite;
 use crate::validate::ValidatedModule;
 
+use self::opt::ModuleOptInfo;
+use self::stubs::{
+    build_general_t1_bridge_ir, build_import_stub_ir, build_local_osr_callee_stub_ir,
+    build_osr_bridge_ir,
+};
 use self::thunks::{
-    emit_clif_import_stub, emit_clif_to_t1_tramp, emit_fuel_tramp_clif, emit_t1_import_stub_bytes,
-    emit_t1_to_clif_fast_thunk, emit_t1_to_clif_general_thunk, uses_fast_t1_to_clif_thunk,
+    emit_clif_import_stub, emit_clif_to_t1_tramp, emit_epoch_tramp_clif, emit_fuel_tramp_clif,
+    emit_t1_import_stub_bytes, emit_t1_to_clif_fast_thunk, emit_t1_to_clif_general_thunk,
+    uses_fast_t1_to_clif_thunk,
 };
 use self::translate::{
-    NS_CLIF_TO_T1, NS_FUEL_TRAMP, NS_OSR_ENTRY, NS_WASM_FUNC, build_general_t1_bridge_ir,
-    build_import_stub_ir, build_local_osr_callee_stub_ir, build_osr_bridge_ir, map_clif_trap,
+    NS_CLIF_TO_T1, NS_EPOCH_TRAMP, NS_FUEL_TRAMP, NS_OSR_ENTRY, NS_WASM_FUNC, map_clif_trap,
     translate_function, translate_function_osr,
 };
 
@@ -164,6 +171,7 @@ fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
 enum RelocTargetId {
     WasmFunc(u32),
     FuelTramp,
+    EpochTramp,
     ClifToT1,
     OsrEntry,
     DirectOffset(usize),
@@ -252,6 +260,7 @@ impl<'a> PicBuilder<'a> {
                     match uname.namespace {
                         NS_WASM_FUNC => RelocTargetId::WasmFunc(uname.index),
                         NS_FUEL_TRAMP => RelocTargetId::FuelTramp,
+                        NS_EPOCH_TRAMP => RelocTargetId::EpochTramp,
                         NS_CLIF_TO_T1 => RelocTargetId::ClifToT1,
                         NS_OSR_ENTRY => RelocTargetId::OsrEntry,
                         _ => {
@@ -301,6 +310,11 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
 
     // 1. Emit shared per-module PIC trampolines at the start of `code`.
     let fuel_tramp_off = pb.emit_raw(&emit_fuel_tramp_clif())?;
+    let epoch_tramp_off = if config.epoch_preemption {
+        pb.emit_raw(&emit_epoch_tramp_clif())?
+    } else {
+        fuel_tramp_off
+    };
     let clif_to_t1_off = pb.emit_raw(&emit_clif_to_t1_tramp())?;
 
     // 2. Compile Cranelift `CallConv::Tail` bodies for all functions:
@@ -325,9 +339,17 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
         }
     }
 
+    let opt_info = ModuleOptInfo::analyze(validated);
     for local_idx in 0..num_local {
         let func_idx = num_imported + local_idx;
-        pb.ctx.func = translate_function(validated, local_idx, &mut fb_ctx, frontend_config);
+        pb.ctx.func = translate_function(
+            validated,
+            &opt_info,
+            local_idx,
+            config.epoch_preemption,
+            &mut fb_ctx,
+            frontend_config,
+        );
         clif_body_offsets[func_idx] = pb.emit_clif_func()?;
     }
 
@@ -376,6 +398,7 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
         let target_off = match r.target {
             RelocTargetId::WasmFunc(idx) => clif_body_offsets[idx as usize],
             RelocTargetId::FuelTramp => fuel_tramp_off,
+            RelocTargetId::EpochTramp => epoch_tramp_off,
             RelocTargetId::ClifToT1 => clif_to_t1_off,
             RelocTargetId::OsrEntry => {
                 return Err(CompileError::LimitExceeded(
@@ -398,6 +421,7 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
         clif_deltas,
         traps: pb.traps,
         fuel_in_r13: false,
+        epoch_preemption: config.epoch_preemption,
         try_tables: Vec::new(),
         try_spans: Vec::new(),
         catch_clauses: Vec::new(),
@@ -502,6 +526,7 @@ impl CompiledModule {
                 clif_deltas: pic.clif_deltas,
                 traps: pic.traps,
                 fuel_in_r13: pic.fuel_in_r13,
+                epoch_preemption: pic.epoch_preemption,
                 try_tables: pic.try_tables,
                 try_spans: pic.try_spans,
                 catch_clauses: pic.catch_clauses,
@@ -589,9 +614,15 @@ pub(crate) fn compile_osr_entry(
     let isa = cached_isa()?;
     let frontend_config = isa.frontend_config();
     let mut fb_ctx = FunctionBuilderContext::new();
-    let Some(osr_func) =
-        translate_function_osr(validated, local_idx, loop_pc, &mut fb_ctx, frontend_config)
-    else {
+    let empty_opt = ModuleOptInfo::empty();
+    let Some(osr_func) = translate_function_osr(
+        validated,
+        &empty_opt,
+        local_idx,
+        loop_pc,
+        &mut fb_ctx,
+        frontend_config,
+    ) else {
         return Ok(None);
     };
 
@@ -657,7 +688,7 @@ pub(crate) fn compile_osr_entry(
             RelocTargetId::WasmFunc(idx) => *callee_offsets
                 .get(&idx)
                 .ok_or(CompileError::LimitExceeded("missing OSR callee stub"))?,
-            RelocTargetId::FuelTramp => fuel_tramp_off,
+            RelocTargetId::FuelTramp | RelocTargetId::EpochTramp => fuel_tramp_off,
             RelocTargetId::ClifToT1 => clif_to_t1_off,
             RelocTargetId::OsrEntry => osr_entry_off,
             RelocTargetId::DirectOffset(off) => off,
@@ -1570,12 +1601,14 @@ mod tests {
         let mut verified_loops = 0usize;
         let mut rejected_loops = 0usize;
 
+        let empty_opt = ModuleOptInfo::empty();
         for (local_idx, body) in validated.module().codes.iter().enumerate() {
             let func_idx = (validated.num_imported_funcs() + local_idx) as u32;
             for (pc, instr) in body.body.iter().enumerate() {
                 if matches!(instr, Instr::Loop(_)) {
                     match translate_function_osr(
                         &validated,
+                        &empty_opt,
                         local_idx,
                         pc as u32,
                         &mut fb_ctx,
@@ -1598,5 +1631,181 @@ mod tests {
         }
         assert_eq!(verified_loops, 3);
         assert_eq!(rejected_loops, 1);
+    }
+
+    #[test]
+    fn static_table_devirtualization_and_leaf_inlining_preserve_semantics_and_traps() {
+        let wat = r#"(module
+          (type $un (func (param i32) (result i32)))
+          (type $bin (func (param i32 i32) (result i32)))
+          (table $priv 4 funcref)
+          ;; Overlapping active segments: slot 1 overwritten from $add1 to $early_ret
+          (elem (i32.const 0) $add1 $add1 $div)
+          (elem (i32.const 1) $early_ret)
+          (func $add1 (type $un) (param $x i32) (result i32)
+            (i32.add (local.get $x) (i32.const 1)))
+          (func $early_ret (type $un) (param $x i32) (result i32)
+            (if (i32.lt_s (local.get $x) (i32.const 0))
+              (then (return (i32.const -1))))
+            (i32.mul (local.get $x) (i32.const 3)))
+          (func $div (type $bin) (param $a i32) (param $b i32) (result i32)
+            (i32.div_s (local.get $a) (local.get $b)))
+          (func (export "call_slot0") (param $x i32) (result i32)
+            (call_indirect (type $un) (local.get $x) (i32.const 0)))
+          (func (export "call_slot1") (param $x i32) (result i32)
+            (call_indirect (type $un) (local.get $x) (i32.const 1)))
+          (func (export "call_null") (param $x i32) (result i32)
+            (call_indirect (type $un) (local.get $x) (i32.const 3)))
+          (func (export "call_bad_sig") (param $x i32) (result i32)
+            (call_indirect (type $un) (local.get $x) (i32.const 2)))
+          (func (export "call_div") (param $a i32) (param $b i32) (result i32)
+            (call_indirect (type $bin) (local.get $a) (local.get $b) (i32.const 2)))
+          (func (export "tail_early") (param $x i32) (result i32)
+            (return_call_indirect (type $un) (local.get $x) (i32.const 1)))
+        )"#;
+        let (_t1, module) = compile_both(wat);
+        let mut store = Store::new(InstanceConfig::default());
+        let inst = store.instantiate(module, &Imports::new()).unwrap();
+
+        assert_eq!(
+            store.call(inst, "call_slot0", &[Val::I32(10)]).unwrap(),
+            vec![Val::I32(11)]
+        );
+        // Overlapping element segment must resolve slot 1 to $early_ret, not $add1.
+        assert_eq!(
+            store.call(inst, "call_slot1", &[Val::I32(-5)]).unwrap(),
+            vec![Val::I32(-1)]
+        );
+        assert_eq!(
+            store.call(inst, "call_slot1", &[Val::I32(7)]).unwrap(),
+            vec![Val::I32(21)]
+        );
+        assert_eq!(
+            store.call(inst, "tail_early", &[Val::I32(-2)]).unwrap(),
+            vec![Val::I32(-1)]
+        );
+        assert_eq!(
+            store.call(inst, "tail_early", &[Val::I32(4)]).unwrap(),
+            vec![Val::I32(12)]
+        );
+        assert_eq!(
+            store
+                .call(inst, "call_div", &[Val::I32(20), Val::I32(4)])
+                .unwrap(),
+            vec![Val::I32(5)]
+        );
+        assert_eq!(
+            store.call(inst, "call_div", &[Val::I32(20), Val::I32(0)]),
+            Err(crate::runtime::LinkError::Trap(Trap::IntegerDivideByZero))
+        );
+        assert_eq!(
+            store.call(inst, "call_null", &[Val::I32(1)]),
+            Err(crate::runtime::LinkError::Trap(Trap::UninitializedElement))
+        );
+        assert_eq!(
+            store.call(inst, "call_bad_sig", &[Val::I32(1)]),
+            Err(crate::runtime::LinkError::Trap(
+                Trap::IndirectCallTypeMismatch
+            ))
+        );
+    }
+
+    #[test]
+    fn exported_table_does_not_devirtualize_past_runtime_mutation() {
+        let wat = r#"(module
+          (type $un (func (param i32) (result i32)))
+          (table (export "t") 2 funcref)
+          (elem (i32.const 0) $f0 $f1)
+          (func $f0 (type $un) (param $x i32) (result i32)
+            (i32.add (local.get $x) (i32.const 10)))
+          (func $f1 (type $un) (param $x i32) (result i32)
+            (i32.add (local.get $x) (i32.const 100)))
+          (func (export "run") (param $x i32) (result i32)
+            (call_indirect (type $un) (local.get $x) (i32.const 0)))
+        )"#;
+        let mutator_wat = r#"(module
+          (import "m" "t" (table $t 2 funcref))
+          (func (export "swap")
+            (table.set $t (i32.const 0) (table.get $t (i32.const 1))))
+        )"#;
+        let (_t1, module) = compile_both(wat);
+        let mutator = CompiledModule::compile(
+            validate_module(decode_module(&wat_bytes(mutator_wat)).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut store = Store::new(InstanceConfig::default());
+        let inst = store.instantiate(module, &Imports::new()).unwrap();
+        assert_eq!(
+            store.call(inst, "run", &[Val::I32(5)]).unwrap(),
+            vec![Val::I32(15)]
+        );
+        let Some(ExternVal::Table(tab)) = store.export(inst, "t") else {
+            panic!("exported table");
+        };
+        let mut imps = Imports::new();
+        imps.add_table("m", "t", tab);
+        let mut_inst = store.instantiate(mutator, &imps).unwrap();
+        store.call(mut_inst, "swap", &[]).unwrap();
+        assert_eq!(
+            store.call(inst, "run", &[Val::I32(5)]).unwrap(),
+            vec![Val::I32(105)]
+        );
+    }
+
+    #[test]
+    fn epoch_preemption_executes_accurately_and_cancels_infinite_loops() {
+        let wat = r#"(module
+          (func $fib (export "fib") (param $n i32) (result i32)
+            (if (result i32) (i32.le_s (local.get $n) (i32.const 1))
+              (then (local.get $n))
+              (else
+                (i32.add
+                  (call $fib (i32.sub (local.get $n) (i32.const 1)))
+                  (call $fib (i32.sub (local.get $n) (i32.const 2)))))))
+          (func $spin (export "spin") (result i32)
+            (loop $l (drop (call $fib (i32.const 0))) (br $l))
+            (i32.const 0))
+        )"#;
+        let wasm = wat_bytes(wat);
+        let validated = validate_module(decode_module(&wasm).unwrap()).unwrap();
+        let cfg = CompileConfig {
+            epoch_preemption: true,
+            ..CompileConfig::default()
+        };
+        assert_ne!(
+            CodeCacheKey::for_cranelift([0u8; 32], CompileConfig::default()),
+            CodeCacheKey::for_cranelift([0u8; 32], cfg),
+        );
+        let module = CompiledModule::compile_optimized_with_config(validated, cfg).unwrap();
+        assert!(module.epoch_preemption());
+
+        // Instantiating an epoch_preemption module in a finite-fuel store must fail explicitly.
+        let mut finite_store = Store::new(InstanceConfig {
+            fuel_budget: 10_000,
+            ..InstanceConfig::default()
+        });
+        assert_eq!(
+            finite_store.instantiate(Arc::clone(&module), &Imports::new()),
+            Err(crate::runtime::LinkError::IncompatibleFuelMode)
+        );
+
+        let mut store = Store::new(InstanceConfig::default());
+        let inst = store
+            .instantiate(Arc::clone(&module), &Imports::new())
+            .unwrap();
+        assert_eq!(
+            store.call(inst, "fib", &[Val::I32(20)]).unwrap(),
+            vec![Val::I32(6765)]
+        );
+
+        // Pre-setting EPOCH_CANCELLED traps an infinite loop cleanly on the first check.
+        store.epoch_interrupt_handle().fetch_or(
+            crate::runtime::EPOCH_CANCELLED,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert_eq!(
+            store.call(inst, "spin", &[]),
+            Err(crate::runtime::LinkError::Trap(Trap::Cancelled))
+        );
     }
 }

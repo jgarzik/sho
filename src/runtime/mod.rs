@@ -22,8 +22,8 @@ pub(crate) const MIN_CALL_RETS_SLOTS: usize = 4;
 
 pub use self::abi::Table;
 pub(crate) use self::abi::{
-    FuncTableEntry, IndirectDispatchEntry, MemoryView, ResolvedFunc, RuntimeHelpers, StoreRuntime,
-    TableView, VmCtx,
+    EPOCH_CANCELLED, EPOCH_YIELD, FuncTableEntry, IndirectDispatchEntry, MemoryView, ResolvedFunc,
+    RuntimeHelpers, StoreRuntime, TableView, VmCtx,
 };
 #[cfg(test)]
 use self::gc_helpers::{HT_IMM_ABSTRACT_BIT, decode_heap_type_imm};

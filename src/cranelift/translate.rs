@@ -3,23 +3,24 @@
 //! `VmCtx` / 8 GiB guard-page / in-memory fuel ABI (`CallConv::Tail`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::mem::{offset_of, size_of};
+use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64, Offset32};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, BlockCall, ExternalName, FuncRef, Function, GlobalValueData,
-    InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, TrapCode as ClifTrap, Type,
-    UserExternalName, UserFuncName, Value,
+    InstBuilder, InstructionData, JumpTableData, MemFlagsData, Opcode, SigRef, Signature,
+    TrapCode as ClifTrap, Type, UserExternalName, UserFuncName, Value, ValueDef,
 };
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
+use super::opt::{ModuleOptInfo, analyze_remaining_calls, has_loops, is_non_leaf};
+use super::stubs::{emit_non_clif_dispatch, load_val_slot, osr_tail_sig, store_val_slot};
 use crate::binary::{BlockType, FuncType, Instr, MemArg, ValType};
 use crate::runtime::{
-    FuncTableEntry, IndirectDispatchEntry, MemoryView, ResolvedFunc, RuntimeHelpers, StoreRuntime,
-    TableView, VmCtx,
+    IndirectDispatchEntry, MemoryView, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView, VmCtx,
 };
 use crate::trap::TrapCode;
 use crate::validate::ValidatedModule;
@@ -29,20 +30,21 @@ pub(super) const NS_WASM_FUNC: u32 = 0;
 pub(super) const NS_FUEL_TRAMP: u32 = 1;
 pub(super) const NS_CLIF_TO_T1: u32 = 2;
 pub(super) const NS_OSR_ENTRY: u32 = 3;
+pub(super) const NS_EPOCH_TRAMP: u32 = 4;
 
 /// Precomputed Cranelift [`MemFlagsData`] presets for memory ops.
 #[derive(Clone, Copy)]
-struct Mf {
+pub(super) struct Mf {
     /// Trapping/default memory flags (guest linear memory loads/stores, bitcast).
-    plain: MemFlagsData,
+    pub(super) plain: MemFlagsData,
     /// Trusted aligned non-trapping flags (mutable runtime/table/global fields).
-    trusted: MemFlagsData,
+    pub(super) trusted: MemFlagsData,
     /// Trusted aligned readonly flags (immutable `VmCtx` base pointers for LICM/GVN).
-    readonly: MemFlagsData,
+    pub(super) readonly: MemFlagsData,
 }
 
 impl Mf {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             plain: MemFlagsData::new(),
             trusted: MemFlagsData::trusted(),
@@ -51,9 +53,6 @@ impl Mf {
     }
 }
 
-const VAL_SLOT_BYTES: i32 = std::mem::size_of::<crate::runtime::ValSlot>() as i32;
-const _: () = assert!(std::mem::size_of::<crate::runtime::ValSlot>() == 16);
-const _: () = assert!(std::mem::size_of::<crate::runtime::RawVal>() == 8);
 const _: () = assert!(std::mem::size_of::<IndirectDispatchEntry>() == 32);
 
 /// Converts a scalar WebAssembly [`ValType`] into its Cranelift [`Type`].
@@ -89,7 +88,7 @@ fn fuel_tramp_sig() -> Signature {
 }
 
 /// Builds the `CallConv::SystemV` signature for `clif_to_t1_tramp(vmctx, entry, mem0)`.
-fn clif_to_t1_sig() -> Signature {
+pub(super) fn clif_to_t1_sig() -> Signature {
     let mut sig = Signature::new(CallConv::SystemV);
     sig.params.push(AbiParam::new(I64));
     sig.params.push(AbiParam::new(I64));
@@ -122,7 +121,7 @@ pub(super) fn map_clif_trap(code: ClifTrap) -> TrapCode {
 
 /// Configures `func.stack_limit` to load `vmctx -> store_rt -> stack_limit` so
 /// Cranelift prologues enforce `HOST_STACK_HEADROOM_BYTES` without `probestack`.
-fn attach_stack_limit(func: &mut Function, mf: Mf) {
+pub(super) fn attach_stack_limit(func: &mut Function, mf: Mf) {
     let ro_flag = func.dfg.mem_flags.insert_unchecked(mf.readonly);
     let tr_flag = func.dfg.mem_flags.insert_unchecked(mf.trusted);
     let vmctx_gv = func.create_global_value(GlobalValueData::VMContext);
@@ -139,565 +138,6 @@ fn attach_stack_limit(func: &mut Function, mf: Mf) {
         flags: tr_flag,
     });
     func.stack_limit = Some(limit_gv);
-}
-
-/// Stores `val` into `base_ptr + idx * 16` in `ValSlot` layout (lo bits in `+0`).
-fn store_val_slot(
-    builder: &mut FunctionBuilder<'_>,
-    mf: Mf,
-    base_ptr: Value,
-    idx: usize,
-    val: Value,
-    ty: ValType,
-) {
-    let bits = match ty {
-        ValType::I32 => builder.ins().uextend(I64, val),
-        ValType::I64 => val,
-        ValType::F32 => {
-            let b32 = builder.ins().bitcast(I32, mf.plain, val);
-            builder.ins().uextend(I64, b32)
-        }
-        ValType::F64 => builder.ins().bitcast(I64, mf.plain, val),
-        _ => unreachable!(),
-    };
-    builder
-        .ins()
-        .store(mf.trusted, bits, base_ptr, (idx as i32) * VAL_SLOT_BYTES);
-}
-
-/// Loads `ty` from `base_ptr + idx * VAL_SLOT_BYTES` in `ValSlot` layout.
-fn load_val_slot(
-    builder: &mut FunctionBuilder<'_>,
-    mf: Mf,
-    base_ptr: Value,
-    idx: usize,
-    ty: ValType,
-) -> Value {
-    let bits = builder
-        .ins()
-        .load(I64, mf.trusted, base_ptr, (idx as i32) * VAL_SLOT_BYTES);
-    match ty {
-        ValType::I32 => builder.ins().ireduce(I32, bits),
-        ValType::I64 => bits,
-        ValType::F32 => {
-            let b32 = builder.ins().ireduce(I32, bits);
-            builder.ins().bitcast(F32, mf.plain, b32)
-        }
-        ValType::F64 => builder.ins().bitcast(F64, mf.plain, bits),
-        _ => unreachable!(),
-    }
-}
-
-/// Shared Cranelift→T1/Host fallback dispatch used by both `build_import_stub_ir`
-/// and `translate_call_indirect`. Spills `wasm_args` to `store_rt.call_args`,
-/// branches on `callee_vmctx != 0` (T1 WASM vs Host callback), reloads
-/// `store_rt.call_rets` after the call, and either returns or jumps to `merge_blk`.
-#[allow(clippy::too_many_arguments)]
-fn emit_non_clif_dispatch(
-    builder: &mut FunctionBuilder<'_>,
-    mf: Mf,
-    vmctx: Value,
-    store_rt: Value,
-    resolved_base: Value,
-    resolved_off: i32,
-    callee_vmctx: Value,
-    wasm_args: &[Value],
-    ft: &FuncType,
-    clif_to_t1: FuncRef,
-    host_sig_ref: SigRef,
-    merge_blk: Option<Block>,
-) {
-    // Load `call_args` with `mf.trusted` (not `mf.readonly`) because re-entrant
-    // calls/instantiations can reallocate `Store::call_args` and `Store::call_rets`.
-    let call_args_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
-        store_rt,
-        offset_of!(StoreRuntime, call_args) as i32,
-    );
-    for (i, (&val, &ty)) in wasm_args.iter().zip(ft.params.iter()).enumerate() {
-        store_val_slot(builder, mf, call_args_ptr, i, val, ty);
-    }
-
-    let t1_blk = builder.create_block();
-    let host_blk = builder.create_block();
-    let is_t1 = builder.ins().icmp_imm_s(IntCC::NotEqual, callee_vmctx, 0);
-    builder.ins().brif(is_t1, t1_blk, &[], host_blk, &[]);
-
-    let finish_rets = |builder: &mut FunctionBuilder<'_>| {
-        let rets_ptr = builder.ins().load(
-            I64,
-            mf.trusted,
-            store_rt,
-            offset_of!(StoreRuntime, call_rets) as i32,
-        );
-        let rets: Vec<Value> = ft
-            .results
-            .iter()
-            .enumerate()
-            .map(|(i, &ty)| load_val_slot(builder, mf, rets_ptr, i, ty))
-            .collect();
-        if let Some(mb) = merge_blk {
-            let bargs: Vec<BlockArg> = rets.into_iter().map(BlockArg::Value).collect();
-            builder.ins().jump(mb, &bargs);
-        } else {
-            builder.ins().return_(&rets);
-        }
-    };
-
-    // T1 WASM callee path.
-    builder.switch_to_block(t1_blk);
-    builder.seal_block(t1_blk);
-    let callee_entry = builder.ins().load(
-        I64,
-        mf.trusted,
-        resolved_base,
-        resolved_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
-    );
-    let callee_mem0 = builder.ins().load(
-        I64,
-        mf.trusted,
-        resolved_base,
-        resolved_off + offset_of!(ResolvedFunc, mem0_base) as i32,
-    );
-    builder
-        .ins()
-        .call(clif_to_t1, &[callee_vmctx, callee_entry, callee_mem0]);
-    finish_rets(builder);
-
-    // Host callback path.
-    builder.switch_to_block(host_blk);
-    builder.seal_block(host_blk);
-    let func_addr = builder.ins().load(
-        I32,
-        mf.trusted,
-        resolved_base,
-        resolved_off + offset_of!(ResolvedFunc, func_addr) as i32,
-    );
-    let helpers = builder
-        .ins()
-        .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, helpers) as i32);
-    let call_host_fn = builder.ins().load(
-        I64,
-        mf.readonly,
-        helpers,
-        offset_of!(RuntimeHelpers, call_host) as i32,
-    );
-    let fp = builder.ins().get_frame_pointer(I64);
-    let prev_fp = builder.ins().load(I64, mf.trusted, fp, 0);
-    let ra = builder.ins().get_return_address(I64);
-    let one = builder.ins().iconst(I32, 1);
-    builder.ins().call_indirect(
-        host_sig_ref,
-        call_host_fn,
-        &[vmctx, func_addr, prev_fp, ra, one],
-    );
-    finish_rets(builder);
-}
-
-/// Builds a Cranelift `CallConv::Tail` import dispatcher stub for `import_idx`:
-/// - If `target.clif_entry_ptr != null`: `return_call_indirect` directly (zero thunk).
-/// - Else if `target.vmctx != null`: spill args to `call_args`, call `clif_to_t1_tramp`, load `call_rets`.
-/// - Else (host callback): spill args to `call_args`, call `helpers.call_host`, load `call_rets`.
-pub(super) fn build_import_stub_ir(
-    import_idx: u32,
-    ft: &FuncType,
-    fb_ctx: &mut FunctionBuilderContext,
-    frontend_config: TargetFrontendConfig,
-) -> Function {
-    let mut sig = wasm_tail_sig(ft);
-    sig.params[0].purpose = cranelift_codegen::ir::ArgumentPurpose::VMContext;
-    let mut func = Function::with_name_signature(UserFuncName::user(NS_WASM_FUNC, import_idx), sig);
-    let mf = Mf::new();
-    attach_stack_limit(&mut func, mf);
-
-    let clif_sig_ref = func.import_signature(wasm_tail_sig(ft));
-    let clif_to_t1_name =
-        func.declare_imported_user_function(UserExternalName::new(NS_CLIF_TO_T1, 0));
-    let clif_to_t1_sig_ref = func.import_signature(clif_to_t1_sig());
-    let clif_to_t1_ref = func.import_function(cranelift_codegen::ir::ExtFuncData {
-        name: ExternalName::user(clif_to_t1_name),
-        signature: clif_to_t1_sig_ref,
-        colocated: true,
-        patchable: false,
-    });
-
-    let mut host_sig = Signature::new(CallConv::SystemV);
-    host_sig.params.push(AbiParam::new(I64)); // ctx
-    host_sig.params.push(AbiParam::new(I32)); // func_addr
-    host_sig.params.push(AbiParam::new(I64)); // caller_rbp
-    host_sig.params.push(AbiParam::new(I64)); // caller_pc
-    host_sig.params.push(AbiParam::new(I32)); // is_ret_addr
-    host_sig.returns.push(AbiParam::new(I64));
-    let host_sig_ref = func.import_signature(host_sig);
-
-    let mut builder = FunctionBuilder::new(&mut func, fb_ctx);
-    let entry = builder.create_block();
-    builder.append_block_params_for_function_params(entry);
-    builder.switch_to_block(entry);
-    builder.seal_block(entry);
-
-    let entry_params: Vec<Value> = builder.block_params(entry).to_vec();
-    let vmctx = entry_params[0];
-    let wasm_args = &entry_params[1..];
-
-    let targets_ptr = builder.ins().load(
-        I64,
-        mf.readonly,
-        vmctx,
-        offset_of!(VmCtx, import_targets) as i32,
-    );
-    let base_off = (import_idx as i32) * (size_of::<ResolvedFunc>() as i32);
-    let clif_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
-        targets_ptr,
-        base_off + offset_of!(ResolvedFunc, clif_entry_ptr) as i32,
-    );
-    let callee_vmctx = builder.ins().load(
-        I64,
-        mf.trusted,
-        targets_ptr,
-        base_off + offset_of!(ResolvedFunc, vmctx) as i32,
-    );
-
-    let clif_blk = builder.create_block();
-    let non_clif_blk = builder.create_block();
-    builder.set_cold_block(non_clif_blk);
-
-    let is_clif = builder.ins().icmp_imm_s(IntCC::NotEqual, clif_ptr, 0);
-    builder
-        .ins()
-        .brif(is_clif, clif_blk, &[], non_clif_blk, &[]);
-
-    // Fast path: Cranelift -> Cranelift direct tail jump!
-    builder.switch_to_block(clif_blk);
-    builder.seal_block(clif_blk);
-    let mut call_args = Vec::with_capacity(wasm_args.len() + 1);
-    call_args.push(callee_vmctx);
-    call_args.extend_from_slice(wasm_args);
-    builder
-        .ins()
-        .return_call_indirect(clif_sig_ref, clif_ptr, &call_args);
-
-    // Non-Cranelift path: spill arguments to `store_rt.call_args`, then branch on T1 vs Host.
-    builder.switch_to_block(non_clif_blk);
-    builder.seal_block(non_clif_blk);
-    let store_rt = builder
-        .ins()
-        .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, store_rt) as i32);
-    emit_non_clif_dispatch(
-        &mut builder,
-        mf,
-        vmctx,
-        store_rt,
-        targets_ptr,
-        base_off,
-        callee_vmctx,
-        wasm_args,
-        ft,
-        clif_to_t1_ref,
-        host_sig_ref,
-        None,
-    );
-
-    builder.finalize(frontend_config);
-    func
-}
-
-/// Builds a `CallConv::SystemV` general bridge `extern "C" fn(vmctx, call_args)`
-/// calling `target_func_idx` in Cranelift's native `CallConv::Tail` ABI, then
-/// reloading `store_rt.call_rets` AFTER the call to store multi-value results.
-pub(super) fn build_general_t1_bridge_ir(
-    target_func_idx: u32,
-    ft: &FuncType,
-    fb_ctx: &mut FunctionBuilderContext,
-    frontend_config: TargetFrontendConfig,
-) -> Function {
-    let mut bridge_sig = Signature::new(CallConv::SystemV);
-    bridge_sig.params.push(AbiParam::special(
-        I64,
-        cranelift_codegen::ir::ArgumentPurpose::VMContext,
-    )); // vmctx
-    bridge_sig.params.push(AbiParam::new(I64)); // call_args
-    let mut func = Function::with_name_signature(UserFuncName::default(), bridge_sig);
-    let mf = Mf::new();
-    attach_stack_limit(&mut func, mf);
-
-    let target_name =
-        func.declare_imported_user_function(UserExternalName::new(NS_WASM_FUNC, target_func_idx));
-    let target_sig_ref = func.import_signature(wasm_tail_sig(ft));
-    let target_ref = func.import_function(cranelift_codegen::ir::ExtFuncData {
-        name: ExternalName::user(target_name),
-        signature: target_sig_ref,
-        colocated: true,
-        patchable: false,
-    });
-
-    let mut builder = FunctionBuilder::new(&mut func, fb_ctx);
-    let entry = builder.create_block();
-    builder.append_block_params_for_function_params(entry);
-    builder.switch_to_block(entry);
-    builder.seal_block(entry);
-
-    let vmctx = builder.block_params(entry)[0];
-    let args_ptr = builder.block_params(entry)[1];
-
-    let mut call_args = Vec::with_capacity(ft.params.len() + 1);
-    call_args.push(vmctx);
-    for (i, &ty) in ft.params.iter().enumerate() {
-        call_args.push(load_val_slot(&mut builder, mf, args_ptr, i, ty));
-    }
-    let call_inst = builder.ins().call(target_ref, &call_args);
-    let results: Vec<Value> = builder.inst_results(call_inst).to_vec();
-    if !results.is_empty() {
-        let store_rt =
-            builder
-                .ins()
-                .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, store_rt) as i32);
-        let rets_ptr = builder.ins().load(
-            I64,
-            mf.trusted,
-            store_rt,
-            offset_of!(StoreRuntime, call_rets) as i32,
-        );
-        for (i, (&val, &ty)) in results.iter().zip(ft.results.iter()).enumerate() {
-            store_val_slot(&mut builder, mf, rets_ptr, i, val, ty);
-        }
-    }
-    builder.ins().return_(&[]);
-    builder.finalize(frontend_config);
-    func
-}
-
-/// Builds the Cranelift `CallConv::Tail` signature for a targeted OSR entry
-/// function: `(vmctx: i64 [VMContext], state_ptr: i64) -> ft.results`.
-pub(super) fn osr_tail_sig(ft: &FuncType) -> Signature {
-    let mut sig = Signature::new(CallConv::Tail);
-    sig.params.push(AbiParam::special(
-        I64,
-        cranelift_codegen::ir::ArgumentPurpose::VMContext,
-    ));
-    sig.params.push(AbiParam::new(I64));
-    for &r in &ft.results {
-        sig.returns.push(AbiParam::new(clif_type(r)));
-    }
-    sig
-}
-
-/// Builds a `CallConv::SystemV` bridge
-/// `extern "C" fn(vmctx: *mut VmCtx, state_ptr: *const u64) -> u64`
-/// that invokes `NS_OSR_ENTRY(vmctx, state_ptr)` (`CallConv::Tail`), stores any
-/// multi-value results into `store_rt.call_rets[k]`, and returns result 0 as a
-/// raw 64-bit bit pattern in `rax` (matching baseline T1's epilogue ABI).
-pub(super) fn build_osr_bridge_ir(
-    ft: &FuncType,
-    fb_ctx: &mut FunctionBuilderContext,
-    frontend_config: TargetFrontendConfig,
-) -> Function {
-    let mut bridge_sig = Signature::new(CallConv::SystemV);
-    bridge_sig.params.push(AbiParam::special(
-        I64,
-        cranelift_codegen::ir::ArgumentPurpose::VMContext,
-    ));
-    bridge_sig.params.push(AbiParam::new(I64));
-    bridge_sig.returns.push(AbiParam::new(I64));
-    let mut func = Function::with_name_signature(UserFuncName::default(), bridge_sig);
-    let mf = Mf::new();
-    attach_stack_limit(&mut func, mf);
-
-    let target_name = func.declare_imported_user_function(UserExternalName::new(NS_OSR_ENTRY, 0));
-    let target_sig_ref = func.import_signature(osr_tail_sig(ft));
-    let target_ref = func.import_function(cranelift_codegen::ir::ExtFuncData {
-        name: ExternalName::user(target_name),
-        signature: target_sig_ref,
-        colocated: true,
-        patchable: false,
-    });
-
-    let mut builder = FunctionBuilder::new(&mut func, fb_ctx);
-    let entry = builder.create_block();
-    builder.append_block_params_for_function_params(entry);
-    builder.switch_to_block(entry);
-    builder.seal_block(entry);
-
-    let vmctx = builder.block_params(entry)[0];
-    let state_ptr = builder.block_params(entry)[1];
-
-    let call_inst = builder.ins().call(target_ref, &[vmctx, state_ptr]);
-    let results: Vec<Value> = builder.inst_results(call_inst).to_vec();
-
-    if results.len() > 1 {
-        let store_rt =
-            builder
-                .ins()
-                .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, store_rt) as i32);
-        let rets_ptr = builder.ins().load(
-            I64,
-            mf.trusted,
-            store_rt,
-            offset_of!(StoreRuntime, call_rets) as i32,
-        );
-        for (i, (&val, &ty)) in results.iter().zip(ft.results.iter()).enumerate() {
-            store_val_slot(&mut builder, mf, rets_ptr, i, val, ty);
-        }
-    }
-
-    let ret0 = if let Some((&val, &ty)) = results.first().zip(ft.results.first()) {
-        match ty {
-            ValType::I32 => builder.ins().uextend(I64, val),
-            ValType::I64 => val,
-            ValType::F32 => {
-                let bits = builder.ins().bitcast(I32, mf.plain, val);
-                builder.ins().uextend(I64, bits)
-            }
-            ValType::F64 => builder.ins().bitcast(I64, mf.plain, val),
-            _ => unreachable!("non-scalar OSR return type"),
-        }
-    } else {
-        builder.ins().iconst(I64, 0)
-    };
-    builder.ins().return_(&[ret0]);
-    builder.finalize(frontend_config);
-    func
-}
-
-/// Builds a standalone `CallConv::Tail` local-callee dispatcher for OSR entries
-/// so `call`/`return_call` to sibling functions in the same module dispatches
-/// dynamically through `vmctx.func_addrs[func_idx]` -> `store_rt.funcs_ptr`:
-/// - If `clif_delta != 0`: `return_call_indirect` straight to Cranelift body.
-/// - Else (still T1): spill args to `call_args`, call `clif_to_t1_tramp`, load `call_rets`.
-pub(super) fn build_local_osr_callee_stub_ir(
-    callee_func_idx: u32,
-    ft: &FuncType,
-    fb_ctx: &mut FunctionBuilderContext,
-    frontend_config: TargetFrontendConfig,
-) -> Function {
-    let mut sig = wasm_tail_sig(ft);
-    sig.params[0].purpose = cranelift_codegen::ir::ArgumentPurpose::VMContext;
-    let mut func =
-        Function::with_name_signature(UserFuncName::user(NS_WASM_FUNC, callee_func_idx), sig);
-    let mf = Mf::new();
-    attach_stack_limit(&mut func, mf);
-
-    let clif_sig_ref = func.import_signature(wasm_tail_sig(ft));
-    let clif_to_t1_name =
-        func.declare_imported_user_function(UserExternalName::new(NS_CLIF_TO_T1, 0));
-    let clif_to_t1_sig_ref = func.import_signature(clif_to_t1_sig());
-    let clif_to_t1_ref = func.import_function(cranelift_codegen::ir::ExtFuncData {
-        name: ExternalName::user(clif_to_t1_name),
-        signature: clif_to_t1_sig_ref,
-        colocated: true,
-        patchable: false,
-    });
-
-    let mut builder = FunctionBuilder::new(&mut func, fb_ctx);
-    let entry = builder.create_block();
-    builder.append_block_params_for_function_params(entry);
-    builder.switch_to_block(entry);
-    builder.seal_block(entry);
-
-    let entry_params: Vec<Value> = builder.block_params(entry).to_vec();
-    let vmctx = entry_params[0];
-    let wasm_args = &entry_params[1..];
-
-    let func_addrs_ptr = builder.ins().load(
-        I64,
-        mf.readonly,
-        vmctx,
-        offset_of!(VmCtx, func_addrs) as i32,
-    );
-    let func_addr32 = builder.ins().load(
-        I32,
-        mf.readonly,
-        func_addrs_ptr,
-        (callee_func_idx as i32) * 4,
-    );
-    let func_addr64 = builder.ins().uextend(I64, func_addr32);
-
-    let store_rt = builder
-        .ins()
-        .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, store_rt) as i32);
-    let funcs_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
-        store_rt,
-        offset_of!(StoreRuntime, funcs_ptr) as i32,
-    );
-    let byte_off = builder
-        .ins()
-        .imul_imm_s(func_addr64, size_of::<FuncTableEntry>() as i64);
-    let fe_ptr = builder.ins().iadd(funcs_ptr, byte_off);
-
-    let entry_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
-        fe_ptr,
-        offset_of!(FuncTableEntry, entry_ptr) as i32,
-    );
-    let clif_delta32 = builder.ins().load(
-        I32,
-        mf.trusted,
-        fe_ptr,
-        offset_of!(FuncTableEntry, clif_delta) as i32,
-    );
-
-    let clif_blk = builder.create_block();
-    let t1_blk = builder.create_block();
-    builder.set_cold_block(t1_blk);
-
-    let is_clif = builder.ins().icmp_imm_s(IntCC::NotEqual, clif_delta32, 0);
-    builder.ins().brif(is_clif, clif_blk, &[], t1_blk, &[]);
-
-    // Fast path: Cranelift -> Cranelift direct tail jump.
-    builder.switch_to_block(clif_blk);
-    builder.seal_block(clif_blk);
-    let clif_delta64 = builder.ins().sextend(I64, clif_delta32);
-    let clif_target = builder.ins().iadd(entry_ptr, clif_delta64);
-    let mut call_args = Vec::with_capacity(wasm_args.len() + 1);
-    call_args.push(vmctx);
-    call_args.extend_from_slice(wasm_args);
-    builder
-        .ins()
-        .return_call_indirect(clif_sig_ref, clif_target, &call_args);
-
-    // Fallback path: callee is still T1 baseline.
-    builder.switch_to_block(t1_blk);
-    builder.seal_block(t1_blk);
-    let call_args_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
-        store_rt,
-        offset_of!(StoreRuntime, call_args) as i32,
-    );
-    for (i, (&val, &ty)) in wasm_args.iter().zip(ft.params.iter()).enumerate() {
-        store_val_slot(&mut builder, mf, call_args_ptr, i, val, ty);
-    }
-    let callee_mem0 = builder.ins().load(
-        I64,
-        mf.trusted,
-        fe_ptr,
-        offset_of!(FuncTableEntry, mem0_base) as i32,
-    );
-    builder
-        .ins()
-        .call(clif_to_t1_ref, &[vmctx, entry_ptr, callee_mem0]);
-    let rets_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
-        store_rt,
-        offset_of!(StoreRuntime, call_rets) as i32,
-    );
-    let rets: Vec<Value> = ft
-        .results
-        .iter()
-        .enumerate()
-        .map(|(i, &ty)| load_val_slot(&mut builder, mf, rets_ptr, i, ty))
-        .collect();
-    builder.ins().return_(&rets);
-
-    builder.finalize(frontend_config);
-    func
 }
 
 #[inline]
@@ -763,6 +203,7 @@ struct OsrState {
 
 struct Translator<'a> {
     validated: &'a ValidatedModule,
+    opt: &'a ModuleOptInfo,
     builder: FunctionBuilder<'a>,
     mf: Mf,
     vmctx: Value,
@@ -772,9 +213,15 @@ struct Translator<'a> {
     /// flushed to `store_rt.fuel_remaining` before trapping ops, runtime helpers, and
     /// returns so hot loops avoid a store-to-load stall per iteration.
     fuel_var: Option<Variable>,
+    /// Hoisted readonly pointer to `store_rt.epoch_interrupt` when compiled in
+    /// zero-write epoch-preemption mode (`CompileConfig::epoch_preemption == true`).
+    epoch_ptr: Option<Value>,
     locals: Vec<Variable>,
     stack: Vec<Value>,
     ctrls: Vec<CtrlFrame>,
+    /// Index in `ctrls` of the current function's root frame (`0` at top level,
+    /// `> 0` while translating an inlined pure-leaf callee body).
+    inline_ctrl_base: usize,
     fuel_tramp: FuncRef,
     clif_to_t1: FuncRef,
     func_refs: HashMap<u32, FuncRef>,
@@ -790,30 +237,13 @@ struct Translator<'a> {
     osr: Option<OsrState>,
 }
 
-/// Pre-scans `body` to check whether the function makes any calls (requiring a
-/// prologue fuel check to bound recursion; pure leaf acyclic functions need none).
-fn is_non_leaf(body: &[Instr]) -> bool {
-    body.iter().any(|i| {
-        matches!(
-            i,
-            Instr::Call(_)
-                | Instr::CallIndirect { .. }
-                | Instr::ReturnCall(_)
-                | Instr::ReturnCallIndirect { .. }
-        )
-    })
-}
-
-/// Pre-scans `body` to check whether the function contains any `loop` header.
-fn has_loops(body: &[Instr]) -> bool {
-    body.iter().any(|i| matches!(i, Instr::Loop(_)))
-}
-
 /// Translates local function `local_idx` (module index `num_imported + local_idx`)
 /// into a finalized Cranelift [`Function`].
 pub(super) fn translate_function(
     validated: &ValidatedModule,
+    opt: &ModuleOptInfo,
     local_idx: usize,
+    epoch_preemption: bool,
     fb_ctx: &mut FunctionBuilderContext,
     frontend_config: TargetFrontendConfig,
 ) -> Function {
@@ -823,13 +253,25 @@ pub(super) fn translate_function(
     let ft = validated.func_type(func_idx);
     let body = &module.codes[local_idx];
 
+    let has_loop = has_loops(&body.body);
+    let (non_leaf, tables_seen, types_seen) =
+        analyze_remaining_calls(&body.body, opt, validated, true);
+    let use_epoch_tramp = epoch_preemption && non_leaf;
+
     let mut sig = wasm_tail_sig(ft);
     sig.params[0].purpose = cranelift_codegen::ir::ArgumentPurpose::VMContext;
     let mut func = Function::with_name_signature(UserFuncName::user(NS_WASM_FUNC, func_idx), sig);
     let mf = Mf::new();
     attach_stack_limit(&mut func, mf);
 
-    let fuel_name = func.declare_imported_user_function(UserExternalName::new(NS_FUEL_TRAMP, 0));
+    let fuel_name = func.declare_imported_user_function(UserExternalName::new(
+        if use_epoch_tramp {
+            NS_EPOCH_TRAMP
+        } else {
+            NS_FUEL_TRAMP
+        },
+        0,
+    ));
     let fuel_sig_ref = func.import_signature(fuel_tramp_sig());
     let fuel_tramp = func.import_function(cranelift_codegen::ir::ExtFuncData {
         name: ExternalName::user(fuel_name),
@@ -867,13 +309,26 @@ pub(super) fn translate_function(
     } else {
         None
     };
-    let has_loop = has_loops(&body.body);
-    let non_leaf = is_non_leaf(&body.body);
-    // Keep fuel in an SSA register only for pure leaf-loop functions:
+    // Use zero-write read-only epoch preemption on non-leaf functions (where
+    // `fuel_var` cannot stay in a register across calls and exact fuel would
+    // incur a memory load-modify-store stall per call/backedge). Pure leaf
+    // loops (`has_loop && !non_leaf`) keep the zero-memory-op register `fuel_var`.
+    let epoch_ptr = if use_epoch_tramp {
+        Some(builder.ins().load(
+            I64,
+            mf.readonly,
+            store_rt,
+            offset_of!(StoreRuntime, epoch_interrupt) as i32,
+        ))
+    } else {
+        None
+    };
+    // Keep fuel in an SSA register for pure leaf-loop functions (including
+    // functions whose only calls were devirtualized and inlined pure leaves):
     // zero calls means zero flush/reload overhead and no callee-saved register
     // pressure across calls, while eliminating the 5-cycle store-to-load stall
     // on hot compute/memory loops.
-    let fuel_var = if has_loop && !non_leaf {
+    let fuel_var = if epoch_ptr.is_none() && has_loop && !non_leaf {
         let fv = builder.declare_var(I64);
         let init_fuel = builder.ins().load(
             I64,
@@ -913,31 +368,12 @@ pub(super) fn translate_function(
     }
 
     // Pre-hoist up to 4 distinct `TableView` pointers and canonical `type_ids`
-    // referenced by `call_indirect`/`return_call_indirect` into the entry block
-    // so inner loops avoid reloading immutable `VmCtx` metadata across calls.
+    // referenced by remaining dynamic `call_indirect`/`return_call_indirect`
+    // sites into the entry block so inner loops avoid reloading immutable `VmCtx`
+    // metadata across calls.
     let mut cached_table_views: HashMap<u32, Value> = HashMap::new();
     let mut cached_type_ids: HashMap<u32, Value> = HashMap::new();
     if non_leaf {
-        let mut tables_seen: Vec<u32> = Vec::new();
-        let mut types_seen: Vec<u32> = Vec::new();
-        for instr in &body.body {
-            if let Instr::CallIndirect {
-                type_idx,
-                table_idx,
-            }
-            | Instr::ReturnCallIndirect {
-                type_idx,
-                table_idx,
-            } = *instr
-            {
-                if tables_seen.len() < 4 && !tables_seen.contains(&table_idx) {
-                    tables_seen.push(table_idx);
-                }
-                if types_seen.len() < 4 && !types_seen.contains(&type_idx) {
-                    types_seen.push(type_idx);
-                }
-            }
-        }
         if !tables_seen.is_empty() {
             let tables_ptr =
                 builder
@@ -966,12 +402,14 @@ pub(super) fn translate_function(
 
     let mut tr = Translator {
         validated,
+        opt,
         builder,
         mf,
         vmctx,
         store_rt,
         mem0_base,
         fuel_var,
+        epoch_ptr,
         locals,
         stack: Vec::with_capacity(32),
         ctrls: vec![CtrlFrame {
@@ -987,6 +425,7 @@ pub(super) fn translate_function(
             unreachable: false,
             end_reachable: false,
         }],
+        inline_ctrl_base: 0,
         fuel_tramp,
         clif_to_t1,
         func_refs: HashMap::new(),
@@ -1022,6 +461,7 @@ pub(super) fn translate_function(
 /// stack below it.
 pub(super) fn translate_function_osr(
     validated: &ValidatedModule,
+    opt: &ModuleOptInfo,
     local_idx: usize,
     target_loop_pc: u32,
     fb_ctx: &mut FunctionBuilderContext,
@@ -1192,12 +632,14 @@ pub(super) fn translate_function_osr(
 
     let mut tr = Translator {
         validated,
+        opt,
         builder,
         mf,
         vmctx,
         store_rt,
         mem0_base,
         fuel_var,
+        epoch_ptr: None,
         locals,
         stack: Vec::with_capacity(32),
         ctrls: vec![CtrlFrame {
@@ -1213,6 +655,7 @@ pub(super) fn translate_function_osr(
             unreachable: false,
             end_reachable: false,
         }],
+        inline_ctrl_base: 0,
         fuel_tramp,
         clif_to_t1,
         func_refs: HashMap::new(),
@@ -1306,6 +749,24 @@ impl<'a> Translator<'a> {
     }
 
     fn emit_fuel_check(&mut self) {
+        if let Some(ep_ptr) = self.epoch_ptr {
+            // Zero-write read-only interrupt check (`cmp qword ptr [reg], 0; jne cold`):
+            // eliminates per-check store-to-load forwarding stalls while preserving
+            // instant cancellation, Tier-2 installation, and scheduler preemption.
+            let flag = self.builder.ins().load(I64, self.mf.trusted, ep_ptr, 0);
+            let hit = self.builder.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
+            let cold_blk = self.builder.create_block();
+            let cont_blk = self.builder.create_block();
+            self.builder.set_cold_block(cold_blk);
+            self.builder.ins().brif(hit, cold_blk, &[], cont_blk, &[]);
+            self.builder.switch_to_block(cold_blk);
+            self.builder.seal_block(cold_blk);
+            self.builder.ins().call(self.fuel_tramp, &[self.vmctx]);
+            self.builder.ins().jump(cont_blk, &[]);
+            self.builder.switch_to_block(cont_blk);
+            self.builder.seal_block(cont_blk);
+            return;
+        }
         let fuel_off = offset_of!(StoreRuntime, fuel_remaining) as i32;
         let next = if let Some(fv) = self.fuel_var {
             let cur = self.builder.use_var(fv);
@@ -1522,6 +983,120 @@ impl<'a> Translator<'a> {
         self.builder.ins().jump(br_block, &bargs);
     }
 
+    #[inline]
+    fn const_i32_value(&self, val: Value) -> Option<u32> {
+        let ValueDef::Result(inst, 0) = self.builder.func.dfg.value_def(val) else {
+            return None;
+        };
+        if let InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } = self.builder.func.dfg.insts[inst]
+        {
+            Some(imm.bits() as u32)
+        } else {
+            None
+        }
+    }
+
+    fn translate_inline_leaf_call(&mut self, func_idx: u32, wasm_args: &[Value], is_tail: bool) {
+        let num_imported = self.validated.num_imported_funcs();
+        let local_idx = (func_idx as usize) - num_imported;
+        let ft = self.validated.func_type(func_idx).clone();
+        let body = &self.validated.module().codes[local_idx];
+
+        let mut callee_locals = Vec::with_capacity(ft.params.len() + body.locals.len());
+        for (&ty, &arg) in ft.params.iter().zip(wasm_args.iter()) {
+            let var = self.builder.declare_var(clif_type(ty));
+            self.builder.def_var(var, arg);
+            callee_locals.push(var);
+        }
+        for &ty in &body.locals {
+            let var = self.builder.declare_var(clif_type(ty));
+            let zero = match ty {
+                ValType::I32 => self.builder.ins().iconst(I32, 0),
+                ValType::I64 => self.builder.ins().iconst(I64, 0),
+                ValType::F32 => self.builder.ins().f32const(Ieee32::with_bits(0)),
+                ValType::F64 => self.builder.ins().f64const(Ieee64::with_bits(0)),
+                _ => unreachable!(),
+            };
+            self.builder.def_var(var, zero);
+            callee_locals.push(var);
+        }
+
+        let end_block = self.builder.create_block();
+        for &r in &ft.results {
+            self.builder.append_block_param(end_block, clif_type(r));
+        }
+
+        let saved_locals = std::mem::replace(&mut self.locals, callee_locals);
+        let saved_inline_base = self.inline_ctrl_base;
+        let saved_pc = self.cur_pc;
+        let base_height = self.stack.len();
+
+        self.inline_ctrl_base = self.ctrls.len();
+        self.ctrls.push(CtrlFrame {
+            kind: CtrlKind::Block,
+            base_height,
+            param_tys: Vec::new(),
+            result_tys: ft.results.clone(),
+            br_block: end_block,
+            end_block,
+            else_block: None,
+            has_else: false,
+            entry_unreachable: false,
+            unreachable: false,
+            end_reachable: false,
+        });
+
+        for instr in &body.body {
+            self.translate_instr(instr);
+        }
+
+        self.locals = saved_locals;
+        self.inline_ctrl_base = saved_inline_base;
+        self.cur_pc = saved_pc;
+
+        if is_tail && !self.is_unreachable() {
+            let res = self.pop_n(ft.results.len());
+            self.flush_fuel();
+            self.builder.ins().return_(&res);
+            let base = self.ctrls.last().unwrap().base_height;
+            self.stack.truncate(base);
+            self.ctrls.last_mut().unwrap().unreachable = true;
+        }
+    }
+
+    fn translate_direct_call_with_args(
+        &mut self,
+        func_idx: u32,
+        wasm_args: Vec<Value>,
+        is_tail: bool,
+    ) {
+        if self.inline_ctrl_base == 0
+            && self.osr.is_none()
+            && self.opt.is_inlineable_leaf(self.validated, func_idx)
+        {
+            self.translate_inline_leaf_call(func_idx, &wasm_args, is_tail);
+            return;
+        }
+        debug_assert!(self.fuel_var.is_none());
+        let fref = self.get_func_ref(func_idx);
+        let mut call_args = Vec::with_capacity(wasm_args.len() + 1);
+        call_args.push(self.vmctx);
+        call_args.extend(wasm_args);
+        if is_tail {
+            self.builder.ins().return_call(fref, &call_args);
+            let base = self.ctrls.last().unwrap().base_height;
+            self.stack.truncate(base);
+            self.ctrls.last_mut().unwrap().unreachable = true;
+        } else {
+            let inst = self.builder.ins().call(fref, &call_args);
+            let rets: Vec<Value> = self.builder.inst_results(inst).to_vec();
+            self.stack.extend(rets);
+        }
+    }
+
     fn translate_call_indirect(&mut self, type_idx: u32, table_idx: u32, is_tail: bool) {
         let ft = self
             .validated
@@ -1531,6 +1106,19 @@ impl<'a> Translator<'a> {
             .clone();
         let elem_idx = self.pop();
         let wasm_args = self.pop_n(ft.params.len());
+
+        if let Some(const_idx) = self.const_i32_value(elem_idx)
+            && let Some(callee_func_idx) = self.opt.resolve_static_call_indirect(
+                table_idx,
+                const_idx,
+                type_idx,
+                self.validated,
+            )
+        {
+            self.translate_direct_call_with_args(callee_func_idx, wasm_args, is_tail);
+            return;
+        }
+
         let tail_sig_ref = self.get_tail_sig(type_idx);
 
         // Inline fast path via per-table direct dispatch array (`TableView::dispatch_ptr`):
@@ -1675,6 +1263,8 @@ impl<'a> Translator<'a> {
 
         let slow_clif_blk = self.builder.create_block();
         let slow_other_blk = self.builder.create_block();
+        self.builder.set_cold_block(slow_clif_blk);
+        self.builder.set_cold_block(slow_other_blk);
         let has_clif = self.builder.ins().icmp_imm_s(IntCC::NotEqual, res_clif, 0);
         self.builder
             .ins()
@@ -2043,38 +1633,30 @@ impl<'a> Translator<'a> {
                 self.ctrls.last_mut().unwrap().unreachable = true;
             }
             Instr::Return => {
-                let nres = self.ctrls[0].result_tys.len();
+                let nres = self.ctrls[self.inline_ctrl_base].result_tys.len();
                 let res = self.pop_n(nres);
-                self.flush_fuel();
-                self.builder.ins().return_(&res);
+                if self.inline_ctrl_base == 0 {
+                    self.flush_fuel();
+                    self.builder.ins().return_(&res);
+                } else {
+                    let ret_blk = self.ctrls[self.inline_ctrl_base].end_block;
+                    self.ctrls[self.inline_ctrl_base].end_reachable = true;
+                    let bargs: Vec<BlockArg> = res.into_iter().map(BlockArg::Value).collect();
+                    self.builder.ins().jump(ret_blk, &bargs);
+                }
                 let base = self.ctrls.last().unwrap().base_height;
                 self.stack.truncate(base);
                 self.ctrls.last_mut().unwrap().unreachable = true;
             }
             Instr::Call(func_idx) => {
-                debug_assert!(self.fuel_var.is_none());
                 let nparams = self.validated.func_type(func_idx).params.len();
                 let wasm_args = self.pop_n(nparams);
-                let fref = self.get_func_ref(func_idx);
-                let mut call_args = Vec::with_capacity(nparams + 1);
-                call_args.push(self.vmctx);
-                call_args.extend(wasm_args);
-                let inst = self.builder.ins().call(fref, &call_args);
-                let rets: Vec<Value> = self.builder.inst_results(inst).to_vec();
-                self.stack.extend(rets);
+                self.translate_direct_call_with_args(func_idx, wasm_args, false);
             }
             Instr::ReturnCall(func_idx) => {
-                debug_assert!(self.fuel_var.is_none());
                 let nparams = self.validated.func_type(func_idx).params.len();
                 let wasm_args = self.pop_n(nparams);
-                let fref = self.get_func_ref(func_idx);
-                let mut call_args = Vec::with_capacity(nparams + 1);
-                call_args.push(self.vmctx);
-                call_args.extend(wasm_args);
-                self.builder.ins().return_call(fref, &call_args);
-                let base = self.ctrls.last().unwrap().base_height;
-                self.stack.truncate(base);
-                self.ctrls.last_mut().unwrap().unreachable = true;
+                self.translate_direct_call_with_args(func_idx, wasm_args, true);
             }
             Instr::CallIndirect {
                 type_idx,

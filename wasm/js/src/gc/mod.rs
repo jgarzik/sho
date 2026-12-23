@@ -23,8 +23,8 @@ pub use object::{
     ArrayBufferData, AsyncContextSnapshot, AsyncContextState, AsyncFrameData,
     AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData, BoundFnData,
     BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, CompiledFnData,
-    DataViewData, ENV_OFF_SLOTS_PTR, ENV_SLOT_SHIFT, FAST_BUILTIN_INVALID, FAST_IC_ENTRIES_BYTES,
-    FAST_IC_ENTRY_STRIDE, FAST_IC_KIND_OWN_DATA, FAST_IC_KIND_PROTO_DATA,
+    DataViewData, ENV_OFF_GC_BARRIER, ENV_OFF_SLOTS_PTR, ENV_SLOT_SHIFT, FAST_BUILTIN_INVALID,
+    FAST_IC_ENTRIES_BYTES, FAST_IC_ENTRY_STRIDE, FAST_IC_KIND_OWN_DATA, FAST_IC_KIND_PROTO_DATA,
     FAST_IC_KIND_PROTO_GETTER, FAST_IC_OFF_HOLDER_REF, FAST_IC_OFF_PROTO_EPOCH,
     FAST_IC_OFF_PROTO_REF, FAST_IC_OFF_SHAPE, FAST_IC_OFF_SLOT_KIND, FAST_IC_SHAPE_PROTO_BIT,
     FAST_IC_STRIDE, FUNC_TAG_COMPILED, FinalizationCell, FinalizationRegistryData,
@@ -36,12 +36,12 @@ pub use object::{
     OBJ_KIND_PROMISE, OBJ_KIND_SET, OBJ_OFF_ARRAY_CAP, OBJ_OFF_ARRAY_ELEM_KIND, OBJ_OFF_ARRAY_LEN,
     OBJ_OFF_ARRAY_PTR, OBJ_OFF_FLAGS_U32, OBJ_OFF_FN_ENV_RAW, OBJ_OFF_FN_FAST_ARITY,
     OBJ_OFF_FN_FAST_TABLE_SLOT, OBJ_OFF_FN_FLAGS, OBJ_OFF_FN_SCRIPT_ID, OBJ_OFF_FN_TABLE_SLOT,
-    OBJ_OFF_FROZEN_ELEMENTS, OBJ_OFF_FUNC_TAG, OBJ_OFF_IS_PROTO, OBJ_OFF_KIND_TAG,
-    OBJ_OFF_PROTO_RAW, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE, OBJ_SLOT_SHIFT,
-    ObjectKind, PrivateKind, PrivateNameData, PrivateStorage, PromiseAllElementData,
-    PromiseCombinatorMode, PromiseData, PromiseFinallyThunkData, PromiseReaction, PromiseState,
-    PromiseTarget, PropSlots, ProxyData, RT_OFF_CALL_DEPTH, RT_OFF_ENVS_PTR,
-    RT_OFF_FAST_ARRAY_PROTO, RT_OFF_FAST_CALL_DISABLED, RT_OFF_FAST_MAP_PROTO,
+    OBJ_OFF_FROZEN_ELEMENTS, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_IS_PROTO,
+    OBJ_OFF_KIND_TAG, OBJ_OFF_PROTO_RAW, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR,
+    OBJ_OFF_SLOTS_INLINE, OBJ_SLOT_SHIFT, ObjectKind, PrivateKind, PrivateNameData, PrivateStorage,
+    PromiseAllElementData, PromiseCombinatorMode, PromiseData, PromiseFinallyThunkData,
+    PromiseReaction, PromiseState, PromiseTarget, PropSlots, ProxyData, RT_OFF_CALL_DEPTH,
+    RT_OFF_ENVS_PTR, RT_OFF_FAST_ARRAY_PROTO, RT_OFF_FAST_CALL_DISABLED, RT_OFF_FAST_MAP_PROTO,
     RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_PROMISE_PROTO, RT_OFF_FAST_SET_PROTO,
     RT_OFF_FAST_STRING_VALID, RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR, RT_OFF_GLOBAL_OBJ,
     RT_OFF_IC_TABLE_PTR, RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_STRINGS_PTR, RegExpData,
@@ -65,14 +65,46 @@ use arena::{EnvArenaSlot, ObjectArenaSlot, StringArenaSlot};
 /// value precisely GC-rooted.
 pub const SHADOW_STACK_CAPACITY: usize = 16_384;
 
-/// Initial object count before the first automatic mark-sweep cycle.
-const INITIAL_GC_THRESHOLD: usize = 8_192;
+/// Young-generation object count triggering a fast minor nursery collection.
+const MINOR_GC_THRESHOLD: usize = 8_192;
 
-/// Byte-allocation trigger threshold for GC so large string/buffer loops reclaim
-/// dead allocations promptly even when object count stays low.
-const GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
+/// Young-generation byte-allocation trigger for minor GC so large string/buffer
+/// loops reclaim dead allocations promptly even when object count stays low.
+const MINOR_GC_BYTES_THRESHOLD: usize = 2 * 1024 * 1024;
 
-/// Dense typed-arena tracing mark-sweep garbage collector.
+/// Minimum tenured-object count before a full major mark-sweep triggers.
+const MAJOR_GC_MIN_THRESHOLD: usize = 32_768;
+
+/// Cumulative tenured/live byte growth trigger for major GC (matches the 4 MiB
+/// linear-memory budget so multi-megabyte string/buffer promotion loops never
+/// exceed tight guest memory caps).
+const MAJOR_GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
+
+/// Number of minor collections between periodic major-GC upgrades when tenured
+/// weak containers (`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`) are
+/// present, bounding tenured weak-target reclamation without degrading nursery
+/// throughput into back-to-back full collections.
+const WEAK_MAJOR_GC_MINOR_INTERVAL: u64 = 16;
+
+#[inline]
+fn is_weak_container(kind: &ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::WeakMap(_)
+            | ObjectKind::WeakSet(_)
+            | ObjectKind::WeakRef(_)
+            | ObjectKind::FinalizationRegistry(_)
+    )
+}
+
+/// Generational dense typed-arena tracing mark-sweep garbage collector.
+///
+/// Newly allocated slots enter the nursery (`gc_old == false`) and are tracked
+/// in per-arena `young_*` lists. Minor collections trace only young roots and
+/// old->young edges recorded by the write barrier (`remembered_*`), sweeping
+/// strictly young slots in O(nursery) time without scanning tenured builtins.
+/// Surviving young slots promote to the tenured generation (`gc_old == true`,
+/// `gc_barrier == 1`); major collections perform full mark-sweep across all arenas.
 #[repr(C)]
 pub struct Heap {
     objects: ObjectArena,
@@ -80,13 +112,37 @@ pub struct Heap {
     strings: StringArena,
     bigints: TypedArena<JsBigInt>,
     accessors: TypedArena<(JsValue, JsValue)>,
-    gc_threshold: usize,
-    bytes_since_gc: usize,
+    young_objects: Vec<u32>,
+    young_envs: Vec<u32>,
+    young_strings: Vec<u32>,
+    young_bigints: Vec<u32>,
+    young_accessors: Vec<u32>,
+    remembered_objects: Vec<GcRef>,
+    remembered_envs: Vec<GcRef>,
+    remembered_accessors: Vec<GcRef>,
+    /// Tenured weak containers (`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`)
+    /// checked during minor GC for ephemeron liveness and dead-young pruning.
+    old_weak_objects: Vec<GcRef>,
+    /// Set when `ClearKeptObjects` drops previously pinned weak targets so the
+    /// next scheduled collection upgrades to major and reclaims any tenured ones.
+    old_weak_dirty: bool,
+    /// Tenured `HostObject`s traced during minor GC via `HostClassOps::trace`.
+    old_host_objects: Vec<GcRef>,
+    old_live_count: usize,
+    major_gc_threshold: usize,
+    young_bytes: usize,
+    old_bytes_since_major: usize,
+    /// True iff the most recent collection freed at least one `is_proto` object
+    /// (requiring `Runtime::bump_proto_epoch()` to keep prototype ICs ABA-safe).
+    pub last_freed_any_proto: bool,
     /// When true (or compiled with `--features gc-stress`), `should_collect()`
-    /// triggers a full mark-sweep cycle on every uninhibited allocation check
-    /// to surface missing GC shadow-stack roots deterministically.
+    /// triggers a collection on every uninhibited allocation check (alternating
+    /// minor and major) to surface missing roots or write barriers deterministically.
     pub gc_stress: bool,
     pub collections: u64,
+    pub minor_collections: u64,
+    pub major_collections: u64,
+    minor_collections_since_major: u64,
     pub total_allocated: u64,
     /// `ShadowRealm` IDs swept during GC, awaiting drop of their child `Runtime`.
     pub dead_shadow_realms: Vec<u32>,
@@ -128,10 +184,27 @@ impl Heap {
             strings: StringArena::with_capacity(128),
             bigints: TypedArena::with_capacity(16),
             accessors: TypedArena::with_capacity(32),
-            gc_threshold: INITIAL_GC_THRESHOLD,
-            bytes_since_gc: 0,
+            young_objects: Vec::with_capacity(256),
+            young_envs: Vec::with_capacity(64),
+            young_strings: Vec::with_capacity(128),
+            young_bigints: Vec::new(),
+            young_accessors: Vec::new(),
+            remembered_objects: Vec::new(),
+            remembered_envs: Vec::new(),
+            remembered_accessors: Vec::new(),
+            old_weak_objects: Vec::new(),
+            old_weak_dirty: false,
+            old_host_objects: Vec::new(),
+            old_live_count: 0,
+            major_gc_threshold: MAJOR_GC_MIN_THRESHOLD,
+            young_bytes: 0,
+            old_bytes_since_major: 0,
+            last_freed_any_proto: false,
             gc_stress: cfg!(feature = "gc-stress"),
             collections: 0,
+            minor_collections: 0,
+            major_collections: 0,
+            minor_collections_since_major: 0,
             total_allocated: 0,
             dead_shadow_realms: Vec::new(),
             dead_wrapped_child_fns: Vec::new(),
@@ -181,17 +254,55 @@ impl Heap {
     }
 
     #[inline]
+    pub fn young_count(&self) -> usize {
+        self.young_objects.len()
+            + self.young_strings.len()
+            + self.young_envs.len()
+            + self.young_bigints.len()
+            + self.young_accessors.len()
+    }
+
+    #[inline]
+    fn needs_major_gc_immediate(&self) -> bool {
+        self.old_live_count >= self.major_gc_threshold
+            || self.old_bytes_since_major >= MAJOR_GC_BYTES_THRESHOLD
+            || self.old_bytes_since_major.saturating_add(self.young_bytes)
+                >= MAJOR_GC_BYTES_THRESHOLD
+    }
+
+    #[inline]
     pub fn should_collect(&self) -> bool {
         self.gc_stress
-            || self.live_count() >= self.gc_threshold
-            || self.bytes_since_gc >= GC_BYTES_THRESHOLD
+            || self.young_count() >= MINOR_GC_THRESHOLD
+            || self.young_bytes >= MINOR_GC_BYTES_THRESHOLD
+            || self.needs_major_gc_immediate()
+    }
+
+    #[inline]
+    pub fn mark_weak_dirty(&mut self) {
+        self.old_weak_dirty = true;
+    }
+
+    #[inline]
+    pub fn needs_major_gc(&self) -> bool {
+        if self.gc_stress && (self.collections % 4 == 3) {
+            return true;
+        }
+        if !self.old_weak_objects.is_empty()
+            && (self.old_weak_dirty
+                || self.minor_collections_since_major >= WEAK_MAJOR_GC_MINOR_INTERVAL)
+        {
+            return true;
+        }
+        self.needs_major_gc_immediate()
     }
 
     /// Charges heap growth (e.g. pushing elements into a live `Array`) toward the
-    /// byte-budget GC trigger so repeated array-building calls reclaim garbage promptly.
+    /// major-GC byte budget so repeated container growth reclaims garbage promptly
+    /// without double-counting against `young_bytes`.
     #[inline]
     pub fn charge_bytes(&mut self, bytes: usize) {
-        self.bytes_since_gc = self.bytes_since_gc.saturating_add(bytes);
+        self.old_bytes_since_major = self.old_bytes_since_major.saturating_add(bytes);
     }
 
     #[inline]
@@ -200,36 +311,41 @@ impl Heap {
         let bytes = s
             .utf16_len()
             .saturating_mul(if s.is_ascii() { 1 } else { 2 });
-        self.bytes_since_gc = self.bytes_since_gc.saturating_add(bytes);
+        self.young_bytes = self.young_bytes.saturating_add(bytes);
         self.total_allocated += 1;
-        self.strings.alloc(s)
+        let r = self.strings.alloc(s);
+        self.young_strings.push(r.0);
+        r
     }
 
     #[inline]
     pub fn alloc_bigint(&mut self, b: JsBigInt) -> GcRef {
         self.total_allocated += 1;
-        self.bigints.alloc(b)
+        let r = self.bigints.alloc(b);
+        self.young_bigints.push(r.0);
+        r
     }
 
     #[inline]
     pub fn alloc_object(&mut self, obj: JsObject) -> GcRef {
         match &obj.kind {
             ObjectKind::Array(elems) => {
-                self.bytes_since_gc = self.bytes_since_gc.saturating_add(elems.len() * 8);
+                self.young_bytes = self.young_bytes.saturating_add(elems.len() * 8);
             }
             ObjectKind::ArrayBuffer(ab) => {
-                self.bytes_since_gc = self.bytes_since_gc.saturating_add(ab.data.len());
+                self.young_bytes = self.young_bytes.saturating_add(ab.data.len());
             }
             ObjectKind::SharedArrayBuffer(sab) => {
-                self.bytes_since_gc = self.bytes_since_gc.saturating_add(sab.data.len());
+                self.young_bytes = self.young_bytes.saturating_add(sab.data.len());
             }
             ObjectKind::WasmTable(t) => {
-                self.bytes_since_gc = self.bytes_since_gc.saturating_add(t.elements.len() * 8);
+                self.young_bytes = self.young_bytes.saturating_add(t.elements.len() * 8);
             }
             ObjectKind::ShadowRealm(_) => {
                 // Account for the owned child `Box<Runtime>` native footprint so
                 // loops creating ephemeral `ShadowRealm`s trigger GC promptly.
-                self.bytes_since_gc = self.bytes_since_gc.saturating_add(512 * 1024);
+                self.young_bytes = self.young_bytes.saturating_add(512 * 1024);
+                self.old_bytes_since_major = self.old_bytes_since_major.saturating_add(512 * 1024);
             }
             _ => {}
         }
@@ -240,24 +356,59 @@ impl Heap {
             }
         }
         self.total_allocated += 1;
-        self.objects.alloc(obj)
+        let r = self.objects.alloc(obj);
+        self.young_objects.push(r.0);
+        r
     }
 
     #[inline]
     pub fn alloc_env(&mut self, env: JsEnv) -> GcRef {
         self.total_allocated += 1;
-        self.envs.alloc(env)
+        let r = self.envs.alloc(env);
+        self.young_envs.push(r.0);
+        r
     }
 
     #[inline]
     pub fn alloc_accessor(&mut self, getter: JsValue, setter: JsValue) -> GcRef {
         self.total_allocated += 1;
-        self.accessors.alloc((getter, setter))
+        let r = self.accessors.alloc((getter, setter));
+        self.young_accessors.push(r.0);
+        r
+    }
+
+    /// Records an old-generation object mutation in the generational remembered
+    /// set (invoked by compiled WASM write barriers on `obj.gc_barrier != 0`).
+    #[inline]
+    pub fn record_old_object_write(&mut self, r: GcRef) {
+        if let Some(obj) = self.objects.get_opt_mut(r)
+            && obj.gc_barrier != 0
+        {
+            obj.gc_barrier = 0;
+            self.remembered_objects.push(r);
+        }
+    }
+
+    /// Records an old-generation `JsEnv` mutation in the generational remembered
+    /// set (invoked by compiled WASM write barriers on `env.gc_barrier != 0`).
+    #[inline]
+    pub fn record_old_env_write(&mut self, r: GcRef) {
+        if let Some(env) = self.envs.get_opt_mut(r)
+            && env.gc_barrier != 0
+        {
+            env.gc_barrier = 0;
+            self.remembered_envs.push(r);
+        }
     }
 
     #[inline]
     pub fn is_object_live(&self, r: GcRef) -> bool {
         self.objects.is_live(r)
+    }
+
+    #[inline]
+    pub fn is_object_old(&self, r: GcRef) -> bool {
+        self.objects.get_opt(r).is_some_and(|o| o.gc_old)
     }
 
     #[inline]
@@ -297,7 +448,12 @@ impl Heap {
 
     #[inline]
     pub fn get_object_mut(&mut self, r: GcRef) -> &mut JsObject {
-        self.objects.get_mut(r)
+        let obj = self.objects.get_mut(r);
+        if obj.gc_barrier != 0 {
+            obj.gc_barrier = 0;
+            self.remembered_objects.push(r);
+        }
+        obj
     }
 
     #[inline]
@@ -307,7 +463,12 @@ impl Heap {
 
     #[inline]
     pub fn get_env_mut(&mut self, r: GcRef) -> &mut JsEnv {
-        self.envs.get_mut(r)
+        let env = self.envs.get_mut(r);
+        if env.gc_barrier != 0 {
+            env.gc_barrier = 0;
+            self.remembered_envs.push(r);
+        }
+        env
     }
 
     #[inline]
@@ -317,6 +478,9 @@ impl Heap {
 
     #[inline]
     pub fn set_accessor(&mut self, r: GcRef, new_getter: JsValue, new_setter: JsValue) {
+        if self.accessors.needs_remember(r) {
+            self.remembered_accessors.push(r);
+        }
         *self.accessors.get_mut(r) = (new_getter, new_setter);
     }
 
@@ -399,7 +563,523 @@ impl Heap {
         }
     }
 
-    /// Runs a precise mark-sweep collection starting from `roots`, invoking
+    #[inline]
+    fn is_root_alive_minor(&self, root: GcRoot) -> bool {
+        match root {
+            GcRoot::Object(r) => self.objects.is_alive_minor(r),
+            GcRoot::String(r) => self.strings.is_alive_minor(r),
+            GcRoot::Env(r) => self.envs.is_alive_minor(r),
+            GcRoot::BigInt(r) => self.bigints.is_alive_minor(r),
+            GcRoot::Accessor(r) => self.accessors.is_alive_minor(r),
+        }
+    }
+
+    #[inline]
+    fn mark_young_root(&mut self, root: GcRoot, worklist: &mut Vec<MarkWork>) -> bool {
+        if self.gc_stress {
+            assert!(
+                self.is_root_live(root),
+                "GC stress caught dangling root during minor mark phase: {root:?}"
+            );
+        }
+        match root {
+            GcRoot::Object(r) => {
+                if self.objects.mark_young(r) {
+                    worklist.push(MarkWork::Object(r));
+                    true
+                } else {
+                    false
+                }
+            }
+            GcRoot::Env(r) => {
+                if self.envs.mark_young(r) {
+                    worklist.push(MarkWork::Env(r));
+                    true
+                } else {
+                    false
+                }
+            }
+            GcRoot::String(r) => self.strings.mark_young(r),
+            GcRoot::BigInt(r) => self.bigints.mark_young(r),
+            GcRoot::Accessor(r) => {
+                if self.accessors.mark_young(r) {
+                    let (getter, setter) = *self.accessors.get(r);
+                    if let Some(c) = getter.as_gc_root() {
+                        self.mark_young_root(c, worklist);
+                    }
+                    if let Some(c) = setter.as_gc_root() {
+                        self.mark_young_root(c, worklist);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Runs a fast generational minor collection over the nursery (`young_*`)
+    /// starting from `roots` and the write-barrier remembered set, promoting
+    /// surviving young slots to the tenured generation without scanning tenured
+    /// builtins.
+    pub fn collect_minor(
+        &mut self,
+        roots: &[GcRoot],
+        host_classes: &[crate::ext::HostClassOps],
+    ) -> usize {
+        let mut worklist: Vec<MarkWork> = Vec::with_capacity(64);
+        let mut children: Vec<GcRoot> = Vec::with_capacity(64);
+        let mut pinned_collections: Vec<u32> = Vec::new();
+        let mut live_weak_maps: Vec<GcRef> = Vec::new();
+        let mut live_weak_sets: Vec<GcRef> = Vec::new();
+        let mut live_weak_refs: Vec<GcRef> = Vec::new();
+        let mut live_fin_regs: Vec<GcRef> = Vec::new();
+
+        // Seed tenured weak containers so old WeakMaps/WeakSets/WeakRefs/
+        // FinalizationRegistries participate in minor ephemeron tracing and
+        // dead-young pruning.
+        for &wr in &self.old_weak_objects {
+            if let Some(obj) = self.objects.get_opt(wr) {
+                match &obj.kind {
+                    ObjectKind::WeakMap(_) => live_weak_maps.push(wr),
+                    ObjectKind::WeakSet(_) => live_weak_sets.push(wr),
+                    ObjectKind::WeakRef(_) => live_weak_refs.push(wr),
+                    ObjectKind::FinalizationRegistry(_) => live_fin_regs.push(wr),
+                    _ => {}
+                }
+            }
+        }
+
+        // 1. Mark young roots (tenured roots are skipped in O(1)).
+        for &root in roots {
+            self.mark_young_root(root, &mut worklist);
+        }
+
+        // 2. Trace old->young edges from the remembered set and re-arm barriers.
+        let rem_objs: Vec<GcRef> = std::mem::take(&mut self.remembered_objects);
+        for r in rem_objs {
+            children.clear();
+            let mut add_weak = false;
+            let mut add_host = false;
+            if let Some(obj) = self.objects.get_opt_mut(r) {
+                if !obj.gc_old {
+                    continue;
+                }
+                obj.gc_barrier = 1;
+                if is_weak_container(&obj.kind) {
+                    add_weak = true;
+                }
+                if matches!(obj.kind, ObjectKind::HostObject(_)) {
+                    add_host = true;
+                }
+                if let Some(p) = obj.proto() {
+                    children.push(GcRoot::Object(p));
+                }
+                for &v in &obj.slots {
+                    if let Some(c) = v.as_gc_root() {
+                        children.push(c);
+                    }
+                }
+                if let Some(ps) = &obj.private_slots {
+                    for &(k_ref, val) in &ps.fields {
+                        children.push(GcRoot::Object(k_ref));
+                        if let Some(c) = val.as_gc_root() {
+                            children.push(c);
+                        }
+                    }
+                }
+                trace_object_kind(
+                    r,
+                    &obj.kind,
+                    host_classes,
+                    &mut children,
+                    &mut pinned_collections,
+                    &mut live_weak_maps,
+                    &mut live_weak_sets,
+                    &mut live_weak_refs,
+                    &mut live_fin_regs,
+                );
+            }
+            if add_weak && !self.old_weak_objects.contains(&r) {
+                self.old_weak_objects.push(r);
+            }
+            if add_host && !self.old_host_objects.contains(&r) {
+                self.old_host_objects.push(r);
+            }
+            for &child in &children {
+                self.mark_young_root(child, &mut worklist);
+            }
+        }
+
+        // Trace tenured HostObjects whose external payloads may hold young refs.
+        let old_hosts_len = self.old_host_objects.len();
+        for i in 0..old_hosts_len {
+            let r = self.old_host_objects[i];
+            children.clear();
+            if let Some(obj) = self.objects.get_opt(r)
+                && let ObjectKind::HostObject(data) = obj.kind
+                && let Some(trace) = host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.trace)
+            {
+                let mut tracer = crate::ext::HostTracer::new(&mut children);
+                trace(r, data.payload, &mut tracer);
+            }
+            for &child in &children {
+                self.mark_young_root(child, &mut worklist);
+            }
+        }
+
+        let rem_envs: Vec<GcRef> = std::mem::take(&mut self.remembered_envs);
+        for r in rem_envs {
+            children.clear();
+            if let Some(env) = self.envs.get_opt_mut(r) {
+                if !env.gc_old {
+                    continue;
+                }
+                env.gc_barrier = 1;
+                if let Some(p) = env.parent {
+                    children.push(GcRoot::Env(p));
+                }
+                for &v in &env.slots {
+                    if let Some(c) = v.as_gc_root() {
+                        children.push(c);
+                    }
+                }
+            }
+            for &child in &children {
+                self.mark_young_root(child, &mut worklist);
+            }
+        }
+
+        let rem_accs: Vec<GcRef> = std::mem::take(&mut self.remembered_accessors);
+        for r in rem_accs {
+            self.accessors.clear_remembered(r);
+            if self.accessors.is_live(r) {
+                let (getter, setter) = *self.accessors.get(r);
+                if let Some(c) = getter.as_gc_root() {
+                    self.mark_young_root(c, &mut worklist);
+                }
+                if let Some(c) = setter.as_gc_root() {
+                    self.mark_young_root(c, &mut worklist);
+                }
+            }
+        }
+
+        // 3. Drain young->young worklist + minor ephemeron fixpoint.
+        loop {
+            while let Some(item) = worklist.pop() {
+                children.clear();
+                match item {
+                    MarkWork::Env(r) => {
+                        if let Some(env) = self.envs.get_opt(r) {
+                            if let Some(p) = env.parent {
+                                children.push(GcRoot::Env(p));
+                            }
+                            for &v in &env.slots {
+                                if let Some(c) = v.as_gc_root() {
+                                    children.push(c);
+                                }
+                            }
+                        }
+                    }
+                    MarkWork::Object(r) => {
+                        if let Some(obj) = self.objects.get_opt(r) {
+                            if let Some(p) = obj.proto() {
+                                children.push(GcRoot::Object(p));
+                            }
+                            for &v in &obj.slots {
+                                if let Some(c) = v.as_gc_root() {
+                                    children.push(c);
+                                }
+                            }
+                            if let Some(ps) = &obj.private_slots {
+                                for &(k_ref, val) in &ps.fields {
+                                    children.push(GcRoot::Object(k_ref));
+                                    if let Some(c) = val.as_gc_root() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
+                            trace_object_kind(
+                                r,
+                                &obj.kind,
+                                host_classes,
+                                &mut children,
+                                &mut pinned_collections,
+                                &mut live_weak_maps,
+                                &mut live_weak_sets,
+                                &mut live_weak_refs,
+                                &mut live_fin_regs,
+                            );
+                        }
+                    }
+                }
+                for &child in &children {
+                    self.mark_young_root(child, &mut worklist);
+                }
+            }
+
+            if live_weak_maps.is_empty() {
+                break;
+            }
+            let mut newly_marked: Vec<GcRoot> = Vec::new();
+            for &wm_ref in &live_weak_maps {
+                if let Some(obj) = self.objects.get_opt(wm_ref)
+                    && let ObjectKind::WeakMap(entries) = &obj.kind
+                {
+                    for (&k, &v) in entries.iter() {
+                        let key_alive = match k {
+                            WeakKey::Object(kr) => self.objects.is_alive_minor(kr),
+                            WeakKey::Symbol(_) => true,
+                        };
+                        if key_alive
+                            && let Some(vr) = v.as_gc_root()
+                            && !self.is_root_alive_minor(vr)
+                        {
+                            newly_marked.push(vr);
+                        }
+                    }
+                }
+            }
+            if newly_marked.is_empty() {
+                break;
+            }
+            let mut any_marked = false;
+            for vr in newly_marked {
+                if self.mark_young_root(vr, &mut worklist) {
+                    any_marked = true;
+                }
+            }
+            if !any_marked {
+                break;
+            }
+        }
+
+        // 4. Prune dead young targets from weak containers BEFORE sweeping young.
+        self.prune_weak_containers(
+            &live_weak_maps,
+            &live_weak_sets,
+            &live_weak_refs,
+            &live_fin_regs,
+            true,
+        );
+
+        // 5. Sweep ONLY nursery lists in O(nursery) and promote survivors.
+        let mut young_strings = std::mem::take(&mut self.young_strings);
+        let (fs, ps, mut promoted_bytes) = self.strings.sweep_young(&mut young_strings);
+        self.young_strings = young_strings;
+
+        let mut young_envs = std::mem::take(&mut self.young_envs);
+        let (fe, pe) = self.envs.sweep_young(&mut young_envs);
+        self.young_envs = young_envs;
+
+        let mut young_bigints = std::mem::take(&mut self.young_bigints);
+        let (fb, pb) = self.bigints.sweep_young(&mut young_bigints);
+        self.young_bigints = young_bigints;
+
+        let mut young_accessors = std::mem::take(&mut self.young_accessors);
+        let (fa, pa) = self.accessors.sweep_young(&mut young_accessors);
+        self.young_accessors = young_accessors;
+
+        let mut freed = fs + fe + fb + fa;
+        let mut promoted = ps + pe + pb + pa;
+        let mut freed_any_proto = false;
+
+        let mut young_objects = std::mem::take(&mut self.young_objects);
+        for id in young_objects.drain(..) {
+            let slot = &mut self.objects.slots[id as usize];
+            if !slot.val.gc_live {
+                continue;
+            }
+            if slot.val.gc_marked {
+                slot.val.gc_marked = false;
+                slot.val.gc_old = true;
+                slot.val.gc_barrier = 1;
+                promoted += 1;
+                let obj_bytes = match &slot.val.kind {
+                    ObjectKind::Array(elems) => elems.len().saturating_mul(8),
+                    ObjectKind::ArrayBuffer(ab) => ab.data.len(),
+                    ObjectKind::SharedArrayBuffer(sab) => sab.data.len(),
+                    ObjectKind::WasmTable(t) => t.elements.len().saturating_mul(8),
+                    ObjectKind::Map(m) => m.entries.len().saturating_mul(16),
+                    ObjectKind::Set(s) => s.entries.len().saturating_mul(8),
+                    _ => 0,
+                };
+                promoted_bytes = promoted_bytes.saturating_add(obj_bytes);
+                if is_weak_container(&slot.val.kind) {
+                    self.old_weak_objects.push(GcRef(id));
+                }
+                if matches!(slot.val.kind, ObjectKind::HostObject(_)) {
+                    self.old_host_objects.push(GcRef(id));
+                }
+            } else {
+                if slot.val.is_proto {
+                    freed_any_proto = true;
+                }
+                finalize_and_clear_dead_object(
+                    &mut slot.val,
+                    &mut self.regexp,
+                    &mut self.dead_wasm_import_callbacks,
+                    &mut self.dead_shadow_realms,
+                    &mut self.dead_wrapped_child_fns,
+                    &mut self.dead_wrapped_parent_fns,
+                    &mut self.dead_host_objects,
+                    &mut self.promise_pool,
+                );
+                self.objects.free.push(id);
+                self.objects.live_count -= 1;
+                freed += 1;
+            }
+        }
+        self.young_objects = young_objects;
+
+        self.old_live_count = self.old_live_count.saturating_add(promoted);
+        self.old_bytes_since_major = self.old_bytes_since_major.saturating_add(promoted_bytes);
+        self.last_freed_any_proto = freed_any_proto;
+        self.young_bytes = 0;
+        self.collections += 1;
+        self.minor_collections += 1;
+        self.minor_collections_since_major += 1;
+        freed
+    }
+
+    fn prune_weak_containers(
+        &mut self,
+        live_weak_maps: &[GcRef],
+        live_weak_sets: &[GcRef],
+        live_weak_refs: &[GcRef],
+        live_fin_regs: &[GcRef],
+        minor: bool,
+    ) {
+        let is_obj_alive = |objs: &ObjectArena, r: GcRef| -> bool {
+            if minor {
+                objs.is_alive_minor(r)
+            } else {
+                objs.is_marked(r)
+            }
+        };
+        if !live_weak_maps.is_empty() {
+            let mut dead_wm: Vec<(GcRef, Vec<WeakKey>)> = Vec::new();
+            for &wm_ref in live_weak_maps {
+                let mut dead_keys = Vec::new();
+                if let Some(obj) = self.objects.get_opt(wm_ref)
+                    && let ObjectKind::WeakMap(entries) = &obj.kind
+                {
+                    for &k in entries.keys() {
+                        if let WeakKey::Object(kr) = k
+                            && !is_obj_alive(&self.objects, kr)
+                        {
+                            dead_keys.push(k);
+                        }
+                    }
+                }
+                if !dead_keys.is_empty() {
+                    dead_wm.push((wm_ref, dead_keys));
+                }
+            }
+            for (wm_ref, dead_keys) in dead_wm {
+                if let Some(obj) = self.objects.get_opt_mut(wm_ref)
+                    && let ObjectKind::WeakMap(entries) = &mut obj.kind
+                {
+                    for k in dead_keys {
+                        entries.remove(&k);
+                    }
+                }
+            }
+        }
+        if !live_weak_sets.is_empty() {
+            let mut dead_ws: Vec<(GcRef, Vec<WeakKey>)> = Vec::new();
+            for &ws_ref in live_weak_sets {
+                let mut dead_keys = Vec::new();
+                if let Some(obj) = self.objects.get_opt(ws_ref)
+                    && let ObjectKind::WeakSet(entries) = &obj.kind
+                {
+                    for &k in entries.iter() {
+                        if let WeakKey::Object(kr) = k
+                            && !is_obj_alive(&self.objects, kr)
+                        {
+                            dead_keys.push(k);
+                        }
+                    }
+                }
+                if !dead_keys.is_empty() {
+                    dead_ws.push((ws_ref, dead_keys));
+                }
+            }
+            for (ws_ref, dead_keys) in dead_ws {
+                if let Some(obj) = self.objects.get_opt_mut(ws_ref)
+                    && let ObjectKind::WeakSet(entries) = &mut obj.kind
+                {
+                    for k in dead_keys {
+                        entries.remove(&k);
+                    }
+                }
+            }
+        }
+        if !live_weak_refs.is_empty() {
+            let mut dead_wrs: Vec<GcRef> = Vec::new();
+            for &wr_ref in live_weak_refs {
+                if let Some(obj) = self.objects.get_opt(wr_ref)
+                    && let ObjectKind::WeakRef(Some(WeakKey::Object(tr))) = obj.kind
+                    && !is_obj_alive(&self.objects, tr)
+                {
+                    dead_wrs.push(wr_ref);
+                }
+            }
+            for wr_ref in dead_wrs {
+                if let Some(obj) = self.objects.get_opt_mut(wr_ref)
+                    && let ObjectKind::WeakRef(target) = &mut obj.kind
+                {
+                    *target = None;
+                }
+            }
+        }
+        if !live_fin_regs.is_empty() {
+            let mut updates: Vec<(GcRef, Vec<usize>, Vec<usize>)> = Vec::new();
+            for &fr_ref in live_fin_regs {
+                let mut dead_targets = Vec::new();
+                let mut dead_tokens = Vec::new();
+                if let Some(obj) = self.objects.get_opt(fr_ref)
+                    && let ObjectKind::FinalizationRegistry(fr) = &obj.kind
+                {
+                    for (idx, cell) in fr.cells.iter().enumerate() {
+                        if let Some(WeakKey::Object(tr)) = cell.target
+                            && !is_obj_alive(&self.objects, tr)
+                        {
+                            dead_targets.push(idx);
+                        }
+                        if let Some(WeakKey::Object(ur)) = cell.unregister_token
+                            && !is_obj_alive(&self.objects, ur)
+                        {
+                            dead_tokens.push(idx);
+                        }
+                    }
+                }
+                if !dead_targets.is_empty() || !dead_tokens.is_empty() {
+                    updates.push((fr_ref, dead_targets, dead_tokens));
+                }
+            }
+            for (fr_ref, dead_targets, dead_tokens) in updates {
+                let has_dead_target = !dead_targets.is_empty();
+                if let Some(obj) = self.objects.get_opt_mut(fr_ref)
+                    && let ObjectKind::FinalizationRegistry(fr) = &mut obj.kind
+                {
+                    for idx in dead_targets {
+                        fr.cells[idx].target = None;
+                    }
+                    for idx in dead_tokens {
+                        fr.cells[idx].unregister_token = None;
+                    }
+                }
+                if has_dead_target && !self.pending_finalization_registries.contains(&fr_ref) {
+                    self.pending_finalization_registries.push(fr_ref);
+                }
+            }
+        }
+    }
+
+    /// Runs a full major mark-sweep collection starting from `roots`, invoking
     /// per-class host trace hooks during marking and recording swept host objects,
     /// returning the number of freed heap slots across all arenas.
     pub fn collect(
@@ -508,132 +1188,29 @@ impl Heap {
             }
         }
 
-        // Prune dead weak keys from live WeakMaps & WeakSets BEFORE sweep clears mark bits!
-        if !live_weak_maps.is_empty() {
-            let mut dead_wm: Vec<(GcRef, Vec<WeakKey>)> = Vec::new();
-            for &wm_ref in &live_weak_maps {
-                let mut dead_keys = Vec::new();
-                if let Some(obj) = self.objects.get_opt(wm_ref)
-                    && let ObjectKind::WeakMap(entries) = &obj.kind
-                {
-                    for &k in entries.keys() {
-                        if let WeakKey::Object(kr) = k
-                            && !self.objects.is_marked(kr)
-                        {
-                            dead_keys.push(k);
-                        }
-                    }
-                }
-                if !dead_keys.is_empty() {
-                    dead_wm.push((wm_ref, dead_keys));
-                }
-            }
-            for (wm_ref, dead_keys) in dead_wm {
-                if let Some(obj) = self.objects.get_opt_mut(wm_ref)
-                    && let ObjectKind::WeakMap(entries) = &mut obj.kind
-                {
-                    for k in dead_keys {
-                        entries.remove(&k);
-                    }
-                }
-            }
-        }
-        if !live_weak_sets.is_empty() {
-            let mut dead_ws: Vec<(GcRef, Vec<WeakKey>)> = Vec::new();
-            for &ws_ref in &live_weak_sets {
-                let mut dead_keys = Vec::new();
-                if let Some(obj) = self.objects.get_opt(ws_ref)
-                    && let ObjectKind::WeakSet(entries) = &obj.kind
-                {
-                    for &k in entries.iter() {
-                        if let WeakKey::Object(kr) = k
-                            && !self.objects.is_marked(kr)
-                        {
-                            dead_keys.push(k);
-                        }
-                    }
-                }
-                if !dead_keys.is_empty() {
-                    dead_ws.push((ws_ref, dead_keys));
-                }
-            }
-            for (ws_ref, dead_keys) in dead_ws {
-                if let Some(obj) = self.objects.get_opt_mut(ws_ref)
-                    && let ObjectKind::WeakSet(entries) = &mut obj.kind
-                {
-                    for k in dead_keys {
-                        entries.remove(&k);
-                    }
-                }
-            }
-        }
-
-        // Clear dead targets in live WeakRefs BEFORE sweep clears mark bits.
-        if !live_weak_refs.is_empty() {
-            let mut dead_wrs: Vec<GcRef> = Vec::new();
-            for &wr_ref in &live_weak_refs {
-                if let Some(obj) = self.objects.get_opt(wr_ref)
-                    && let ObjectKind::WeakRef(Some(WeakKey::Object(tr))) = obj.kind
-                    && !self.objects.is_marked(tr)
-                {
-                    dead_wrs.push(wr_ref);
-                }
-            }
-            for wr_ref in dead_wrs {
-                if let Some(obj) = self.objects.get_opt_mut(wr_ref)
-                    && let ObjectKind::WeakRef(target) = &mut obj.kind
-                {
-                    *target = None;
-                }
-            }
-        }
-
-        // Clear dead targets & dead unregister tokens in live FinalizationRegistries BEFORE sweep.
-        if !live_fin_regs.is_empty() {
-            let mut updates: Vec<(GcRef, Vec<usize>, Vec<usize>)> = Vec::new();
-            for &fr_ref in &live_fin_regs {
-                let mut dead_targets = Vec::new();
-                let mut dead_tokens = Vec::new();
-                if let Some(obj) = self.objects.get_opt(fr_ref)
-                    && let ObjectKind::FinalizationRegistry(fr) = &obj.kind
-                {
-                    for (idx, cell) in fr.cells.iter().enumerate() {
-                        if let Some(WeakKey::Object(tr)) = cell.target
-                            && !self.objects.is_marked(tr)
-                        {
-                            dead_targets.push(idx);
-                        }
-                        if let Some(WeakKey::Object(ur)) = cell.unregister_token
-                            && !self.objects.is_marked(ur)
-                        {
-                            dead_tokens.push(idx);
-                        }
-                    }
-                }
-                if !dead_targets.is_empty() || !dead_tokens.is_empty() {
-                    updates.push((fr_ref, dead_targets, dead_tokens));
-                }
-            }
-            for (fr_ref, dead_targets, dead_tokens) in updates {
-                let has_dead_target = !dead_targets.is_empty();
-                if let Some(obj) = self.objects.get_opt_mut(fr_ref)
-                    && let ObjectKind::FinalizationRegistry(fr) = &mut obj.kind
-                {
-                    for idx in dead_targets {
-                        fr.cells[idx].target = None;
-                    }
-                    for idx in dead_tokens {
-                        fr.cells[idx].unregister_token = None;
-                    }
-                }
-                if has_dead_target && !self.pending_finalization_registries.contains(&fr_ref) {
-                    self.pending_finalization_registries.push(fr_ref);
-                }
-            }
-        }
+        // Prune dead weak keys/targets from live weak containers BEFORE sweep clears mark bits!
+        self.prune_weak_containers(
+            &live_weak_maps,
+            &live_weak_sets,
+            &live_weak_refs,
+            &live_fin_regs,
+            false,
+        );
 
         pinned_collections.sort_unstable();
         pinned_collections.dedup();
+
+        // Major GC subsumes the nursery and remembered sets completely.
+        self.young_objects.clear();
+        self.young_envs.clear();
+        self.young_strings.clear();
+        self.young_bigints.clear();
+        self.young_accessors.clear();
+        self.remembered_objects.clear();
+        self.remembered_envs.clear();
+        self.remembered_accessors.clear();
+        self.old_weak_objects.clear();
+        self.old_host_objects.clear();
 
         // Sweep non-object arenas in tight, finalizer-free loops.
         let mut freed = self.strings.sweep()
@@ -641,12 +1218,22 @@ impl Heap {
             + self.bigints.sweep()
             + self.accessors.sweep();
 
+        let mut freed_any_proto = false;
+
         // Sweep objects arena, compacting Map/Set tombstones on live collections and
         // running resource finalizers on unreachable objects.
         for (idx, slot) in self.objects.slots.iter_mut().enumerate() {
             if slot.val.gc_live {
                 if slot.val.gc_marked {
                     slot.val.gc_marked = false;
+                    slot.val.gc_old = true;
+                    slot.val.gc_barrier = 1;
+                    if is_weak_container(&slot.val.kind) {
+                        self.old_weak_objects.push(GcRef(idx as u32));
+                    }
+                    if matches!(slot.val.kind, ObjectKind::HostObject(_)) {
+                        self.old_host_objects.push(GcRef(idx as u32));
+                    }
                     match &mut slot.val.kind {
                         ObjectKind::Map(m)
                             if m.iter_depth == 0
@@ -669,66 +1256,35 @@ impl Heap {
                         _ => {}
                     }
                 } else {
-                    match &slot.val.kind {
-                        ObjectKind::RegExp(re) => self.regexp.free(re.handle),
-                        ObjectKind::WasmModule(wm) => {
-                            let _ = crate::host::host_module_unload(wm.mod_id);
-                        }
-                        ObjectKind::WasmInstance(wi) => {
-                            self.dead_wasm_import_callbacks
-                                .extend_from_slice(&wi.callback_ids);
-                        }
-                        ObjectKind::WasmMemory(m) => {
-                            if let Some(hid) = m.host_id {
-                                let _ = crate::host::host_wasm_res_free(1, hid);
-                            }
-                        }
-                        ObjectKind::WasmTable(t) => {
-                            if let Some(hid) = t.host_id {
-                                let _ = crate::host::host_wasm_res_free(2, hid);
-                            }
-                        }
-                        ObjectKind::WasmGlobal(g) => {
-                            if let Some(hid) = g.host_id {
-                                let _ = crate::host::host_wasm_res_free(3, hid);
-                            }
-                        }
-                        ObjectKind::ShadowRealm(id) => {
-                            self.dead_shadow_realms.push(*id);
-                        }
-                        ObjectKind::Function(JsFunction::WrappedRealmFn {
-                            realm_id,
-                            export_slot,
-                            ..
-                        }) => {
-                            self.dead_wrapped_child_fns.push((*realm_id, *export_slot));
-                        }
-                        ObjectKind::Function(JsFunction::ParentRealmFn { export_slot }) => {
-                            self.dead_wrapped_parent_fns.push(*export_slot);
-                        }
-                        ObjectKind::HostObject(data) => {
-                            self.dead_host_objects.push(*data);
-                        }
-                        _ => {}
+                    if slot.val.is_proto {
+                        freed_any_proto = true;
                     }
-                    // Reset to empty dead ordinary object (`shape == 0`, `gc_live == false`)
-                    // recycling pooled PromiseData boxes and dropping other owned buffers.
-                    let dead = std::mem::replace(&mut slot.val, JsObject::new_ordinary(None));
-                    if let ObjectKind::Promise(mut p) = dead.kind
-                        && self.promise_pool.len() < 1024
-                    {
-                        p.reset_pending();
-                        self.promise_pool.push(p);
-                    }
+                    finalize_and_clear_dead_object(
+                        &mut slot.val,
+                        &mut self.regexp,
+                        &mut self.dead_wasm_import_callbacks,
+                        &mut self.dead_shadow_realms,
+                        &mut self.dead_wrapped_child_fns,
+                        &mut self.dead_wrapped_parent_fns,
+                        &mut self.dead_host_objects,
+                        &mut self.promise_pool,
+                    );
                     self.objects.free.push(idx as u32);
                     self.objects.live_count -= 1;
                     freed += 1;
                 }
             }
         }
+        self.old_live_count = self.live_count();
+        self.last_freed_any_proto = freed_any_proto;
         self.collections += 1;
-        self.bytes_since_gc = 0;
-        self.gc_threshold = (self.live_count().saturating_mul(2)).max(INITIAL_GC_THRESHOLD);
+        self.major_collections += 1;
+        self.minor_collections_since_major = 0;
+        self.old_weak_dirty = false;
+        self.young_bytes = 0;
+        self.old_bytes_since_major = 0;
+        self.major_gc_threshold =
+            (self.old_live_count.saturating_mul(2)).max(MAJOR_GC_MIN_THRESHOLD);
         freed
     }
 
@@ -743,6 +1299,14 @@ impl Heap {
                 ObjectKind::Function(JsFunction::Compiled(cf)) => {
                     out.push(cf.script_id);
                 }
+                ObjectKind::Function(JsFunction::Bytecode(bf)) => {
+                    if let Some((sid, _)) = bf.parent_lazy {
+                        out.push(sid);
+                    }
+                    if let Some(sid) = bf.module.lazy_owner_script_id {
+                        out.push(sid);
+                    }
+                }
                 ObjectKind::Generator(g) if g.status != GenStatus::Completed => {
                     out.push(g.script_id);
                 }
@@ -756,6 +1320,98 @@ impl Heap {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments, clippy::vec_box)]
+#[inline]
+fn finalize_and_clear_dead_object(
+    slot_val: &mut JsObject,
+    regexp: &mut crate::regexp_bridge::RegExpEngine,
+    dead_wasm_import_callbacks: &mut Vec<u32>,
+    dead_shadow_realms: &mut Vec<u32>,
+    dead_wrapped_child_fns: &mut Vec<(u32, u32)>,
+    dead_wrapped_parent_fns: &mut Vec<u32>,
+    dead_host_objects: &mut Vec<crate::ext::HostObjectData>,
+    promise_pool: &mut Vec<Box<PromiseData>>,
+) {
+    // Fast path for plain inline ordinary objects (the 99% nursery case):
+    // zero heap-owned sub-buffers, so clear GC/shape flags in place without
+    // constructing a fresh 128-byte JsObject or running Drop glue.
+    if matches!(slot_val.kind, ObjectKind::Ordinary)
+        && slot_val.slots.is_inline()
+        && slot_val.dict.is_none()
+        && slot_val.private_slots.is_none()
+    {
+        slot_val.shape = ShapeTable::EMPTY;
+        slot_val.is_proto = false;
+        slot_val.gc_live = false;
+        slot_val.gc_marked = false;
+        slot_val.gc_old = false;
+        slot_val.gc_barrier = 0;
+        return;
+    }
+    match &slot_val.kind {
+        ObjectKind::RegExp(re) => regexp.free(re.handle),
+        ObjectKind::WasmModule(wm) => {
+            let _ = crate::host::host_module_unload(wm.mod_id);
+        }
+        ObjectKind::WasmInstance(wi) => {
+            dead_wasm_import_callbacks.extend_from_slice(&wi.callback_ids);
+        }
+        ObjectKind::WasmMemory(m) => {
+            if let Some(hid) = m.host_id {
+                let _ = crate::host::host_wasm_res_free(1, hid);
+            }
+        }
+        ObjectKind::WasmTable(t) => {
+            if let Some(hid) = t.host_id {
+                let _ = crate::host::host_wasm_res_free(2, hid);
+            }
+        }
+        ObjectKind::WasmGlobal(g) => {
+            if let Some(hid) = g.host_id {
+                let _ = crate::host::host_wasm_res_free(3, hid);
+            }
+        }
+        ObjectKind::ShadowRealm(id) => {
+            dead_shadow_realms.push(*id);
+        }
+        ObjectKind::Function(JsFunction::WrappedRealmFn {
+            realm_id,
+            export_slot,
+            ..
+        }) => {
+            dead_wrapped_child_fns.push((*realm_id, *export_slot));
+        }
+        ObjectKind::Function(JsFunction::ParentRealmFn { export_slot }) => {
+            dead_wrapped_parent_fns.push(*export_slot);
+        }
+        ObjectKind::HostObject(data) => {
+            dead_host_objects.push(*data);
+        }
+        _ => {}
+    }
+    let dead = std::mem::replace(slot_val, JsObject::new_ordinary(None));
+    if let ObjectKind::Promise(mut p) = dead.kind
+        && promise_pool.len() < 1024
+    {
+        p.reset_pending();
+        promise_pool.push(p);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gc_barrier_obj(rt_ptr: u32, obj_id: u32) {
+    // SAFETY: `rt_ptr` is the active `Runtime` pointer passed by compiled JS code.
+    let rt = unsafe { &mut *(rt_ptr as usize as *mut crate::runtime::Runtime) };
+    rt.heap.record_old_object_write(GcRef(obj_id));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gc_barrier_env(rt_ptr: u32, env_id: u32) {
+    // SAFETY: `rt_ptr` is the active `Runtime` pointer passed by compiled JS code.
+    let rt = unsafe { &mut *(rt_ptr as usize as *mut crate::runtime::Runtime) };
+    rt.heap.record_old_env_write(GcRef(env_id));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,6 +1513,14 @@ fn trace_object_kind(
                 }
                 if let Some(inst) = w.inst_ref {
                     children.push(GcRoot::Object(inst));
+                }
+            }
+            JsFunction::Bytecode(bf) => {
+                if let Some(e) = bf.env {
+                    children.push(GcRoot::Env(e));
+                }
+                for &sr in &bf.module.const_strings {
+                    children.push(GcRoot::String(sr));
                 }
             }
         },
@@ -1226,11 +1890,13 @@ const _: () = {
     assert!(fn_base + offset_of!(CompiledFnData, fast_arity) == OBJ_OFF_FN_FAST_ARITY as usize);
     assert!(fn_base + offset_of!(CompiledFnData, flags) == OBJ_OFF_FN_FLAGS as usize);
     assert!(offset_of!(JsObject, proto_raw) == OBJ_OFF_PROTO_RAW as usize);
+    assert!(offset_of!(JsObject, gc_barrier) == OBJ_OFF_GC_BARRIER as usize);
     assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));
     assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));
     assert!(size_of::<JsEnv>() <= (1usize << ENV_SLOT_SHIFT));
     assert!(size_of::<EnvArenaSlot>() == (1usize << ENV_SLOT_SHIFT));
     assert!(offset_of!(JsEnv, slots) + offset_of!(JsSlotVec, ptr) == ENV_OFF_SLOTS_PTR as usize);
+    assert!(offset_of!(JsEnv, gc_barrier) == ENV_OFF_GC_BARRIER as usize);
     assert!(offset_of!(Heap, objects) == 0);
     assert!(offset_of!(ObjectArena, fast_ptr) == 0);
     assert!(offset_of!(Heap, envs) == (RT_OFF_ENVS_PTR - RT_OFF_OBJECTS_PTR) as usize);
@@ -1330,5 +1996,85 @@ mod tests {
         } else {
             panic!("expected ObjectKind::Array");
         }
+    }
+
+    #[test]
+    fn tenured_weak_container_paces_major_gc_without_back_to_back_triggers() {
+        let mut heap = Heap::new();
+        heap.gc_stress = false;
+        let mut wm_obj = JsObject::new_ordinary(None);
+        wm_obj.kind = ObjectKind::WeakMap(Box::default());
+        let wm = heap.alloc_object(wm_obj);
+        let roots = [GcRoot::Object(wm)];
+        // Promote the WeakMap into old generation with one minor GC.
+        heap.collect_minor(&roots, &[]);
+        assert_eq!(heap.minor_collections, 1);
+        assert_eq!(heap.major_collections, 0);
+        // Must NOT immediately trigger a back-to-back major GC after a single minor GC.
+        assert!(!heap.should_collect());
+        assert!(!heap.needs_major_gc());
+
+        // Run minors up to WEAK_MAJOR_GC_MINOR_INTERVAL - 1: still no major upgrade.
+        for _ in 1..WEAK_MAJOR_GC_MINOR_INTERVAL {
+            assert!(!heap.needs_major_gc());
+            heap.collect_minor(&roots, &[]);
+        }
+        // After WEAK_MAJOR_GC_MINOR_INTERVAL minors, the next scheduled collection upgrades
+        // to major, while `should_collect()` still waits for normal nursery pressure.
+        assert!(!heap.should_collect());
+        assert!(heap.needs_major_gc());
+    }
+
+    #[test]
+    fn charge_bytes_does_not_double_count_major_gc_threshold() {
+        let mut heap = Heap::new();
+        heap.gc_stress = false;
+        // Charging half the major budget (2 MiB) must not prematurely trigger a 4 MiB major GC.
+        heap.charge_bytes(2 * 1024 * 1024);
+        assert!(!heap.should_collect());
+        assert!(!heap.needs_major_gc());
+
+        // Charging another 2 MiB reaches the full 4 MiB budget and triggers major GC.
+        heap.charge_bytes(2 * 1024 * 1024);
+        assert!(heap.should_collect());
+        assert!(heap.needs_major_gc());
+    }
+
+    #[test]
+    fn eager_bytecode_closure_reports_lazy_owner_script_id_as_live() {
+        use std::rc::Rc;
+
+        let mut heap = Heap::new();
+        let module = Rc::new(crate::vm::BytecodeModule {
+            const_vals: Vec::new(),
+            const_strings: Vec::new(),
+            const_syms: Vec::new(),
+            const_shapes: Vec::new(),
+            env_metas: Vec::new(),
+            lazy_descs: Vec::new(),
+            lazy_owner_script_id: Some(77),
+            funcs: Vec::new(),
+        });
+        let bf = Box::new(crate::vm::BytecodeFnData {
+            module,
+            func_idx: 0,
+            env: None,
+            parent_lazy: None,
+            name: crate::value::SymId(0),
+            arity: 0,
+            is_strict: false,
+            is_arrow: true,
+            is_constructor: false,
+        });
+        let mut fn_obj = JsObject::new_ordinary(None);
+        fn_obj.kind = ObjectKind::Function(JsFunction::Bytecode(bf));
+        let _fn_ref = heap.alloc_object(fn_obj);
+
+        let mut live_ids = Vec::new();
+        heap.collect_live_script_ids(&mut live_ids);
+        assert!(
+            live_ids.contains(&77),
+            "expected lazy_owner_script_id 77 to be reported live, got {live_ids:?}"
+        );
     }
 }

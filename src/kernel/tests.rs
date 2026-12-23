@@ -5531,3 +5531,105 @@ fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
     }
     drop(senders);
 }
+
+#[test]
+fn epoch_preemption_multi_domain_yields_to_sibling_on_single_worker() {
+    // Two domains share 1 worker with default unlimited-fuel InstanceConfig.
+    // Domain A runs an infinite non-leaf Cranelift epoch_preemption loop;
+    // Domain B runs a short function on the same worker. The kernel's lazy
+    // multi-domain epoch ticker must raise EPOCH_YIELD so Domain A yields and
+    // Domain B finishes promptly without starving.
+    let mut spin_mod = Module::default();
+    spin_mod.types.push(crate::binary::SubType::func(FuncType {
+        params: vec![ValType::I32],
+        results: vec![ValType::I32],
+    }));
+    spin_mod.types.push(crate::binary::SubType::func(FuncType {
+        params: vec![],
+        results: vec![ValType::I32],
+    }));
+    spin_mod.functions.extend([0, 1]);
+    spin_mod.exports.push(Export {
+        name: "spin".to_owned(),
+        kind: ExportKind::Func,
+        index: 1,
+    });
+    // Self-recursive helper prevents pure-leaf inlining so `spin` stays
+    // non-leaf and executes with `epoch_preemption` (`rt_epoch_check`).
+    spin_mod.codes.push(FuncBody {
+        locals: vec![],
+        body: vec![
+            Instr::LocalGet(0),
+            Instr::I32Const(0),
+            Instr::I32GtS,
+            Instr::If(BlockType::Val(ValType::I32)),
+            Instr::LocalGet(0),
+            Instr::I32Const(1),
+            Instr::I32Sub,
+            Instr::Call(0),
+            Instr::Else,
+            Instr::I32Const(1),
+            Instr::End,
+            Instr::End,
+        ],
+    });
+    spin_mod.codes.push(FuncBody {
+        locals: vec![ValType::I32],
+        body: vec![
+            Instr::Loop(BlockType::Empty),
+            Instr::I32Const(0),
+            Instr::Call(0),
+            Instr::LocalGet(0),
+            Instr::I32Add,
+            Instr::LocalSet(0),
+            Instr::Br(0),
+            Instr::End,
+            Instr::LocalGet(0),
+            Instr::End,
+        ],
+    });
+
+    let spin_validated =
+        validate_module_with_config(spin_mod, crate::binary::DecodeConfig::default())
+            .expect("validate spin");
+    let epoch_cfg = crate::compile::CompileConfig {
+        epoch_preemption: true,
+        ..crate::compile::CompileConfig::default()
+    };
+    let spin_compiled =
+        CompiledModule::compile_optimized_with_config(spin_validated, epoch_cfg).unwrap();
+
+    let mut peer_mod = Module::default();
+    peer_mod.types.push(crate::binary::SubType::func(FuncType {
+        params: vec![],
+        results: vec![ValType::I32],
+    }));
+    peer_mod.functions.push(0);
+    peer_mod.exports.push(Export {
+        name: "ok".to_owned(),
+        kind: ExportKind::Func,
+        index: 0,
+    });
+    peer_mod.codes.push(FuncBody {
+        locals: vec![],
+        body: vec![Instr::I32Const(42), Instr::End],
+    });
+
+    let kernel = Kernel::new(1);
+    let h_spin = kernel
+        .spawn(DomainSpec::new(spin_compiled, "spin"))
+        .unwrap();
+    let h_peer = kernel
+        .spawn(DomainSpec::new(compile(peer_mod), "ok"))
+        .unwrap();
+
+    assert_eq!(h_peer.join().result, Ok(vec![Val::I32(42)]));
+    h_spin.cancel();
+    let spin_out = h_spin.join();
+    assert_eq!(spin_out.result, Err(Trap::Cancelled));
+    assert!(
+        spin_out.yields >= 1,
+        "expected epoch-preempted yields on busy single worker, got {}",
+        spin_out.yields
+    );
+}

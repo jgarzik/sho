@@ -4,6 +4,7 @@
 mod async_driver;
 mod call;
 mod classes;
+mod gc_driver;
 mod ic;
 mod ops;
 mod promise;
@@ -22,9 +23,9 @@ use std::collections::VecDeque;
 use crate::builtins;
 use crate::ext::{
     HostClassId, HostClassOps, HostFnCallback, HostFnId, HostObjectData, HostPropResult,
-    HostRuntimeHooks, HostTracer,
+    HostRuntimeHooks,
 };
-use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use crate::fxhash::FxHashMap as HashMap;
 use crate::gc::{
     AsyncContextSnapshot, AsyncContextState, Heap, JsEnv, JsFunction, JsObject, NativeFn,
     ObjectKind, PromiseReaction, PropertyAttrs, ShadowStack, ShapeTable, WeakKey,
@@ -432,6 +433,9 @@ pub struct Runtime {
     /// Nested GC-inhibition counter preventing automatic collection while unattached
     /// bootstrap or internal objects are being assembled.
     gc_inhibit: u32,
+    /// Reusable scratch root buffer across minor/major collections to avoid
+    /// per-GC allocator churn.
+    gc_roots_scratch: Vec<GcRoot>,
     /// Monotonic counter allocating unique ES2022 class private brand IDs.
     pub next_private_brand: u32,
     /// ECMA-262 `[[KeptAlive]]` weak-ref targets kept strongly alive for the current turn.
@@ -481,12 +485,18 @@ pub struct Runtime {
     pub(crate) host_state: Option<Box<dyn crate::ext::HostState>>,
     /// Set when the host requests an immediate process exit unwind.
     pub(crate) exiting: bool,
+    /// GC-rooted operand + local stack for the selective Tier-0 bytecode VM.
+    pub(crate) vm_stack: Vec<JsValue>,
+    /// Active Tier-0 bytecode modules on the call stack (roots `const_strings`).
+    pub(crate) vm_active_modules: Vec<std::rc::Rc<crate::vm::BytecodeModule>>,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
         for script in self.scripts.drain(..).flatten() {
-            let _ = crate::host::host_module_unload(script.mod_id);
+            if script.mod_id != u32::MAX {
+                let _ = crate::host::host_module_unload(script.mod_id);
+            }
         }
         if self.host_classes.is_empty() {
             return;
@@ -944,6 +954,7 @@ impl Runtime {
             active_realm_ctx: None,
             reentrant_shadow_realms: Vec::new(),
             gc_inhibit: 0,
+            gc_roots_scratch: Vec::with_capacity(256),
             next_private_brand: 1,
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
@@ -966,6 +977,8 @@ impl Runtime {
             rng_state: crate::host::host_random_u64(),
             host_state: None,
             exiting: false,
+            vm_stack: Vec::new(),
+            vm_active_modules: Vec::new(),
         };
         rt.define_own_data_property(
             rt.intrinsics.string_proto,
@@ -997,14 +1010,16 @@ impl Runtime {
     #[inline]
     pub fn maybe_gc(&mut self) {
         if self.gc_inhibit == 0 && self.heap.should_collect() {
-            self.gc_collect_with_extra(&[], &[]);
+            let is_major = self.heap.needs_major_gc();
+            self.gc_collect_with_extra(&[], &[], is_major);
         }
     }
 
     #[inline]
     pub(super) fn maybe_gc_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRoot]) {
         if self.gc_inhibit == 0 && self.heap.should_collect() {
-            self.gc_collect_with_extra(extra_vals, extra_refs);
+            let is_major = self.heap.needs_major_gc();
+            self.gc_collect_with_extra(extra_vals, extra_refs, is_major);
         }
     }
 
@@ -1358,234 +1373,6 @@ impl Runtime {
         }
     }
 
-    /// Runs a full mark-sweep garbage collection from all precise roots
-    /// (shadow stack, realm intrinsics, global object, global lexical bindings,
-    /// live scripts' constant string pools, and pending exception), returning
-    /// freed object count.
-    pub fn gc_collect(&mut self) -> usize {
-        self.gc_collect_with_extra(&[], &[])
-    }
-
-    pub(super) fn gc_collect_with_extra(
-        &mut self,
-        extra_vals: &[JsValue],
-        extra_refs: &[GcRoot],
-    ) -> usize {
-        let mut roots = Vec::with_capacity(
-            self.shadow.sp()
-                + self.global_lex_cells.len()
-                + self.vm_active_lex.as_ref().map_or(0, HashMap::len)
-                + extra_vals.len()
-                + extra_refs.len()
-                + 128,
-        );
-        roots.push(GcRoot::Object(self.global_obj));
-        self.intrinsics.trace_roots(&mut roots);
-        if let Some(r) = self.pending_exception.as_gc_root() {
-            roots.push(r);
-        }
-        self.shadow.for_each_active(|v| {
-            if let Some(r) = v.as_gc_root() {
-                roots.push(r);
-            }
-        });
-        for cell in &self.global_lex_cells {
-            if let Some(r) = cell.val.as_gc_root() {
-                roots.push(r);
-            }
-        }
-        if let Some(ref vm_lex) = self.vm_active_lex {
-            for &(v, _) in vm_lex.values() {
-                if let Some(r) = v.as_gc_root() {
-                    roots.push(r);
-                }
-            }
-        }
-        for script in self.scripts.iter().flatten() {
-            roots.extend(script.funcs.iter().map(|f| GcRoot::String(f.name_str)));
-            roots.extend(script.const_strings.iter().copied().map(GcRoot::String));
-            roots.extend(script.const_bigints.iter().copied().map(GcRoot::BigInt));
-            for (cooked, raw, cached) in &script.template_sites {
-                for &r in cooked.iter().flatten() {
-                    roots.push(GcRoot::String(r));
-                }
-                roots.extend(raw.iter().copied().map(GcRoot::String));
-                if let Some(c) = *cached {
-                    roots.push(GcRoot::Object(c));
-                }
-            }
-            for &(env_r, _) in &script.import_cells {
-                roots.push(GcRoot::Env(env_r));
-            }
-            roots.extend(script.import_namespaces.iter().copied().map(GcRoot::Object));
-            if let Some(m) = script.module_meta {
-                roots.push(GcRoot::Object(m));
-            }
-        }
-        for rec in self.module_records.values() {
-            if let Some(e) = rec.env {
-                roots.push(GcRoot::Env(e));
-            }
-            if let Some(ns) = rec.namespace_obj {
-                roots.push(GcRoot::Object(ns));
-            }
-            if let Some(m) = rec.meta_obj {
-                roots.push(GcRoot::Object(m));
-            }
-            if let Some(err) = rec.error.as_gc_root() {
-                roots.push(err);
-            }
-        }
-        for &nt in &self.new_target_stack {
-            if let Some(r) = nt.as_gc_root() {
-                roots.push(r);
-            }
-        }
-        for &r in self.realm_exports.iter().flatten() {
-            roots.push(GcRoot::Object(r));
-        }
-        if !self.wasm_externrefs.is_empty() {
-            if let Ok(live_ids) = crate::host::host_wasm_externref_live_ids() {
-                let mut live_set: HashSet<u64> = live_ids.into_iter().collect();
-                live_set.extend(self.wasm_externref_pins.iter().copied());
-                for (idx, slot) in self.wasm_externrefs.iter_mut().enumerate() {
-                    if let Some(v) = *slot {
-                        let id = (idx as u64) + 1;
-                        if live_set.contains(&id) {
-                            if let Some(r) = v.as_gc_root() {
-                                roots.push(r);
-                            }
-                        } else {
-                            self.wasm_externref_index.remove(&v.to_bits());
-                            *slot = None;
-                            self.wasm_externref_free.push(idx as u32);
-                        }
-                    }
-                }
-            } else {
-                for v in self.wasm_externrefs.iter().flatten() {
-                    if let Some(r) = v.as_gc_root() {
-                        roots.push(r);
-                    }
-                }
-            }
-        }
-        self.collect_async_roots(&mut roots);
-        for &wk in &self.kept_objects {
-            if let WeakKey::Object(r) = wk {
-                roots.push(GcRoot::Object(r));
-            }
-        }
-        for w in &self.async_waiters {
-            roots.push(GcRoot::Object(w.buffer));
-            if let Some(r) = w.resolve_fn.as_gc_root() {
-                roots.push(r);
-            }
-        }
-        for &v in extra_vals {
-            if let Some(r) = v.as_gc_root() {
-                roots.push(r);
-            }
-        }
-        roots.extend_from_slice(extra_refs);
-        if let Some(host) = self.host_state.as_deref() {
-            let mut tracer = HostTracer::new(&mut roots);
-            host.trace_roots(&mut tracer);
-        }
-        if let Some(on_gc_trace) = self.host_hooks.on_gc_trace {
-            let mut tracer = HostTracer::new(&mut roots);
-            on_gc_trace(&mut tracer);
-        }
-        let freed = self.heap.collect(&roots, &self.host_classes);
-        self.bump_proto_epoch();
-        let dead_hosts = std::mem::take(&mut self.heap.dead_host_objects);
-        for data in dead_hosts {
-            if let Some(finalize) = self
-                .host_classes
-                .get(data.class_id.0 as usize)
-                .and_then(|c| c.finalize)
-            {
-                finalize(data.class_id, data.payload);
-            }
-        }
-        if let Some(on_sweep_done) = self.host_hooks.on_gc_sweep_done {
-            on_sweep_done();
-        }
-        let pending_frs: Vec<GcRef> =
-            std::mem::take(&mut self.heap.pending_finalization_registries);
-        for fr_ref in pending_frs {
-            let already_queued = self
-                .microtasks
-                .iter()
-                .any(|m| matches!(m, Microtask::FinalizationCleanup(r) if *r == fr_ref));
-            if !already_queued {
-                self.microtasks
-                    .push_back(Microtask::FinalizationCleanup(fr_ref));
-            }
-        }
-        // Release child-realm export slots for swept `WrappedRealmFn` wrappers.
-        // If a live child realm is temporarily `.take()`n out on the Rust call
-        // stack, retain the slot and free it on the next GC once restored.
-        let dead_child_fns: Vec<(u32, u32)> = std::mem::take(&mut self.heap.dead_wrapped_child_fns);
-        for (realm_id, export_slot) in dead_child_fns {
-            if let Some(Some(child)) = self.shadow_realms.get_mut(realm_id as usize) {
-                child.free_realm_export(export_slot);
-            } else if (realm_id as usize) < self.shadow_realms.len()
-                && !self.shadow_realm_free.contains(&realm_id)
-            {
-                self.heap
-                    .dead_wrapped_child_fns
-                    .push((realm_id, export_slot));
-            }
-        }
-        // Reclaim dead `ParentRealmFn` slots from surviving child realms.
-        let mut parent_slots_to_free = Vec::new();
-        for child in self.shadow_realms.iter_mut().flatten() {
-            for slot in child.heap.dead_wrapped_parent_fns.drain(..) {
-                if let Some(pos) = child.parent_export_slots.iter().position(|&s| s == slot) {
-                    child.parent_export_slots.swap_remove(pos);
-                }
-                parent_slots_to_free.push(slot);
-            }
-        }
-        for slot in parent_slots_to_free {
-            self.free_realm_export(slot);
-        }
-        // Drop unreachable `ShadowRealm` child runtimes and free all parent slots they held.
-        let dead_realms: Vec<u32> = std::mem::take(&mut self.heap.dead_shadow_realms);
-        for realm_id in dead_realms {
-            if let Some(entry) = self.shadow_realms.get_mut(realm_id as usize)
-                && let Some(child) = entry.take()
-            {
-                for &slot in &child.parent_export_slots {
-                    self.free_realm_export(slot);
-                }
-                drop(child);
-                self.shadow_realm_free.push(realm_id);
-            }
-        }
-        let dead_cbs: Vec<u32> = std::mem::take(&mut self.heap.dead_wasm_import_callbacks);
-        for cb_id in dead_cbs {
-            self.wasm_import_callbacks.remove(&cb_id);
-        }
-        self.wasm_funcref_wrappers
-            .retain(|_, &mut r| self.heap.is_object_live(r));
-        self.wasm_modules
-            .retain(|_, &mut r| self.heap.is_object_live(r));
-        self.wasm_host_memories
-            .retain(|_, &mut r| self.heap.is_object_live(r));
-        self.wasm_host_tables
-            .retain(|_, &mut r| self.heap.is_object_live(r));
-        self.wasm_host_globals
-            .retain(|_, &mut r| self.heap.is_object_live(r));
-        if let Some(host) = self.host_state.as_deref_mut() {
-            let heap = &self.heap;
-            host.sweep_weak_refs(&|r| heap.is_object_live(r));
-        }
-        self.unload_dead_scripts();
-        freed
-    }
-
     /// Installs `script` at `script_id` and updates `script_ic_ptrs` /
     /// `fast_ic_ptrs` so inline compiled JS property ICs resolve its `fast_ics`.
     pub fn register_script(&mut self, script_id: u32, script: CompiledScript) {
@@ -1671,7 +1458,9 @@ impl Runtime {
                 if script.hotness < script.tier_up_threshold {
                     unloaded_unopt = unloaded_unopt.saturating_add(1);
                 }
-                let _ = host_module_unload(script.mod_id);
+                if script.mod_id != u32::MAX {
+                    let _ = host_module_unload(script.mod_id);
+                }
                 *slot = None;
                 if idx < self.script_ic_ptrs.len() {
                     self.script_ic_ptrs[idx] = 0;

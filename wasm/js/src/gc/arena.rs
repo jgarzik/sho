@@ -41,6 +41,8 @@ impl EnvArena {
     pub(super) fn alloc(&mut self, mut val: JsEnv) -> GcRef {
         val.gc_live = true;
         val.gc_marked = false;
+        val.gc_old = false;
+        val.gc_barrier = 0;
         self.live_count += 1;
         if let Some(id) = self.free.pop() {
             self.slots[id as usize].val = val;
@@ -74,6 +76,12 @@ impl EnvArena {
     }
 
     #[inline]
+    pub(super) fn get_opt_mut(&mut self, r: GcRef) -> Option<&mut JsEnv> {
+        let env = &mut self.slots.get_mut(r.0 as usize)?.val;
+        env.gc_live.then_some(env)
+    }
+
+    #[inline]
     pub(super) fn is_live(&self, r: GcRef) -> bool {
         self.slots.get(r.0 as usize).is_some_and(|s| s.val.gc_live)
     }
@@ -83,6 +91,13 @@ impl EnvArena {
         self.slots
             .get(r.0 as usize)
             .is_some_and(|s| s.val.gc_live && s.val.gc_marked)
+    }
+
+    #[inline]
+    pub(super) fn is_alive_minor(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.val.gc_live && (s.val.gc_old || s.val.gc_marked))
     }
 
     #[inline]
@@ -97,12 +112,27 @@ impl EnvArena {
         false
     }
 
+    #[inline]
+    pub(super) fn mark_young(&mut self, r: GcRef) -> bool {
+        if let Some(slot) = self.slots.get_mut(r.0 as usize)
+            && slot.val.gc_live
+            && !slot.val.gc_old
+            && !slot.val.gc_marked
+        {
+            slot.val.gc_marked = true;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn sweep(&mut self) -> usize {
         let mut freed = 0usize;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if slot.val.gc_live {
                 if slot.val.gc_marked {
                     slot.val.gc_marked = false;
+                    slot.val.gc_old = true;
+                    slot.val.gc_barrier = 1;
                 } else {
                     slot.val = JsEnv::dead_empty();
                     self.free.push(idx as u32);
@@ -112,6 +142,29 @@ impl EnvArena {
             }
         }
         freed
+    }
+
+    pub(super) fn sweep_young(&mut self, young: &mut Vec<u32>) -> (usize, usize) {
+        let mut freed = 0usize;
+        let mut promoted = 0usize;
+        for id in young.drain(..) {
+            let slot = &mut self.slots[id as usize];
+            if !slot.val.gc_live {
+                continue;
+            }
+            if slot.val.gc_marked {
+                slot.val.gc_marked = false;
+                slot.val.gc_old = true;
+                slot.val.gc_barrier = 1;
+                promoted += 1;
+            } else {
+                slot.val = JsEnv::dead_empty();
+                self.free.push(id);
+                self.live_count -= 1;
+                freed += 1;
+            }
+        }
+        (freed, promoted)
     }
 }
 
@@ -149,6 +202,8 @@ impl ObjectArena {
     pub(super) fn alloc(&mut self, mut val: JsObject) -> GcRef {
         val.gc_live = true;
         val.gc_marked = false;
+        val.gc_old = false;
+        val.gc_barrier = 0;
         self.live_count += 1;
         if let Some(id) = self.free.pop() {
             self.slots[id as usize].val = val;
@@ -200,9 +255,29 @@ impl ObjectArena {
     }
 
     #[inline]
+    pub(super) fn is_alive_minor(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.val.gc_live && (s.val.gc_old || s.val.gc_marked))
+    }
+
+    #[inline]
     pub(super) fn mark(&mut self, r: GcRef) -> bool {
         if let Some(slot) = self.slots.get_mut(r.0 as usize)
             && slot.val.gc_live
+            && !slot.val.gc_marked
+        {
+            slot.val.gc_marked = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn mark_young(&mut self, r: GcRef) -> bool {
+        if let Some(slot) = self.slots.get_mut(r.0 as usize)
+            && slot.val.gc_live
+            && !slot.val.gc_old
             && !slot.val.gc_marked
         {
             slot.val.gc_marked = true;
@@ -222,7 +297,7 @@ pub(super) struct StringArenaSlot {
     pub(super) is_utf16: u8,
     live: bool,
     marked: bool,
-    _pad: u8,
+    old: bool,
     val: JsString,
 }
 
@@ -236,7 +311,7 @@ impl StringArenaSlot {
             is_utf16,
             live: true,
             marked: false,
-            _pad: 0,
+            old: false,
             val,
         }
     }
@@ -249,7 +324,7 @@ impl StringArenaSlot {
             is_utf16: 0,
             live: false,
             marked: false,
-            _pad: 0,
+            old: false,
             val: JsString::empty(),
         }
     }
@@ -312,9 +387,29 @@ impl StringArena {
     }
 
     #[inline]
+    pub(super) fn is_alive_minor(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.live && (s.old || s.marked))
+    }
+
+    #[inline]
     pub(super) fn mark(&mut self, r: GcRef) -> bool {
         if let Some(slot) = self.slots.get_mut(r.0 as usize)
             && slot.live
+            && !slot.marked
+        {
+            slot.marked = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn mark_young(&mut self, r: GcRef) -> bool {
+        if let Some(slot) = self.slots.get_mut(r.0 as usize)
+            && slot.live
+            && !slot.old
             && !slot.marked
         {
             slot.marked = true;
@@ -329,6 +424,7 @@ impl StringArena {
             if slot.live {
                 if slot.marked {
                     slot.marked = false;
+                    slot.old = true;
                 } else {
                     *slot = StringArenaSlot::dead_empty();
                     self.free.push(idx as u32);
@@ -339,10 +435,42 @@ impl StringArena {
         }
         freed
     }
+
+    pub(super) fn sweep_young(&mut self, young: &mut Vec<u32>) -> (usize, usize, usize) {
+        let mut freed = 0usize;
+        let mut promoted = 0usize;
+        let mut promoted_bytes = 0usize;
+        for id in young.drain(..) {
+            let slot = &mut self.slots[id as usize];
+            if !slot.live {
+                continue;
+            }
+            if slot.marked {
+                slot.marked = false;
+                slot.old = true;
+                promoted += 1;
+                let s = &slot.val;
+                promoted_bytes =
+                    promoted_bytes.saturating_add(s.utf16_len().saturating_mul(if s.is_ascii() {
+                        1
+                    } else {
+                        2
+                    }));
+            } else {
+                *slot = StringArenaSlot::dead_empty();
+                self.free.push(id);
+                self.live_count -= 1;
+                freed += 1;
+            }
+        }
+        (freed, promoted, promoted_bytes)
+    }
 }
 
 pub(super) struct ArenaSlot<T> {
     marked: bool,
+    old: bool,
+    remembered: bool,
     val: T,
 }
 
@@ -366,7 +494,12 @@ impl<T> TypedArena<T> {
     #[inline]
     pub(super) fn alloc(&mut self, val: T) -> GcRef {
         self.live_count += 1;
-        let entry = ArenaSlot { marked: false, val };
+        let entry = ArenaSlot {
+            marked: false,
+            old: false,
+            remembered: false,
+            val,
+        };
         if let Some(id) = self.free.pop() {
             self.slots[id as usize] = Some(entry);
             GcRef(id)
@@ -407,8 +540,47 @@ impl<T> TypedArena<T> {
     }
 
     #[inline]
+    pub(super) fn is_alive_minor(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|s| s.old || s.marked)
+    }
+
+    #[inline]
+    pub(super) fn needs_remember(&mut self, r: GcRef) -> bool {
+        if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
+            && slot.old
+            && !slot.remembered
+        {
+            slot.remembered = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn clear_remembered(&mut self, r: GcRef) {
+        if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize) {
+            slot.remembered = false;
+        }
+    }
+
+    #[inline]
     pub(super) fn mark(&mut self, r: GcRef) -> bool {
         if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
+            && !slot.marked
+        {
+            slot.marked = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn mark_young(&mut self, r: GcRef) -> bool {
+        if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
+            && !slot.old
             && !slot.marked
         {
             slot.marked = true;
@@ -423,6 +595,8 @@ impl<T> TypedArena<T> {
             if let Some(s) = slot {
                 if s.marked {
                     s.marked = false;
+                    s.old = true;
+                    s.remembered = false;
                 } else {
                     *slot = None;
                     self.free.push(idx as u32);
@@ -432,6 +606,28 @@ impl<T> TypedArena<T> {
             }
         }
         freed
+    }
+
+    pub(super) fn sweep_young(&mut self, young: &mut Vec<u32>) -> (usize, usize) {
+        let mut freed = 0usize;
+        let mut promoted = 0usize;
+        for id in young.drain(..) {
+            let slot = &mut self.slots[id as usize];
+            if let Some(s) = slot {
+                if s.marked {
+                    s.marked = false;
+                    s.old = true;
+                    s.remembered = false;
+                    promoted += 1;
+                } else {
+                    *slot = None;
+                    self.free.push(id);
+                    self.live_count -= 1;
+                    freed += 1;
+                }
+            }
+        }
+        (freed, promoted)
     }
 }
 

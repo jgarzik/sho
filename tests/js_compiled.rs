@@ -339,11 +339,18 @@ fn es_recursion_limit_and_default_deny_code_load() {
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
 
     let handle = kernel.spawn(spec).unwrap();
+    // Cold straight-line expressions execute in Tier-0 bytecode without needing `CODE_LOAD`.
     in_tx.send_host(b"1 + 2".to_vec()).unwrap();
+    // Looped scripts require dynamic WASM compilation and fail safely with capability denial.
+    in_tx
+        .send_host(b"let s = 0; for (let i = 0; i < 10; i++) s += i; s;".to_vec())
+        .unwrap();
     drop(in_tx);
 
     let outcome = handle.join();
     assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
+    let reply_tier0 = common::decode_session_reply_text(&out_rx.recv_host().unwrap());
+    assert_eq!(reply_tier0, "3");
     let reply = common::decode_session_reply_text(&out_rx.recv_host().unwrap());
     assert!(
         reply.starts_with("Error: RangeError:"),
@@ -5624,4 +5631,105 @@ fn js_regexp_handle_limit_reclaims_ephemeral_and_throws_range_error_when_live() 
         "#,
     );
     assert_eq!(out, r#"[true,true,"RangeError"]"#);
+}
+
+#[test]
+fn tier0_bytecode_semantics_promotion_script_liveness_and_no_code_load_fallback() {
+    // 1. Entry block-scoped let/const capture and direct-eval lexical capture.
+    assert_eq!(
+        eval_one("if (true) { const el = { n: 41 }; globalThis.f = () => el.n + 1; } f();"),
+        "42"
+    );
+    assert_eq!(
+        eval_one(r#"eval("let k = 3; [1, 2].map(x => x + k).join(',')")"#),
+        "4,5"
+    );
+
+    // 2. Single-expression template literal ToString conversion cold and after tier-up.
+    let pad = " ".repeat(9000);
+    assert_eq!(
+        eval_one("`${typeof `${5}`}:${`${1}` + 1}:${`${7}`.padStart(3, '0')}`"),
+        "string:11:007"
+    );
+    assert_eq!(
+        eval_one(&format!(
+            "{pad}function fmt(x) {{ const a = 1; const b = 2; const c = 3; return typeof `${{x}}` + ':' + (`${{x}}` + 1); }} \
+             let ok = true; for (let i = 0; i < 20; i++) {{ if (fmt(i) !== 'string:' + i + '1') ok = false; }} ok;"
+        )),
+        "true"
+    );
+
+    // 3. Lazy child direct eval & lazy arrow `arguments` inside a function.
+    assert_eq!(
+        eval_one(&format!(
+            "{pad}(function () {{ var secret = 77; function peek() {{ let a=1,b=2,c=3,d=4; return eval('secret'); }} return peek(); }})()"
+        )),
+        "77"
+    );
+    assert_eq!(
+        eval_one(&format!(
+            "{pad}(function () {{ const g = () => {{ let a=1,b=2,c=3,d=4; return arguments[0] + 1; }}; return g(); }})(41)"
+        )),
+        "42"
+    );
+
+    // 4. Anonymous function name inference in Tier-0 scripts.
+    assert_eq!(
+        eval_one(
+            "const add = (a, b) => a + b; const o = { m: function() {} }; `${add.name}:${o.m.name}`"
+        ),
+        "add:m"
+    );
+
+    // 5. Hot eager Tier-0 arrow closure promotes to WASM and computes recursively.
+    assert_eq!(
+        eval_one("const fib = (n) => (n < 2 ? n : fib(n - 1) + fib(n - 2)); fib(20);"),
+        "6765"
+    );
+
+    // 6. Eager Tier-0 closure keeps its registered lazy script alive across major GCs.
+    let mk_script = format!(
+        "{pad}globalThis.mk = (v) => function () {{ let a = 1; let b = 2; let c = 3; let d = 4; return v + a + b + c + d; }}; 'ok';"
+    );
+    let gc_churn = "let s = 0; for (let i = 0; i < 60; i++) { const arr = new Array(500).fill(i); s += arr.length + eval('(() => { let x = 0; for (let j = 0; j < 2; j++) x += j; return x; })()'); } s;";
+    let liveness_replies = eval_batch(&[&mk_script, gc_churn, "globalThis.mk(32)();"]);
+    assert_eq!(liveness_replies[0], "ok");
+    assert_eq!(liveness_replies[2], "42");
+
+    // 7. Variable-bound loop inside a lazy function bypasses Tier-0 to WASM/OSR.
+    assert_eq!(
+        eval_one(&format!(
+            "{pad}function sumN(n) {{ let s = 0; for (let i = 0; i < n; i++) s += i; return s; }} sumN(50000);"
+        )),
+        "1249975000"
+    );
+
+    // 8. Without `CODE_LOAD`, a working Tier-0 lazy function must NOT throw after
+    //    crossing the 8-call tier-up threshold; failed promotion stays in Tier-0.
+    let kernel = Kernel::new(1);
+    let compiled = js_wasm_module();
+    let (in_tx, in_rx) = kernel.create_channel(4, 64 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 64 * 1024);
+
+    let mut caps = CapTable::new();
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut spec = js_domain_spec(compiled);
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+
+    let handle = kernel.spawn(spec).unwrap();
+    let script_no_code_load = format!(
+        "{pad}function inc(x) {{ let a = 1; let b = 2; let c = 3; return x + a + b + c; }} \
+         inc(0) + inc(1) + inc(2) + inc(3) + inc(4) + inc(5) + inc(6) + inc(7) + inc(8) + inc(9) + inc(10) + inc(11);"
+    );
+    in_tx.send_host(script_no_code_load.into_bytes()).unwrap();
+    drop(in_tx);
+
+    let outcome = handle.join();
+    assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
+    let reply = common::decode_session_reply_text(&out_rx.recv_host().unwrap());
+    // sum_{i=0..11} (i + 6) = 66 + 72 = 138
+    assert_eq!(reply, "138");
 }

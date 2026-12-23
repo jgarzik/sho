@@ -2906,6 +2906,7 @@ pub fn run_mutation_case(seed: u64, corpus: &[Vec<u8>]) {
         },
         max_code_bytes: 512 * 1024,
         max_fixups: 16_384,
+        ..CompileConfig::default()
     });
 
     let Ok(compiled) = engine.compile(&mutated) else {

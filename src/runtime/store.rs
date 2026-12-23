@@ -11,7 +11,6 @@ use super::{
     ResolvedFunc, StoreRuntime, Table, TableHandle, TagHandle, Val, ValSlot, VmCtx,
 };
 use crate::binary::{ExportKind, FuncType, GlobalType, HeapType, MemType, TableType, ValType};
-use crate::cache::CodeCache;
 use crate::compile::CompiledModule;
 use crate::cranelift::OsrEntry;
 use crate::fiber::{FiberStack, StackBounds, fiber_switch};
@@ -28,7 +27,7 @@ use crate::types::{
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 
 /// Snapshot of fiber-local execution state saved across cooperative sub-fiber
 /// switches (`WASM_CTL_FIBER_*`) so traps, guard-page stack bounds, and WasmGC
@@ -94,6 +93,8 @@ pub struct Store {
     pub(super) on_external_fiber: bool,
     pub(super) stack_bytes: usize,
     pub(super) tier: TierManager,
+    /// Shared atomic interrupt word (`EPOCH_*` bits) backing `store_rt.epoch_interrupt`.
+    pub(super) epoch_interrupt: Arc<AtomicU64>,
 }
 
 impl Drop for Store {
@@ -118,6 +119,7 @@ impl Store {
             config.fuel_budget - initial_slice
         };
         let trap_frame = Box::new(TrapFrame::default());
+        let epoch_interrupt = Arc::new(AtomicU64::new(0));
         let store_rt = Box::new(StoreRuntime {
             call_args: ptr::null_mut(),
             call_rets: ptr::null_mut(),
@@ -136,6 +138,7 @@ impl Store {
             funcs_len: 0,
             gc_safepoint_rbp: 0,
             gc_safepoint_pc: 0,
+            epoch_interrupt: Arc::as_ptr(&epoch_interrupt),
         });
         Self {
             id: next_store_id(),
@@ -171,7 +174,12 @@ impl Store {
             owned_stack: None,
             on_external_fiber: false,
             stack_bytes: config.stack_bytes,
-            tier: TierManager::new(config.background_osr, config.osr_fuel_threshold),
+            tier: TierManager::new(
+                config.background_osr,
+                config.osr_fuel_threshold,
+                Arc::clone(&epoch_interrupt),
+            ),
+            epoch_interrupt,
         }
     }
 
@@ -1468,7 +1476,7 @@ impl Store {
         }
     }
 
-    /// Returns total fuel units consumed so far (including under unlimited budgets).
+    /// Returns fuel consumed (baseline T1, leaf, and host-charged; non-leaf `epoch_preemption` code skips fuel checks).
     pub fn fuel_consumed(&self) -> u64 {
         self.store_rt
             .fuel_granted
@@ -2044,37 +2052,10 @@ impl Instance {
         self.store.run_start(self.id)
     }
 
-    /// Installs the kernel's atomic cancellation flag pointer on the store.
-    pub(crate) fn set_cancelled_flag(&mut self, flag: *const AtomicBool) {
-        self.store.store_rt.cancelled = flag;
-    }
-
     /// Configures stack-guard bounds and host-headroom limit on this instance (used by fiber runner).
     pub(crate) fn set_stack_bounds(&mut self, bounds: StackBounds) {
         self.store.apply_stack_bounds(bounds);
         self.store.on_external_fiber = true;
-    }
-
-    /// Installs a fuel-slice preemption hook and opaque user data pointer (used by scheduler).
-    pub(crate) fn set_fuel_yield_hook(
-        &mut self,
-        hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
-        user_data: *mut u8,
-    ) {
-        self.store.store_rt.fuel_yield_hook = hook;
-        self.store.store_rt.yield_user_data = user_data;
-    }
-
-    /// Configures cumulative W^X code quota, module size limit, and optional
-    /// persistent code cache on this instance's store [`TierManager`].
-    pub(crate) fn configure_tiering(
-        &mut self,
-        max_module_bytes: usize,
-        max_code_bytes: usize,
-        code_cache: Option<Arc<dyn CodeCache>>,
-    ) {
-        self.store
-            .configure_tiering(max_module_bytes, max_code_bytes, code_cache);
     }
 
     /// Returns a raw pointer to this instance's [`TrapFrame`].
@@ -2092,7 +2073,7 @@ impl Instance {
         self.store.fuel_remaining()
     }
 
-    /// Returns total fuel units consumed so far (including under unlimited budgets).
+    /// Returns fuel consumed (see [`Store::fuel_consumed`] for `epoch_preemption` caveat).
     pub fn fuel_consumed(&self) -> u64 {
         self.store.fuel_consumed()
     }

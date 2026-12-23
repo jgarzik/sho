@@ -158,9 +158,12 @@ baseline emitter with no interpreter:
   (integer/float arithmetic, linear memory 0, structured control flow, direct/
   indirect calls); modules using SIMD, WasmGC, exception handling, reference/
   table ops, or memory64 fall back explicitly to the baseline T1 backend.
-  Cranelift modules meter fuel on loop backedges and non-leaf prologues via a
-  `PreserveAll` refill stub and interoperate seamlessly with T1 via tiny
-  adapter thunks plus zero-thunk `clif_delta` / `clif_entry_ptr` fast paths.
+  Cranelift modules devirtualize immutable local `funcref` tables, inline
+  pure-leaf local callees, mark indirect-call miss/trap paths cold, meter fuel
+  on loop backedges and non-leaf prologues via a `PreserveAll` refill stub (or
+  use hybrid epoch preemption on non-leaf functions when running with unlimited
+  fuel), and interoperate seamlessly with T1 via tiny adapter thunks plus
+  zero-thunk `clif_delta` / `clif_entry_ptr` fast paths.
 - **Background Tier-2 compilation and targeted WASM loop OSR.** A bounded lazy
   Cranelift worker pool (`1..=2` threads with 8 MiB stacks) compiles hot
   dynamic modules asynchronously (`WASM_CTL_OPTIMIZE_MODULE_ASYNC`) and
@@ -432,13 +435,14 @@ sharing wire contracts from a single source of truth:
   [doc/document-engine.md](doc/document-engine.md)).
 - **`wasm/js`:** Standalone `wasm32-unknown-unknown` compiled JS-to-WASM
   engine (`cdylib` + `rlib`):
-  - **Value model, allocator, and GC (`gc/`):** 64-bit NaN-boxed `JsValue` ABI
-    (`f64`, `Int50`, WTF-16 strings, `BigInt`), dense typed GC arenas, hashed
-    hidden-class shapes with dictionary-mode fallback, dense unboxed
-    `i32`/`f64` arrays, small-object slab allocator with 512 KiB compiler
-    scratch bump arena, RAII `ShadowScope` / `GcInhibitGuard` rooting, and
-    iterative mark-sweep GC with ephemeron `WeakMap`/`WeakSet`, `WeakRef`, and
-    `FinalizationRegistry`.
+  - **Value model, allocator, and GC (`gc/`, `runtime/gc_driver.rs`):** 64-bit
+    NaN-boxed `JsValue` ABI (`f64`, `Int50`, WTF-16 strings, `BigInt`), dense
+    typed GC arenas, hashed hidden-class shapes with dictionary-mode fallback,
+    dense unboxed `i32`/`f64` arrays, small-object slab allocator with 512 KiB
+    compiler scratch bump arena, RAII `ShadowScope` / `GcInhibitGuard` rooting,
+    and a two-generation Young/Old tracing GC with compiled inline write
+    barriers, remembered sets, and ephemeron `WeakMap`/`WeakSet`, `WeakRef`,
+    and `FinalizationRegistry`.
   - **Host extension interface (`ext.rs`) and opt-in Node host (`node/`):**
     Core JS runtime and compiler hold zero `crate::node` references,
     communicating with optional host layers strictly through
@@ -447,15 +451,20 @@ sharing wire contracts from a single source of truth:
     (`AsyncContextSnapshot`, propagated across Promises, microtasks, timers,
     and host async continuations); Node globals, declarative `node/manifest.rs`
     bundles, and `node/*` modules remain inactive for pure ECMA-262 embedders.
-  - **Compiler (`compiler/`):** Single-parser `PreParser` lazy compilation,
-    compile-time `RtFn` import table (`rt_abi.rs`), typed `CompileError`
-    (`error.rs`), flat-arena typed expression IR (`ir.rs`) lowering every
-    `ast::Expr` exhaustively into a single `ValRepr`-polymorphic WASM emitter
+  - **Tier-0 bytecode VM and compiler (`vm/`, `compiler/`):** Selective Tier-0
+    stack bytecode VM for cold scripts, direct `eval`, and lazy functions with
+    automatic hotness promotion to compiled WASM; single-parser `PreParser`
+    lazy compilation, compile-time `RtFn` import table (`rt_abi.rs`), typed
+    `CompileError` (`error.rs`), flat-arena typed expression IR (`ir.rs`)
+    lowering every `ast::Expr` exhaustively into a single `ValRepr`-polymorphic
+    WASM emitter
     (`ir_emit/{mod,assign,cold,class}.rs`, including direct `ValRepr::Slot`
     destination mode, iterative postfix-chain flattening, and suspendable
     generator/async CFG lowering), loop-invariant property-shape CSE,
-    monomorphic and 4-way polymorphic property ICs, fast register-ABI entry
-    points, and background Tier-2 Cranelift + mid-loop OSR promotion.
+    monomorphic and unrolled out-of-line 4-way polymorphic property ICs,
+    stateless closure outer-env elision, outlined cold-path stubs, fast
+    register-ABI entry points, and background Tier-2 Cranelift + mid-loop OSR
+    promotion.
   - **Standard library and explicit boundaries:** Declarative domain builtin
     tables and modular realm installers (`builtins/*`), ES2025 built-ins plus
     foundational ECMA-402 `Intl` (`en`/`en-US`/`und`, UTC and fixed `±HH:MM`

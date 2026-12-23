@@ -39,6 +39,7 @@ pub mod temporal;
 pub mod ts_strip;
 pub mod typed_array;
 pub mod value;
+pub mod vm;
 pub mod wasm_api;
 pub mod wasm_emit;
 

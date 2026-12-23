@@ -1105,3 +1105,240 @@ fn compiler_depth_frames_and_calls() {
     );
     assert_eq!(replies[4], "true");
 }
+
+#[test]
+fn generational_gc_compiled_write_barriers_survive_minor_collections() {
+    // Exercises every compiled WASM inline write-barrier site (monomorphic IC SET,
+    // polymorphic IC SET, PropCSE direct slot SET, boxed Array.push & index SET,
+    // and hop-0 closure JsEnv SET) storing freshly-allocated young objects/strings
+    // into tenured containers across multiple minor nursery collections.
+    let script = r#"(() => {
+        function churn() {
+            for (let i = 0; i < 9000; i++) {
+                const a = { k: i };
+                const b = { a };
+                a.b = b;
+            }
+        }
+        // 1. Allocate long-lived containers and tenure them with a nursery churn.
+        const mono = { v: null };
+        const polyArr = [{ v: null, a: 1 }, { a: 1, v: null }, { b: 2, v: null }];
+        const boxedArr = [{ init: 0 }];
+        boxedArr.push({ init: 1 });
+        let captured = null;
+        const setCap = (x) => { captured = x; };
+        const getCap = () => captured;
+        churn();
+
+        // 2. Store young objects/strings into tenured containers via compiled fast paths:
+        //    - PropCSE loop SET
+        for (let i = 0; i < 4; i++) {
+            mono.v = { tag: "mono-" + i };
+        }
+        //    - Polymorphic IC SET
+        for (let i = 0; i < polyArr.length; i++) {
+            polyArr[i].v = { tag: "poly-" + i };
+        }
+        //    - Boxed Array index SET and inline push
+        boxedArr[0] = { tag: "arr-idx" };
+        boxedArr.push({ tag: "arr-push" });
+        //    - Hop-0 closure JsEnv SET
+        setCap({ tag: "env-cap" });
+
+        // 3. Trigger multiple minor nursery collections to reclaim dead young slots
+        //    and verify every tenured->young reference survived intact.
+        churn();
+        churn();
+
+        return JSON.stringify([
+            mono.v.tag,
+            polyArr[0].v.tag,
+            polyArr[1].v.tag,
+            polyArr[2].v.tag,
+            boxedArr[0].tag,
+            boxedArr[boxedArr.length - 1].tag,
+            getCap().tag,
+        ]);
+    })()"#;
+    let reply = eval_batch(&[script]);
+    assert_eq!(
+        reply[0],
+        r#"["mono-3","poly-0","poly-1","poly-2","arr-idx","arr-push","env-cap"]"#
+    );
+}
+
+#[test]
+fn tier0_bytecode_eval_and_lazy_hotness_tierup_preserve_semantics() {
+    let replies = common::eval_js_frames(&[
+        shoken::abi::session::frame_header(shoken::abi::session::REQ_LAZY_FORCE).to_vec(),
+        // 1. Cold Tier-0 direct eval + lazy function that runs cold in Tier-0 then
+        //    promotes to compiled WASM across repeated calls, preserving closure state,
+        //    constructor instances, and `this` binding identically.
+        br#"(() => {
+            let shared = 10;
+            function acc(delta) {
+                shared += delta;
+                return shared;
+            }
+            function Pair(x, y) {
+                this.x = x;
+                this.y = y;
+            }
+            const cold1 = acc(1);
+            const cold2 = acc(2);
+            let sum = 0;
+            for (let i = 0; i < 32; i++) {
+                sum += acc(1);
+            }
+            const pCold = new Pair(3, 4);
+            let pLast = null;
+            for (let i = 0; i < 20; i++) {
+                pLast = new Pair(i, i + 1);
+            }
+            let evalSum = 0;
+            for (let i = 0; i < 10; i++) {
+                evalSum += eval(i + " + shared");
+            }
+            return JSON.stringify([cold1, cold2, shared, sum, pCold.x + pCold.y, pLast.x + pLast.y, evalSum]);
+        })()"#
+            .to_vec(),
+    ]);
+    assert_eq!(replies[0], "ok");
+    // shared starts 10 -> +1=11 (cold1), +2=13 (cold2), then 32 calls: 14..45 (sum=944),
+    // final shared=45; evalSum = sum_{i=0..9}(i + 45) = 45 + 450 = 495.
+    assert_eq!(replies[1], "[11,13,45,944,7,39,495]");
+}
+
+#[test]
+fn polymorphic_ic_getters_setters_and_compound_barriers() {
+    let script = r#"(() => {
+        // 1. Polymorphic prototype getters: mix stateless getter, closure-capturing
+        //    getter that triggers minor GC mid-call, and throwing getter across shapes.
+        let bias = 7;
+        const pStateless = { get v() { return this.x * 2; } };
+        const pClosure = {
+            get v() {
+                let trash = [];
+                for (let k = 0; k < 200; k++) trash.push({ k });
+                return this.x + bias + trash.length - 200;
+            }
+        };
+        const pThrow = { get v() { throw new RangeError("getter-boom"); } };
+        const o1 = Object.create(pStateless); o1.x = 5;
+        const o2 = Object.create(pClosure);   o2.x = 11; o2.a = 1;
+        const o3 = { v: 100, b: 2 };
+        const o4 = { c: 3, v: 200 };
+        const o5 = Object.create(pThrow);     o5.d = 4;
+
+        function readV(arr) {
+            let s = 0;
+            for (let i = 0; i < arr.length; i++) s += arr[i].v;
+            return s;
+        }
+        const mix = [o1, o2, o3, o4];
+        let getterSum = 0;
+        for (let r = 0; r < 10; r++) getterSum += readV(mix);
+        let caughtGetter = false;
+        try { readV([o5]); } catch (e) { caughtGetter = e instanceof RangeError; }
+
+        // 2. Polymorphic SET across 4 shapes + megamorphic 5th + strict frozen throw.
+        const targets = [
+            { z: 0 },
+            { a: 1, z: 0 },
+            { b: 2, z: 0 },
+            { c: 3, z: 0 },
+            { d: 4, z: 0 },
+        ];
+        function writeZ(list, val) {
+            "use strict";
+            for (let i = 0; i < list.length; i++) list[i].z = val + i;
+        }
+        writeZ(targets, 10);
+        writeZ(targets, 20);
+        let caughtFrozen = false;
+        try { writeZ([Object.freeze({ e: 5, z: 0 })], 1); } catch (e) { caughtFrozen = e instanceof TypeError; }
+
+        // 3. Compound `+=` on an old-gen object with both numeric and string-concat
+        //    values must preserve young string pointers across minor GC.
+        const box = { n: 1.5, s: "ok" };
+        for (let i = 0; i < 4000; i++) { let _ = { i }; } // promote `box` to old gen
+        for (let i = 0; i < 4; i++) {
+            box.n += 2.5;
+            box.n -= 0.5;
+            box.s += 1.5;
+        }
+        for (let i = 0; i < 4000; i++) { let _ = { i }; } // minor GC after stores
+
+        return JSON.stringify([
+            getterSum,
+            caughtGetter,
+            targets.map(t => t.z),
+            caughtFrozen,
+            box.n,
+            box.s,
+        ]);
+    })()"#;
+    let reply = eval_batch(&[script]);
+    assert_eq!(
+        reply[0],
+        r#"[3280,true,[20,21,22,23,24],true,9.5,"ok1.51.51.51.5"]"#
+    );
+}
+
+#[test]
+fn stateless_closures_outlined_slow_paths_and_fused_env_compound_assign() {
+    let script = r#"(() => {
+        // 1. Class methods/getters that do not capture outer bindings vs sibling
+        //    methods that DO capture outer bindings and super/private fields.
+        let outerOffset = 100;
+        class Base {
+            constructor(v) { this.v = v; }
+            get pureVal() { return this.v + 1; }
+            pureStep(k) { return this.pureVal + k; }
+            get capVal() { return this.v + outerOffset; }
+        }
+        class Sub extends Base {
+            #secret = 5;
+            readAll(k) { return super.pureStep(k) + this.#secret + this.capVal; }
+        }
+        const sub = new Sub(10);
+        let classSum = 0;
+        for (let i = 0; i < 20; i++) classSum += sub.readAll(i);
+
+        // 2. Fused hop-0 JsEnv compound assign for both numeric and old->young
+        //    string concatenation (verifying write barrier across minor GC).
+        function makeAcc() {
+            let n = 0;
+            let s = "h";
+            return {
+                addNum(x) { n += x; return n; },
+                addStr(x) { s += x; return s; },
+                read() { return [n, s]; },
+            };
+        }
+        const acc = makeAcc();
+        for (let i = 0; i < 4000; i++) { let _ = { i }; } // promote env to old gen
+        for (let i = 1; i <= 5; i++) {
+            acc.addNum(i);
+            acc.addStr(String(i));
+        }
+        for (let i = 0; i < 4000; i++) { let _ = { i }; } // minor GC after writes
+
+        // 3. Outlined slow paths ($__to_f64_slow, $__binop_slow, $__get_elem_slow,
+        //    $__set_elem_slow): object valueOf, string concat, proxy/getter throws.
+        let conv = ({ valueOf() { return 3.5; } }) - ({ valueOf() { return 1.25; } });
+        let symThrow = false;
+        try { const _ = Symbol("x") - 1; } catch (e) { symThrow = e instanceof TypeError; }
+        let getThrow = false;
+        const pGet = new Proxy({}, { get() { throw new RangeError("get-boom"); } });
+        try { const _ = pGet[0]; } catch (e) { getThrow = e instanceof RangeError; }
+        let setThrow = false;
+        const pSet = new Proxy({}, { set() { throw new RangeError("set-boom"); } });
+        try { pSet[0] = 1; } catch (e) { setThrow = e instanceof RangeError; }
+
+        return JSON.stringify([classSum, acc.read(), conv, symThrow, getThrow, setThrow]);
+    })()"#;
+    let reply = eval_batch(&[script]);
+    // Per iter i in 0..20: pureStep(i)=11+i, #secret=5, capVal=110 => 126+i; sum = 20*126 + 190 = 2710.
+    assert_eq!(reply[0], r#"[2710,[15,"h12345"],2.25,true,true,true]"#);
+}

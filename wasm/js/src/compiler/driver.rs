@@ -238,14 +238,27 @@ fn instantiate_and_run_compiled(
 pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
     let script_id = reserve_script_id(rt);
     let lazy_cfg = rt.lazy_parse_config;
-    let compiled = crate::slab_alloc::with_compile_scratch(|| {
+    enum ScriptPlan {
+        Tier0(crate::vm::CompiledBytecode),
+        Wasm(CompiledProgram),
+    }
+    let plan = crate::slab_alloc::with_compile_scratch(|| {
         let prog = parse_program_with_lazy(src, force_strict, lazy_cfg)
             .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+        if let Some(bc) = crate::slab_alloc::with_scratch_paused(|| {
+            crate::vm::compile_script_tier0(rt, script_id, &prog)
+        }) {
+            return Ok(ScriptPlan::Tier0(bc));
+        }
         compile_program_to_wasm(rt, script_id, &prog)
+            .map(ScriptPlan::Wasm)
             .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))
     });
-    let compiled = match compiled {
-        Ok(c) => c,
+    let compiled = match plan {
+        Ok(ScriptPlan::Tier0(bc)) => {
+            return crate::vm::run_script_tier0(rt, script_id, src, bc);
+        }
+        Ok(ScriptPlan::Wasm(c)) => c,
         Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
@@ -727,9 +740,24 @@ pub fn eval_direct_source(
 
     let script_id = reserve_script_id(rt);
     let lazy_cfg = rt.lazy_parse_config;
-    let compiled = crate::slab_alloc::with_compile_scratch(|| {
+    let can_tier0 = mod_ctx.import_names.is_empty()
+        && mod_ctx.import_ns_names.is_empty()
+        && mod_ctx.module_meta.is_none();
+    enum DirectPlan {
+        Tier0(crate::vm::CompiledBytecode),
+        Wasm(CompiledProgram),
+    }
+    let plan = crate::slab_alloc::with_compile_scratch(|| {
         let prog = parse_eval_program_with_lazy(src, caller_strict, allow_new_target, lazy_cfg)
             .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+
+        if can_tier0
+            && let Some(bc) = crate::slab_alloc::with_scratch_paused(|| {
+                crate::vm::compile_direct_tier0(rt, script_id, &prog, cur_env)
+            })
+        {
+            return Ok(DirectPlan::Tier0(bc));
+        }
 
         // Reconstruct outer closure environment metadata from `cur_env` chain.
         let mut outer_envs: Vec<Vec<EnvVarInfo>> = Vec::new();
@@ -753,12 +781,15 @@ pub fn eval_direct_source(
         mc.module_imports = mod_ctx.import_names.clone();
         mc.module_ns_imports = mod_ctx.import_ns_names.clone();
         match mc.compile_direct_eval(&prog, &outer_envs) {
-            Ok(()) => Ok(mc.finish()),
+            Ok(()) => Ok(DirectPlan::Wasm(mc.finish())),
             Err(msg) => Err(crate::slab_alloc::with_scratch_paused(|| msg.clone())),
         }
     });
-    let compiled = match compiled {
-        Ok(c) => c,
+    let compiled = match plan {
+        Ok(DirectPlan::Tier0(bc)) => {
+            return crate::vm::run_direct_tier0(rt, script_id, src, bc, cur_env, this_val);
+        }
+        Ok(DirectPlan::Wasm(c)) => c,
         Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);

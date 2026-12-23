@@ -18,7 +18,7 @@ use crate::memory::CodeOffset;
 use crate::trap::{TrapCode, TrapSite};
 
 const CACHE_MAGIC: [u8; 8] = *b"SHOCACHE";
-const CACHE_FORMAT_VERSION: u32 = 1;
+const CACHE_FORMAT_VERSION: u32 = 2;
 /// Bump whenever Cranelift PIC codegen changes incompatibly without altering `AOT_ABI_VERSION`.
 const CRANELIFT_CODEGEN_EPOCH: u64 = 1;
 /// Cranelift Tier-2 optimizing compiler cache tier tag.
@@ -155,9 +155,10 @@ pub const fn compiler_build_fingerprint() -> u64 {
 /// Resource limits (`max_code_bytes`, `decode.*`) do not alter emitted machine
 /// code and are enforced independently on decode/load so domains with different
 /// remaining quotas share identical cached artifacts cleanly.
-pub const fn compile_config_hash(_config: CompileConfig) -> u64 {
+pub const fn compile_config_hash(config: CompileConfig) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     h = fnv_mix_bytes(h, b"pic-speed-guard8g-fuelmem");
+    h = fnv_mix_u64(h, if config.epoch_preemption { 1 } else { 0 });
     h
 }
 
@@ -199,7 +200,8 @@ pub(crate) fn encode_cached_pic(key: &CodeCacheKey, pic: &PicCompilation) -> Opt
     out.extend_from_slice(&key.wasm_hash);
     out.push(key.tier);
     out.push(u8::from(pic.fuel_in_r13));
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.push(u8::from(pic.epoch_preemption));
+    out.push(0u8);
     out.extend_from_slice(&code_len.to_le_bytes());
     out.extend_from_slice(&func_len.to_le_bytes());
     out.extend_from_slice(&delta_len.to_le_bytes());
@@ -260,8 +262,9 @@ pub(crate) fn decode_cached_pic(
     }
     let tier = bytes[76];
     let fuel_in_r13_byte = bytes[77];
-    let pad = u16::from_le_bytes([bytes[78], bytes[79]]);
-    if tier != expected_key.tier || fuel_in_r13_byte > 1 || pad != 0 {
+    let epoch_preemption_byte = bytes[78];
+    let pad = bytes[79];
+    if tier != expected_key.tier || fuel_in_r13_byte > 1 || epoch_preemption_byte > 1 || pad != 0 {
         return None;
     }
     // Cranelift frames never save VMCTX at `[rbp - 8]` or pin fuel in `r13`;
@@ -270,6 +273,7 @@ pub(crate) fn decode_cached_pic(
         return None;
     }
     let fuel_in_r13 = fuel_in_r13_byte != 0;
+    let epoch_preemption = epoch_preemption_byte != 0;
 
     let code_len = read_u32(80) as usize;
     let func_len = read_u32(84) as usize;
@@ -349,6 +353,7 @@ pub(crate) fn decode_cached_pic(
         clif_deltas,
         traps,
         fuel_in_r13,
+        epoch_preemption,
         try_tables: Vec::new(),
         try_spans: Vec::new(),
         catch_clauses: Vec::new(),
@@ -422,6 +427,7 @@ mod tests {
             clif_deltas: vec![0, -3],
             traps: vec![TrapSite::new(3, 1)],
             fuel_in_r13: false,
+            epoch_preemption: false,
             try_tables: Vec::new(),
             try_spans: Vec::new(),
             catch_clauses: Vec::new(),

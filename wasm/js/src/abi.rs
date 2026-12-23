@@ -12,44 +12,14 @@ use crate::intern::{
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, ShapeId, SymId};
 
-/// Shared unary operator tags between `compiler.rs` and `abi.rs`.
-pub const UNOP_NEG: u32 = 0;
-pub const UNOP_POS: u32 = 1;
-pub const UNOP_NOT: u32 = 2;
-pub const UNOP_BIT_NOT: u32 = 3;
-pub const UNOP_TYPEOF: u32 = 4;
-pub const UNOP_VOID: u32 = 5;
-
-/// Shared intrinsic unary `Math.*` operator tags between `compiler` and `abi.rs`.
-pub const MATH_UNOP_SQRT: u32 = 0;
-pub const MATH_UNOP_ABS: u32 = 1;
-pub const MATH_UNOP_FLOOR: u32 = 2;
-pub const MATH_UNOP_CEIL: u32 = 3;
-pub const MATH_UNOP_TRUNC: u32 = 4;
-
-/// Shared binary operator tags between `compiler.rs` and `abi.rs`.
-pub const BINOP_ADD: u32 = 0;
-pub const BINOP_SUB: u32 = 1;
-pub const BINOP_MUL: u32 = 2;
-pub const BINOP_DIV: u32 = 3;
-pub const BINOP_MOD: u32 = 4;
-pub const BINOP_POW: u32 = 5;
-pub const BINOP_EQ: u32 = 6;
-pub const BINOP_NEQ: u32 = 7;
-pub const BINOP_STRICT_EQ: u32 = 8;
-pub const BINOP_STRICT_NEQ: u32 = 9;
-pub const BINOP_LT: u32 = 10;
-pub const BINOP_LE: u32 = 11;
-pub const BINOP_GT: u32 = 12;
-pub const BINOP_GE: u32 = 13;
-pub const BINOP_BIT_AND: u32 = 14;
-pub const BINOP_BIT_OR: u32 = 15;
-pub const BINOP_BIT_XOR: u32 = 16;
-pub const BINOP_SHL: u32 = 17;
-pub const BINOP_SHR: u32 = 18;
-pub const BINOP_USHR: u32 = 19;
-pub const BINOP_IN: u32 = 20;
-pub const BINOP_INSTANCEOF: u32 = 21;
+pub use crate::gc::{js_rt_gc_barrier_env, js_rt_gc_barrier_obj};
+pub use crate::rt_abi::{
+    BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
+    BINOP_IN, BINOP_INSTANCEOF, BINOP_LE, BINOP_LT, BINOP_MOD, BINOP_MUL, BINOP_NEQ, BINOP_POW,
+    BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR, MATH_UNOP_ABS,
+    MATH_UNOP_CEIL, MATH_UNOP_FLOOR, MATH_UNOP_SQRT, MATH_UNOP_TRUNC, UNOP_BIT_NOT, UNOP_NEG,
+    UNOP_NOT, UNOP_POS, UNOP_TYPEOF, UNOP_VOID,
+};
 
 /// Reborrows `&mut Runtime` from the `rt_ptr` passed through `invoke_compiled`
 /// for the strictly bounded duration of a single ABI callback.
@@ -3203,35 +3173,7 @@ pub extern "C" fn js_rt_require_object_coercible(rt_ptr: u32, val_slot: u32) -> 
 pub extern "C" fn js_rt_set_fn_name(rt_ptr: u32, fn_slot: u32, sym_id: u32) {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(fn_slot as usize);
-        let Some(fn_ref) = val.as_object_ref() else {
-            return;
-        };
-        if !matches!(rt.heap.get_object(fn_ref).kind, ObjectKind::Function(_)) {
-            return;
-        }
-        // Only name anonymous functions/classes (do not clobber explicit `static name`).
-        if let Some(prop) = rt
-            .heap
-            .get_object(fn_ref)
-            .lookup_prop(&rt.shapes, crate::intern::SYM_NAME)
-        {
-            let cur = rt.heap.get_object(fn_ref).slots[prop.slot as usize];
-            if let Some(s_ref) = cur.as_string_ref() {
-                if !rt.heap.get_string(s_ref).is_empty() {
-                    return;
-                }
-            } else {
-                return;
-            }
-        }
-        let name_str = rt.interner.get(SymId(sym_id)).into_owned();
-        let name_val = rt.alloc_string(name_str);
-        rt.define_own_data_property(
-            fn_ref,
-            crate::intern::SYM_NAME,
-            name_val,
-            PropertyAttrs::new(false, false, true),
-        );
+        rt.set_fn_name_sym(val, SymId(sym_id));
     });
 }
 

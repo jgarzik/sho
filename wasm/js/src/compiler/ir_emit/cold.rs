@@ -327,7 +327,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.local_get(P_RT);
                     self.body.i32_const(self.mc.script_id as i32);
                     self.body.i32_const(child as i32);
-                    self.body.local_get(self.l_cur_env);
+                    self.emit_closure_env_for(child);
                     self.emit_abs_slot(val_slot);
                     self.body.call(f_mk);
                     let f = self.mc.import_rt(crate::rt_abi::RtFn::SetElem);
@@ -350,7 +350,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.local_get(P_RT);
                     self.body.i32_const(self.mc.script_id as i32);
                     self.body.i32_const(child as i32);
-                    self.body.local_get(self.l_cur_env);
+                    self.emit_closure_env_for(child);
                     self.emit_abs_slot(val_slot);
                     self.body.call(f_mk);
                     let f = self.mc.import_rt(crate::rt_abi::RtFn::DefineAccessor);
@@ -504,7 +504,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             this.body.local_get(P_RT);
             this.body.i32_const(this.mc.script_id as i32);
             this.body.i32_const(child as i32);
-            this.body.local_get(this.l_cur_env);
+            this.emit_closure_env_for(child);
             this.emit_abs_slot(dst_slot);
             this.body.call(f_mk);
             Ok(())
@@ -530,7 +530,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             this.body.local_get(P_RT);
             this.body.i32_const(this.mc.script_id as i32);
             this.body.i32_const(child as i32);
-            this.body.local_get(this.l_cur_env);
+            this.emit_closure_env_for(child);
             this.emit_abs_slot(dst_slot);
             this.body.call(f_mk);
             Ok(())

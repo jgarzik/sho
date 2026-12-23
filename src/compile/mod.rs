@@ -48,12 +48,21 @@ pub const DEFAULT_MAX_CODE_BYTES: usize = 64 * 1024 * 1024;
 /// Default hard cap on pending branch/table fixups per compiled module.
 pub const DEFAULT_MAX_FIXUPS: usize = 1_000_000;
 
-/// Resource limits applied across decoding, validation, and x86-64 emission.
+/// Resource limits and codegen options applied across decoding, validation,
+/// and x86-64 emission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompileConfig {
     pub decode: DecodeConfig,
     pub max_code_bytes: usize,
     pub max_fixups: usize,
+    /// When true, Cranelift emits zero-write atomic epoch-interrupt checks
+    /// (`*store_rt.epoch_interrupt != 0`) instead of per-check `fuel_remaining`
+    /// decrements. Requires an unlimited `fuel_budget` (`u64::MAX`) at
+    /// instantiation (enforced by [`crate::LinkError::IncompatibleFuelMode`]);
+    /// preserves instant `DomainHandle::cancel()`, background Tier-2
+    /// installation, and multi-domain scheduler yield preemption (`EPOCH_YIELD`)
+    /// with zero store-to-load stalls.
+    pub epoch_preemption: bool,
 }
 
 impl Default for CompileConfig {
@@ -62,6 +71,7 @@ impl Default for CompileConfig {
             decode: DecodeConfig::default(),
             max_code_bytes: DEFAULT_MAX_CODE_BYTES,
             max_fixups: DEFAULT_MAX_FIXUPS,
+            epoch_preemption: false,
         }
     }
 }
@@ -203,6 +213,7 @@ pub(crate) struct DynamicCompiledData {
     pub clif_deltas: Vec<i32>,
     pub traps: Vec<TrapSite>,
     pub fuel_in_r13: bool,
+    pub epoch_preemption: bool,
     pub try_tables: Vec<TryTableEntry>,
     pub try_spans: Vec<TrySpan>,
     pub catch_clauses: Vec<CompiledCatchClause>,
@@ -222,6 +233,7 @@ pub(crate) struct ModuleCodeMeta<'a> {
     pub traps: &'a [TrapSite],
     pub osr_sites: &'a [OsrLoopSite],
     pub fuel_in_r13: bool,
+    pub epoch_preemption: bool,
     pub try_tables: &'a [TryTableEntry],
     pub try_spans: &'a [TrySpan],
     pub catch_clauses: &'a [CompiledCatchClause],
@@ -245,6 +257,7 @@ impl CompiledBacking {
                 traps: &d.traps,
                 osr_sites: &d.osr_sites,
                 fuel_in_r13: d.fuel_in_r13,
+                epoch_preemption: d.epoch_preemption,
                 try_tables: &d.try_tables,
                 try_spans: &d.try_spans,
                 catch_clauses: &d.catch_clauses,
@@ -258,6 +271,7 @@ impl CompiledBacking {
                 traps: s.traps,
                 osr_sites: &[],
                 fuel_in_r13: s.fuel_in_r13,
+                epoch_preemption: s.epoch_preemption,
                 try_tables: s.try_tables,
                 try_spans: s.try_spans,
                 catch_clauses: s.catch_clauses,
@@ -374,6 +388,11 @@ impl CompiledModule {
     #[inline]
     pub(crate) fn fuel_in_r13(&self) -> bool {
         self.code_meta().fuel_in_r13
+    }
+
+    #[inline]
+    pub(crate) fn epoch_preemption(&self) -> bool {
+        self.code_meta().epoch_preemption
     }
 
     /// Returns the total emitted x86-64 machine-code length in bytes.
@@ -756,6 +775,7 @@ impl CompiledModule {
                 clif_deltas: pic.clif_deltas,
                 traps: pic.traps,
                 fuel_in_r13: pic.fuel_in_r13,
+                epoch_preemption: pic.epoch_preemption,
                 try_tables: pic.try_tables,
                 try_spans: pic.try_spans,
                 catch_clauses: pic.catch_clauses,
@@ -777,6 +797,7 @@ pub(crate) struct PicCompilation {
     pub clif_deltas: Vec<i32>,
     pub traps: Vec<TrapSite>,
     pub fuel_in_r13: bool,
+    pub epoch_preemption: bool,
     pub try_tables: Vec<TryTableEntry>,
     pub try_spans: Vec<TrySpan>,
     pub catch_clauses: Vec<CompiledCatchClause>,
@@ -950,6 +971,7 @@ pub(crate) fn compile_to_pic(
         clif_deltas: Vec::new(),
         traps: Vec::new(),
         fuel_in_r13: true,
+        epoch_preemption: false,
         try_tables,
         try_spans,
         catch_clauses,

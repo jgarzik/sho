@@ -68,25 +68,31 @@ faster and `<1.0x` means `shojs` is slower.
 
 Captured on an idle Intel Core Ultra 9 285K (pinned to P-core `cpu2`,
 `scaling_governor=powersave`), Linux `6.8.0-155-generic` (`x86-64-v3`), Node.js
-`v26.15.0`, at `sho` commit `a298f4b`:
+`v26.15.0`, at `sho` commit `bd05f16` (`scripts/bench_vs_node.py` and
+`scripts/bench_io_vs_node.py` tables below captured at `a298f4b` on the same
+host):
 
 - **Node.js workload suite (`scripts/bench_vs_node.py`):** `shojs` beats
   Node.js on all 5 of 5 workloads (`1.99x`–`4.12x` faster, 100% byte-exact
   output match), including `3.85x` faster on HTTP/1.1 loopback server + `fetch`.
-- **Cold CLI (`tools/bench-js`):** `shojs` beats Node.js on all 18 of 18 cases
-  (geomean `2.92x` faster than Node, `16.5–18.4 MiB` vs `45–56 MiB` RSS).
-- **Steady JS (`tools/bench-js`):** Loop-invariant property CSE, inline
-  `Map`/`Set`/`Promise.then` fast paths, pooled generator/promise frames, dense
-  unboxed `i32`/`f64` arrays, direct global lexical cells, `Shape` property hash
-  indexing, small-object slab allocation, constant folding, and dynamic Tier-1
-  -> Cranelift Tier-2 promotion bring exception handling to `1.46x` faster than
-  V8, `recursive_fib_24` to `0.65x` of V8, `numeric_loop_1m` to `0.55x` of V8,
-  `macro_sieve_50k` to `0.48x` of V8 (`1.78x` faster than V8 on warm eval),
-  `string_concat_slice_20k` to `0.41x` of V8, `promise_microtask_5k` to `0.37x`
-  of V8, and `object_shapes_100k`/`map_set_churn_20k`/`array_map_filter_20k` to
-  `0.30x`–`0.32x` of V8 (overall 17-case steady geomean `0.18x`).
-- **Layer-A raw WASM:** Tight loop and memory kernels run at `0.82x`–`0.84x` of
-  V8 TurboFan while keeping exact fuel metering and zero-branch guard-page SFI.
+- **Cold CLI (`tools/bench-js`):** `shojs` beats Node.js on 18 of 19 cases
+  (geomean `2.65x` faster on the 17 non-startup core cases, `17.8–21.0 MiB` vs
+  `45.6–56.6 MiB` RSS).
+- **Warm eval (`tools/bench-js`):** Selective Tier-0 bytecode execution runs
+  cold scripts and direct `eval` with zero dynamic WASM compilation
+  (`cold_expr_1_plus_2` in `0.0029 ms`, `eval_compile_unload_200` in
+  `0.37 ms`, `large_cold_bundle_300fn` in `10.11 ms`).
+- **Steady JS (`tools/bench-js`):** Generational nursery GC with compiled
+  inline write barriers, unrolled out-of-line polymorphic property ICs,
+  stateless closure env elision, outlined cold-path stubs, loop-invariant
+  property CSE, inline `Map`/`Set`/`Promise.then` fast paths, dense unboxed
+  `i32`/`f64` arrays, direct global lexical cells, and dynamic Tier-1 ->
+  Cranelift Tier-2 promotion (overall 17-case non-startup steady geomean
+  `0.28x` of V8, `1.65x` faster than the pre-milestone baseline).
+- **Layer-A raw WASM:** Static table devirtualization, pure-leaf inlining, and
+  hybrid epoch preemption bring all 4 kernels to `0.85x` geomean of V8
+  TurboFan (`wasm_call_indirect_100k` at `1.12x` faster than V8) while keeping
+  exact fuel/epoch preemption and zero-branch guard-page SFI.
 
 ### Node.js workload A/B snapshot
 
@@ -133,37 +139,41 @@ keep-alive pooling, `HttpAtomCache` + `b.httpCollectHeaders`, single-listener
 
 | Benchmark | Cold `sho` | Cold `node/sho` | Steady `sho` | Steady `node/sho` | Dyn x64 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `cold_expr_1_plus_2` | 4.18 ms | 4.03x | 0.0000 ms | 0.01x | 3,373 B |
-| `numeric_loop_1m` | 7.23 ms | 2.86x | 0.75 ms | 0.55x | 3,409 B |
-| `recursive_fib_24` | 8.33 ms | 1.98x | 0.55 ms | 0.65x | 6,877 B |
-| `object_shapes_100k` | 4.25 ms | 3.98x | 0.33 ms | 0.32x | 5,858 B |
-| `array_map_filter_20k` | 4.58 ms | 3.62x | 0.39 ms | 0.30x | 7,125 B |
-| `closure_calls_100k` | 6.04 ms | 2.62x | 0.59 ms | 0.12x | 5,715 B |
-| `cyclic_gc_10k` | 4.91 ms | 3.58x | 0.72 ms | 0.003x | 4,711 B |
-| `eval_compile_unload_200` | 10.77 ms | 1.43x | 6.17 ms | 0.004x | 679 B |
-| `poly_proto_access_50k` | 9.54 ms | 1.78x | 1.37 ms | 0.13x | 8,655 B |
-| `string_concat_slice_20k` | 5.50 ms | 3.27x | 1.49 ms | 0.41x | 6,863 B |
-| `json_roundtrip_500` | 6.01 ms | 2.92x | 0.91 ms | 0.30x | 7,705 B |
-| `map_set_churn_20k` | 5.27 ms | 3.28x | 0.83 ms | 0.31x | 8,793 B |
-| `gen_iter_for_of_20k` | 4.97 ms | 3.65x | 1.11 ms | 0.12x | 5,712 B |
-| `promise_microtask_5k` | 5.57 ms | 2.81x | 0.69 ms | 0.37x | 3,646 B |
-| `try_catch_hot_and_throw` | 3.80 ms | 4.24x | 0.30 ms | 1.46x | 4,365 B |
-| `macro_nbody_f64` | 6.92 ms | 2.73x | 2.43 ms | 0.08x | 24,908 B |
-| `macro_json_tree_transform` | 6.00 ms | 2.62x | 1.15 ms | 0.32x | 15,269 B |
-| `macro_sieve_50k` | 4.31 ms | 4.26x | 0.49 ms | 0.48x | 6,086 B |
-| **Geomean (excl. startup)** | — | **2.92x** | — | **0.18x** | — |
+| `cold_expr_1_plus_2` | 4.14 ms | 3.68x | 0.0000 ms | 0.04x | 13,074 B |
+| `numeric_loop_1m` | 7.08 ms | 2.66x | 0.41 ms | 3.58x | 13,530 B |
+| `recursive_fib_24` | 8.00 ms | 2.11x | 0.88 ms | 0.41x | 27,004 B |
+| `object_shapes_100k` | 4.45 ms | 3.95x | 0.30 ms | 0.17x | 31,510 B |
+| `array_map_filter_20k` | 5.02 ms | 3.40x | 0.35 ms | 0.25x | 38,352 B |
+| `closure_calls_100k` | 6.33 ms | 2.59x | 0.57 ms | 0.15x | 29,940 B |
+| `cyclic_gc_10k` | 5.29 ms | 2.90x | 0.59 ms | 0.14x | 12,489 B |
+| `eval_compile_unload_200` | 10.98 ms | 1.32x | 0.18 ms | 0.13x | 11,568 B |
+| `poly_proto_access_50k` | 16.25 ms | 1.06x | 1.01 ms | 0.06x | 49,160 B |
+| `string_concat_slice_20k` | 5.72 ms | 3.18x | 1.59 ms | 0.37x | 19,914 B |
+| `json_roundtrip_500` | 5.65 ms | 2.78x | 0.85 ms | 0.32x | 22,529 B |
+| `map_set_churn_20k` | 5.47 ms | 3.16x | 0.84 ms | 0.34x | 50,788 B |
+| `gen_iter_for_of_20k` | 7.82 ms | 2.28x | 1.13 ms | 0.15x | 31,032 B |
+| `promise_microtask_5k` | 5.72 ms | 2.77x | 0.97 ms | 0.25x | 18,969 B |
+| `try_catch_hot_and_throw` | 4.08 ms | 4.17x | 0.16 ms | 3.43x | 19,936 B |
+| `macro_nbody_f64` | 7.89 ms | 2.55x | 3.62 ms | 0.05x | 131,498 B |
+| `macro_json_tree_transform` | 6.33 ms | 2.60x | 1.92 ms | 0.21x | 88,988 B |
+| `macro_sieve_50k` | 4.70 ms | 4.02x | 0.37 ms | 0.63x | 34,559 B |
+| **Geomean (excl. startup)** | — | **2.65x** | — | **0.28x** | — |
+
+On `macro_nbody_f64`, once background Tier-2 completes (`~39 ms` on a single
+pinned core), steady-state execution drops to `1.58–1.69 ms/call`.
 
 ### Large cold bundle (`large_cold_bundle_300fn`)
 
-Captured at `sho` commit `70ae0c7` on the same host (`290 KiB`, 300 outer +
+Captured at `sho` commit `bd05f16` on the same host (`290 KiB`, 300 outer +
 300 inner functions, 10% invoked, `node v26.15.0`) exercising `PreParser` lazy
-per-function compilation and the O(1) scoped compiler scratch arena:
+per-function compilation, selective Tier-0 bytecode execution, and the O(1)
+scoped compiler scratch arena:
 
 | Mode | `shojs` | `node` | `node / sho` | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| Cold CLI | 35.96 ms | 17.61 ms | 0.49x | RSS `40.3 MiB` vs Node `45.6 MiB` |
-| Warm eval | 25.95 ms | 0.13 ms | 0.005x | `36.5 ms` total JIT across 3 runs |
-| Steady hot | 0.0445 ms | 0.0127 ms | 0.29x | Inner helpers co-compiled |
+| Cold CLI | 52.99 ms | 18.53 ms | 0.35x | RSS `53.7 MiB` vs Node `46.1 MiB` |
+| Warm eval | 10.11 ms | 0.16 ms | 0.016x | `0 B` dynamic JIT (Tier-0 bytecode) |
+| Steady hot | 0.0545 ms | 0.0132 ms | 0.24x | Hot lazy functions auto-promoted to WASM |
 
 ### Background Tier-2 and single-call OSR
 
@@ -196,7 +206,8 @@ x86-64-v3 Linux host:
 
 | Kernel | `sho` ms | V8 ms | `v8 / sho` | Dyn x64 |
 | :--- | ---: | ---: | ---: | ---: |
-| `wasm_numeric_loop_1m` | 0.210 ms | 0.176 ms | 0.84x | 559 B |
-| `wasm_recursive_fib_24` | 0.126 ms | 0.079 ms | 0.63x | 799 B |
-| `wasm_mem_sum_100k` | 0.027 ms | 0.022 ms | 0.82x | 607 B |
-| `wasm_call_indirect_100k` | 0.476 ms | 0.020 ms | 0.04x | 1,215 B |
+| `wasm_numeric_loop_1m` | 0.211 ms | 0.177 ms | 0.84x | 879 B |
+| `wasm_recursive_fib_24` | 0.120 ms | 0.079 ms | 0.66x | 1,087 B |
+| `wasm_mem_sum_100k` | 0.027 ms | 0.022 ms | 0.83x | 927 B |
+| `wasm_call_indirect_100k` | 0.018 ms | 0.021 ms | 1.12x | 1,119 B |
+| **Geomean (4 kernels)** | — | — | **0.85x** | — |

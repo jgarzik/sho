@@ -134,6 +134,10 @@ pub struct FuncNode {
     pub rest: Option<Box<Pattern>>,
     pub body: Vec<Stmt>,
     pub lazy: Option<Box<LazyFuncBody>>,
+    /// Source byte span `(params_start, body_start, body_end)` in the owning
+    /// script when parsed from source, allowing eager Tier-0 bytecode closures
+    /// to promote to compiled WASM on demand once hot.
+    pub source_span: Option<(u32, u32, u32)>,
     pub is_arrow: bool,
     pub is_strict: bool,
     pub is_method: bool,

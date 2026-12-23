@@ -182,45 +182,90 @@ pub fn parse_lazy_func_slice(
     b_parser.in_method = ctx.in_method;
     b_parser.in_derived_ctor = ctx.in_derived_ctor;
     b_parser.allow_new_target = ctx.allow_new_target;
-    let parsed = b_parser.parse_func_body(
-        ctx.parent_strict,
-        ctx.is_generator,
-        ctx.is_async,
-        ctx.is_arrow,
-        false,
-        params_start,
-    )?;
+    let (stmts, top_lex_names, is_strict, body_has_use_strict) =
+        if ctx.is_arrow && !matches!(b_parser.cur_kind(), TokenKind::LBrace) {
+            b_parser.in_function += 1;
+            let expr = b_parser.parse_assign_expr()?;
+            b_parser.in_function -= 1;
+            (
+                vec![Stmt::Return(Some(expr))],
+                None,
+                ctx.parent_strict,
+                false,
+            )
+        } else {
+            let p = b_parser.parse_func_body(
+                ctx.parent_strict,
+                ctx.is_generator,
+                ctx.is_async,
+                ctx.is_arrow,
+                false,
+                params_start,
+            )?;
+            (p.stmts, p.top_lex_names, p.is_strict, p.body_has_use_strict)
+        };
     if !matches!(b_parser.cur_kind(), TokenKind::Eof) {
         return Err(syntax_err(
             "unexpected trailing token in lazy function body",
         ));
     }
+    let check_name = (!ctx.is_method && !ctx.is_arrow)
+        .then_some(ctx.name.as_deref())
+        .flatten();
     validate_function_early_errors_with_lex(
-        if ctx.is_method {
-            None
-        } else {
-            ctx.name.as_deref()
-        },
+        check_name,
         &params,
         rest.as_deref(),
-        &parsed.stmts,
-        parsed.top_lex_names.as_deref().unwrap_or(&[]),
+        &stmts,
+        top_lex_names.as_deref().unwrap_or(&[]),
         ctx.is_arrow,
-        parsed.is_strict,
-        parsed.body_has_use_strict,
+        is_strict,
+        body_has_use_strict,
     )?;
     Ok(FuncNode {
         name: ctx.name.clone(),
         params,
         rest,
-        body: parsed.stmts,
+        body: stmts,
         lazy: None,
+        source_span: Some((params_start, body_start, body_end)),
         is_arrow: ctx.is_arrow,
-        is_strict: parsed.is_strict,
+        is_strict,
         is_method: ctx.is_method,
         is_generator: ctx.is_generator,
         is_async: ctx.is_async,
     })
+}
+
+fn prop_key_fn_name(key: &PropKey) -> Option<String> {
+    match key {
+        PropKey::Ident(s) => Some(s.clone()),
+        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
+        _ => None,
+    }
+}
+
+fn make_method_func(
+    name: Option<String>,
+    body_parts: ParsedMethodBody,
+    is_generator: bool,
+    is_async: bool,
+    force_strict: bool,
+) -> FuncNode {
+    let (params, rest, body, lazy, is_strict) = body_parts;
+    FuncNode {
+        name,
+        params,
+        rest,
+        body,
+        lazy,
+        source_span: None,
+        is_arrow: false,
+        is_strict: is_strict || force_strict,
+        is_method: true,
+        is_generator,
+        is_async,
+    }
 }
 
 type ParamList = (Vec<Pattern>, Option<Box<Pattern>>);
@@ -236,6 +281,8 @@ struct ParsedFuncBody {
     stmts: Vec<Stmt>,
     lazy: Option<Box<LazyFuncBody>>,
     top_lex_names: Option<Box<[String]>>,
+    body_start: u32,
+    body_end: u32,
     is_strict: bool,
     body_has_use_strict: bool,
 }
@@ -1410,17 +1457,25 @@ impl Parser {
                 pb.is_strict,
                 pb.body_has_use_strict,
             )?;
-            Ok((params, rest, pb.stmts, pb.lazy, pb.is_strict))
+            Ok((
+                params,
+                rest,
+                pb.stmts,
+                pb.lazy,
+                Some((params_start, pb.body_start, pb.body_end)),
+                pb.is_strict,
+            ))
         })();
         self.in_method = saved_method;
         self.in_derived_ctor = saved_derived;
-        let (params, rest, body, lazy, is_strict) = parsed?;
+        let (params, rest, body, lazy, source_span, is_strict) = parsed?;
         Ok(FuncNode {
             name,
             params,
             rest,
             body,
             lazy,
+            source_span,
             is_arrow: false,
             is_strict,
             is_method,
@@ -1604,6 +1659,8 @@ impl Parser {
             stmts: body,
             lazy,
             top_lex_names,
+            body_start,
+            body_end,
             is_strict,
             body_has_use_strict,
         })
@@ -1932,18 +1989,13 @@ impl Parser {
                 PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                 _ => None,
             };
-            let func = FuncNode {
-                name: fn_name,
-                params,
-                rest,
-                body,
-                lazy,
-                is_arrow: false,
-                is_strict: true,
-                is_method: true,
+            let func = make_method_func(
+                fn_name,
+                (params, rest, body, lazy, true),
                 is_generator,
                 is_async,
-            };
+                true,
+            );
             if is_ctor {
                 if constructor.is_some() {
                     err = Some(syntax_err("a class may only have one constructor"));
@@ -2201,64 +2253,64 @@ impl Parser {
         self.in_async_params = false;
         self.in_gen_params = false;
         self.in_static_block = false;
-        let body_res = if matches!(self.cur_kind(), TokenKind::LBrace) {
+        let parsed: CompileResult<_> = if matches!(self.cur_kind(), TokenKind::LBrace) {
             self.parse_func_body(self.strict, false, is_async, true, !is_iife, params_start)
+                .map(|pb| {
+                    (
+                        pb.stmts,
+                        pb.lazy,
+                        pb.top_lex_names,
+                        pb.is_strict,
+                        pb.body_has_use_strict,
+                        Some((params_start, pb.body_start, pb.body_end)),
+                    )
+                })
         } else {
-            let expr_res = self.parse_assign_expr();
-            self.in_generator = saved_gen;
-            self.in_async = saved_async;
-            self.in_async_params = saved_async_params;
-            self.in_gen_params = saved_gen_params;
-            self.in_static_block = saved_sb;
-            let expr = expr_res?;
-            let stmts = vec![Stmt::Return(Some(expr))];
-            validate_function_early_errors_with_lex(
-                None,
-                &params,
-                rest.as_deref(),
-                &stmts,
-                &[],
-                true,
-                self.strict,
-                false,
-            )?;
-            return Ok(Expr::Arrow(Box::new(FuncNode {
-                name: None,
-                params,
-                rest,
-                body: stmts,
-                lazy: None,
-                is_arrow: true,
-                is_strict: self.strict,
-                is_method: false,
-                is_generator: false,
-                is_async,
-            })));
+            let body_start = self.base_offset + self.cur().start;
+            self.parse_assign_expr().map(|expr| {
+                let body_end = self
+                    .pos
+                    .checked_sub(1)
+                    .and_then(|i| self.tokens.get(i))
+                    .map(|t| self.base_offset + t.end);
+                let span = body_end
+                    .filter(|&be| be >= body_start)
+                    .map(|be| (params_start, body_start, be));
+                (
+                    vec![Stmt::Return(Some(expr))],
+                    None,
+                    None,
+                    self.strict,
+                    false,
+                    span,
+                )
+            })
         };
         self.in_generator = saved_gen;
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
         self.in_static_block = saved_sb;
-        let pb = body_res?;
+        let (body, lazy, top_lex_names, is_strict, body_has_use_strict, source_span) = parsed?;
         validate_function_early_errors_with_lex(
             None,
             &params,
             rest.as_deref(),
-            &pb.stmts,
-            pb.top_lex_names.as_deref().unwrap_or(&[]),
+            &body,
+            top_lex_names.as_deref().unwrap_or(&[]),
             true,
-            pb.is_strict,
-            pb.body_has_use_strict,
+            is_strict,
+            body_has_use_strict,
         )?;
         Ok(Expr::Arrow(Box::new(FuncNode {
             name: None,
             params,
             rest,
-            body: pb.stmts,
-            lazy: pb.lazy,
+            body,
+            lazy,
+            source_span,
             is_arrow: true,
-            is_strict: pb.is_strict,
+            is_strict,
             is_method: false,
             is_generator: false,
             is_async,
@@ -3006,27 +3058,11 @@ impl Parser {
                     self.bump();
                     let is_generator = self.eat(&TokenKind::Star);
                     let key = self.parse_prop_key()?;
-                    let (params, rest, body, lazy, is_strict) =
-                        self.parse_object_method_body(true, is_generator)?;
-                    let fn_name = match &key {
-                        PropKey::Ident(s) => Some(s.clone()),
-                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
-                        _ => None,
-                    };
+                    let parsed = self.parse_object_method_body(true, is_generator)?;
+                    let fn_name = prop_key_fn_name(&key);
                     props.push(ObjProp::Method(
                         key,
-                        FuncNode {
-                            name: fn_name,
-                            params,
-                            rest,
-                            body,
-                            lazy,
-                            is_arrow: false,
-                            is_strict,
-                            is_method: true,
-                            is_generator,
-                            is_async: true,
-                        },
+                        make_method_func(fn_name, parsed, is_generator, true, false),
                     ));
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -3036,27 +3072,11 @@ impl Parser {
                 // Generator method shorthand: `*method() {}` / `*[expr]() {}`
                 if self.eat(&TokenKind::Star) {
                     let key = self.parse_prop_key()?;
-                    let (params, rest, body, lazy, is_strict) =
-                        self.parse_object_method_body(false, true)?;
-                    let fn_name = match &key {
-                        PropKey::Ident(s) => Some(s.clone()),
-                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
-                        _ => None,
-                    };
+                    let parsed = self.parse_object_method_body(false, true)?;
+                    let fn_name = prop_key_fn_name(&key);
                     props.push(ObjProp::Method(
                         key,
-                        FuncNode {
-                            name: fn_name,
-                            params,
-                            rest,
-                            body,
-                            lazy,
-                            is_arrow: false,
-                            is_strict,
-                            is_method: true,
-                            is_generator: true,
-                            is_async: false,
-                        },
+                        make_method_func(fn_name, parsed, true, false, false),
                     ));
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -3076,20 +3096,8 @@ impl Parser {
                 {
                     let is_get = matches!(self.bump().kind, TokenKind::Ident(ref s) if s == "get");
                     let key = self.parse_prop_key()?;
-                    let (params, rest, body, lazy, is_strict) =
-                        self.parse_object_method_body(false, false)?;
-                    let func = FuncNode {
-                        name: None,
-                        params,
-                        rest,
-                        body,
-                        lazy,
-                        is_arrow: false,
-                        is_strict,
-                        is_method: true,
-                        is_generator: false,
-                        is_async: false,
-                    };
+                    let parsed = self.parse_object_method_body(false, false)?;
+                    let func = make_method_func(None, parsed, false, false, false);
                     if is_get {
                         props.push(ObjProp::Getter(key, func));
                     } else {
@@ -3106,27 +3114,11 @@ impl Parser {
                     let val = self.parse_assign_expr()?;
                     props.push(ObjProp::Prop(key, val));
                 } else if matches!(self.cur_kind(), TokenKind::LParen) {
-                    let (params, rest, body, lazy, is_strict) =
-                        self.parse_object_method_body(false, false)?;
-                    let fn_name = match &key {
-                        PropKey::Ident(s) => Some(s.clone()),
-                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
-                        _ => None,
-                    };
+                    let parsed = self.parse_object_method_body(false, false)?;
+                    let fn_name = prop_key_fn_name(&key);
                     props.push(ObjProp::Method(
                         key,
-                        FuncNode {
-                            name: fn_name,
-                            params,
-                            rest,
-                            body,
-                            lazy,
-                            is_arrow: false,
-                            is_strict,
-                            is_method: true,
-                            is_generator: false,
-                            is_async: false,
-                        },
+                        make_method_func(fn_name, parsed, false, false, false),
                     ));
                 } else if let PropKey::Ident(name) = key {
                     if (self.in_async || self.in_async_params) && name == "await" {

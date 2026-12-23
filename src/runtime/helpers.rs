@@ -1,4 +1,7 @@
-use super::abi::{FRAME_OFF_MEM0, FRAME_OFF_VMCTX, FuncKind, LoopFuelReturn};
+use super::abi::{
+    EPOCH_CANCELLED, EPOCH_TIER_READY, EPOCH_YIELD, FRAME_OFF_MEM0, FRAME_OFF_VMCTX, FuncKind,
+    LoopFuelReturn,
+};
 use super::store::format_panic_payload;
 use super::{
     ExnRef, FUEL_BYTES_PER_UNIT, FUEL_ELEMS_PER_UNIT, HostCaller, NULL_REF, RawVal, ResolvedFunc,
@@ -9,6 +12,7 @@ use crate::trap::{TrapCode, enter_jit_ret_addr, raise_trap, resume_catch};
 use crate::types::{CanonStorageType, CanonicalTypeId};
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 // ---------------------------------------------------------------------------
 // Extern "C" runtime helpers invoked directly by JIT-compiled code.
@@ -146,6 +150,42 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
             }
             Ok(after)
         })
+    }
+}
+
+/// Called from cold out-of-line epoch-preemption Cranelift stubs when
+/// `*store_rt.epoch_interrupt != 0`.
+///
+/// Handles asynchronous cancellation (`Trap::Cancelled`), background Tier-2
+/// installation (`drain_tier_mailbox`), and cooperative scheduler yields without
+/// touching exact `fuel_remaining` accounting.
+pub(crate) unsafe extern "C" fn rt_epoch_check(ctx: *mut VmCtx) {
+    // SAFETY: JIT caller guarantees `ctx` is a valid active `*mut VmCtx` under an active `TrapFrameGuard`.
+    unsafe {
+        run_or_trap(ctx, || {
+            let rt = (*ctx).store_rt;
+            let ep_ptr = (*rt).epoch_interrupt;
+            let ep_bits = if ep_ptr.is_null() {
+                0
+            } else {
+                (*ep_ptr).fetch_and(!(EPOCH_TIER_READY | EPOCH_YIELD), Ordering::AcqRel)
+            };
+            if (*rt).is_cancelled() || (ep_bits & EPOCH_CANCELLED) != 0 {
+                return Err(TrapCode::Cancelled);
+            }
+            if (ep_bits & EPOCH_TIER_READY) != 0 && !(*rt).store.is_null() {
+                (*(*rt).store).drain_tier_mailbox();
+            }
+            if (ep_bits & EPOCH_YIELD) != 0 {
+                if let Some(hook) = (*rt).fuel_yield_hook {
+                    hook(ctx);
+                }
+                if (*rt).is_cancelled() {
+                    return Err(TrapCode::Cancelled);
+                }
+            }
+            Ok(())
+        });
     }
 }
 

@@ -244,9 +244,10 @@ pub(super) fn emit_clif_import_stub(import_idx: u32, ft: &FuncType) -> Option<(V
     Some((bytes, clif_to_t1_patch_off))
 }
 
-/// Emits the shared `CallConv::PreserveAll` fuel-refill trampoline called by
-/// Cranelift cold blocks: `fn(rdi = vmctx)` with ZERO clobbered registers.
-pub(super) fn emit_fuel_tramp_clif() -> Vec<u8> {
+/// Emits a `CallConv::PreserveAll` helper trampoline called by Cranelift cold
+/// blocks: `fn(rdi = vmctx)` calling `vmctx->helpers[helper_off](vmctx)` with
+/// ZERO clobbered caller registers.
+fn emit_preserve_all_helper_tramp(helper_off: i32) -> Vec<u8> {
     let mut asm = Asm::with_capacity(256);
     // Entry `rsp % 16 == 8`. Push rbp -> `rsp % 16 == 0`.
     asm.push(Reg::Rbp);
@@ -273,13 +274,9 @@ pub(super) fn emit_fuel_tramp_clif() -> Vec<u8> {
         asm.movdqu_mx(Reg::Rsp, (i as i32) * 16, x);
     }
 
-    // `rdi` still holds `vmctx`. Call `vmctx->helpers->fuel_check(vmctx)`.
+    // `rdi` still holds `vmctx`. Call `vmctx->helpers[helper_off](vmctx)`.
     asm.load64(Reg::Rax, Reg::Rdi, offset_of!(VmCtx, helpers) as i32);
-    asm.load64(
-        Reg::Rax,
-        Reg::Rax,
-        offset_of!(RuntimeHelpers, fuel_check) as i32,
-    );
+    asm.load64(Reg::Rax, Reg::Rax, helper_off);
     asm.call_r(Reg::Rax);
 
     for (i, &x) in ALL_XMM.iter().enumerate() {
@@ -294,8 +291,20 @@ pub(super) fn emit_fuel_tramp_clif() -> Vec<u8> {
     asm.ret();
 
     asm.try_finish()
-        .expect("fuel_tramp_clif has no unbound labels")
+        .expect("preserve_all_helper_tramp has no unbound labels")
         .to_vec()
+}
+
+/// Emits the shared `CallConv::PreserveAll` fuel-refill trampoline called by
+/// exact-fuel Cranelift cold blocks: `fn(rdi = vmctx)` with ZERO clobbered registers.
+pub(super) fn emit_fuel_tramp_clif() -> Vec<u8> {
+    emit_preserve_all_helper_tramp(offset_of!(RuntimeHelpers, fuel_check) as i32)
+}
+
+/// Emits the shared `CallConv::PreserveAll` epoch-interrupt trampoline called by
+/// epoch-preemption Cranelift cold blocks: `fn(rdi = vmctx)` with ZERO clobbered registers.
+pub(super) fn emit_epoch_tramp_clif() -> Vec<u8> {
+    emit_preserve_all_helper_tramp(offset_of!(RuntimeHelpers, epoch_check) as i32)
 }
 
 const VAL_SLOT_BYTES: i32 = std::mem::size_of::<crate::runtime::ValSlot>() as i32;

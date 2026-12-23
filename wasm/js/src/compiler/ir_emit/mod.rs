@@ -17,9 +17,7 @@ mod assign;
 mod class;
 mod cold;
 
-use super::fast_ops::{
-    emit_f64_arith_op, emit_f64_cmp_op, emit_i64_s_cmp_op, emit_num_to_f64, is_fast_binop,
-};
+use super::fast_ops::{emit_f64_arith_op, emit_f64_cmp_op, emit_i64_s_cmp_op, is_fast_binop};
 use super::ir::{
     BuiltinFastCall, IrArena, IrEnv, IrId, IrKind, IrType, ValRepr, binop_code, const_truthy,
 };
@@ -363,24 +361,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.f64_convert_i64_s();
         self.body.else_op();
         self.wasm_depth += 2;
-        let mark = self.save_temps();
-        let s_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(tmp);
-        self.body.i64_store(3, s_slot * 8);
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::Unary);
+        let slow = self.mc.ensure_to_f64_slow();
         self.body.local_get(P_RT);
-        self.body.i32_const(UNOP_POS as i32);
-        self.emit_abs_slot(s_slot);
-        self.emit_abs_slot(d_slot);
-        self.body.call(f);
+        self.body.local_get(tmp);
+        self.body.call_defined(slow);
+        self.body.local_tee(tmp);
+        self.body.i64_const(super::V_POLY_THROW as i64);
+        self.body.i64_eq();
         self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
-        self.body.local_set(tmp);
-        emit_num_to_f64(&mut self.body, tmp);
-        self.restore_temps(mark);
+        self.body.local_get(tmp);
+        self.body.f64_reinterpret_i64();
         self.wasm_depth -= 2;
         self.body.end();
         self.body.end();
@@ -727,6 +717,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 VarStorage::Env { env_idx, slot, .. }
                     if self.env_hops(env_idx) == 0 && !self.is_suspendable() =>
                 {
+                    self.mark_outer_env_if(env_idx);
                     let res_loc = self.alloc_i64_temp();
                     self.emit_env_get_hop0_val(slot, res_loc);
                     self.emit_deliver_local(res_loc, want);

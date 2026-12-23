@@ -3,7 +3,7 @@ use crate::compile::CompiledModule;
 use crate::fiber::DEFAULT_FIBER_STACK_BYTES;
 use crate::io::FS_STAT_RECORD_BYTES;
 use crate::ipc::{CapError, CapTable, DomainId, lock_unpoisoned};
-use crate::runtime::{Imports, InstanceConfig, Val};
+use crate::runtime::{EPOCH_CANCELLED, Imports, InstanceConfig, Val};
 use crate::trap::Trap;
 use crate::uring::IoUringFd;
 use std::fmt;
@@ -378,6 +378,8 @@ impl DomainHandle {
     pub fn cancel(&self) {
         if let (Some(slot), Some(shared)) = (self.slot.upgrade(), self.shared.upgrade()) {
             slot.cancelled.store(true, Ordering::SeqCst);
+            slot.epoch_interrupt
+                .fetch_or(EPOCH_CANCELLED, Ordering::SeqCst);
             shared.wake_domain(&slot);
             // Also wake any worker sleeping in `try_solo_wait_current_worker_io`
             // (where `slot` remains in `SchedState::Running`).

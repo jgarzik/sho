@@ -13,104 +13,8 @@ use super::{CompileResult, FuncCompiler, P_RT, SymRef};
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
     // -----------------------------------------------------------------------
-    // Inline `JsEnv` (hops == 0) and Same-Script `call_indirect` Fast Paths
+    // Same-Script `call_indirect` Fast Paths
     // -----------------------------------------------------------------------
-
-    /// Inlines a `hops == 0` closure cell read (`envs[l_cur_env].slots[slot]`)
-    /// directly in linear memory, falling back to `js_rt_env_get` only on TDZ
-    /// (`V_EMPTY`) or null environment.
-    pub(super) fn emit_env_get_hop0_val(&mut self, slot: u32, res_loc: u32) {
-        self.body.block_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(self.l_cur_env);
-        self.body.i32_const(-1);
-        self.body.i32_ne();
-        self.body.if_void();
-        // `env_ptr = *(u32*)(P_RT + RT_OFF_ENVS_PTR) + (l_cur_env << ENV_SLOT_SHIFT)`
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_ENVS_PTR);
-        self.body.local_get(self.l_cur_env);
-        self.body.i32_const(crate::gc::ENV_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.i32_load(2, crate::gc::ENV_OFF_SLOTS_PTR);
-        self.body.i64_load(3, slot * 8);
-        self.body.local_tee(res_loc);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_ne();
-        self.body.br_if(1); // exits if (0), $done (1)!
-        self.body.end();
-
-        // Cold fallback (TDZ ReferenceError).
-        let mark = self.save_temps();
-        let dst_slot = self.alloc_slot();
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::EnvGet);
-        self.body.local_get(P_RT);
-        self.body.local_get(self.l_cur_env);
-        self.body.i32_const(0);
-        self.body.i32_const(slot as i32);
-        self.emit_abs_slot(dst_slot);
-        self.body.call(f);
-        self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, dst_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark);
-
-        self.body.end();
-        self.wasm_depth -= 1;
-    }
-
-    /// Inlines a mutable `hops == 0` closure cell write (`envs[l_cur_env].slots[slot] = val`),
-    /// falling back to `js_rt_env_set` only on TDZ (`V_EMPTY`) or null environment.
-    pub(super) fn emit_env_set_hop0_val(&mut self, slot: u32, val_loc: u32) {
-        self.body.block_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(self.l_cur_env);
-        self.body.i32_const(-1);
-        self.body.i32_ne();
-        self.body.if_void();
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_ENVS_PTR);
-        self.body.local_get(self.l_cur_env);
-        self.body.i32_const(crate::gc::ENV_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.i32_load(2, crate::gc::ENV_OFF_SLOTS_PTR);
-        self.body.local_tee(self.l_tmp_i32_a);
-        self.body.i64_load(3, slot * 8);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_ne();
-        self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.local_get(val_loc);
-        self.body.i64_store(3, slot * 8);
-        self.body.br(2);
-        self.body.end();
-        self.body.end();
-
-        // Cold fallback (TDZ ReferenceError).
-        let mark = self.save_temps();
-        let src_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(val_loc);
-        self.body.i64_store(3, src_slot * 8);
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::EnvSet);
-        let hops_slot = u64::from(slot) << 32;
-        self.body.local_get(P_RT);
-        self.body.local_get(self.l_cur_env);
-        self.body.i64_const(hops_slot as i64);
-        self.emit_abs_slot(src_slot);
-        self.body.i32_const(0);
-        self.body.call(f);
-        self.emit_check_throw();
-        self.restore_temps(mark);
-
-        self.body.end();
-        self.wasm_depth -= 1;
-    }
 
     /// Attempts to lower a non-optional `Expr::Call` directly in WASM `i64`
     /// registers without `ShadowStack` argument/return marshaling:
@@ -159,6 +63,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 if info.env_depth == 0 {
                     self.body.i32_const(-1);
                 } else {
+                    if self.local_envs.is_empty() {
+                        self.needs_outer_env = true;
+                    }
                     self.body.local_get(self.l_cur_env);
                 }
                 self.body.i64_const(V_UNDEFINED as i64);
@@ -850,10 +757,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.br(2);
         self.body.end();
 
-        // 4b. Register-passing polymorphic / prototype-chain / compiled-getter helper
-        //     (zero `ShadowStack` slots allocated on own-data, proto-data, or fast getter hit!).
-        //     Stage the return value in `l_tmp_i64_a` so an IC miss (`V_EMPTY`) never
-        //     clobbers `obj_val` when `obj_val == res_loc` (e.g. chained `a.b.c` lookups).
+        self.body.end(); // outer if
+        self.wasm_depth -= 1;
+
+        // 5. Out-of-line polymorphic + runtime miss path (zero caller shadow slots!).
         if !self.is_suspendable() {
             let poly_fn = self.mc.ensure_ic_get_poly();
             self.body.local_get(P_RT);
@@ -861,42 +768,33 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i32_const(ic_off as i32);
             self.body.i32_add();
             self.body.local_get(obj_val);
+            self.emit_sym_ref(sym);
             self.body.call_defined(poly_fn);
             self.body.local_tee(self.l_tmp_i64_a);
             self.body.i64_const(super::V_POLY_THROW as i64);
             self.body.i64_eq();
             self.emit_check_throw();
             self.body.local_get(self.l_tmp_i64_a);
-            self.body.i64_const(V_EMPTY as i64);
-            self.body.i64_ne();
-            self.body.if_void();
-            self.body.local_get(self.l_tmp_i64_a);
             self.body.local_set(res_loc);
-            self.body.br(2); // hit! exits if (0), outer if (1) -> $done (2)
-            self.body.end();
+        } else {
+            let mark = self.save_temps();
+            let obj_slot = self.alloc_slot();
+            let dst_slot = self.alloc_slot();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(obj_val);
+            self.body.i64_store(3, obj_slot * 8);
+            self.body.local_get(P_RT);
+            self.body.i64_const(ic_packed as i64);
+            self.emit_abs_slot(obj_slot);
+            self.emit_sym_ref(sym);
+            self.emit_abs_slot(dst_slot);
+            self.body.call(f);
+            self.emit_check_throw();
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, dst_slot * 8);
+            self.body.local_set(res_loc);
+            self.restore_temps(mark);
         }
-
-        self.body.end(); // outer if
-        self.wasm_depth -= 1;
-
-        // 5. Cold miss path: materialize shadow slots on demand.
-        let mark = self.save_temps();
-        let obj_slot = self.alloc_slot();
-        let dst_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, obj_slot * 8);
-        self.body.local_get(P_RT);
-        self.body.i64_const(ic_packed as i64);
-        self.emit_abs_slot(obj_slot);
-        self.emit_sym_ref(sym);
-        self.emit_abs_slot(dst_slot);
-        self.body.call(f);
-        self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, dst_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark);
 
         self.body.end(); // $done
         self.wasm_depth -= 1;
@@ -908,9 +806,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         cse: Option<(u32, u32, u32, Option<u32>)>,
         sym: SymRef,
         val_loc: u32,
+        val_non_gc: bool,
     ) {
         let Some((var_loc, shape_loc, slots_base_loc, set_addr)) = cse else {
-            self.emit_set_prop_ic_val(obj_val, sym, val_loc);
+            self.emit_set_prop_ic_val(obj_val, sym, val_loc, val_non_gc);
             return;
         };
 
@@ -938,6 +837,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(addr_loc);
             self.body.local_get(val_loc);
             self.body.i64_store(3, 0);
+            if !val_non_gc {
+                self.emit_obj_gc_barrier_val(obj_val, val_loc);
+            }
             self.body.br(2);
             self.body.end();
         }
@@ -960,6 +862,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         self.body.local_get(val_loc);
         self.body.i64_store(3, 0);
+        if !val_non_gc {
+            self.emit_obj_gc_barrier_val(obj_val, val_loc);
+        }
         self.body.br(2);
         self.body.end();
 
@@ -969,6 +874,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             val_loc,
             ic,
             Some((shape_loc, slots_base_loc, set_addr)),
+            val_non_gc,
         );
         self.body.br(1);
         self.body.end();
@@ -976,7 +882,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // `var_loc` was rebound during RHS evaluation: write to captured `obj_val`
         // without consulting or populating `var_loc`'s CSE cache.
-        self.emit_set_prop_ic_val_inner(obj_val, sym, val_loc, ic, None);
+        self.emit_set_prop_ic_val_inner(obj_val, sym, val_loc, ic, None, val_non_gc);
 
         self.body.end(); // $done
         self.wasm_depth -= 1;
@@ -1107,7 +1013,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end(); // $resolved
         self.wasm_depth -= 1;
 
-        // 2. Read current value via direct slot address when resolved, else fallback GET IC.
+        // 2. Read current value via direct slot address when resolved, else out-of-line GET helper.
         self.body.local_get(slot_addr_tmp);
         self.body.if_void();
         self.wasm_depth += 1;
@@ -1121,7 +1027,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(obj_val);
             self.body.i64_store(3, root * 8);
         }
-        self.emit_get_prop_ic_val(obj_val, sym, cur_val);
+        let get_ic = self.mc.alloc_prop_ic();
+        let get_ic_off = get_ic * crate::gc::FAST_IC_STRIDE;
+        let poly_get = self.mc.ensure_ic_get_poly();
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_ic_base);
+        self.body.i32_const(get_ic_off as i32);
+        self.body.i32_add();
+        self.body.local_get(obj_val);
+        self.emit_sym_ref(sym);
+        self.body.call_defined(poly_get);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i64_const(super::V_POLY_THROW as i64);
+        self.body.i64_eq();
+        self.emit_check_throw();
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.local_set(cur_val);
         self.body.end();
         self.wasm_depth -= 1;
 
@@ -1145,9 +1066,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(cur_val);
             self.body.i64_store(3, root * 8);
         }
-        let rhs_res = if matches!(bin_op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
-            && self.expr_prefers_f64(right)
-        {
+        let uses_f64_rhs = matches!(bin_op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+            && self.expr_prefers_f64(right);
+        let res_non_gc = uses_f64_rhs && matches!(bin_op, BinOp::Sub | BinOp::Mul | BinOp::Div);
+        let rhs_res = if uses_f64_rhs {
             let rhs_f = self.alloc_f64_temp();
             let r = self.compile_expr_f64(right);
             if r.is_ok() {
@@ -1174,8 +1096,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(slot_addr_tmp);
         self.body.local_get(res_loc);
         self.body.i64_store(3, 0);
+        if !res_non_gc {
+            self.emit_obj_gc_barrier_val(obj_val, res_loc);
+        }
         self.body.else_op();
-        self.emit_set_prop_ic_val_inner(obj_val, sym, res_loc, set_ic, None);
+        let strict_hi = if self.is_strict { 1u64 << 32 } else { 0u64 };
+        let poly_set = self.mc.ensure_ic_set_poly();
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_ic_base);
+        self.body.i32_const(set_ic_off as i32);
+        self.body.i32_add();
+        self.body.local_get(obj_val);
+        self.body.local_get(res_loc);
+        self.emit_sym_strict_i64(sym, strict_hi);
+        self.body.call_defined(poly_set);
+        self.emit_check_throw();
         self.body.end();
         self.wasm_depth -= 1;
 
@@ -1188,10 +1123,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    pub(super) fn emit_set_prop_ic_val(&mut self, obj_val: u32, sym: SymRef, val_loc: u32) {
+    pub(super) fn emit_set_prop_ic_val(
+        &mut self,
+        obj_val: u32,
+        sym: SymRef,
+        val_loc: u32,
+        val_non_gc: bool,
+    ) {
         let ic = self.mc.alloc_prop_ic();
         self.used_prop_ic = true;
-        self.emit_set_prop_ic_val_inner(obj_val, sym, val_loc, ic, None);
+        self.emit_set_prop_ic_val_inner(obj_val, sym, val_loc, ic, None, val_non_gc);
     }
 
     fn emit_set_prop_ic_val_inner(
@@ -1201,6 +1142,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         val_loc: u32,
         ic: u32,
         populate_cse: Option<(u32, u32, Option<u32>)>,
+        val_non_gc: bool,
     ) {
         let ic_off = ic * crate::gc::FAST_IC_STRIDE;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
@@ -1279,13 +1221,29 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(val_loc);
             self.body.i64_store(3, 0);
         }
+        if !val_non_gc {
+            self.emit_obj_gc_barrier_ptr(self.l_tmp_i32_a, val_loc);
+        }
         self.body.br(2);
         self.body.end();
 
-        // 4b. Polymorphic own-writable SET helper.
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 5. Out-of-line polymorphic + runtime miss path (zero caller shadow slots!).
         if !self.is_suspendable() {
             let poly_fn = self.mc.ensure_ic_set_poly();
-            let mark_poly = self.save_temps();
+            self.body.local_get(P_RT);
+            self.body.local_get(self.l_ic_base);
+            self.body.i32_const(ic_off as i32);
+            self.body.i32_add();
+            self.body.local_get(obj_val);
+            self.body.local_get(val_loc);
+            self.emit_sym_strict_i64(sym, strict_hi);
+            self.body.call_defined(poly_fn);
+            self.emit_check_throw();
+        } else {
+            let mark = self.save_temps();
             let obj_slot = self.alloc_slot();
             let val_slot = self.alloc_slot();
             self.body.local_get(self.l_faddr);
@@ -1295,54 +1253,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(val_loc);
             self.body.i64_store(3, val_slot * 8);
             self.body.local_get(P_RT);
-            self.body.local_get(self.l_ic_base);
-            self.body.i32_const(ic_off as i32);
-            self.body.i32_add();
+            self.body.i64_const(ic_packed as i64);
             self.emit_abs_slot(obj_slot);
+            self.emit_sym_strict_i64(sym, strict_hi);
             self.emit_abs_slot(val_slot);
-            self.body.call_defined(poly_fn);
-            self.body.i32_eqz();
-            self.body.br_if(1);
-            self.restore_temps(mark_poly);
+            self.body.call(f);
+            self.emit_check_throw();
+            self.restore_temps(mark);
         }
-
-        self.body.end();
-        self.wasm_depth -= 1;
-
-        // 5. Cold miss path.
-        let mark = self.save_temps();
-        let obj_slot = self.alloc_slot();
-        let val_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, obj_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(val_loc);
-        self.body.i64_store(3, val_slot * 8);
-        self.body.local_get(P_RT);
-        self.body.i64_const(ic_packed as i64);
-        self.emit_abs_slot(obj_slot);
-        match sym {
-            SymRef::Direct(id) => {
-                self.body.i64_const((strict_hi | (id as u64)) as i64);
-            }
-            SymRef::Portable(idx) => {
-                let fs = self.mc.import_rt(crate::rt_abi::RtFn::ScriptSym);
-                self.body.local_get(P_RT);
-                self.body.i32_const(self.mc.script_id as i32);
-                self.body.i32_const(idx as i32);
-                self.body.call(fs);
-                self.body.i64_extend_i32_u();
-                if strict_hi != 0 {
-                    self.body.i64_const(strict_hi as i64);
-                    self.body.i64_or();
-                }
-            }
-        }
-        self.emit_abs_slot(val_slot);
-        self.body.call(f);
-        self.emit_check_throw();
-        self.restore_temps(mark);
 
         self.body.end(); // $done
         self.wasm_depth -= 1;
@@ -1531,8 +1449,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     pub(super) fn emit_get_elem_fast_val(&mut self, obj_val: u32, key_val: u32, res_loc: u32) {
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::GetElem);
-
         self.body.block_void();
         self.wasm_depth += 1;
 
@@ -1576,35 +1492,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.body.end();
 
-        // Cold fallback.
-        let mark = self.save_temps();
-        let obj_slot = self.alloc_slot();
-        let key_slot = self.alloc_slot();
-        let dst_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, obj_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(key_val);
-        self.body.i64_store(3, key_slot * 8);
+        // Out-of-line cold fallback (zero caller shadow slots).
+        let slow = self.mc.ensure_get_elem_slow();
         self.body.local_get(P_RT);
-        self.emit_abs_slot(obj_slot);
-        self.emit_abs_slot(key_slot);
-        self.emit_abs_slot(dst_slot);
-        self.body.call(f);
+        self.body.local_get(obj_val);
+        self.body.local_get(key_val);
+        self.body.call_defined(slow);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i64_const(super::V_POLY_THROW as i64);
+        self.body.i64_eq();
         self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, dst_slot * 8);
+        self.body.local_get(self.l_tmp_i64_a);
         self.body.local_set(res_loc);
-        self.restore_temps(mark);
 
         self.body.end(); // $done
         self.wasm_depth -= 1;
     }
 
     pub(super) fn emit_set_elem_fast_val(&mut self, obj_val: u32, key_val: u32, val_loc: u32) {
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::SetElem);
-
         self.body.block_void();
         self.wasm_depth += 1;
 
@@ -1654,28 +1559,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.body.end();
 
-        // Cold fallback.
-        let mark = self.save_temps();
-        let obj_slot = self.alloc_slot();
-        let key_slot = self.alloc_slot();
-        let val_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, obj_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(key_val);
-        self.body.i64_store(3, key_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(val_loc);
-        self.body.i64_store(3, val_slot * 8);
+        // Out-of-line cold fallback (zero caller shadow slots).
+        let slow = self.mc.ensure_set_elem_slow();
         self.body.local_get(P_RT);
-        self.emit_abs_slot(obj_slot);
-        self.emit_abs_slot(key_slot);
-        self.emit_abs_slot(val_slot);
+        self.body.local_get(obj_val);
+        self.body.local_get(key_val);
+        self.body.local_get(val_loc);
         self.body.i32_const(i32::from(self.is_strict));
-        self.body.call(f);
+        self.body.call_defined(slow);
         self.emit_check_throw();
-        self.restore_temps(mark);
 
         self.body.end(); // $done
         self.wasm_depth -= 1;
@@ -1896,6 +1788,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_tmp_i32_b);
         self.body.local_get(val_loc);
         self.body.i64_store(3, 0);
+        self.emit_obj_gc_barrier_ptr(self.l_tmp_i32_a, val_loc);
         self.body.br(5);
         self.body.end();
         self.body.else_op();
@@ -2261,36 +2154,36 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         res_loc: Option<u32>,
         cold_slots: Option<(u32, u32, u32)>,
     ) {
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
-        let mark = self.save_temps();
-        let (l_slot, r_slot, d_slot) = if let Some(slots) = cold_slots {
-            slots
-        } else {
-            let l_slot = self.alloc_slot();
-            let r_slot = self.alloc_slot();
-            let d_slot = self.alloc_slot();
+        if let Some((l_slot, r_slot, d_slot)) = cold_slots {
+            let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
+            self.body.local_get(P_RT);
+            self.body.i32_const(code as i32);
+            self.emit_abs_slot(l_slot);
+            self.emit_abs_slot(r_slot);
+            self.emit_abs_slot(d_slot);
+            self.body.call(f);
+            self.emit_check_throw();
             self.body.local_get(self.l_faddr);
-            self.body.local_get(l_val);
-            self.body.i64_store(3, l_slot * 8);
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(r_val);
-            self.body.i64_store(3, r_slot * 8);
-            (l_slot, r_slot, d_slot)
-        };
+            self.body.i64_load(3, d_slot * 8);
+            if let Some(loc) = res_loc {
+                self.body.local_set(loc);
+            }
+            return;
+        }
+        // Out-of-line cold fallback: zero caller shadow slots and minimal WASM size.
+        let slow = self.mc.ensure_binop_slow();
         self.body.local_get(P_RT);
         self.body.i32_const(code as i32);
-        self.emit_abs_slot(l_slot);
-        self.emit_abs_slot(r_slot);
-        self.emit_abs_slot(d_slot);
-        self.body.call(f);
+        self.body.local_get(l_val);
+        self.body.local_get(r_val);
+        self.body.call_defined(slow);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i64_const(super::V_POLY_THROW as i64);
+        self.body.i64_eq();
         self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
+        self.body.local_get(self.l_tmp_i64_a);
         if let Some(loc) = res_loc {
             self.body.local_set(loc);
-        }
-        if cold_slots.is_none() {
-            self.restore_temps(mark);
         }
     }
 

@@ -662,6 +662,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_add();
         self.body.local_get(val_loc);
         self.body.i64_store(3, 0);
+        self.emit_obj_gc_barrier_ptr(self.l_tmp_i32_a, val_loc);
         self.body.br(2); // -> $stored
         self.body.else_op();
         // `ARRAY_ELEM_F64`: store raw `f64` or convert `Int50 -> f64`.

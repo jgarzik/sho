@@ -497,7 +497,7 @@ impl Runtime {
     /// when `this_arg` is not already an object: maps nullish to `global_obj` and
     /// boxes primitives via `ToObject`.
     #[inline]
-    pub(super) fn bind_sloppy_this(&mut self, this_arg: JsValue) -> JsValue {
+    pub(crate) fn bind_sloppy_this(&mut self, this_arg: JsValue) -> JsValue {
         if this_arg.is_nullish() {
             JsValue::from_object(self.global_obj)
         } else {
@@ -1063,7 +1063,7 @@ impl Runtime {
             Ok(c) => c,
             Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(_)) => {
                 // Reclaim unreachable JS RegExp objects before failing on the handle cap.
-                self.gc_collect_with_extra(&[], &[GcRoot::Object(proto_ref)]);
+                self.gc_collect_with_extra(&[], &[GcRoot::Object(proto_ref)], true);
                 match self.heap.regexp.compile(pattern, flags) {
                     Ok(c) => c,
                     Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(msg)) => {

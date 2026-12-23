@@ -190,6 +190,14 @@ impl FuncBody {
         }
     }
 
+    /// Calls a pure-leaf runtime helper (e.g. generational write barrier or
+    /// stack-overflow trap) that cannot trigger GC or mutate object shapes/slots,
+    /// avoiding redundant PropCSE cache invalidation stores.
+    pub fn call_no_inval(&mut self, func_idx: u32) {
+        self.op(0x10);
+        push_uleb32(&mut self.code, func_idx);
+    }
+
     /// Calls a module-defined function (`defined_idx` returned by
     /// `WasmModuleBuilder::reserve_defined_func`), patched with the final
     /// `import_count + defined_idx` when the module is finalized.
@@ -348,6 +356,14 @@ impl FuncBody {
 
     pub fn i32_or(&mut self) {
         self.op(0x72);
+    }
+
+    pub fn i32_mul(&mut self) {
+        self.op(0x6C);
+    }
+
+    pub fn i32_div_u(&mut self) {
+        self.op(0x6E);
     }
 
     pub fn i32_xor(&mut self) {

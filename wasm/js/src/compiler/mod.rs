@@ -87,6 +87,11 @@ pub struct PendingFuncMeta {
     pub is_generator: bool,
     pub is_async: bool,
     pub has_direct_eval: bool,
+    /// True when the compiled function reads an enclosing `JsEnv` (directly,
+    /// via direct `eval`, or via a nested closure). When false, `MakeClosure`
+    /// passes `env_raw = u32::MAX` to avoid retaining outer envs and skip
+    /// per-call closure GC rooting on fast register-ABI calls/getters.
+    pub needs_outer_env: bool,
     pub fast_arity: u8,
     pub export_idx: u32,
     pub fast_export_idx: u32,
@@ -168,6 +173,10 @@ pub(super) struct ModuleCompiler<'a> {
     prop_ic_count: u32,
     ic_get_poly_fn: Option<usize>,
     ic_set_poly_fn: Option<usize>,
+    to_f64_slow_fn: Option<usize>,
+    binop_slow_fn: Option<usize>,
+    get_elem_slow_fn: Option<usize>,
+    set_elem_slow_fn: Option<usize>,
     lazy_enter_fn: Option<usize>,
     pub(super) module_imports: Vec<String>,
     pub(super) module_ns_imports: Vec<String>,
@@ -246,6 +255,10 @@ impl<'a> ModuleCompiler<'a> {
             prop_ic_count: 0,
             ic_get_poly_fn: None,
             ic_set_poly_fn: None,
+            to_f64_slow_fn: None,
+            binop_slow_fn: None,
+            get_elem_slow_fn: None,
+            set_elem_slow_fn: None,
             lazy_enter_fn: None,
             module_imports: Vec::new(),
             module_ns_imports: Vec::new(),
@@ -261,9 +274,25 @@ impl<'a> ModuleCompiler<'a> {
             let body = self.build_ic_set_poly_body();
             self.wasm.set_defined_func_body(def_idx, body);
         }
+        if let Some(def_idx) = self.to_f64_slow_fn {
+            let body = self.build_to_f64_slow_body();
+            self.wasm.set_defined_func_body(def_idx, body);
+        }
+        if let Some(def_idx) = self.binop_slow_fn {
+            let body = self.build_binop_slow_body();
+            self.wasm.set_defined_func_body(def_idx, body);
+        }
+        if let Some(def_idx) = self.get_elem_slow_fn {
+            let body = self.build_get_elem_slow_body();
+            self.wasm.set_defined_func_body(def_idx, body);
+        }
+        if let Some(def_idx) = self.set_elem_slow_fn {
+            let body = self.build_set_elem_slow_body();
+            self.wasm.set_defined_func_body(def_idx, body);
+        }
         if let Some(def_idx) = self.lazy_enter_fn {
             let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
-            let body = build_lazy_enter_body(f_overflow);
+            let body = ic_emit::build_lazy_enter_body(f_overflow);
             self.wasm.set_defined_func_body(def_idx, body);
         }
         let num_exports = self.wasm.export_count();
@@ -292,33 +321,6 @@ impl<'a> ModuleCompiler<'a> {
         });
         let idx = self.wasm.reserve_defined_func(String::new(), ty);
         self.lazy_enter_fn = Some(idx);
-        idx
-    }
-
-    pub(super) fn ensure_ic_get_poly(&mut self) -> usize {
-        if let Some(idx) = self.ic_get_poly_fn {
-            return idx;
-        }
-        self.wasm.enable_table_import();
-        let ty = self.wasm.intern_type(FuncSig {
-            params: vec![WasmType::I32, WasmType::I32, WasmType::I64],
-            results: vec![WasmType::I64],
-        });
-        let idx = self.wasm.reserve_defined_func(String::new(), ty);
-        self.ic_get_poly_fn = Some(idx);
-        idx
-    }
-
-    pub(super) fn ensure_ic_set_poly(&mut self) -> usize {
-        if let Some(idx) = self.ic_set_poly_fn {
-            return idx;
-        }
-        let ty = self.wasm.intern_type(FuncSig {
-            params: vec![WasmType::I32, WasmType::I32, WasmType::I32, WasmType::I32],
-            results: vec![WasmType::I32],
-        });
-        let idx = self.wasm.reserve_defined_func(String::new(), ty);
-        self.ic_set_poly_fn = Some(idx);
         idx
     }
 
@@ -428,6 +430,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx,
             fast_export_idx: u32::MAX,
@@ -470,6 +473,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx,
             fast_export_idx: u32::MAX,
@@ -513,6 +517,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx: init_export_idx,
             fast_export_idx: u32::MAX,
@@ -533,6 +538,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx: entry_export_idx,
             fast_export_idx: u32::MAX,
@@ -601,7 +607,7 @@ impl<'a> ModuleCompiler<'a> {
                 fc.body.local_get(P_RT);
                 fc.body.i32_const(fc.mc.script_id as i32);
                 fc.body.i32_const(child as i32);
-                fc.body.local_get(fc.l_cur_env);
+                fc.emit_closure_env_for(child);
                 fc.emit_abs_slot(tmp);
                 fc.body.call(f_mk);
                 fc.emit_var_init(fname, tmp)?;
@@ -754,6 +760,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: func.is_generator,
             is_async: func.is_async,
             has_direct_eval: false,
+            needs_outer_env: true,
             fast_arity,
             export_idx,
             fast_export_idx: export_idx + 1,
@@ -848,6 +855,7 @@ impl<'a> ModuleCompiler<'a> {
                 is_generator: func.is_generator,
                 is_async: func.is_async,
                 has_direct_eval: lazy.has_direct_eval,
+                needs_outer_env: true,
                 fast_arity: 0xFF,
                 export_idx: u32::MAX,
                 fast_export_idx: u32::MAX,
@@ -883,14 +891,13 @@ impl<'a> ModuleCompiler<'a> {
                 outer_envs: outer_snap,
                 module_imports: self.module_imports.clone(),
                 module_ns_imports: self.module_ns_imports.clone(),
-                self_expr_name: if is_fn_expr && !func.is_arrow && !func.is_method {
-                    func.name.clone()
-                } else {
-                    None
-                },
+                self_expr_name: (is_fn_expr && !func.is_arrow && !func.is_method)
+                    .then(|| func.name.clone())
+                    .flatten(),
                 is_constructor,
                 in_static_class_member,
                 compiled: None,
+                bytecode: None,
             });
             return Ok(fn_idx);
         }
@@ -920,6 +927,7 @@ impl<'a> ModuleCompiler<'a> {
                 is_generator: func.is_generator,
                 is_async: func.is_async,
                 has_direct_eval: false,
+                needs_outer_env: true,
                 fast_arity,
                 export_idx,
                 fast_export_idx,
@@ -963,7 +971,7 @@ impl<'a> ModuleCompiler<'a> {
                 Some((fast_arity, analysis)),
             )?;
             self.wasm.set_defined_func_body(fast_slot_idx, fast_body);
-            let thunk = build_fast_abi_thunk(fast_slot_idx, fast_arity, is_leaf);
+            let thunk = ic_emit::build_fast_abi_thunk(fast_slot_idx, fast_arity, is_leaf);
             self.wasm.set_defined_func_body(abi_slot_idx, thunk);
             return Ok(fn_idx);
         }
@@ -1011,6 +1019,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx,
             fast_export_idx: u32::MAX,
@@ -1206,7 +1215,10 @@ impl<'a> ModuleCompiler<'a> {
                 uses_arguments,
                 arrow_uses_this,
             )?;
-            crate::slab_alloc::with_scratch_paused(|| fc.finish())
+            let needs_outer_env = fc.needs_outer_env;
+            let body = crate::slab_alloc::with_scratch_paused(|| fc.finish())?;
+            self.funcs[fn_idx as usize].needs_outer_env = needs_outer_env;
+            Ok(body)
         })
     }
 }
@@ -1368,6 +1380,7 @@ struct FuncCompiler<'a, 'b> {
     is_script: bool,
     is_direct_eval: bool,
     has_direct_eval: bool,
+    needs_outer_env: bool,
     is_arrow: bool,
     is_generator: bool,
     is_async: bool,
@@ -1559,6 +1572,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             is_script: flags.is_script,
             is_direct_eval: flags.is_direct_eval,
             has_direct_eval: flags.has_direct_eval,
+            needs_outer_env: flags.is_direct_eval || flags.has_direct_eval,
             is_arrow: flags.is_arrow,
             is_generator: flags.is_generator,
             is_async: flags.is_async,
@@ -2505,6 +2519,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         (total_envs - 1 - env_idx) as u32
     }
 
+    pub(super) fn mark_outer_env_if(&mut self, env_idx: usize) {
+        if env_idx < self.outer_envs.len() {
+            self.needs_outer_env = true;
+        }
+    }
+
+    pub(super) fn emit_closure_env_for(&mut self, child_fn_idx: u32) {
+        if self.has_direct_eval
+            || self.is_direct_eval
+            || self.mc.funcs[child_fn_idx as usize].needs_outer_env
+        {
+            self.needs_outer_env = true;
+            self.body.local_get(self.l_cur_env);
+        } else {
+            self.body.i32_const(-1);
+        }
+    }
+
     fn emit_var_init(&mut self, name: &str, src_rel: u32) -> CompileResult<()> {
         let Some(storage) = self.resolve_var(name) else {
             let sym = self.mc.intern_sym(name);
@@ -2564,6 +2596,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_set(wasm_local);
             }
             VarStorage::Env { env_idx, slot, .. } => {
+                self.mark_outer_env_if(env_idx);
                 let hops = self.env_hops(env_idx);
                 if hops == 0 {
                     let f = self.mc.import_rt(crate::rt_abi::RtFn::EnvInit);
@@ -2665,6 +2698,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.i64_store(3, dst_rel * 8);
                 }
                 VarStorage::Env { env_idx, slot, .. } => {
+                    self.mark_outer_env_if(env_idx);
                     let hops = self.env_hops(env_idx);
                     if hops == 0 && !self.is_suspendable() {
                         let res_loc = self.alloc_i64_temp();
@@ -2843,6 +2877,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     slot,
                     is_const,
                 } => {
+                    self.mark_outer_env_if(env_idx);
                     let hops = self.env_hops(env_idx);
                     if hops == 0 && !is_const && !self.is_suspendable() {
                         let val_loc = self.alloc_i64_temp();
@@ -3245,6 +3280,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Initialize named function expression self-binding before params (so params can shadow it).
         if let Some(sn) = self_expr_name {
+            self.needs_outer_env = true;
             let tmp = self.alloc_slot();
             let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
             self.body.local_get(P_RT);
@@ -3415,7 +3451,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(child_idx as i32);
-                self.body.local_get(self.l_cur_env);
+                self.emit_closure_env_for(child_idx);
                 self.emit_abs_slot(tmp);
                 self.body.call(f_mk);
                 self.emit_var_init(name, tmp)?;
@@ -3796,164 +3832,4 @@ fn emit_inline_frame_enter(
         body.br_if(0);
         body.end();
     }
-}
-
-/// Builds the per-module shared `$__lazy_enter(rt: i32, num_slots: i32) -> i32`
-/// helper invoked on demand by lazy-frame fast functions on cold slow paths.
-/// Returns non-zero `faddr` on success, or `0` on `ShadowStack` overflow.
-fn build_lazy_enter_body(f_overflow: u32) -> FuncBody {
-    let mut b = FuncBody::new();
-    let l_base = b.add_local(2, WasmType::I32);
-    let l_new_sp = b.add_local(2, WasmType::I32);
-    let l_faddr = b.add_local(2, WasmType::I32);
-    let l_cur = b.add_local(2, WasmType::I32);
-    let l_end = b.add_local(2, WasmType::I32);
-
-    b.local_get(0);
-    b.i32_load(2, 0);
-    b.local_tee(l_base);
-    b.local_get(1);
-    b.i32_add();
-    b.local_set(l_new_sp);
-
-    b.local_get(0);
-    b.i32_load(2, 4);
-    b.local_get(l_new_sp);
-    b.i32_lt_u();
-    b.local_get(l_new_sp);
-    b.local_get(l_base);
-    b.i32_lt_u();
-    b.i32_or();
-    b.if_void();
-    b.local_get(0);
-    b.call(f_overflow);
-    b.i32_const(0);
-    b.return_op();
-    b.end();
-
-    b.local_get(0);
-    b.local_get(l_new_sp);
-    b.i32_store(2, 0);
-
-    b.local_get(0);
-    b.i32_load(2, 8);
-    b.local_get(l_base);
-    b.i32_const(3);
-    b.i32_shl();
-    b.i32_add();
-    b.local_tee(l_faddr);
-    b.local_tee(l_cur);
-    b.local_get(1);
-    b.i32_const(3);
-    b.i32_shl();
-    b.i32_add();
-    b.local_set(l_end);
-
-    b.loop_void();
-    b.local_get(l_cur);
-    b.i64_const(V_UNDEFINED as i64);
-    b.i64_store(3, 0);
-    b.local_get(l_cur);
-    b.i32_const(8);
-    b.i32_add();
-    b.local_tee(l_cur);
-    b.local_get(l_end);
-    b.i32_lt_u();
-    b.br_if(0);
-    b.end();
-
-    b.local_get(l_faddr);
-    b
-}
-
-/// Builds the thin standard-ABI wrapper thunk `f<N>(rt, ret_this, args, argc, env) -> i32`
-/// that forwards into the fast register-ABI entry `r<N>(rt, env, this, a0..a_{k-1}) -> i64`
-/// without duplicating function body code or double-counting `rt.call_depth`.
-fn build_fast_abi_thunk(fast_slot_idx: usize, fast_arity: u8, is_leaf: bool) -> FuncBody {
-    let mut b = FuncBody::new();
-    let l_sbase = b.add_local(JS_PARAM_COUNT, WasmType::I32);
-    let l_res = b.add_local(JS_PARAM_COUNT, WasmType::I64);
-    let l_depth = b.add_local(JS_PARAM_COUNT, WasmType::I32);
-
-    // Load `sbase = rt.shadow.ptr`.
-    b.local_get(P_RT);
-    b.i32_load(2, 8);
-    b.local_set(l_sbase);
-
-    // Standard ABI callers already incremented `rt.call_depth`; undo 1 unit
-    // around non-leaf `$fn_fast` so depth is never double-counted.
-    if !is_leaf {
-        b.local_get(P_RT);
-        b.i32_load(2, crate::gc::RT_OFF_CALL_DEPTH);
-        b.local_tee(l_depth);
-        b.if_void();
-        b.local_get(P_RT);
-        b.local_get(l_depth);
-        b.i32_const(1);
-        b.i32_sub();
-        b.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
-        b.end();
-    }
-
-    // Call `$fn_fast(rt, env, this_val, a0..a_{k-1})`.
-    b.local_get(P_RT);
-    b.local_get(P_ENV);
-    b.local_get(l_sbase);
-    b.local_get(P_RET_THIS);
-    b.i64_const(32);
-    b.i64_shr_u();
-    b.i32_wrap_i64();
-    b.i32_const(3);
-    b.i32_shl();
-    b.i32_add();
-    b.i64_load(3, 0);
-
-    for i in 0..u32::from(fast_arity) {
-        b.local_get(P_ARGC);
-        b.i32_const(i as i32);
-        b.i32_gt_u();
-        b.op(0x04); // if (result i64)
-        b.op(0x7E);
-        b.local_get(l_sbase);
-        b.local_get(P_ARGS);
-        if i > 0 {
-            b.i32_const(i as i32);
-            b.i32_add();
-        }
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
-        b.i64_load(3, 0);
-        b.else_op();
-        b.i64_const(V_UNDEFINED as i64);
-        b.end();
-    }
-
-    b.call_defined(fast_slot_idx);
-    b.local_set(l_res);
-
-    if !is_leaf {
-        b.local_get(P_RT);
-        b.local_get(l_depth);
-        b.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
-    }
-
-    b.local_get(l_res);
-    b.i64_const(V_EMPTY as i64);
-    b.i64_eq();
-    b.if_void();
-    b.i32_const(1);
-    b.return_op();
-    b.end();
-
-    b.local_get(l_sbase);
-    b.local_get(P_RET_THIS);
-    b.i32_wrap_i64();
-    b.i32_const(3);
-    b.i32_shl();
-    b.i32_add();
-    b.local_get(l_res);
-    b.i64_store(3, 0);
-    b.i32_const(0);
-    b
 }
