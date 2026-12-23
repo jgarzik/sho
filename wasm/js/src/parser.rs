@@ -210,7 +210,7 @@ pub fn parse_lazy_func_slice(
         ));
     }
     let check_name = (!ctx.is_method && !ctx.is_arrow)
-        .then(|| ctx.name.as_deref())
+        .then_some(ctx.name.as_deref())
         .flatten();
     validate_function_early_errors_with_lex(
         check_name,
