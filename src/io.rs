@@ -1,4 +1,4 @@
-//! Pure-Rust Linux 6.1+ OS I/O primitives (`openat2`, `pidfd`, path confinement)
+//! Pure-Rust Linux 6.6+ OS I/O primitives (`openat2`, `pidfd`, path confinement)
 //! built strictly over `libc`.
 
 use std::ffi::{CStr, CString};

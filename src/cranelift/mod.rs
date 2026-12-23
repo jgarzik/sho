@@ -166,7 +166,7 @@ fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
     let flags = settings::Flags::new(flag_builder);
     let mut isa_builder = isa::lookup_by_name("x86_64-unknown-linux-gnu")
         .map_err(|_| CompileError::LimitExceeded("cranelift x86_64 target"))?;
-    // Enable the full x86-64-v3 baseline ISA guaranteed on our Linux 6.1+ host.
+    // Enable the full x86-64-v3 baseline ISA guaranteed on our Linux 6.6+ host.
     isa_builder
         .enable("x86-64-v3")
         .map_err(|_| CompileError::LimitExceeded("cranelift x86-64-v3 preset"))?;

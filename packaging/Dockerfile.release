@@ -1,5 +1,5 @@
 # Minimal runtime image packaging a pre-built, CI-verified shojs binary.
-# Note: shojs uses Linux 6.1+ io_uring; run with `--security-opt seccomp=unconfined`
+# Note: shojs uses Linux 6.6+ io_uring; run with `--security-opt seccomp=unconfined`
 # (or a custom seccomp profile permitting io_uring_setup/enter/register).
 FROM ubuntu:24.04
 

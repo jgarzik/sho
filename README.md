@@ -29,7 +29,7 @@ over a single completion-ring ABI (`sho.ring_enter`).
 | shoken: pure-Rust >= x86-64-v3 WebAssembly Core 3.0 microkernel            |
 |   T1 baseline JIT | Cranelift T2 + mid-loop OSR | Static ELF AOT           |
 |   Single-mapping W^X | 8 GiB / Memory64 guard slabs | Default-deny caps    |
-|   Work-stealing SMP fibers | Linux 6.1+ io_uring (Windows IOCP+RIO next)   |
+|   Work-stealing SMP fibers | Linux 6.6+ io_uring (Windows IOCP+RIO next)   |
 +----------------------------------------------------------------------------+
 ```
 
@@ -45,7 +45,7 @@ over a single completion-ring ABI (`sho.ring_enter`).
   code via Cranelift Tier-2, mid-loop OSR, and an authenticated disk cache.
 - **Native async I/O and multicore fibers:** Isolated WebAssembly domains run
   on preemptive fuel-metered fibers scheduled across work-stealing SMP workers
-  backed directly by per-core Linux 6.1+ `io_uring` (with native Windows
+  backed directly by per-core Linux 6.6+ `io_uring` (with native Windows
   `IOCP + RIO` planned).
 - **Default-deny capability security:** Single-mapping W^X arenas, 8 GiB and
   Memory64 hardware guard slabs, and explicit capability tables enforce
@@ -161,7 +161,7 @@ V8 while Layer-A raw WebAssembly kernels reach `0.82x`–`0.84x` of V8 TurboFan.
 
 ## Quick start
 
-Requires Rust 1.96+ on `>= x86-64-v3` (Linux 6.1+) with the
+Requires Rust 1.96+ on `>= x86-64-v3` (Linux 6.6+) with the
 `wasm32-unknown-unknown` target:
 
 ```bash
