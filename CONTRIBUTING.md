@@ -58,6 +58,15 @@ python3 tools/check.py --fmt-fix               # format workspace + all standalo
   (`tests/document.rs`, fetched and SHA-256-verified on first run into
   `~/.cache/sho/document/`; set `SHO_OFFLINE=1` to require a warm cache).
 
+- Linked `wasm/{layout,font,image,raster}` pipeline tests from HTML text to PNG
+  bytes (`tests/visual.rs`).
+
+`cargo test --manifest-path wasm/{gfx,layout,font,image,raster}/Cargo.toml
+--locked` runs the visual-pipeline unit, hostile-input, and golden tests.
+Fixtures are checked in. The scripts in `testdata/` that regenerate them need
+Chromium (`layout`), fontTools (`font`), or Pillow (`image`); the tests do not.
+See [doc/visual-pipeline.md](doc/visual-pipeline.md).
+
 `cargo test --manifest-path wasm/{dom,html,css}/Cargo.toml --locked` runs the
 native DOM arena/pool, HTML tokenizer/tree-builder, and CSS selector/cascade
 unit tests (see [doc/document-engine.md](doc/document-engine.md)).
@@ -100,7 +109,9 @@ benchmark harness (`tools/bench-js` and `examples/js_bench.rs`).
 - **Keep docs current.** Update affected documentation in the same commit as
   the code change. Wrap prose at 78–80 columns and use sentence-case headings.
   For `wasm/{dom,html,css}` interfaces see
-  [doc/document-engine.md](doc/document-engine.md); for new standalone
+  [doc/document-engine.md](doc/document-engine.md); for
+  `wasm/{gfx,layout,font,image,raster}` see
+  [doc/visual-pipeline.md](doc/visual-pipeline.md); for new standalone
   `shomado` `.wasm` modules follow [doc/wasm-modules.md](doc/wasm-modules.md).
 - **Commit cleanly on `updates`.** Use small, logical, bisectable commits
   that each build and pass all checks. Never amend commits. Never create

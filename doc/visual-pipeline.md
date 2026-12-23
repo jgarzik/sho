@@ -149,3 +149,27 @@ table and one fieldset, where Chromium reports internal boxes.
 These parts are missing: bidirectional reordering, multi-column layout,
 subgrid, vertical writing modes, quirks mode, percentage heights inside table
 cells, blurred text shadows, and the arrow of a `<select>`.
+
+## Embedding
+
+`tests/common/visual.rs` is a complete host driver, shared by the integration
+tests and `examples/html_to_png.rs`. It keeps `dom`, `html`, `css`, `font`,
+`layout`, and `raster` in one store and decodes every image in a store of its
+own:
+
+1. Parse the HTML and the stylesheets, adopt `css_ua_sheet`, and set the
+   viewport on both the sheet and `layout`.
+2. Open fonts and offer each to `layout` under its family names.
+3. Decode images, pass their pixels to `raster_image`, and their sizes to
+   `layout_natural` or `layout_image`.
+4. Call `layout_update`, then query geometry, or stage `layout_paint` output in
+   `raster` and render it.
+
+Layout recurses once per nested box. The default `InstanceConfig` stack of
+256 KiB overflows, as a trap, on pages at the nesting limit; 1 MiB leaves room.
+Rasterizing also needs memory for a frame, four bytes per pixel, plus one more
+per nested `opacity` layer.
+
+`tests/visual.rs` checks that the linked modules place boxes where Chromium
+does, that tiles join seamlessly at any scale, and that pages, images, and
+fonts built to cause trouble stay contained.

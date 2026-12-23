@@ -69,6 +69,13 @@ target/release/websho https://example.com --eval 'document.title'
 target/release/websho --listen 127.0.0.1:9222
 ```
 
+Render a local HTML file to a PNG, with parsing, styling, layout, fonts, images,
+and rasterizing each in its own sandboxed module:
+
+```bash
+cargo run --release --example html_to_png -- page.html page.png 1024
+```
+
 Verify the workspace build and tests (see [CONTRIBUTING.md](CONTRIBUTING.md)
 for formatting, lints, and standalone `wasm/*` test commands):
 
@@ -93,6 +100,7 @@ cargo test --workspace --release --locked
 | Benchmarks & Node.js A/B harness | [doc/benchmark.md](doc/benchmark.md) |
 | Open milestones & priorities | [doc/roadmap.md](doc/roadmap.md) |
 | Document engine (`dom`/`html`/`css`) | [doc/document-engine.md](doc/document-engine.md) |
+| Visual pipeline (`layout`/`font`/`image`/`raster`) | [doc/visual-pipeline.md](doc/visual-pipeline.md) |
 | Building `shomado` `.wasm` modules | [doc/wasm-modules.md](doc/wasm-modules.md) |
 | Agent rules & repo invariants | [AGENTS.md](AGENTS.md) |
 

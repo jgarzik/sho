@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod visual;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
@@ -88,6 +90,26 @@ pub fn html_module() -> Arc<Module> {
 pub fn css_module() -> Arc<Module> {
     static MOD: OnceLock<Arc<Module>> = OnceLock::new();
     Arc::clone(MOD.get_or_init(|| build_guest_module("css", false)))
+}
+
+pub fn font_module() -> Arc<Module> {
+    static MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(MOD.get_or_init(|| build_guest_module("font", false)))
+}
+
+pub fn image_module() -> Arc<Module> {
+    static MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(MOD.get_or_init(|| build_guest_module("image", false)))
+}
+
+pub fn layout_module() -> Arc<Module> {
+    static MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(MOD.get_or_init(|| build_guest_module("layout", false)))
+}
+
+pub fn raster_module() -> Arc<Module> {
+    static MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(MOD.get_or_init(|| build_guest_module("raster", false)))
 }
 
 /// Builds `wasm/js` with `--features browser` into a dedicated target dir so

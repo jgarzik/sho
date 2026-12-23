@@ -1,7 +1,7 @@
 # Standalone `shomado` WASM module guide
 
 This guide describes how to build a standalone `shomado` `.wasm` component
-under `wasm/<name>/` (such as `layout`, `fetch`, `storage`, `streams`, or
+under `wasm/<name>/` (such as `fetch`, `storage`, `streams`, or
 `crypto`) so it drops cleanly into `shoken`. Use `wasm/dom`, `wasm/html`,
 `wasm/css`, `wasm/unicode`, and `wasm/regexp` as live reference
 implementations; see [document-engine.md](document-engine.md) for the
