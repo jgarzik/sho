@@ -109,6 +109,8 @@ fn info(font: &Font, key: i32) -> Option<i64> {
         }
         9 => i64::from(m.underline_position),
         10 => i64::from(m.underline_thickness),
+        11 => i64::from(m.average_width),
+        12 => i64::from(m.max_width),
         _ => return None,
     })
 }

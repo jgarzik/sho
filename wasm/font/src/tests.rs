@@ -87,6 +87,13 @@ fn metrics_follow_hhea_unless_typo_metrics_are_requested() {
     assert_eq!((m.ascent, m.descent, m.line_gap), (800, -200, 0));
     assert_eq!((m.x_height, m.cap_height, m.weight), (500, 700, 400));
     assert_eq!((m.underline_position, m.underline_thickness), (-100, 50));
+    assert!(m.average_width > 0 && m.max_width >= m.average_width);
+    let sans = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fonts/LiberationSans-Regular.ttf"
+    ));
+    let m = *open(&sans.expect("bundled font")).metrics();
+    assert_eq!((m.average_width, m.max_width), (1187, 3780));
 
     // Set fsSelection bit 7 in OS/2.
     let mut data = TTF.to_vec();

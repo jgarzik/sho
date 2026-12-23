@@ -89,6 +89,10 @@ pub struct Metrics {
     pub complex_scripts: bool,
     pub underline_position: i32,
     pub underline_thickness: i32,
+    /// OS/2 average character width.
+    pub average_width: i32,
+    /// Width of the box around all glyphs.
+    pub max_width: i32,
 }
 
 /// Layout lookups resolved for one script.
@@ -241,6 +245,11 @@ impl Font {
                 n if n > 0 => n,
                 _ => upem / 20,
             },
+            average_width: match get(os2, 2) {
+                n if n > 0 => n,
+                _ => i32::from(self.advance(self.glyph('x'))),
+            },
+            max_width: (get(head, 40) - get(head, 36)).max(0),
         }
     }
 
