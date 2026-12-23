@@ -9,12 +9,12 @@ use sho_gfx::display::{
 use sho_gfx::geom::Rect;
 use sho_guest::dom_client::{DomError, PeerResult};
 
-use crate::engine::{Frag, FragKind};
+use crate::engine::{Bullet, Frag, FragKind};
 use crate::fonts::FontSet;
 use crate::inline::TextRun;
-use crate::scene::{NodeIx, Scene, Step, escaped_opacity, inner_radii, px_rect, radii};
+use crate::scene::{NodeIx, Scene, Step, escaped_opacity, inner_radii, px_rect, radii, snap};
 use crate::style::{Display, ObjectFit, Style};
-use crate::tree::{Control, Kind, Natural, Tree};
+use crate::tree::{BoxNode, Control, Kind, Natural, Tree};
 use crate::unit::{Au, Sides};
 use crate::value::{Area, Background, BackgroundSize, Direction, Gradient, Image};
 
@@ -58,9 +58,6 @@ pub fn paint(input: &Input<'_>) -> PeerResult<Vec<u8>> {
     p.canvas();
     let mut skip: Option<NodeIx> = None;
     for step in input.scene.order(input.tree) {
-        if p.out.bytes.len() > MAX_BYTES {
-            return Err(DomError::Limit);
-        }
         match step {
             Step::Enter(ix) if skip.is_none() => {
                 if !p.enter(ix) {
@@ -78,12 +75,20 @@ pub fn paint(input: &Input<'_>) -> PeerResult<Vec<u8>> {
             Step::Text(ix) if skip.is_none() => p.text(ix),
             _ => {}
         }
+        if p.full() {
+            return Err(DomError::Limit);
+        }
     }
     p.close_to(0);
     Ok(p.out.bytes)
 }
 
 impl Painter<'_> {
+    /// Whether the list reached the size its reader accepts.
+    fn full(&self) -> bool {
+        self.out.bytes.len() > MAX_BYTES
+    }
+
     fn pop(&mut self) {
         self.out.push(&Command::Pop);
         self.depth -= 1;
@@ -131,7 +136,7 @@ impl Painter<'_> {
             }
             let c_ref = &self.input.scene.clips[c - 1];
             self.out.push(&Command::PushClip {
-                rect: c_ref.rect,
+                rect: snap(c_ref.rect),
                 radii: c_ref.radii,
             });
             self.depth += 1;
@@ -190,17 +195,17 @@ impl Painter<'_> {
         let scene = self.input.scene;
         let n = &scene.nodes[owner];
         let view = &scene.nodes[0];
-        let area = px_rect(
+        let area = snap(px_rect(
             Au::ZERO,
             Au::ZERO,
             view.extent.0.max(view.frag.w),
             view.extent.1.max(view.frag.h),
-        );
+        ));
         let style = &self.input.tree.boxes[n.frag.id].style;
         self.fill(area, &[0.0; 8], style.background);
         let root = scene.nodes[0].children.first().copied().unwrap_or(owner);
         let r = &scene.nodes[root];
-        let origin = px_rect(r.x, r.y, r.frag.w, r.frag.h);
+        let origin = snap(px_rect(r.x, r.y, r.frag.w, r.frag.h));
         for layer in style.rare.backgrounds.iter().rev() {
             self.layer(layer, &origin, &area, &[0.0; 8]);
         }
@@ -255,8 +260,12 @@ impl Painter<'_> {
         self.sync(n.clip);
         let (above, below) = frag.undecorated;
         let (y, h) = (n.y + above, frag.h - above - below);
-        let rect = px_rect(n.x, y, frag.w, h);
+        let rect = snap(px_rect(n.x, y, frag.w, h));
         let mut corners = radii(style, frag.w, h);
+        let native = is_native(node);
+        if native {
+            corners = [2.0; 8];
+        }
         if let FragKind::Inline { first, last } = frag.kind {
             if !first {
                 (corners[0], corners[1], corners[6], corners[7]) = (0.0, 0.0, 0.0, 0.0);
@@ -278,7 +287,17 @@ impl Painter<'_> {
             let color = s.color.unwrap_or(style.text.color);
             self.shadow(&inside, &inside_radii, s, color);
         }
-        self.sided_border(ix, style, frag, &rect, &corners);
+        if native {
+            self.out.push(&Command::Border {
+                rect,
+                radii: corners,
+                widths: [1.0; 4],
+                colors: [CONTROL_GRAY; 4],
+                styles: [LineStyle::Solid; 4],
+            });
+        } else {
+            self.sided_border(ix, style, frag, &rect, &corners);
+        }
         if let Some(Control::Check { radio, checked }) = node.control {
             self.check(&rect, radio, checked);
         }
@@ -346,7 +365,7 @@ impl Painter<'_> {
             return;
         };
         let l = &scene.nodes[legend];
-        let gap = px_rect(l.x, l.y, l.frag.w, l.frag.h);
+        let gap = snap(px_rect(l.x, l.y, l.frag.w, l.frag.h));
         let below = gap.bottom().max(rect.y);
         let tall = rect.bottom() - rect.y;
         for part in [
@@ -384,10 +403,17 @@ impl Painter<'_> {
         if collapsed_table || colors.iter().all(|c| c.alpha() == 0) {
             return;
         }
+        let (mut rect, mut widths) = (*rect, frag.border.px());
+        if frag.collapsed.is_some() {
+            // Each cell owns half of a shared line but paints all of it, since
+            // halves would fall between pixels.
+            rect = snap(rect.inset(widths.map(|w| -w)));
+            widths = widths.map(|w| w * 2.0);
+        }
         self.out.push(&Command::Border {
-            rect: *rect,
+            rect,
             radii: *radii,
-            widths: frag.border.px(),
+            widths,
             colors,
             styles,
         });
@@ -483,6 +509,9 @@ impl Painter<'_> {
         let tile_radii = if single { *radii } else { [0.0; 8] };
         for row in 0..ny as u32 {
             for col in 0..nx as u32 {
+                if self.full() {
+                    break;
+                }
                 let tile = Rect::new(fx + col as f32 * w, fy + row as f32 * h, w, h);
                 match image {
                     Image::Linear(g) => self.gradient(g, tile, &tile_radii),
@@ -568,7 +597,7 @@ impl Painter<'_> {
         radii: &Radii,
     ) {
         let edges = frag.border + frag.padding;
-        let content = rect.inset(edges.px());
+        let content = snap(rect.inset(edges.px()));
         let (Some(w), Some(h)) = (natural.width, natural.height) else {
             return;
         };
@@ -617,14 +646,19 @@ impl Painter<'_> {
     fn text(&mut self, ix: NodeIx) {
         let n = &self.input.scene.nodes[ix];
         let node = &self.input.tree.boxes[n.frag.id];
-        let FragKind::Text(run) = &n.frag.kind else {
-            return;
-        };
         let t = &node.style.text;
         if !t.visible || t.size <= 0.0 {
             return;
         }
         self.sync(n.clip);
+        let run = match &n.frag.kind {
+            FragKind::Text(run) => run,
+            FragKind::Bullet(shape, ascent) => {
+                self.bullet(ix, *shape, *ascent);
+                return;
+            }
+            _ => return,
+        };
         let (x, y) = (n.x.to_f32(), (n.y + run.baseline).to_f32());
         // Blurred text shadows have no display-list form and are left out.
         for s in t.shadows.iter().rev().filter(|s| s.blur == 0.0) {
@@ -633,6 +667,31 @@ impl Painter<'_> {
         self.decorate(ix, x, y, run, false);
         self.glyphs(run, x, y, t.color);
         self.decorate(ix, x, y, run, true);
+    }
+
+    fn bullet(&mut self, ix: NodeIx, shape: Bullet, ascent: Au) {
+        let n = &self.input.scene.nodes[ix];
+        let text = &self.input.tree.boxes[n.frag.id].style.text;
+        let side = Bullet::side(ascent);
+        let ascent = ascent.round();
+        let drop = Au::px(3 * (ascent - ascent * 2 / 3) / 2);
+        let rect = snap(px_rect(n.x + Au::px(1), n.y + drop, side, side));
+        let round = [if matches!(shape, Bullet::Square) {
+            0.0
+        } else {
+            rect.w / 2.0
+        }; 8];
+        if matches!(shape, Bullet::Circle) {
+            self.out.push(&Command::Border {
+                rect,
+                radii: round,
+                widths: [1.0; 4],
+                colors: [text.color; 4],
+                styles: [LineStyle::Solid; 4],
+            });
+        } else {
+            self.fill(rect, &round, text.color);
+        }
     }
 
     fn glyphs(&mut self, run: &TextRun, x: f32, y: f32, color: Color) {
@@ -674,7 +733,9 @@ impl Painter<'_> {
             if d.underline || d.overline || d.through {
                 let size = node.style.text.size as f32;
                 let color = d.color.unwrap_or(node.style.text.color);
-                let thick = d.thickness.map_or(size / 10.0, |t| t as f32).max(1.0);
+                let thick = d.thickness.map_or(size / 10.0, |t| t as f32);
+                // Whole pixels keep lines sharp, as in Chromium.
+                let thick = thick.floor().max(1.0);
                 let ascent = run.baseline.to_f32();
                 let lines = [
                     (
@@ -685,7 +746,7 @@ impl Painter<'_> {
                     (d.through && over, baseline - ascent / 3.0 - thick / 2.0),
                 ];
                 for (_, y) in lines.into_iter().filter(|l| l.0) {
-                    let rect = Rect::new(x, y, width, thick);
+                    let rect = Rect::new(x, (y + 0.5).floor(), width, thick);
                     if d.dashed {
                         self.out.push(&Command::Border {
                             rect,
@@ -705,4 +766,15 @@ impl Painter<'_> {
             }
         }
     }
+}
+
+/// Whether a control still has the 3D border of the user-agent stylesheet,
+/// which stands for the platform's own look.
+fn is_native(node: &BoxNode) -> bool {
+    matches!(node.control, Some(Control::Input { .. } | Control::Button))
+        && node
+            .style
+            .border_style
+            .iter()
+            .all(|s| matches!(s, LineStyle::Inset | LineStyle::Outset))
 }

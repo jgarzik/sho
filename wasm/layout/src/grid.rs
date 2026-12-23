@@ -14,6 +14,8 @@ use crate::value::{split_commas, split_ws};
 
 /// Most tracks on one axis and largest accepted line number.
 const MAX_TRACKS: usize = 1000;
+/// Memory for the line names of one track list, counting repetitions.
+const MAX_NAME_BYTES: usize = 1 << 18;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Breadth {
@@ -46,6 +48,8 @@ pub struct Template {
     tracks: Vec<(Vec<String>, TrackSize)>,
     /// Names of the final line.
     tail: Vec<String>,
+    /// Memory charged for line names, against [`MAX_NAME_BYTES`].
+    name_bytes: usize,
     /// Range of `tracks` repeated to fill the container, and whether empty
     /// repetitions collapse (`auto-fit`).
     auto: Option<(usize, usize, bool)>,
@@ -105,12 +109,13 @@ impl Template {
 
     fn extend(&mut self, s: &str, top: bool) {
         for token in split_brackets(s) {
-            if self.tracks.len() >= MAX_TRACKS {
+            if self.full() {
                 return;
             }
             if let Some(names) = token.strip_prefix('[') {
-                let names = names.trim_end_matches(']').split_ascii_whitespace();
-                self.tail.extend(names.map(str::to_owned));
+                for name in names.trim_end_matches(']').split_ascii_whitespace() {
+                    self.name(name);
+                }
             } else if let Some(args) = token
                 .strip_prefix("repeat(")
                 .and_then(|t| t.strip_suffix(')'))
@@ -119,22 +124,56 @@ impl Template {
                 let Some((count, list)) = args.split_once(',') else {
                     continue;
                 };
-                match count.trim() {
+                let mut unit = Self::default();
+                unit.extend(list, false);
+                // A repetition without a track size is invalid.
+                if unit.tracks.is_empty() {
+                    continue;
+                }
+                let from = self.tracks.len();
+                let count = match count.trim() {
                     kind @ ("auto-fill" | "auto-fit") => {
-                        let from = self.tracks.len();
-                        self.extend(list, false);
-                        self.auto = Some((from, self.tracks.len(), kind == "auto-fit"));
+                        let to = (from + unit.tracks.len()).min(MAX_TRACKS);
+                        self.auto = Some((from, to, kind == "auto-fit"));
+                        1
                     }
-                    n => {
-                        for _ in 0..n.parse::<usize>().unwrap_or(0).min(MAX_TRACKS) {
-                            self.extend(list, false);
-                        }
+                    n => n.parse().unwrap_or(0),
+                };
+                for _ in 0..count {
+                    if !self.append(&unit) {
+                        return;
                     }
                 }
             } else if let Some(t) = track(token) {
                 self.tracks.push((std::mem::take(&mut self.tail), t));
             }
         }
+    }
+
+    fn full(&self) -> bool {
+        self.tracks.len() >= MAX_TRACKS || self.name_bytes >= MAX_NAME_BYTES
+    }
+
+    /// Names the line after the last track.
+    fn name(&mut self, name: &str) {
+        self.name_bytes += name.len() + size_of::<String>();
+        if self.name_bytes < MAX_NAME_BYTES {
+            self.tail.push(name.to_owned());
+        }
+    }
+
+    /// Adds the tracks of `unit`, or returns false once the list is full.
+    fn append(&mut self, unit: &Self) -> bool {
+        for (names, size) in &unit.tracks {
+            if self.full() {
+                return false;
+            }
+            names.iter().for_each(|n| self.name(n));
+            self.tracks
+                .push((std::mem::take(&mut self.tail), size.clone()));
+        }
+        unit.tail.iter().for_each(|n| self.name(n));
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1132,5 +1171,16 @@ mod tests {
         ] {
             assert_eq!(Placement::parse(s), want, "{s}");
         }
+    }
+
+    #[test]
+    fn repetitions_cannot_multiply_line_names() {
+        let names = "[abcdefgh] ".repeat(2000);
+        // A repetition without a track size is invalid.
+        let t = Template::parse(&format!("repeat(1000, {names})"));
+        assert!(t.is_empty() && t.tail.is_empty());
+        let t = Template::parse(&format!("repeat(1000, {names} 1px)"));
+        let count: usize = t.tracks.iter().map(|(n, _)| n.len()).sum();
+        assert!((2000..20_000).contains(&count), "{count}");
     }
 }

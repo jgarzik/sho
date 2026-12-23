@@ -61,6 +61,53 @@ pub enum FragKind {
     /// Slice of an inline box around a block-level child; paints nothing.
     Wrapper,
     Text(Rc<TextRun>),
+    /// List bullet drawn as a shape, for a font with this ascent.
+    Bullet(Bullet, Au),
+}
+
+impl FragKind {
+    /// Content painted with the text around it.
+    pub fn is_text(&self) -> bool {
+        matches!(self, Self::Text(_) | Self::Bullet(..))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Bullet {
+    Disc,
+    Circle,
+    Square,
+}
+
+impl Bullet {
+    pub fn of(list_type: &str) -> Option<Self> {
+        Some(match list_type {
+            "disc" => Self::Disc,
+            "circle" => Self::Circle,
+            "square" => Self::Square,
+            _ => return None,
+        })
+    }
+
+    /// Bullet box beside content `width` wide and its position there, sized
+    /// and spaced like Chromium's.
+    pub fn place(self, id: BoxId, ascent: Au, height: Au, width: Au, rtl: bool) -> (Au, Frag) {
+        const GAP: Au = Au::px(9);
+        let offset = Au::px(ascent.round() * 2 / 3);
+        let kind = FragKind::Bullet(self, ascent);
+        let frag = Frag::new(id, Self::side(ascent) + Au::px(2), height, kind);
+        let x = if rtl {
+            width + offset + GAP - frag.w
+        } else {
+            -offset - GAP
+        };
+        (x, frag)
+    }
+
+    /// Side of the shape for a font with this ascent.
+    pub fn side(ascent: Au) -> Au {
+        Au::px((ascent.round() * 2 / 3 + 1) / 2)
+    }
 }
 
 #[derive(Clone, Debug)]

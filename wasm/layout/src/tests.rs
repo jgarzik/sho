@@ -551,3 +551,61 @@ fn mutated_pages_never_panic() {
         }
     }
 }
+
+#[test]
+fn floats_at_the_coordinate_limit_do_not_stall_lines() {
+    // Enough offsets and floats to span the whole range of coordinates, so
+    // that positions relative to the innermost block saturate.
+    let open = "<div style='border-top: 1px solid; margin-top: -1e30px'>".repeat(6);
+    let floats = "<div style='float: left; width: 90%; height: 1e30px'></div>".repeat(12);
+    let word = "w".repeat(80);
+    for inner in [
+        word.clone(),
+        format!("<table width=500><tr><td>{word}</table>"),
+    ] {
+        poke(&mut page("", &format!("{open}{floats}{inner}")));
+    }
+}
+
+#[test]
+fn floats_follow_a_block_pulled_up_by_a_negative_margin() {
+    let p = page(
+        "#f { float: left; width: 10px; height: 10px }",
+        "<div style='height: 50px'></div>\
+         <div style='display: flow-root'><div style='margin-top: -20px'><div id=f></div>x</div></div>",
+    );
+    assert_eq!(p.rect("f"), [0.0, 30.0, 10.0, 10.0]);
+}
+
+#[test]
+fn one_element_cannot_exceed_the_display_list_limit() {
+    let tiny = "linear-gradient(red, blue) 0 0 / 4px 4px,".repeat(31);
+    let p = page(
+        &format!("i {{ display: block; height: 600px; background: {tiny} red }}"),
+        "<i></i>",
+    );
+    assert_eq!(p.layout.paint().err(), Some(DomError::Limit));
+}
+
+#[test]
+fn painted_boxes_sit_on_whole_pixels() {
+    let p = page(
+        "div { margin: 0.3px 0 0 0.6px; width: 10.2px; height: 5px; background: #010203 } \
+         td { border: 1px solid #040506 } table { border-collapse: collapse; margin: 0.4px }",
+        "<div></div><ul><li>x</ul><table><tr><td>a<td>b</table>",
+    );
+    let mut borders = 0;
+    for c in p.paint() {
+        let (Command::Fill { rect, .. } | Command::Border { rect, .. }) = c else {
+            continue;
+        };
+        for edge in [rect.x, rect.y, rect.right(), rect.bottom()] {
+            assert_eq!(edge, edge.round(), "{rect:?}");
+        }
+        if let Command::Border { widths, .. } = c {
+            assert_eq!(widths, [1.0; 4], "a shared line is painted whole");
+            borders += 1;
+        }
+    }
+    assert_eq!(borders, 2);
+}

@@ -30,6 +30,7 @@ struct Row {
 }
 
 /// Table structure, independent of sizes.
+#[derive(Default)]
 struct Grid {
     captions: Vec<BoxId>,
     groups: Vec<BoxId>,
@@ -78,16 +79,17 @@ fn share(sizes: &mut [Au], extra: Au, weights: &[f64]) {
     }
 }
 
+impl Grid {
+    /// Gives the next `span` columns the style of box `id`.
+    fn add_columns(&mut self, id: BoxId, span: u32) {
+        let len = (self.cols.len() + span as usize).min(MAX_COLUMNS);
+        self.cols.resize(len, Some(id));
+    }
+}
+
 impl Engine<'_> {
     fn table_grid(&self, id: BoxId) -> Grid {
-        let mut g = Grid {
-            captions: Vec::new(),
-            groups: Vec::new(),
-            rows: Vec::new(),
-            cells: Vec::new(),
-            columns: 0,
-            cols: Vec::new(),
-        };
+        let mut g = Grid::default();
         let (mut head, mut body, mut foot) = (Vec::new(), Vec::new(), Vec::new());
         for &c in &self.node(id).children {
             let node = self.node(c);
@@ -96,27 +98,19 @@ impl Engine<'_> {
                 Display::HeaderGroup if head.is_empty() => head.push(c),
                 Display::FooterGroup if foot.is_empty() => foot.push(c),
                 d if d.is_row_group() => body.push(c),
-                Display::Column => {
-                    for _ in 0..node.col_span {
-                        g.cols.push(Some(c));
-                    }
-                }
+                Display::Column => g.add_columns(c, node.col_span),
                 Display::ColumnGroup if node.children.is_empty() => {
-                    for _ in 0..node.col_span {
-                        g.cols.push(Some(c));
-                    }
+                    g.add_columns(c, node.col_span);
                 }
                 Display::ColumnGroup => {
                     for &col in &node.children {
-                        for _ in 0..self.node(col).col_span {
-                            g.cols.push(Some(col));
-                        }
+                        g.add_columns(col, self.node(col).col_span);
                     }
                 }
                 _ => {}
             }
         }
-        g.cols.truncate(MAX_COLUMNS);
+
         g.columns = g.cols.len();
         for group in head.into_iter().chain(body).chain(foot) {
             let first = g.rows.len();
@@ -831,7 +825,7 @@ impl Engine<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Column, Engine};
+    use super::{Column, Engine, Grid, MAX_COLUMNS};
     use crate::unit::Au;
 
     #[test]
@@ -855,5 +849,16 @@ mod tests {
         // Percentages and fixed widths are met; the rest goes to `auto`.
         let w = Engine::column_widths(&columns, Au::px(400));
         assert_eq!(w, [Au::px(250), Au::px(50), Au::px(100)]);
+    }
+
+    #[test]
+    fn column_spans_never_exceed_the_column_limit() {
+        let mut g = Grid::default();
+        for id in 0..5 {
+            g.add_columns(id, 700);
+            assert!(g.cols.len() <= MAX_COLUMNS);
+        }
+        assert_eq!(g.cols.len(), MAX_COLUMNS);
+        assert_eq!((g.cols[699], g.cols[700]), (Some(0), Some(1)));
     }
 }

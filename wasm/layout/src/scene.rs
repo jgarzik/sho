@@ -84,6 +84,25 @@ pub fn px_rect(x: Au, y: Au, w: Au, h: Au) -> Rect {
     Rect::new(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
 }
 
+/// Moves the edges of `r` to whole pixels, as Chromium does before painting a
+/// box. Boxes with any extent stay at least a pixel wide.
+pub fn snap(r: Rect) -> Rect {
+    let axis = |at: f32, len: f32| {
+        let from = (at + 0.5).floor();
+        let size = (at + len + 0.5).floor() - from;
+        (
+            from,
+            if size == 0.0 && len > 1.0 / 16.0 {
+                1.0
+            } else {
+                size
+            },
+        )
+    };
+    let ((x, w), (y, h)) = (axis(r.x, r.w), axis(r.y, r.h));
+    Rect::new(x, y, w, h)
+}
+
 /// Used corner radii for a `w` by `h` border box, scaled down so adjacent
 /// corners never overlap.
 pub fn radii(style: &Style, w: Au, h: Au) -> Radii {
@@ -234,7 +253,7 @@ impl Scene {
         }
         let ix = self.nodes.len();
         // A list marker is text without being its item's box.
-        if node.node != 0 && (node.is_text() || !matches!(frag.kind, FragKind::Text(_))) {
+        if node.node != 0 && (node.is_text() || !frag.kind.is_text()) {
             self.by_node.entry(node.node).or_default().push(ix);
         }
         let mut inner = o;
@@ -288,7 +307,7 @@ impl Scene {
             let n = &self.nodes[child];
             let (mut w, mut h) = (c.frag.w, c.frag.h);
             let child_style = &tree.boxes[c.frag.id].style;
-            let holds = matches!(c.frag.kind, FragKind::Text(_)) || !child_style.clips();
+            let holds = c.frag.kind.is_text() || !child_style.clips();
             if holds {
                 (w, h) = (w.max(n.extent.0), h.max(n.extent.1));
             }
@@ -446,7 +465,7 @@ impl Order<'_> {
     /// box that only paints atomically.
     fn layer(&self, ix: NodeIx) -> Option<(i32, bool)> {
         let (n, node) = self.info(ix);
-        if matches!(n.frag.kind, FragKind::Text(_) | FragKind::Wrapper) {
+        if n.frag.kind.is_text() || matches!(n.frag.kind, FragKind::Wrapper) {
             return None;
         }
         let s = &node.style;
@@ -535,7 +554,7 @@ impl Order<'_> {
             }
             let (n, node) = self.info(c);
             match n.frag.kind {
-                FragKind::Text(_) => {
+                FragKind::Text(_) | FragKind::Bullet(..) => {
                     if phase == Phase::Inlines {
                         out.push(Step::Text(c));
                     }

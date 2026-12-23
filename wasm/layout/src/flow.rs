@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::engine::{Body, Child, Engine, Frag, FragKind, Frame, Oof, Space};
+use crate::engine::{Body, Bullet, Child, Engine, Frag, FragKind, Frame, Oof, Space};
 use crate::inline::TextRun;
 use crate::style::{Clear, Display, Float, TextAlign};
 use crate::tree::{BoxId, Control, Kind};
@@ -28,7 +28,7 @@ pub struct Floats {
     /// Lowest bottom edge of left and right floats.
     bottoms: [Option<Au>; 2],
     /// Top of the latest float; later floats may not rise above it.
-    last_top: Au,
+    last_top: Option<Au>,
 }
 
 impl Floats {
@@ -51,6 +51,12 @@ impl Floats {
         self.rects.iter().map(|r| r.y1).filter(|b| *b > y).min()
     }
 
+    /// [`Self::next_bottom`] relative to a block at `by`. Always past `y`, so
+    /// loops end even where coordinates saturate.
+    pub fn below(&self, by: Au, y: Au) -> Option<Au> {
+        self.next_bottom(by + y).map(|b| b - by).filter(|b| *b > y)
+    }
+
     /// Lowest edge `clear` must pass.
     pub fn clear(&self, clear: Clear) -> Option<Au> {
         match clear {
@@ -67,7 +73,7 @@ impl Floats {
 
     /// Places a float at `y` or below and returns its margin-box corner.
     fn place(&mut self, left: bool, w: Au, h: Au, y: Au, x0: Au, x1: Au) -> (Au, Au) {
-        let mut y = y.max(self.last_top);
+        let mut y = self.last_top.map_or(y, |top| y.max(top));
         let (lo, hi) = loop {
             let (lo, hi) = self.band(y, h, x0, x1);
             if w <= hi - lo || (lo == x0 && hi == x1) {
@@ -79,7 +85,7 @@ impl Floats {
             }
         };
         let x = if left { lo } else { hi - w };
-        self.last_top = y;
+        self.last_top = Some(y);
         if self.rects.len() >= MAX_ACTIVE_FLOATS {
             self.rects.retain(|r| r.y1 > y);
         }
@@ -427,8 +433,8 @@ impl Engine<'_> {
             if free || frag.w <= hi - lo {
                 return (self.align_block(id, c.id, frag.w, lo, hi), y, frag);
             }
-            match floats.next_bottom(c.by + y) {
-                Some(b) => y = b - c.by,
+            match floats.below(c.by, y) {
+                Some(b) => y = b,
                 None => return (lo, y, frag),
             }
         }
@@ -504,25 +510,29 @@ impl Engine<'_> {
             *height = (*height).max(line);
             cur.baselines = Some((baseline, baseline));
         }
-        let (full, glyphs) = self.text_run(id, text);
-        // A bullet's box ends before the space that sets it off the text.
-        let bullet = text.strip_suffix(' ').filter(|s| s.chars().count() == 1);
-        let run = match bullet {
-            Some(b) => self.text_run(id, b),
-            None => (full, glyphs),
-        };
+        let height = font.ascent + font.descent;
+        let y = baseline - font.ascent;
+        let text_style = &self.style(id).text;
+        if let Some(shape) = Bullet::of(&text_style.list_type) {
+            let (x, frag) = shape.place(id, font.ascent, height, width, text_style.rtl);
+            let frag = Rc::new(frag);
+            cur.children.push(Child { x, y, frag });
+            return;
+        }
+        let run = self.text_run(id, text);
+
         let x = if self.style(id).text.rtl {
-            width + full - run.0
+            width
         } else {
-            -full
+            -run.0
         };
         cur.children.push(Child {
             x,
-            y: baseline - font.ascent,
+            y,
             frag: Rc::new(Frag::new(
                 id,
                 run.0,
-                font.ascent + font.descent,
+                height,
                 FragKind::Text(Rc::new(TextRun {
                     glyphs: run.1,
                     baseline: font.ascent,

@@ -656,8 +656,8 @@ impl Engine<'_> {
             let line = loop {
                 match self.scan(&ifc, pos, c, floats, y, start_indent, cur, &mut placed) {
                     Scan::Line(line) => break line,
-                    Scan::TooNarrow => match floats.next_bottom(c.by + y) {
-                        Some(b) => y = b - c.by,
+                    Scan::TooNarrow => match floats.below(c.by, y) {
+                        Some(b) => y = b,
                         // Unreachable while a float narrows the band.
                         None => {
                             break Line {
