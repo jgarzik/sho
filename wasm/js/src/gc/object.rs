@@ -179,6 +179,8 @@ pub enum JsFunction {
         is_constructor: bool,
         name: SymId,
     },
+    /// Tier-0 bytecode function (cold scripts, `eval`, or cold lazy functions).
+    Bytecode(Box<crate::vm::BytecodeFnData>),
 }
 
 /// Iteration kind for built-in ES6 collection iterators.

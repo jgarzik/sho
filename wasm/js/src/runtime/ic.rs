@@ -32,6 +32,8 @@ pub struct LazyFuncEntry {
     pub is_constructor: bool,
     pub in_static_class_member: bool,
     pub compiled: Option<LazyFuncCompiled>,
+    /// Cached Tier-0 bytecode module for cold lazy invocations prior to WASM tier-up.
+    pub bytecode: Option<std::rc::Rc<crate::vm::BytecodeModule>>,
 }
 
 /// Per-function metadata emitted alongside a compiled JS-to-WASM script module.

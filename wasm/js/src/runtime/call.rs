@@ -24,6 +24,115 @@ impl Runtime {
         self.exiting
     }
 
+    /// Attempts to delazify a cold lazy function to Tier-0 bytecode first,
+    /// patching `fn_ref` in place to [`JsFunction::Bytecode`]. Returns `Ok(Some(bf))`
+    /// if handled in Tier-0, `Ok(None)` if it should compile straight to WASM, or
+    /// `Err(JsThrow)` on parse/compile error.
+    fn try_delazify_fn_to_bytecode(
+        &mut self,
+        fn_ref: GcRef,
+        cf: crate::gc::CompiledFnData,
+    ) -> JsResult<Option<Box<crate::vm::BytecodeFnData>>> {
+        let parent_script_id = cf.script_id;
+        let lazy_idx = cf.table_slot;
+
+        // If a sibling already promoted this lazy entry to WASM, stay on WASM.
+        let existing_wasm = self
+            .scripts
+            .get(parent_script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.lazy_funcs.get(lazy_idx as usize))
+            .and_then(|e| e.compiled)
+            .is_some_and(|c| {
+                self.scripts
+                    .get(c.child_script_id as usize)
+                    .and_then(|s| s.as_ref())
+                    .is_some_and(|s| s.mod_id == c.mod_id)
+            });
+        if existing_wasm {
+            return Ok(None);
+        }
+
+        // Reuse cached Tier-0 bytecode if still cold; if already hot, promote to WASM.
+        let cached_bm = self
+            .scripts
+            .get(parent_script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.lazy_funcs.get(lazy_idx as usize))
+            .and_then(|e| e.bytecode.clone());
+
+        let module = if let Some(bm) = cached_bm {
+            if bm.funcs[0].hotness.get() >= crate::vm::TIER0_TIERUP_HOTNESS {
+                return Ok(None);
+            }
+            bm
+        } else {
+            let saved_sp = self.shadow.sp();
+            self.root_push(JsValue::from_object(fn_ref))?;
+            self.active_scripts.push(parent_script_id);
+            let res = crate::vm::try_compile_lazy_entry(self, parent_script_id, lazy_idx);
+            self.active_scripts.pop();
+            self.shadow.pop_to(saved_sp);
+            match res {
+                None => return Ok(None),
+                Some(Err(JsThrow)) => return Err(JsThrow),
+                Some(Ok(bm)) => bm,
+            }
+        };
+
+        let bf = Box::new(crate::vm::BytecodeFnData {
+            module,
+            func_idx: 0,
+            env: cf.env(),
+            parent_lazy: Some((parent_script_id, lazy_idx)),
+            name: cf.name,
+            arity: cf.arity,
+            is_strict: cf.is_strict(),
+            is_arrow: cf.is_arrow(),
+            is_constructor: cf.is_constructor(),
+        });
+        if let ObjectKind::Function(slot) = &mut self.heap.get_object_mut(fn_ref).kind {
+            *slot = JsFunction::Bytecode(bf.clone());
+        }
+        Ok(Some(bf))
+    }
+
+    /// Promotes a hot [`JsFunction::Bytecode`] closure (with `parent_lazy`) to
+    /// compiled WASM and patches `fn_ref` in place to [`JsFunction::Compiled`].
+    fn promote_bytecode_fn(
+        &mut self,
+        fn_ref: GcRef,
+        bf: &crate::vm::BytecodeFnData,
+        parent_script_id: u32,
+        lazy_idx: u32,
+    ) -> JsResult<crate::gc::CompiledFnData> {
+        let mut flags = crate::gc::CompiledFnData::FLAG_LAZY;
+        if bf.is_strict {
+            flags |= crate::gc::CompiledFnData::FLAG_STRICT;
+        }
+        if bf.is_arrow {
+            flags |= crate::gc::CompiledFnData::FLAG_ARROW;
+        }
+        if bf.is_constructor {
+            flags |= crate::gc::CompiledFnData::FLAG_CONSTRUCTOR;
+        }
+        let synthetic = crate::gc::CompiledFnData {
+            script_id: parent_script_id,
+            table_slot: lazy_idx,
+            env_raw: bf.env.map_or(u32::MAX, |e| e.0),
+            fast_table_slot: u32::MAX,
+            arity: bf.arity,
+            fast_arity: 0xFF,
+            flags,
+            name: bf.name,
+        };
+        let compiled = self.ensure_compiled_fn(fn_ref, synthetic)?;
+        if let ObjectKind::Function(slot) = &mut self.heap.get_object_mut(fn_ref).kind {
+            *slot = JsFunction::Compiled(compiled);
+        }
+        Ok(compiled)
+    }
+
     /// Compiles a lazily pre-parsed function on first invocation (or reuses a
     /// live compilation already triggered by a sibling closure) and patches
     /// `fn_ref`'s [`CompiledFnData`] in place.
@@ -210,6 +319,11 @@ impl Runtime {
                     self.call_value(JsValue::from_object(b.target), b.bound_this, &combined)
                 }
                 JsFunction::Compiled(cf) => {
+                    if cf.is_lazy()
+                        && let Some(bf) = self.try_delazify_fn_to_bytecode(fn_ref, cf)?
+                    {
+                        return crate::vm::call_bytecode_fn(self, &bf, this_arg, args);
+                    }
                     let cf = if cf.is_lazy() {
                         self.ensure_compiled_fn(fn_ref, cf)?
                     } else {
@@ -637,6 +751,38 @@ impl Runtime {
                 JsFunction::WasmExportFn(w) => {
                     crate::wasm_api::call_wasm_export_fn(self, w.table_slot, &w.sig, args)
                 }
+                JsFunction::Bytecode(bf) => {
+                    if let Some((parent_script_id, lazy_idx)) = bf.parent_lazy
+                        && bf.module.funcs[bf.func_idx as usize].hotness.get()
+                            >= crate::vm::TIER0_TIERUP_HOTNESS
+                    {
+                        let cf =
+                            self.promote_bytecode_fn(fn_ref, &bf, parent_script_id, lazy_idx)?;
+                        let effective_this =
+                            if !cf.is_strict() && !cf.is_arrow() && !this_arg.is_object() {
+                                self.bind_sloppy_this(this_arg)
+                            } else {
+                                this_arg
+                            };
+                        let pushed_nt = !cf.is_arrow();
+                        if pushed_nt {
+                            self.new_target_stack.push(JsValue::UNDEFINED);
+                        }
+                        let call_res = self.invoke_compiled(
+                            cf.script_id,
+                            cf.table_slot,
+                            effective_this,
+                            args,
+                            cf.env(),
+                        );
+                        if pushed_nt {
+                            self.new_target_stack.pop();
+                        }
+                        call_res
+                    } else {
+                        crate::vm::call_bytecode_fn(self, &bf, this_arg, args)
+                    }
+                }
             }
         })();
         self.shadow.pop_to(call_saved_sp);
@@ -798,6 +944,11 @@ impl Runtime {
                     self.construct_value_with_new_target(target_val, &combined, next_nt)
                 }
                 JsFunction::Compiled(cf) => {
+                    if cf.is_lazy()
+                        && let Some(bf) = self.try_delazify_fn_to_bytecode(fn_ref, cf)?
+                    {
+                        return crate::vm::construct_bytecode_fn(self, &bf, new_target, args);
+                    }
                     let cf = if cf.is_lazy() {
                         self.ensure_compiled_fn(fn_ref, cf)?
                     } else {
@@ -811,6 +962,25 @@ impl Runtime {
                         cf.is_constructor(),
                         args,
                     )
+                }
+                JsFunction::Bytecode(bf) => {
+                    if let Some((parent_script_id, lazy_idx)) = bf.parent_lazy
+                        && bf.module.funcs[bf.func_idx as usize].hotness.get()
+                            >= crate::vm::TIER0_TIERUP_HOTNESS
+                    {
+                        let cf =
+                            self.promote_bytecode_fn(fn_ref, &bf, parent_script_id, lazy_idx)?;
+                        self.construct_compiled(
+                            new_target,
+                            cf.script_id,
+                            cf.table_slot,
+                            cf.env(),
+                            cf.is_constructor(),
+                            args,
+                        )
+                    } else {
+                        crate::vm::construct_bytecode_fn(self, &bf, new_target, args)
+                    }
                 }
                 JsFunction::PromiseResolve { .. }
                 | JsFunction::PromiseAllElement(_)

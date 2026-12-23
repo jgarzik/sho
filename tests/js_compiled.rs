@@ -339,11 +339,18 @@ fn es_recursion_limit_and_default_deny_code_load() {
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
 
     let handle = kernel.spawn(spec).unwrap();
+    // Cold straight-line expressions execute in Tier-0 bytecode without needing `CODE_LOAD`.
     in_tx.send_host(b"1 + 2".to_vec()).unwrap();
+    // Looped scripts require dynamic WASM compilation and fail safely with capability denial.
+    in_tx
+        .send_host(b"let s = 0; for (let i = 0; i < 10; i++) s += i; s;".to_vec())
+        .unwrap();
     drop(in_tx);
 
     let outcome = handle.join();
     assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
+    let reply_tier0 = common::decode_session_reply_text(&out_rx.recv_host().unwrap());
+    assert_eq!(reply_tier0, "3");
     let reply = common::decode_session_reply_text(&out_rx.recv_host().unwrap());
     assert!(
         reply.starts_with("Error: RangeError:"),

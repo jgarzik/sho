@@ -1166,3 +1166,45 @@ fn generational_gc_compiled_write_barriers_survive_minor_collections() {
         r#"["mono-3","poly-0","poly-1","poly-2","arr-idx","arr-push","env-cap"]"#
     );
 }
+
+#[test]
+fn tier0_bytecode_eval_and_lazy_hotness_tierup_preserve_semantics() {
+    let replies = common::eval_js_frames(&[
+        shoken::abi::session::frame_header(shoken::abi::session::REQ_LAZY_FORCE).to_vec(),
+        // 1. Cold Tier-0 direct eval + lazy function that runs cold in Tier-0 then
+        //    promotes to compiled WASM across repeated calls, preserving closure state,
+        //    constructor instances, and `this` binding identically.
+        br#"(() => {
+            let shared = 10;
+            function acc(delta) {
+                shared += delta;
+                return shared;
+            }
+            function Pair(x, y) {
+                this.x = x;
+                this.y = y;
+            }
+            const cold1 = acc(1);
+            const cold2 = acc(2);
+            let sum = 0;
+            for (let i = 0; i < 32; i++) {
+                sum += acc(1);
+            }
+            const pCold = new Pair(3, 4);
+            let pLast = null;
+            for (let i = 0; i < 20; i++) {
+                pLast = new Pair(i, i + 1);
+            }
+            let evalSum = 0;
+            for (let i = 0; i < 10; i++) {
+                evalSum += eval(i + " + shared");
+            }
+            return JSON.stringify([cold1, cold2, shared, sum, pCold.x + pCold.y, pLast.x + pLast.y, evalSum]);
+        })()"#
+            .to_vec(),
+    ]);
+    assert_eq!(replies[0], "ok");
+    // shared starts 10 -> +1=11 (cold1), +2=13 (cold2), then 32 calls: 14..45 (sum=944),
+    // final shared=45; evalSum = sum_{i=0..9}(i + 45) = 45 + 450 = 495.
+    assert_eq!(replies[1], "[11,13,45,944,7,39,495]");
+}

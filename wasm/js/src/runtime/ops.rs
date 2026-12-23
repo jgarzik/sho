@@ -39,6 +39,7 @@ impl Runtime {
         };
         match &self.heap.get_object(r).kind {
             ObjectKind::Function(JsFunction::Compiled(cf)) => cf.is_constructor(),
+            ObjectKind::Function(JsFunction::Bytecode(bf)) => bf.is_constructor,
             ObjectKind::Function(JsFunction::Native { is_constructor, .. })
             | ObjectKind::Function(JsFunction::HostExt { is_constructor, .. }) => *is_constructor,
             ObjectKind::Function(JsFunction::Bound(b)) => {

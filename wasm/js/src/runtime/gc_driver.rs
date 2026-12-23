@@ -43,6 +43,14 @@ impl Runtime {
                 roots.push(r);
             }
         });
+        for &v in &self.vm_stack {
+            if let Some(r) = v.as_gc_root() {
+                roots.push(r);
+            }
+        }
+        for m in &self.vm_active_modules {
+            roots.extend(m.const_strings.iter().copied().map(GcRoot::String));
+        }
         for cell in &self.global_lex_cells {
             if let Some(r) = cell.val.as_gc_root() {
                 roots.push(r);
@@ -74,6 +82,11 @@ impl Runtime {
             roots.extend(script.import_namespaces.iter().copied().map(GcRoot::Object));
             if let Some(m) = script.module_meta {
                 roots.push(GcRoot::Object(m));
+            }
+            for lf in &script.lazy_funcs {
+                if let Some(bm) = &lf.bytecode {
+                    roots.extend(bm.const_strings.iter().copied().map(GcRoot::String));
+                }
             }
         }
         for rec in self.module_records.values() {

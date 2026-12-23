@@ -497,7 +497,7 @@ impl Runtime {
     /// when `this_arg` is not already an object: maps nullish to `global_obj` and
     /// boxes primitives via `ToObject`.
     #[inline]
-    pub(super) fn bind_sloppy_this(&mut self, this_arg: JsValue) -> JsValue {
+    pub(crate) fn bind_sloppy_this(&mut self, this_arg: JsValue) -> JsValue {
         if this_arg.is_nullish() {
             JsValue::from_object(self.global_obj)
         } else {

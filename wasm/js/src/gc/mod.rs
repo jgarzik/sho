@@ -1260,6 +1260,11 @@ impl Heap {
                 ObjectKind::Function(JsFunction::Compiled(cf)) => {
                     out.push(cf.script_id);
                 }
+                ObjectKind::Function(JsFunction::Bytecode(bf)) => {
+                    if let Some((sid, _)) = bf.parent_lazy {
+                        out.push(sid);
+                    }
+                }
                 ObjectKind::Generator(g) if g.status != GenStatus::Completed => {
                     out.push(g.script_id);
                 }
@@ -1466,6 +1471,14 @@ fn trace_object_kind(
                 }
                 if let Some(inst) = w.inst_ref {
                     children.push(GcRoot::Object(inst));
+                }
+            }
+            JsFunction::Bytecode(bf) => {
+                if let Some(e) = bf.env {
+                    children.push(GcRoot::Env(e));
+                }
+                for &sr in &bf.module.const_strings {
+                    children.push(GcRoot::String(sr));
                 }
             }
         },

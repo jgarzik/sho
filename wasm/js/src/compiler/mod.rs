@@ -883,14 +883,13 @@ impl<'a> ModuleCompiler<'a> {
                 outer_envs: outer_snap,
                 module_imports: self.module_imports.clone(),
                 module_ns_imports: self.module_ns_imports.clone(),
-                self_expr_name: if is_fn_expr && !func.is_arrow && !func.is_method {
-                    func.name.clone()
-                } else {
-                    None
-                },
+                self_expr_name: (is_fn_expr && !func.is_arrow && !func.is_method)
+                    .then(|| func.name.clone())
+                    .flatten(),
                 is_constructor,
                 in_static_class_member,
                 compiled: None,
+                bytecode: None,
             });
             return Ok(fn_idx);
         }

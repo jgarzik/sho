@@ -485,12 +485,18 @@ pub struct Runtime {
     pub(crate) host_state: Option<Box<dyn crate::ext::HostState>>,
     /// Set when the host requests an immediate process exit unwind.
     pub(crate) exiting: bool,
+    /// GC-rooted operand + local stack for the selective Tier-0 bytecode VM.
+    pub(crate) vm_stack: Vec<JsValue>,
+    /// Active Tier-0 bytecode modules on the call stack (roots `const_strings`).
+    pub(crate) vm_active_modules: Vec<std::rc::Rc<crate::vm::BytecodeModule>>,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
         for script in self.scripts.drain(..).flatten() {
-            let _ = crate::host::host_module_unload(script.mod_id);
+            if script.mod_id != u32::MAX {
+                let _ = crate::host::host_module_unload(script.mod_id);
+            }
         }
         if self.host_classes.is_empty() {
             return;
@@ -971,6 +977,8 @@ impl Runtime {
             rng_state: crate::host::host_random_u64(),
             host_state: None,
             exiting: false,
+            vm_stack: Vec::new(),
+            vm_active_modules: Vec::new(),
         };
         rt.define_own_data_property(
             rt.intrinsics.string_proto,
@@ -1450,7 +1458,9 @@ impl Runtime {
                 if script.hotness < script.tier_up_threshold {
                     unloaded_unopt = unloaded_unopt.saturating_add(1);
                 }
-                let _ = host_module_unload(script.mod_id);
+                if script.mod_id != u32::MAX {
+                    let _ = host_module_unload(script.mod_id);
+                }
                 *slot = None;
                 if idx < self.script_ic_ptrs.len() {
                     self.script_ic_ptrs[idx] = 0;
