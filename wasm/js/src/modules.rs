@@ -4,12 +4,208 @@ use std::collections::BTreeMap;
 
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use crate::ast::{ExportDefaultKind, ImportSpecifier, Pattern, Program, Stmt, VarKind};
-use crate::gc::{BoundFnData, JsFunction, JsObject, ObjectKind, PropertyAttrs};
+use crate::ast::{
+    ArrayElem, AssignTarget, CallArg, ClassElem, ClassNode, ExportDefaultKind, Expr, ForEachLeft,
+    ForInit, ImportSpecifier, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, VarDeclarator,
+    VarKind,
+};
+use crate::gc::{
+    BoundFnData, JsFunction, JsObject, ObjectKind, PromiseState, PromiseTarget, PropertyAttrs,
+};
 use crate::intern::SYM_WK_TO_STRING_TAG;
 use crate::parser::parse_module_with_lazy;
 use crate::runtime::{ModuleExportTarget, ModuleRecord, ModuleStatus, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
+
+/// Returns `true` if `stmts` contains a top-level `await` expression or
+/// top-level `for await (...)` loop (without descending into nested function,
+/// arrow, method, class field initializer, or class static block bodies).
+pub fn program_has_top_level_await(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_tla)
+}
+
+fn stmt_has_tla(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Empty
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::FuncDecl(_)
+        | Stmt::ImportDecl { .. }
+        | Stmt::ExportAll { .. } => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_tla(e),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_tla),
+        Stmt::Block(ss) => ss.iter().any(stmt_has_tla),
+        Stmt::VarDecl { decls, .. } => decls.iter().any(decl_has_tla),
+        Stmt::If { test, cons, alt } => {
+            expr_has_tla(test) || stmt_has_tla(cons) || alt.as_deref().is_some_and(stmt_has_tla)
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            expr_has_tla(test) || stmt_has_tla(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_deref().is_some_and(|i| match i {
+                ForInit::Var(_, ds) => ds.iter().any(decl_has_tla),
+                ForInit::Expr(e) => expr_has_tla(e),
+            }) || test.as_deref().is_some_and(expr_has_tla)
+                || update.as_deref().is_some_and(expr_has_tla)
+                || stmt_has_tla(body)
+        }
+        Stmt::ForIn { left, right, body } => {
+            for_each_left_has_tla(left) || expr_has_tla(right) || stmt_has_tla(body)
+        }
+        Stmt::ForOf {
+            left,
+            right,
+            body,
+            is_await,
+        } => *is_await || for_each_left_has_tla(left) || expr_has_tla(right) || stmt_has_tla(body),
+        Stmt::Switch { disc, cases } => {
+            expr_has_tla(disc)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_tla) || c.body.iter().any(stmt_has_tla)
+                })
+        }
+        Stmt::Labeled { body, .. } => stmt_has_tla(body),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            body.iter().any(stmt_has_tla)
+                || catch.as_ref().is_some_and(|(p, ss)| {
+                    p.as_ref().is_some_and(pattern_has_tla) || ss.iter().any(stmt_has_tla)
+                })
+                || finally
+                    .as_ref()
+                    .is_some_and(|ss| ss.iter().any(stmt_has_tla))
+        }
+        Stmt::ClassDecl(c) => class_has_tla(c),
+        Stmt::ExportNamed { decl, .. } => decl.as_deref().is_some_and(stmt_has_tla),
+        Stmt::ExportDefault(kind) => match kind.as_ref() {
+            ExportDefaultKind::Func(_) => false,
+            ExportDefaultKind::Class(c) => class_has_tla(c),
+            ExportDefaultKind::Expr(e) => expr_has_tla(e),
+        },
+    }
+}
+
+fn decl_has_tla(d: &VarDeclarator) -> bool {
+    pattern_has_tla(&d.pat) || d.init.as_ref().is_some_and(expr_has_tla)
+}
+
+fn for_each_left_has_tla(left: &ForEachLeft) -> bool {
+    match left {
+        ForEachLeft::Var(_, p) => pattern_has_tla(p),
+        ForEachLeft::Target(t) => assign_target_has_tla(t),
+    }
+}
+
+fn prop_key_has_tla(k: &PropKey) -> bool {
+    matches!(k, PropKey::Computed(e) if expr_has_tla(e))
+}
+
+fn member_prop_has_tla(p: &MemberProp) -> bool {
+    matches!(p, MemberProp::Computed(e) if expr_has_tla(e))
+}
+
+fn class_has_tla(c: &ClassNode) -> bool {
+    if c.super_class.as_deref().is_some_and(expr_has_tla) {
+        return true;
+    }
+    c.elems.iter().any(|el| match el {
+        ClassElem::Method { key, .. } | ClassElem::Field { key, .. } => prop_key_has_tla(key),
+        ClassElem::StaticBlock(_) => false,
+    })
+}
+
+fn pattern_has_tla(p: &Pattern) -> bool {
+    match p {
+        Pattern::Ident(_) => false,
+        Pattern::Member { obj, prop } => expr_has_tla(obj) || member_prop_has_tla(prop),
+        Pattern::Array { elems, rest } => {
+            elems
+                .iter()
+                .any(|e| e.as_ref().is_some_and(pattern_has_tla))
+                || rest.as_deref().is_some_and(pattern_has_tla)
+        }
+        Pattern::Object { props, rest } => {
+            props
+                .iter()
+                .any(|(k, v)| prop_key_has_tla(k) || pattern_has_tla(v))
+                || rest.as_deref().is_some_and(pattern_has_tla)
+        }
+        Pattern::Default { pat, default } => pattern_has_tla(pat) || expr_has_tla(default),
+    }
+}
+
+fn assign_target_has_tla(t: &AssignTarget) -> bool {
+    match t {
+        AssignTarget::Ident(_) => false,
+        AssignTarget::Member { obj, prop } => expr_has_tla(obj) || member_prop_has_tla(prop),
+        AssignTarget::Pattern(p) => pattern_has_tla(p),
+    }
+}
+
+fn call_arg_has_tla(a: &CallArg) -> bool {
+    match a {
+        CallArg::Expr(e) | CallArg::Spread(e) => expr_has_tla(e),
+    }
+}
+
+fn expr_has_tla(expr: &Expr) -> bool {
+    match expr {
+        Expr::Await(_) => true,
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::RegExp { .. }
+        | Expr::This
+        | Expr::NewTarget
+        | Expr::ImportMeta
+        | Expr::Ident(_)
+        | Expr::Function(_)
+        | Expr::Arrow(_) => false,
+        Expr::Class(c) => class_has_tla(c),
+        Expr::DynamicImport(e) | Expr::Unary(_, e) | Expr::PrivateIn { rhs: e, .. } => {
+            expr_has_tla(e)
+        }
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_tla),
+        Expr::Update { target, .. } => assign_target_has_tla(target),
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => expr_has_tla(a) || expr_has_tla(b),
+        Expr::Assign { left, right, .. } => assign_target_has_tla(left) || expr_has_tla(right),
+        Expr::Conditional { test, cons, alt } => {
+            expr_has_tla(test) || expr_has_tla(cons) || expr_has_tla(alt)
+        }
+        Expr::Sequence(es) | Expr::Template { exprs: es, .. } => es.iter().any(expr_has_tla),
+        Expr::TaggedTemplate { tag, exprs, .. } => {
+            expr_has_tla(tag) || exprs.iter().any(expr_has_tla)
+        }
+        Expr::Array(elems) => elems.iter().any(|el| match el {
+            ArrayElem::Expr(e) | ArrayElem::Spread(e) => expr_has_tla(e),
+            ArrayElem::Hole => false,
+        }),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            ObjProp::Prop(k, v) => prop_key_has_tla(k) || expr_has_tla(v),
+            ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
+                prop_key_has_tla(k)
+            }
+            ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => expr_has_tla(e),
+        }),
+        Expr::Member { obj, prop, .. } => expr_has_tla(obj) || member_prop_has_tla(prop),
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_has_tla(callee) || args.iter().any(call_arg_has_tla)
+        }
+        Expr::SuperCall(args) => args.iter().any(call_arg_has_tla),
+        Expr::SuperMember(prop) => member_prop_has_tla(prop),
+    }
+}
 
 /// Local module binding slot metadata passed to the compiler.
 #[derive(Clone, Debug)]
@@ -720,6 +916,8 @@ fn link_new_modules_inner(
                 error: JsValue::UNDEFINED,
                 script_id: None,
                 entry_slot: None,
+                is_async: false,
+                eval_promise: None,
             },
         );
         rt.shadow.pop_to(saved);
@@ -830,23 +1028,311 @@ fn link_new_modules_inner(
         // so cyclic dependencies calling each other's exported functions succeed.
         rt.invoke_compiled(script_id, init_slot, JsValue::UNDEFINED, &[], Some(env))?;
 
+        let is_async = rt.scripts[script_id as usize]
+            .as_ref()
+            .and_then(|s| s.funcs.get(1))
+            .is_some_and(|f| f.is_async);
         let rec = rt.module_records.get_mut(spec).unwrap();
         rec.script_id = Some(script_id);
         rec.entry_slot = Some(entry_slot);
+        rec.is_async = is_async;
         rec.status = ModuleStatus::Linked;
     }
 
     Ok(())
 }
 
-fn evaluate_linked_module(rt: &mut Runtime, spec: &str) -> JsResult<()> {
-    let (deps, script_id, entry_slot, env) = {
+/// Allocates a GC-rooted bound reaction callback invoking `module_async_reaction_fn`
+/// with `state_arr` as `bound_this`.
+fn make_module_reaction(rt: &mut Runtime, state_arr: JsValue) -> JsResult<JsValue> {
+    let mut rt = rt.shadow_scope();
+    rt.root(state_arr)?;
+    let fn_id = rt.register_host_fn_dedup(module_async_reaction_fn);
+    let target_ref = rt.alloc_host_fn("", fn_id, 1, false);
+    rt.root(JsValue::from_object(target_ref))?;
+    let mut bound_obj = JsObject::new_ordinary(Some(rt.intrinsics.function_proto));
+    bound_obj.kind = ObjectKind::Function(JsFunction::Bound(Box::new(BoundFnData {
+        target: target_ref,
+        bound_this: state_arr,
+        bound_args: Vec::new(),
+    })));
+    Ok(JsValue::from_object(rt.heap.alloc_object(bound_obj)))
+}
+
+fn attach_module_body_settlement(
+    rt: &mut Runtime,
+    spec: &str,
+    body_p: GcRef,
+    outer_p: Option<GcRef>,
+) -> JsResult<()> {
+    let mut rt = rt.shadow_scope();
+    rt.root(JsValue::from_object(body_p))?;
+    let outer_v = outer_p.map_or(JsValue::UNDEFINED, JsValue::from_object);
+    rt.root(outer_v)?;
+    let spec_v = rt.alloc_string(spec.to_owned());
+    rt.root(spec_v)?;
+    let ful_state = rt.alloc_array(vec![
+        JsValue::from_i32(0),
+        spec_v,
+        outer_v,
+        JsValue::from_bool(false),
+    ]);
+    rt.root(ful_state)?;
+    let rej_state = rt.alloc_array(vec![
+        JsValue::from_i32(0),
+        spec_v,
+        outer_v,
+        JsValue::from_bool(true),
+    ]);
+    rt.root(rej_state)?;
+    let on_ful = make_module_reaction(&mut rt, ful_state)?;
+    rt.root(on_ful)?;
+    let on_rej = make_module_reaction(&mut rt, rej_state)?;
+    rt.root(on_rej)?;
+    rt.perform_promise_then_target(
+        body_p,
+        on_ful,
+        on_rej,
+        PromiseTarget::Capability {
+            resolve: JsValue::UNDEFINED,
+            reject: JsValue::UNDEFINED,
+        },
+    );
+    Ok(())
+}
+
+fn attach_dep_waiter(
+    rt: &mut Runtime,
+    spec: &str,
+    outer_p: GcRef,
+    dep_promises: Vec<GcRef>,
+    idx: usize,
+) -> JsResult<()> {
+    let Some(&dep_p) = dep_promises.get(idx) else {
+        return run_module_body_after_deps(rt, spec, outer_p);
+    };
+    let mut rt = rt.shadow_scope();
+    rt.root(JsValue::from_object(outer_p))?;
+    let dep_vals: Vec<JsValue> = dep_promises.into_iter().map(JsValue::from_object).collect();
+    for &v in &dep_vals {
+        rt.root(v)?;
+    }
+    let deps_arr = rt.alloc_array(dep_vals);
+    rt.root(deps_arr)?;
+    let spec_v = rt.alloc_string(spec.to_owned());
+    rt.root(spec_v)?;
+    let ful_state = rt.alloc_array(vec![
+        JsValue::from_i32(1),
+        spec_v,
+        JsValue::from_object(outer_p),
+        JsValue::from_bool(false),
+        deps_arr,
+        JsValue::from_i32((idx + 1) as i32),
+    ]);
+    rt.root(ful_state)?;
+    let rej_state = rt.alloc_array(vec![
+        JsValue::from_i32(1),
+        spec_v,
+        JsValue::from_object(outer_p),
+        JsValue::from_bool(true),
+        deps_arr,
+        JsValue::from_i32((idx + 1) as i32),
+    ]);
+    rt.root(rej_state)?;
+    let on_ful = make_module_reaction(&mut rt, ful_state)?;
+    rt.root(on_ful)?;
+    let on_rej = make_module_reaction(&mut rt, rej_state)?;
+    rt.root(on_rej)?;
+    rt.perform_promise_then_target(
+        dep_p,
+        on_ful,
+        on_rej,
+        PromiseTarget::Capability {
+            resolve: JsValue::UNDEFINED,
+            reject: JsValue::UNDEFINED,
+        },
+    );
+    Ok(())
+}
+
+fn run_module_body_after_deps(rt: &mut Runtime, spec: &str, outer_p: GcRef) -> JsResult<()> {
+    let (script_id, entry_slot, env, is_async) = match rt.module_records.get(spec) {
+        Some(rec) => match rec.status {
+            ModuleStatus::Evaluated => {
+                rt.fulfill_promise(outer_p, JsValue::UNDEFINED);
+                return Ok(());
+            }
+            ModuleStatus::Errored => {
+                let err = rec.error;
+                rt.reject_promise(outer_p, err);
+                return Ok(());
+            }
+            _ => {
+                let (Some(sid), Some(es), Some(e)) = (rec.script_id, rec.entry_slot, rec.env)
+                else {
+                    return Ok(());
+                };
+                (sid, es, e, rec.is_async)
+            }
+        },
+        None => return Ok(()),
+    };
+    rt.module_stack.push(spec.to_owned());
+    if is_async {
+        let start_res =
+            rt.start_async_function(script_id, entry_slot, Some(env), JsValue::UNDEFINED, &[]);
+        rt.module_stack.pop();
+        match start_res {
+            Ok(body_p_val) => {
+                if let Some(body_p) = body_p_val.as_object_ref() {
+                    attach_module_body_settlement(rt, spec, body_p, Some(outer_p))?;
+                }
+            }
+            Err(JsThrow) => {
+                let exc = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                if let Some(rec) = rt.module_records.get_mut(spec) {
+                    rec.status = ModuleStatus::Errored;
+                    rec.error = exc;
+                }
+                rt.reject_promise(outer_p, exc);
+            }
+        }
+    } else {
+        let res = rt.invoke_compiled(script_id, entry_slot, JsValue::UNDEFINED, &[], Some(env));
+        rt.module_stack.pop();
+        match res {
+            Ok(_) => {
+                if let Some(rec) = rt.module_records.get_mut(spec) {
+                    rec.status = ModuleStatus::Evaluated;
+                }
+                rt.fulfill_promise(outer_p, JsValue::UNDEFINED);
+            }
+            Err(JsThrow) => {
+                let exc = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                if let Some(rec) = rt.module_records.get_mut(spec) {
+                    rec.status = ModuleStatus::Errored;
+                    rec.error = exc;
+                }
+                rt.reject_promise(outer_p, exc);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn module_async_reaction_fn(
+    rt: &mut Runtime,
+    this_val: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(arr_ref) = this_val.as_object_ref() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let (mode, spec_v, target_v, is_reject, extra_deps, next_idx) =
+        match &rt.heap.get_object(arr_ref).kind {
+            ObjectKind::Array(a) => (
+                a.get_val(0).and_then(JsValue::as_i32_exact).unwrap_or(-1),
+                a.get_val(1).unwrap_or(JsValue::UNDEFINED),
+                a.get_val(2).unwrap_or(JsValue::UNDEFINED),
+                a.get_val(3).is_some_and(|v| v.as_bool() == Some(true)),
+                a.get_val(4).unwrap_or(JsValue::UNDEFINED),
+                a.get_val(5).and_then(JsValue::as_i32_exact).unwrap_or(0) as usize,
+            ),
+            _ => return Ok(JsValue::UNDEFINED),
+        };
+    let spec = rt.to_string_rust(spec_v)?;
+    match mode {
+        0 => {
+            // Module's own async body Promise settled.
+            if is_reject {
+                if let Some(rec) = rt.module_records.get_mut(&spec) {
+                    rec.status = ModuleStatus::Errored;
+                    rec.error = arg0;
+                }
+                if let Some(outer_p) = target_v.as_object_ref() {
+                    rt.reject_promise(outer_p, arg0);
+                }
+            } else {
+                if let Some(rec) = rt.module_records.get_mut(&spec) {
+                    rec.status = ModuleStatus::Evaluated;
+                }
+                if let Some(outer_p) = target_v.as_object_ref() {
+                    rt.fulfill_promise(outer_p, JsValue::UNDEFINED);
+                }
+            }
+        }
+        1 => {
+            // Dependency Promise settled for a module awaiting async deps.
+            let Some(outer_p) = target_v.as_object_ref() else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            if is_reject {
+                if let Some(rec) = rt.module_records.get_mut(&spec) {
+                    rec.status = ModuleStatus::Errored;
+                    rec.error = arg0;
+                }
+                rt.reject_promise(outer_p, arg0);
+            } else {
+                let dep_promises: Vec<GcRef> = match extra_deps
+                    .as_object_ref()
+                    .map(|r| &rt.heap.get_object(r).kind)
+                {
+                    Some(ObjectKind::Array(a)) => (0..a.len())
+                        .filter_map(|i| a.get_val(i).and_then(JsValue::as_object_ref))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                attach_dep_waiter(rt, &spec, outer_p, dep_promises, next_idx)?;
+            }
+        }
+        2 => {
+            // `dynamic_import` outer Promise settlement.
+            let Some(import_p) = target_v.as_object_ref() else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            if is_reject {
+                rt.reject_promise(import_p, arg0);
+            } else {
+                match get_or_build_namespace(rt, &spec) {
+                    Ok(ns_ref) => rt.fulfill_promise(import_p, JsValue::from_object(ns_ref)),
+                    Err(JsThrow) => {
+                        let exc = rt.pending_exception;
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        rt.reject_promise(import_p, exc);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Starts evaluation of a linked ES module graph.
+///
+/// Returns `Ok(None)` when the module (and all its dependencies) completed
+/// synchronously, or `Ok(Some(promise_ref))` when the module or any dependency
+/// uses top-level `await` and settles asynchronously.
+fn start_linked_module_evaluation(rt: &mut Runtime, spec: &str) -> JsResult<Option<GcRef>> {
+    let (deps, script_id, entry_slot, env, is_async) = {
         let Some(rec) = rt.module_records.get(spec) else {
             rt.throw_type_error(&format!("Cannot find linked module '{spec}'"));
             return Err(JsThrow);
         };
         match rec.status {
-            ModuleStatus::Evaluated | ModuleStatus::Evaluating => return Ok(()),
+            ModuleStatus::Evaluated => return Ok(None),
+            ModuleStatus::Evaluating => {
+                // On an active cyclic back-edge do not wait on our own ancestor;
+                // on a shared diamond async dependency return its eval promise.
+                if rt.module_stack.iter().any(|s| s == spec) {
+                    return Ok(None);
+                }
+                return Ok(rec.eval_promise);
+            }
             ModuleStatus::Errored => {
                 rt.pending_exception = rec.error;
                 return Err(JsThrow);
@@ -863,25 +1349,69 @@ fn evaluate_linked_module(rt: &mut Runtime, spec: &str) -> JsResult<()> {
             rt.throw_syntax_error(&format!("Module '{spec}' is missing compiled link state"));
             return Err(JsThrow);
         };
-        (rec.deps.clone(), script_id, entry_slot, env)
+        (rec.deps.clone(), script_id, entry_slot, env, rec.is_async)
     };
 
     rt.module_records.get_mut(spec).unwrap().status = ModuleStatus::Evaluating;
     rt.module_stack.push(spec.to_owned());
 
-    let res = (|| -> JsResult<()> {
-        for dep in &deps {
-            evaluate_linked_module(rt, dep)?;
+    let mut dep_promises: Vec<GcRef> = Vec::new();
+    for dep in &deps {
+        match start_linked_module_evaluation(rt, dep) {
+            Ok(Some(dp)) => {
+                if !dep_promises.contains(&dp) {
+                    dep_promises.push(dp);
+                }
+            }
+            Ok(None) => {}
+            Err(JsThrow) => {
+                rt.module_stack.pop();
+                let exc = rt.pending_exception;
+                let rec = rt.module_records.get_mut(spec).unwrap();
+                rec.status = ModuleStatus::Errored;
+                rec.error = exc;
+                return Err(JsThrow);
+            }
         }
-        rt.invoke_compiled(script_id, entry_slot, JsValue::UNDEFINED, &[], Some(env))?;
-        Ok(())
-    })();
+    }
 
+    if !dep_promises.is_empty() {
+        rt.module_stack.pop();
+        let outer_p = rt.alloc_promise(rt.intrinsics.promise_proto);
+        rt.module_records.get_mut(spec).unwrap().eval_promise = Some(outer_p);
+        attach_dep_waiter(rt, spec, outer_p, dep_promises, 0)?;
+        return Ok(Some(outer_p));
+    }
+
+    if is_async {
+        let start_res =
+            rt.start_async_function(script_id, entry_slot, Some(env), JsValue::UNDEFINED, &[]);
+        rt.module_stack.pop();
+        match start_res {
+            Ok(body_p_val) => {
+                let body_p = body_p_val
+                    .as_object_ref()
+                    .expect("async fn returns Promise");
+                rt.module_records.get_mut(spec).unwrap().eval_promise = Some(body_p);
+                attach_module_body_settlement(rt, spec, body_p, None)?;
+                return Ok(Some(body_p));
+            }
+            Err(JsThrow) => {
+                let exc = rt.pending_exception;
+                let rec = rt.module_records.get_mut(spec).unwrap();
+                rec.status = ModuleStatus::Errored;
+                rec.error = exc;
+                return Err(JsThrow);
+            }
+        }
+    }
+
+    let res = rt.invoke_compiled(script_id, entry_slot, JsValue::UNDEFINED, &[], Some(env));
     rt.module_stack.pop();
     match res {
-        Ok(()) => {
+        Ok(_) => {
             rt.module_records.get_mut(spec).unwrap().status = ModuleStatus::Evaluated;
-            Ok(())
+            Ok(None)
         }
         Err(JsThrow) => {
             let exc = rt.pending_exception;
@@ -893,8 +1423,9 @@ fn evaluate_linked_module(rt: &mut Runtime, spec: &str) -> JsResult<()> {
     }
 }
 
-/// Parses, links, and evaluates an ES module entry point and returns its frozen
-/// Module Namespace Object.
+/// Parses, links, and evaluates an ES module entry point (driving microtasks
+/// and the host event loop if the module graph uses top-level `await`) and
+/// returns its frozen Module Namespace Object.
 pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcRef> {
     let mut parsed = HashMap::default();
     let mut order = Vec::new();
@@ -902,7 +1433,24 @@ pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcR
     if !order.is_empty() {
         link_new_modules(rt, &parsed, &order)?;
     }
-    evaluate_linked_module(rt, entry_spec)?;
+    if let Some(eval_p) = start_linked_module_evaluation(rt, entry_spec)? {
+        let mut rt = rt.shadow_scope();
+        rt.root(JsValue::from_object(eval_p))?;
+        rt.drain_microtasks();
+        let is_pending = matches!(
+            rt.heap.get_object(eval_p).kind,
+            ObjectKind::Promise(ref p) if p.state == PromiseState::Pending
+        );
+        if is_pending {
+            rt.run_event_loop()?;
+        }
+        if let ObjectKind::Promise(ref p) = rt.heap.get_object(eval_p).kind
+            && p.state == PromiseState::Rejected
+        {
+            rt.pending_exception = p.result;
+            return Err(JsThrow);
+        }
+    }
     get_or_build_namespace(rt, entry_spec)
 }
 
@@ -929,7 +1477,20 @@ fn check_graph_top_level_await(
     if !visited.insert(spec.to_owned()) {
         return Ok(());
     }
-    if rt.module_records.contains_key(spec) {
+    if let Some(rec) = rt.module_records.get(spec) {
+        if rec.is_async || rec.eval_promise.is_some() {
+            return Err(throw_module_coded_error(
+                rt,
+                "ERR_REQUIRE_ASYNC_MODULE",
+                &format!(
+                    "require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, check '{spec}'"
+                ),
+            ));
+        }
+        let deps = rec.deps.clone();
+        for dep in deps {
+            check_graph_top_level_await(rt, &dep, visited)?;
+        }
         return Ok(());
     }
     // Read pure ES module source without executing CommonJS/side-effecting loaders
@@ -982,6 +1543,15 @@ pub fn require_esm_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<JsValue
         ));
     }
     if let Some(rec) = rt.module_records.get(entry_spec) {
+        if rec.is_async || rec.eval_promise.is_some() {
+            return Err(throw_module_coded_error(
+                rt,
+                "ERR_REQUIRE_ASYNC_MODULE",
+                &format!(
+                    "require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, check '{entry_spec}'"
+                ),
+            ));
+        }
         match rec.status {
             ModuleStatus::Linking | ModuleStatus::Evaluating => {
                 return Err(throw_module_coded_error(
@@ -1147,9 +1717,64 @@ pub fn dynamic_import(
     let promise_val = JsValue::from_object(promise_ref);
     let saved = rt.shadow.sp();
     rt.root_push(promise_val)?;
-    match evaluate_module_entry(rt, &resolved) {
-        Ok(ns_ref) => {
-            rt.fulfill_promise(promise_ref, JsValue::from_object(ns_ref));
+    let mut parsed = HashMap::default();
+    let mut order = Vec::new();
+    let eval_start = (|| -> JsResult<Option<GcRef>> {
+        parse_graph(rt, &resolved, &mut parsed, &mut order)?;
+        if !order.is_empty() {
+            link_new_modules(rt, &parsed, &order)?;
+        }
+        start_linked_module_evaluation(rt, &resolved)
+    })();
+    match eval_start {
+        Ok(None) => match get_or_build_namespace(rt, &resolved) {
+            Ok(ns_ref) => rt.fulfill_promise(promise_ref, JsValue::from_object(ns_ref)),
+            Err(JsThrow) => {
+                let exc = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                rt.reject_promise(promise_ref, exc);
+            }
+        },
+        Ok(Some(eval_p)) => {
+            let attach_res = (|| -> JsResult<()> {
+                let mut rt = rt.shadow_scope();
+                rt.root(JsValue::from_object(eval_p))?;
+                let spec_v = rt.alloc_string(resolved.clone());
+                rt.root(spec_v)?;
+                let ful_state = rt.alloc_array(vec![
+                    JsValue::from_i32(2),
+                    spec_v,
+                    promise_val,
+                    JsValue::from_bool(false),
+                ]);
+                rt.root(ful_state)?;
+                let rej_state = rt.alloc_array(vec![
+                    JsValue::from_i32(2),
+                    spec_v,
+                    promise_val,
+                    JsValue::from_bool(true),
+                ]);
+                rt.root(rej_state)?;
+                let on_ful = make_module_reaction(&mut rt, ful_state)?;
+                rt.root(on_ful)?;
+                let on_rej = make_module_reaction(&mut rt, rej_state)?;
+                rt.root(on_rej)?;
+                rt.perform_promise_then_target(
+                    eval_p,
+                    on_ful,
+                    on_rej,
+                    PromiseTarget::Capability {
+                        resolve: JsValue::UNDEFINED,
+                        reject: JsValue::UNDEFINED,
+                    },
+                );
+                Ok(())
+            })();
+            if attach_res.is_err() {
+                let exc = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                rt.reject_promise(promise_ref, exc);
+            }
         }
         Err(JsThrow) => {
             let exc = rt.pending_exception;

@@ -529,6 +529,7 @@ impl<'a> ModuleCompiler<'a> {
             .reserve_defined_func(format!("f{init_idx}"), self.js_fn_type);
 
         // f1: Module body evaluator (runs at evaluation time with `this = undefined`, `P_ENV = module.env`).
+        let has_tla = crate::modules::program_has_top_level_await(&prog.body);
         let entry_export_idx = self.wasm.export_count();
         let entry_idx = self.reserve_func(PendingFuncMeta {
             arity: 0,
@@ -536,7 +537,7 @@ impl<'a> ModuleCompiler<'a> {
             is_constructor: false,
             is_strict: true,
             is_generator: false,
-            is_async: false,
+            is_async: has_tla,
             has_direct_eval: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
@@ -548,11 +549,9 @@ impl<'a> ModuleCompiler<'a> {
         let entry_slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{entry_idx}"), self.js_fn_type);
-
         let init_body = self.compile_module_init_funcs(init_idx, &prog.body, outer_envs)?;
         self.wasm.set_defined_func_body(init_slot_idx, init_body);
-
-        let entry_body = self.compile_module_entry(entry_idx, &prog.body, outer_envs)?;
+        let entry_body = self.compile_module_entry(entry_idx, &prog.body, outer_envs, has_tla)?;
         self.wasm.set_defined_func_body(entry_slot_idx, entry_body);
         Ok(())
     }
@@ -614,54 +613,6 @@ impl<'a> ModuleCompiler<'a> {
             }
         }
 
-        fc.body.end();
-        fc.wasm_depth -= 1;
-        fc.targets.pop();
-        fc.body.local_get(P_RT);
-        fc.body.local_get(fc.l_frame_base);
-        fc.body.i32_store(2, 0);
-        fc.body.local_get(fc.l_abrupt);
-        fc.body.i32_const(ABRUPT_THROW);
-        fc.body.i32_eq();
-        fc.finish()
-    }
-
-    fn compile_module_entry(
-        &mut self,
-        fn_idx: u32,
-        stmts: &[Stmt],
-        outer_envs: &[Vec<EnvVarInfo>],
-    ) -> CompileResult<FuncBody> {
-        let mut captured_names = HashSet::default();
-        let mut arrow_uses_this = false;
-        for s in stmts {
-            collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
-        }
-        let has_direct_eval = stmts_have_direct_eval(stmts);
-        let mut fc = FuncCompiler::new(
-            self,
-            fn_idx,
-            FuncCompileFlags {
-                is_strict: true,
-                has_direct_eval,
-                ..FuncCompileFlags::default()
-            },
-            captured_names,
-            outer_envs.to_vec(),
-        );
-        fc.ret_tmp_slot = fc.alloc_slot();
-        fc.body.local_get(P_ENV);
-        fc.body.local_set(fc.l_cur_env);
-        fc.body.i32_const(ABRUPT_NORMAL);
-        fc.body.local_set(fc.l_abrupt);
-        fc.body.block_void();
-        fc.wasm_depth += 1;
-        fc.targets.push(CtrlTarget::FuncExit {
-            wasm_depth: fc.wasm_depth,
-        });
-        for s in stmts {
-            fc.compile_stmt(s)?;
-        }
         fc.body.end();
         fc.wasm_depth -= 1;
         fc.targets.pop();

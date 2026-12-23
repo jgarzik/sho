@@ -99,6 +99,9 @@ impl Runtime {
             if let Some(m) = rec.meta_obj {
                 roots.push(GcRoot::Object(m));
             }
+            if let Some(p) = rec.eval_promise {
+                roots.push(GcRoot::Object(p));
+            }
             if let Some(err) = rec.error.as_gc_root() {
                 roots.push(err);
             }

@@ -343,7 +343,7 @@ impl Parser {
             depth: 0,
             in_function: 0,
             in_generator: false,
-            in_async: false,
+            in_async: is_module,
             in_async_params: false,
             in_gen_params: false,
             in_method: false,

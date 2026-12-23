@@ -7,10 +7,71 @@ use crate::ast::{
 use crate::error::{CompileError, CompileResult};
 use crate::fxhash::FxHashSet as HashSet;
 
-use super::capture::{collect_block_lex_names, collect_pattern_names};
-use super::{
-    ABRUPT_NORMAL, ABRUPT_RETURN, ABRUPT_THROW, CtrlTarget, FuncCompiler, P_RT, VarStorage,
+use super::capture::{
+    collect_block_lex_names, collect_captures_in_stmt, collect_pattern_names,
+    stmts_have_direct_eval,
 };
+use super::{
+    ABRUPT_NORMAL, ABRUPT_RETURN, ABRUPT_THROW, CtrlTarget, EnvVarInfo, FuncCompileFlags,
+    FuncCompiler, ModuleCompiler, P_ENV, P_RT, VarStorage,
+};
+use crate::wasm_emit::FuncBody;
+
+impl<'a> ModuleCompiler<'a> {
+    pub(super) fn compile_module_entry(
+        &mut self,
+        fn_idx: u32,
+        stmts: &[Stmt],
+        outer_envs: &[Vec<EnvVarInfo>],
+        is_async: bool,
+    ) -> CompileResult<FuncBody> {
+        let mut captured_names = HashSet::default();
+        let mut arrow_uses_this = false;
+        for s in stmts {
+            collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
+        }
+        let has_direct_eval = stmts_have_direct_eval(stmts);
+        let mut fc = FuncCompiler::new(
+            self,
+            fn_idx,
+            FuncCompileFlags {
+                is_strict: true,
+                is_async,
+                has_direct_eval,
+                ..FuncCompileFlags::default()
+            },
+            captured_names,
+            outer_envs.to_vec(),
+        );
+        fc.ret_tmp_slot = fc.alloc_slot();
+        if is_async {
+            fc.compile_async_module_body(stmts)?;
+            return fc.finish();
+        }
+        fc.body.local_get(P_ENV);
+        fc.body.local_set(fc.l_cur_env);
+        fc.body.i32_const(ABRUPT_NORMAL);
+        fc.body.local_set(fc.l_abrupt);
+        fc.body.block_void();
+        fc.wasm_depth += 1;
+        fc.targets.push(CtrlTarget::FuncExit {
+            wasm_depth: fc.wasm_depth,
+        });
+        for s in stmts {
+            fc.compile_stmt(s)?;
+        }
+        fc.body.end();
+        fc.wasm_depth -= 1;
+        fc.targets.pop();
+        fc.body.local_get(P_RT);
+        fc.body.local_get(fc.l_frame_base);
+        fc.body.i32_store(2, 0);
+        fc.body.local_get(fc.l_abrupt);
+        fc.body.i32_const(ABRUPT_THROW);
+        fc.body.i32_eq();
+        fc.finish()
+    }
+}
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
     // -----------------------------------------------------------------------

@@ -348,4 +348,6 @@ pub struct ModuleRecord {
     pub error: JsValue,
     pub script_id: Option<u32>,
     pub entry_slot: Option<u32>,
+    pub is_async: bool,
+    pub eval_promise: Option<GcRef>,
 }

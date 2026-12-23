@@ -16,7 +16,7 @@ impl Runtime {
     // ES2017 AsyncFunction Driver (ECMA-262 27.7)
     // -----------------------------------------------------------------------
 
-    pub(super) fn start_async_function(
+    pub(crate) fn start_async_function(
         &mut self,
         script_id: u32,
         table_slot: u32,

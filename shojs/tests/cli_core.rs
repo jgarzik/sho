@@ -644,3 +644,97 @@ fn performance_now_is_monotonic_with_sub_millisecond_precision() {
     );
     assert_eq!(stdout.trim(), "true:true:true");
 }
+
+#[test]
+fn esm_top_level_await_static_dynamic_and_errors() {
+    let dir = TempDir::new("esm_tla");
+
+    // Async dependency awaiting a timer and exporting bindings + default.
+    fs::write(
+        dir.path().join("dep.mjs"),
+        r#"
+export const before = 'early';
+const delayed = await new Promise((resolve) => setTimeout(() => resolve(40), 5));
+export const value = delayed + 2;
+export default await Promise.resolve('dep-default');
+"#,
+    )
+    .unwrap();
+
+    // Entry module statically importing async dep, using TLA + for-await,
+    // and verifying sync nested functions still permit `await` as an identifier.
+    let entry = dir.path().join("entry.mjs");
+    fs::write(
+        &entry,
+        r#"
+import defVal, { before, value } from './dep.mjs';
+const direct = await Promise.resolve(value * 2);
+async function* gen() { yield 10; yield 20; }
+let sum = 0;
+for await (const x of gen()) sum += x;
+function syncUsesAwaitName() { let await = 7; return await; }
+console.log(`${before}:${value}:${defVal}:${direct}:${sum}:${syncUsesAwaitName()}`);
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[entry.to_str().unwrap()], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "ESM TLA entry failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(stdout.trim(), "early:42:dep-default:84:30:7");
+
+    // Non-blocking dynamic import() of an async module + require(esm) rejection.
+    let dyn_cjs = dir.path().join("dyn.cjs");
+    fs::write(
+        &dyn_cjs,
+        r#"
+let reqCode = '';
+try { require('./dep.mjs'); } catch (e) { reqCode = e.code; }
+const events = [];
+const p = import('./dep.mjs');
+events.push('sync-after-import');
+p.then((ns) => {
+  events.push(`ns:${ns.value}:${ns.default}`);
+  console.log(`${reqCode}|${events.join(',')}`);
+});
+"#,
+    )
+    .unwrap();
+    let dyn_out = run_shojs(&[dyn_cjs.to_str().unwrap()], None);
+    let dyn_stdout = String::from_utf8_lossy(&dyn_out.stdout);
+    let dyn_stderr = String::from_utf8_lossy(&dyn_out.stderr);
+    assert!(
+        dyn_out.status.success(),
+        "Dynamic import of TLA module failed:\nstdout:\n{dyn_stdout}\nstderr:\n{dyn_stderr}"
+    );
+    assert_eq!(
+        dyn_stdout.trim(),
+        "ERR_REQUIRE_ASYNC_MODULE|sync-after-import,ns:42:dep-default"
+    );
+
+    // Rejected top-level await fails entry execution cleanly.
+    let rej_mod = dir.path().join("reject.mjs");
+    fs::write(&rej_mod, "await Promise.reject(new Error('tla-boom'));\n").unwrap();
+    let rej_out = run_shojs(&[rej_mod.to_str().unwrap()], None);
+    assert!(!rej_out.status.success());
+    let rej_stderr = String::from_utf8_lossy(&rej_out.stderr);
+    assert!(
+        rej_stderr.contains("tla-boom"),
+        "expected tla-boom in stderr, got: {rej_stderr:?}"
+    );
+
+    // `let await = 1;` at module top-level is a SyntaxError.
+    let bad_mod = dir.path().join("bad_await.mjs");
+    fs::write(&bad_mod, "let await = 1;\n").unwrap();
+    let bad_out = run_shojs(&[bad_mod.to_str().unwrap()], None);
+    assert!(!bad_out.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("SyntaxError"),
+        "expected SyntaxError in stderr, got: {bad_stderr:?}"
+    );
+}

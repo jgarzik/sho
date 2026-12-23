@@ -1199,6 +1199,17 @@ impl Runtime {
         id
     }
 
+    pub(crate) fn register_host_fn_dedup(&mut self, cb: HostFnCallback) -> HostFnId {
+        if let Some(idx) = self
+            .host_fns
+            .iter()
+            .position(|&f| std::ptr::fn_addr_eq(f, cb))
+        {
+            return HostFnId(idx as u32);
+        }
+        self.register_host_fn(cb)
+    }
+
     /// Allocates a JS function object invoking registered host function `fn_id`.
     pub fn alloc_host_fn(
         &mut self,

@@ -30,7 +30,24 @@ pub(super) fn b_compile_cjs_wrapper(
         rt.throw_syntax_error(&msg);
         return Err(JsThrow);
     }
-    crate::compiler::eval_script_source(rt, &wrapped, false)
+    let fn_val = crate::compiler::eval_script_source(rt, &wrapped, false)?;
+    if !filename.is_empty() {
+        let cjs_script_id = fn_val.as_object_ref().and_then(|r| {
+            if let crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) =
+                &rt.heap.get_object(r).kind
+            {
+                Some(cf.script_id)
+            } else {
+                None
+            }
+        });
+        if let Some(sid) = cjs_script_id
+            && let Some(script) = rt.scripts.get_mut(sid as usize).and_then(Option::as_mut)
+        {
+            script.module_specifier = Some(filename);
+        }
+    }
+    Ok(fn_val)
 }
 
 pub(super) fn b_is_file_esm(
