@@ -1,6 +1,6 @@
 use super::helpers::{
-    rt_call_host, rt_data_drop, rt_elem_drop, rt_f32_convert_i64_u, rt_f32_max, rt_f32_min,
-    rt_f64_convert_i64_u, rt_f64_max, rt_f64_min, rt_fuel_check, rt_i32_trunc_f32_s,
+    rt_call_host, rt_data_drop, rt_elem_drop, rt_epoch_check, rt_f32_convert_i64_u, rt_f32_max,
+    rt_f32_min, rt_f64_convert_i64_u, rt_f64_max, rt_f64_min, rt_fuel_check, rt_i32_trunc_f32_s,
     rt_i32_trunc_f32_u, rt_i32_trunc_f64_s, rt_i32_trunc_f64_u, rt_i32_trunc_sat_f32_s,
     rt_i32_trunc_sat_f32_u, rt_i32_trunc_sat_f64_s, rt_i32_trunc_sat_f64_u, rt_i64_trunc_f32_s,
     rt_i64_trunc_f32_u, rt_i64_trunc_f64_s, rt_i64_trunc_f64_u, rt_i64_trunc_sat_f32_s,
@@ -464,6 +464,7 @@ pub(crate) struct RuntimeHelpers {
     pub gc_array_init_elem: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32, u32, u32),
     pub gc_ref_test: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
     pub loop_fuel_check: unsafe extern "C" fn(*mut VmCtx, u32, u64, u64, u64) -> LoopFuelReturn,
+    pub epoch_check: unsafe extern "C" fn(*mut VmCtx),
 }
 
 /// Two-register (`rax`, `rdx`) SysV return value from `rt_loop_fuel_check`.
@@ -550,7 +551,15 @@ pub(crate) static RUNTIME_HELPERS: RuntimeHelpers = RuntimeHelpers {
     gc_array_init_elem: rt_gc_array_init_elem,
     gc_ref_test: rt_gc_ref_test,
     loop_fuel_check: rt_loop_fuel_check,
+    epoch_check: rt_epoch_check,
 };
+
+/// Epoch interrupt bit: domain cancellation requested (`DomainHandle::cancel` / `Kernel::drop`).
+pub(crate) const EPOCH_CANCELLED: u64 = 1 << 0;
+/// Epoch interrupt bit: background Tier-2 / OSR artifact ready in `TierMailbox`.
+pub(crate) const EPOCH_TIER_READY: u64 = 1 << 1;
+/// Epoch interrupt bit: cooperative scheduler yield requested.
+pub(crate) const EPOCH_YIELD: u64 = 1 << 2;
 
 /// Store-wide execution state shared by every [`VmCtx`] inside a [`Store`].
 ///
@@ -579,6 +588,9 @@ pub(crate) struct StoreRuntime {
     pub gc_safepoint_rbp: u64,
     /// Active GC safepoint return PC set by JIT via PIC `lea [rip + after_call]`.
     pub gc_safepoint_pc: u64,
+    /// Pointer to the `Store`-owned `AtomicU64` epoch-interrupt word read by
+    /// epoch-preemption Cranelift code (`0` = running, non-zero = interrupt).
+    pub epoch_interrupt: *const AtomicU64,
 }
 
 impl StoreRuntime {

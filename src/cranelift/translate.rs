@@ -31,6 +31,7 @@ pub(super) const NS_WASM_FUNC: u32 = 0;
 pub(super) const NS_FUEL_TRAMP: u32 = 1;
 pub(super) const NS_CLIF_TO_T1: u32 = 2;
 pub(super) const NS_OSR_ENTRY: u32 = 3;
+pub(super) const NS_EPOCH_TRAMP: u32 = 4;
 
 /// Precomputed Cranelift [`MemFlagsData`] presets for memory ops.
 #[derive(Clone, Copy)]
@@ -970,6 +971,9 @@ struct Translator<'a> {
     /// flushed to `store_rt.fuel_remaining` before trapping ops, runtime helpers, and
     /// returns so hot loops avoid a store-to-load stall per iteration.
     fuel_var: Option<Variable>,
+    /// Hoisted readonly pointer to `store_rt.epoch_interrupt` when compiled in
+    /// zero-write epoch-preemption mode (`CompileConfig::epoch_preemption == true`).
+    epoch_ptr: Option<Value>,
     locals: Vec<Variable>,
     stack: Vec<Value>,
     ctrls: Vec<CtrlFrame>,
@@ -1071,6 +1075,7 @@ pub(super) fn translate_function(
     validated: &ValidatedModule,
     opt: &ModuleOptInfo,
     local_idx: usize,
+    epoch_preemption: bool,
     fb_ctx: &mut FunctionBuilderContext,
     frontend_config: TargetFrontendConfig,
 ) -> Function {
@@ -1080,13 +1085,25 @@ pub(super) fn translate_function(
     let ft = validated.func_type(func_idx);
     let body = &module.codes[local_idx];
 
+    let has_loop = has_loops(&body.body);
+    let (non_leaf, tables_seen, types_seen) =
+        analyze_remaining_calls(&body.body, opt, validated, true);
+    let use_epoch_tramp = epoch_preemption && non_leaf;
+
     let mut sig = wasm_tail_sig(ft);
     sig.params[0].purpose = cranelift_codegen::ir::ArgumentPurpose::VMContext;
     let mut func = Function::with_name_signature(UserFuncName::user(NS_WASM_FUNC, func_idx), sig);
     let mf = Mf::new();
     attach_stack_limit(&mut func, mf);
 
-    let fuel_name = func.declare_imported_user_function(UserExternalName::new(NS_FUEL_TRAMP, 0));
+    let fuel_name = func.declare_imported_user_function(UserExternalName::new(
+        if use_epoch_tramp {
+            NS_EPOCH_TRAMP
+        } else {
+            NS_FUEL_TRAMP
+        },
+        0,
+    ));
     let fuel_sig_ref = func.import_signature(fuel_tramp_sig());
     let fuel_tramp = func.import_function(cranelift_codegen::ir::ExtFuncData {
         name: ExternalName::user(fuel_name),
@@ -1124,15 +1141,26 @@ pub(super) fn translate_function(
     } else {
         None
     };
-    let has_loop = has_loops(&body.body);
-    let (non_leaf, tables_seen, types_seen) =
-        analyze_remaining_calls(&body.body, opt, validated, true);
+    // Use zero-write read-only epoch preemption on non-leaf functions (where
+    // `fuel_var` cannot stay in a register across calls and exact fuel would
+    // incur a memory load-modify-store stall per call/backedge). Pure leaf
+    // loops (`has_loop && !non_leaf`) keep the zero-memory-op register `fuel_var`.
+    let epoch_ptr = if use_epoch_tramp {
+        Some(builder.ins().load(
+            I64,
+            mf.readonly,
+            store_rt,
+            offset_of!(StoreRuntime, epoch_interrupt) as i32,
+        ))
+    } else {
+        None
+    };
     // Keep fuel in an SSA register for pure leaf-loop functions (including
     // functions whose only calls were devirtualized and inlined pure leaves):
     // zero calls means zero flush/reload overhead and no callee-saved register
     // pressure across calls, while eliminating the 5-cycle store-to-load stall
     // on hot compute/memory loops.
-    let fuel_var = if has_loop && !non_leaf {
+    let fuel_var = if epoch_ptr.is_none() && has_loop && !non_leaf {
         let fv = builder.declare_var(I64);
         let init_fuel = builder.ins().load(
             I64,
@@ -1213,6 +1241,7 @@ pub(super) fn translate_function(
         store_rt,
         mem0_base,
         fuel_var,
+        epoch_ptr,
         locals,
         stack: Vec::with_capacity(32),
         ctrls: vec![CtrlFrame {
@@ -1442,6 +1471,7 @@ pub(super) fn translate_function_osr(
         store_rt,
         mem0_base,
         fuel_var,
+        epoch_ptr: None,
         locals,
         stack: Vec::with_capacity(32),
         ctrls: vec![CtrlFrame {
@@ -1551,6 +1581,24 @@ impl<'a> Translator<'a> {
     }
 
     fn emit_fuel_check(&mut self) {
+        if let Some(ep_ptr) = self.epoch_ptr {
+            // Zero-write read-only interrupt check (`cmp qword ptr [reg], 0; jne cold`):
+            // eliminates per-check store-to-load forwarding stalls while preserving
+            // instant cancellation, Tier-2 installation, and scheduler preemption.
+            let flag = self.builder.ins().load(I64, self.mf.trusted, ep_ptr, 0);
+            let hit = self.builder.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
+            let cold_blk = self.builder.create_block();
+            let cont_blk = self.builder.create_block();
+            self.builder.set_cold_block(cold_blk);
+            self.builder.ins().brif(hit, cold_blk, &[], cont_blk, &[]);
+            self.builder.switch_to_block(cold_blk);
+            self.builder.seal_block(cold_blk);
+            self.builder.ins().call(self.fuel_tramp, &[self.vmctx]);
+            self.builder.ins().jump(cont_blk, &[]);
+            self.builder.switch_to_block(cont_blk);
+            self.builder.seal_block(cont_blk);
+            return;
+        }
         let fuel_off = offset_of!(StoreRuntime, fuel_remaining) as i32;
         let next = if let Some(fv) = self.fuel_var {
             let cur = self.builder.use_var(fv);

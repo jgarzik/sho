@@ -155,9 +155,10 @@ pub const fn compiler_build_fingerprint() -> u64 {
 /// Resource limits (`max_code_bytes`, `decode.*`) do not alter emitted machine
 /// code and are enforced independently on decode/load so domains with different
 /// remaining quotas share identical cached artifacts cleanly.
-pub const fn compile_config_hash(_config: CompileConfig) -> u64 {
+pub const fn compile_config_hash(config: CompileConfig) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     h = fnv_mix_bytes(h, b"pic-speed-guard8g-fuelmem");
+    h = fnv_mix_u64(h, if config.epoch_preemption { 1 } else { 0 });
     h
 }
 

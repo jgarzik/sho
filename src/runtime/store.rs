@@ -28,7 +28,7 @@ use crate::types::{
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// Snapshot of fiber-local execution state saved across cooperative sub-fiber
 /// switches (`WASM_CTL_FIBER_*`) so traps, guard-page stack bounds, and WasmGC
@@ -94,6 +94,8 @@ pub struct Store {
     pub(super) on_external_fiber: bool,
     pub(super) stack_bytes: usize,
     pub(super) tier: TierManager,
+    /// Shared atomic interrupt word (`EPOCH_*` bits) backing `store_rt.epoch_interrupt`.
+    pub(super) epoch_interrupt: Arc<AtomicU64>,
 }
 
 impl Drop for Store {
@@ -108,6 +110,11 @@ impl Drop for Store {
 unsafe impl Send for Store {}
 
 impl Store {
+    /// Returns a cloned handle to this store's atomic epoch-interrupt word.
+    pub(crate) fn epoch_interrupt_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.epoch_interrupt)
+    }
+
     /// Creates an empty WebAssembly store bounded by `config`.
     pub fn new(config: InstanceConfig) -> Self {
         let fuel_slice = config.fuel_slice.clamp(1, i64::MAX as u64);
@@ -118,6 +125,7 @@ impl Store {
             config.fuel_budget - initial_slice
         };
         let trap_frame = Box::new(TrapFrame::default());
+        let epoch_interrupt = Arc::new(AtomicU64::new(0));
         let store_rt = Box::new(StoreRuntime {
             call_args: ptr::null_mut(),
             call_rets: ptr::null_mut(),
@@ -136,6 +144,7 @@ impl Store {
             funcs_len: 0,
             gc_safepoint_rbp: 0,
             gc_safepoint_pc: 0,
+            epoch_interrupt: Arc::as_ptr(&epoch_interrupt),
         });
         Self {
             id: next_store_id(),
@@ -171,7 +180,12 @@ impl Store {
             owned_stack: None,
             on_external_fiber: false,
             stack_bytes: config.stack_bytes,
-            tier: TierManager::new(config.background_osr, config.osr_fuel_threshold),
+            tier: TierManager::new(
+                config.background_osr,
+                config.osr_fuel_threshold,
+                Arc::clone(&epoch_interrupt),
+            ),
+            epoch_interrupt,
         }
     }
 
@@ -2047,6 +2061,12 @@ impl Instance {
     /// Installs the kernel's atomic cancellation flag pointer on the store.
     pub(crate) fn set_cancelled_flag(&mut self, flag: *const AtomicBool) {
         self.store.store_rt.cancelled = flag;
+    }
+
+    /// Returns a cloned handle to this store's atomic epoch-interrupt word so
+    /// the kernel can wake epoch-preemption JIT code on cancellation or yield.
+    pub(crate) fn epoch_interrupt_handle(&self) -> Arc<AtomicU64> {
+        self.store.epoch_interrupt_handle()
     }
 
     /// Configures stack-guard bounds and host-headroom limit on this instance (used by fiber runner).

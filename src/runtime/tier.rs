@@ -4,13 +4,13 @@
 //! compiled-module registry, and one cumulative W^X code-byte budget.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::abi::VmCtx;
+use super::abi::{EPOCH_TIER_READY, VmCtx};
 use super::store::Store;
-use super::val::InstanceId;
+use super::val::{DEFAULT_FUEL_SLICE, InstanceId};
 use crate::binary::DecodeConfig;
 use crate::cache::CodeCache;
 use crate::compile::{CompileConfig, CompileError, CompiledModule, debug_tierup};
@@ -180,14 +180,16 @@ struct TierMailboxInner {
 pub(super) struct TierMailbox {
     has_ready: AtomicBool,
     cancelled: AtomicBool,
+    epoch_interrupt: Arc<AtomicU64>,
     inner: Mutex<TierMailboxInner>,
 }
 
 impl TierMailbox {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(epoch_interrupt: Arc<AtomicU64>) -> Self {
         Self {
             has_ready: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            epoch_interrupt,
             inner: Mutex::new(TierMailboxInner::default()),
         }
     }
@@ -224,6 +226,8 @@ impl TierMailbox {
         if !self.cancelled.load(Ordering::Acquire) {
             g.ready.push_back(res);
             self.has_ready.store(true, Ordering::Release);
+            self.epoch_interrupt
+                .fetch_or(EPOCH_TIER_READY, Ordering::Release);
         }
     }
 
@@ -256,11 +260,15 @@ pub(super) struct TierManager {
 }
 
 impl TierManager {
-    pub(super) fn new(osr_enabled: bool, osr_fuel_threshold: u64) -> Self {
+    pub(super) fn new(
+        osr_enabled: bool,
+        osr_fuel_threshold: u64,
+        epoch_interrupt: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             osr_enabled,
             osr_fuel_threshold: osr_fuel_threshold.max(1),
-            mailbox: Arc::new(TierMailbox::new()),
+            mailbox: Arc::new(TierMailbox::new(epoch_interrupt)),
             osr_state_buf: Vec::new(),
             osr_code_arenas: Vec::new(),
             modules: HashMap::new(),
@@ -702,12 +710,15 @@ impl Store {
         let fuel_units = (validated_ref.module().codes.len() as u64)
             .max(1)
             .saturating_mul(8);
+        let use_epoch_preemption =
+            self.store_rt.fuel_budget == u64::MAX && self.store_rt.fuel_slice == DEFAULT_FUEL_SLICE;
         let compile_cfg = CompileConfig {
             decode: DecodeConfig {
                 max_module_bytes: self.tier.max_module_bytes,
                 ..DecodeConfig::default()
             },
             max_code_bytes: remaining_code_bytes,
+            epoch_preemption: use_epoch_preemption,
             ..CompileConfig::default()
         };
         TierPrepare::Ready(Box::new(TierCompilePlan {
@@ -983,6 +994,8 @@ impl Store {
         let mailbox = Arc::clone(&self.tier.mailbox);
         let code_cache = self.tier.code_cache.clone();
         let max_module_bytes = self.tier.max_module_bytes;
+        let use_epoch_preemption =
+            self.store_rt.fuel_budget == u64::MAX && self.store_rt.fuel_slice == DEFAULT_FUEL_SLICE;
         let func_idx = site.func_idx;
         let loop_pc = site.loop_pc;
         let submitted = submit_bg_compile(move || {
@@ -1029,6 +1042,7 @@ impl Store {
                         ..DecodeConfig::default()
                     },
                     max_code_bytes: mod_rem,
+                    epoch_preemption: use_epoch_preemption,
                     ..CompileConfig::default()
                 };
                 let mod_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

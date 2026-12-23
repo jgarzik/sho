@@ -1205,6 +1205,7 @@ mod tests {
             funcs_len: 0,
             gc_safepoint_rbp: 0,
             gc_safepoint_pc: 0,
+            epoch_interrupt: ptr::null(),
         };
         let mut vmctx = VmCtx {
             store_rt: &raw mut store_rt,

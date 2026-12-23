@@ -9,7 +9,7 @@ use super::subfiber::abort_all_sub_fibers;
 use super::{DomainHandle, DomainOutcome, DomainSpec};
 use crate::fiber::{FiberStack, fiber_switch};
 use crate::ipc::{CapTable, ChannelEndpoint, DomainId, WakeFn, lock_unpoisoned};
-use crate::runtime::{Instance, LinkError, Val, VmCtx};
+use crate::runtime::{EPOCH_CANCELLED, Instance, LinkError, Val, VmCtx};
 use crate::trap::{
     Trap, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
 };
@@ -110,6 +110,7 @@ pub(super) struct DomainSlot {
     pub(super) id: DomainId,
     pub(super) home_worker: usize,
     pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) epoch_interrupt: Arc<AtomicU64>,
     pub(super) state: Mutex<SchedState>,
     pub(super) exec: Mutex<Option<RawDomainExec>>,
     pub(super) completion: Arc<(Mutex<DomainCompletion>, Condvar)>,
@@ -654,6 +655,7 @@ impl Kernel {
             spec.code_cache,
         );
         instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
+        let epoch_interrupt = instance.epoch_interrupt_handle();
         let trap_frame_ptr = instance.trap_frame_ptr();
 
         let exec = RawDomainExec::new(DomainExec {
@@ -694,6 +696,7 @@ impl Kernel {
             id,
             home_worker,
             cancelled,
+            epoch_interrupt,
             state: Mutex::new(SchedState::Runnable),
             exec: Mutex::new(Some(exec)),
             completion: Arc::clone(&completion),
@@ -720,6 +723,8 @@ impl Drop for Kernel {
             .collect();
         for slot in &live {
             slot.cancelled.store(true, Ordering::SeqCst);
+            slot.epoch_interrupt
+                .fetch_or(EPOCH_CANCELLED, Ordering::SeqCst);
             self.shared.wake_domain(slot);
         }
         self.shared.wake_all_workers();

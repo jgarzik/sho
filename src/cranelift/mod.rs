@@ -33,11 +33,12 @@ use crate::trap::TrapSite;
 use crate::validate::ValidatedModule;
 
 use self::thunks::{
-    emit_clif_import_stub, emit_clif_to_t1_tramp, emit_fuel_tramp_clif, emit_t1_import_stub_bytes,
-    emit_t1_to_clif_fast_thunk, emit_t1_to_clif_general_thunk, uses_fast_t1_to_clif_thunk,
+    emit_clif_import_stub, emit_clif_to_t1_tramp, emit_epoch_tramp_clif, emit_fuel_tramp_clif,
+    emit_t1_import_stub_bytes, emit_t1_to_clif_fast_thunk, emit_t1_to_clif_general_thunk,
+    uses_fast_t1_to_clif_thunk,
 };
 use self::translate::{
-    ModuleOptInfo, NS_CLIF_TO_T1, NS_FUEL_TRAMP, NS_OSR_ENTRY, NS_WASM_FUNC,
+    ModuleOptInfo, NS_CLIF_TO_T1, NS_EPOCH_TRAMP, NS_FUEL_TRAMP, NS_OSR_ENTRY, NS_WASM_FUNC,
     build_general_t1_bridge_ir, build_import_stub_ir, build_local_osr_callee_stub_ir,
     build_osr_bridge_ir, map_clif_trap, translate_function, translate_function_osr,
 };
@@ -164,6 +165,7 @@ fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
 enum RelocTargetId {
     WasmFunc(u32),
     FuelTramp,
+    EpochTramp,
     ClifToT1,
     OsrEntry,
     DirectOffset(usize),
@@ -252,6 +254,7 @@ impl<'a> PicBuilder<'a> {
                     match uname.namespace {
                         NS_WASM_FUNC => RelocTargetId::WasmFunc(uname.index),
                         NS_FUEL_TRAMP => RelocTargetId::FuelTramp,
+                        NS_EPOCH_TRAMP => RelocTargetId::EpochTramp,
                         NS_CLIF_TO_T1 => RelocTargetId::ClifToT1,
                         NS_OSR_ENTRY => RelocTargetId::OsrEntry,
                         _ => {
@@ -301,6 +304,11 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
 
     // 1. Emit shared per-module PIC trampolines at the start of `code`.
     let fuel_tramp_off = pb.emit_raw(&emit_fuel_tramp_clif())?;
+    let epoch_tramp_off = if config.epoch_preemption {
+        pb.emit_raw(&emit_epoch_tramp_clif())?
+    } else {
+        fuel_tramp_off
+    };
     let clif_to_t1_off = pb.emit_raw(&emit_clif_to_t1_tramp())?;
 
     // 2. Compile Cranelift `CallConv::Tail` bodies for all functions:
@@ -332,6 +340,7 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
             validated,
             &opt_info,
             local_idx,
+            config.epoch_preemption,
             &mut fb_ctx,
             frontend_config,
         );
@@ -383,6 +392,7 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
         let target_off = match r.target {
             RelocTargetId::WasmFunc(idx) => clif_body_offsets[idx as usize],
             RelocTargetId::FuelTramp => fuel_tramp_off,
+            RelocTargetId::EpochTramp => epoch_tramp_off,
             RelocTargetId::ClifToT1 => clif_to_t1_off,
             RelocTargetId::OsrEntry => {
                 return Err(CompileError::LimitExceeded(
@@ -670,7 +680,7 @@ pub(crate) fn compile_osr_entry(
             RelocTargetId::WasmFunc(idx) => *callee_offsets
                 .get(&idx)
                 .ok_or(CompileError::LimitExceeded("missing OSR callee stub"))?,
-            RelocTargetId::FuelTramp => fuel_tramp_off,
+            RelocTargetId::FuelTramp | RelocTargetId::EpochTramp => fuel_tramp_off,
             RelocTargetId::ClifToT1 => clif_to_t1_off,
             RelocTargetId::OsrEntry => osr_entry_off,
             RelocTargetId::DirectOffset(off) => off,
@@ -1731,6 +1741,52 @@ mod tests {
         assert_eq!(
             store.call(inst, "run", &[Val::I32(5)]).unwrap(),
             vec![Val::I32(105)]
+        );
+    }
+
+    #[test]
+    fn epoch_preemption_executes_accurately_and_cancels_infinite_loops() {
+        let wat = r#"(module
+          (func $fib (export "fib") (param $n i32) (result i32)
+            (if (result i32) (i32.le_s (local.get $n) (i32.const 1))
+              (then (local.get $n))
+              (else
+                (i32.add
+                  (call $fib (i32.sub (local.get $n) (i32.const 1)))
+                  (call $fib (i32.sub (local.get $n) (i32.const 2)))))))
+          (func $spin (export "spin") (result i32)
+            (loop $l (drop (call $fib (i32.const 0))) (br $l))
+            (i32.const 0))
+        )"#;
+        let wasm = wat_bytes(wat);
+        let validated = validate_module(decode_module(&wasm).unwrap()).unwrap();
+        let cfg = CompileConfig {
+            epoch_preemption: true,
+            ..CompileConfig::default()
+        };
+        assert_ne!(
+            CodeCacheKey::for_cranelift([0u8; 32], CompileConfig::default()),
+            CodeCacheKey::for_cranelift([0u8; 32], cfg),
+        );
+        let module = CompiledModule::compile_optimized_with_config(validated, cfg).unwrap();
+
+        let mut store = Store::new(InstanceConfig::default());
+        let inst = store
+            .instantiate(Arc::clone(&module), &Imports::new())
+            .unwrap();
+        assert_eq!(
+            store.call(inst, "fib", &[Val::I32(20)]).unwrap(),
+            vec![Val::I32(6765)]
+        );
+
+        // Pre-setting EPOCH_CANCELLED traps an infinite loop cleanly on the first check.
+        store.epoch_interrupt_handle().fetch_or(
+            crate::runtime::EPOCH_CANCELLED,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert_eq!(
+            store.call(inst, "spin", &[]),
+            Err(crate::runtime::LinkError::Trap(Trap::Cancelled))
         );
     }
 }

@@ -48,12 +48,19 @@ pub const DEFAULT_MAX_CODE_BYTES: usize = 64 * 1024 * 1024;
 /// Default hard cap on pending branch/table fixups per compiled module.
 pub const DEFAULT_MAX_FIXUPS: usize = 1_000_000;
 
-/// Resource limits applied across decoding, validation, and x86-64 emission.
+/// Resource limits and codegen options applied across decoding, validation,
+/// and x86-64 emission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompileConfig {
     pub decode: DecodeConfig,
     pub max_code_bytes: usize,
     pub max_fixups: usize,
+    /// When true, Cranelift emits zero-write atomic epoch-interrupt checks
+    /// (`*store_rt.epoch_interrupt != 0`) instead of per-check `fuel_remaining`
+    /// decrements. Safe whenever no finite `fuel_budget` is enforced: preserves
+    /// instant `DomainHandle::cancel()`, background Tier-2 installation, and
+    /// scheduler yield preemption with zero store-to-load stalls.
+    pub epoch_preemption: bool,
 }
 
 impl Default for CompileConfig {
@@ -62,6 +69,7 @@ impl Default for CompileConfig {
             decode: DecodeConfig::default(),
             max_code_bytes: DEFAULT_MAX_CODE_BYTES,
             max_fixups: DEFAULT_MAX_FIXUPS,
+            epoch_preemption: false,
         }
     }
 }

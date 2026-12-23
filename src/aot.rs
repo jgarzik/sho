@@ -72,6 +72,8 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(StoreRuntime, funcs_len) as u64);
     h = fnv_mix(h, offset_of!(StoreRuntime, gc_safepoint_rbp) as u64);
     h = fnv_mix(h, offset_of!(StoreRuntime, gc_safepoint_pc) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, epoch_interrupt) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, epoch_check) as u64);
     h = fnv_mix(h, size_of::<TableView>() as u64);
     h = fnv_mix(h, offset_of!(TableView, ptr) as u64);
     h = fnv_mix(h, offset_of!(TableView, len) as u64);
