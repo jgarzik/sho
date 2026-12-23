@@ -116,22 +116,29 @@ services with low memory overhead and opt-in capability sandboxing.
 
 ### `websho` — default-deny headless browser for automation and AI agents
 
-Standalone binary (`websho/`) assembling `shoken` with six AOT-embedded
-`shomado` modules (`unicode`, `regexp`, `dom`, `html`, `css`, and
-`js --features browser`).
+Standalone binary (`websho/`) assembling `shoken` with AOT-embedded `shomado`
+document, scripting, and visual modules (`unicode`, `regexp`, `dom`, `html`,
+`css`, `font`, `image`, `layout`, `raster`, and `js --features browser`).
 
-- **Strict per-navigation domain isolation:** Every navigation runs in a fresh
-  default-deny `shoken` domain with zero guest filesystem, process,
-  environment, or raw-socket capabilities; all HTTP/HTTPS fetches, cookies,
-  and storage flow through a host broker.
-- **Live scripted DOM & CSS:** Executes inline/external `<script>`,
-  `<script type="module">`, `document.write()`, `MutationObserver`,
-  `DOMParser`, `querySelector`, and `getComputedStyle`, passing 100% of
+- **Strict per-navigation domain & compositor isolation:** Every navigation
+  runs in a fresh default-deny `shoken` domain (`dom`/`html`/`css`/`font`/
+  `layout`/`js`) with zero guest filesystem, process, environment, or
+  raw-socket capabilities; all HTTP/HTTPS fetches, cookies, storage, and
+  images flow through a host broker. Untrusted images decode inside disposable
+  per-image `shomado_image` stores and screenshots rasterize in a lazy host
+  `shomado_raster` store so raw pixels never enter page memory.
+- **Live scripted DOM, CSS & layout geometry:** Executes inline/external
+  `<script>`, `<script type="module">`, `document.write()`,
+  `MutationObserver`, `DOMParser`, `querySelector`, `getComputedStyle`
+  (including layout-resolved lengths), `getBoundingClientRect`/`getClientRects`,
+  `offset*`/`client*`/`scroll*`, and `elementFromPoint`, passing 100% of
   upstream `html5lib-tests` `scripted_*.dat` fixtures.
-- **CLI & typed remote control:** Inspect pages one-shot (`--dump-dom`,
-  `--eval`, `--query`, `--wait-idle`) or drive sessions over RFC 6455
-  WebSocket + Protobuf v1 (`--listen`, CSWSH `Origin` rejection, optional
-  `--auth-token`, schema in `interfaces/websho/v1/browser.proto`).
+- **CLI, PNG screenshots & typed remote control:** Inspect or render pages
+  one-shot (`--dump-dom`, `--eval`, `--query`, `--wait-idle`, `--screenshot`,
+  `--full-page`, `--scale`, `--omit-background`) or drive sessions over RFC
+  6455 WebSocket + Protobuf v1 (`--listen`, CSWSH `Origin` rejection, optional
+  `--auth-token`, `Screenshot` RPC, schema in
+  `interfaces/websho/v1/browser.proto`).
 
 ## Performance and standards
 
@@ -182,6 +189,7 @@ target/release/shojs --no-builtins module.wasm
 target/release/websho https://example.com --dump-dom
 target/release/websho https://example.com --eval 'document.title'
 target/release/websho https://example.com --query 'h1'
+target/release/websho https://example.com --screenshot page.png --full-page
 target/release/websho --listen 127.0.0.1:9222 --auth-token "$TOKEN"
 ```
 

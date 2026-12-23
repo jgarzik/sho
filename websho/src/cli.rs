@@ -1,9 +1,12 @@
 //! Command-line interface for `websho` (one-shot URL inspection / JS eval and
 //! remote WebSocket + Protobuf control server mode).
 
+use std::fs;
+use std::path::PathBuf;
+
 use clap::Parser;
 
-use crate::page::{BrowserConfig, BrowserPage};
+use crate::page::{BrowserConfig, BrowserPage, ScreenshotOptions};
 
 /// Sandboxed pure-Rust headless browser built on `shoken` and `shomado`.
 #[derive(Parser, Debug)]
@@ -31,6 +34,22 @@ pub struct Cli {
     /// Print captured `console.*` messages to stderr.
     #[arg(long)]
     pub console: bool,
+
+    /// Render the page to a PNG screenshot file.
+    #[arg(long)]
+    pub screenshot: Option<PathBuf>,
+
+    /// Capture the full scrollable page height (for `--screenshot`).
+    #[arg(long)]
+    pub full_page: bool,
+
+    /// Device pixel scale factor for `--screenshot` (default: `1.0`).
+    #[arg(long, default_value_t = 1.0)]
+    pub scale: f32,
+
+    /// Render over a transparent background instead of white (for `--screenshot`).
+    #[arg(long)]
+    pub omit_background: bool,
 
     /// Start the WebSocket + Protobuf v1 control server on `<host:port>`.
     #[arg(long)]
@@ -122,16 +141,34 @@ pub fn run_cli(cli: Cli) -> Result<u8, String> {
         let _ = page.eval("undefined;");
     }
 
+    let mut handled = false;
     if let Some(expr) = &cli.eval {
         let result = page.eval(expr)?;
         println!("{result}");
+        handled = true;
     } else if let Some(sel) = &cli.query {
         let matches = page.query_selector(sel, false)?;
         println!("{matches}");
+        handled = true;
     } else if cli.dump_dom {
         let html = page.get_html(None)?;
         println!("{html}");
-    } else {
+        handled = true;
+    }
+
+    if let Some(path) = &cli.screenshot {
+        let shot = page.screenshot(&ScreenshotOptions {
+            full_page: cli.full_page,
+            scale: cli.scale,
+            omit_background: cli.omit_background,
+            selector: None,
+        })?;
+        fs::write(path, &shot.png)
+            .map_err(|e| format!("write screenshot {}: {e}", path.display()))?;
+        handled = true;
+    }
+
+    if !handled {
         println!("{} ({})", nav.url, nav.title);
     }
 

@@ -23,6 +23,13 @@ impl JsonVal {
         }
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     pub fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
         match self {
             Self::Obj(m) => Some(m),
@@ -36,6 +43,10 @@ impl JsonVal {
 
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.get(key)?.as_str()
+    }
+
+    pub fn get_f64(&self, key: &str) -> Option<f64> {
+        self.get(key)?.as_f64()
     }
 }
 

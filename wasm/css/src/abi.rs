@@ -315,6 +315,25 @@ pub extern "C" fn css_get(handle: NodeId, node: NodeId) -> i64 {
     })
 }
 
+/// Computes the staged CSS property name on `pseudo` (`1..=4`) of `node`
+/// using stylesheet `handle` and writes the result to the output buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn css_get_pseudo(handle: NodeId, node: NodeId, pseudo: i32) -> i64 {
+    run("css_get_pseudo failed", |g| {
+        let pseudo = Pseudo::from_i32(pseudo).ok_or(DomError::Invalid)?;
+        let key = g.staged_str()?.to_owned();
+        g.refresh(handle)?;
+        let dom = WasmDom;
+        let bytes = g
+            .sheet_mut(handle)?
+            .get_pseudo(&dom, node, pseudo, &key)?
+            .into_bytes();
+        let len = bytes.len() as i64;
+        g.staging.output = bytes;
+        Ok(len)
+    })
+}
+
 /// Clears the computed-style cache of stylesheet `handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn css_clear_cache(handle: NodeId) -> i64 {

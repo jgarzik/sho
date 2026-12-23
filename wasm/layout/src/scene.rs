@@ -358,6 +358,16 @@ impl Scene {
 
     /// Topmost element at a viewport point.
     pub fn hit(&self, tree: &Tree, x: f32, y: f32) -> Option<NodeIx> {
+        self.hit_collect(tree, x, y, true).into_iter().next()
+    }
+
+    /// Every hit-testable fragment at a viewport point, topmost first.
+    pub fn hits(&self, tree: &Tree, x: f32, y: f32) -> Vec<NodeIx> {
+        self.hit_collect(tree, x, y, false)
+    }
+
+    fn hit_collect(&self, tree: &Tree, x: f32, y: f32, first_only: bool) -> Vec<NodeIx> {
+        let mut out = Vec::new();
         let mut inverse: HashMap<usize, Option<Affine>> = HashMap::new();
         let mut local = |space: usize| {
             let m = inverse
@@ -421,10 +431,13 @@ impl Scene {
                 clip = c.parent;
             };
             if visible {
-                return Some(ix);
+                out.push(ix);
+                if first_only {
+                    break;
+                }
             }
         }
-        None
+        out
     }
 }
 

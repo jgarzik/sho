@@ -35,10 +35,11 @@ Four deliverables share one native engine and one guest completion-ring ABI:
   sandboxing flags (`--deny-*`, `--allow-*`, `--fuel`) backed by `shoken`'s
   default-deny `CapTable`.
 - **`websho` (`websho/`, binary `websho`):** Default-deny headless web browser
-  assembled from `shoken` and six AOT-embedded `shomado` modules (`unicode`,
-  `regexp`, `dom`, `html`, `css`, `js --features browser`), exposing both a
-  one-shot CLI and an RFC 6455 WebSocket + Protocol Buffers v1 remote control
-  server (`interfaces/websho/v1/browser.proto`).
+  assembled from `shoken` and AOT-embedded `shomado` modules (`unicode`,
+  `regexp`, `dom`, `html`, `css`, `font`, `image`, `layout`, `raster`, and
+  `js --features browser`), exposing a one-shot CLI (including `--screenshot`)
+  and an RFC 6455 WebSocket + Protocol Buffers v1 remote control server
+  (`interfaces/websho/v1/browser.proto`).
 
 ## System overview
 
@@ -394,24 +395,37 @@ sharing wire contracts from a single source of truth:
     `MessageChannel`/`MessagePort`, `node:worker_threads`, WASI 0.2/0.3 HTTP
     serving (`--serve`), WIT validation (`--wit`), and an interactive REPL.
 - **`websho` (`websho/`, binary `websho`):** Sandboxed pure-Rust headless
-  browser linking `shoken` with all 6 AOT-compiled `shomado` guest modules
-  (`unicode`, `regexp`, `dom`, `html`, `css`, and `js` built with
-  `--features browser`).
-  - Runs every page inside a default-deny `shoken` domain holding zero
-    filesystem, process, environment, or raw-socket capabilities; all guest
-    network (`SVC_BROWSER_FETCH`), cookie (`SVC_BROWSER_COOKIE`), origin
-    storage (`SVC_BROWSER_STORAGE`), and console (`SVC_BROWSER_CONSOLE`)
-    operations flow through the host `BrowserServiceBroker` (`OP_IPC_CALL`).
+  browser linking `shoken` with AOT-compiled `shomado` document, scripting,
+  and visual modules (`unicode`, `regexp`, `dom`, `html`, `css`, `font`,
+  `image`, `layout`, `raster`, and `js` built with `--features browser`).
+  - Runs every page inside a default-deny `shoken` domain (`dom`, `html`,
+    `css`, `font`, `layout`, `js`, 1 MiB fiber stack) holding zero filesystem,
+    process, environment, or raw-socket capabilities; all guest network
+    (`SVC_BROWSER_FETCH`), cookie (`SVC_BROWSER_COOKIE`), origin storage
+    (`SVC_BROWSER_STORAGE`), console (`SVC_BROWSER_CONSOLE`), navigation
+    (`SVC_BROWSER_NAVIGATE`), bundled font (`SVC_BROWSER_FONT`), isolated image
+    decode (`SVC_BROWSER_IMAGE`), and display-list paint handoff
+    (`SVC_BROWSER_PAINT`) operations flow through `BrowserServiceBroker`
+    (`OP_IPC_CALL`).
+  - Separates pixel-handling from the renderer via a host `Compositor`
+    (`compositor.rs`): each untrusted image decodes in a fresh disposable
+    `shomado_image` `Store` and uploads into a lazy per-page
+    `shomado_font`+`shomado_raster` `Store`, returning only `(handle, width,
+    height)` metadata to `shomado_layout`. Bundled SIL-OFL Liberation TTFs
+    load in identical order on both sides for 1:1 font handle alignment, and
+    runs that do not query layout geometry or screenshots never instantiate
+    the rasterizer or load fonts.
   - Implements pure-Rust HTTP/1.1 + HTTPS fetch over `sho-http`, `rustls`
     (sharing `shojs/src/tls_provider.rs` + `webpki-roots`), and `flate2`,
     an RFC 6265 in-memory cookie jar (`HttpOnly`, `Secure`, `Path`, `Domain`,
     `Max-Age`), origin-partitioned `localStorage`, `data:`/`about:blank`, and
     opt-in `file://` (`--allow-file`).
-  - Exposes both a one-shot CLI (`--dump-dom`, `--eval`, `--query`,
-    `--wait-idle`, `--console`, `--fuel`, `--timeout-ms`) and a pure-Rust
-    RFC 6455 WebSocket + Protobuf v1 (`interfaces/websho/v1/browser.proto`,
-    pure-Rust `prost` runtime without `protoc`) remote control server
-    (`--listen <addr>`) with live `ConsoleEvent` streaming.
+  - Exposes a one-shot CLI (`--dump-dom`, `--eval`, `--query`, `--wait-idle`,
+    `--screenshot`, `--full-page`, `--scale`, `--omit-background`,
+    `--console`, `--fuel`, `--timeout-ms`) and a pure-Rust RFC 6455 WebSocket
+    + Protobuf v1 (`interfaces/websho/v1/browser.proto`, pure-Rust `prost`
+    runtime without `protoc`) remote control server (`--listen <addr>`) with
+    live `ConsoleEvent` streaming and `Screenshot` capture.
 - **`wasm/wasi`:** Standalone `wasm32-unknown-unknown` WASI 0.1 (46 calls),
   WASI 0.2, and WASI 0.3 Component Model runtime layered over `sho.ring_enter`
   and `OP_WASM_CTL`.

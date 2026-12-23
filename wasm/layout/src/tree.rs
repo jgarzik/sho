@@ -151,6 +151,10 @@ pub struct Source<'a> {
     pub cache: &'a mut StyleCache,
     /// Natural sizes registered per element.
     pub naturals: &'a HashMap<NodeId, Natural>,
+    /// Live dirty form-control text values overriding `value` attribute / text children.
+    pub control_values: &'a HashMap<NodeId, String>,
+    /// Live dirty form-control checkedness overriding `checked` attribute.
+    pub control_checked: &'a HashMap<NodeId, bool>,
 }
 
 struct Builder<'a> {
@@ -375,7 +379,10 @@ impl Builder<'_> {
             if html && tag == "input" {
                 let kind = self.input_type(node)?;
                 if matches!(kind.as_str(), "checkbox" | "radio") {
-                    let checked = self.attr(node, "checked")?.is_some();
+                    let checked = match self.src.control_checked.get(&node) {
+                        Some(&v) => v,
+                        None => self.attr(node, "checked")?.is_some(),
+                    };
                     self.tree.boxes[id].control = Some(Control::Check {
                         radio: kind == "radio",
                         checked,
@@ -581,7 +588,10 @@ impl Builder<'_> {
             }
             "input" => {
                 let kind = self.input_type(node)?;
-                let value = self.attr(node, "value")?;
+                let value = match self.src.control_values.get(&node) {
+                    Some(v) => Some(v.clone()),
+                    None => self.attr(node, "value")?,
+                };
                 match kind.as_str() {
                     "submit" => (
                         Control::Button,
@@ -604,12 +614,17 @@ impl Builder<'_> {
             "textarea" => {
                 let cols = self.number(node, "cols")?.unwrap_or(20);
                 let rows = self.number(node, "rows")?.unwrap_or(2);
-                let mut text = String::new();
-                for child in self.flat_children(node)? {
-                    if self.kind(child)? == NodeKind::Text as i64 {
-                        text.push_str(&self.src.dom.read_data(child)?);
+                let text = if let Some(v) = self.src.control_values.get(&node) {
+                    v.clone()
+                } else {
+                    let mut text = String::new();
+                    for child in self.flat_children(node)? {
+                        if self.kind(child)? == NodeKind::Text as i64 {
+                            text.push_str(&self.src.dom.read_data(child)?);
+                        }
                     }
-                }
+                    text
+                };
                 (Control::TextArea { cols, rows }, text)
             }
             "select" => {

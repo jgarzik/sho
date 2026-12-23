@@ -767,3 +767,44 @@ fn painted_boxes_sit_on_whole_pixels() {
     });
     assert_eq!(border, Some((0.0, 0.0)));
 }
+
+#[test]
+fn hits_returns_all_overlapping_elements_in_paint_order() {
+    let p = page(
+        "body { margin: 0 } \
+         #under { position: absolute; left: 0; top: 0; width: 80px; height: 80px; z-index: 1 } \
+         #modal { position: absolute; left: 0; top: 0; width: 80px; height: 80px; z-index: 2 }",
+        "<button id='under'></button><div id='modal'></div>",
+    );
+    let under = p.find("under");
+    let modal = p.find("modal");
+    let stack = p.layout.hits(20.0, 20.0);
+    assert_eq!(stack.first().copied(), Some(modal));
+    assert!(
+        stack.contains(&under),
+        "underlying sibling must appear in hits stack: {stack:?}"
+    );
+    let modal_pos = stack.iter().position(|&n| n == modal).unwrap();
+    let under_pos = stack.iter().position(|&n| n == under).unwrap();
+    assert!(modal_pos < under_pos);
+}
+
+#[test]
+fn control_value_and_checked_overrides_update_painted_form_controls() {
+    let mut p = page(
+        "body { margin: 0 }",
+        "<input id='t' value='init'><input id='c' type='checkbox'>",
+    );
+    let t = p.find("t");
+    let c = p.find("c");
+    let before = p.paint();
+
+    p.layout.set_control_value(t, Some("alice".to_owned()));
+    p.layout.set_control_checked(c, Some(true));
+    assert!(p.update().unwrap());
+    let after = p.paint();
+    assert_ne!(
+        before, after,
+        "live form state overrides must change painted output"
+    );
+}

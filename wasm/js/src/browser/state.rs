@@ -64,6 +64,8 @@ pub struct BrowserState {
     pub roots: FxHashMap<String, JsValue>,
     pub boot_ms: f64,
     pub console_logs: Vec<(String, String)>,
+    /// Number of host-bundled fonts already opened into `shomado_font`.
+    pub booted_fonts: u8,
 }
 
 impl BrowserState {
@@ -76,6 +78,7 @@ impl BrowserState {
             roots: FxHashMap::default(),
             boot_ms: host_clock_now_ms() as f64,
             console_logs: Vec::new(),
+            booted_fonts: 0,
         }
     }
 

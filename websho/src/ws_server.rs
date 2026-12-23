@@ -24,12 +24,12 @@ use sho_http::{
     HeadParseOpts, MAX_HTTP_HEADER_BYTES, MAX_SAFE_INT_U64, has_conn_token, parse_head,
 };
 
-use crate::page::{BrowserConfig, BrowserPage};
+use crate::page::{BrowserConfig, BrowserPage, ScreenshotOptions};
 use crate::protocol::{
     BrowserEnvelope, BrowserEvent, BrowserRequest, BrowserResponse, ClickResp, CloseResp,
     ConsoleEvent, EvalResp, GetComputedStyleResp, GetCookiesResp, GetHtmlResp, GetStorageResp,
-    NavigateResp, QuerySelectorResp, browser_envelope, browser_event, browser_request,
-    browser_response,
+    NavigateResp, QuerySelectorResp, ScreenshotResp, browser_envelope, browser_event,
+    browser_request, browser_response,
 };
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -494,10 +494,7 @@ fn handle_client(
             }
             WS_OP_BINARY => {
                 let (resp, should_close) = dispatch_request(&mut page, &payload);
-                let env = BrowserEnvelope {
-                    kind: Some(browser_envelope::Kind::Response(resp)),
-                };
-                let encoded = env.encode_to_vec();
+                let encoded = encode_bounded_response(resp, MAX_WS_FRAME_BYTES);
                 {
                     let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
                     write_ws_frame(&mut *guard, WS_OP_BINARY, &encoded, false)?;
@@ -593,6 +590,23 @@ fn dispatch_request(page: &mut BrowserPage, payload: &[u8]) -> (BrowserResponse,
             close_after = true;
             Ok(browser_response::Result::Close(CloseResp {}))
         }
+        browser_request::Command::Screenshot(r) => {
+            let scale = if r.scale == 0.0 { 1.0 } else { r.scale };
+            let selector = (!r.selector.is_empty()).then_some(r.selector);
+            page.screenshot(&ScreenshotOptions {
+                full_page: r.full_page,
+                scale,
+                omit_background: r.omit_background,
+                selector,
+            })
+            .map(|shot| {
+                browser_response::Result::Screenshot(ScreenshotResp {
+                    png: shot.png,
+                    width: shot.width,
+                    height: shot.height,
+                })
+            })
+        }
     };
 
     let resp = match outcome {
@@ -608,4 +622,64 @@ fn dispatch_request(page: &mut BrowserPage, payload: &[u8]) -> (BrowserResponse,
         },
     };
     (resp, close_after)
+}
+
+/// Encodes `resp` inside a [`BrowserEnvelope`], replacing it with a structured
+/// error response preserving `resp.id` if the encoded frame exceeds `max_bytes`.
+fn encode_bounded_response(resp: BrowserResponse, max_bytes: usize) -> Vec<u8> {
+    let resp_id = resp.id;
+    let env = BrowserEnvelope {
+        kind: Some(browser_envelope::Kind::Response(resp)),
+    };
+    let encoded = env.encode_to_vec();
+    if encoded.len() <= max_bytes {
+        return encoded;
+    }
+    let err_env = BrowserEnvelope {
+        kind: Some(browser_envelope::Kind::Response(BrowserResponse {
+            id: resp_id,
+            error: format!(
+                "response exceeds {} MiB WebSocket frame limit",
+                MAX_WS_FRAME_BYTES / (1024 * 1024)
+            ),
+            result: None,
+        })),
+    };
+    err_env.encode_to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use crate::protocol::{
+        BrowserEnvelope, BrowserResponse, ScreenshotResp, browser_envelope, browser_response,
+    };
+    use crate::ws_server::encode_bounded_response;
+
+    #[test]
+    fn oversized_ws_response_becomes_error_envelope_preserving_id() {
+        let resp = BrowserResponse {
+            id: 99,
+            error: String::new(),
+            result: Some(browser_response::Result::Screenshot(ScreenshotResp {
+                png: vec![0xAB; 256],
+                width: 16,
+                height: 16,
+            })),
+        };
+        let encoded = encode_bounded_response(resp, 128);
+        assert!(encoded.len() <= 128);
+        let decoded = BrowserEnvelope::decode(encoded.as_slice()).expect("decode error envelope");
+        let Some(browser_envelope::Kind::Response(r)) = decoded.kind else {
+            panic!("expected BrowserResponse");
+        };
+        assert_eq!(r.id, 99);
+        assert!(r.result.is_none());
+        assert!(
+            r.error.contains("WebSocket frame limit"),
+            "got: {}",
+            r.error
+        );
+    }
 }

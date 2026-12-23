@@ -151,7 +151,8 @@ pub fn js_browser_module() -> Arc<Module> {
 }
 
 /// Builds a `DomainSpec` for browser-enabled `shomado_js.wasm` (`eval_ipc`)
-/// pre-linked directly with `unicode`, `regexp`, `dom`, `html`, and `css`.
+/// pre-linked directly with `unicode`, `regexp`, `dom`, `html`, `css`, `font`,
+/// and `layout`.
 pub fn browser_domain_spec(compiled: Arc<Module>) -> DomainSpec {
     DomainSpec::new(compiled, "eval_ipc")
         .with_linked_module("unicode", unicode_module())
@@ -159,6 +160,8 @@ pub fn browser_domain_spec(compiled: Arc<Module>) -> DomainSpec {
         .with_linked_module("dom", dom_module())
         .with_linked_module("html", html_module())
         .with_linked_module("css", css_module())
+        .with_linked_module("font", font_module())
+        .with_linked_module("layout", layout_module())
 }
 
 /// Encodes a framed `REQ_BROWSER_HOST` boot configuration for `eval_ipc`.
@@ -194,6 +197,7 @@ pub fn eval_browser_batch(boot_pairs: &[(&str, &str)], scripts: &[&str]) -> Vec<
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
         max_memory_pages: 4096,
+        stack_bytes: 1 << 20,
         ..InstanceConfig::default()
     };
 

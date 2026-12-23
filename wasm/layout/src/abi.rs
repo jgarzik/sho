@@ -193,6 +193,42 @@ pub extern "C" fn layout_hit(x: i32, y: i32) -> i64 {
     })
 }
 
+/// Writes all elements at a viewport point in 1/64 pixels (topmost first) as
+/// `NodeId` words and returns their count.
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_hits(x: i32, y: i32) -> i64 {
+    run("layout_hits failed", |g| {
+        let nodes = g.layout.hits(f64::from(x) / ONE, f64::from(y) / ONE);
+        Ok(put_words(g, nodes))
+    })
+}
+
+/// Sets (`clear == 0`, staged UTF-8 value) or clears (`clear != 0`) the live
+/// form-control text value override for `node`.
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_control_value(node: NodeId, clear: i32) -> i64 {
+    run("layout_control_value failed", |g| {
+        let val = if clear != 0 {
+            None
+        } else {
+            Some(g.staging.staged_str(0)?.to_owned())
+        };
+        g.layout.set_control_value(node, val);
+        Ok(0)
+    })
+}
+
+/// Sets (`state == 0` unchecked, `state == 1` checked) or clears (`state < 0`)
+/// the live form-control checkedness override for `node`.
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_control_checked(node: NodeId, state: i32) -> i64 {
+    run("layout_control_checked failed", |g| {
+        let checked = if state < 0 { None } else { Some(state != 0) };
+        g.layout.set_control_checked(node, checked);
+        Ok(0)
+    })
+}
+
 /// Returns the page size in whole pixels as `width << 32 | height`.
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_page_size() -> i64 {

@@ -120,6 +120,9 @@ shaping call per distinct run and no writes to page state.
 | `layout_metrics(node)` | `offset*`, `client*`, and `scroll*` values |
 | `layout_scroll(node, x, y)` | Scroll a box or, for `0`, the viewport |
 | `layout_hit(x, y)` | Topmost element at a point |
+| `layout_hits(x, y)` | All elements at a point, topmost first |
+| `layout_control_value(node, clear)` | Live form-control text value override |
+| `layout_control_checked(node, state)` | Live checkbox/radio checked override |
 | `layout_page_size()` | Scrollable page size |
 | `layout_paint()` | Display list for `raster` |
 
@@ -153,10 +156,15 @@ cells, blurred text shadows, and the arrow of a `<select>`.
 
 ## Embedding
 
-`tests/common/visual.rs` is a complete host driver, shared by the integration
-tests and `examples/html_to_png.rs`. It keeps `dom`, `html`, `css`, `font`,
-`layout`, and `raster` in one store and decodes every image in a store of its
-own:
+`websho` splits the visual pipeline across its renderer and host compositor:
+the default-deny page domain links `dom`, `html`, `css`, `font`, `layout`, and
+`js` (with a 1 MiB fiber stack), while `websho/src/compositor.rs` decodes each
+untrusted image in a disposable `shomado_image` store and rasterizes display
+lists to PNG inside a lazy per-page `shomado_font`+`shomado_raster` store.
+
+`tests/common/visual.rs` is a standalone host driver shared by `tests/visual.rs`
+and `examples/html_to_png.rs`. It keeps `dom`, `html`, `css`, `font`, `layout`,
+and `raster` in one store and decodes every image in a store of its own:
 
 1. Parse the HTML and the stylesheets, adopt `css_ua_sheet`, and set the
    viewport on both the sheet and `layout`.

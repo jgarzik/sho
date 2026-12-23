@@ -1091,6 +1091,9 @@ pub fn create_browser_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_fn(&mut rt, r, "cssSetEnv", b_css_set_env, 4);
     register_fn(&mut rt, r, "cssClearCache", b_css_clear_cache, 1);
 
+    // Visual pipeline (CSS UA/viewport, font, layout, compositor broker RPCs)
+    crate::browser::visual::register_visual_bindings(&mut rt, r);
+
     // Host service broker & utilities
     register_fn(&mut rt, r, "bootConfig", b_boot_config, 0);
     register_fn(&mut rt, r, "hostFetch", b_host_fetch, 1);

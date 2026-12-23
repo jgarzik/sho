@@ -2,20 +2,25 @@
 //!
 //! Mediates all guest-initiated network (`SVC_BROWSER_FETCH`), cookie
 //! (`SVC_BROWSER_COOKIE`), origin storage (`SVC_BROWSER_STORAGE`), console
-//! (`SVC_BROWSER_CONSOLE`), and navigation requests using host-authoritative
-//! document URL/origin state so compromised page scripts can never spoof
-//! another origin's cookies/storage or read local files from remote pages.
+//! (`SVC_BROWSER_CONSOLE`), navigation (`SVC_BROWSER_NAVIGATE`), bundled font
+//! (`SVC_BROWSER_FONT`), isolated image decode (`SVC_BROWSER_IMAGE`), and
+//! display-list paint handoff (`SVC_BROWSER_PAINT`) requests using
+//! host-authoritative document URL/origin state so compromised page scripts
+//! can never spoof another origin's cookies/storage or read local files from
+//! remote pages.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding};
 use sho_abi::broker::{
-    SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_NAVIGATE,
-    SVC_BROWSER_STORAGE,
+    SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_FONT,
+    SVC_BROWSER_IMAGE, SVC_BROWSER_NAVIGATE, SVC_BROWSER_PAINT, SVC_BROWSER_STORAGE,
 };
 use shoken::ServiceHandler;
 
+use crate::compositor::{Compositor, PaintSnapshot, encode_bundled_font};
 use crate::http_client::{FetchRequest, HttpClient, derive_origin};
 use crate::json::{self, JsonVal};
 use crate::storage::OriginStorage;
@@ -81,6 +86,12 @@ pub struct BrowserBrokerState {
     pending_navigation: Mutex<Option<String>>,
     console_buf: Mutex<ConsoleBuffer>,
     pub console_sink: Mutex<Option<ConsoleSink>>,
+    /// Isolated host compositor (lazy rasterizer + disposable image decoder).
+    pub compositor: Mutex<Compositor>,
+    /// Cumulative wall time spent fetching subresource images on the active page.
+    image_fetch_elapsed: Mutex<Duration>,
+    /// Latest display list submitted by the page domain via `SVC_BROWSER_PAINT`.
+    last_paint: Mutex<Option<PaintSnapshot>>,
 }
 
 impl BrowserBrokerState {
@@ -93,7 +104,31 @@ impl BrowserBrokerState {
             pending_navigation: Mutex::new(None),
             console_buf: Mutex::new(ConsoleBuffer::default()),
             console_sink: Mutex::new(None),
+            compositor: Mutex::new(Compositor::default()),
+            image_fetch_elapsed: Mutex::new(Duration::ZERO),
+            last_paint: Mutex::new(None),
         })
+    }
+
+    /// Resets per-page compositor textures and cached paint snapshots on navigation.
+    pub fn reset_visual(&self) {
+        self.compositor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reset();
+        *self
+            .image_fetch_elapsed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Duration::ZERO;
+        *self.last_paint.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Takes the most recent display list submitted by the page domain.
+    pub fn take_last_paint(&self) -> Option<PaintSnapshot> {
+        self.last_paint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// Updates the host-authoritative active URL for cookie/storage/file checks.
@@ -166,8 +201,145 @@ impl BrowserServiceBroker {
             SVC_BROWSER_STORAGE => self.handle_storage(body),
             SVC_BROWSER_CONSOLE => self.handle_console(body),
             SVC_BROWSER_NAVIGATE => self.handle_navigate(body),
+            SVC_BROWSER_FONT => self.handle_font(body),
+            SVC_BROWSER_IMAGE => self.handle_image(body),
+            SVC_BROWSER_PAINT => self.handle_paint(body),
             _ => Err(format!("unknown browser service opcode {op}")),
         }
+    }
+
+    fn handle_font(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        if body.len() != 1 {
+            return Err("invalid font request".to_owned());
+        }
+        Ok(encode_bundled_font(usize::from(body[0])).unwrap_or_default())
+    }
+
+    fn handle_image(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        let url = std::str::from_utf8(body)
+            .map_err(|_| "invalid UTF-8 image URL")?
+            .trim();
+        let max_len = if url.starts_with("data:") {
+            8 * 1024 * 1024
+        } else {
+            8_192
+        };
+        if url.is_empty() || url.len() > max_len {
+            return Err("invalid image URL".to_owned());
+        }
+        {
+            let comp = self
+                .state
+                .compositor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(info) = comp.cached_image(url) {
+                return Ok(encode_image_info(info.handle, info.width, info.height));
+            }
+            if comp.is_failed_image(url) {
+                return Err("image previously failed".to_owned());
+            }
+        }
+        let allow_file_subresource =
+            self.state.http.allow_file && self.state.active_origin() == "file://";
+        // Give subresource image loads a short bounded per-image and cumulative
+        // per-page budget so a stalled/black-holed image server fails soft
+        // instead of timing out the enclosing page script.
+        let per_image_cap =
+            (self.state.http.timeout / 4).clamp(Duration::from_millis(200), Duration::from_secs(3));
+        let total_budget = (self.state.http.timeout / 2)
+            .clamp(Duration::from_millis(500), Duration::from_secs(10));
+        let elapsed_so_far = *self
+            .state
+            .image_fetch_elapsed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let remaining_budget = total_budget.saturating_sub(elapsed_so_far);
+        if remaining_budget.is_zero() {
+            self.state
+                .compositor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .mark_failed_image(url);
+            return Err("per-page image fetch budget exhausted".to_owned());
+        }
+        let img_timeout = remaining_budget.min(per_image_cap);
+        let started = Instant::now();
+        let fetch_res = self.state.http.fetch_with_policy_and_timeout(
+            &FetchRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+            },
+            allow_file_subresource,
+            img_timeout,
+        );
+        {
+            let mut total = self
+                .state
+                .image_fetch_elapsed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *total = total.saturating_add(started.elapsed());
+        }
+        let resp = match fetch_res {
+            Ok(r) if (200..300).contains(&r.status) => r,
+            Ok(r) => {
+                self.state
+                    .compositor
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .mark_failed_image(url);
+                return Err(format!("image fetch HTTP {}", r.status));
+            }
+            Err(err) => {
+                self.state
+                    .compositor
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .mark_failed_image(url);
+                return Err(err);
+            }
+        };
+        let mut comp = self
+            .state
+            .compositor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match comp.decode_and_cache_image(url, &resp.body_bytes) {
+            Ok(info) => Ok(encode_image_info(info.handle, info.width, info.height)),
+            Err(err) => {
+                comp.mark_failed_image(url);
+                Err(err)
+            }
+        }
+    }
+
+    fn handle_paint(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        const MAX_PAINT_BYTES: usize = 16 * 1024 * 1024;
+        if body.len() < 8 {
+            return Err("truncated paint payload".to_owned());
+        }
+        if body.len() > MAX_PAINT_BYTES {
+            return Err("display list exceeds 16 MiB limit".to_owned());
+        }
+        let page_w = i32::from_le_bytes(body[0..4].try_into().expect("4 bytes"));
+        let page_h = i32::from_le_bytes(body[4..8].try_into().expect("4 bytes"));
+        if page_w <= 0 || page_h <= 0 {
+            return Err(format!("invalid paint page size {page_w}x{page_h}"));
+        }
+        let snap = PaintSnapshot {
+            page_w,
+            page_h,
+            display_list: body[8..].to_vec(),
+        };
+        *self
+            .state
+            .last_paint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(snap);
+        Ok(b"ok".to_vec())
     }
 
     fn handle_navigate(&self, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -340,5 +512,58 @@ impl ServiceHandler for BrowserServiceBroker {
                 out.extend_from_slice(err.as_bytes());
             }
         }
+    }
+}
+
+fn encode_image_info(handle: i64, width: i32, height: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&handle.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use sho_abi::broker::SVC_BROWSER_PAINT;
+    use shoken::ServiceHandler;
+
+    use crate::broker::{BrowserBrokerState, BrowserServiceBroker};
+    use crate::cookies::CookieJar;
+    use crate::http_client::HttpClient;
+
+    #[test]
+    fn handle_paint_enforces_size_limit_and_positive_dimensions() {
+        let http = HttpClient::new(
+            Arc::new(Mutex::new(CookieJar::default())),
+            false,
+            Duration::from_secs(2),
+            "test".to_owned(),
+        );
+        let state = BrowserBrokerState::new(http, "about:blank".to_owned());
+        let mut broker = BrowserServiceBroker::new(Arc::clone(&state));
+        let mut out = Vec::new();
+
+        // Non-positive dimensions rejected.
+        let mut bad_dim = Vec::new();
+        bad_dim.extend_from_slice(&SVC_BROWSER_PAINT.to_le_bytes());
+        bad_dim.extend_from_slice(&0i32.to_le_bytes());
+        bad_dim.extend_from_slice(&100i32.to_le_bytes());
+        broker.call(&bad_dim, &mut out);
+        assert_eq!(out[0], 1);
+        assert!(state.take_last_paint().is_none());
+
+        // Oversized (> 16 MiB) paint payload rejected cleanly.
+        let mut oversized = vec![0u8; 2 + 16 * 1024 * 1024 + 1];
+        oversized[0..2].copy_from_slice(&SVC_BROWSER_PAINT.to_le_bytes());
+        oversized[2..6].copy_from_slice(&100i32.to_le_bytes());
+        oversized[6..10].copy_from_slice(&100i32.to_le_bytes());
+        broker.call(&oversized, &mut out);
+        assert_eq!(out[0], 1);
+        assert!(String::from_utf8_lossy(&out[1..]).contains("16 MiB"));
+        assert!(state.take_last_paint().is_none());
     }
 }
