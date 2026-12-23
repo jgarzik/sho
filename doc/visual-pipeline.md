@@ -73,3 +73,29 @@ format comes from the content, never from a declared type. Damaged pixel data
 yields the part that decoded, and damaged headers are errors. ICC profiles and
 gamma are ignored, 16-bit samples keep their high byte, and arithmetic-coded,
 lossless, and 12-bit JPEG are unsupported.
+
+## Font
+
+`wasm/font` reads TrueType, OpenType/CFF, collections, WOFF, and WOFF2. It
+maps characters to glyphs, shapes text, and extracts unhinted outlines. It
+imports nothing. Every length it returns is in font units, so one shaping
+result serves every size.
+
+| Export | Purpose |
+|---|---|
+| `font_open(face)`, `font_free(font)`, `font_live_count()` | Font handles |
+| `font_info(font, key)`, `font_name(font)` | Metrics, flags, and family name |
+| `font_glyph(font, codepoint)` | Character lookup, `0` when missing |
+| `font_shape(font, flags)` | Shape the staged text to `glyph` words |
+| `font_shape_unsupported()` | Characters in that text needing shaping this module lacks |
+| `font_outline(font, glyph)` | `outline` words of one glyph |
+
+Shaping covers simple scripts: GSUB single, multiple, and ligature lookups, and
+GPOS or `kern` pair kerning. Contextual lookups, mark attachment, bidi, and
+joining scripts are not implemented; `font_shape_unsupported` reports text that
+needs them instead of hiding it. TrueType instructions are ignored and variable
+fonts use their default instance.
+
+`wasm/font/fonts` holds Liberation Sans, Serif, and Mono Regular under the SIL
+Open Font License. They are metric-compatible with Arial, Times New Roman, and
+Courier New, so tests and tools lay out text the same way on every machine.
