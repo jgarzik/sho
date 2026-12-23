@@ -5714,10 +5714,10 @@ fn tier0_bytecode_semantics_promotion_script_liveness_and_no_code_load_fallback(
              function defLen(a, b = 2, c) {{ let x = 1; let y = 2; let z = 3; return a + b + x + y + z; }} \
              const m = new Map(); const s = new Set(); const a = []; \
              for (let i = 0; i < 10000; i++) {{ m.set(i, {{ v: i }}); s.add(i); a.push({{ v: i }}); }} \
-             for (let i = 0; i < 10000; i++) {{ m.set(i, {{ v: i + 1 }}); }} \
+             for (let i = 0; i < 10000; i++) {{ m.set(i, {{ v: i + 1 }}); a[i] = {{ v: i + 2 }}; }} \
              `${{delOk}}:${{defLen.length}}:${{m.get(9999).v}}:${{s.has(9999)}}:${{a[9999].v}}`"
         )),
-        "true:1:10000:true:9999"
+        "true:1:10000:true:10001"
     );
 
     // 8. Without `CODE_LOAD`, a working Tier-0 lazy function must NOT throw after

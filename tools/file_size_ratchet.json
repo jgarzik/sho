@@ -13,7 +13,7 @@
     "wasm/js/src/compiler/mod.rs": 3835,
     "wasm/js/src/intl.rs": 4326,
     "wasm/js/src/parser.rs": 4485,
-    "wasm/js/src/runtime/property.rs": 2857,
+    "wasm/js/src/runtime/property.rs": 2855,
     "wasm/js/src/temporal.rs": 4829,
     "wasm/js/src/typed_array.rs": 2947,
     "wasm/js/src/wasm_api.rs": 2864,

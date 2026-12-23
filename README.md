@@ -83,12 +83,18 @@ Cargo dependencies on `wasm32`, linked inside `shoken` or embedded via AOT.
   shapes, and a unified WASI 0.1 / 0.2 / 0.3 Component Model runtime.
 - **Document engine (`wasm/dom`, `wasm/html`, `wasm/css`):** Linked DOM tree,
   Shadow DOM, MutationObserver, WHATWG HTML5 streaming tokenizer/tree builder,
-  and Selectors Level 4 cascade with incremental computed-style caching.
+  and Selectors Level 4 cascade with shorthands, Media Queries 4, and
+  incremental computed-style caching.
+- **Visual pipeline (`wasm/layout`, `wasm/font`, `wasm/image`, `wasm/raster`):**
+  Sandboxed CSS layout (flow, inline, flex, grid, table, hit testing),
+  TrueType/OpenType/WOFF/WOFF2 font shaping and outlines, PNG/APNG/JPEG/GIF/
+  WebP/BMP/ICO decoding, and tile-pure RGBA8 rasterization + PNG encoding.
 - **Text & pattern engines (`wasm/unicode`, `wasm/regexp`):** Unicode 17.0.0
   property/case-folding tables and an ES2025 RegExp bytecode VM with `v`-flag
   set operations and strict DoS budgets.
-- **Shared `#![no_std]` wire crates (`wasm/abi`, `wasm/guest`, `wasm/http`):**
-  Single source of truth for ring, broker, SHCP, DOM, and HTTP/1.1 contracts.
+- **Shared wire-contract crates (`wasm/abi`, `wasm/guest`, `wasm/http`,
+  `wasm/gfx`):** Single source of truth for ring, broker, SHCP, DOM, HTTP/1.1,
+  display-list, color, and glyph/outline contracts.
 
 ### `shojs` — fast, sandboxable Node.js and WASI CLI runtime
 

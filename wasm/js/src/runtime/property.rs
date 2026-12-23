@@ -725,7 +725,9 @@ impl Runtime {
                     return Err(JsThrow);
                 }
                 let new_len = new_len as usize;
-                if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
+                if let ObjectKind::Array(elems) =
+                    &mut self.heap.get_object_mut_unbarriered(obj_ref).kind
+                {
                     if new_len < elems.len() {
                         if sealed_elements {
                             // Cannot delete non-configurable elements on a sealed array.
@@ -1134,44 +1136,35 @@ impl Runtime {
             }
             return Ok(false);
         }
-        if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
-            if idx == elems.len() {
-                if !extensible {
-                    if strict {
-                        self.throw_type_error("Cannot add element to non-extensible array");
-                        return Err(JsThrow);
-                    }
-                    return Ok(false);
-                }
-                if elems.try_reserve(1).is_err() {
-                    self.throw_range_error("Invalid array length");
-                    return Err(JsThrow);
-                }
-                elems.push(new_val);
-                return Ok(true);
-            }
-            if idx > elems.len() {
-                if !extensible {
-                    if strict {
-                        self.throw_type_error("Cannot add element to non-extensible array");
-                        return Err(JsThrow);
-                    }
-                    return Ok(false);
-                }
-                let add = (idx + 1) - elems.len();
-                if elems.try_reserve(add).is_err() {
-                    self.throw_range_error("Invalid array length");
-                    return Err(JsThrow);
-                }
-                elems.resize(idx + 1, JsValue::EMPTY);
-            } else if elems.get_val(idx).is_some_and(JsValue::is_empty) && !extensible {
+        let is_old = self.heap.is_object_old(obj_ref);
+        if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut_unbarriered(obj_ref).kind {
+            if !extensible
+                && (idx >= elems.len() || elems.get_val(idx).is_some_and(JsValue::is_empty))
+            {
                 if strict {
                     self.throw_type_error("Cannot add element to non-extensible array");
                     return Err(JsThrow);
                 }
                 return Ok(false);
             }
-            elems.set_val(idx, new_val);
+            if idx == elems.len() {
+                if elems.try_reserve(1).is_err() {
+                    self.throw_range_error("Invalid array length");
+                    return Err(JsThrow);
+                }
+                elems.push(new_val);
+            } else {
+                if idx > elems.len() {
+                    let add = (idx + 1) - elems.len();
+                    if elems.try_reserve(add).is_err() {
+                        self.throw_range_error("Invalid array length");
+                        return Err(JsThrow);
+                    }
+                    elems.resize(idx + 1, JsValue::EMPTY);
+                }
+                elems.set_val(idx, new_val);
+            }
+            self.heap.remember_values_if_old(is_old, &[new_val]);
         }
         Ok(true)
     }
@@ -1266,7 +1259,8 @@ impl Runtime {
                     let o = self.heap.get_object(obj_ref);
                     o.frozen_elements || o.sealed_elements
                 };
-                if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
+                if let ObjectKind::Array(elems) =
+                    &mut self.heap.get_object_mut_unbarriered(obj_ref).kind
                     && elems.get_val(idx).is_some_and(|v| !v.is_empty())
                 {
                     if non_configurable {
@@ -2236,7 +2230,9 @@ impl Runtime {
                         };
                         return Ok(new_len == cur_len);
                     }
-                    if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
+                    if let ObjectKind::Array(elems) =
+                        &mut self.heap.get_object_mut_unbarriered(obj_ref).kind
+                    {
                         if new_len < elems.len() {
                             if sealed_elements {
                                 return Ok(false);
@@ -2256,7 +2252,9 @@ impl Runtime {
                 if has_writable {
                     let w = self.get_property_sym(desc, SYM_WRITABLE)?;
                     if !self.to_boolean(w) {
-                        self.heap.get_object_mut(obj_ref).frozen_elements = true;
+                        self.heap
+                            .get_object_mut_unbarriered(obj_ref)
+                            .frozen_elements = true;
                     }
                 }
                 return Ok(true);
