@@ -1104,3 +1104,30 @@ fn generational_nursery_collects_young_cycles_and_preserves_old_to_young_barrier
     assert_eq!(rt.heap.get_env(old_env).gc_barrier, 1);
     rt.shadow.pop_to(base_sp);
 }
+
+#[test]
+fn generational_promoted_large_strings_trigger_major_gc() {
+    let mut rt = Runtime::new();
+    rt.heap.gc_stress = false;
+    let base_sp = rt.shadow.sp();
+    let cur_slot = rt.root_push(JsValue::UNDEFINED).unwrap();
+    let majors_before = rt.heap.major_collections;
+
+    // Repeatedly allocate large strings that survive a minor collection (getting
+    // tenured into old gen) and are then overwritten on the next step — mimicking
+    // incremental multi-megabyte string concatenation in `regExpUtils.js`.
+    let chunk = "x".repeat(2 * 1024 * 1024);
+    for _ in 0..16 {
+        let s = rt.alloc_string(chunk.clone());
+        rt.shadow.set(cur_slot, s);
+        rt.maybe_gc();
+    }
+
+    assert!(
+        rt.heap.major_collections > majors_before,
+        "promoted large strings must trigger major GC to avoid old-gen OOM (majors={}, minors={})",
+        rt.heap.major_collections,
+        rt.heap.minor_collections
+    );
+    rt.shadow.pop_to(base_sp);
+}

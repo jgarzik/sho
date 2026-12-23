@@ -436,9 +436,10 @@ impl StringArena {
         freed
     }
 
-    pub(super) fn sweep_young(&mut self, young: &mut Vec<u32>) -> (usize, usize) {
+    pub(super) fn sweep_young(&mut self, young: &mut Vec<u32>) -> (usize, usize, usize) {
         let mut freed = 0usize;
         let mut promoted = 0usize;
+        let mut promoted_bytes = 0usize;
         for id in young.drain(..) {
             let slot = &mut self.slots[id as usize];
             if !slot.live {
@@ -448,6 +449,13 @@ impl StringArena {
                 slot.marked = false;
                 slot.old = true;
                 promoted += 1;
+                let s = &slot.val;
+                promoted_bytes =
+                    promoted_bytes.saturating_add(s.utf16_len().saturating_mul(if s.is_ascii() {
+                        1
+                    } else {
+                        2
+                    }));
             } else {
                 *slot = StringArenaSlot::dead_empty();
                 self.free.push(id);
@@ -455,7 +463,7 @@ impl StringArena {
                 freed += 1;
             }
         }
-        (freed, promoted)
+        (freed, promoted, promoted_bytes)
     }
 }
 

@@ -70,13 +70,15 @@ const MINOR_GC_THRESHOLD: usize = 8_192;
 
 /// Young-generation byte-allocation trigger for minor GC so large string/buffer
 /// loops reclaim dead allocations promptly even when object count stays low.
-const MINOR_GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
+const MINOR_GC_BYTES_THRESHOLD: usize = 2 * 1024 * 1024;
 
 /// Minimum tenured-object count before a full major mark-sweep triggers.
 const MAJOR_GC_MIN_THRESHOLD: usize = 32_768;
 
-/// Cumulative tenured/live byte growth trigger for major GC.
-const MAJOR_GC_BYTES_THRESHOLD: usize = 8 * 1024 * 1024;
+/// Cumulative tenured/live byte growth trigger for major GC (matches the 4 MiB
+/// linear-memory budget so multi-megabyte string/buffer promotion loops never
+/// exceed tight guest memory caps).
+const MAJOR_GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
 
 #[inline]
 fn is_weak_container(kind: &ObjectKind) -> bool {
@@ -268,6 +270,8 @@ impl Heap {
         }
         self.old_live_count >= self.major_gc_threshold
             || self.old_bytes_since_major >= MAJOR_GC_BYTES_THRESHOLD
+            || self.old_bytes_since_major.saturating_add(self.young_bytes)
+                >= MAJOR_GC_BYTES_THRESHOLD
     }
 
     /// Charges heap growth (e.g. pushing elements into a live `Array`) toward the
@@ -840,7 +844,7 @@ impl Heap {
 
         // 5. Sweep ONLY nursery lists in O(nursery) and promote survivors.
         let mut young_strings = std::mem::take(&mut self.young_strings);
-        let (fs, ps) = self.strings.sweep_young(&mut young_strings);
+        let (fs, ps, mut promoted_bytes) = self.strings.sweep_young(&mut young_strings);
         self.young_strings = young_strings;
 
         let mut young_envs = std::mem::take(&mut self.young_envs);
@@ -870,6 +874,16 @@ impl Heap {
                 slot.val.gc_old = true;
                 slot.val.gc_barrier = 1;
                 promoted += 1;
+                let obj_bytes = match &slot.val.kind {
+                    ObjectKind::Array(elems) => elems.len().saturating_mul(8),
+                    ObjectKind::ArrayBuffer(ab) => ab.data.len(),
+                    ObjectKind::SharedArrayBuffer(sab) => sab.data.len(),
+                    ObjectKind::WasmTable(t) => t.elements.len().saturating_mul(8),
+                    ObjectKind::Map(m) => m.entries.len().saturating_mul(16),
+                    ObjectKind::Set(s) => s.entries.len().saturating_mul(8),
+                    _ => 0,
+                };
+                promoted_bytes = promoted_bytes.saturating_add(obj_bytes);
                 if is_weak_container(&slot.val.kind) {
                     self.old_weak_objects.push(GcRef(id));
                 }
@@ -898,6 +912,7 @@ impl Heap {
         self.young_objects = young_objects;
 
         self.old_live_count = self.old_live_count.saturating_add(promoted);
+        self.old_bytes_since_major = self.old_bytes_since_major.saturating_add(promoted_bytes);
         self.last_freed_any_proto = freed_any_proto;
         self.young_bytes = 0;
         self.collections += 1;
