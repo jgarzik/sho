@@ -106,6 +106,7 @@ pub(super) fn handle_guest_io_close(
             }
         }
         rs.pending = keep;
+        rs.rebuild_pending_counts();
     }
 
     if is_socket {

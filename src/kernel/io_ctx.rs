@@ -15,7 +15,7 @@ use crate::ipc::{
 };
 use crate::runtime::HostCaller;
 use crate::uring::{IORING_CQE_F_MORE, IoUring, IoUringCqe, KernelTimespec};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -148,9 +148,138 @@ pub(super) struct DomainRingState {
     pub(super) blocking_in_flight: Arc<AtomicUsize>,
     pub(super) inflight_net_sends: usize,
     pub(super) inflight_net_recvs: usize,
+    /// Number of non-`io_uring` pending entries (`IpcSend`, `IpcRecv`, `Timeout`).
+    pub(super) non_io_pending: usize,
+    /// Number of pending `BlockingIo` entries.
+    pub(super) blocking_pending: usize,
+    /// Single worker owning all current `AsyncIo` entries when `!mixed_async_workers`.
+    pub(super) sole_async_worker: Option<usize>,
+    /// Set once `AsyncIo` entries from more than one worker have coexisted; reset when `pending` empties.
+    pub(super) mixed_async_workers: bool,
 }
 
 impl DomainRingState {
+    pub(super) fn push_pending(&mut self, op: PendingGuestSqe) {
+        match &op {
+            PendingGuestSqe::IpcSend { .. }
+            | PendingGuestSqe::IpcRecv { .. }
+            | PendingGuestSqe::Timeout { .. } => {
+                self.non_io_pending += 1;
+            }
+            PendingGuestSqe::BlockingIo { .. } => {
+                self.blocking_pending += 1;
+            }
+            PendingGuestSqe::AsyncIo {
+                owner_worker,
+                is_net_send,
+                is_net_recv,
+                ..
+            } => {
+                if *is_net_send {
+                    self.inflight_net_sends += 1;
+                }
+                if *is_net_recv {
+                    self.inflight_net_recvs += 1;
+                }
+                match self.sole_async_worker {
+                    None => self.sole_async_worker = Some(*owner_worker),
+                    Some(w) if w != *owner_worker => self.mixed_async_workers = true,
+                    Some(_) => {}
+                }
+            }
+        }
+        self.pending.push(op);
+    }
+
+    fn account_removed(&mut self, op: &PendingGuestSqe) {
+        match op {
+            PendingGuestSqe::IpcSend { .. }
+            | PendingGuestSqe::IpcRecv { .. }
+            | PendingGuestSqe::Timeout { .. } => {
+                self.non_io_pending = self.non_io_pending.saturating_sub(1);
+            }
+            PendingGuestSqe::BlockingIo { .. } => {
+                self.blocking_pending = self.blocking_pending.saturating_sub(1);
+            }
+            PendingGuestSqe::AsyncIo {
+                is_net_send,
+                is_net_recv,
+                ..
+            } => {
+                if *is_net_send {
+                    self.inflight_net_sends = self.inflight_net_sends.saturating_sub(1);
+                }
+                if *is_net_recv {
+                    self.inflight_net_recvs = self.inflight_net_recvs.saturating_sub(1);
+                }
+            }
+        }
+        if self.pending.is_empty() {
+            self.sole_async_worker = None;
+            self.mixed_async_workers = false;
+        }
+    }
+
+    pub(super) fn remove_pending_at(&mut self, pos: usize) -> PendingGuestSqe {
+        let removed = self.pending.remove(pos);
+        self.account_removed(&removed);
+        removed
+    }
+
+    pub(super) fn swap_remove_pending_at(&mut self, pos: usize) -> PendingGuestSqe {
+        let removed = self.pending.swap_remove(pos);
+        self.account_removed(&removed);
+        removed
+    }
+
+    pub(super) fn rebuild_pending_counts(&mut self) {
+        self.inflight_net_sends = 0;
+        self.inflight_net_recvs = 0;
+        self.non_io_pending = 0;
+        self.blocking_pending = 0;
+        self.sole_async_worker = None;
+        self.mixed_async_workers = false;
+        for op in &self.pending {
+            match op {
+                PendingGuestSqe::IpcSend { .. }
+                | PendingGuestSqe::IpcRecv { .. }
+                | PendingGuestSqe::Timeout { .. } => self.non_io_pending += 1,
+                PendingGuestSqe::BlockingIo { .. } => self.blocking_pending += 1,
+                PendingGuestSqe::AsyncIo {
+                    owner_worker,
+                    is_net_send,
+                    is_net_recv,
+                    ..
+                } => {
+                    if *is_net_send {
+                        self.inflight_net_sends += 1;
+                    }
+                    if *is_net_recv {
+                        self.inflight_net_recvs += 1;
+                    }
+                    match self.sole_async_worker {
+                        None => self.sole_async_worker = Some(*owner_worker),
+                        Some(w) if w != *owner_worker => self.mixed_async_workers = true,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn all_pending_async_on_worker(&self, worker_id: usize) -> bool {
+        if self.pending.is_empty() || self.non_io_pending != 0 || self.blocking_pending != 0 {
+            return false;
+        }
+        if !self.mixed_async_workers {
+            return self.sole_async_worker == Some(worker_id);
+        }
+        self.pending.iter().all(|op| {
+            matches!(op, PendingGuestSqe::AsyncIo { owner_worker, .. } if *owner_worker == worker_id)
+        })
+    }
+
     #[inline]
     pub(super) fn has_pending_net_send(&self, handle: CapHandle) -> bool {
         self.inflight_net_sends > 0
@@ -181,25 +310,18 @@ impl DomainRingState {
             })
     }
 
-    pub(super) fn remove_pending_io(&mut self, io_id: u64) -> bool {
-        if let Some(pos) = self
-            .pending
-            .iter()
-            .position(|p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id))
-        {
-            if let PendingGuestSqe::AsyncIo {
-                is_net_send,
-                is_net_recv,
-                ..
-            } = self.pending.swap_remove(pos)
-            {
-                if is_net_send {
-                    self.inflight_net_sends = self.inflight_net_sends.saturating_sub(1);
-                }
-                if is_net_recv {
-                    self.inflight_net_recvs = self.inflight_net_recvs.saturating_sub(1);
-                }
-            }
+    pub(super) fn remove_pending_io(&mut self, owner_worker: usize, io_id: u64) -> bool {
+        if let Some(pos) = self.pending.iter().position(|p| {
+            matches!(
+                p,
+                PendingGuestSqe::AsyncIo {
+                    io_id: id,
+                    owner_worker: w,
+                    ..
+                } if *id == io_id && *w == owner_worker
+            )
+        }) {
+            let _ = self.swap_remove_pending_at(pos);
             true
         } else {
             false
@@ -287,6 +409,10 @@ impl DomainRingState {
         }
         self.inflight_net_sends = 0;
         self.inflight_net_recvs = 0;
+        self.non_io_pending = 0;
+        self.blocking_pending = 0;
+        self.sole_async_worker = None;
+        self.mixed_async_workers = false;
         self.ready_cqes.clear();
         self.completed_io.clear();
     }
@@ -419,6 +545,7 @@ impl IoOpResources {
 }
 
 pub(super) struct InFlightIo {
+    pub(super) domain_id: DomainId,
     pub(super) domain_slot: Weak<DomainSlot>,
     pub(super) ring_state: Arc<Mutex<DomainRingState>>,
     pub(super) caps: Arc<Mutex<CapTable>>,
@@ -428,6 +555,129 @@ pub(super) struct InFlightIo {
     pub(super) resources: IoOpResources,
 }
 
+/// Slot inside a worker-local O(1) generational [`IoSlab`].
+struct IoSlabSlot {
+    generation: u64,
+    entry: Option<InFlightIo>,
+}
+
+/// Worker-local O(1) generational slab for in-flight `io_uring` operations.
+///
+/// Encodes `(WORKER_IO_TAG_BASE | (generation << SLOT_BITS) | slot_idx)` into
+/// the 64-bit `io_uring` `user_data` tag, eliminating SipHash map lookups and
+/// global cross-core `AtomicU64` ID contention on every async I/O op.
+pub(super) struct IoSlab {
+    slots: Vec<IoSlabSlot>,
+    free: Vec<u32>,
+    len: usize,
+}
+
+impl IoSlab {
+    const SLOT_BITS: u32 = 20;
+    const SLOT_MASK: u64 = (1u64 << Self::SLOT_BITS) - 1;
+    const GEN_BITS: u32 = 41;
+    const GEN_MASK: u64 = (1u64 << Self::GEN_BITS) - 1;
+
+    fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(64),
+            free: Vec::with_capacity(64),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn decode(io_id: u64) -> Option<(usize, u64)> {
+        if (io_id & WORKER_IO_TAG_MASK) != WORKER_IO_TAG_BASE {
+            return None;
+        }
+        let payload = io_id & !WORKER_IO_TAG_MASK;
+        let idx = (payload & Self::SLOT_MASK) as usize;
+        let generation = (payload >> Self::SLOT_BITS) & Self::GEN_MASK;
+        if generation == 0 {
+            return None;
+        }
+        Some((idx, generation))
+    }
+
+    #[inline]
+    fn insert(&mut self, entry: InFlightIo) -> Option<(u64, &mut InFlightIo)> {
+        let idx = if let Some(free_idx) = self.free.pop() {
+            free_idx as usize
+        } else {
+            let next = self.slots.len();
+            if next > Self::SLOT_MASK as usize {
+                return None;
+            }
+            self.slots.push(IoSlabSlot {
+                generation: 0,
+                entry: None,
+            });
+            next
+        };
+        let slot = &mut self.slots[idx];
+        let mut next_gen = slot.generation.wrapping_add(1) & Self::GEN_MASK;
+        if next_gen == 0 {
+            next_gen = 1;
+        }
+        slot.generation = next_gen;
+        slot.entry = Some(entry);
+        self.len += 1;
+        let io_id = WORKER_IO_TAG_BASE | (next_gen << Self::SLOT_BITS) | (idx as u64);
+        Some((io_id, slot.entry.as_mut().expect("just inserted")))
+    }
+
+    #[inline]
+    fn contains(&self, io_id: u64) -> bool {
+        let Some((idx, generation)) = Self::decode(io_id) else {
+            return false;
+        };
+        self.slots
+            .get(idx)
+            .is_some_and(|s| s.generation == generation && s.entry.is_some())
+    }
+
+    #[inline]
+    fn get(&self, io_id: u64) -> Option<&InFlightIo> {
+        let (idx, generation) = Self::decode(io_id)?;
+        let slot = self.slots.get(idx)?;
+        if slot.generation == generation {
+            slot.entry.as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, io_id: u64) -> Option<&mut InFlightIo> {
+        let (idx, generation) = Self::decode(io_id)?;
+        let slot = self.slots.get_mut(idx)?;
+        if slot.generation == generation {
+            slot.entry.as_mut()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, io_id: u64) -> Option<InFlightIo> {
+        let (idx, generation) = Self::decode(io_id)?;
+        let slot = self.slots.get_mut(idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let entry = slot.entry.take()?;
+        self.len -= 1;
+        self.free.push(idx as u32);
+        Some(entry)
+    }
+}
+
 /// Worker-thread-exclusive `io_uring` submission and completion context.
 ///
 /// Always lives on the owning worker OS thread stack inside `worker_loop`,
@@ -435,7 +685,7 @@ pub(super) struct InFlightIo {
 pub(super) struct WorkerIoCtx {
     pub(super) worker_id: usize,
     pub(super) ring: IoUring,
-    pub(super) in_flight: HashMap<u64, InFlightIo>,
+    pub(super) in_flight: IoSlab,
     pub(super) sleep_epoch: u64,
 }
 
@@ -444,7 +694,7 @@ impl WorkerIoCtx {
         Self {
             worker_id,
             ring,
-            in_flight: HashMap::new(),
+            in_flight: IoSlab::new(),
             sleep_epoch: 0,
         }
     }
@@ -482,7 +732,7 @@ impl WorkerIoCtx {
         let mut pushed = false;
         let mut requeue = Vec::new();
         for io_id in cancels {
-            if self.in_flight.contains_key(&io_id) {
+            if self.in_flight.contains(io_id) {
                 if self
                     .ring
                     .push_async_cancel(io_id, WORKER_CANCEL_TAG)
@@ -509,12 +759,24 @@ impl WorkerIoCtx {
         }
     }
 
-    pub(super) fn submit_and_poll(&mut self, shared: &KernelShared) {
+    pub(super) fn submit_and_poll(
+        &mut self,
+        shared: &KernelShared,
+        active_domain: Option<DomainId>,
+    ) {
         let _ = self.ring.submit_and_flush();
-        self.drain_cqes(shared);
+        self.drain_cqes_for(shared, active_domain);
     }
 
     pub(super) fn drain_cqes(&mut self, shared: &KernelShared) {
+        self.drain_cqes_for(shared, None);
+    }
+
+    pub(super) fn drain_cqes_for(
+        &mut self,
+        shared: &KernelShared,
+        active_domain: Option<DomainId>,
+    ) {
         let mut stack_cqes = [IoUringCqe {
             user_data: 0,
             res: 0,
@@ -531,26 +793,36 @@ impl WorkerIoCtx {
             }
         });
         for &cqe in &stack_cqes[..stack_len] {
-            self.handle_cqe(shared, cqe);
+            self.handle_cqe_for(shared, cqe, active_domain);
         }
         for cqe in overflow {
-            self.handle_cqe(shared, cqe);
+            self.handle_cqe_for(shared, cqe, active_domain);
         }
     }
 
     pub(super) fn handle_cqe(&mut self, shared: &KernelShared, cqe: IoUringCqe) {
+        self.handle_cqe_for(shared, cqe, None);
+    }
+
+    pub(super) fn handle_cqe_for(
+        &mut self,
+        shared: &KernelShared,
+        cqe: IoUringCqe,
+        active_domain: Option<DomainId>,
+    ) {
         if (cqe.user_data & WORKER_IO_TAG_MASK) != WORKER_IO_TAG_BASE {
             return;
         }
         let io_id = cqe.user_data;
         if (cqe.flags & IORING_CQE_F_MORE) != 0 {
-            self.handle_multishot_accept_cqe(shared, io_id, cqe);
+            self.handle_multishot_accept_cqe(shared, io_id, cqe, active_domain);
             return;
         }
 
-        let Some(entry) = self.in_flight.remove(&io_id) else {
+        let Some(entry) = self.in_flight.remove(io_id) else {
             return;
         };
+        let needs_wake = active_domain != Some(entry.domain_id);
         let uses_guest_dma = entry.resources.uses_guest_dma();
         if entry.cancelled.load(Ordering::SeqCst) {
             Self::reap_cancelled_io(entry.resources, cqe.res);
@@ -560,7 +832,7 @@ impl WorkerIoCtx {
                 // CQE has been reaped so the guest buffer is safe to reuse.
                 let delivered = {
                     let mut rs = lock_unpoisoned(&entry.ring_state);
-                    if rs.remove_pending_io(io_id) {
+                    if rs.remove_pending_io(self.worker_id, io_id) {
                         rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe::err(
                             entry.user_data,
                             RING_ECANCELED,
@@ -570,7 +842,10 @@ impl WorkerIoCtx {
                         false
                     }
                 };
-                if delivered && let Some(slot) = entry.domain_slot.upgrade() {
+                if delivered
+                    && needs_wake
+                    && let Some(slot) = entry.domain_slot.upgrade()
+                {
                     shared.wake_domain_on_worker(&slot, self.worker_id);
                 }
             }
@@ -588,7 +863,7 @@ impl WorkerIoCtx {
             let mut rs = lock_unpoisoned(&entry.ring_state);
             if entry.cancelled.load(Ordering::SeqCst) {
                 let delivered = if uses_guest_dma {
-                    if rs.remove_pending_io(io_id) {
+                    if rs.remove_pending_io(self.worker_id, io_id) {
                         rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe::err(
                             entry.user_data,
                             RING_ECANCELED,
@@ -602,7 +877,7 @@ impl WorkerIoCtx {
                 };
                 (true, delivered)
             } else {
-                rs.remove_pending_io(io_id);
+                rs.remove_pending_io(self.worker_id, io_id);
                 rs.completed_io.push_back(completed);
                 (false, true)
             }
@@ -610,17 +885,27 @@ impl WorkerIoCtx {
         if raced_cancel && let Some(h) = created_handle {
             let _ = lock_unpoisoned(&entry.caps).revoke(h);
         }
-        if should_wake && let Some(slot) = entry.domain_slot.upgrade() {
+        if should_wake
+            && needs_wake
+            && let Some(slot) = entry.domain_slot.upgrade()
+        {
             shared.wake_domain_on_worker(&slot, self.worker_id);
         }
     }
 
-    fn handle_multishot_accept_cqe(&mut self, shared: &KernelShared, io_id: u64, cqe: IoUringCqe) {
+    fn handle_multishot_accept_cqe(
+        &mut self,
+        shared: &KernelShared,
+        io_id: u64,
+        cqe: IoUringCqe,
+        active_domain: Option<DomainId>,
+    ) {
         // Multishot accept with `IORING_CQE_F_MORE` keeps the entry in `in_flight`
         // and keeps the pending SQE armed in `ring_state.pending`.
-        let Some(entry) = self.in_flight.get(&io_id) else {
+        let Some(entry) = self.in_flight.get(io_id) else {
             return;
         };
+        let needs_wake = active_domain != Some(entry.domain_id);
         if entry.cancelled.load(Ordering::SeqCst) {
             if cqe.res >= 0 {
                 // SAFETY: Kernel returned a fresh accepted fd; drop cleanly on cancel.
@@ -645,11 +930,7 @@ impl WorkerIoCtx {
             }
             if rs.completed_io.len().saturating_add(rs.ready_cqes.len()) >= MAX_READY_GUEST_CQES {
                 entry.cancelled.store(true, Ordering::SeqCst);
-                if let Some(pos) = rs.pending.iter().position(
-                    |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
-                ) {
-                    rs.pending.remove(pos);
-                }
+                let _ = rs.remove_pending_io(self.worker_id, io_id);
                 // Deliver a terminal RING_ELIMIT CQE so the guest always observes
                 // that the multishot listener terminated instead of hanging silently.
                 rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe::err(
@@ -666,7 +947,7 @@ impl WorkerIoCtx {
                 // SAFETY: Drop accepted fd cleanly on queue saturation.
                 let _ = unsafe { OwnedFd::from_raw_fd(cqe.res) };
             }
-            let wake_slot = if should_wake {
+            let wake_slot = if should_wake && needs_wake {
                 entry.domain_slot.upgrade()
             } else {
                 None
@@ -716,11 +997,7 @@ impl WorkerIoCtx {
             } else {
                 if terminate_multishot {
                     entry.cancelled.store(true, Ordering::SeqCst);
-                    if let Some(pos) = rs.pending.iter().position(
-                        |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
-                    ) {
-                        rs.pending.remove(pos);
-                    }
+                    let _ = rs.remove_pending_io(self.worker_id, io_id);
                 }
                 rs.completed_io.push_back(completed);
                 false
@@ -732,7 +1009,11 @@ impl WorkerIoCtx {
             }
             return;
         }
-        let wake_slot = entry.domain_slot.upgrade();
+        let wake_slot = if needs_wake {
+            entry.domain_slot.upgrade()
+        } else {
+            None
+        };
         if terminate_multishot {
             self.cancel_in_flight(shared, io_id);
         }
@@ -1039,7 +1320,8 @@ impl WorkerIoCtx {
             self.drain_cqes(shared);
         }
         if !self.in_flight.is_empty() {
-            std::mem::forget(std::mem::take(&mut self.in_flight));
+            let leaked = std::mem::replace(&mut self.in_flight, IoSlab::new());
+            std::mem::forget(leaked);
         }
     }
 }
@@ -1157,7 +1439,6 @@ where
         let Some(ctx) = borrow.as_ref() else {
             return Err(GuestCqe::err(user_data, RING_ECLOSED));
         };
-        let io_id = ctx.shared.alloc_io_id();
         let cancelled = Arc::new(AtomicBool::new(false));
         let uses_guest_dma = resources.uses_guest_dma();
         let is_net_send = matches!(
@@ -1169,6 +1450,7 @@ where
             IoOpResources::Recv { .. } | IoOpResources::RecvMsg { .. }
         );
         let entry = InFlightIo {
+            domain_id: ctx.slot.id,
             domain_slot: Arc::downgrade(&ctx.slot),
             ring_state: Arc::clone(ring_state),
             caps: Arc::clone(caps),
@@ -1183,27 +1465,22 @@ where
         let worker_id = io_ctx.worker_id;
         // Insert into `in_flight` BEFORE pushing SQE so `entry.resources` heap pointers
         // remain at their final location (only inner `Box`/`CString` pointers are passed).
-        io_ctx.in_flight.insert(io_id, entry);
-        let stored = io_ctx.in_flight.get_mut(&io_id).expect("just inserted");
+        let Some((io_id, stored)) = io_ctx.in_flight.insert(entry) else {
+            return Err(GuestCqe::err(user_data, RING_ELIMIT));
+        };
         let pushed = if push_fn(&mut io_ctx.ring, &mut stored.resources, io_id).is_ok() {
             true
         } else {
             let _ = io_ctx.ring.submit();
-            let stored2 = io_ctx.in_flight.get_mut(&io_id).expect("still present");
+            let stored2 = io_ctx.in_flight.get_mut(io_id).expect("still present");
             push_fn(&mut io_ctx.ring, &mut stored2.resources, io_id).is_ok()
         };
         if !pushed {
-            let _ = io_ctx.in_flight.remove(&io_id);
+            let _ = io_ctx.in_flight.remove(io_id);
             return Err(GuestCqe::err(user_data, RING_ELIMIT));
         }
         let mut rs = lock_unpoisoned(ring_state);
-        if is_net_send {
-            rs.inflight_net_sends += 1;
-        }
-        if is_net_recv {
-            rs.inflight_net_recvs += 1;
-        }
-        rs.pending.push(PendingGuestSqe::AsyncIo {
+        rs.push_pending(PendingGuestSqe::AsyncIo {
             user_data,
             io_id,
             owner_worker: worker_id,
@@ -1227,7 +1504,7 @@ pub(super) fn poll_current_worker_io() {
         };
         // SAFETY: `worker_io` is exclusively owned by this worker OS thread.
         let io_ctx = unsafe { &mut *ctx.worker_io };
-        io_ctx.submit_and_poll(&ctx.shared);
+        io_ctx.submit_and_poll(&ctx.shared, Some(ctx.slot.id));
     });
 }
 
@@ -1283,10 +1560,7 @@ pub(super) fn try_solo_wait_current_worker_io(
             let rs = lock_unpoisoned(ring_state);
             rs.ready_cqes.len() < min_complete
                 && rs.completed_io.is_empty()
-                && !rs.pending.is_empty()
-                && rs.pending.iter().all(|op| {
-                    matches!(op, PendingGuestSqe::AsyncIo { owner_worker, .. } if *owner_worker == worker_id)
-                })
+                && rs.all_pending_async_on_worker(worker_id)
         };
         if !solo_eligible {
             return false;
@@ -1303,12 +1577,12 @@ pub(super) fn try_solo_wait_current_worker_io(
         if io_ctx.ring.has_cqe() {
             drop(sleep_guard);
             let _ = io_ctx.ring.submit();
-            io_ctx.drain_cqes(&ctx.shared);
+            io_ctx.drain_cqes_for(&ctx.shared, Some(ctx.slot.id));
             return true;
         }
         let wait_ok = io_ctx.ring.submit_and_wait(1).is_ok();
         drop(sleep_guard);
-        io_ctx.drain_cqes(&ctx.shared);
+        io_ctx.drain_cqes_for(&ctx.shared, Some(ctx.slot.id));
         wait_ok
     })
 }
@@ -1324,7 +1598,7 @@ pub(super) fn cancel_worker_io(owner_worker: usize, io_id: u64) {
         // SAFETY: `worker_io` is exclusively owned by this worker OS thread.
         let io_ctx = unsafe { &mut *ctx.worker_io };
         if io_ctx.worker_id == owner_worker {
-            if io_ctx.in_flight.contains_key(&io_id) {
+            if io_ctx.in_flight.contains(io_id) {
                 if io_ctx
                     .ring
                     .push_async_cancel(io_id, WORKER_CANCEL_TAG)
@@ -1422,7 +1696,7 @@ where
     let cancelled = Arc::new(AtomicBool::new(false));
     {
         let mut rs = lock_unpoisoned(ring_state);
-        rs.pending.push(PendingGuestSqe::BlockingIo {
+        rs.push_pending(PendingGuestSqe::BlockingIo {
             user_data,
             target_handle,
             cancelled: Arc::clone(&cancelled),
@@ -1446,7 +1720,7 @@ where
                 if let Some(pos) = rs.pending.iter().position(|p| {
                     matches!(p, PendingGuestSqe::BlockingIo { cancelled: c, .. } if Arc::ptr_eq(c, &cancel_clone))
                 }) {
-                    rs.pending.remove(pos);
+                    let _ = rs.swap_remove_pending_at(pos);
                 }
                 rs.completed_io.push_back(completed);
                 true
@@ -1461,7 +1735,7 @@ where
         if let Some(pos) = rs.pending.iter().position(|p| {
             matches!(p, PendingGuestSqe::BlockingIo { cancelled: c, .. } if Arc::ptr_eq(c, &cancelled))
         }) {
-            rs.pending.remove(pos);
+            let _ = rs.swap_remove_pending_at(pos);
         }
         return Err(GuestCqe::err(user_data, RING_ELIMIT));
     }
@@ -1489,4 +1763,57 @@ pub(super) fn read_guest_u32s<const N: usize>(
         *dst = u32::from_le_bytes(*chunk);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_in_flight(user_data: u64) -> InFlightIo {
+        InFlightIo {
+            domain_id: DomainId(1),
+            domain_slot: Weak::new(),
+            ring_state: Arc::new(Mutex::new(DomainRingState::default())),
+            caps: Arc::new(Mutex::new(CapTable::default())),
+            user_data,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            buf_guard: None,
+            resources: IoOpResources::Close {
+                raw_fd: -1,
+                _fd_guard: CapTable::default()
+                    .reserve_fd_quota()
+                    .expect("fd quota guard"),
+            },
+        }
+    }
+
+    #[test]
+    fn io_slab_generational_aba_and_slot_reuse() {
+        let mut slab = IoSlab::new();
+        assert!(slab.is_empty());
+
+        let id1 = slab.insert(dummy_in_flight(10)).expect("insert 1").0;
+        let id2 = slab.insert(dummy_in_flight(20)).expect("insert 2").0;
+        assert_ne!(id1, id2);
+        assert!(slab.contains(id1));
+        assert!(slab.contains(id2));
+        assert_eq!(slab.get(id1).unwrap().user_data, 10);
+
+        let removed = slab.remove(id1).expect("remove 1");
+        assert_eq!(removed.user_data, 10);
+        assert!(!slab.contains(id1));
+        assert!(slab.remove(id1).is_none());
+
+        // Reusing slot 0 must bump generation so stale `id1` never aliases `id3`.
+        let id3 = slab.insert(dummy_in_flight(30)).expect("insert 3").0;
+        assert_ne!(id1, id3);
+        assert_eq!(id1 & IoSlab::SLOT_MASK, id3 & IoSlab::SLOT_MASK);
+        assert!(!slab.contains(id1));
+        assert!(slab.get(id1).is_none());
+        assert_eq!(slab.get(id3).unwrap().user_data, 30);
+
+        assert!(slab.remove(id2).is_some());
+        assert!(slab.remove(id3).is_some());
+        assert!(slab.is_empty());
+    }
 }

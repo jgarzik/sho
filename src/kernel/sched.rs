@@ -1,6 +1,5 @@
 use super::abi::{
-    DomainCompletion, LogBuffer, WORKER_CANCEL_TAG, WORKER_IO_TAG_BASE, WORKER_TIMER_TAG_BASE,
-    WORKER_WAKE_TAG,
+    DomainCompletion, LogBuffer, WORKER_CANCEL_TAG, WORKER_TIMER_TAG_BASE, WORKER_WAKE_TAG,
 };
 use super::dynamic::DomainDynamicCodeState;
 use super::io_ctx::{BlockingPool, DomainRingState, WorkerIoCtx};
@@ -228,7 +227,6 @@ pub(super) struct KernelShared {
     pub(super) timers: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
     pub(super) active_timers: AtomicUsize,
     pub(super) next_timer_seq: AtomicU64,
-    pub(super) next_io_id: AtomicU64,
     pub(super) dns_blocking_pool: OnceLock<BlockingPool>,
     pub(super) fs_blocking_pool: OnceLock<BlockingPool>,
     pub(super) stack_pool: Arc<FiberStackPool>,
@@ -238,11 +236,6 @@ pub(super) struct KernelShared {
 }
 
 impl KernelShared {
-    pub(super) fn alloc_io_id(&self) -> u64 {
-        let seq = self.next_io_id.fetch_add(1, Ordering::Relaxed);
-        WORKER_IO_TAG_BASE | (seq & ((1u64 << 61) - 1))
-    }
-
     pub(super) fn request_io_cancel(&self, owner_worker: usize, io_id: u64) {
         if let Some(w) = self.workers.get(owner_worker) {
             lock_unpoisoned(&w.pending_cancels).push(io_id);
@@ -611,7 +604,6 @@ impl Kernel {
             timers: Mutex::new(BinaryHeap::new()),
             active_timers: AtomicUsize::new(0),
             next_timer_seq: AtomicU64::new(1),
-            next_io_id: AtomicU64::new(1),
             dns_blocking_pool: OnceLock::new(),
             fs_blocking_pool: OnceLock::new(),
             stack_pool: Arc::new(FiberStackPool::with_default_cap()),

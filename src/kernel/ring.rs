@@ -791,7 +791,7 @@ fn handle_guest_ipc_send(
                 rs.ready_cqes
                     .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
             } else {
-                rs.pending.push(PendingGuestSqe::IpcSend {
+                rs.push_pending(PendingGuestSqe::IpcSend {
                     user_data: sqe.user_data,
                     handle,
                     channel: ch,
@@ -854,7 +854,7 @@ fn handle_guest_ipc_recv(
                 rs.ready_cqes
                     .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
             } else {
-                rs.pending.push(PendingGuestSqe::IpcRecv {
+                rs.push_pending(PendingGuestSqe::IpcRecv {
                     user_data: sqe.user_data,
                     handle,
                     channel: ch,
@@ -895,7 +895,7 @@ fn handle_guest_timeout(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe
         rs.ready_cqes
             .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
     } else {
-        rs.pending.push(PendingGuestSqe::Timeout {
+        rs.push_pending(PendingGuestSqe::Timeout {
             user_data: sqe.user_data,
             deadline,
             armed_cancel: None,
@@ -938,7 +938,7 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
                     rs.ready_cqes.push_back(GuestCqe::ok(sqe.user_data, 0));
                 }
             } else {
-                let removed = rs.pending.remove(pos);
+                let removed = rs.remove_pending_at(pos);
                 match removed {
                     PendingGuestSqe::IpcSend { channel, .. }
                     | PendingGuestSqe::IpcRecv { channel, .. } => {
@@ -953,16 +953,8 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
                         io_id,
                         owner_worker,
                         cancelled,
-                        is_net_send,
-                        is_net_recv,
                         ..
                     } => {
-                        if is_net_send {
-                            rs.inflight_net_sends = rs.inflight_net_sends.saturating_sub(1);
-                        }
-                        if is_net_recv {
-                            rs.inflight_net_recvs = rs.inflight_net_recvs.saturating_sub(1);
-                        }
                         cancelled.store(true, Ordering::SeqCst);
                         cancel_io = Some((owner_worker, io_id));
                     }
@@ -1274,23 +1266,38 @@ fn dispatch_guest_sqe(
 }
 
 /// Drains completed async/blocking I/O items into guest linear memory and
-/// appends their final CQEs to `ring_state.ready_cqes`.
+/// appends their final CQEs to `ring_state.ready_cqes` without heap allocation
+/// for the common `<= 32` completion batch.
 fn drain_completed_io(
     caller: &mut HostCaller<'_>,
     ring_state: &Arc<Mutex<DomainRingState>>,
 ) -> Result<(), Trap> {
-    let drained_io: Vec<CompletedIo> = {
+    let mut stack_items: [Option<CompletedIo>; 32] = std::array::from_fn(|_| None);
+    let mut stack_len = 0usize;
+    let mut heap_items: Vec<CompletedIo> = Vec::new();
+    {
         let mut rs = lock_unpoisoned(ring_state);
         if rs.completed_io.is_empty() {
             return Ok(());
         }
-        rs.completed_io.drain(..).collect()
-    };
+        while let Some(item) = rs.completed_io.pop_front() {
+            if stack_len < stack_items.len() {
+                stack_items[stack_len] = Some(item);
+                stack_len += 1;
+            } else {
+                heap_items.push(item);
+            }
+        }
+    }
 
     let mut new_cqes_stack = [GuestCqe::default(); 32];
     let mut new_cqes_len = 0usize;
     let mut new_cqes_heap: Vec<GuestCqe> = Vec::new();
-    for item in drained_io {
+    for item in stack_items[..stack_len]
+        .iter_mut()
+        .filter_map(Option::take)
+        .chain(heap_items)
+    {
         let cqe = match item {
             CompletedIo::Cqe(cqe) => cqe,
             CompletedIo::DirectCqe { cqe, fuel_bytes } => {
@@ -1369,20 +1376,24 @@ fn poll_pending_non_io(
     // and remove their completing entries cleanly without racing.
     let non_io_pending = {
         let mut rs = lock_unpoisoned(ring_state);
-        let mut extracted = Vec::new();
-        let mut i = 0;
-        while i < rs.pending.len() {
-            let is_io = matches!(
-                rs.pending[i],
-                PendingGuestSqe::AsyncIo { .. } | PendingGuestSqe::BlockingIo { .. }
-            );
-            if is_io {
-                i += 1;
-            } else {
-                extracted.push(rs.pending.remove(i));
+        if rs.non_io_pending == 0 {
+            Vec::new()
+        } else {
+            let mut extracted = Vec::with_capacity(rs.non_io_pending);
+            let mut i = 0;
+            while i < rs.pending.len() {
+                let is_io = matches!(
+                    rs.pending[i],
+                    PendingGuestSqe::AsyncIo { .. } | PendingGuestSqe::BlockingIo { .. }
+                );
+                if is_io {
+                    i += 1;
+                } else {
+                    extracted.push(rs.remove_pending_at(i));
+                }
             }
+            extracted
         }
-        extracted
     };
     let mut still_pending = Vec::with_capacity(non_io_pending.len());
     let mut newly_ready = Vec::new();
@@ -1504,7 +1515,9 @@ fn poll_pending_non_io(
     }
 
     let mut rs = lock_unpoisoned(ring_state);
-    rs.pending.extend(still_pending);
+    for op in still_pending {
+        rs.push_pending(op);
+    }
     rs.ready_cqes.extend(newly_ready);
     if !rs.completed_io.is_empty() {
         made_progress = true;
@@ -1741,12 +1754,7 @@ pub(super) fn register_kernel_abi(
 
                 let (need_block, has_non_io_pending, ready_ok_or_done) = {
                     let rs = lock_unpoisoned(&ring_state);
-                    let non_io = rs.pending.iter().any(|op| {
-                        !matches!(
-                            op,
-                            PendingGuestSqe::AsyncIo { .. } | PendingGuestSqe::BlockingIo { .. }
-                        )
-                    });
+                    let non_io = rs.non_io_pending > 0;
                     let done = (rs.pending.is_empty() && rs.completed_io.is_empty())
                         || rs.ready_cqes.len() >= min_complete;
                     let nb = if rs.pending.is_empty() && rs.completed_io.is_empty() {
