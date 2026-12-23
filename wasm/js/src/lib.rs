@@ -92,18 +92,32 @@ mod compiler_tests {
         assert!(parse_program("return 1;", false).is_err());
         assert!(parse_program("const x;", false).is_err());
 
+        // Adversarial true syntactic nesting still fails cleanly with SyntaxError.
         let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
         assert!(parse_program(&deep_parens, false).is_err());
         let deep_blocks = format!("{}1{}", "{".repeat(200), "}".repeat(200));
         assert!(parse_program(&deep_blocks, false).is_err());
-        let deep_unary = format!("{}1", "!".repeat(300));
-        assert!(parse_program(&deep_unary, false).is_err());
-        let deep_assign = format!("{}1", "a=".repeat(300));
-        assert!(parse_program(&deep_assign, false).is_err());
-        let deep_ternary = format!("{}0{}", "1?".repeat(300), ":0".repeat(300));
-        assert!(parse_program(&deep_ternary, false).is_err());
-        let deep_arrow = format!("{}1", "x=>".repeat(300));
+        let deep_arrow = format!("{}1", "x=>".repeat(200));
         assert!(parse_program(&deep_arrow, false).is_err());
+        let deep_nested_cons_ternary = format!("{}0{}", "1?".repeat(200), ":0".repeat(200));
+        assert!(parse_program(&deep_nested_cons_ternary, false).is_err());
+
+        // Iterative parser paths (unary, assignment, chained alt ternary, else-if,
+        // binary, and realistic 60-deep nested expressions like wasm2js bundles)
+        // succeed in O(1) stack without hitting MAX_PARSE_DEPTH.
+        let deep_unary = format!("{}1", "!".repeat(300));
+        assert!(parse_program(&deep_unary, false).is_ok());
+        let deep_assign = format!("{}1", "a=".repeat(300));
+        assert!(parse_program(&deep_assign, false).is_ok());
+        let deep_alt_ternary = format!("{}0", "1?0:".repeat(300));
+        assert!(parse_program(&deep_alt_ternary, false).is_ok());
+        let mut deep_else_if = String::from("if (x === 0) { y = 0; }");
+        for i in 1..300 {
+            deep_else_if.push_str(&format!(" else if (x === {i}) {{ y = {i}; }}"));
+        }
+        assert!(parse_program(&deep_else_if, false).is_ok());
+        let nested_60 = format!("{}1{}", "(".repeat(60), ")".repeat(60));
+        assert!(parse_program(&nested_60, false).is_ok());
     }
 
     #[test]

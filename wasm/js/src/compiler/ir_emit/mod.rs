@@ -126,8 +126,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     /// Maximum recursive expression compilation depth before rejecting with a
     /// catchable `RangeError` rather than risking WASM fiber stack overflow
-    /// (above `MAX_PARSE_DEPTH = 128`, well within `DEFAULT_FIBER_STACK_BYTES`).
-    const MAX_COMPILE_EXPR_DEPTH: u32 = 140;
+    /// (above `MAX_PARSE_DEPTH = 160`, well within `DEFAULT_FIBER_STACK_BYTES`).
+    const MAX_COMPILE_EXPR_DEPTH: u32 = 180;
 
     /// Lowers `expr` once into a heap-backed [`IrArena`] and emits WASM for `want`.
     fn compile_expr_repr(&mut self, expr: &Expr, want: ValRepr) -> CompileResult<()> {
