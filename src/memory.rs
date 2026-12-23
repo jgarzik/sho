@@ -281,7 +281,12 @@ impl MmapRegion {
         else {
             return;
         };
-        let end_addr = (base_addr + end) & !(HUGE_PAGE_BYTES - 1);
+        let Some(end_addr) = base_addr
+            .checked_add(end)
+            .map(|a| a & !(HUGE_PAGE_BYTES - 1))
+        else {
+            return;
+        };
         if end_addr <= start_addr {
             return;
         }
