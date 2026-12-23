@@ -40,6 +40,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shomado-font"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-gfx",
+ "sho-guest",
+]
+
+[[package]]
 name = "shomado-html"
 version = "0.1.0"
 dependencies = [
@@ -53,13 +62,25 @@ name = "shomado-js"
 version = "0.1.0"
 dependencies = [
  "sho-abi",
+ "sho-gfx",
  "sho-guest",
  "sho-http",
  "shomado-css",
  "shomado-dom",
+ "shomado-font",
  "shomado-html",
+ "shomado-layout",
  "shomado-regexp",
  "shomado-unicode",
+]
+
+[[package]]
+name = "shomado-layout"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-gfx",
+ "sho-guest",
 ]
 
 [[package]]

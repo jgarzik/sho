@@ -105,6 +105,7 @@ impl BrowserPage {
     /// bound to the shared host [`BrowserBrokerState`].
     fn spawn_fresh_domain(&mut self, initial_url: &str) -> Result<(), String> {
         self.shutdown_inner();
+        self.broker_state.reset_visual();
         let _ = self.broker_state.take_pending_navigation();
         self.broker_state.set_active_url(initial_url.to_owned());
 
@@ -134,11 +135,14 @@ impl BrowserPage {
             .with_linked_module("regexp", crate::regexp::compiled_module())
             .with_linked_module("dom", crate::dom::compiled_module())
             .with_linked_module("html", crate::html::compiled_module())
-            .with_linked_module("css", crate::css::compiled_module());
+            .with_linked_module("css", crate::css::compiled_module())
+            .with_linked_module("font", crate::font::compiled_module())
+            .with_linked_module("layout", crate::layout::compiled_module());
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         spec.config = InstanceConfig {
             max_memory_pages: 8192,
+            stack_bytes: 1 << 20,
             fuel_budget: self
                 .config
                 .fuel

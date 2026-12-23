@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex};
 
 use base64ct::{Base64, Encoding};
 use sho_abi::broker::{
-    SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_NAVIGATE,
-    SVC_BROWSER_STORAGE,
+    SVC_BROWSER_CONSOLE, SVC_BROWSER_COOKIE, SVC_BROWSER_FETCH, SVC_BROWSER_FONT,
+    SVC_BROWSER_IMAGE, SVC_BROWSER_NAVIGATE, SVC_BROWSER_PAINT, SVC_BROWSER_STORAGE,
 };
 use shoken::ServiceHandler;
 
+use crate::compositor::{Compositor, PaintSnapshot, encode_bundled_font};
 use crate::http_client::{FetchRequest, HttpClient, derive_origin};
 use crate::json::{self, JsonVal};
 use crate::storage::OriginStorage;
@@ -81,6 +82,10 @@ pub struct BrowserBrokerState {
     pending_navigation: Mutex<Option<String>>,
     console_buf: Mutex<ConsoleBuffer>,
     pub console_sink: Mutex<Option<ConsoleSink>>,
+    /// Isolated host compositor (lazy rasterizer + disposable image decoder).
+    pub compositor: Mutex<Compositor>,
+    /// Latest display list submitted by the page domain via `SVC_BROWSER_PAINT`.
+    last_paint: Mutex<Option<PaintSnapshot>>,
 }
 
 impl BrowserBrokerState {
@@ -93,7 +98,26 @@ impl BrowserBrokerState {
             pending_navigation: Mutex::new(None),
             console_buf: Mutex::new(ConsoleBuffer::default()),
             console_sink: Mutex::new(None),
+            compositor: Mutex::new(Compositor::default()),
+            last_paint: Mutex::new(None),
         })
+    }
+
+    /// Resets per-page compositor textures and cached paint snapshots on navigation.
+    pub fn reset_visual(&self) {
+        self.compositor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reset();
+        *self.last_paint.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Takes the most recent display list submitted by the page domain.
+    pub fn take_last_paint(&self) -> Option<PaintSnapshot> {
+        self.last_paint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// Updates the host-authoritative active URL for cookie/storage/file checks.
@@ -166,8 +190,105 @@ impl BrowserServiceBroker {
             SVC_BROWSER_STORAGE => self.handle_storage(body),
             SVC_BROWSER_CONSOLE => self.handle_console(body),
             SVC_BROWSER_NAVIGATE => self.handle_navigate(body),
+            SVC_BROWSER_FONT => self.handle_font(body),
+            SVC_BROWSER_IMAGE => self.handle_image(body),
+            SVC_BROWSER_PAINT => self.handle_paint(body),
             _ => Err(format!("unknown browser service opcode {op}")),
         }
+    }
+
+    fn handle_font(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        if body.len() != 1 {
+            return Err("invalid font request".to_owned());
+        }
+        Ok(encode_bundled_font(usize::from(body[0])).unwrap_or_default())
+    }
+
+    fn handle_image(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        let url = std::str::from_utf8(body)
+            .map_err(|_| "invalid UTF-8 image URL")?
+            .trim();
+        let max_len = if url.starts_with("data:") {
+            8 * 1024 * 1024
+        } else {
+            8_192
+        };
+        if url.is_empty() || url.len() > max_len {
+            return Err("invalid image URL".to_owned());
+        }
+        {
+            let comp = self
+                .state
+                .compositor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(info) = comp.cached_image(url) {
+                return Ok(encode_image_info(info.handle, info.width, info.height));
+            }
+            if comp.is_failed_image(url) {
+                return Err("image previously failed".to_owned());
+            }
+        }
+        let allow_file_subresource =
+            self.state.http.allow_file && self.state.active_origin() == "file://";
+        let resp = match self.state.http.fetch_with_file_policy(
+            &FetchRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+            },
+            allow_file_subresource,
+        ) {
+            Ok(r) if (200..300).contains(&r.status) => r,
+            Ok(r) => {
+                self.state
+                    .compositor
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .mark_failed_image(url);
+                return Err(format!("image fetch HTTP {}", r.status));
+            }
+            Err(err) => {
+                self.state
+                    .compositor
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .mark_failed_image(url);
+                return Err(err);
+            }
+        };
+        let mut comp = self
+            .state
+            .compositor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match comp.decode_and_cache_image(url, &resp.body_bytes) {
+            Ok(info) => Ok(encode_image_info(info.handle, info.width, info.height)),
+            Err(err) => {
+                comp.mark_failed_image(url);
+                Err(err)
+            }
+        }
+    }
+
+    fn handle_paint(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        if body.len() < 8 {
+            return Err("truncated paint payload".to_owned());
+        }
+        let page_w = i32::from_le_bytes(body[0..4].try_into().expect("4 bytes"));
+        let page_h = i32::from_le_bytes(body[4..8].try_into().expect("4 bytes"));
+        let snap = PaintSnapshot {
+            page_w,
+            page_h,
+            display_list: body[8..].to_vec(),
+        };
+        *self
+            .state
+            .last_paint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(snap);
+        Ok(b"ok".to_vec())
     }
 
     fn handle_navigate(&self, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -341,4 +462,12 @@ impl ServiceHandler for BrowserServiceBroker {
             }
         }
     }
+}
+
+fn encode_image_info(handle: i64, width: i32, height: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&handle.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out
 }

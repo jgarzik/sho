@@ -8,6 +8,7 @@
 pub mod bindings;
 pub mod bridge;
 pub mod state;
+pub mod visual;
 
 use crate::browser::bindings::{
     browser_checkpoint_hook, browser_load_module, browser_resolve_module,

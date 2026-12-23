@@ -100,9 +100,11 @@ unsafe extern "C" {
     fn css_push_u64(word: i64, count: i32) -> i64;
     fn css_pull_u64(offset: i32) -> i64;
     fn css_parse() -> i64;
+    fn css_ua_sheet() -> i64;
     fn css_matches(node: NodeId, scope: NodeId) -> i64;
     fn css_adopt(handle: NodeId, other: NodeId, origin: i32) -> i64;
     fn css_environment(handle: NodeId, scope: NodeId, width: i32, container: i32) -> i64;
+    fn css_viewport(handle: NodeId, width: i32, height: i32) -> i64;
     fn css_get(handle: NodeId, node: NodeId) -> i64;
     fn css_clear_cache(handle: NodeId) -> i64;
     fn css_free(handle: NodeId) -> i64;
@@ -199,8 +201,8 @@ pub struct DocEngine;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct NativeCssStore {
-    sheets: std::collections::BTreeMap<NodeId, shomado_css::Sheet>,
+pub(super) struct NativeCssStore {
+    pub(super) sheets: std::collections::BTreeMap<NodeId, shomado_css::Sheet>,
     links: std::collections::BTreeMap<NodeId, Vec<(NodeId, shomado_css::Origin)>>,
     dirty: std::collections::BTreeSet<NodeId>,
     next_id: NodeId,
@@ -210,7 +212,7 @@ struct NativeCssStore {
 impl NativeCssStore {
     const MAX_SHEETS: usize = 128;
 
-    fn refresh(&mut self, id: NodeId) -> Result<(), DomError> {
+    pub(super) fn refresh(&mut self, id: NodeId) -> Result<(), DomError> {
         if !self.dirty.contains(&id) {
             return Ok(());
         }
@@ -232,13 +234,17 @@ impl NativeCssStore {
     }
 }
 
-/// Per-`BrowserState` handle to the native DOM, HTML, and CSS engines.
+/// Per-`BrowserState` handle to the native DOM, HTML, CSS, font, and layout engines.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct DocEngine {
-    dom: shomado_dom::Dom,
+    pub(super) dom: shomado_dom::Dom,
     parsers: std::collections::BTreeMap<NodeId, shomado_html::tree::Parser>,
-    css: NativeCssStore,
+    pub(super) css: NativeCssStore,
+    pub(super) fonts: shomado_font::FontStore,
+    pub(super) layout: shomado_layout::Layout,
+    pub(super) css_prop_set: Option<shomado_css::PropertySet>,
+    pub(super) layout_sheet: NodeId,
 }
 
 impl DocEngine {
@@ -797,6 +803,19 @@ impl DocEngine {
         }
     }
 
+    /// Creates a stylesheet handle holding the default user-agent stylesheet.
+    pub fn css_ua_sheet(&mut self) -> Result<NodeId, DomError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            // SAFETY: `css_ua_sheet` is a scalar `shomado-css` WASM import.
+            check_rc(unsafe { css_ua_sheet() })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.css_parse(shomado_css::UA_CSS)
+        }
+    }
+
     /// Releases stylesheet `handle`.
     pub fn css_free(&mut self, handle: NodeId) -> Result<(), DomError> {
         #[cfg(target_arch = "wasm32")]
@@ -926,6 +945,31 @@ impl DocEngine {
             sheet.scope = scope;
             sheet.width = width;
             sheet.container = container;
+            sheet.clear_cache();
+            Ok(())
+        }
+    }
+
+    /// Updates viewport width and height used by media queries and `vw`/`vh`.
+    pub fn css_viewport(
+        &mut self,
+        handle: NodeId,
+        width: u32,
+        height: u32,
+    ) -> Result<(), DomError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let w = i32::try_from(width).map_err(|_| DomError::Invalid)?;
+            let h = i32::try_from(height).map_err(|_| DomError::Invalid)?;
+            // SAFETY: `css_viewport` is a scalar `shomado-css` WASM import.
+            check_rc(unsafe { css_viewport(handle, w, h) })?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let sheet = self.css.sheets.get_mut(&handle).ok_or(DomError::Stale)?;
+            sheet.width = width;
+            sheet.height = height;
             sheet.clear_cache();
             Ok(())
         }

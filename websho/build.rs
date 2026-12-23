@@ -90,11 +90,12 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
 
-    // Track shared ABI/contract crates that guest WASM modules depend on.
+    // Track shared ABI/contract crates and bundled fonts that guest modules depend on.
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/abi");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/guest");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/http");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/gfx");
+    emit_rerun_for_dir(&manifest_dir.join("../wasm/font/fonts"));
 
     build_and_emit_builtin(
         &manifest_dir,
@@ -140,6 +141,42 @@ fn main() {
         None,
         "shomado_css.wasm",
         "css",
+    );
+    build_and_emit_builtin(
+        &manifest_dir,
+        &out_dir,
+        &cargo,
+        "../wasm/font",
+        None,
+        "shomado_font.wasm",
+        "font",
+    );
+    build_and_emit_builtin(
+        &manifest_dir,
+        &out_dir,
+        &cargo,
+        "../wasm/image",
+        None,
+        "shomado_image.wasm",
+        "image",
+    );
+    build_and_emit_builtin(
+        &manifest_dir,
+        &out_dir,
+        &cargo,
+        "../wasm/layout",
+        None,
+        "shomado_layout.wasm",
+        "layout",
+    );
+    build_and_emit_builtin(
+        &manifest_dir,
+        &out_dir,
+        &cargo,
+        "../wasm/raster",
+        None,
+        "shomado_raster.wasm",
+        "raster",
     );
     build_and_emit_builtin(
         &manifest_dir,

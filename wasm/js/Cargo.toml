@@ -32,9 +32,12 @@ required-features = ["precompile"]
 # built with `--features browser` for `websho`). Native host unit tests delegate
 # to the corresponding `shomado-*` crates directly.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sho-gfx = { path = "../gfx" }
 shomado-css = { path = "../css" }
 shomado-dom = { path = "../dom" }
+shomado-font = { path = "../font" }
 shomado-html = { path = "../html" }
+shomado-layout = { path = "../layout" }
 shomado-regexp = { path = "../regexp" }
 shomado-unicode = { path = "../unicode" }
 
