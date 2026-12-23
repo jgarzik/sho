@@ -56,3 +56,41 @@ CSS/MutationObserver/DOMParser/live `<script>` + `document.write()` passing
 - **Media and WPT:** Audio and video, SVG and canvas drawing on `wasm/raster`,
   and continuous testing against Web Platform Tests (WPT), including reftests
   now that pages can be rendered.
+
+## 4. `shoken` x86-64-v3 performance and kernel tuning
+
+Measured x86-64-v3 engine and Linux `io_uring` kernel optimizations prioritized
+by P-core and E-core A/B impact (always keeping strict single-mapping W^X and
+x86-64-v3 compliance; dual-mapped/PKU code arenas and `%gs` linear-memory base
+were explicitly rejected on security and latency grounds):
+
+- **Cranelift Tier-2 & OSR codegen:** Rotate loops so the back-edge is the sole
+  taken branch (closing the tight-loop gap on both P-cores and E-cores), inline
+  module-defined globals in `VmCtx` (cutting 3 dependent loads to 1 on shadow
+  stack ops), add reference/table instruction lowering with per-function T1
+  fallback so one unsupported opcode never keeps an entire module in T1, and
+  explore `single_pass` / `speed_and_size` OSR settings and cross-module
+  inlining of small hot runtime helpers.
+- **T1 baseline emitter & indirect calls:** Add an XMM register class for
+  `f32`/`f64` (eliminating GPR round-trips, inlining `min`/`max`, RIP-relative
+  float constants), track known-zero upper 32 bits to elide `mov r32, r32`
+  before memory accesses (gated by debug SFI traps and Milestone 2's native
+  code verifier), shorten `call_indirect` (same-instance context-restore
+  elision, callee-side type check, 64 B dispatch entry), and adopt BMI2
+  (`shlx`/`shrx`/`sarx`/`rorx`), `andn`, SIB `lea`, and VEX 3-operand SIMD.
+- **Hybrid CPU scheduling, prologue & cold start:** Detect hybrid P/E-core
+  topology (place main domain on P-cores, Cranelift pool on E-cores), align
+  `WorkerQueue` to 64 B cache lines with brief adaptive `tpause`/`pause` spin
+  before `io_uring_enter`, fold preemption into a unified stack-guard prologue
+  with leaf stack-check elision and optional epoch-mode AOT, and evaluate
+  page-aligned CoW `mmap` of initial linear memory / build-time heap snapshots.
+- **Native SIMD/crypto imports & `io_uring` proactor:** Expose JIT-dispatched
+  AVX2/VAES/SHA-NI/GFNI built-in memory kernels (`memchr`, UTF-8 validation,
+  Latin-1/UTF-16 transcoding, base64, CRC32C, SHA-256) plus wide-arithmetic
+  (`add`/`adc`/`mulx`), and profile-drive advanced `io_uring` features
+  (registered ring fd, direct descriptors, provided-buffer rings + multishot
+  recv, `SEND_ZC`, `IORING_SETUP_NO_SQARRAY`, NAPI busy-poll).
+- **Longer-term compilation & profile-guided layout:** Single-pass fused
+  decode/validate/emit for T1, PGO + HFSort AOT function layout with 2 MiB
+  huge-page hot AOT text, and hardware LBR (`perf_event_open`) speculative
+  `call_indirect` devirtualization for Tier-2.

@@ -21,6 +21,18 @@ use crate::binary::{MAX_MEM32_PAGES, PAGE_SIZE};
 /// Maximum effective offset is `u32::MAX + u32::MAX + 16 < 0x2_0001_0000`.
 pub const GUARD_SLAB_BYTES: usize = (8usize << 30) + (PAGE_SIZE as usize);
 
+/// x86-64 2 MiB PMD transparent huge page size.
+pub(crate) const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Committed linear memory threshold above which transparent huge pages are
+/// advised (32 MiB). Keeping smaller memories on 4 KiB pages avoids RSS bloat
+/// on short-lived scripts while eliminating page-fault and dTLB overhead on
+/// large heaps.
+pub(crate) const HUGEPAGE_THRESHOLD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Linux 6.1+ `madvise` advice code for synchronous THP collapse (`MADV_COLLAPSE`).
+const MADV_COLLAPSE: libc::c_int = 25;
+
 /// Validated byte offset into a published [`CodeArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CodeOffset(pub usize);
@@ -138,6 +150,186 @@ impl MmapRegion {
         }
         let base = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::MmapFailed(0))?;
         Ok(Self { base, len })
+    }
+
+    /// Reserves `len` bytes (`len > 0`) aligned to `align` bytes (power of two).
+    ///
+    /// Over-reserves virtual address space and unmaps any leading/trailing
+    /// unaligned slack so the returned mapping has exact length
+    /// `round_up_page(len)` and `base % align == 0`.
+    pub(crate) fn new_aligned(
+        len: usize,
+        align: usize,
+        prot: Prot,
+        kind: MapKind,
+    ) -> Result<Self, MemoryError> {
+        if len == 0 || !align.is_power_of_two() {
+            return Err(MemoryError::LimitExceeded);
+        }
+        let page = crate::host_page_size();
+        if align <= page {
+            return Self::new(len, prot, kind);
+        }
+        let aligned_len = round_up_page(len)?;
+        let slack = align - page;
+        let over_len = aligned_len
+            .checked_add(slack)
+            .ok_or(MemoryError::LimitExceeded)?;
+
+        // SAFETY: Anonymous private mapping with validated non-zero length and
+        // typed Linux `PROT_*` / `MAP_*` flags.
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                over_len,
+                prot.to_libc(),
+                kind.to_libc(),
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(MemoryError::MmapFailed(last_errno()));
+        }
+        let raw_ptr = raw.cast::<u8>();
+        let raw_addr = raw_ptr as usize;
+        let Some(aligned_addr) = raw_addr.checked_add(align - 1).map(|n| n & !(align - 1)) else {
+            // SAFETY: Unmap the fresh reservation on address overflow.
+            unsafe {
+                libc::munmap(raw, over_len);
+            }
+            return Err(MemoryError::LimitExceeded);
+        };
+        let prefix = aligned_addr - raw_addr;
+        debug_assert!(prefix <= slack && prefix.is_multiple_of(page));
+        let suffix = slack - prefix;
+        debug_assert!(suffix.is_multiple_of(page));
+
+        if prefix > 0 {
+            // SAFETY: `[raw_ptr, raw_ptr + prefix)` is page-aligned leading slack
+            // inside the fresh anonymous mapping we exclusively own.
+            let rc = unsafe { libc::munmap(raw, prefix) };
+            if rc != 0 {
+                let err = last_errno();
+                // SAFETY: Unmap the entire original reservation on failure.
+                unsafe {
+                    libc::munmap(raw, over_len);
+                }
+                return Err(MemoryError::MmapFailed(err));
+            }
+        }
+        // SAFETY: `prefix <= slack < over_len`, keeping the derived pointer
+        // inside the same OS mapping and preserving strict provenance.
+        let aligned_ptr = unsafe { raw_ptr.add(prefix) };
+        if suffix > 0 {
+            // SAFETY: `[aligned_ptr + aligned_len, aligned_ptr + aligned_len + suffix)`
+            // is page-aligned trailing slack inside the fresh mapping we own.
+            let rc = unsafe {
+                libc::munmap(aligned_ptr.add(aligned_len).cast::<libc::c_void>(), suffix)
+            };
+            if rc != 0 {
+                let err = last_errno();
+                // SAFETY: Unmap the remaining `[aligned_ptr, aligned_ptr + aligned_len + suffix)`.
+                unsafe {
+                    libc::munmap(aligned_ptr.cast::<libc::c_void>(), aligned_len + suffix);
+                }
+                return Err(MemoryError::MmapFailed(err));
+            }
+        }
+        let base = NonNull::new(aligned_ptr).ok_or(MemoryError::MmapFailed(0))?;
+        Ok(Self {
+            base,
+            len: aligned_len,
+        })
+    }
+
+    /// Advises the kernel to back `[offset, offset + len)` with transparent huge
+    /// pages (`MADV_HUGEPAGE`). Strictly fail-open: errors (e.g. THP disabled)
+    /// are ignored.
+    pub(crate) fn advise_hugepage(&self, offset: usize, len: usize) {
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if len == 0 || end > self.len {
+            return;
+        }
+        // SAFETY: `[self.base + offset, self.base + end)` lies inside this mapping;
+        // `MADV_HUGEPAGE` is a non-destructive kernel VMA hint.
+        let _ = unsafe {
+            libc::madvise(
+                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+                len,
+                libc::MADV_HUGEPAGE,
+            )
+        };
+    }
+
+    /// Best-effort synchronous collapse (`MADV_COLLAPSE`, Linux 6.1+) of complete
+    /// 2 MiB-aligned subranges inside `[offset, offset + len)`. Strictly fail-open.
+    pub(crate) fn collapse_hugepages(&self, offset: usize, len: usize) {
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if len < HUGE_PAGE_BYTES || end > self.len {
+            return;
+        }
+        let base_addr = self.base.as_ptr() as usize;
+        let Some(start_addr) = base_addr
+            .checked_add(offset)
+            .and_then(|a| a.checked_add(HUGE_PAGE_BYTES - 1))
+            .map(|a| a & !(HUGE_PAGE_BYTES - 1))
+        else {
+            return;
+        };
+        let Some(end_addr) = base_addr
+            .checked_add(end)
+            .map(|a| a & !(HUGE_PAGE_BYTES - 1))
+        else {
+            return;
+        };
+        if end_addr <= start_addr {
+            return;
+        }
+        let start_off = start_addr - base_addr;
+        let collapse_len = end_addr - start_addr;
+        // SAFETY: `[self.base + start_off, self.base + start_off + collapse_len)`
+        // is a 2 MiB-aligned subrange inside this mapping; `MADV_COLLAPSE` is a
+        // non-destructive kernel THP promotion request.
+        let _ = unsafe {
+            libc::madvise(
+                self.base.as_ptr().add(start_off).cast::<libc::c_void>(),
+                collapse_len,
+                MADV_COLLAPSE,
+            )
+        };
+    }
+
+    /// Discards physical pages backing `[offset, offset + len)` via Linux
+    /// `MADV_DONTNEED`, guaranteeing subsequent reads return zero-filled pages
+    /// while keeping the VMA intact. Returns `true` only if `madvise` succeeded.
+    ///
+    /// Takes `&mut self` to ensure exclusive ownership (zero active stack frames
+    /// or live slices referencing the scrubbed range).
+    pub(crate) fn advise_dontneed(&mut self, offset: usize, len: usize) -> bool {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        // SAFETY: `[self.base + offset, self.base + end)` lies inside this
+        // exclusively-owned anonymous private mapping (`&mut self`).
+        let rc = unsafe {
+            libc::madvise(
+                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+                len,
+                libc::MADV_DONTNEED,
+            )
+        };
+        rc == 0
     }
 
     /// Maps `len` bytes (`len > 0`) from an open file descriptor (`MAP_SHARED | MAP_POPULATE`),
@@ -483,6 +675,7 @@ pub struct LinearMemory {
     region: Option<Arc<MmapRegion>>,
     pages: u64,
     max_pages: u64,
+    hugepage_advised: bool,
 }
 
 impl LinearMemory {
@@ -535,19 +728,34 @@ impl LinearMemory {
             GUARD_SLAB_BYTES
         };
 
-        let mut region = MmapRegion::new(slab_bytes, Prot::None, MapKind::PrivateAnonNoReserve)?;
+        let mut region = if slab_bytes >= HUGE_PAGE_BYTES {
+            MmapRegion::new_aligned(
+                slab_bytes,
+                HUGE_PAGE_BYTES,
+                Prot::None,
+                MapKind::PrivateAnonNoReserve,
+            )?
+        } else {
+            MmapRegion::new(slab_bytes, Prot::None, MapKind::PrivateAnonNoReserve)?
+        };
+        let mut hugepage_advised = false;
         if initial_pages > 0 {
             let bytes = usize::try_from(initial_pages)
                 .ok()
                 .and_then(|p| p.checked_mul(PAGE_SIZE as usize))
                 .ok_or(MemoryError::LimitExceeded)?;
             region.protect(0, bytes, Prot::ReadWrite)?;
+            if bytes >= HUGEPAGE_THRESHOLD_BYTES {
+                region.advise_hugepage(0, bytes);
+                hugepage_advised = true;
+            }
         }
 
         Ok(Self {
             region: Some(Arc::new(region)),
             pages: initial_pages,
             max_pages: effective_max,
+            hugepage_advised,
         })
     }
 
@@ -558,6 +766,7 @@ impl LinearMemory {
         self.region = None;
         self.pages = 0;
         self.max_pages = 0;
+        self.hugepage_advised = false;
     }
 
     #[inline]
@@ -770,6 +979,18 @@ impl LinearMemory {
             // `PROT_NONE` reserve pages past the active linear memory end.
             unsafe { region.protect_grow_rw(old_bytes, add_bytes) }.ok()?;
             self.pages = new_pages;
+            let new_bytes = old_bytes + add_bytes;
+            if new_bytes >= HUGEPAGE_THRESHOLD_BYTES {
+                if !self.hugepage_advised {
+                    region.advise_hugepage(0, new_bytes);
+                    if old_bytes >= HUGE_PAGE_BYTES {
+                        region.collapse_hugepages(0, old_bytes);
+                    }
+                    self.hugepage_advised = true;
+                } else {
+                    region.advise_hugepage(old_bytes, add_bytes);
+                }
+            }
         }
         Some(old_pages)
     }
@@ -843,6 +1064,38 @@ mod tests {
         assert_eq!(
             r.protect(usize::MAX, 1, Prot::None),
             Err(MemoryError::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn linear_memory_is_2mib_aligned_and_advises_hugepages_above_threshold() {
+        let mut mem = LinearMemory::new(32, Some(1024), 1024).expect("allocate 2 MiB initial");
+        assert_eq!(mem.base_ptr() as usize % HUGE_PAGE_BYTES, 0);
+        assert_eq!(mem.slab_len(), GUARD_SLAB_BYTES);
+        assert!(!mem.hugepage_advised);
+
+        // Touch the first 2 MiB prefix so crossing the 32 MiB threshold exercises
+        // both `MADV_HUGEPAGE` and fail-open `MADV_COLLAPSE`.
+        let slice = mem.as_mut_slice();
+        slice[0] = 0x5a;
+        slice[HUGE_PAGE_BYTES - 1] = 0xa5;
+
+        // Grow across the 32 MiB threshold (32 + 512 = 544 pages = 34 MiB).
+        assert_eq!(mem.grow(512), Some(32));
+        assert!(mem.hugepage_advised);
+        assert_eq!(mem.base_ptr() as usize % HUGE_PAGE_BYTES, 0);
+        assert_eq!(mem.as_slice()[0], 0x5a);
+        assert_eq!(mem.as_slice()[HUGE_PAGE_BYTES - 1], 0xa5);
+
+        // Touch newly grown region and grow further past threshold.
+        mem.as_mut_slice()[HUGEPAGE_THRESHOLD_BYTES] = 0x3c;
+        assert_eq!(mem.grow(64), Some(544));
+        assert_eq!(mem.as_slice()[HUGEPAGE_THRESHOLD_BYTES], 0x3c);
+
+        // `MmapRegion::new_aligned` rejects invalid alignments.
+        assert_eq!(
+            MmapRegion::new_aligned(4096, 3, Prot::None, MapKind::PrivateAnonNoReserve).err(),
+            Some(MemoryError::LimitExceeded)
         );
     }
 }

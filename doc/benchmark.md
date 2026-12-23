@@ -10,9 +10,11 @@ identical raw `.wasm` kernels.
 `tools/bench-js` pins runs to the highest-frequency P-core (`taskset -c`),
 alternates engine order across rounds to cancel thermal and frequency drift,
 and verifies byte-exact output equality on every case before recording timings.
-Optimization work follows an A/B loop: state a concrete bottleneck, measure
-before and after, and keep only changes that win without relaxing correctness,
-W^X, or SFI isolation.
+On hybrid x86-64 CPUs (such as Intel Arrow Lake P-cores + E-cores), engine and
+memory changes are also checked on a pinned E-core (`taskset -c 12`) to verify
+both microarchitectures before keeping a change. Optimization work follows an
+A/B loop: state a concrete bottleneck, measure before and after, and keep only
+changes that win without relaxing correctness, W^X, or SFI isolation.
 
 Four matched comparison modes separate startup, compilation, WASM JIT, and JS
 runtime overhead:
@@ -211,3 +213,31 @@ x86-64-v3 Linux host:
 | `wasm_mem_sum_100k` | 0.027 ms | 0.022 ms | 0.83x | 927 B |
 | `wasm_call_indirect_100k` | 0.018 ms | 0.021 ms | 1.12x | 1,119 B |
 | **Geomean (4 kernels)** | — | — | **0.85x** | — |
+
+### Hybrid P-core vs E-core and memory/startup wave
+
+Measured on the same Intel Core Ultra 9 285K host (Linux `6.8`, THP
+`[madvise]`, P-core `taskset -c 2` vs E-core `taskset -c 12`) before and after
+disabling the Cranelift IR verifier in release builds, replacing AOT
+`.data.rel.ro` `func_ptrs` with `.rodata` `u32` `func_offsets`, 2 MiB-aligning
+linear memory slabs with fail-open `MADV_HUGEPAGE`/`MADV_COLLAPSE` above
+32 MiB, and pooling `MADV_DONTNEED`-scrubbed `FiberStack`s per kernel:
+
+| Metric | Before | After | Delta |
+| :--- | ---: | ---: | ---: |
+| `shojs` `R_X86_64_RELATIVE` relocations | 22,245 | 14,041 | -36.9% |
+| `websho` `R_X86_64_RELATIVE` relocations | 14,012 | 9,025 | -35.6% |
+| Cold `shojs -e '1+1'` P-core (20-run mean) | 3.14 ms (1,194 faults) | 2.04 ms (1,109 faults) | 1.54x faster |
+| Cold `shojs -e '1+1'` E-core (20-run mean) | 3.25 ms (1,194 faults) | 2.11 ms (1,108 faults) | 1.54x faster |
+| 64 MiB `Uint8Array` touch P-core (5-run mean) | 34.34 ms (17,679 faults) | 14.35 ms (1,737 faults) | 2.39x faster (-90.2% faults) |
+| 64 MiB `Uint8Array` touch E-core (5-run mean) | — | 14.49 ms (1,735 faults) | 13.4 MiB small-script RSS |
+
+Layer-A WASM compile and execution (`js_bench --mode wasm --runs 5 --warmup 2`,
+non-cold kernels exclude first-call ISA initialization):
+
+| Kernel | P-core compile (before -> after) | P-core median | E-core compile (before -> after) | E-core median |
+| :--- | ---: | ---: | ---: | ---: |
+| `wasm_numeric_loop_1m` | 0.505 -> 0.496 ms | 0.213 ms | 0.621 -> 0.793 ms (cold ISA) | 0.436 ms |
+| `wasm_recursive_fib_24` | 0.200 -> 0.166 ms (-17.0%) | 0.118 ms | 0.200 -> 0.161 ms (-19.5%) | 0.198 ms |
+| `wasm_mem_sum_100k` | 0.125 -> 0.100 ms (-20.0%) | 0.027 ms | 0.152 -> 0.120 ms (-21.1%) | 0.044 ms |
+| `wasm_call_indirect_100k` | 0.213 -> 0.185 ms (-13.1%) | 0.018 ms | 0.240 -> 0.204 ms (-15.0%) | 0.044 ms |

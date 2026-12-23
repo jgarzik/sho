@@ -7,7 +7,7 @@ use super::io_ctx::{BlockingPool, DomainRingState, WorkerIoCtx};
 use super::ring::register_kernel_abi;
 use super::subfiber::abort_all_sub_fibers;
 use super::{DomainHandle, DomainOutcome, DomainSpec};
-use crate::fiber::{FiberStack, fiber_switch};
+use crate::fiber::{FiberStack, FiberStackPool, fiber_switch};
 use crate::ipc::{CapTable, ChannelEndpoint, DomainId, WakeFn, lock_unpoisoned};
 use crate::runtime::{EPOCH_CANCELLED, EPOCH_YIELD, Instance, LinkError, Val, VmCtx};
 use crate::trap::{
@@ -49,7 +49,7 @@ pub(super) struct DomainExec {
     pub(super) args: Vec<Val>,
     pub(super) instance: Box<Instance>,
     pub(super) trap_frame_ptr: *mut TrapFrame,
-    pub(super) stack: FiberStack,
+    pub(super) stack: Option<FiberStack>,
     pub(super) saved_rsp: usize,
     pub(super) worker_sched_rsp: usize,
     pub(super) started: bool,
@@ -231,6 +231,7 @@ pub(super) struct KernelShared {
     pub(super) next_io_id: AtomicU64,
     pub(super) dns_blocking_pool: OnceLock<BlockingPool>,
     pub(super) fs_blocking_pool: OnceLock<BlockingPool>,
+    pub(super) stack_pool: Arc<FiberStackPool>,
     pub(super) epoch_state: (Mutex<EpochTickerState>, Condvar),
     pub(super) shutdown: AtomicBool,
     pub(super) next_domain_id: AtomicU64,
@@ -613,6 +614,7 @@ impl Kernel {
             next_io_id: AtomicU64::new(1),
             dns_blocking_pool: OnceLock::new(),
             fs_blocking_pool: OnceLock::new(),
+            stack_pool: Arc::new(FiberStackPool::with_default_cap()),
             epoch_state: (
                 Mutex::new(EpochTickerState {
                     live_count: 0,
@@ -681,6 +683,7 @@ impl Kernel {
             spec.max_sub_fibers,
             spec.sub_fiber_stack_bytes,
             spec.precompiled_modules,
+            Arc::clone(&self.shared.stack_pool),
         )));
 
         for (mod_name, _) in &spec.linked_modules {
@@ -708,7 +711,11 @@ impl Kernel {
                 spec.config,
             )?
         };
-        let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
+        let stack = self
+            .shared
+            .stack_pool
+            .acquire(spec.stack_bytes)
+            .map_err(LinkError::Memory)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         instance.set_stack_bounds(stack.bounds());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
@@ -726,7 +733,7 @@ impl Kernel {
             args: spec.args,
             instance,
             trap_frame_ptr,
-            stack,
+            stack: Some(stack),
             saved_rsp: 0,
             worker_sched_rsp: 0,
             started: false,
@@ -744,6 +751,8 @@ impl Kernel {
         unsafe {
             let saved = (*exec_raw)
                 .stack
+                .as_mut()
+                .expect("live domain fiber stack")
                 .init_frame(fiber_entry, exec_raw.cast::<u8>());
             (*exec_raw).saved_rsp = saved;
         }
@@ -934,7 +943,7 @@ pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Ar
 pub(super) fn finish_domain(
     shared: &Arc<KernelShared>,
     slot: &Arc<DomainSlot>,
-    exec: Box<DomainExec>,
+    mut exec: Box<DomainExec>,
     result: Result<Vec<Val>, Trap>,
 ) {
     // Teardown: cancel & drain all pending guest ring SQEs and unregister waiters
@@ -951,8 +960,13 @@ pub(super) fn finish_domain(
         yields: exec.yields,
         stats,
     };
-    // Drop `exec` (linear memory + fiber stack) before notifying waiters.
+    // Drop `exec` (linear memory + dynamic state) and return its scrubbed
+    // `FiberStack` to the per-kernel pool before notifying waiters.
+    let stack = exec.stack.take();
     drop(exec);
+    if let Some(stack) = stack {
+        shared.stack_pool.release(stack);
+    }
     *lock_unpoisoned(&slot.state) = SchedState::Finished;
     let remaining_live = {
         let mut live = lock_unpoisoned(&shared.live_domains);
@@ -1189,5 +1203,29 @@ mod tests {
         assert!(!q.restore_claimed_sleep(armed2, claimed2));
         assert_eq!(q.sleep_state.load(Ordering::SeqCst), awake);
         assert!(q.try_claim_sleep().is_none());
+    }
+
+    #[test]
+    fn kernel_domain_spawn_reuses_pooled_fiber_stacks() {
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // (i32, i32) -> i32
+            0x03, 0x02, 0x01, 0x00, // func 0
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // export "add"
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ];
+        let compiled = crate::compile::CompiledModule::from_bytes(wasm).expect("compile");
+        let kernel = Kernel::new(2);
+        assert_eq!(kernel.shared.stack_pool.len(), 0);
+
+        for i in 0..8 {
+            let mut spec = DomainSpec::new(Arc::clone(&compiled), "add");
+            spec.args = vec![Val::I32(i), Val::I32(10)];
+            let h = kernel.spawn(spec).expect("spawn domain");
+            let out = h.join();
+            assert_eq!(out.result, Ok(vec![Val::I32(i + 10)]));
+            // Completed domain returns its scrubbed stack before notifying waiters.
+            assert_eq!(kernel.shared.stack_pool.len(), 1);
+        }
     }
 }

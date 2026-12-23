@@ -6,13 +6,21 @@
 //! six SysV callee-saved GPRs (`rbx`, `rbp`, `r12`–`r15`) plus `rsp` via
 //! machine code emitted by [`crate::x64::Asm`].
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::memory::{CodeArena, CodeOffset, MapKind, MemoryError, MmapRegion, Prot, round_up_page};
 use crate::x64::{Asm, Reg};
 
 /// Default usable guest stack size per domain fiber (256 KiB).
 pub const DEFAULT_FIBER_STACK_BYTES: usize = 256 * 1024;
+
+/// Default maximum number of scrubbed [`FiberStack`] VMAs cached per kernel.
+pub const DEFAULT_FIBER_STACK_POOL_CAP: usize = 64;
+
+/// Maximum usable guest stack size eligible for pooling (1 MiB). Larger
+/// custom stacks are unmapped immediately on release to bound virtual address
+/// space retention.
+const MAX_POOLED_FIBER_STACK_BYTES: usize = 1024 * 1024;
 
 /// Guaranteed native stack headroom above the `PROT_NONE` guard page for
 /// Rust runtime helpers and host import callbacks (64 KiB).
@@ -59,6 +67,25 @@ impl FiberStack {
             guard_len,
             headroom_len,
         })
+    }
+
+    /// Returns the page-aligned usable guest stack size in bytes (excluding
+    /// guard pages and host headroom).
+    #[inline]
+    pub fn usable_bytes(&self) -> usize {
+        self.region.len() - self.guard_len - self.headroom_len
+    }
+
+    /// Discards all physical pages backing the usable stack and host headroom
+    /// above the guard slab via `MADV_DONTNEED`, guaranteeing zero cross-domain
+    /// data leakage and releasing physical RSS while keeping the VMA and
+    /// `PROT_NONE` guard page intact.
+    ///
+    /// Returns `true` only if `madvise` succeeded; callers must drop (unmap)
+    /// the stack on `false` (fail-closed).
+    pub(crate) fn scrub_for_reuse(&mut self) -> bool {
+        let scrub_len = self.region.len().saturating_sub(self.guard_len);
+        self.region.advise_dontneed(self.guard_len, scrub_len)
     }
 
     /// Returns strongly-typed guard-page and host-headroom bounds for this stack.
@@ -113,6 +140,85 @@ impl FiberStack {
             *chunk = word.to_ne_bytes();
         }
         sp
+    }
+}
+
+/// Normalizes a requested usable stack size to the exact page-aligned size
+/// allocated by [`FiberStack::new`].
+fn normalized_usable_bytes(usable_bytes: usize) -> Result<usize, MemoryError> {
+    let page = crate::host_page_size();
+    round_up_page(usable_bytes.max(page))
+}
+
+/// Bounded per-kernel pool of scrubbed [`FiberStack`] VMAs.
+///
+/// Reusing guard-page-protected stack mappings across domain and sub-fiber
+/// lifetimes avoids repeated `mmap`/`mprotect`/`munmap` VMA churn under SMP
+/// spawn workloads. Every released stack is scrubbed with `MADV_DONTNEED`
+/// outside the pool lock before caching (and dropped fail-closed on error),
+/// preserving zero cross-domain data leakage and zero idle physical RSS.
+pub(crate) struct FiberStackPool {
+    stacks: Mutex<Vec<FiberStack>>,
+    max_cached: usize,
+}
+
+impl FiberStackPool {
+    pub(crate) fn new(max_cached: usize) -> Self {
+        Self {
+            stacks: Mutex::new(Vec::with_capacity(
+                max_cached.min(DEFAULT_FIBER_STACK_POOL_CAP),
+            )),
+            max_cached,
+        }
+    }
+
+    pub(crate) fn with_default_cap() -> Self {
+        Self::new(DEFAULT_FIBER_STACK_POOL_CAP)
+    }
+
+    /// Acquires a scrubbed [`FiberStack`] matching `usable_bytes`, or allocates
+    /// a fresh mapping on pool miss.
+    pub(crate) fn acquire(&self, usable_bytes: usize) -> Result<FiberStack, MemoryError> {
+        let target = normalized_usable_bytes(usable_bytes)?;
+        if self.max_cached > 0 && target <= MAX_POOLED_FIBER_STACK_BYTES {
+            let mut guard = self.stacks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().rposition(|s| s.usable_bytes() == target) {
+                return Ok(guard.swap_remove(pos));
+            }
+        }
+        FiberStack::new(usable_bytes)
+    }
+
+    /// Scrubs `stack` via `MADV_DONTNEED` and caches it if the pool has
+    /// capacity and `stack` is within [`MAX_POOLED_FIBER_STACK_BYTES`];
+    /// otherwise drops (unmaps) it immediately.
+    pub(crate) fn release(&self, mut stack: FiberStack) {
+        if self.max_cached == 0 || stack.usable_bytes() > MAX_POOLED_FIBER_STACK_BYTES {
+            return;
+        }
+        if self.stacks.lock().unwrap_or_else(|e| e.into_inner()).len() >= self.max_cached {
+            return;
+        }
+        // Scrub outside the pool mutex so `madvise` never contends with other
+        // workers; fail-closed by dropping `stack` if scrubbing fails.
+        if !stack.scrub_for_reuse() {
+            return;
+        }
+        let overflow = {
+            let mut guard = self.stacks.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < self.max_cached {
+                guard.push(stack);
+                None
+            } else {
+                Some(stack)
+            }
+        };
+        drop(overflow);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.stacks.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -229,5 +335,50 @@ mod tests {
         state.steps.push(4);
 
         assert_eq!(state.steps, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn fiber_stack_pool_reuses_vma_scrubs_bytes_and_enforces_cap() {
+        let pool = FiberStackPool::new(2);
+        let mut stack = pool.acquire(64 * 1024).expect("acquire first stack");
+        let first_top = stack.top();
+        let first_bounds = stack.bounds();
+
+        // Populate top stack bytes with a non-zero initial frame.
+        let sp = stack.init_frame(ping_entry, std::ptr::null_mut());
+        let frame_off = sp - stack.region.as_ptr() as usize;
+        let frame_len = first_top - sp;
+        // SAFETY: `[frame_off, frame_off + frame_len)` lies inside writable stack memory.
+        let dirty = unsafe { stack.region.as_slice(frame_off, frame_len) };
+        assert!(dirty.iter().any(|&b| b != 0));
+
+        // Release scrubs physical pages via MADV_DONTNEED and caches the VMA.
+        pool.release(stack);
+        assert_eq!(pool.len(), 1);
+
+        // Re-acquiring the same size reuses the exact VMA with zeroed pages.
+        let reused = pool.acquire(64 * 1024).expect("acquire reused stack");
+        assert_eq!(pool.len(), 0);
+        assert_eq!(reused.top(), first_top);
+        assert_eq!(reused.bounds(), first_bounds);
+        // SAFETY: `[frame_off, frame_off + frame_len)` lies inside writable stack memory.
+        let scrubbed = unsafe { reused.region.as_slice(frame_off, frame_len) };
+        assert!(
+            scrubbed.iter().all(|&b| b == 0),
+            "pooled stack must be zero-scrubbed before reuse"
+        );
+
+        // Pool enforces cap and refuses oversized stacks.
+        let s2 = pool.acquire(64 * 1024).expect("acquire s2");
+        let s3 = pool.acquire(64 * 1024).expect("acquire s3");
+        let huge = pool
+            .acquire(MAX_POOLED_FIBER_STACK_BYTES + 64 * 1024)
+            .expect("acquire oversized");
+        pool.release(huge);
+        assert_eq!(pool.len(), 0);
+        pool.release(reused);
+        pool.release(s2);
+        pool.release(s3);
+        assert_eq!(pool.len(), 2);
     }
 }

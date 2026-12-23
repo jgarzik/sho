@@ -912,7 +912,7 @@ impl Store {
         // `self.funcs`/`self.memories`/`self.globals`/`self.tables` or
         // allocating `VmCtx`, so `GcQuotaExceeded` leaves `Store` untouched.
         let num_imported_funcs = pending_funcs.len();
-        let total_module_funcs = compiled.func_ptrs().len();
+        let total_module_funcs = compiled.func_count();
         let mut predicted_func_addrs: Vec<u32> = Vec::with_capacity(total_module_funcs);
         {
             let mut next_func_addr = self.funcs.len() as u32;
@@ -1085,11 +1085,15 @@ impl Store {
         let vmctx_ptr: *mut VmCtx = &raw mut *vmctx;
 
         // Register all locally defined functions in `self.funcs`.
-        let func_ptrs = compiled.func_ptrs();
         let clif_deltas = compiled.clif_deltas();
         let func_types = link.func_types();
-        for (local_idx, &entry_ptr) in func_ptrs.iter().enumerate().skip(num_imported_funcs) {
-            let mod_type_idx = func_types[local_idx];
+        for (local_idx, &mod_type_idx) in func_types
+            .iter()
+            .enumerate()
+            .take(total_module_funcs)
+            .skip(num_imported_funcs)
+        {
+            let entry_ptr = compiled.func_ptr(local_idx).expect("checked local_idx");
             let cid = store_type_ids[mod_type_idx as usize];
             let canon_ty = self
                 .types

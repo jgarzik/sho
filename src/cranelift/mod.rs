@@ -150,6 +150,14 @@ fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
         ("preserve_frame_pointers", "true"),
         ("enable_probestack", "false"),
         ("machine_code_cfg_info", "false"),
+        (
+            "enable_verifier",
+            if cfg!(debug_assertions) {
+                "true"
+            } else {
+                "false"
+            },
+        ),
     ] {
         flag_builder
             .set(k, v)
@@ -511,18 +519,12 @@ impl CompiledModule {
             compiled
         };
         let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
-        let func_ptrs: Box<[*const u8]> = pic
-            .func_offsets
-            .iter()
-            .map(|&off| arena.ptr_at(off))
-            .collect();
 
         Ok(Self::from_parts(
             arena,
             CompiledBacking::Dynamic(Box::new(DynamicCompiledData {
                 validated,
                 func_offsets: pic.func_offsets,
-                func_ptrs,
                 clif_deltas: pic.clif_deltas,
                 traps: pic.traps,
                 fuel_in_r13: pic.fuel_in_r13,
@@ -1807,5 +1809,11 @@ mod tests {
             store.call(inst, "spin", &[]),
             Err(crate::runtime::LinkError::Trap(Trap::Cancelled))
         );
+    }
+
+    #[test]
+    fn cached_isa_disables_verifier_only_in_release_builds() {
+        let isa = cached_isa().expect("cached isa");
+        assert_eq!(isa.flags().enable_verifier(), cfg!(debug_assertions));
     }
 }
