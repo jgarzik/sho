@@ -132,6 +132,8 @@ impl Calc {
                 px: px * k,
                 pct: pct.map(|p| p * k),
             },
+            // Folding keeps `x * 2 * 2 ...` from nesting one level per factor.
+            Self::Scale(j, v) => Self::Scale(j * k, v),
             other => Self::Scale(k, Box::new(other)),
         }
     }
@@ -468,6 +470,9 @@ mod tests {
         ] {
             assert_eq!(css(bad), "invalid", "{bad:?}");
         }
+        // A long product stays flat instead of recursing once per factor.
+        let long = format!("calc(min(1%, 1px){})", " * 1".repeat(300_000));
+        assert_eq!(css(&long), "calc(1 * (min(1%, 1px)))");
         let deep = "calc(".repeat(500) + "1px" + &")".repeat(500);
         assert_eq!(css(&deep), "invalid");
     }

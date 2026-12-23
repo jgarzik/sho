@@ -29,6 +29,8 @@ const MAX_CACHE_NODES: usize = 4_096;
 const MAX_ANCESTOR_DEPTH: usize = 1_024;
 /// Maximum names in one [`PropertySet`].
 const MAX_SET_NAMES: usize = 256;
+/// Maximum bytes of generated `content` text per pseudo-element.
+const MAX_CONTENT_BYTES: usize = 1 << 15;
 /// Internal inherited marker: the font size no longer tracks the default size.
 /// The space keeps it unreachable from any CSS property name.
 const ABSOLUTE_SIZE: &str = "absolute size";
@@ -1301,6 +1303,10 @@ fn generated_text(dom: &impl DomRead, node: NodeId, value: &str) -> PeerResult<S
     // Alternative text after `/` is for assistive technology only.
     let visible = split_top_level(v, '/').next().unwrap_or("");
     for token in split_whitespace_top_level(visible) {
+        // Repeated `attr()` must not multiply one long attribute without bound.
+        if text.len() > MAX_CONTENT_BYTES {
+            break;
+        }
         let lower = token.to_ascii_lowercase();
         if let Some(inner) = token
             .strip_prefix(['"', '\''])
@@ -1312,7 +1318,8 @@ fn generated_text(dom: &impl DomRead, node: NodeId, value: &str) -> PeerResult<S
             .and_then(|t| t.strip_suffix(')'))
         {
             let name = arg.split([',', ' ']).next().unwrap_or("");
-            text.push_str(&dom.read_attr(node, name)?.unwrap_or_default());
+            let value = dom.read_attr(node, name)?.unwrap_or_default();
+            text.extend(value.chars().take(MAX_CONTENT_BYTES / 4));
         } else if lower == "open-quote" {
             text.push('\u{201C}');
         } else if lower == "close-quote" {

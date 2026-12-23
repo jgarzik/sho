@@ -494,6 +494,22 @@ mod tests {
     }
 
     #[test]
+    fn repeated_attr_content_is_bounded() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let long = "x".repeat(500_000);
+        let div = element(&mut dom, 0, "div", &[("title", &long)])?;
+        let mut s = Sheet::parse(&format!(
+            "div::before {{ content: {} }}",
+            "attr(title) ".repeat(10_000)
+        ))?;
+        let mut out = Vec::new();
+        let set = PropertySet::parse("content")?;
+        s.styles(&dom, div, Some(Pseudo::Before), &set, &mut out)?;
+        assert!((8_000..65_536).contains(&out.len()), "{}", out.len());
+        Ok(())
+    }
+
+    #[test]
     fn pseudo_elements_are_valid_only_on_the_subject() {
         for ok in [
             "a::before",
