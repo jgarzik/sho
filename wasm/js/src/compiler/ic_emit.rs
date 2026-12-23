@@ -1,12 +1,364 @@
 //! Polymorphic property inline-cache (IC) stub builders and slot-based
 //! monomorphic property/element fast-path emitters.
 
-use crate::value::{TAG_OBJECT, TAG_STRING, V_EMPTY, V_GC_LO, V_GC_RANGE, V_INT_BIAS, V_UNDEFINED};
+use crate::value::{
+    TAG_OBJECT, TAG_STRING, V_EMPTY, V_GC_LO, V_GC_RANGE, V_INT_BIAS, V_INT_LO, V_TAG_BASE,
+    V_UNDEFINED,
+};
 use crate::wasm_emit::{FuncBody, FuncSig, WasmType};
 
-use super::{FuncCompiler, ModuleCompiler, P_RT, SymRef, V_POLY_THROW};
+use super::{
+    FuncCompiler, JS_PARAM_COUNT, ModuleCompiler, P_ARGC, P_ARGS, P_ENV, P_RET_THIS, P_RT, SymRef,
+    V_POLY_THROW,
+};
+
+/// Emits a guarded shadow-stack frame push of `slots` entries into `l_sp`
+/// (old `shadow_len`), `l_tmp` (`l_sp + slots`), and `l_tmp2` (`shadow_ptr + l_sp * 8`).
+/// Calls `f_overflow` and executes `on_overflow` if capacity is exceeded.
+fn emit_helper_shadow_push(
+    b: &mut FuncBody,
+    f_overflow: u32,
+    slots: u32,
+    l_sp: u32,
+    l_tmp: u32,
+    l_tmp2: u32,
+    on_overflow: impl FnOnce(&mut FuncBody),
+) {
+    const P_RT_H: u32 = 0;
+    b.local_get(P_RT_H);
+    b.i32_load(2, 0);
+    b.local_tee(l_sp);
+    b.i32_const(slots as i32);
+    b.i32_add();
+    b.local_tee(l_tmp);
+    b.local_get(P_RT_H);
+    b.i32_load(2, 4);
+    b.i32_gt_u();
+    b.local_get(l_tmp);
+    b.local_get(l_sp);
+    b.i32_lt_u();
+    b.i32_or();
+    b.if_void();
+    b.local_get(P_RT_H);
+    b.call_no_inval(f_overflow);
+    on_overflow(b);
+    b.return_op();
+    b.end();
+
+    b.local_get(P_RT_H);
+    b.i32_load(2, 8);
+    b.local_get(l_sp);
+    b.i32_const(3);
+    b.i32_shl();
+    b.i32_add();
+    b.local_set(l_tmp2);
+}
 
 impl<'a> ModuleCompiler<'a> {
+    pub(super) fn ensure_to_f64_slow(&mut self) -> usize {
+        if let Some(idx) = self.to_f64_slow_fn {
+            return idx;
+        }
+        let ty = self.wasm.intern_type(FuncSig {
+            params: vec![WasmType::I32, WasmType::I64],
+            results: vec![WasmType::I64],
+        });
+        let idx = self.wasm.reserve_defined_func(String::new(), ty);
+        self.to_f64_slow_fn = Some(idx);
+        idx
+    }
+
+    pub(super) fn ensure_binop_slow(&mut self) -> usize {
+        if let Some(idx) = self.binop_slow_fn {
+            return idx;
+        }
+        let ty = self.wasm.intern_type(FuncSig {
+            params: vec![WasmType::I32, WasmType::I32, WasmType::I64, WasmType::I64],
+            results: vec![WasmType::I64],
+        });
+        let idx = self.wasm.reserve_defined_func(String::new(), ty);
+        self.binop_slow_fn = Some(idx);
+        idx
+    }
+
+    pub(super) fn ensure_get_elem_slow(&mut self) -> usize {
+        if let Some(idx) = self.get_elem_slow_fn {
+            return idx;
+        }
+        let ty = self.wasm.intern_type(FuncSig {
+            params: vec![WasmType::I32, WasmType::I64, WasmType::I64],
+            results: vec![WasmType::I64],
+        });
+        let idx = self.wasm.reserve_defined_func(String::new(), ty);
+        self.get_elem_slow_fn = Some(idx);
+        idx
+    }
+
+    pub(super) fn ensure_set_elem_slow(&mut self) -> usize {
+        if let Some(idx) = self.set_elem_slow_fn {
+            return idx;
+        }
+        let ty = self.wasm.intern_type(FuncSig {
+            params: vec![
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I64,
+                WasmType::I64,
+                WasmType::I32,
+            ],
+            results: vec![WasmType::I32],
+        });
+        let idx = self.wasm.reserve_defined_func(String::new(), ty);
+        self.set_elem_slow_fn = Some(idx);
+        idx
+    }
+
+    /// Out-of-line `ToNumber` helper `(rt, val) -> i64` returning the IEEE-754
+    /// `f64` bit pattern (`< V_TAG_BASE`) on success or `V_POLY_THROW` on throw.
+    pub(super) fn build_to_f64_slow_body(&mut self) -> FuncBody {
+        let f_unary = self.import_rt(crate::rt_abi::RtFn::Unary);
+        let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
+        const P_RT_H: u32 = 0;
+        const P_VAL: u32 = 1;
+
+        let mut b = FuncBody::new();
+        let l_sp = b.add_local(2, WasmType::I32);
+        let l_tmp = b.add_local(2, WasmType::I32);
+        let l_base = b.add_local(2, WasmType::I32);
+        let l_err = b.add_local(2, WasmType::I32);
+        let l_res = b.add_local(2, WasmType::I64);
+
+        emit_helper_shadow_push(&mut b, f_overflow, 2, l_sp, l_tmp, l_base, |b| {
+            b.i64_const(V_POLY_THROW as i64);
+        });
+        b.local_get(l_base);
+        b.local_get(P_VAL);
+        b.i64_store(3, 0);
+        b.local_get(l_base);
+        b.i64_const(V_UNDEFINED as i64);
+        b.i64_store(3, 8);
+        b.local_get(P_RT_H);
+        b.local_get(l_tmp);
+        b.i32_store(2, 0);
+
+        b.local_get(P_RT_H);
+        b.i32_const(crate::abi::UNOP_POS as i32);
+        b.local_get(l_sp);
+        b.local_get(l_sp);
+        b.i32_const(1);
+        b.i32_add();
+        b.call(f_unary);
+        b.local_set(l_err);
+
+        b.local_get(l_base);
+        b.i64_load(3, 8);
+        b.local_set(l_res);
+        b.local_get(P_RT_H);
+        b.local_get(l_sp);
+        b.i32_store(2, 0);
+
+        b.local_get(l_err);
+        b.if_void();
+        b.i64_const(V_POLY_THROW as i64);
+        b.return_op();
+        b.end();
+
+        // Convert the numeric `JsValue` (raw `f64` or `Int50`) to raw IEEE-754 `f64` bits.
+        b.local_get(l_res);
+        b.i64_const(V_TAG_BASE as i64);
+        b.i64_lt_u();
+        b.if_void();
+        b.local_get(l_res);
+        b.return_op();
+        b.end();
+
+        b.local_get(l_res);
+        b.i64_const(V_INT_LO as i64);
+        b.i64_ge_u();
+        b.if_void();
+        b.local_get(l_res);
+        b.i64_const(V_INT_BIAS as i64);
+        b.i64_sub();
+        b.f64_convert_i64_s();
+        b.i64_reinterpret_f64();
+        b.return_op();
+        b.end();
+
+        b.i64_const(f64::NAN.to_bits() as i64);
+        b
+    }
+
+    /// Out-of-line `RtFn::Binop` helper `(rt, code, l, r) -> i64` returning the
+    /// result `JsValue` on success or `V_POLY_THROW` on throw.
+    pub(super) fn build_binop_slow_body(&mut self) -> FuncBody {
+        let f_binop = self.import_rt(crate::rt_abi::RtFn::Binop);
+        let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
+        const P_RT_H: u32 = 0;
+        const P_CODE: u32 = 1;
+        const P_L: u32 = 2;
+        const P_R: u32 = 3;
+
+        let mut b = FuncBody::new();
+        let l_sp = b.add_local(4, WasmType::I32);
+        let l_tmp = b.add_local(4, WasmType::I32);
+        let l_base = b.add_local(4, WasmType::I32);
+        let l_err = b.add_local(4, WasmType::I32);
+        let l_res = b.add_local(4, WasmType::I64);
+
+        emit_helper_shadow_push(&mut b, f_overflow, 3, l_sp, l_tmp, l_base, |b| {
+            b.i64_const(V_POLY_THROW as i64);
+        });
+        b.local_get(l_base);
+        b.local_get(P_L);
+        b.i64_store(3, 0);
+        b.local_get(l_base);
+        b.local_get(P_R);
+        b.i64_store(3, 8);
+        b.local_get(l_base);
+        b.i64_const(V_UNDEFINED as i64);
+        b.i64_store(3, 16);
+        b.local_get(P_RT_H);
+        b.local_get(l_tmp);
+        b.i32_store(2, 0);
+
+        b.local_get(P_RT_H);
+        b.local_get(P_CODE);
+        b.local_get(l_sp);
+        b.local_get(l_sp);
+        b.i32_const(1);
+        b.i32_add();
+        b.local_get(l_sp);
+        b.i32_const(2);
+        b.i32_add();
+        b.call(f_binop);
+        b.local_set(l_err);
+
+        b.local_get(l_base);
+        b.i64_load(3, 16);
+        b.local_set(l_res);
+        b.local_get(P_RT_H);
+        b.local_get(l_sp);
+        b.i32_store(2, 0);
+
+        b.local_get(l_err);
+        b.if_void();
+        b.i64_const(V_POLY_THROW as i64);
+        b.return_op();
+        b.end();
+        b.local_get(l_res);
+        b
+    }
+
+    /// Out-of-line `RtFn::GetElem` helper `(rt, obj, key) -> i64` returning the
+    /// element `JsValue` on success or `V_POLY_THROW` on throw.
+    pub(super) fn build_get_elem_slow_body(&mut self) -> FuncBody {
+        let f_get = self.import_rt(crate::rt_abi::RtFn::GetElem);
+        let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
+        const P_RT_H: u32 = 0;
+        const P_OBJ: u32 = 1;
+        const P_KEY: u32 = 2;
+
+        let mut b = FuncBody::new();
+        let l_sp = b.add_local(3, WasmType::I32);
+        let l_tmp = b.add_local(3, WasmType::I32);
+        let l_base = b.add_local(3, WasmType::I32);
+        let l_err = b.add_local(3, WasmType::I32);
+        let l_res = b.add_local(3, WasmType::I64);
+
+        emit_helper_shadow_push(&mut b, f_overflow, 3, l_sp, l_tmp, l_base, |b| {
+            b.i64_const(V_POLY_THROW as i64);
+        });
+        b.local_get(l_base);
+        b.local_get(P_OBJ);
+        b.i64_store(3, 0);
+        b.local_get(l_base);
+        b.local_get(P_KEY);
+        b.i64_store(3, 8);
+        b.local_get(l_base);
+        b.i64_const(V_UNDEFINED as i64);
+        b.i64_store(3, 16);
+        b.local_get(P_RT_H);
+        b.local_get(l_tmp);
+        b.i32_store(2, 0);
+
+        b.local_get(P_RT_H);
+        b.local_get(l_sp);
+        b.local_get(l_sp);
+        b.i32_const(1);
+        b.i32_add();
+        b.local_get(l_sp);
+        b.i32_const(2);
+        b.i32_add();
+        b.call(f_get);
+        b.local_set(l_err);
+
+        b.local_get(l_base);
+        b.i64_load(3, 16);
+        b.local_set(l_res);
+        b.local_get(P_RT_H);
+        b.local_get(l_sp);
+        b.i32_store(2, 0);
+
+        b.local_get(l_err);
+        b.if_void();
+        b.i64_const(V_POLY_THROW as i64);
+        b.return_op();
+        b.end();
+        b.local_get(l_res);
+        b
+    }
+
+    /// Out-of-line `RtFn::SetElem` helper `(rt, obj, key, val, strict) -> i32`.
+    pub(super) fn build_set_elem_slow_body(&mut self) -> FuncBody {
+        let f_set = self.import_rt(crate::rt_abi::RtFn::SetElem);
+        let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
+        const P_RT_H: u32 = 0;
+        const P_OBJ: u32 = 1;
+        const P_KEY: u32 = 2;
+        const P_VAL: u32 = 3;
+        const P_STRICT: u32 = 4;
+
+        let mut b = FuncBody::new();
+        let l_sp = b.add_local(5, WasmType::I32);
+        let l_tmp = b.add_local(5, WasmType::I32);
+        let l_base = b.add_local(5, WasmType::I32);
+        let l_err = b.add_local(5, WasmType::I32);
+
+        emit_helper_shadow_push(&mut b, f_overflow, 3, l_sp, l_tmp, l_base, |b| {
+            b.i32_const(1);
+        });
+        b.local_get(l_base);
+        b.local_get(P_OBJ);
+        b.i64_store(3, 0);
+        b.local_get(l_base);
+        b.local_get(P_KEY);
+        b.i64_store(3, 8);
+        b.local_get(l_base);
+        b.local_get(P_VAL);
+        b.i64_store(3, 16);
+        b.local_get(P_RT_H);
+        b.local_get(l_tmp);
+        b.i32_store(2, 0);
+
+        b.local_get(P_RT_H);
+        b.local_get(l_sp);
+        b.local_get(l_sp);
+        b.i32_const(1);
+        b.i32_add();
+        b.local_get(l_sp);
+        b.i32_const(2);
+        b.i32_add();
+        b.local_get(P_STRICT);
+        b.call(f_set);
+        b.local_set(l_err);
+
+        b.local_get(P_RT_H);
+        b.local_get(l_sp);
+        b.i32_store(2, 0);
+        b.local_get(l_err);
+        b
+    }
+
     pub(super) fn ensure_ic_get_poly(&mut self) -> usize {
         if let Some(idx) = self.ic_get_poly_fn {
             return idx;
@@ -1268,4 +1620,250 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.wasm_depth -= 1;
     }
+
+    /// Reads a hop-0 closure cell into `res_loc` and records its `slots_ptr`
+    /// into `slots_ptr_loc` (or `0` if resolved via cold fallback), allowing a
+    /// subsequent non-GC compound assign to write back without repeating the
+    /// `envs_ptr`, `slots_ptr`, or TDZ checks.
+    pub(super) fn emit_env_get_hop0_with_slots(
+        &mut self,
+        slot: u32,
+        res_loc: u32,
+        slots_ptr_loc: u32,
+    ) {
+        self.body.i32_const(0);
+        self.body.local_set(slots_ptr_loc);
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(-1);
+        self.body.i32_ne();
+        self.body.if_void();
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_ENVS_PTR);
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(crate::gc::ENV_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.i32_load(2, crate::gc::ENV_OFF_SLOTS_PTR);
+        self.body.local_tee(slots_ptr_loc);
+        self.body.i64_load(3, slot * 8);
+        self.body.local_tee(res_loc);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_ne();
+        self.body.br_if(1);
+        self.body.i32_const(0);
+        self.body.local_set(slots_ptr_loc);
+        self.body.end();
+
+        // Cold fallback (TDZ ReferenceError).
+        let mark = self.save_temps();
+        let dst_slot = self.alloc_slot();
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::EnvGet);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(0);
+        self.body.i32_const(slot as i32);
+        self.emit_abs_slot(dst_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, dst_slot * 8);
+        self.body.local_set(res_loc);
+        self.restore_temps(mark);
+
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    /// Emits a generational write barrier for `l_cur_env` reloading `env_ptr`
+    /// only when `val_loc` is actually a GC pointer (safe even across calls
+    /// that may grow `rt.heap.envs`).
+    pub(super) fn emit_env_gc_barrier_cur_env(&mut self, val_loc: u32) {
+        self.body.local_get(val_loc);
+        self.body.i64_const(V_GC_LO as i64);
+        self.body.i64_sub();
+        self.body.i64_const(V_GC_RANGE as i64);
+        self.body.i64_lt_u();
+        self.body.if_void();
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_ENVS_PTR);
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(crate::gc::ENV_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.i32_load8_u(0, crate::gc::ENV_OFF_GC_BARRIER);
+        self.body.if_void();
+        let f = self.mc.import_rt(crate::rt_abi::RtFn::GcBarrierEnv);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_cur_env);
+        self.body.call_no_inval(f);
+        self.body.end();
+        self.body.end();
+    }
+}
+
+/// Builds the per-module shared `$__lazy_enter(rt: i32, num_slots: i32) -> i32`
+/// helper invoked on demand by lazy-frame fast functions on cold slow paths.
+/// Returns non-zero `faddr` on success, or `0` on `ShadowStack` overflow.
+pub(super) fn build_lazy_enter_body(f_overflow: u32) -> FuncBody {
+    let mut b = FuncBody::new();
+    let l_base = b.add_local(2, WasmType::I32);
+    let l_new_sp = b.add_local(2, WasmType::I32);
+    let l_faddr = b.add_local(2, WasmType::I32);
+    let l_cur = b.add_local(2, WasmType::I32);
+    let l_end = b.add_local(2, WasmType::I32);
+
+    b.local_get(0);
+    b.i32_load(2, 0);
+    b.local_tee(l_base);
+    b.local_get(1);
+    b.i32_add();
+    b.local_set(l_new_sp);
+
+    b.local_get(0);
+    b.i32_load(2, 4);
+    b.local_get(l_new_sp);
+    b.i32_lt_u();
+    b.local_get(l_new_sp);
+    b.local_get(l_base);
+    b.i32_lt_u();
+    b.i32_or();
+    b.if_void();
+    b.local_get(0);
+    b.call(f_overflow);
+    b.i32_const(0);
+    b.return_op();
+    b.end();
+
+    b.local_get(0);
+    b.local_get(l_new_sp);
+    b.i32_store(2, 0);
+
+    b.local_get(0);
+    b.i32_load(2, 8);
+    b.local_get(l_base);
+    b.i32_const(3);
+    b.i32_shl();
+    b.i32_add();
+    b.local_tee(l_faddr);
+    b.local_tee(l_cur);
+    b.local_get(1);
+    b.i32_const(3);
+    b.i32_shl();
+    b.i32_add();
+    b.local_set(l_end);
+
+    b.loop_void();
+    b.local_get(l_cur);
+    b.i64_const(V_UNDEFINED as i64);
+    b.i64_store(3, 0);
+    b.local_get(l_cur);
+    b.i32_const(8);
+    b.i32_add();
+    b.local_tee(l_cur);
+    b.local_get(l_end);
+    b.i32_lt_u();
+    b.br_if(0);
+    b.end();
+
+    b.local_get(l_faddr);
+    b
+}
+
+/// Builds the thin standard-ABI wrapper thunk `f<N>(rt, ret_this, args, argc, env) -> i32`
+/// that forwards into the fast register-ABI entry `r<N>(rt, env, this, a0..a_{k-1}) -> i64`
+/// without duplicating function body code or double-counting `rt.call_depth`.
+pub(super) fn build_fast_abi_thunk(
+    fast_slot_idx: usize,
+    fast_arity: u8,
+    is_leaf: bool,
+) -> FuncBody {
+    let mut b = FuncBody::new();
+    let l_sbase = b.add_local(JS_PARAM_COUNT, WasmType::I32);
+    let l_res = b.add_local(JS_PARAM_COUNT, WasmType::I64);
+    let l_depth = b.add_local(JS_PARAM_COUNT, WasmType::I32);
+
+    // Load `sbase = rt.shadow.ptr`.
+    b.local_get(P_RT);
+    b.i32_load(2, 8);
+    b.local_set(l_sbase);
+
+    // Standard ABI callers already incremented `rt.call_depth`; undo 1 unit
+    // around non-leaf `$fn_fast` so depth is never double-counted.
+    if !is_leaf {
+        b.local_get(P_RT);
+        b.i32_load(2, crate::gc::RT_OFF_CALL_DEPTH);
+        b.local_tee(l_depth);
+        b.if_void();
+        b.local_get(P_RT);
+        b.local_get(l_depth);
+        b.i32_const(1);
+        b.i32_sub();
+        b.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
+        b.end();
+    }
+
+    // Call `$fn_fast(rt, env, this_val, a0..a_{k-1})`.
+    b.local_get(P_RT);
+    b.local_get(P_ENV);
+    b.local_get(l_sbase);
+    b.local_get(P_RET_THIS);
+    b.i64_const(32);
+    b.i64_shr_u();
+    b.i32_wrap_i64();
+    b.i32_const(3);
+    b.i32_shl();
+    b.i32_add();
+    b.i64_load(3, 0);
+
+    for i in 0..u32::from(fast_arity) {
+        b.local_get(P_ARGC);
+        b.i32_const(i as i32);
+        b.i32_gt_u();
+        b.op(0x04); // if (result i64)
+        b.op(0x7E);
+        b.local_get(l_sbase);
+        b.local_get(P_ARGS);
+        if i > 0 {
+            b.i32_const(i as i32);
+            b.i32_add();
+        }
+        b.i32_const(3);
+        b.i32_shl();
+        b.i32_add();
+        b.i64_load(3, 0);
+        b.else_op();
+        b.i64_const(V_UNDEFINED as i64);
+        b.end();
+    }
+
+    b.call_defined(fast_slot_idx);
+    b.local_set(l_res);
+
+    if !is_leaf {
+        b.local_get(P_RT);
+        b.local_get(l_depth);
+        b.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
+    }
+
+    b.local_get(l_res);
+    b.i64_const(V_EMPTY as i64);
+    b.i64_eq();
+    b.if_void();
+    b.i32_const(1);
+    b.return_op();
+    b.end();
+
+    b.local_get(l_sbase);
+    b.local_get(P_RET_THIS);
+    b.i32_wrap_i64();
+    b.i32_const(3);
+    b.i32_shl();
+    b.i32_add();
+    b.local_get(l_res);
+    b.i64_store(3, 0);
+    b.i32_const(0);
+    b
 }

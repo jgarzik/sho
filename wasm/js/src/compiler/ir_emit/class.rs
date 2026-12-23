@@ -168,7 +168,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(P_RT);
         self.body.i32_const(self.mc.script_id as i32);
         self.body.i32_const(ctor_idx as i32);
-        self.body.local_get(self.l_cur_env);
+        self.emit_closure_env_for(ctor_idx);
         self.emit_abs_slot(dst);
         self.body.call(f_mk);
 
@@ -230,7 +230,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.local_get(P_RT);
                     self.body.i32_const(self.mc.script_id as i32);
                     self.body.i32_const(child as i32);
-                    self.body.local_get(self.l_cur_env);
+                    self.emit_closure_env_for(child);
                     self.emit_abs_slot(fn_slot);
                     self.body.call(f_mk);
 
@@ -322,7 +322,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(P_RT);
             self.body.i32_const(self.mc.script_id as i32);
             self.body.i32_const(init_idx as i32);
-            self.body.local_get(self.l_cur_env);
+            self.emit_closure_env_for(init_idx);
             self.emit_abs_slot(init_slot);
             self.body.call(f_mk);
             self.emit_var_set("\0init_fields", init_slot)?;
@@ -360,7 +360,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.body.local_get(P_RT);
                         self.body.i32_const(self.mc.script_id as i32);
                         self.body.i32_const(thunk_idx as i32);
-                        self.body.local_get(self.l_cur_env);
+                        self.emit_closure_env_for(thunk_idx);
                         self.emit_abs_slot(fn_slot);
                         self.body.call(f_mk);
 
@@ -422,7 +422,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.local_get(P_RT);
                     self.body.i32_const(self.mc.script_id as i32);
                     self.body.i32_const(thunk_idx as i32);
-                    self.body.local_get(self.l_cur_env);
+                    self.emit_closure_env_for(thunk_idx);
                     self.emit_abs_slot(fn_slot);
                     self.body.call(f_mk);
 

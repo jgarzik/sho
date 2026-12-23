@@ -651,6 +651,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         slot,
                         is_const: false,
                     } if self.env_hops(env_idx) == 0 => {
+                        self.mark_outer_env_if(env_idx);
                         let val_loc = self.alloc_i64_temp();
                         self.emit_ir(arena, right, ValRepr::JsVal)?;
                         self.body.local_set(val_loc);
@@ -787,21 +788,40 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 slot,
                 is_const: false,
             } if self.env_hops(env_idx) == 0 => {
+                self.mark_outer_env_if(env_idx);
                 let mark = self.save_temps();
                 let cur_val = self.alloc_i64_temp();
                 let rhs_val = self.alloc_i64_temp();
                 let res_loc = self.alloc_i64_temp();
-                self.emit_env_get_hop0_val(slot, cur_val);
-                if !r_flags.cannot_gc() {
+                if r_flags.cannot_gc() {
+                    let slots_ptr = self.alloc_i32_temp();
+                    self.emit_env_get_hop0_with_slots(slot, cur_val, slots_ptr);
+                    self.emit_ir(arena, right, ValRepr::JsVal)?;
+                    self.body.local_set(rhs_val);
+                    self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
+                    self.body.local_get(slots_ptr);
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.local_get(slots_ptr);
+                    self.body.local_get(res_loc);
+                    self.body.i64_store(3, slot * 8);
+                    self.emit_env_gc_barrier_cur_env(res_loc);
+                    self.body.else_op();
+                    self.emit_env_set_hop0_val(slot, res_loc);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    self.free_i32_temp(slots_ptr);
+                } else {
+                    self.emit_env_get_hop0_val(slot, cur_val);
                     let root = self.alloc_slot();
                     self.body.local_get(self.l_faddr);
                     self.body.local_get(cur_val);
                     self.body.i64_store(3, root * 8);
+                    self.emit_ir(arena, right, ValRepr::JsVal)?;
+                    self.body.local_set(rhs_val);
+                    self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
+                    self.emit_env_set_hop0_val(slot, res_loc);
                 }
-                self.emit_ir(arena, right, ValRepr::JsVal)?;
-                self.body.local_set(rhs_val);
-                self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
-                self.emit_env_set_hop0_val(slot, res_loc);
                 self.free_i64_temp(res_loc);
                 self.free_i64_temp(rhs_val);
                 self.free_i64_temp(cur_val);

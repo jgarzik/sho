@@ -993,7 +993,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
                 self.body.i32_const(child_idx as i32);
-                self.body.local_get(self.l_cur_env);
+                self.emit_closure_env_for(child_idx);
                 self.emit_abs_slot(tmp);
                 self.body.call(f_mk);
                 self.emit_var_init(name, tmp)?;

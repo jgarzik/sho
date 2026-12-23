@@ -63,6 +63,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 if info.env_depth == 0 {
                     self.body.i32_const(-1);
                 } else {
+                    if self.local_envs.is_empty() {
+                        self.needs_outer_env = true;
+                    }
                     self.body.local_get(self.l_cur_env);
                 }
                 self.body.i64_const(V_UNDEFINED as i64);
@@ -1446,8 +1449,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     pub(super) fn emit_get_elem_fast_val(&mut self, obj_val: u32, key_val: u32, res_loc: u32) {
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::GetElem);
-
         self.body.block_void();
         self.wasm_depth += 1;
 
@@ -1491,35 +1492,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.body.end();
 
-        // Cold fallback.
-        let mark = self.save_temps();
-        let obj_slot = self.alloc_slot();
-        let key_slot = self.alloc_slot();
-        let dst_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, obj_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(key_val);
-        self.body.i64_store(3, key_slot * 8);
+        // Out-of-line cold fallback (zero caller shadow slots).
+        let slow = self.mc.ensure_get_elem_slow();
         self.body.local_get(P_RT);
-        self.emit_abs_slot(obj_slot);
-        self.emit_abs_slot(key_slot);
-        self.emit_abs_slot(dst_slot);
-        self.body.call(f);
+        self.body.local_get(obj_val);
+        self.body.local_get(key_val);
+        self.body.call_defined(slow);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i64_const(super::V_POLY_THROW as i64);
+        self.body.i64_eq();
         self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, dst_slot * 8);
+        self.body.local_get(self.l_tmp_i64_a);
         self.body.local_set(res_loc);
-        self.restore_temps(mark);
 
         self.body.end(); // $done
         self.wasm_depth -= 1;
     }
 
     pub(super) fn emit_set_elem_fast_val(&mut self, obj_val: u32, key_val: u32, val_loc: u32) {
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::SetElem);
-
         self.body.block_void();
         self.wasm_depth += 1;
 
@@ -1569,28 +1559,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.body.end();
 
-        // Cold fallback.
-        let mark = self.save_temps();
-        let obj_slot = self.alloc_slot();
-        let key_slot = self.alloc_slot();
-        let val_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, obj_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(key_val);
-        self.body.i64_store(3, key_slot * 8);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(val_loc);
-        self.body.i64_store(3, val_slot * 8);
+        // Out-of-line cold fallback (zero caller shadow slots).
+        let slow = self.mc.ensure_set_elem_slow();
         self.body.local_get(P_RT);
-        self.emit_abs_slot(obj_slot);
-        self.emit_abs_slot(key_slot);
-        self.emit_abs_slot(val_slot);
+        self.body.local_get(obj_val);
+        self.body.local_get(key_val);
+        self.body.local_get(val_loc);
         self.body.i32_const(i32::from(self.is_strict));
-        self.body.call(f);
+        self.body.call_defined(slow);
         self.emit_check_throw();
-        self.restore_temps(mark);
 
         self.body.end(); // $done
         self.wasm_depth -= 1;
@@ -2177,36 +2154,36 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         res_loc: Option<u32>,
         cold_slots: Option<(u32, u32, u32)>,
     ) {
-        let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
-        let mark = self.save_temps();
-        let (l_slot, r_slot, d_slot) = if let Some(slots) = cold_slots {
-            slots
-        } else {
-            let l_slot = self.alloc_slot();
-            let r_slot = self.alloc_slot();
-            let d_slot = self.alloc_slot();
+        if let Some((l_slot, r_slot, d_slot)) = cold_slots {
+            let f = self.mc.import_rt(crate::rt_abi::RtFn::Binop);
+            self.body.local_get(P_RT);
+            self.body.i32_const(code as i32);
+            self.emit_abs_slot(l_slot);
+            self.emit_abs_slot(r_slot);
+            self.emit_abs_slot(d_slot);
+            self.body.call(f);
+            self.emit_check_throw();
             self.body.local_get(self.l_faddr);
-            self.body.local_get(l_val);
-            self.body.i64_store(3, l_slot * 8);
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(r_val);
-            self.body.i64_store(3, r_slot * 8);
-            (l_slot, r_slot, d_slot)
-        };
+            self.body.i64_load(3, d_slot * 8);
+            if let Some(loc) = res_loc {
+                self.body.local_set(loc);
+            }
+            return;
+        }
+        // Out-of-line cold fallback: zero caller shadow slots and minimal WASM size.
+        let slow = self.mc.ensure_binop_slow();
         self.body.local_get(P_RT);
         self.body.i32_const(code as i32);
-        self.emit_abs_slot(l_slot);
-        self.emit_abs_slot(r_slot);
-        self.emit_abs_slot(d_slot);
-        self.body.call(f);
+        self.body.local_get(l_val);
+        self.body.local_get(r_val);
+        self.body.call_defined(slow);
+        self.body.local_tee(self.l_tmp_i64_a);
+        self.body.i64_const(super::V_POLY_THROW as i64);
+        self.body.i64_eq();
         self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
+        self.body.local_get(self.l_tmp_i64_a);
         if let Some(loc) = res_loc {
             self.body.local_set(loc);
-        }
-        if cold_slots.is_none() {
-            self.restore_temps(mark);
         }
     }
 

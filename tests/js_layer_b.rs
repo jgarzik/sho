@@ -1284,3 +1284,61 @@ fn polymorphic_ic_getters_setters_and_compound_barriers() {
         r#"[3280,true,[20,21,22,23,24],true,9.5,"ok1.51.51.51.5"]"#
     );
 }
+
+#[test]
+fn stateless_closures_outlined_slow_paths_and_fused_env_compound_assign() {
+    let script = r#"(() => {
+        // 1. Class methods/getters that do not capture outer bindings vs sibling
+        //    methods that DO capture outer bindings and super/private fields.
+        let outerOffset = 100;
+        class Base {
+            constructor(v) { this.v = v; }
+            get pureVal() { return this.v + 1; }
+            pureStep(k) { return this.pureVal + k; }
+            get capVal() { return this.v + outerOffset; }
+        }
+        class Sub extends Base {
+            #secret = 5;
+            readAll(k) { return super.pureStep(k) + this.#secret + this.capVal; }
+        }
+        const sub = new Sub(10);
+        let classSum = 0;
+        for (let i = 0; i < 20; i++) classSum += sub.readAll(i);
+
+        // 2. Fused hop-0 JsEnv compound assign for both numeric and old->young
+        //    string concatenation (verifying write barrier across minor GC).
+        function makeAcc() {
+            let n = 0;
+            let s = "h";
+            return {
+                addNum(x) { n += x; return n; },
+                addStr(x) { s += x; return s; },
+                read() { return [n, s]; },
+            };
+        }
+        const acc = makeAcc();
+        for (let i = 0; i < 4000; i++) { let _ = { i }; } // promote env to old gen
+        for (let i = 1; i <= 5; i++) {
+            acc.addNum(i);
+            acc.addStr(String(i));
+        }
+        for (let i = 0; i < 4000; i++) { let _ = { i }; } // minor GC after writes
+
+        // 3. Outlined slow paths ($__to_f64_slow, $__binop_slow, $__get_elem_slow,
+        //    $__set_elem_slow): object valueOf, string concat, proxy/getter throws.
+        let conv = ({ valueOf() { return 3.5; } }) - ({ valueOf() { return 1.25; } });
+        let symThrow = false;
+        try { const _ = Symbol("x") - 1; } catch (e) { symThrow = e instanceof TypeError; }
+        let getThrow = false;
+        const pGet = new Proxy({}, { get() { throw new RangeError("get-boom"); } });
+        try { const _ = pGet[0]; } catch (e) { getThrow = e instanceof RangeError; }
+        let setThrow = false;
+        const pSet = new Proxy({}, { set() { throw new RangeError("set-boom"); } });
+        try { pSet[0] = 1; } catch (e) { setThrow = e instanceof RangeError; }
+
+        return JSON.stringify([classSum, acc.read(), conv, symThrow, getThrow, setThrow]);
+    })()"#;
+    let reply = eval_batch(&[script]);
+    // Per iter i in 0..20: pureStep(i)=11+i, #secret=5, capVal=110 => 126+i; sum = 20*126 + 190 = 2710.
+    assert_eq!(reply[0], r#"[2710,[15,"h12345"],2.25,true,true,true]"#);
+}
