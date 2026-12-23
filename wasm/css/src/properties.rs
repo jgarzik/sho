@@ -1,5 +1,7 @@
 //! Compile-time CSS property metadata table (initial value and inheritance).
 
+use crate::shorthand::physical;
+
 /// Initial value and inheritance metadata for a standard CSS property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PropertyMeta {
@@ -21,22 +23,29 @@ impl PropertyMeta {
             inherited: false,
         }
     }
+
+    /// Metadata shared by every border and outline width.
+    pub(crate) const fn line_width() -> Self {
+        Self::reset("medium")
+    }
 }
 
 /// Looks up a standard CSS longhand property by lowercase ASCII name in O(1)
-/// compile-time match dispatch with zero runtime parsing.
+/// compile-time match dispatch with zero runtime parsing. Flow-relative names
+/// resolve to their physical property.
 #[inline]
 pub fn lookup_property(key: &str) -> Option<PropertyMeta> {
-    Some(match key {
+    Some(match physical(key, false) {
         // Inherited properties
         "color" => PropertyMeta::inherited("rgb(0, 0, 0)"),
         "font-size" => PropertyMeta::inherited("16px"),
         "font-family" => PropertyMeta::inherited("serif"),
         "font-weight" => PropertyMeta::inherited("400"),
         "font-style" | "font-stretch" | "font-variant" | "line-height" | "letter-spacing"
-        | "word-spacing" | "white-space" | "overflow-wrap" | "word-break" | "text-transform" => {
+        | "word-spacing" | "white-space" | "overflow-wrap" | "word-break" => {
             PropertyMeta::inherited("normal")
         }
+        "text-transform" => PropertyMeta::inherited("none"),
         "visibility" => PropertyMeta::inherited("visible"),
         "text-align" => PropertyMeta::inherited("start"),
         "text-indent" | "border-spacing" => PropertyMeta::inherited("0px"),
@@ -45,6 +54,11 @@ pub fn lookup_property(key: &str) -> Option<PropertyMeta> {
         "cursor" | "pointer-events" | "user-select" => PropertyMeta::inherited("auto"),
         "list-style-type" => PropertyMeta::inherited("disc"),
         "list-style-position" => PropertyMeta::inherited("outside"),
+        "list-style-image" | "text-shadow" => PropertyMeta::inherited("none"),
+        "tab-size" => PropertyMeta::inherited("8"),
+        "caption-side" => PropertyMeta::inherited("top"),
+        "empty-cells" => PropertyMeta::inherited("show"),
+        "text-underline-offset" => PropertyMeta::inherited("auto"),
         "border-collapse" => PropertyMeta::inherited("separate"),
 
         // Non-inherited properties
@@ -54,17 +68,31 @@ pub fn lookup_property(key: &str) -> Option<PropertyMeta> {
         "overflow-x" | "overflow-y" => PropertyMeta::reset("visible"),
         "opacity" | "flex-shrink" => PropertyMeta::reset("1"),
         "order" | "flex-grow" => PropertyMeta::reset("0"),
-        "top" | "right" | "bottom" | "left" | "width" | "height" | "min-width" | "min-height"
-        | "z-index" | "flex-basis" | "align-self" | "justify-self" | "grid-column-start"
-        | "grid-column-end" | "grid-row-start" | "grid-row-end" | "grid-auto-columns"
-        | "grid-auto-rows" | "aspect-ratio" | "block-size" | "inline-size" | "min-block-size"
-        | "min-inline-size" | "isolation" | "resize" | "table-layout" => {
-            PropertyMeta::reset("auto")
-        }
+        "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "width"
+        | "height"
+        | "min-width"
+        | "min-height"
+        | "z-index"
+        | "flex-basis"
+        | "align-self"
+        | "justify-self"
+        | "grid-column-start"
+        | "grid-column-end"
+        | "grid-row-start"
+        | "grid-row-end"
+        | "grid-auto-columns"
+        | "grid-auto-rows"
+        | "aspect-ratio"
+        | "isolation"
+        | "table-layout"
+        | "background-size"
+        | "text-decoration-thickness" => PropertyMeta::reset("auto"),
         "max-width"
         | "max-height"
-        | "max-block-size"
-        | "max-inline-size"
         | "float"
         | "clear"
         | "transform"
@@ -76,6 +104,13 @@ pub fn lookup_property(key: &str) -> Option<PropertyMeta> {
         | "text-decoration-line"
         | "filter"
         | "contain"
+        | "resize"
+        | "clip-path"
+        | "translate"
+        | "rotate"
+        | "scale"
+        | "appearance"
+        | "-webkit-line-clamp"
         | "container-name"
         | "border-top-style"
         | "border-bottom-style"
@@ -113,6 +148,15 @@ pub fn lookup_property(key: &str) -> Option<PropertyMeta> {
             PropertyMeta::reset("normal")
         }
         "vertical-align" => PropertyMeta::reset("baseline"),
+        "content" => PropertyMeta::reset("normal"),
+        "text-overflow" => PropertyMeta::reset("clip"),
+        "outline-offset" => PropertyMeta::reset("0px"),
+        "text-decoration-style" => PropertyMeta::reset("solid"),
+        "background-position" => PropertyMeta::reset("0% 0%"),
+        "background-repeat" => PropertyMeta::reset("repeat"),
+        "background-attachment" => PropertyMeta::reset("scroll"),
+        "background-origin" => PropertyMeta::reset("padding-box"),
+        "background-clip" => PropertyMeta::reset("border-box"),
         "object-fit" => PropertyMeta::reset("fill"),
         "object-position" | "transform-origin" => PropertyMeta::reset("50% 50%"),
         _ => return None,

@@ -7,6 +7,7 @@
 //! decoder; decoders treat their input as hostile.
 //!
 //! - [`arena`]: bounded generational handles.
+//! - [`calc`]: CSS dimensions and math functions.
 //! - [`color`]: CSS color parsing and canonical serialization.
 //! - [`display`]: display list (`layout` to `raster`).
 //! - [`geom`]: rectangles and affine transforms.
@@ -15,6 +16,7 @@
 //! - [`outline`]: glyph outline words (`font` to `raster`).
 
 pub mod arena;
+pub mod calc;
 pub mod color;
 pub mod display;
 pub mod geom;
