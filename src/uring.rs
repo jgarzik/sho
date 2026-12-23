@@ -20,6 +20,7 @@ use crate::memory::{MmapRegion, Prot};
 // x86-64 Linux io_uring syscall numbers (`asm/unistd_64.h`).
 const SYS_IO_URING_SETUP: libc::c_long = 425;
 const SYS_IO_URING_ENTER: libc::c_long = 426;
+const SYS_IO_URING_REGISTER: libc::c_long = 427;
 
 // `io_uring_setup` flags (`linux/io_uring.h`).
 const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
@@ -29,6 +30,11 @@ const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
 
 // `io_uring_enter` flags.
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
+
+// `io_uring_register` opcodes and flags (`linux/io_uring.h`).
+const IORING_REGISTER_RING_FDS: u32 = 20;
+const IORING_UNREGISTER_RING_FDS: u32 = 21;
 
 // `io_uring_sqe.flags`.
 const IOSQE_ASYNC: u8 = 1 << 4;
@@ -200,10 +206,19 @@ struct IoUringParams {
     cq_off: IoCqRingOffsets,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct IoUringRsrcUpdate {
+    offset: u32,
+    resv: u32,
+    data: u64,
+}
+
 const _: () = {
     assert!(std::mem::size_of::<IoUringSqe>() == 64);
     assert!(std::mem::size_of::<IoUringCqe>() == 16);
     assert!(std::mem::size_of::<IoUringParams>() == 120);
+    assert!(std::mem::size_of::<IoUringRsrcUpdate>() == 16);
 };
 
 /// Shared RAII owner of an `io_uring` file descriptor.
@@ -237,6 +252,10 @@ pub(crate) struct RingFull;
 /// binds submissions to the creating OS thread.
 pub(crate) struct IoUring {
     fd: Arc<IoUringFd>,
+    /// Optional per-thread registered ring fd index from
+    /// `IORING_REGISTER_RING_FDS` (set only on `IORING_SETUP_SINGLE_ISSUER`
+    /// rings and unregistered in `Drop` on the owning thread).
+    registered_ring_index: Option<u32>,
     // Keep ring mappings alive for the entire lifetime of the ring.
     sq_ring: MmapRegion,
     cq_ring: Option<MmapRegion>,
@@ -355,8 +374,36 @@ impl IoUring {
             .load(Ordering::Relaxed)
         };
 
+        // Register the ring fd on `SINGLE_ISSUER` rings to bypass kernel
+        // `fget`/`fput` refcount traffic on every `io_uring_enter`. Shared
+        // cross-thread fallback rings omit `SINGLE_ISSUER` and keep raw fd
+        // enters; per-thread slot exhaustion (`ENOSPC` above 16 rings/thread)
+        // also degrades cleanly to raw fd enters.
+        let registered_ring_index = if (flags & IORING_SETUP_SINGLE_ISSUER) != 0 {
+            let mut up = IoUringRsrcUpdate {
+                offset: u32::MAX,
+                resv: 0,
+                data: owned_fd.as_raw_fd() as u32 as u64,
+            };
+            // SAFETY: Valid `io_uring_register(IORING_REGISTER_RING_FDS)` over
+            // the freshly created thread-affine ring fd with a 1-element struct.
+            let reg_ret = unsafe {
+                libc::syscall(
+                    SYS_IO_URING_REGISTER,
+                    owned_fd.as_raw_fd() as libc::c_uint,
+                    IORING_REGISTER_RING_FDS as libc::c_uint,
+                    (&raw mut up).cast::<libc::c_void>(),
+                    1 as libc::c_uint,
+                )
+            };
+            if reg_ret == 1 { Some(up.offset) } else { None }
+        } else {
+            None
+        };
+
         Ok(Self {
             fd: Arc::new(IoUringFd(owned_fd)),
+            registered_ring_index,
             sq_ring,
             cq_ring,
             sqes,
@@ -387,6 +434,17 @@ impl IoUring {
     #[inline]
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+
+    #[inline]
+    fn enter_fd_and_flags(&self, flags: u32) -> (libc::c_uint, libc::c_uint) {
+        match self.registered_ring_index {
+            Some(idx) => (
+                idx as libc::c_uint,
+                (flags | IORING_ENTER_REGISTERED_RING) as libc::c_uint,
+            ),
+            None => (self.fd.as_raw_fd() as libc::c_uint, flags as libc::c_uint),
+        }
     }
 
     #[inline]
@@ -899,15 +957,17 @@ impl IoUring {
         if (sq_flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0 {
             return Ok(());
         }
+        let (enter_fd, enter_flags) = self.enter_fd_and_flags(IORING_ENTER_GETEVENTS);
         loop {
-            // SAFETY: Valid non-blocking `io_uring_enter(GETEVENTS, min_complete=0)`.
+            // SAFETY: Valid non-blocking `io_uring_enter(GETEVENTS, min_complete=0)`
+            // over either our registered ring index or owned raw ring fd.
             let ret = unsafe {
                 libc::syscall(
                     SYS_IO_URING_ENTER,
-                    self.fd.as_raw_fd() as libc::c_uint,
+                    enter_fd,
                     0 as libc::c_uint,
                     0 as libc::c_uint,
-                    IORING_ENTER_GETEVENTS as libc::c_uint,
+                    enter_flags,
                     ptr::null::<libc::sigset_t>(),
                     0usize,
                 )
@@ -947,16 +1007,18 @@ impl IoUring {
         if to_submit == 0 && min_complete == 0 {
             return Ok(0);
         }
+        let (enter_fd, enter_flags) = self.enter_fd_and_flags(flags);
         let mut total_submitted = 0u32;
         loop {
-            // SAFETY: Valid `io_uring_enter` syscall over our owned ring fd.
+            // SAFETY: Valid `io_uring_enter` syscall over either our registered
+            // ring index or owned raw ring fd.
             let ret = unsafe {
                 libc::syscall(
                     SYS_IO_URING_ENTER,
-                    self.fd.as_raw_fd() as libc::c_uint,
+                    enter_fd,
                     to_submit as libc::c_uint,
                     min_complete as libc::c_uint,
-                    flags as libc::c_uint,
+                    enter_flags,
                     ptr::null::<libc::sigset_t>(),
                     0usize,
                 )
@@ -990,16 +1052,18 @@ impl IoUring {
                 return Ok(0);
             }
         }
+        let (enter_fd, enter_flags) = self.enter_fd_and_flags(IORING_ENTER_GETEVENTS);
         let mut total_submitted = 0u32;
         loop {
-            // SAFETY: Valid non-blocking `io_uring_enter(to_submit, 0, GETEVENTS)`.
+            // SAFETY: Valid non-blocking `io_uring_enter(to_submit, 0, GETEVENTS)`
+            // over either our registered ring index or owned raw ring fd.
             let ret = unsafe {
                 libc::syscall(
                     SYS_IO_URING_ENTER,
-                    self.fd.as_raw_fd() as libc::c_uint,
+                    enter_fd,
                     to_submit as libc::c_uint,
                     0 as libc::c_uint,
-                    IORING_ENTER_GETEVENTS as libc::c_uint,
+                    enter_flags,
                     ptr::null::<libc::sigset_t>(),
                     0usize,
                 )
@@ -1056,6 +1120,30 @@ impl IoUring {
     pub fn drain_cqes(&mut self, mut f: impl FnMut(IoUringCqe)) {
         while let Some(cqe) = self.try_pop_cqe() {
             f(cqe);
+        }
+    }
+}
+
+impl Drop for IoUring {
+    fn drop(&mut self) {
+        if let Some(offset) = self.registered_ring_index.take() {
+            let mut up = IoUringRsrcUpdate {
+                offset,
+                resv: 0,
+                data: 0,
+            };
+            // SAFETY: `self.fd` remains open until field drops run after `Drop::drop`,
+            // and `IoUring` is `!Send` so `drop` executes on the owning thread that
+            // registered `offset`.
+            let _ = unsafe {
+                libc::syscall(
+                    SYS_IO_URING_REGISTER,
+                    self.fd.as_raw_fd() as libc::c_uint,
+                    IORING_UNREGISTER_RING_FDS as libc::c_uint,
+                    (&raw mut up).cast::<libc::c_void>(),
+                    1 as libc::c_uint,
+                )
+            };
         }
     }
 }
@@ -1252,5 +1340,45 @@ mod tests {
                 assert_eq!(ud, (round << 16) | (i as u64));
             }
         }
+    }
+
+    #[test]
+    fn uring_registered_ring_fd_lifecycle_and_overflow_fallback() {
+        // Run on a dedicated thread with a clean per-task registered ring table.
+        thread::spawn(|| {
+            let mut rings = Vec::new();
+            for i in 0u64..20 {
+                let mut r = IoUring::new(8).expect("io_uring_setup");
+                r.push_nop(0x4000 + i).unwrap();
+                r.submit_and_flush().unwrap();
+                let cqe = r.try_pop_cqe().expect("nop cqe");
+                assert_eq!(cqe.user_data, 0x4000 + i);
+                assert_eq!(cqe.res, 0);
+                rings.push(r);
+            }
+            let registered = rings
+                .iter()
+                .filter(|r| r.registered_ring_index.is_some())
+                .count();
+            let fallback = rings.len() - registered;
+            // Linux provides 16 registered ring fd slots per task.
+            assert!(registered >= 1, "expected registered ring fds");
+            assert!(
+                fallback >= 1,
+                "expected overflow rings beyond per-task limit to fall back cleanly"
+            );
+
+            // Dropping all rings must unregister every slot so a fresh ring registers cleanly.
+            drop(rings);
+            let mut fresh = IoUring::new(8).expect("fresh ring after drop");
+            assert!(fresh.registered_ring_index.is_some());
+            fresh.push_nop(0x9999).unwrap();
+            fresh.submit_and_wait(1).unwrap();
+            let cqe = fresh.try_pop_cqe().expect("fresh nop cqe");
+            assert_eq!(cqe.user_data, 0x9999);
+            assert_eq!(cqe.res, 0);
+        })
+        .join()
+        .unwrap();
     }
 }

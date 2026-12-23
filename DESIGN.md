@@ -229,7 +229,9 @@ Each `Kernel` runs `N` worker threads (one per CPU core via
 `Kernel::with_host_cpus()`). Each worker owns a local runqueue and a dedicated
 single-issuer Linux 6.6+ `io_uring` (`IORING_SETUP_SINGLE_ISSUER |
 IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG |
-IORING_SETUP_NO_SQARRAY`) built over RAII `MmapRegion`s and `libc::syscall`:
+IORING_SETUP_NO_SQARRAY`, registered via `IORING_REGISTER_RING_FDS` so
+`io_uring_enter` uses `IORING_ENTER_REGISTERED_RING`) built over RAII
+`MmapRegion`s and `libc::syscall`:
 
 - **Lockless wakeups and kernel timers.** Idle workers steal from sibling
   queues before sleeping in `io_uring_enter(GETEVENTS)`. Producers wake
