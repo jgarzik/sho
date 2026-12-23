@@ -14,7 +14,7 @@ use crate::value::{
 };
 
 mod assign;
-mod class;
+pub(super) mod class;
 mod cold;
 
 use super::fast_ops::{emit_f64_arith_op, emit_f64_cmp_op, emit_i64_s_cmp_op, is_fast_binop};

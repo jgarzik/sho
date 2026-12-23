@@ -114,6 +114,7 @@ fn instantiate_and_run_compiled(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                uses_new_target: m.uses_new_target,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
@@ -456,6 +457,7 @@ pub fn delazify_function(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                uses_new_target: m.uses_new_target,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
@@ -502,6 +504,7 @@ pub fn delazify_function(
         fast_table_slot: funcs[0].fast_table_slot,
         fast_arity: funcs[0].fast_arity,
         has_direct_eval: funcs[0].has_direct_eval,
+        uses_new_target: funcs[0].uses_new_target,
     };
 
     let child_lazy_source = if compiled.lazy_funcs.is_empty() {
@@ -618,6 +621,7 @@ pub fn eval_precompiled_script(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                uses_new_target: m.uses_new_target,
                 lazy_idx: u32::MAX,
                 name_sym,
                 name_str,
@@ -927,6 +931,7 @@ pub fn compile_and_instantiate_module(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                uses_new_target: m.uses_new_target,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,

@@ -915,6 +915,31 @@ fn dv_write_bytes(
     Ok(JsValue::UNDEFINED)
 }
 
+#[inline]
+fn to_slice_bound(rt: &mut Runtime, v: JsValue, default: isize) -> JsResult<isize> {
+    if v.is_undefined() {
+        Ok(default)
+    } else if let Some(i) = v.as_int() {
+        Ok(i as isize)
+    } else {
+        Ok(to_integer_or_infinity(rt.to_number(v)?) as isize)
+    }
+}
+
+pub(crate) fn construct_typed_array_len(
+    rt: &mut Runtime,
+    kind: TypedArrayKind,
+    len: usize,
+) -> JsResult<JsValue> {
+    let Some(byte_len) = len.checked_mul(kind.elem_size()) else {
+        rt.throw_range_error("Invalid typed array length");
+        return Err(JsThrow);
+    };
+    let ab = alloc_array_buffer(rt, byte_len)?;
+    let ta = alloc_typed_array(rt, kind, ab, 0, len);
+    Ok(JsValue::from_object(ta))
+}
+
 fn construct_typed_array(
     rt: &mut Runtime,
     kind: TypedArrayKind,
@@ -1252,18 +1277,8 @@ pub fn call_typed_array_native(
                 }
                 _ => 0,
             };
-            let start = if arg(0).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-            };
-            let end = if arg(1).is_undefined() {
-                len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
-            let first = normalize_slice_idx(start, len);
-            let final_idx = normalize_slice_idx(end, len);
+            let first = normalize_slice_idx(to_slice_bound(rt, arg(0), 0)?, len);
+            let final_idx = normalize_slice_idx(to_slice_bound(rt, arg(1), len)?, len);
             let new_len = final_idx.saturating_sub(first);
             // Re-check detached state and current byte length after `to_number`
             // coercions, because user `valueOf()` callbacks may detach the buffer.
@@ -1735,71 +1750,61 @@ pub fn call_typed_array_native(
         TypedArrayFn::ProtoSubarray => {
             let (_, ta) = require_typed_array_raw(rt, this_arg)?;
             let live_len = typed_array_effective_len(&rt.heap, ta) as isize;
-            let start = if arg(0).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-            };
+            let start = to_slice_bound(rt, arg(0), 0)?;
             let end_omitted = arg(1).is_undefined();
-            let end = if end_omitted {
-                live_len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
+            let end = to_slice_bound(rt, arg(1), live_len)?;
             let begin = normalize_slice_idx(start, live_len);
-            let final_idx = normalize_slice_idx(end, live_len);
-            let new_len = final_idx.saturating_sub(begin);
+            let new_len = normalize_slice_idx(end, live_len).saturating_sub(begin);
             let new_off = ta.byte_offset + begin * ta.kind.elem_size();
-            let auto_length = ta.auto_length && end_omitted;
-            let sub = alloc_typed_array_ex(rt, ta.kind, ta.buffer, new_off, new_len, auto_length);
+            let sub = alloc_typed_array_ex(
+                rt,
+                ta.kind,
+                ta.buffer,
+                new_off,
+                new_len,
+                ta.auto_length && end_omitted,
+            );
             Ok(JsValue::from_object(sub))
         }
         TypedArrayFn::ProtoSlice => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let len = ta.length as isize;
-            let start = if arg(0).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-            };
-            let end = if arg(1).is_undefined() {
-                len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
-            let begin = normalize_slice_idx(start, len);
-            let final_idx = normalize_slice_idx(end, len);
-            let count = final_idx.saturating_sub(begin);
+            let begin = normalize_slice_idx(to_slice_bound(rt, arg(0), 0)?, len);
+            let count =
+                normalize_slice_idx(to_slice_bound(rt, arg(1), len)?, len).saturating_sub(begin);
             let elem_size = ta.kind.elem_size();
-            let ab = alloc_array_buffer(rt, count * elem_size)?;
+            let byte_count = count * elem_size;
+            let ab = alloc_array_buffer(rt, byte_count)?;
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, count);
-            let out_val = JsValue::from_object(out_ref);
-            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
-                rt.root_push(out_val)?;
-
-                for i in 0..count {
-                    let v = read_typed_array_elem(rt, ta_ref, begin + i);
-                    write_typed_array_elem(rt, out_ref, i, v)?;
+            if byte_count > 0 {
+                let src_start = ta.byte_offset + begin * elem_size;
+                if let Some(src_bytes) = buffer_bytes(rt, ta.buffer)
+                    && src_start + byte_count <= src_bytes.len()
+                {
+                    let copied = src_bytes[src_start..src_start + byte_count].to_vec();
+                    if let Some(dst_bytes) = buffer_bytes_mut(rt, ab) {
+                        dst_bytes[..byte_count].copy_from_slice(&copied);
+                    }
+                } else {
+                    let out_val = JsValue::from_object(out_ref);
+                    return rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                        rt.root_push(out_val)?;
+                        for i in 0..count {
+                            let v = read_typed_array_elem(rt, ta_ref, begin + i);
+                            write_typed_array_elem(rt, out_ref, i, v)?;
+                        }
+                        Ok(out_val)
+                    });
                 }
-                Ok(out_val)
-            })
+            }
+            Ok(JsValue::from_object(out_ref))
         }
         TypedArrayFn::ProtoFill => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let len = ta.length as isize;
             let val = arg(0);
-            let start = if arg(1).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
-            let end = if arg(2).is_undefined() {
-                len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(2))?) as isize
-            };
-            let a = normalize_slice_idx(start, len);
-            let b = normalize_slice_idx(end, len);
+            let a = normalize_slice_idx(to_slice_bound(rt, arg(1), 0)?, len);
+            let b = normalize_slice_idx(to_slice_bound(rt, arg(2), len)?, len);
             for i in a..b {
                 write_typed_array_elem(rt, ta_ref, i, val)?;
             }
@@ -1812,15 +1817,9 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             };
             let len = init_len as isize;
-            let target =
-                normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(0))?) as isize, len);
-            let start =
-                normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(1))?) as isize, len);
-            let end = if arg(2).is_undefined() {
-                init_len
-            } else {
-                normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(2))?) as isize, len)
-            };
+            let target = normalize_slice_idx(to_slice_bound(rt, arg(0), 0)?, len);
+            let start = normalize_slice_idx(to_slice_bound(rt, arg(1), 0)?, len);
+            let end = normalize_slice_idx(to_slice_bound(rt, arg(2), len)?, len);
             // Re-validate live length after `to_number` coercions in case user
             // `valueOf()` callbacks shrunk or detached the underlying buffer.
             let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
@@ -2417,18 +2416,8 @@ pub fn call_typed_array_native(
                 ObjectKind::SharedArrayBuffer(sab) => sab.data.len() as isize,
                 _ => 0,
             };
-            let start = if arg(0).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-            };
-            let end = if arg(1).is_undefined() {
-                len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
-            let first = normalize_slice_idx(start, len);
-            let final_idx = normalize_slice_idx(end, len);
+            let first = normalize_slice_idx(to_slice_bound(rt, arg(0), 0)?, len);
+            let final_idx = normalize_slice_idx(to_slice_bound(rt, arg(1), len)?, len);
             let new_len = final_idx.saturating_sub(first);
             // ECMA-262 SpeciesConstructor(O, %SharedArrayBuffer%)
             let ctor = rt.get_property_sym(this_arg, crate::intern::SYM_CONSTRUCTOR)?;

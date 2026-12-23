@@ -13,6 +13,7 @@ pub struct LazyFuncCompiled {
     pub fast_table_slot: u32,
     pub fast_arity: u8,
     pub has_direct_eval: bool,
+    pub uses_new_target: bool,
 }
 
 /// Deferred function descriptor attached to a parent [`CompiledScript`] until
@@ -49,6 +50,7 @@ pub struct CompiledFuncMeta {
     pub is_generator: bool,
     pub is_async: bool,
     pub has_direct_eval: bool,
+    pub uses_new_target: bool,
     /// Index into `CompiledScript::lazy_funcs`, or `u32::MAX` if eagerly compiled.
     pub lazy_idx: u32,
     pub name_sym: SymId,

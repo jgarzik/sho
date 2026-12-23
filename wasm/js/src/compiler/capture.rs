@@ -1586,6 +1586,7 @@ fn analyze_fast_expr(
                 }
                 if let Some(lazy) = &f.lazy {
                     out.has_boxed_local_or_nested_fn = true;
+                    out.uses_new_target_or_super = true;
                     if lazy.arrow_uses_this {
                         out.uses_this = true;
                     }

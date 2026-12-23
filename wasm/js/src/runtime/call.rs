@@ -223,6 +223,9 @@ impl Runtime {
         if compiled.has_direct_eval {
             patched.flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
         }
+        if compiled.uses_new_target {
+            patched.flags |= crate::gc::CompiledFnData::FLAG_USES_NEW_TARGET;
+        }
         if let ObjectKind::Function(JsFunction::Compiled(slot)) =
             &mut self.heap.get_object_mut(fn_ref).kind
         {
@@ -269,6 +272,7 @@ impl Runtime {
                 &self.heap.get_object(fn_ref).kind
             && cf.fast_table_slot != u32::MAX
             && cf.fast_arity <= 3
+            && (cf.flags & crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK) == 0
             && self.is_script_fast_ok(cf.script_id)
         {
             let script_id = cf.script_id;
@@ -896,21 +900,24 @@ impl Runtime {
                         self.throw_type_error("Function is not a constructor");
                         Err(JsThrow)
                     } else {
-                        let pushed_nt = new_target.to_bits() != callee.to_bits();
+                        let custom_nt = new_target.to_bits() != callee.to_bits();
+                        let pushed_nt = custom_nt
+                            || matches!(
+                                func,
+                                crate::gc::NativeFn::Iterator(crate::gc::IteratorFn::Ctor)
+                            );
                         if pushed_nt {
                             self.new_target_stack.push(new_target);
-                            self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
                         }
                         let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
                         if pushed_nt {
                             self.new_target_stack.pop();
-                            self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
                         }
                         // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`),
                         // propagating any abrupt completion from reading `newTarget.prototype`.
                         // Root `v` on `self.shadow` across the `prototype` property lookup (popped by `ctor_saved_sp`).
                         if let Ok(v) = res {
-                            if pushed_nt && let Some(obj_ref) = v.as_object_ref() {
+                            if custom_nt && let Some(obj_ref) = v.as_object_ref() {
                                 if self.try_root_push(v).is_none() {
                                     self.throw_range_error("Maximum call stack size exceeded");
                                     Err(JsThrow)
@@ -944,10 +951,8 @@ impl Runtime {
                     } else if let Some(&cb) = self.host_fns.get(fn_id.0 as usize) {
                         let custom_nt = new_target.to_bits() != callee.to_bits();
                         self.new_target_stack.push(new_target);
-                        self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
                         let res = cb(self, JsValue::UNDEFINED, args, true);
                         self.new_target_stack.pop();
-                        self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
                         if let Ok(v) = res {
                             if custom_nt && let Some(obj_ref) = v.as_object_ref() {
                                 if self.try_root_push(v).is_none() {
@@ -1101,7 +1106,6 @@ impl Runtime {
             }
         }
         self.new_target_stack.push(callee);
-        self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
         let ret = self.invoke_compiled_rooted(
             script_id,
             table_slot,
@@ -1111,7 +1115,6 @@ impl Runtime {
             env,
         );
         self.new_target_stack.pop();
-        self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
         let final_this = self.shadow.get(inst_slot);
         self.shadow.pop_to(saved_sp);
         match ret {
@@ -1119,6 +1122,191 @@ impl Runtime {
             Ok(_) => Ok(final_this),
             Err(JsThrow) => Err(JsThrow),
         }
+    }
+
+    /// Zero-copy fast constructor path used by `js_rt_construct` when `callee_slot`
+    /// is a compiled JS function whose `callee` and `args_base..args_base+argc`
+    /// are already rooted in the caller's `ShadowStack` frame.
+    pub fn construct_compiled_from_shadow(
+        &mut self,
+        callee_slot: u32,
+        args_base: u32,
+        argc: u32,
+        dst: u32,
+    ) -> i32 {
+        if self.is_exiting() {
+            self.pending_exception = JsValue::UNDEFINED;
+            return 1;
+        }
+        if self.call_depth >= MAX_CALL_DEPTH {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return 1;
+        }
+        let callee = self.shadow.get(callee_slot as usize);
+        let Some(fn_ref) = callee.as_object_ref() else {
+            self.throw_type_error("Value is not a constructor");
+            return 1;
+        };
+        let ObjectKind::Function(JsFunction::Compiled(mut cf)) = self.heap.get_object(fn_ref).kind
+        else {
+            self.throw_type_error("Value is not a constructor");
+            return 1;
+        };
+        if !cf.is_constructor() {
+            self.throw_type_error("Function is not a constructor");
+            return 1;
+        }
+        if cf.is_lazy() {
+            match self.ensure_compiled_fn(fn_ref, cf) {
+                Ok(patched) => cf = patched,
+                Err(JsThrow) => return 1,
+            }
+        }
+        // Fast own-property lookup for `callee.prototype` (avoids prototype walk).
+        let proto_val = {
+            let fn_obj = self.heap.get_object(fn_ref);
+            if let Some(prop) = fn_obj.lookup_prop(&self.shapes, SYM_PROTOTYPE)
+                && !prop.attrs.is_accessor()
+            {
+                Some(fn_obj.slots[prop.slot as usize])
+            } else {
+                None
+            }
+        };
+        let proto_val = match proto_val {
+            Some(v) => v,
+            None => match self.get_property_sym(callee, SYM_PROTOTYPE) {
+                Ok(v) => v,
+                Err(JsThrow) => return 1,
+            },
+        };
+        let proto_ref = proto_val
+            .as_object_ref()
+            .unwrap_or(self.intrinsics.object_proto);
+        let instance = JsValue::from_object(self.alloc_object_with_proto(Some(proto_ref)));
+
+        let pushed_script = self.active_scripts.last().copied() != Some(cf.script_id);
+        if self.unoptimized_scripts != 0 && cf.script_id >= self.reserved_aot_scripts {
+            if pushed_script {
+                let is_cross_entry = self.active_scripts.last().is_some_and(|&caller_sid| {
+                    caller_sid >= self.reserved_aot_scripts && !self.is_script_active(cf.script_id)
+                });
+                self.maybe_tier_up_script(cf.script_id, is_cross_entry, 1);
+            } else {
+                let sample = self.tier_up_sample.wrapping_add(1);
+                self.tier_up_sample = sample;
+                if (sample & 255) == 0 {
+                    self.maybe_tier_up_script(cf.script_id, false, 256);
+                }
+            }
+        }
+
+        let saved_sp = self.shadow.sp();
+        let Some(inst_slot) = self.try_root_push(instance) else {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return 1;
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        if self.fast_call_disabled == 0
+            && cf.fast_table_slot != u32::MAX
+            && cf.fast_arity <= 3
+            && argc <= 3
+            && (cf.flags & crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK) == 0
+            && self.is_script_fast_ok(cf.script_id)
+        {
+            let a0 = if argc >= 1 {
+                self.shadow.get(args_base as usize).to_bits()
+            } else {
+                crate::value::V_UNDEFINED
+            };
+            let a1 = if argc >= 2 {
+                self.shadow.get(args_base as usize + 1).to_bits()
+            } else {
+                crate::value::V_UNDEFINED
+            };
+            let a2 = if argc >= 3 {
+                self.shadow.get(args_base as usize + 2).to_bits()
+            } else {
+                crate::value::V_UNDEFINED
+            };
+            self.new_target_stack.push(callee);
+            if pushed_script {
+                self.push_active_script(cf.script_id);
+            }
+            self.call_depth += 1;
+            let rt_ptr = (self as *mut Runtime) as usize as u32;
+            // SAFETY: `cf.fast_table_slot` is a validated fast-ABI slot with arity
+            // `cf.fast_arity`, `callee_slot`, `inst_slot`, and `args_base..+argc` are
+            // rooted on `self.shadow`, and `rt_ptr` points to this live `Runtime`.
+            let raw = unsafe {
+                crate::host::call_compiled_fast(
+                    cf.fast_table_slot,
+                    cf.fast_arity,
+                    rt_ptr,
+                    cf.env_raw,
+                    instance.to_bits(),
+                    a0,
+                    a1,
+                    a2,
+                )
+            };
+            self.call_depth -= 1;
+            if pushed_script {
+                self.pop_active_script();
+            }
+            self.new_target_stack.pop();
+            let final_this = self.shadow.get(inst_slot);
+            self.shadow.pop_to(saved_sp);
+            if raw == crate::value::V_EMPTY {
+                return 1;
+            }
+            let ret = JsValue::from_bits(raw);
+            self.shadow
+                .set(dst as usize, if ret.is_object() { ret } else { final_this });
+            return 0;
+        }
+
+        let Some(ret_slot) = self.try_root_push(JsValue::UNDEFINED) else {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return 1;
+        };
+        self.new_target_stack.push(callee);
+        if pushed_script {
+            self.push_active_script(cf.script_id);
+        }
+        self.call_depth += 1;
+        let rt_ptr = (self as *mut Runtime) as usize as u32;
+        // SAFETY: `rt_ptr` points to this live `Runtime`, `cf.table_slot` is a
+        // validated compiled JS function, and `callee_slot` (plus its captured `env`),
+        // `inst_slot`, `ret_slot`, and `args_base..args_base+argc` are all rooted on
+        // `self.shadow`.
+        let status = unsafe {
+            crate::host::call_compiled_js(
+                cf.table_slot,
+                rt_ptr,
+                ret_slot as u32,
+                inst_slot as u32,
+                args_base,
+                argc,
+                cf.env_raw,
+            )
+        };
+        self.call_depth -= 1;
+        if pushed_script {
+            self.pop_active_script();
+        }
+        self.new_target_stack.pop();
+        let ret = self.shadow.get(ret_slot);
+        let final_this = self.shadow.get(inst_slot);
+        self.shadow.pop_to(saved_sp);
+        if status != 0 {
+            return 1;
+        }
+        self.shadow
+            .set(dst as usize, if ret.is_object() { ret } else { final_this });
+        0
     }
 }
 

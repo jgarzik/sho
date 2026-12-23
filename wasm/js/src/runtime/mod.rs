@@ -1781,6 +1781,9 @@ impl Runtime {
         if meta.has_direct_eval {
             flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
         }
+        if meta.uses_new_target {
+            flags |= crate::gc::CompiledFnData::FLAG_USES_NEW_TARGET;
+        }
         let (eff_script_id, eff_table_slot, eff_fast_slot, eff_fast_arity) =
             if meta.lazy_idx != u32::MAX {
                 let cached = self
@@ -1798,6 +1801,9 @@ impl Runtime {
                 if let Some(c) = cached {
                     if c.has_direct_eval {
                         flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
+                    }
+                    if c.uses_new_target {
+                        flags |= crate::gc::CompiledFnData::FLAG_USES_NEW_TARGET;
                     }
                     (
                         c.child_script_id,
@@ -1896,6 +1902,7 @@ impl Runtime {
             is_generator,
             is_async,
             has_direct_eval: false,
+            uses_new_target: false,
             lazy_idx: u32::MAX,
             name_sym,
             name_str,

@@ -72,9 +72,13 @@ impl CompiledFnData {
     pub const FLAG_CONSTRUCTOR: u8 = 1 << 4;
     pub const FLAG_HAS_DIRECT_EVAL: u8 = 1 << 5;
     pub const FLAG_LAZY: u8 = 1 << 6;
+    pub const FLAG_USES_NEW_TARGET: u8 = 1 << 7;
     /// Bitmask of flags that disqualify a function from the inline `call_indirect` fast path.
-    pub const FLAG_SLOW_CALL_MASK: u8 =
-        Self::FLAG_GENERATOR | Self::FLAG_ASYNC | Self::FLAG_HAS_DIRECT_EVAL | Self::FLAG_LAZY;
+    pub const FLAG_SLOW_CALL_MASK: u8 = Self::FLAG_GENERATOR
+        | Self::FLAG_ASYNC
+        | Self::FLAG_HAS_DIRECT_EVAL
+        | Self::FLAG_LAZY
+        | Self::FLAG_USES_NEW_TARGET;
 
     #[inline]
     pub fn env(self) -> Option<GcRef> {
@@ -113,6 +117,11 @@ impl CompiledFnData {
     #[inline]
     pub fn is_constructor(self) -> bool {
         (self.flags & Self::FLAG_CONSTRUCTOR) != 0
+    }
+
+    #[inline]
+    pub fn uses_new_target(self) -> bool {
+        (self.flags & Self::FLAG_USES_NEW_TARGET) != 0
     }
 }
 
@@ -905,8 +914,10 @@ pub const OBJ_OFF_IS_PROTO: u32 = 4;
 /// at offset 4: equals `0x0000_0100` on little-endian iff writable non-proto extensible.
 pub const OBJ_OFF_FLAGS_U32: u32 = 4;
 pub const OBJ_FLAGS_WRITABLE_ARRAY: u32 = 0x0000_0100;
+pub const OBJ_OFF_EXTENSIBLE: u32 = 5;
 pub const OBJ_OFF_FROZEN_ELEMENTS: u32 = 7;
 pub const OBJ_OFF_SLOTS_HEAP_PTR: u32 = 8;
+pub const OBJ_OFF_SLOTS_LEN: u32 = 12;
 pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
 pub const OBJ_OFF_KIND_TAG: u32 = 64;
 pub const OBJ_KIND_ARRAY: u32 = 1;
@@ -964,6 +975,7 @@ pub const FAST_IC_KIND_OWN_DATA: u32 = 0;
 pub const FAST_IC_KIND_PROTO_DATA: u32 = 1;
 pub const FAST_IC_KIND_PROTO_GETTER: u32 = 2;
 pub const FAST_IC_KIND_MODULE_GETTER: u32 = 3;
+pub const FAST_IC_KIND_SET_TRANSITION: u32 = 4;
 
 /// Maximum own property slots stored inline inside [`JsObject`] without a
 /// separate heap allocation. Covers small object literals (`{ a, b, c }`,
@@ -1428,11 +1440,13 @@ const _: () = {
     use std::mem::{align_of, offset_of, size_of};
     assert!(offset_of!(JsObject, shape) == OBJ_OFF_SHAPE as usize);
     assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_IS_PROTO as usize);
+    assert!(offset_of!(JsObject, extensible) == OBJ_OFF_EXTENSIBLE as usize);
     assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FROZEN_ELEMENTS as usize);
     assert!(
         offset_of!(JsObject, slots) + offset_of!(PropSlots, heap_ptr)
             == OBJ_OFF_SLOTS_HEAP_PTR as usize
     );
+    assert!(offset_of!(JsObject, slots) + offset_of!(PropSlots, len) == OBJ_OFF_SLOTS_LEN as usize);
     assert!(
         offset_of!(JsObject, slots) + offset_of!(PropSlots, inline)
             == OBJ_OFF_SLOTS_INLINE as usize

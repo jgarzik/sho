@@ -1928,3 +1928,118 @@ console.log("IC_5B_OK");
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "IC_5B_OK\n");
 }
+
+#[test]
+fn constructor_fast_path_new_target_and_inline_set_transition_ics() {
+    let dir = TempDir::new("shojs_ic_6a1");
+    let script = dir.path().join("ctor_ic.js");
+    fs::write(
+        &script,
+        r#"
+const assert = require("node:assert");
+
+// 1. new.target preservation when constructors call helpers without disabling fast_call.
+function plainHelper(x) { return x * 2 + 1; }
+function readsNewTarget() { return new.target; }
+function arrowNewTarget() { const f = () => new.target; return f(); }
+function evalNewTarget() { return eval("new.target"); }
+
+class Outer {
+  constructor(x) {
+    this.h = plainHelper(x);
+    this.nt1 = readsNewTarget();
+    this.nt2 = arrowNewTarget();
+    this.nt3 = evalNewTarget();
+    this.selfNt = new.target;
+  }
+}
+class Sub extends Outer {
+  constructor(x) { super(x); }
+}
+
+for (let i = 0; i < 2000; i++) {
+  const o = new Outer(i);
+  assert.strictEqual(o.h, i * 2 + 1);
+  assert.strictEqual(o.nt1, undefined);
+  assert.strictEqual(o.nt2, undefined);
+  assert.strictEqual(o.nt3, undefined);
+  assert.strictEqual(o.selfNt, Outer);
+}
+const s = new Sub(5);
+assert.strictEqual(s.h, 11);
+assert.strictEqual(s.nt1, undefined);
+assert.strictEqual(s.nt2, undefined);
+assert.strictEqual(s.nt3, undefined);
+assert.strictEqual(s.selfNt, Sub);
+
+// Direct `new Iterator()` inside a constructor must still throw TypeError.
+class CallsIterator {
+  constructor() {
+    let threw = false;
+    try { new Iterator(); } catch (e) { threw = e instanceof TypeError; }
+    this.threw = threw;
+  }
+}
+assert.strictEqual(new CallsIterator().threw, true);
+
+// 2. Inline shape-transition SET IC + prototype setter invalidation + tenured GC barrier.
+class Point4 {
+  constructor(a, b, c, d) {
+    this.a = a;
+    this.b = b;
+    this.c = c;
+    this.d = d;
+  }
+}
+let pSum = 0;
+for (let i = 0; i < 3000; i++) {
+  const p = new Point4(i, i + 1, i + 2, i + 3);
+  pSum += p.a + p.b + p.c + p.d;
+}
+assert.strictEqual(pSum, 3000 * 6 + 4 * (2999 * 3000 / 2));
+
+let setterHits = 0;
+Object.defineProperty(Point4.prototype, "b", {
+  set(v) { setterHits += v; },
+  configurable: true,
+});
+const p2 = new Point4(1, 42, 3, 4);
+assert.strictEqual(setterHits, 42);
+assert.strictEqual(Object.prototype.hasOwnProperty.call(p2, "b"), false);
+assert.strictEqual(p2.a, 1);
+assert.strictEqual(p2.c, 3);
+assert.strictEqual(p2.d, 4);
+delete Point4.prototype.b;
+
+// 3. Fast TypedArray creation, subarray, slice, and copyWithin.
+let taCheck = 0;
+for (let i = 0; i < 1000; i++) {
+  const a = new Uint8Array(8);
+  for (let j = 0; j < 8; j++) a[j] = (i + j) & 255;
+  const sub = a.subarray(2, 6);
+  const sl = a.slice(1, 5);
+  sl.copyWithin(0, 2, 4);
+  taCheck += sub[0] + sl[0];
+}
+assert.strictEqual(taCheck > 0, true);
+
+// Edge cases: negative bounds and non-int bounds.
+const base = new Int32Array([10, 20, 30, 40, 50]);
+assert.deepStrictEqual(Array.from(base.subarray(-3, -1)), [30, 40]);
+assert.deepStrictEqual(Array.from(base.slice(-2)), [40, 50]);
+assert.deepStrictEqual(Array.from(base.subarray("1", "4")), [20, 30, 40]);
+
+console.log("CTOR_IC_6A1_OK");
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "constructor_fast_path_new_target_and_inline_set_transition_ics failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "CTOR_IC_6A1_OK\n");
+}

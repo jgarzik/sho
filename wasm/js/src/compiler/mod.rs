@@ -19,6 +19,7 @@ mod elem_inline;
 mod fast_ops;
 mod gen_cfg;
 mod ic_emit;
+mod ic_poly;
 mod ir;
 mod ir_emit;
 mod math_inline;
@@ -34,13 +35,13 @@ pub use driver::{
 };
 
 use capture::{
-    analyze_fast_func, collect_block_lex_names, collect_captures_in_expr,
-    collect_captures_in_pattern, collect_captures_in_stmt, collect_hoisted_vars_in_stmts,
-    collect_mutated_idents, collect_pattern_names, expr_has_direct_eval, pattern_has_default,
-    pattern_has_direct_eval, stmts_have_direct_eval, stmts_reference_ident,
+    analyze_fast_func, collect_block_lex_names, collect_captures_in_pattern,
+    collect_captures_in_stmt, collect_hoisted_vars_in_stmts, collect_mutated_idents,
+    collect_pattern_names, pattern_has_default, pattern_has_direct_eval, stmts_have_direct_eval,
+    stmts_reference_ident,
 };
 
-use crate::ast::{ExportDefaultKind, Expr, FuncNode, Pattern, Program, PropKey, Stmt};
+use crate::ast::{ExportDefaultKind, FuncNode, Pattern, Program, Stmt};
 use crate::error::{CompileResult, syntax_err};
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::SuspendKind;
@@ -89,6 +90,7 @@ pub struct PendingFuncMeta {
     pub is_generator: bool,
     pub is_async: bool,
     pub has_direct_eval: bool,
+    pub uses_new_target: bool,
     /// True when the compiled function reads an enclosing `JsEnv` (directly,
     /// via direct `eval`, or via a nested closure). When false, `MakeClosure`
     /// passes `env_raw = u32::MAX` to avoid retaining outer envs and skip
@@ -381,6 +383,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx,
@@ -424,6 +427,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx,
@@ -468,6 +472,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx: init_export_idx,
@@ -490,6 +495,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: has_tla,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx: entry_export_idx,
@@ -663,6 +669,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: func.is_generator,
             is_async: func.is_async,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity,
             export_idx,
@@ -758,6 +765,7 @@ impl<'a> ModuleCompiler<'a> {
                 is_generator: func.is_generator,
                 is_async: func.is_async,
                 has_direct_eval: lazy.has_direct_eval,
+                uses_new_target: false,
                 needs_outer_env: true,
                 fast_arity: 0xFF,
                 export_idx: u32::MAX,
@@ -830,6 +838,7 @@ impl<'a> ModuleCompiler<'a> {
                 is_generator: func.is_generator,
                 is_async: func.is_async,
                 has_direct_eval: false,
+                uses_new_target: false,
                 needs_outer_env: true,
                 fast_arity,
                 export_idx,
@@ -907,149 +916,6 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn compile_instance_init_function(
-        &mut self,
-        has_instance_brand: bool,
-        instance_fields: &[(Option<usize>, &PropKey, Option<&Expr>, bool)],
-        outer_envs: &[Vec<EnvVarInfo>],
-    ) -> CompileResult<u32> {
-        let export_idx = self.wasm.export_count();
-        let fn_idx = self.reserve_func(PendingFuncMeta {
-            arity: 0,
-            is_arrow: false,
-            is_constructor: false,
-            is_strict: true,
-            is_generator: false,
-            is_async: false,
-            has_direct_eval: false,
-            needs_outer_env: true,
-            fast_arity: 0xFF,
-            export_idx,
-            fast_export_idx: u32::MAX,
-            lazy_idx: u32::MAX,
-            name: String::new(),
-        });
-        let slot_idx = self
-            .wasm
-            .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
-
-        let mut captured_names = HashSet::default();
-        let mut arrow_uses_this = false;
-        for &(_, _, init, _) in instance_fields {
-            if let Some(expr) = init {
-                collect_captures_in_expr(expr, false, &mut captured_names, &mut arrow_uses_this);
-            }
-        }
-        if arrow_uses_this {
-            captured_names.insert("$this".to_owned());
-        }
-        let has_direct_eval = instance_fields
-            .iter()
-            .any(|&(_, _, init, _)| init.is_some_and(expr_has_direct_eval));
-        self.funcs[fn_idx as usize].has_direct_eval = has_direct_eval;
-
-        let mut fc = FuncCompiler::new(
-            self,
-            fn_idx,
-            FuncCompileFlags {
-                is_strict: true,
-                has_direct_eval,
-                ..FuncCompileFlags::default()
-            },
-            captured_names,
-            outer_envs.to_vec(),
-        );
-        fc.ret_tmp_slot = fc.alloc_slot();
-        fc.body.local_get(P_ENV);
-        fc.body.local_set(fc.l_cur_env);
-        fc.body.i32_const(ABRUPT_NORMAL);
-        fc.body.local_set(fc.l_abrupt);
-        fc.body.block_void();
-        fc.wasm_depth += 1;
-        fc.targets.push(CtrlTarget::FuncExit {
-            wasm_depth: fc.wasm_depth,
-        });
-
-        let mut env_vars = Vec::new();
-        if arrow_uses_this {
-            env_vars.push(("$this".to_owned(), false));
-        }
-        fc.push_scope_ex(env_vars, has_direct_eval, true);
-        if arrow_uses_this {
-            let tmp = fc.alloc_slot();
-            fc.emit_copy_this_to_rel(tmp);
-            fc.emit_var_init("$this", tmp)?;
-        }
-
-        let this_slot = fc.alloc_slot();
-        fc.emit_copy_this_to_rel(this_slot);
-
-        if has_instance_brand {
-            let brand_slot = fc.alloc_slot();
-            fc.emit_var_get("\0brand", brand_slot)?;
-            let f_brand = fc.mc.import_rt(crate::rt_abi::RtFn::PrivateBrandAdd);
-            fc.body.local_get(P_RT);
-            fc.emit_abs_slot(this_slot);
-            fc.emit_abs_slot(brand_slot);
-            fc.body.call(f_brand);
-            fc.emit_check_throw();
-        }
-
-        let key_slot = fc.alloc_slot();
-        let val_slot = fc.alloc_slot();
-        for &(fkey_idx, key, init, is_private) in instance_fields {
-            if let Some(expr) = init {
-                fc.compile_expr(expr, val_slot)?;
-            } else {
-                fc.emit_store_undefined(val_slot);
-            }
-            if is_private {
-                if let PropKey::Private(pname) = key {
-                    let pvar = format!("\0priv:{pname}");
-                    fc.emit_var_get(&pvar, key_slot)?;
-                    let f_add = fc.mc.import_rt(crate::rt_abi::RtFn::PrivateFieldAdd);
-                    fc.body.local_get(P_RT);
-                    fc.emit_abs_slot(this_slot);
-                    fc.emit_abs_slot(key_slot);
-                    fc.emit_abs_slot(val_slot);
-                    fc.body.call(f_add);
-                    fc.emit_check_throw();
-                }
-            } else {
-                if let Some(idx) = fkey_idx {
-                    let fvar = format!("\0fkey_{idx}");
-                    fc.emit_var_get(&fvar, key_slot)?;
-                } else {
-                    fc.compile_prop_key_to_slot(key, key_slot)?;
-                }
-                let f_def = fc.mc.import_rt(crate::rt_abi::RtFn::DefineDataProp);
-                fc.body.local_get(P_RT);
-                fc.emit_abs_slot(this_slot);
-                fc.emit_abs_slot(key_slot);
-                fc.emit_abs_slot(val_slot);
-                fc.body.call(f_def);
-                fc.emit_check_throw();
-            }
-        }
-
-        fc.emit_store_undefined(fc.ret_tmp_slot);
-        fc.pop_scope();
-        fc.body.end();
-        fc.wasm_depth -= 1;
-        fc.targets.pop();
-        fc.emit_copy_rel_to_ret(fc.ret_tmp_slot);
-        fc.body.local_get(P_RT);
-        fc.body.local_get(fc.l_frame_base);
-        fc.body.i32_store(2, 0);
-        fc.body.local_get(fc.l_abrupt);
-        fc.body.i32_const(ABRUPT_THROW);
-        fc.body.i32_eq();
-        let body = fc.finish()?;
-        self.wasm.set_defined_func_body(slot_idx, body);
-        Ok(fn_idx)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn compile_function_body(
         &mut self,
         fn_idx: u32,
@@ -1084,6 +950,8 @@ impl<'a> ModuleCompiler<'a> {
                 || rest.is_some_and(pattern_has_direct_eval)
                 || stmts_have_direct_eval(stmts);
             self.funcs[fn_idx as usize].has_direct_eval = flags.has_direct_eval;
+            self.funcs[fn_idx as usize].uses_new_target =
+                ir_emit::class::func_uses_new_target(params, rest, stmts);
             let uses_arguments = !flags.is_arrow
                 && !flags.is_script
                 && !flags.is_direct_eval

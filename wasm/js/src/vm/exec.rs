@@ -334,6 +334,7 @@ fn run_frame(
                     is_generator: (d.flags & CompiledFnData::FLAG_GENERATOR) != 0,
                     is_async: (d.flags & CompiledFnData::FLAG_ASYNC) != 0,
                     has_direct_eval: (d.flags & CompiledFnData::FLAG_HAS_DIRECT_EVAL) != 0,
+                    uses_new_target: (d.flags & CompiledFnData::FLAG_USES_NEW_TARGET) != 0,
                     lazy_idx: d.lazy_idx,
                     name_sym: d.name_sym,
                     name_str,

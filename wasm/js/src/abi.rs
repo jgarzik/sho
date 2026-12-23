@@ -1558,18 +1558,25 @@ fn js_rt_set_prop_ic_slow(
                             cur = pobj.proto();
                         }
                         if chain_safe {
+                            let epoch = rt.proto_epoch;
                             let entry = crate::runtime::PropIcEntry {
                                 shape_id: old_shape,
                                 slot: prop.slot,
                                 holder_ref: new_shape,
                                 proto_ref: proto_raw,
-                                proto_epoch: rt.proto_epoch,
+                                proto_epoch: epoch,
                             };
-                            rt.scripts[script_id]
-                                .as_mut()
-                                .expect("script registered")
-                                .prop_ics[ic_idx]
-                                .insert(entry);
+                            let script = rt.scripts[script_id].as_mut().expect("script registered");
+                            script.prop_ics[ic_idx].insert(entry);
+                            if (prop.slot as usize) < crate::gc::INLINE_PROP_SLOTS {
+                                script.fast_ics[ic_idx].insert_proto(
+                                    epoch,
+                                    old_shape,
+                                    proto_raw,
+                                    new_shape,
+                                    (crate::gc::FAST_IC_KIND_SET_TRANSITION << 16) | prop.slot,
+                                );
+                            }
                         }
                     }
                 }
@@ -2951,6 +2958,39 @@ pub extern "C" fn js_rt_construct(
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
         let callee = rt.shadow.get(callee_slot as usize);
+        if let Some(fn_ref) = callee.as_object_ref() {
+            match rt.heap.get_object(fn_ref).kind {
+                ObjectKind::Function(JsFunction::Compiled(_)) => {
+                    return rt.construct_compiled_from_shadow(callee_slot, args_base, argc, dst);
+                }
+                ObjectKind::Function(JsFunction::Native {
+                    func: crate::gc::NativeFn::TypedArrayCtor(kind),
+                    ..
+                }) if argc <= 1 => {
+                    let arg0 = if argc == 1 {
+                        rt.shadow.get(args_base as usize)
+                    } else {
+                        JsValue::from_i32(0)
+                    };
+                    if let Some(len) = arg0.as_int()
+                        && (0..=1_048_576).contains(&len)
+                    {
+                        return match crate::typed_array::construct_typed_array_len(
+                            rt,
+                            kind,
+                            len as usize,
+                        ) {
+                            Ok(v) => {
+                                rt.shadow.set(dst as usize, v);
+                                0
+                            }
+                            Err(JsThrow) => 1,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
         let n = argc as usize;
         let res = if n <= 8 {
             let mut stack_args = [JsValue::UNDEFINED; 8];
