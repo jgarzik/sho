@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::abi::{EPOCH_TIER_READY, VmCtx};
-use super::store::Store;
+use super::store::{Instance, Store};
 use super::val::{DEFAULT_FUEL_SLICE, InstanceId};
 use crate::binary::DecodeConfig;
 use crate::cache::CodeCache;
@@ -349,6 +349,11 @@ enum TierInstallResult {
 }
 
 impl Store {
+    /// Returns a cloned handle to this store's atomic epoch-interrupt word.
+    pub(crate) fn epoch_interrupt_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.epoch_interrupt)
+    }
+
     /// Configures cumulative code-byte quota, module decode cap, and optional
     /// persistent code cache for this store's [`TierManager`].
     pub(crate) fn configure_tiering(
@@ -1085,6 +1090,41 @@ impl Store {
             );
         }
         None
+    }
+}
+
+impl Instance {
+    /// Installs the kernel's atomic cancellation flag pointer on the store.
+    pub(crate) fn set_cancelled_flag(&mut self, flag: *const AtomicBool) {
+        self.store.store_rt.cancelled = flag;
+    }
+
+    /// Returns a cloned handle to this instance's atomic epoch-interrupt word so
+    /// the kernel can wake epoch-preemption JIT code on cancellation or yield.
+    pub(crate) fn epoch_interrupt_handle(&self) -> Arc<AtomicU64> {
+        self.store.epoch_interrupt_handle()
+    }
+
+    /// Installs a fuel-slice preemption hook and opaque user data pointer (used by scheduler).
+    pub(crate) fn set_fuel_yield_hook(
+        &mut self,
+        hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
+        user_data: *mut u8,
+    ) {
+        self.store.store_rt.fuel_yield_hook = hook;
+        self.store.store_rt.yield_user_data = user_data;
+    }
+
+    /// Configures cumulative W^X code quota, module size limit, and optional
+    /// persistent code cache on this instance's store [`TierManager`].
+    pub(crate) fn configure_tiering(
+        &mut self,
+        max_module_bytes: usize,
+        max_code_bytes: usize,
+        code_cache: Option<Arc<dyn CodeCache>>,
+    ) {
+        self.store
+            .configure_tiering(max_module_bytes, max_code_bytes, code_cache);
     }
 }
 

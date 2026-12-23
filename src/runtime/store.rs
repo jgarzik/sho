@@ -11,7 +11,6 @@ use super::{
     ResolvedFunc, StoreRuntime, Table, TableHandle, TagHandle, Val, ValSlot, VmCtx,
 };
 use crate::binary::{ExportKind, FuncType, GlobalType, HeapType, MemType, TableType, ValType};
-use crate::cache::CodeCache;
 use crate::compile::CompiledModule;
 use crate::cranelift::OsrEntry;
 use crate::fiber::{FiberStack, StackBounds, fiber_switch};
@@ -28,7 +27,7 @@ use crate::types::{
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicU64;
 
 /// Snapshot of fiber-local execution state saved across cooperative sub-fiber
 /// switches (`WASM_CTL_FIBER_*`) so traps, guard-page stack bounds, and WasmGC
@@ -110,11 +109,6 @@ impl Drop for Store {
 unsafe impl Send for Store {}
 
 impl Store {
-    /// Returns a cloned handle to this store's atomic epoch-interrupt word.
-    pub(crate) fn epoch_interrupt_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.epoch_interrupt)
-    }
-
     /// Creates an empty WebAssembly store bounded by `config`.
     pub fn new(config: InstanceConfig) -> Self {
         let fuel_slice = config.fuel_slice.clamp(1, i64::MAX as u64);
@@ -2058,43 +2052,10 @@ impl Instance {
         self.store.run_start(self.id)
     }
 
-    /// Installs the kernel's atomic cancellation flag pointer on the store.
-    pub(crate) fn set_cancelled_flag(&mut self, flag: *const AtomicBool) {
-        self.store.store_rt.cancelled = flag;
-    }
-
-    /// Returns a cloned handle to this store's atomic epoch-interrupt word so
-    /// the kernel can wake epoch-preemption JIT code on cancellation or yield.
-    pub(crate) fn epoch_interrupt_handle(&self) -> Arc<AtomicU64> {
-        self.store.epoch_interrupt_handle()
-    }
-
     /// Configures stack-guard bounds and host-headroom limit on this instance (used by fiber runner).
     pub(crate) fn set_stack_bounds(&mut self, bounds: StackBounds) {
         self.store.apply_stack_bounds(bounds);
         self.store.on_external_fiber = true;
-    }
-
-    /// Installs a fuel-slice preemption hook and opaque user data pointer (used by scheduler).
-    pub(crate) fn set_fuel_yield_hook(
-        &mut self,
-        hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
-        user_data: *mut u8,
-    ) {
-        self.store.store_rt.fuel_yield_hook = hook;
-        self.store.store_rt.yield_user_data = user_data;
-    }
-
-    /// Configures cumulative W^X code quota, module size limit, and optional
-    /// persistent code cache on this instance's store [`TierManager`].
-    pub(crate) fn configure_tiering(
-        &mut self,
-        max_module_bytes: usize,
-        max_code_bytes: usize,
-        code_cache: Option<Arc<dyn CodeCache>>,
-    ) {
-        self.store
-            .configure_tiering(max_module_bytes, max_code_bytes, code_cache);
     }
 
     /// Returns a raw pointer to this instance's [`TrapFrame`].

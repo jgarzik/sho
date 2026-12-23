@@ -6,6 +6,8 @@
 //! fast baseline T1 emitter and `enter_jit`.
 
 mod bg;
+mod opt;
+mod stubs;
 mod thunks;
 mod translate;
 
@@ -32,15 +34,19 @@ use crate::memory::{CodeArena, CodeOffset};
 use crate::trap::TrapSite;
 use crate::validate::ValidatedModule;
 
+use self::opt::ModuleOptInfo;
+use self::stubs::{
+    build_general_t1_bridge_ir, build_import_stub_ir, build_local_osr_callee_stub_ir,
+    build_osr_bridge_ir,
+};
 use self::thunks::{
     emit_clif_import_stub, emit_clif_to_t1_tramp, emit_epoch_tramp_clif, emit_fuel_tramp_clif,
     emit_t1_import_stub_bytes, emit_t1_to_clif_fast_thunk, emit_t1_to_clif_general_thunk,
     uses_fast_t1_to_clif_thunk,
 };
 use self::translate::{
-    ModuleOptInfo, NS_CLIF_TO_T1, NS_EPOCH_TRAMP, NS_FUEL_TRAMP, NS_OSR_ENTRY, NS_WASM_FUNC,
-    build_general_t1_bridge_ir, build_import_stub_ir, build_local_osr_callee_stub_ir,
-    build_osr_bridge_ir, map_clif_trap, translate_function, translate_function_osr,
+    NS_CLIF_TO_T1, NS_EPOCH_TRAMP, NS_FUEL_TRAMP, NS_OSR_ENTRY, NS_WASM_FUNC, map_clif_trap,
+    translate_function, translate_function_osr,
 };
 
 #[inline]
