@@ -80,12 +80,14 @@ were explicitly rejected on security and latency grounds):
   before `io_uring_enter`, fold preemption into a unified stack-guard prologue
   with leaf stack-check elision and optional epoch-mode AOT, and evaluate
   page-aligned CoW `mmap` of initial linear memory / build-time heap snapshots.
-- **Native SIMD/crypto imports & `io_uring` proactor:** Expose JIT-dispatched
+- **Native SIMD/crypto imports & Linux 6.9+ `io_uring`:** Expose JIT-dispatched
   AVX2/VAES/SHA-NI/GFNI built-in memory kernels (`memchr`, UTF-8 validation,
   Latin-1/UTF-16 transcoding, base64, CRC32C, SHA-256) plus wide-arithmetic
-  (`add`/`adc`/`mulx`), and profile-drive advanced `io_uring` features
-  (registered ring fd, direct descriptors, provided-buffer rings + multishot
-  recv, `SEND_ZC`, `IORING_SETUP_NO_SQARRAY`, NAPI busy-poll).
+  (`add`/`adc`/`mulx`), and profile-drive Linux 6.9+ `io_uring` features
+  (`IORING_REGISTER_NAPI` busy-poll and re-evaluating
+  `IORING_REGISTER_PBUF_RING` on newer kernels where registration succeeds;
+  `FILES_UPDATE2`, `PROVIDE_BUFFERS` multishot recv, and `IORING_OP_SEND_ZC`
+  were measured and rejected on Linux 6.8 P/E-core A/B runs).
 - **Longer-term compilation & profile-guided layout:** Single-pass fused
   decode/validate/emit for T1, PGO + HFSort AOT function layout with 2 MiB
   huge-page hot AOT text, and hardware LBR (`perf_event_open`) speculative

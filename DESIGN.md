@@ -233,11 +233,17 @@ IORING_SETUP_NO_SQARRAY`, registered via `IORING_REGISTER_RING_FDS` so
 `io_uring_enter` uses `IORING_ENTER_REGISTERED_RING`) built over RAII
 `MmapRegion`s and `libc::syscall`:
 
-- **Lockless wakeups and kernel timers.** Idle workers steal from sibling
-  queues before sleeping in `io_uring_enter(GETEVENTS)`. Producers wake
-  sleeping workers locklessly via `IORING_OP_MSG_RING` over `Arc<OwnedFd>`
-  handles (eliminating fd-reuse races), and guest timers arm
-  `IORING_OP_TIMEOUT` on sleeping workers.
+- **Lockless wakeups, kernel timers, and O(1) proactor dispatch.** Idle
+  workers steal from sibling queues before sleeping in
+  `io_uring_enter(GETEVENTS)`. Producers wake sleeping workers locklessly via
+  `IORING_OP_MSG_RING` over `Arc<OwnedFd>` handles (eliminating fd-reuse
+  races), and guest timers arm `IORING_OP_TIMEOUT` on sleeping workers. Each
+  worker tracks in-flight `io_uring` operations in a local O(1) generational
+  `IoSlab` (encoding slot and generation into `user_data`), drains up to 32
+  completed I/O items per `ring_enter` without heap allocation, maintains O(1)
+  pending-op counters for `try_solo_wait_current_worker_io`, and skips
+  redundant wakeup locks when completing I/O for the currently executing
+  domain.
 - **Preemptive fibers and exact fuel.** Domains run `start` and their entry
   export on an `mmap`'d x86-64 fiber stack. Prologues and loop back-edges
   decrement `r13` (1 unit per check, slice-size invariant); bulk memory/table

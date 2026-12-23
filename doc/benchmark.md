@@ -241,3 +241,41 @@ non-cold kernels exclude first-call ISA initialization):
 | `wasm_recursive_fib_24` | 0.200 -> 0.166 ms (-17.0%) | 0.118 ms | 0.200 -> 0.161 ms (-19.5%) | 0.198 ms |
 | `wasm_mem_sum_100k` | 0.125 -> 0.100 ms (-20.0%) | 0.027 ms | 0.152 -> 0.120 ms (-21.1%) | 0.044 ms |
 | `wasm_call_indirect_100k` | 0.213 -> 0.185 ms (-13.1%) | 0.018 ms | 0.240 -> 0.204 ms (-15.0%) | 0.044 ms |
+
+### Linux 6.6+ `io_uring` proactor wave
+
+Measured on the same Intel Core Ultra 9 285K host (Linux `6.8.0-155-generic`,
+Node.js `v26.15.1`, P-core `taskset -c 2` vs E-core `taskset -c 12`) after
+enabling `IORING_SETUP_NO_SQARRAY` unconditionally (Linux 6.6+ minimum),
+registering single-issuer ring fds via `IORING_REGISTER_RING_FDS`
+(`IORING_ENTER_REGISTERED_RING`), replacing worker `HashMap<u64, InFlightIo>`
+with an O(1) generational `IoSlab`, draining `<= 32` `CompletedIo` items on
+the stack, maintaining O(1) pending-op counters, and eliding redundant wakeups
+for the active running domain:
+
+| Metric | P-core (`cpu2`) | E-core (`cpu12`) | Notes |
+| :--- | ---: | ---: | :--- |
+| `io_uring_enter` NOP (300k ops, raw -> registered ring fd) | 71.3 -> 63.0 ns/op (-11.6%) | 110.8 -> 103.0 ns/op (-7.0%) | 5/5 rounds faster on both cores |
+| `scripts/bench_io_vs_node.py` 14-case geomean vs Node.js | 0.98x -> 1.03x | 1.00x -> 1.00x | `FS async` `1.76x`, `TCP bulk` `2.38x`, `HTTP keep-alive` `1.20x` |
+| `scripts/bench_vs_node.py` 5-case suite (`shojs` wins 5/5) | 2.06x–6.25x faster | 2.17x–6.21x faster | Cold startup `2.55 ms` (P) / `2.90 ms` (E) |
+
+Rejected A/B candidates on the same host (all measured on both P-core and
+E-core and kept out of the tree):
+
+- **Direct descriptors (`IORING_REGISTER_FILES2` / `FILES_UPDATE2`):** Saves
+  `~8 ns/SQE` against `189 ns` (P-core) / `267 ns` (E-core) per
+  register+unregister pair (24–34 async SQE break-even per fd; net loss on
+  short-lived fds and incompatible with inline `MSG_DONTWAIT` sends).
+- **`IORING_OP_SEND_ZC`:** 37.3% slower on P-core (`2.98 ms` vs `2.17 ms`
+  `IORING_OP_SEND` / `2.07 ms` `MSG_DONTWAIT`) and 39.5% slower on E-core
+  (`5.26 ms` vs `3.77 ms`) on 32 MiB loopback TCP, plus unsafe over mutable
+  guest linear memory (concurrent-mutation TOCTOU and page-pinning DoS).
+- **`IORING_OP_PROVIDE_BUFFERS` + multishot `IORING_OP_RECV`:** 4.4%–6.0%
+  slower than single-shot `IORING_OP_RECV` on 64 B TCP echo (`2.12` vs
+  `2.00 µs` P-core, `3.76` vs `3.60 µs` E-core); `IORING_REGISTER_PBUF_RING`
+  returns `EINVAL` on this Ubuntu `6.8.0-155-generic` kernel (including via
+  `liburing.so.2`).
+- **Inline `MSG_DONTWAIT` on blocking `OP_NET_RECV` / batching `OP_NET_SEND`
+  into `io_uring`:** Inline recv regressed TCP ping-pong (`EAGAIN` misses);
+  batching sends regressed P-core (`1.05x -> 1.02x`) and E-core
+  (`1.00x -> 0.96x`) geomean vs inline `MSG_DONTWAIT` sends.
