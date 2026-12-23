@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for building and running shojs on x86-64-v3 Linux.
-# Note: shojs uses Linux 6.1+ io_uring; Docker's default seccomp profile blocks
+# Note: shojs uses Linux 6.6+ io_uring; Docker's default seccomp profile blocks
 # io_uring_setup, so run with `--security-opt seccomp=unconfined` (or a custom
 # seccomp profile permitting io_uring_setup, io_uring_enter, io_uring_register).
 FROM ubuntu:24.04 AS builder

@@ -80,17 +80,9 @@ pub(super) fn handle_guest_io_close(
                             is_net_send,
                             is_net_recv,
                         });
-                    } else {
-                        if is_net_send {
-                            rs.inflight_net_sends = rs.inflight_net_sends.saturating_sub(1);
-                        }
-                        if is_net_recv {
-                            rs.inflight_net_recvs = rs.inflight_net_recvs.saturating_sub(1);
-                        }
-                        if !already {
-                            rs.ready_cqes
-                                .push_back(GuestCqe::err(user_data, RING_ECANCELED));
-                        }
+                    } else if !already {
+                        rs.ready_cqes
+                            .push_back(GuestCqe::err(user_data, RING_ECANCELED));
                     }
                 }
                 PendingGuestSqe::BlockingIo {

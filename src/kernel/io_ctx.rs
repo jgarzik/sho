@@ -577,7 +577,18 @@ impl IoSlab {
     const SLOT_MASK: u64 = (1u64 << Self::SLOT_BITS) - 1;
     const GEN_BITS: u32 = 41;
     const GEN_MASK: u64 = (1u64 << Self::GEN_BITS) - 1;
+}
 
+const _: () = {
+    assert!(IoSlab::SLOT_BITS + IoSlab::GEN_BITS == 61);
+    assert!(
+        ((IoSlab::GEN_MASK << IoSlab::SLOT_BITS) | IoSlab::SLOT_MASK)
+            == !WORKER_IO_TAG_MASK & ((1u64 << 61) - 1)
+    );
+    assert!((WORKER_IO_TAG_BASE & WORKER_IO_TAG_MASK) == WORKER_IO_TAG_BASE);
+};
+
+impl IoSlab {
     fn new() -> Self {
         Self {
             slots: Vec::with_capacity(64),

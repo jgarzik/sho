@@ -1272,7 +1272,7 @@ fn drain_completed_io(
     caller: &mut HostCaller<'_>,
     ring_state: &Arc<Mutex<DomainRingState>>,
 ) -> Result<(), Trap> {
-    let mut stack_items: [Option<CompletedIo>; 32] = std::array::from_fn(|_| None);
+    let mut stack_items: [Option<CompletedIo>; 32];
     let mut stack_len = 0usize;
     let mut heap_items: Vec<CompletedIo> = Vec::new();
     {
@@ -1280,6 +1280,7 @@ fn drain_completed_io(
         if rs.completed_io.is_empty() {
             return Ok(());
         }
+        stack_items = [const { None }; 32];
         while let Some(item) = rs.completed_io.pop_front() {
             if stack_len < stack_items.len() {
                 stack_items[stack_len] = Some(item);
