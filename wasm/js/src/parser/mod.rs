@@ -147,22 +147,27 @@ pub fn parse_lazy_func_slice(
     p_parser.in_method = ctx.in_method;
     p_parser.in_derived_ctor = ctx.in_derived_ctor;
     p_parser.allow_new_target = ctx.allow_new_target;
-    let (params, rest) = if ctx.is_arrow {
-        if matches!(p_parser.cur_kind(), TokenKind::LParen) {
-            let pair = p_parser.parse_param_list(ctx.is_async, false)?;
-            p_parser.expect(&TokenKind::Arrow)?;
-            pair
-        } else if let TokenKind::Ident(n) = p_parser.cur_kind().clone() {
-            p_parser.bump();
-            p_parser.expect(&TokenKind::Arrow)?;
-            (vec![Pattern::Ident(n)], None)
+    let (params, rest) = {
+        let res = if ctx.is_arrow {
+            if matches!(p_parser.cur_kind(), TokenKind::LParen) {
+                let pair = p_parser.parse_param_list(ctx.is_async, false);
+                pair.and_then(|pair| {
+                    p_parser.expect(&TokenKind::Arrow)?;
+                    Ok(pair)
+                })
+            } else if let TokenKind::Ident(n) = p_parser.cur_kind().clone() {
+                p_parser.bump();
+                p_parser
+                    .expect(&TokenKind::Arrow)
+                    .map(|()| (vec![Pattern::Ident(n)], None))
+            } else {
+                Err(syntax_err("invalid lazy arrow parameter list"))
+            }
         } else {
-            return Err(syntax_err("invalid lazy arrow parameter list"));
-        }
-    } else {
-        p_parser.parse_param_list(ctx.is_async, ctx.is_generator)?
+            p_parser.parse_param_list(ctx.is_async, ctx.is_generator)
+        };
+        p_parser.finish_lex_err(res)?
     };
-    p_parser.check_lex_err()?;
     if !matches!(p_parser.cur_kind(), TokenKind::Eof) {
         return Err(syntax_err(
             "unexpected trailing token in lazy parameter list",
@@ -182,29 +187,33 @@ pub fn parse_lazy_func_slice(
     b_parser.in_method = ctx.in_method;
     b_parser.in_derived_ctor = ctx.in_derived_ctor;
     b_parser.allow_new_target = ctx.allow_new_target;
-    let (stmts, top_lex_names, is_strict, body_has_use_strict) =
-        if ctx.is_arrow && !matches!(b_parser.cur_kind(), TokenKind::LBrace) {
+    let (stmts, top_lex_names, is_strict, body_has_use_strict) = {
+        let res = if ctx.is_arrow && !matches!(b_parser.cur_kind(), TokenKind::LBrace) {
             b_parser.in_function += 1;
-            let expr = b_parser.parse_assign_expr()?;
+            let expr = b_parser.parse_assign_expr();
             b_parser.in_function -= 1;
-            (
-                vec![Stmt::Return(Some(expr))],
-                None,
-                ctx.parent_strict,
-                false,
-            )
+            expr.map(|expr| {
+                (
+                    vec![Stmt::Return(Some(expr))],
+                    None,
+                    ctx.parent_strict,
+                    false,
+                )
+            })
         } else {
-            let p = b_parser.parse_func_body(
-                ctx.parent_strict,
-                ctx.is_generator,
-                ctx.is_async,
-                ctx.is_arrow,
-                false,
-                params_start,
-            )?;
-            (p.stmts, p.top_lex_names, p.is_strict, p.body_has_use_strict)
+            b_parser
+                .parse_func_body(
+                    ctx.parent_strict,
+                    ctx.is_generator,
+                    ctx.is_async,
+                    ctx.is_arrow,
+                    false,
+                    params_start,
+                )
+                .map(|p| (p.stmts, p.top_lex_names, p.is_strict, p.body_has_use_strict))
         };
-    b_parser.check_lex_err()?;
+        b_parser.finish_lex_err(res)?
+    };
     if !matches!(b_parser.cur_kind(), TokenKind::Eof) {
         return Err(syntax_err(
             "unexpected trailing token in lazy function body",
@@ -404,6 +413,24 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Surfaces a buffered streaming-lexer error over a synthetic `Eof` parse
+    /// error so errors like unterminated strings/comments report their exact
+    /// diagnostic rather than `"unexpected token Eof"`.
+    fn finish_lex_err<T>(&mut self, res: CompileResult<T>) -> CompileResult<T> {
+        match res {
+            Ok(v) => {
+                self.check_lex_err()?;
+                Ok(v)
+            }
+            Err(e) => {
+                if matches!(self.cur_kind(), TokenKind::Eof) {
+                    self.check_lex_err()?;
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// O(1) bounded lookahead at `{` checking whether a block body has more
     /// than `min_tokens` interior tokens (or contains nested `{`).
     pub(super) fn body_exceeds_min_tokens(&mut self, min_tokens: usize) -> bool {
@@ -551,6 +578,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_program(&mut self) -> CompileResult<Program> {
+        let res = self.parse_program_inner();
+        self.finish_lex_err(res)
+    }
+
+    fn parse_program_inner(&mut self) -> CompileResult<Program> {
         let mut body = Vec::new();
         let mut saw_strict = self.strict;
         let mut in_prologue = true;

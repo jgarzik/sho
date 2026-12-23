@@ -83,8 +83,21 @@ mod compiler_tests {
 
     #[test]
     fn parser_rejects_syntax_errors_and_excessive_nesting_cleanly() {
-        assert!(parse_program("'unterminated", false).is_err());
-        assert!(parse_program("/* unclosed", false).is_err());
+        let err_str = parse_program("let s = \"unterminated;", false).unwrap_err();
+        assert!(
+            err_str.message.contains("unterminated string"),
+            "got {err_str}"
+        );
+        let err_cmt = parse_program("/* unclosed", false).unwrap_err();
+        assert!(
+            err_cmt.message.contains("unterminated block comment"),
+            "got {err_cmt}"
+        );
+        let err_tail_cmt = parse_program("let x = 1; /* unclosed", false).unwrap_err();
+        assert!(
+            err_tail_cmt.message.contains("unterminated block comment"),
+            "got {err_tail_cmt}"
+        );
         assert!(parse_program("1 + * 2", false).is_err());
         assert!(parse_program("1 = 2", false).is_err());
         assert!(parse_program("break;", false).is_err());
