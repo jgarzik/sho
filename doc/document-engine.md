@@ -147,7 +147,8 @@ at-rules increment `css_unsupported` without trapping.
   `tests/document/cases.py` and checked against `tests/document/tokens.fail`
   and `tests/document/trees.fail`. Non-scripted tree fixtures run both whole
   and 1-byte chunked; the `scripted_*.dat` fixtures require a script driver
-  and are excluded from standalone parser runs.
+  and run with live JS execution in `websho/tests/browser_e2e.rs` rather than
+  standalone parser runs.
 - Pinned WPT `resources/testharness.js` execution on `shojs`.
 - Randomized DOM mutation and incremental CSS restyle stress suites, plus
   Chromium computed-value goldens (`tests/document/style.html` and
