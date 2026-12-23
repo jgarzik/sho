@@ -99,3 +99,53 @@ fonts use their default instance.
 `wasm/font/fonts` holds Liberation Sans, Serif, and Mono Regular under the SIL
 Open Font License. They are metric-compatible with Arial, Times New Roman, and
 Courier New, so tests and tools lay out text the same way on every machine.
+
+## Layout
+
+`wasm/layout` turns the DOM and computed styles into geometry. It imports the
+`dom`, `css`, and `font` modules read-only, so one update costs a style and a
+shaping call per distinct run and no writes to page state.
+
+| Export | Purpose |
+|---|---|
+| `layout_viewport(w, h)` | Viewport in CSS pixels |
+| `layout_font(font, weight, italic)` | Offer a font under the staged family name |
+| `layout_natural(node, image, w, h)` | Natural size and pixels of a replaced element |
+| `layout_image(image, w, h)` | Pixels behind the staged stylesheet URL |
+| `layout_missing_images()` | Stylesheet URLs still without an image |
+| `layout_update(sheet, doc)` | Lay out if the DOM or an input changed |
+| `layout_invalidate()` | Force the next update, as after a stylesheet change |
+| `layout_rects(node, kind)` | Bounding, client, padding, or content rectangles |
+| `layout_metrics(node)` | `offset*`, `client*`, and `scroll*` values |
+| `layout_scroll(node, x, y)` | Scroll a box or, for `0`, the viewport |
+| `layout_hit(x, y)` | Topmost element at a point |
+| `layout_page_size()` | Scrollable page size |
+| `layout_paint()` | Display list for `raster` |
+
+An update runs in four steps:
+
+1. **Boxes** (`tree`). Elements, generated content, and anonymous boxes form a
+   tree. Styles are interned by their computed values, so equal styles are
+   parsed once.
+2. **Fragments** (`engine`, `flow`, `inline`, `flex`, `grid`, `table`). Each
+   box is laid out as a pure function of its style, children, and the
+   constraints its parent passes in. Results are immutable and cached by those
+   constraints, which keeps nested flex, grid, and table measurement from
+   growing exponentially.
+3. **Scene** (`scene`). Fragments get absolute positions, clips, and
+   transforms. Scrolling and sticky positioning only repeat this step.
+4. **Paint** (`paint`). The scene is written out in stacking order. Hit testing
+   walks the same order backwards, so what is on top is what gets hit.
+
+Lengths are 1/64 px integers that saturate instead of overflowing. Boxes nest
+at most 128 elements deep, which bounds the stack, and a page has at most 2^19
+boxes; content past either limit is left out.
+
+`testdata/*.golden` hold rectangles, metrics, and hit-test results recorded
+from Chromium by `goldens.py`. The tests allow a difference of 1/64 px in
+rectangles and none elsewhere, except for the scroll size of one collapsed
+table and one fieldset, where Chromium reports internal boxes.
+
+These parts are missing: bidirectional reordering, multi-column layout,
+subgrid, vertical writing modes, quirks mode, percentage heights inside table
+cells, blurred text shadows, and the arrow of a `<select>`.

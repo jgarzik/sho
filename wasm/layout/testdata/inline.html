@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<style>
+body { font: 16px/1.5 "Liberation Serif"; width: 500px }
+.box { display: inline-block; width: 30px; height: 40px; background: #9bd }
+b { font-weight: normal; color: #a00 } i { font-style: normal }
+pre, code { font-family: "Liberation Mono"; font-size: 13px }
+</style>
+<p>Some <b>inline <i>nested</i> elements</b> that wrap across <span style="background: #ffa; padding: 0 5px; border: 1px solid">a line with padding and borders on the box</span> and more.</p>
+<p><span style="font-size: 30px">Big</span> and <span style="font-size: 10px">small</span> text <sub>sub</sub> <sup>sup</sup></p>
+<p>Atomic <span class="box"></span> middle <span class="box" style="vertical-align: middle"></span> top <span class="box" style="vertical-align: top"></span> bottom <span class="box" style="vertical-align: bottom; height: 60px"></span> <span class="box" style="vertical-align: 5px"></span></p>
+<p><span style="display: inline-block; border: 1px solid; padding: 3px">inline block<br>two lines</span> baseline</p>
+<p style="text-align: center">centered <span>text</span></p>
+<p style="text-align: right">right <span>text</span></p>
+<p style="text-align: justify">Justified <span>text spreads</span> the words of every line but the last one so that <span>both</span> edges line up with the box, as in a newspaper.</p>
+<p style="text-indent: 40px">Indented <span>first</span> line only, then the second line starts at the left <span>edge</span> as usual.</p>
+<p style="white-space: nowrap; width: 100px"><span>no wrapping at all in this line</span></p>
+<pre>preformatted   <span>text</span>
+	tab <span>stop</span></pre>
+<p style="letter-spacing: 2px; word-spacing: 5px"><span>spaced out</span> words</p>
+<p style="width: 60px; overflow-wrap: break-word"><span>Supercalifragilistic</span></p>
+<p style="width: 60px; word-break: break-all"><span>break all words</span></p>
+<p style="line-height: normal">normal <span>line height</span> <code>mono</code></p>
+<p>a<br><br><span>after blank line</span></p>
+<p><span></span></p>
+<p>x <span style="position: relative; top: 4px; left: 6px">relative</span> y <span style="text-transform: uppercase">upper</span></p>
+<div><span>before <div style="background: #eee">block in inline</div> after</span></div>
+<p style="width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"><span>truncated with an ellipsis here</span></p>

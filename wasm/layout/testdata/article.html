@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<style>
+body { font: 17px/1.55 "Liberation Serif"; max-width: 38em; margin: 2em auto; padding: 0 1em }
+h1, h2, b, strong, th { font-weight: normal } em, i { font-style: normal }
+code, pre { font: 14px "Liberation Mono"; background: #f4f4f4 } pre { padding: .8em; overflow: auto } figure { margin: 1em 0; text-align: center }
+blockquote { border-left: 3px solid #ccc; margin: 1em 0; padding: 0 1em } .side { float: right; width: 12em; margin: 0 0 1em 1em; border: 1px solid; padding: .5em; font-size: 14px }
+nav ol { display: flex; list-style: none; padding: 0 } nav li + li::before { content: "/"; padding: 0 6px }
+.drop::first-letter { font-size: inherit } table { border-collapse: collapse } td, th { border: 1px solid #999; padding: .3em .6em }
+</style>
+<nav><ol><li><a href="#">Home</a></li><li><a href="#">Section</a></li><li>Here</li></ol></nav>
+<h1>An article about layout</h1>
+<div class="side">Side note that floats to the right of the text and is several lines long.</div>
+<p>Opening paragraph with <em>emphasis</em>, <strong>strong text</strong>, <code>inline_code()</code>, and a <a href="#">link that might wrap across lines</a> depending on the measure of the column in use.</p>
+<p>Second paragraph; it is still beside the float for at least one line, and then flows below it when long enough, as this one certainly should be by now, given its length.</p>
+<h2>Code</h2>
+<pre>fn main() {
+    println!("hello");   // a comment that is long enough to overflow the box
+}</pre>
+<blockquote><p>Quoted text.</p><p>With two paragraphs.</p></blockquote>
+<figure><img width="200" height="80" style="background: #cde"><figcaption>Caption below</figcaption></figure>
+<table><tr><th>Key</th><th>Meaning</th></tr><tr><td><code>a</code></td><td>first</td></tr><tr><td><code>b</code></td><td>second item</td></tr></table>
+<ol><li>One<ul><li>Nested</li></ul></li><li><p>Paragraph item</p></li></ol><hr>

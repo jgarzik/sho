@@ -39,6 +39,7 @@ jobs:
             wasm/html
             wasm/css
             wasm/gfx
+            wasm/layout
             wasm/font
             wasm/image
             wasm/raster
@@ -81,6 +82,7 @@ jobs:
             wasm/html
             wasm/css
             wasm/gfx
+            wasm/layout
             wasm/font
             wasm/image
             wasm/raster
@@ -129,6 +131,7 @@ jobs:
             wasm/html
             wasm/css
             wasm/gfx
+            wasm/layout
             wasm/font
             wasm/image
             wasm/raster

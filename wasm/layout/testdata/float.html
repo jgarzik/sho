@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<style>
+body { font: 16px "Liberation Sans"; margin: 10px }
+.l { float: left; background: #cde } .r { float: right; background: #dec }
+.clear::after { content: ""; display: table; clear: both }
+</style>
+<div class="l" style="width: 100px; height: 80px">L1</div>
+<div class="r" style="width: 60px; height: 50px; margin: 5px">R1</div>
+<p>Text flows beside the floats and continues on for long enough to wrap below the first of them, which takes several lines of text because the viewport is wide. The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump over there.</p>
+<div style="clear: both">cleared</div>
+<div class="clear" style="border: 1px solid"><div class="l" style="width: 45%">col one</div><div class="r" style="width: 45%">col two<br>second line</div></div>
+<div style="width: 250px; border: 1px solid" class="clear">
+<div class="l" style="width: 100px; height: 30px">a</div>
+<div class="l" style="width: 100px; height: 50px">b</div>
+<div class="l" style="width: 100px; height: 20px">c</div>
+<div class="r" style="width: 40px; height: 20px">d</div>
+</div>
+<div class="l" style="width: 200px; height: 60px">float</div>
+<div style="overflow: hidden; background: #eee">new formatting context beside</div>
+<div style="clear: left; margin-top: 40px">margin and clearance</div>
+<div style="width: 300px">inline <span class="l">floated span</span> content with a float inside the line that wraps</div>
+<div class="r">shrink to fit content</div>
+<div style="clear: both"></div>
+<div style="width: 120px"><div class="l" style="width: 80px; height: 40px"></div>unbreakablelongword next</div>

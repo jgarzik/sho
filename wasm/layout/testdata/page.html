@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; font: 15px/1.6 "Liberation Sans"; color: #222 }
+header { display: flex; align-items: center; padding: 12px 24px; background: #234; color: white }
+header nav { margin-left: auto; display: flex; gap: 16px } header a { color: inherit; text-decoration: none }
+.wrap { max-width: 720px; margin: 0 auto; padding: 24px; display: grid; grid-template-columns: 1fr 200px; gap: 24px }
+.card { border: 1px solid #ccc; border-radius: 8px; padding: 16px; margin-bottom: 16px; box-shadow: 0 2px 4px rgba(0,0,0,.2) }
+.card h2 { margin: 0 0 8px; font-size: 20px; font-weight: normal }
+.tag { display: inline-block; padding: 2px 8px; border-radius: 10px; background: #def; font-size: 12px }
+aside ul { list-style: none; margin: 0; padding: 0 } aside li { padding: 6px 0; border-bottom: 1px solid #eee }
+footer { text-align: center; padding: 20px; background: #f4f4f4; font-size: 13px }
+</style>
+<header><span style="font-size: 20px">Example</span><nav><a href="#">Home</a><a href="#">Docs</a><a href="#">About</a></nav></header>
+<div class="wrap">
+<main>
+<article class="card"><h2>First post</h2><p>The quick brown fox jumps over the lazy dog, then keeps running through the paragraph until it wraps.</p><span class="tag">news</span> <span class="tag">update</span></article>
+<article class="card"><h2>Second post</h2><p>Short text with <a href="#">a link</a>.</p><table style="width: 100%"><tr><td>Key</td><td>Value</td></tr></table></article>
+</main>
+<aside><ul><li>One</li><li>Two <small>small</small></li><li>Three</li></ul></aside>
+</div>
+<footer>Footer text &copy; 2026</footer>
