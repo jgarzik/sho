@@ -226,11 +226,8 @@ pub enum Op {
     // --- Calls ---
     /// Stack: `[callee, a0..a_{argc-1}] -> [ret]`.
     Call(u16),
-    /// Stack: `[recv, a0..a_{argc-1}] -> [ret]` (looks up `recv[sym]` and calls with `this = recv`).
-    CallMethod {
-        sym: u16,
-        argc: u16,
-    },
+    /// Stack: `[recv, callee, a0..a_{argc-1}] -> [ret]`.
+    CallWithThis(u16),
     /// Stack: `[callee, a0..a_{argc-1}] -> [obj]`.
     New(u16),
 }

@@ -930,17 +930,34 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let argc = u16::try_from(args.len()).ok()?;
                 if let Expr::Member {
                     obj,
-                    prop: MemberProp::Named(prop_name),
-                    optional: false,
+                    prop,
+                    optional: mem_opt,
                 } = callee.as_ref()
                 {
-                    let sym = self.mb.intern_sym(prop_name)?;
+                    if *mem_opt {
+                        return None;
+                    }
+                    // ECMA-262 13.3.6.1: evaluate receiver and property lookup
+                    // BEFORE argument expressions, preserving `this = obj` for
+                    // both named (`o.m()`) and computed (`o[k]()`) calls.
                     self.compile_expr(obj)?;
+                    self.emit(Op::Dup);
+                    match prop {
+                        MemberProp::Named(prop_name) => {
+                            let sym = self.mb.intern_sym(prop_name)?;
+                            self.emit(Op::GetProp(sym));
+                        }
+                        MemberProp::Computed(key) => {
+                            self.compile_expr(key)?;
+                            self.emit(Op::GetElem);
+                        }
+                        MemberProp::Private(_) => return None,
+                    }
                     for a in args {
                         let CallArg::Expr(e) = a else { return None };
                         self.compile_expr(e)?;
                     }
-                    self.emit(Op::CallMethod { sym, argc });
+                    self.emit(Op::CallWithThis(argc));
                     return Some(());
                 }
                 self.compile_expr(callee)?;
@@ -981,35 +998,44 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
     fn compile_assign(&mut self, op: AssignOp, left: &AssignTarget, right: &Expr) -> Option<()> {
         match left {
-            AssignTarget::Ident(name) => match op {
-                AssignOp::Assign => {
-                    self.compile_expr(right)?;
-                    self.emit_set_ident(name)?;
-                    Some(())
+            AssignTarget::Ident(name) => {
+                // ECMA-262 13.15.2: strict-mode assignment to an unresolvable
+                // identifier must resolve the LHS reference BEFORE evaluating
+                // the RHS (e.g. `undeclared = (this.undeclared = 5)` throws
+                // ReferenceError). Route to the WASM compiler.
+                if self.is_strict && self.lookup_var(name).is_none() {
+                    return None;
                 }
-                AssignOp::And | AssignOp::Or | AssignOp::Nullish => {
-                    self.emit_get_ident(name)?;
-                    let j = match op {
-                        AssignOp::And => self.emit(Op::JumpIfFalseKeep(0)),
-                        AssignOp::Or => self.emit(Op::JumpIfTrueKeep(0)),
-                        AssignOp::Nullish => self.emit(Op::JumpIfNotNullishKeep(0)),
-                        _ => unreachable!(),
-                    };
-                    self.emit(Op::Pop);
-                    self.compile_expr(right)?;
-                    self.emit_set_ident(name)?;
-                    let end = self.code.len();
-                    self.patch_jump(j, end);
-                    Some(())
+                match op {
+                    AssignOp::Assign => {
+                        self.compile_expr(right)?;
+                        self.emit_set_ident(name)?;
+                        Some(())
+                    }
+                    AssignOp::And | AssignOp::Or | AssignOp::Nullish => {
+                        self.emit_get_ident(name)?;
+                        let j = match op {
+                            AssignOp::And => self.emit(Op::JumpIfFalseKeep(0)),
+                            AssignOp::Or => self.emit(Op::JumpIfTrueKeep(0)),
+                            AssignOp::Nullish => self.emit(Op::JumpIfNotNullishKeep(0)),
+                            _ => unreachable!(),
+                        };
+                        self.emit(Op::Pop);
+                        self.compile_expr(right)?;
+                        self.emit_set_ident(name)?;
+                        let end = self.code.len();
+                        self.patch_jump(j, end);
+                        Some(())
+                    }
+                    other => {
+                        self.emit_get_ident(name)?;
+                        self.compile_expr(right)?;
+                        self.emit(assign_compound_op(other)?);
+                        self.emit_set_ident(name)?;
+                        Some(())
+                    }
                 }
-                other => {
-                    self.emit_get_ident(name)?;
-                    self.compile_expr(right)?;
-                    self.emit(assign_compound_op(other)?);
-                    self.emit_set_ident(name)?;
-                    Some(())
-                }
-            },
+            }
             AssignTarget::Member { obj, prop } => match prop {
                 MemberProp::Named(p) => {
                     let sym = self.mb.intern_sym(p)?;
@@ -1457,7 +1483,9 @@ pub(crate) fn try_compile_program(
                         return None;
                     }
                     let sym = rt.interner.intern(fname);
-                    if rt.get_global_lex_entry(sym).is_some() {
+                    if rt.get_global_lex_entry(sym).is_some()
+                        || rt.has_own_property(rt.global_obj, sym)
+                    {
                         return None;
                     }
                     top_funcs.push(f);
@@ -1470,8 +1498,26 @@ pub(crate) fn try_compile_program(
                 }
             }
         }
+        // Check ECMA-262 GlobalDeclarationInstantiation restricted global
+        // properties (`let undefined`, etc.): bail out so WASM throws SyntaxError.
+        for (name, _) in &top_lex {
+            let sym = rt.interner.intern(name);
+            if rt.has_own_property(rt.global_obj, sym) {
+                return None;
+            }
+        }
     } else {
-        // Direct eval: check top-level `let`/`const` bindings (put in eval's own scope).
+        // Direct eval inside an arrow function (`$this` in outer_env) or sloppy
+        // direct eval with hoisted `var`/`function` routes to the WASM compiler.
+        if outer_env_specs
+            .iter()
+            .any(|layer| layer.iter().any(|(n, _, _)| n == "$this"))
+        {
+            return None;
+        }
+        if !prog.strict && has_hoisted_var_or_func(&prog.body) {
+            return None;
+        }
         for s in &prog.body {
             if matches!(s, Stmt::FuncDecl(_)) {
                 return None;

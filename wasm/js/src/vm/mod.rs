@@ -351,6 +351,26 @@ mod tests {
         let v = run_direct_tier0(&mut rt, 2, "x + 1", ebc, Some(env_ref), JsValue::UNDEFINED)
             .expect("eval ok");
         assert_eq!(v.as_int(), Some(42));
+
+        // Computed member call preserves `this` binding (`[][Symbol.iterator]()`)
+        // and evaluates callee lookup before arguments per ECMA-262 13.3.6.1.
+        assert_eq!(
+            eval_tier0(
+                &mut rt,
+                "(() => { \
+                   const it = [10, 20][Symbol.iterator](); \
+                   const first = it.next().value; \
+                   const o = { v: 100, f: function(x) { return this.v + x; } }; \
+                   const second = o.f((o.f = () => -1, 5)); \
+                   const k = 'g'; \
+                   o.g = function(y) { return this.v + y; }; \
+                   const third = o[k]((o.g = () => -2, 7)); \
+                   return first + second + third; \
+                 })()"
+            )
+            .as_int(),
+            Some(222)
+        );
     }
 
     #[test]

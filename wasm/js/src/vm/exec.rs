@@ -85,6 +85,16 @@ fn run_frame(
 ) -> JsResult<JsValue> {
     let func = &module.funcs[func_idx as usize];
 
+    // ECMA-262 OrdinaryCallBindThis: coerce sloppy non-arrow `this` (nullish ->
+    // globalThis, primitive -> ToObject) after args and outer_env are GC-rooted.
+    if !func.is_strict && !func.is_arrow && !func.is_script_entry {
+        let raw_this = rt.vm_stack[this_slot];
+        if !raw_this.is_object() {
+            let bound = rt.bind_sloppy_this(raw_this);
+            rt.vm_stack[this_slot] = bound;
+        }
+    }
+
     // Allocate lexical `JsEnv` if this function has captured bindings.
     let cur_env: Option<GcRef> = if func.has_own_env {
         let meta = &module.env_metas[func.env_meta_idx as usize];
@@ -741,13 +751,12 @@ fn run_frame(
                 rt.vm_stack.truncate(callee_idx);
                 rt.vm_stack.push(ret);
             }
-            Op::CallMethod { sym, argc } => {
-                let n = argc as usize;
-                let recv_idx = rt.vm_stack.len() - 1 - n;
+            Op::CallWithThis(argc_u16) => {
+                let n = argc_u16 as usize;
+                let recv_idx = rt.vm_stack.len() - 2 - n;
                 let recv = rt.vm_stack[recv_idx];
-                let sym_id = module.const_syms[sym as usize];
-                let callee = fast_get_prop_sym(rt, recv, sym_id)?;
-                let call_args: Vec<JsValue> = rt.vm_stack[recv_idx + 1..].to_vec();
+                let callee = rt.vm_stack[recv_idx + 1];
+                let call_args: Vec<JsValue> = rt.vm_stack[recv_idx + 2..].to_vec();
                 let ret = rt.call_value(callee, recv, &call_args)?;
                 rt.vm_stack.truncate(recv_idx);
                 rt.vm_stack.push(ret);
