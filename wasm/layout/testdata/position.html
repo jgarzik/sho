@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<style>
+body { font: 14px "Liberation Sans"; margin: 8px; height: 1200px }
+.r { position: relative; width: 300px; height: 80px; background: #eee; border: 2px solid; margin-bottom: 10px }
+.a { position: absolute; background: #9bd }
+</style>
+<div class="r"><div class="a" style="top: 5px; left: 10px">tl</div><div class="a" style="right: 5px; bottom: 5px">br corner</div></div>
+<div class="r"><div class="a" style="inset: 10px 20px">stretched</div></div>
+<div class="r"><div class="a" style="left: 0; right: 0; margin: auto; width: 100px; top: 0; bottom: 0; height: 30px">centered</div></div>
+<div class="r">static <div class="a">position</div> text</div>
+<div class="r">inline <span class="a">static</span></div>
+<div class="r" style="overflow: hidden"><div class="a" style="top: 50px; left: 250px; width: 100px; height: 100px">clipped</div></div>
+<div class="r"><div class="a" style="width: 50%; height: 50%; left: 25%; top: 25%">percent</div></div>
+<div class="r"><div class="a" style="top: 50%; left: 50%; transform: translate(-50%, -50%)">transformed</div></div>
+<div class="r"><div style="transform: rotate(45deg); width: 40px; height: 40px; background: #f99">rot</div></div>
+<div style="position: fixed; right: 10px; top: 10px; width: 80px; background: #fc9">fixed</div>
+<div class="r" style="z-index: 1"><div class="a" style="z-index: -1; left: 0; top: 0; width: 60px; height: 60px">below</div><div class="a" style="z-index: 2; left: 20px; top: 20px; width: 60px; height: 40px; background: #f99">above</div><div class="a" style="left: 40px; top: 10px; width: 60px; height: 60px">middle</div></div>
+<span style="position: relative; background: #cfc">inline container <b class="a" style="left: 0; top: 100%; font-weight: normal">drop</b></span>
+<div class="r" style="overflow: auto; height: 50px"><div style="height: 200px; width: 400px">scrolls</div></div>

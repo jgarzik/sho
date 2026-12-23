@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<style>
+body { font: 15px "Liberation Serif"; margin: 6px } p { margin: 6px 0 }
+.c { background: #cde } .o { border: 1px solid }
+</style>
+<div class="o" style="width: 300px; direction: rtl"><p>right to left base</p><div class="c" style="width: 100px">box</div><div style="display: flex"><div class="c">a</div><div class="o">b</div></div></div>
+<fieldset style="width: 200px"><legend>Legend</legend>Body</fieldset>
+<table class="o" style="width: 400px"><colgroup><col style="width: 25%"><col><col style="width: 50px"></colgroup><tr><td>a</td><td>b</td><td>c</td></tr><tr><td colspan="2">wide cell</td><td rowspan="2">tall</td></tr><tr><td>d</td><td>e</td></tr></table>
+<div style="column-gap: 5px; display: flex; flex-wrap: wrap; align-items: flex-end; height: 70px"><div class="c" style="height: 20px">1</div><div class="c">2<br>2</div><div style="flex-basis: 100%" class="c">full</div></div>
+<p>nowrap <span style="white-space: nowrap">these words stay together always</span> <span style="white-space: nowrap">and these words also stay together</span> <span style="white-space: nowrap">the last group of words together</span> tail</p>
+<p style="width: 220px" class="o">wrap<span style="margin: 0 20px; padding: 2px 6px; border: 2px solid">margins around inline</span>after the inline box<img style="width: 20px; height: 20px; margin: 3px; background: #9bd">x</p>
+<div class="o" style="height: 40px; overflow: hidden"><div class="c" style="margin-top: -10px; height: 30px">pulled up</div><div style="float: right; margin-right: -5px" class="c">negative</div></div>
+<div style="margin-left: -20px; padding-left: 20px" class="c">negative margin grows</div>
+<ul style="list-style-position: inside; padding: 0"><li>inside</li><li style="list-style: none">none</li></ul>
+<div style="display: flex; gap: 10px"><input style="flex: 1; min-width: 0"><button>ok</button><select><option>one<option>longer option</select></div>
+<div style="position: relative; height: 40px"><div style="position: absolute; right: 0; max-width: 100px" class="c">shrink to fit limited width</div><div style="position: absolute; bottom: 0; left: 10%; width: 30%; padding: 3px" class="o">pct</div></div>
+<div class="o" style="width: 100px; height: 30px; overflow: scroll"><div style="width: 250px; padding: 10px" class="c">wide</div></div>
+<div style="display: table; border-spacing: 4px"><div style="display: table-row"><div style="display: table-cell; vertical-align: middle; height: 40px" class="c">mid</div><div style="display: table-cell" class="c">line<br>line<br>line</div></div></div>
+<h2 style="font-weight: normal">Title <small>sub</small></h2><h2 style="font-weight: normal; margin-top: 0">Next</h2>
+<div style="transform: scale(2); transform-origin: 0 0; width: 50px" class="c">big</div>

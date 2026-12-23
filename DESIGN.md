@@ -19,8 +19,9 @@ Four deliverables share one native engine and one guest completion-ring ABI:
   `cranelift-frontend`), default-deny on all capabilities.
 - **`shomado` (`wasm/`):** Collection of modular `.wasm` components
   (`shomado-unicode`, `shomado-regexp`, `shomado-wasi`, `shomado-js`,
-  `shomado-dom`, `shomado-html`, `shomado-css`, and planned browser/stdlib
-  modules such as `crypto`, `streams`, `fetch`, `layout`, `storage`, and
+  `shomado-dom`, `shomado-html`, `shomado-css`, `shomado-layout`,
+  `shomado-font`, `shomado-image`, `shomado-raster`, and planned
+  browser/stdlib modules such as `crypto`, `streams`, `fetch`, `storage`, and
   `webidl`). Decomposition follows efficiency: extract cohesive
   browser/JS subsystems into separate `.wasm` modules (~80%+ of the browser
   stack) without splitting tight hot loops across linear memories
@@ -350,6 +351,9 @@ sharing wire contracts from a single source of truth:
   guest support crate for `shomado` `.wasm` components providing
   `sho.ring_enter` client/stashing helpers, staging buffer ABI codecs, and DOM
   peer helpers.
+- **`wasm/gfx` (`sho-gfx`):** Zero-dependency contracts of the visual pipeline:
+  display list, glyph and outline words, colors, `calc()`, transforms, and the
+  DEFLATE decoder shared by font and image decoding.
 - **`wasm/http` (`sho-http`, `#![no_std] + alloc`):** Zero-dependency HTTP/1.1
   parser and serializer shared by `wasm/wasi` and `wasm/js`.
 - **`shoken` (root library crate):** Curated top-level WasmKit embedding facade
@@ -433,6 +437,11 @@ sharing wire contracts from a single source of truth:
 - **`wasm/dom`, `wasm/html`, `wasm/css`:** Standalone document-engine
   components linked inside one `Store` (see
   [doc/document-engine.md](doc/document-engine.md)).
+- **`wasm/layout`, `wasm/font`, `wasm/image`, `wasm/raster`:** Standalone
+  visual-pipeline components turning a styled DOM into geometry and pixels
+  (see [doc/visual-pipeline.md](doc/visual-pipeline.md)). `raster` depends on
+  layout only through the serialized display list, and `image` imports nothing
+  so each untrusted file can decode in a disposable store.
 - **`wasm/js`:** Standalone `wasm32-unknown-unknown` compiled JS-to-WASM
   engine (`cdylib` + `rlib`):
   - **Value model, allocator, and GC (`gc/`, `runtime/gc_driver.rs`):** 64-bit

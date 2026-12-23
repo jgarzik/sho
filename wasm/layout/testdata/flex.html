@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<style>
+body { font: 14px "Liberation Sans"; margin: 5px }
+.f { display: flex; background: #eee; margin-bottom: 4px } .f > * { background: #9bd; outline: 1px solid #258 }
+</style>
+<div class="f"><div style="flex: 1">one</div><div style="flex: 2">two</div><div style="flex: 1 1 100px">three</div></div>
+<div class="f" style="justify-content: space-between"><div>a</div><div>bb</div><div>ccc</div></div>
+<div class="f" style="justify-content: space-around"><div>a</div><div>bb</div><div>ccc</div></div>
+<div class="f" style="justify-content: space-evenly; gap: 10px"><div>a</div><div>bb</div><div>ccc</div></div>
+<div class="f" style="justify-content: center; height: 50px; align-items: center"><div>mid</div><div style="align-self: flex-end">end</div><div style="align-self: stretch">s</div></div>
+<div class="f" style="align-items: baseline"><div style="font-size: 30px">Big</div><div>small</div><div style="padding-top: 10px">pad</div></div>
+<div class="f" style="width: 200px"><div style="width: 150px">shrink</div><div style="width: 150px">shrink too</div></div>
+<div class="f" style="width: 200px"><div style="flex-shrink: 0; width: 150px">fixed</div><div style="width: 150px">rest unbreakableword</div></div>
+<div class="f" style="flex-wrap: wrap; width: 220px; gap: 5px 10px"><div style="width: 100px">1</div><div style="width: 100px">2</div><div style="width: 100px; height: 30px">3</div><div style="flex: 1">4</div></div>
+<div class="f" style="flex-wrap: wrap; width: 220px; height: 90px; align-content: center"><div style="width: 120px">1</div><div style="width: 120px">2</div></div>
+<div class="f" style="flex-direction: column; height: 100px"><div style="flex: 1">grow</div><div>auto</div><div style="align-self: center">center</div></div>
+<div class="f" style="flex-direction: row-reverse"><div>a</div><div>bb</div></div>
+<div class="f" style="flex-direction: column-reverse"><div>a</div><div>bb</div></div>
+<div class="f"><div style="margin-left: auto">pushed</div><div style="margin: 0 auto">x</div></div>
+<div class="f"><div style="order: 2">second</div><div style="order: 1">first</div>text item</div>
+<div class="f"><div style="min-width: 0; overflow: hidden; flex: 1">can shrink to nothing</div><div class="f" style="flex: 0 0 auto"><div>nested</div><div>flex</div></div></div>
+<div class="f" style="height: 60px"><div style="display: flex; flex-direction: column; justify-content: flex-end"><div>bottom</div></div><div><div style="height: 50%; background: #fc9">half</div></div></div>
+<div class="f"><div style="max-width: 50px; flex: 1">max</div><div style="flex: 1">fills</div><div style="flex: 0.2">f</div></div>
+<div class="f" style="display: inline-flex"><div>inline</div><div>flex</div></div>
+<div class="f" style="position: relative; justify-content: center; align-items: center; height: 30px"><div style="position: absolute">abs</div></div>

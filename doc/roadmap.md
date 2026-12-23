@@ -38,15 +38,21 @@ CSS/MutationObserver/DOMParser/live `<script>` + `document.write()` passing
 `websho` CLI and WebSocket + Protobuf v1 server under
 `interfaces/websho/v1/browser.proto`) is in place. Remaining browser milestones:
 
-- **Layout and geometry (`wasm/layout`):** Demand-driven box/flex/grid geometry
-  for `getBoundingClientRect`, `offsetWidth`/`offsetHeight`, hit testing, and
-  viewport queries; expand `wasm/css` grammar and computed-value coverage.
+- **Connect the visual pipeline to `websho`:** `wasm/{layout,font,image,raster}`
+  render HTML to PNG on their own (see
+  [doc/visual-pipeline.md](visual-pipeline.md)). Bind geometry to
+  `getBoundingClientRect`, `offset*`, `client*`, `scroll*`, `elementFromPoint`,
+  and `getComputedStyle` lengths, add `--screenshot`, and share the
+  user-agent stylesheet in `wasm/css` instead of a second one in `browser.js`.
+- **Layout and text coverage:** Bidirectional text and complex-script shaping,
+  `@font-face`, `@import`, counters, multi-column layout, subgrid, and
+  percentage heights in table cells.
 - **Full Web platform & multi-realm isolation:** HTTP/2, CORS/CORB, CSP,
   IndexedDB, HTTP cache, `wasm/streams`, and same-origin multi-realm
   shared-heap support (`iframe` navigation and `postMessage`).
 - **Site-per-process & permissions:** Connect `websho` browsing contexts to
   Tier-2 OS process isolation (milestone 2) with origin-bound permissions and
   extended Protobuf control RPCs (network interception, tracing, emulation).
-- **Media, graphics, and WPT:** Disposable micro-sandbox decoders (images,
-  fonts), software rasterization for screenshots, and continuous testing
-  against Web Platform Tests (WPT).
+- **Media and WPT:** Audio and video, SVG and canvas drawing on `wasm/raster`,
+  and continuous testing against Web Platform Tests (WPT), including reftests
+  now that pages can be rendered.

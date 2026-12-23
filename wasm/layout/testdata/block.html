@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<style>
+body { font: 16px "Liberation Serif" }
+.b { background: #cde; border: 1px solid #333 }
+.in { background: #fc9 }
+</style>
+<div style="margin: 20px 0"><div style="margin: 30px 10px 15px"><p style="margin: 10px 0 40px">Collapsing through parents</p></div></div>
+<div style="margin-top: -10px">negative</div>
+<div style="margin: 12px 0"></div>
+<div style="margin: 25px 0"></div>
+<div class="b" style="margin: 5px 0; padding: 4px"><p>padding stops collapse</p></div>
+<div style="height: 20px; margin-bottom: 7px"><div style="margin-bottom: 50px">x</div></div>
+<div style="min-height: 30px"><div style="margin-bottom: 22px">y</div></div>
+<div class="b" style="width: 300px; margin: 0 auto">centered</div>
+<div class="b" style="width: 300px; margin-left: auto">right</div>
+<div class="b" style="width: 50%; padding: 2% 5%; box-sizing: border-box">percent</div>
+<div class="b" style="max-width: 200px; min-height: 40px">limited width wraps this text</div>
+<div class="b" style="width: fit-content">fit content</div>
+<div class="b" style="width: min-content">min content here</div>
+<div style="overflow: hidden"><p class="in">contained margins</p></div>
+<div style="display: flow-root"><p class="in">flow root</p></div>
+<div style="aspect-ratio: 4 / 1; width: 120px" class="b"></div>
+<div style="height: 60px" class="b"><div style="height: 50%" class="in">half</div></div>
+<div style="padding-left: 30px"><div style="width: calc(100% - 100px)" class="b">calc</div></div>
+<div style="display: contents"><div class="b">contents child</div></div>
+<div style="position: relative; top: 5px; left: 15px" class="in">relative</div>
+<div>after relative</div>

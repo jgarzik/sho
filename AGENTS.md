@@ -4,8 +4,10 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md); it applies to agents unchanged.
 Read [DESIGN.md](DESIGN.md) before changing architecture,
 [doc/roadmap.md](doc/roadmap.md) before selecting next work,
 [doc/document-engine.md](doc/document-engine.md) before modifying
-`wasm/{dom,html,css}`, and [doc/wasm-modules.md](doc/wasm-modules.md) before
-building new standalone `shomado` `.wasm` modules.
+`wasm/{dom,html,css}`, [doc/visual-pipeline.md](doc/visual-pipeline.md) before
+modifying `wasm/{gfx,layout,font,image,raster}`, and
+[doc/wasm-modules.md](doc/wasm-modules.md) before building new standalone
+`shomado` `.wasm` modules.
 
 Rules that are easy to miss:
 
