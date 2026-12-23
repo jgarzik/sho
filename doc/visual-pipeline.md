@@ -32,7 +32,8 @@ dependencies and no exports of its own.
 
 The display list is the only interface between layout and rasterization. It has
 no node or style references, so it can be stored, replayed, split into tiles,
-or produced by something other than layout.
+or produced by something other than layout. Every number in it is finite: the
+writer refuses a command that holds any other, and the reader rejects the list.
 
 ## Raster
 

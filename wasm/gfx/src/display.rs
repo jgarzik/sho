@@ -132,6 +132,8 @@ pub enum Command {
 #[derive(Default, Debug)]
 pub struct Writer {
     pub bytes: Vec<u8>,
+    /// The command being written holds a number the reader rejects.
+    bad: bool,
 }
 
 impl Writer {
@@ -145,6 +147,7 @@ impl Writer {
 
     fn floats(&mut self, vs: &[f32]) {
         for v in vs {
+            self.bad |= !v.is_finite();
             self.bytes.extend_from_slice(&v.to_le_bytes());
         }
     }
@@ -153,7 +156,11 @@ impl Writer {
         self.floats(&[r.x, r.y, r.w, r.h]);
     }
 
-    pub fn push(&mut self, cmd: &Command) {
+    /// Appends `cmd`, or returns false and appends nothing when it holds a
+    /// number that is not finite, which no reader accepts.
+    pub fn push(&mut self, cmd: &Command) -> bool {
+        let start = self.bytes.len();
+        self.bad = false;
         match cmd {
             Command::Pop => self.u32(0),
             Command::Fill { rect, radii, color } => {
@@ -253,6 +260,10 @@ impl Writer {
                 self.floats(&m.0);
             }
         }
+        if self.bad {
+            self.bytes.truncate(start);
+        }
+        !self.bad
     }
 }
 
@@ -517,7 +528,7 @@ mod tests {
 
     fn encode(cmds: &[Command]) -> Vec<u8> {
         let mut w = Writer::default();
-        cmds.iter().for_each(|c| w.push(c));
+        assert!(cmds.iter().all(|c| w.push(c)));
         w.bytes
     }
 
@@ -542,15 +553,34 @@ mod tests {
             Command::PushLayer { opacity: 1.0 };
             MAX_DEPTH + 1
         ])));
-        assert!(bad(&encode(&[
-            Command::PushLayer { opacity: f32::NAN },
-            Command::Pop
-        ])));
+        // The writer refuses such a number, so patch one in.
+        let mut layer = encode(&[Command::PushLayer { opacity: 1.0 }, Command::Pop]);
+        layer[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(bad(&layer));
         // A glyph count far beyond the payload must not preallocate.
         let mut glyphs = encode(&samples()[7..8]);
         let at = glyphs.len() - 16;
         glyphs[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(bad(&glyphs));
         assert!(bad(&[99, 0, 0, 0]));
+    }
+
+    #[test]
+    fn commands_with_numbers_that_are_not_finite_are_not_written() {
+        let mut w = Writer::default();
+        let fill = |x: f32| Command::Fill {
+            rect: Rect::new(x, 0.0, 1.0, 1.0),
+            radii: [0.0; 8],
+            color: Color(0),
+        };
+        assert!(w.push(&fill(1.0)));
+        let len = w.bytes.len();
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!w.push(&fill(x)));
+            assert!(!w.push(&Command::PushLayer { opacity: x }));
+            assert_eq!(w.bytes.len(), len);
+        }
+        assert!(w.push(&Command::Pop), "the writer recovers");
+        assert_eq!(Reader::new(&w.bytes[..len]).count(), 1);
     }
 }

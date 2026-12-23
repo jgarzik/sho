@@ -47,7 +47,7 @@ impl OutlineSource for TestFont {
 
 fn encode(cmds: &[Command]) -> Vec<u8> {
     let mut w = Writer::default();
-    cmds.iter().for_each(|c| w.push(c));
+    assert!(cmds.iter().all(|c| w.push(c)));
     w.bytes
 }
 
