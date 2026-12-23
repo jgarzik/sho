@@ -277,6 +277,34 @@ fn natural_sizes_keep_the_ratio_under_constraints() {
 }
 
 #[test]
+fn intrinsic_limits_on_replaced_elements_use_the_natural_size() {
+    // Expected sizes were measured in Chromium.
+    let cases = [
+        ("max-width: min-content", [120.0, 80.0]),
+        ("width: 300px; max-width: min-content", [120.0, 80.0]),
+        ("width: 30px; min-width: max-content", [120.0, 80.0]),
+        ("height: 40px; max-width: fit-content", [60.0, 40.0]),
+        ("width: min-content; height: 20px", [30.0, 20.0]),
+    ];
+    for (style, want) in cases {
+        let mut p = page("", &format!("<img id=a style='{style}'>"));
+        let natural = Natural {
+            width: Some(120.0),
+            height: Some(80.0),
+            image: 0,
+        };
+        p.layout.set_natural(p.find("a"), natural);
+        p.update().unwrap();
+        assert_eq!(p.rect("a")[2..], want, "{style}");
+    }
+    let p = page(
+        "",
+        "<input id=a><input id=b style='width: 500px; max-width: min-content'>",
+    );
+    assert_eq!((p.rect("a")[2], p.rect("b")[2]), (185.0, 185.0));
+}
+
+#[test]
 fn scrolling_clamps_moves_content_and_updates_hits() {
     let mut p = page(
         "#s { height: 100px; overflow: hidden } #s div { height: 80px }",
@@ -453,8 +481,18 @@ fn deep_nesting_of_every_display_type_finishes() {
 
 #[test]
 fn extreme_values_stay_bounded() {
-    let sizes = ["1e30px", "-1e30px", "calc(1px / 0)", "99999999%", "1e-30px"];
+    let sizes = [
+        "1e30px",
+        "-1e30px",
+        "calc(1px / 0)",
+        "99999999%",
+        "1e-30px",
+        "min-content",
+        "fit-content",
+    ];
     let props = [
+        "min-width",
+        "max-width",
         "width",
         "height",
         "margin",
@@ -479,9 +517,9 @@ fn extreme_values_stay_bounded() {
                 poke(&mut page(
                     &format!(
                         "div {{ display: {d}; border: 1px solid; {prop}: {size}; \
-                         background: url(a) }} span {{ position: relative; {prop}: {size} }}"
+                         background: url(a) }} span, img, input {{ position: relative; {prop}: {size} }}"
                     ),
-                    "<div>a<div>b c</div><span>c d</span></div>",
+                    "<div>a<div>b c</div><span>c d</span><img><input></div>",
                 ));
             }
         }

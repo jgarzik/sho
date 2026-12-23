@@ -660,6 +660,13 @@ impl<'a> Engine<'a> {
             return v;
         }
         let node = self.node(id);
+        // A size that refers to itself, as in `<img style="max-width:
+        // min-content">`, sees the natural width instead of recursing.
+        let own = match &node.kind {
+            Kind::Replaced(natural) => natural.width.map_or(Au::ZERO, Au::from_px),
+            _ => Au::ZERO,
+        };
+        self.intrinsic.insert(id, (own, own));
         let v = match (&node.kind, &node.control, node.display) {
             (Kind::Replaced(_), ..) => {
                 // Lay out unconstrained so ratios and limits apply.
