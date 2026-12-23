@@ -439,7 +439,10 @@ impl Engine<'_> {
         let mut prev_wrap = container_wrap;
         let mut depth_wrap = vec![container_wrap];
         let first_offset = match ifc.items.get(start.item) {
-            Some(Item::Text { .. }) => ifc.glyphs[start.glyph].cluster as usize,
+            // A font may shape text to no glyphs at all.
+            Some(Item::Text { end, .. }) if start.glyph < *end => {
+                ifc.glyphs[start.glyph].cluster as usize
+            }
             _ => ifc.offsets.get(start.item).copied().unwrap_or(0),
         };
         let mut last_offset = first_offset;

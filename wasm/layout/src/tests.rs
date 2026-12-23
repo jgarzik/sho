@@ -34,11 +34,17 @@ impl Styles for SheetStyles<'_> {
     }
 }
 
-struct StoreFonts(FontStore);
+/// Font store that can pretend its fonts delete glyphs, as a GSUB multiple
+/// substitution with an empty sequence does.
+struct StoreFonts {
+    store: FontStore,
+    /// Characters shaped to nothing.
+    deleted: Option<fn(char) -> bool>,
+}
 
 impl Fonts for StoreFonts {
     fn info(&mut self, font: i64, key: FontKey) -> PeerResult<i64> {
-        let f = self.0.get(font).map_err(|_| DomError::Stale)?;
+        let f = self.store.get(font).map_err(|_| DomError::Stale)?;
         let m = f.metrics();
         Ok(match key {
             FontKey::UnitsPerEm => m.units_per_em.into(),
@@ -52,8 +58,13 @@ impl Fonts for StoreFonts {
     }
 
     fn shape(&mut self, font: i64, text: &str, flags: i32, out: &mut Vec<Glyph>) -> PeerResult<()> {
-        let f = self.0.get(font).map_err(|_| DomError::Stale)?;
-        out.extend(f.shape(text, flags as u32).map_err(|_| DomError::Limit)?);
+        let f = self.store.get(font).map_err(|_| DomError::Stale)?;
+        let glyphs = f.shape(text, flags as u32).map_err(|_| DomError::Limit)?;
+        let kept = |g: &Glyph| {
+            let c = text[g.cluster as usize..].chars().next();
+            !self.deleted.zip(c).is_some_and(|(deleted, c)| deleted(c))
+        };
+        out.extend(glyphs.into_iter().filter(kept));
         Ok(())
     }
 }
@@ -86,7 +97,10 @@ impl Page {
         (sheet.width, sheet.height) = (800, 600);
         sheet.rebuild().unwrap();
 
-        let mut fonts = StoreFonts(FontStore::new());
+        let mut fonts = StoreFonts {
+            store: FontStore::new(),
+            deleted: None,
+        };
         let mut layout = Layout::new(800, 600);
         for (file, names) in [
             ("Sans", &["liberation sans", "sans-serif", "arial"][..]),
@@ -97,7 +111,7 @@ impl Page {
                 "{}/../font/fonts/Liberation{file}-Regular.ttf",
                 env!("CARGO_MANIFEST_DIR")
             );
-            let font = fonts.0.open(std::fs::read(path).unwrap(), 0).unwrap();
+            let font = fonts.store.open(std::fs::read(path).unwrap(), 0).unwrap();
             for name in names {
                 layout.add_font(name, 400, false, font);
             }
@@ -445,6 +459,24 @@ fn poke(p: &mut Page) {
     }
     if let Ok(list) = p.layout.paint() {
         assert!(Reader::new(&list).all(|c| c.is_ok()));
+    }
+}
+
+#[test]
+fn fonts_that_delete_glyphs_cannot_break_layout() {
+    let mut p = page("", "<p id=a>XXX</p><p id=b>a<b>X</b>b XX<br>X X</p>");
+    p.fonts.deleted = Some(|c| c == 'X');
+    p.layout.invalidate();
+    poke(&mut p);
+    let dir = format!("{}/testdata", env!("CARGO_MANIFEST_DIR"));
+    let deleted: [fn(char) -> bool; 3] = [|_| true, |c| c == 'e', |c| c != 'e'];
+    for name in FIXTURES {
+        for deleted in deleted {
+            let mut p = Page::new(&std::fs::read_to_string(format!("{dir}/{name}.html")).unwrap());
+            p.fonts.deleted = Some(deleted);
+            p.layout.invalidate();
+            poke(&mut p);
+        }
     }
 }
 
