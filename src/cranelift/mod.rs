@@ -150,6 +150,14 @@ fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
         ("preserve_frame_pointers", "true"),
         ("enable_probestack", "false"),
         ("machine_code_cfg_info", "false"),
+        (
+            "enable_verifier",
+            if cfg!(debug_assertions) {
+                "true"
+            } else {
+                "false"
+            },
+        ),
     ] {
         flag_builder
             .set(k, v)
@@ -1807,5 +1815,11 @@ mod tests {
             store.call(inst, "spin", &[]),
             Err(crate::runtime::LinkError::Trap(Trap::Cancelled))
         );
+    }
+
+    #[test]
+    fn cached_isa_disables_verifier_only_in_release_builds() {
+        let isa = cached_isa().expect("cached isa");
+        assert_eq!(isa.flags().enable_verifier(), cfg!(debug_assertions));
     }
 }
