@@ -71,14 +71,14 @@ pub(crate) fn run_script_tier0(
                 is_delazified: false,
             },
         );
-        rt.active_scripts.push(script_id);
+        rt.push_active_script(script_id);
     }
 
     let global_this = JsValue::from_object(rt.global_obj);
     let res = exec::exec_bytecode(rt, &compiled.module, 0, global_this, &[], None);
 
     if has_lazy {
-        rt.active_scripts.pop();
+        rt.pop_active_script();
     }
     res
 }
@@ -144,12 +144,12 @@ pub(crate) fn run_direct_tier0(
                 is_delazified: false,
             },
         );
-        rt.active_scripts.push(script_id);
+        rt.push_active_script(script_id);
     }
 
     let res = exec::exec_bytecode(rt, &compiled.module, 0, this_val, &[], cur_env);
     if has_lazy {
-        rt.active_scripts.pop();
+        rt.pop_active_script();
     }
     res
 }

@@ -201,14 +201,14 @@ struct OsrState {
     aborted: bool,
 }
 
-struct Translator<'a> {
-    validated: &'a ValidatedModule,
+pub(super) struct Translator<'a> {
+    pub(super) validated: &'a ValidatedModule,
     opt: &'a ModuleOptInfo,
-    builder: FunctionBuilder<'a>,
-    mf: Mf,
-    vmctx: Value,
+    pub(super) builder: FunctionBuilder<'a>,
+    pub(super) mf: Mf,
+    pub(super) vmctx: Value,
     store_rt: Value,
-    mem0_base: Option<Value>,
+    pub(super) mem0_base: Option<Value>,
     /// Register-cached fuel counter for pure leaf-loop functions (`has_loop && !non_leaf`),
     /// flushed to `store_rt.fuel_remaining` before trapping ops, runtime helpers, and
     /// returns so hot loops avoid a store-to-load stall per iteration.
@@ -693,7 +693,7 @@ pub(super) fn translate_function_osr(
 
 impl<'a> Translator<'a> {
     #[inline]
-    fn pop(&mut self) -> Value {
+    pub(super) fn pop(&mut self) -> Value {
         self.stack.pop().expect("validated non-empty operand stack")
     }
 
@@ -888,7 +888,7 @@ impl<'a> Translator<'a> {
         self.builder.inst_results(inst).to_vec()
     }
 
-    fn call_runtime_helper(
+    pub(super) fn call_runtime_helper(
         &mut self,
         helper_off: usize,
         param_tys: &[Type],
@@ -1820,36 +1820,8 @@ impl<'a> Translator<'a> {
                 let r32 = self.builder.ins().ireduce(I32, res);
                 self.push(r32);
             }
-            Instr::MemoryCopy { dst, src } => {
-                let len = self.pop();
-                let src_off = self.pop();
-                let dst_off = self.pop();
-                let d64 = self.builder.ins().uextend(I64, dst_off);
-                let s64 = self.builder.ins().uextend(I64, src_off);
-                let l64 = self.builder.ins().uextend(I64, len);
-                let dm = self.builder.ins().iconst(I32, i64::from(dst));
-                let sm = self.builder.ins().iconst(I32, i64::from(src));
-                self.call_runtime_helper(
-                    offset_of!(RuntimeHelpers, memory_copy),
-                    &[I64, I32, I32, I64, I64, I64],
-                    &[],
-                    &[self.vmctx, dm, sm, d64, s64, l64],
-                );
-            }
-            Instr::MemoryFill(mem_idx) => {
-                let len = self.pop();
-                let val = self.pop();
-                let dst = self.pop();
-                let d64 = self.builder.ins().uextend(I64, dst);
-                let l64 = self.builder.ins().uextend(I64, len);
-                let mi = self.builder.ins().iconst(I32, i64::from(mem_idx));
-                self.call_runtime_helper(
-                    offset_of!(RuntimeHelpers, memory_fill),
-                    &[I64, I32, I64, I32, I64],
-                    &[],
-                    &[self.vmctx, mi, d64, val, l64],
-                );
-            }
+            Instr::MemoryCopy { dst, src } => self.translate_memory_copy(dst, src),
+            Instr::MemoryFill(mem_idx) => self.translate_memory_fill(mem_idx),
             Instr::MemoryInit { data_idx, mem_idx } => {
                 let len = self.pop();
                 let src = self.pop();

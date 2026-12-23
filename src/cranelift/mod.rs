@@ -6,6 +6,7 @@
 //! fast baseline T1 emitter and `enter_jit`.
 
 mod bg;
+mod mem_bulk;
 mod opt;
 mod stubs;
 mod thunks;

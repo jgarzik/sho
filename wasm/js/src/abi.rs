@@ -881,11 +881,12 @@ pub extern "C" fn js_rt_new_object_shape(
         let has_index_props = if cached != 0 {
             cached == 2
         } else {
-            let has = rt.shapes.get(shape).props.iter().any(|p| {
-                rt.interner
-                    .try_get(p.key)
-                    .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
-            });
+            let has = rt
+                .shapes
+                .get(shape)
+                .props
+                .iter()
+                .any(|p| rt.interner.array_index(p.key).is_some());
             rt.shapes.get_mut(shape).has_index_props = if has { 2 } else { 1 };
             has
         };
@@ -1407,10 +1408,7 @@ fn js_rt_get_prop_ic_slow(
                             | ObjectKind::Promise(_)
                             | ObjectKind::Function(_)
                     ) && key != crate::intern::SYM_LENGTH
-                        && !rt
-                            .interner
-                            .try_get(key)
-                            .is_some_and(|s| crate::value::parse_array_index_str(s).is_some()));
+                        && rt.interner.array_index(key).is_none());
                 if proto_cacheable_kind
                     && !obj.is_dict()
                     && obj.lookup_prop(&rt.shapes, key).is_none()
@@ -1629,10 +1627,7 @@ fn js_rt_set_prop_ic_slow(
                         script.fast_ics[ic_idx].insert_own(new_shape, prop.slot);
                     } else if extensible
                         && cur_proto.map_or(crate::runtime::PROP_IC_NO_PROTO, |p| p.0) == proto_raw
-                        && !rt
-                            .interner
-                            .try_get(key)
-                            .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
+                        && rt.interner.array_index(key).is_none()
                     {
                         // Validate that no prototype on the chain is exotic (e.g. Proxy /
                         // HostObject) or defines an accessor / non-writable property for `key`.

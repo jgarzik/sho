@@ -408,6 +408,8 @@ pub struct Runtime {
     tier_up_sample: u32,
     /// Stack of `script_id`s currently executing on the call stack (pinned from GC unload).
     pub active_scripts: Vec<u32>,
+    /// O(1) active-frame reference counts indexed by `script_id`.
+    active_script_counts: Vec<u32>,
     /// Stack of active `new.target` values for non-arrow calls/constructions (GC-rooted).
     pub new_target_stack: Vec<JsValue>,
     /// Registered ES module source code keyed by canonical specifier.
@@ -950,6 +952,7 @@ impl Runtime {
             reserved_aot_scripts: 0,
             tier_up_sample: 0,
             active_scripts: Vec::new(),
+            active_script_counts: Vec::new(),
             new_target_stack: Vec::new(),
             module_sources: HashMap::default(),
             module_records: HashMap::default(),
@@ -1428,6 +1431,37 @@ impl Runtime {
     pub fn inc_unoptimized_scripts(&mut self) {
         self.unoptimized_scripts = self.unoptimized_scripts.saturating_add(1);
         self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
+    }
+
+    /// Pushes `script_id` onto the active call stack with O(1) liveness count.
+    #[inline]
+    pub fn push_active_script(&mut self, script_id: u32) {
+        self.active_scripts.push(script_id);
+        let idx = script_id as usize;
+        if idx >= self.active_script_counts.len() {
+            self.active_script_counts.resize(idx + 1, 0);
+        }
+        self.active_script_counts[idx] += 1;
+    }
+
+    /// Pops the top `script_id` from the active call stack.
+    #[inline]
+    pub fn pop_active_script(&mut self) {
+        if let Some(script_id) = self.active_scripts.pop()
+            && let Some(c) = self.active_script_counts.get_mut(script_id as usize)
+        {
+            *c -= 1;
+        }
+    }
+
+    /// O(1) check whether `script_id` is currently active on the call stack.
+    #[inline]
+    pub fn is_script_active(&self, script_id: u32) -> bool {
+        self.active_script_counts
+            .get(script_id as usize)
+            .copied()
+            .unwrap_or(0)
+            != 0
     }
 
     /// Marks one dynamic script as promoted or unloaded.

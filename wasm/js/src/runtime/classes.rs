@@ -10,7 +10,7 @@ use crate::intern::{
     SYM_WRITABLE,
 };
 use crate::runtime::{GenStepOutcome, MAX_CALL_DEPTH, Runtime};
-use crate::value::{GcRef, GcRoot, JsResult, JsThrow, JsValue, parse_array_index_str};
+use crate::value::{GcRef, GcRoot, JsResult, JsThrow, JsValue};
 
 impl Runtime {
     // -----------------------------------------------------------------------
@@ -286,8 +286,7 @@ impl Runtime {
             return self.define_property_from_desc(obj_ref, sym, desc);
         }
         if let ObjectKind::Array(_) = &self.heap.get_object(obj_ref).kind
-            && !sym.is_symbol()
-            && let Some(idx) = parse_array_index_str(&self.interner.get(sym))
+            && let Some(idx) = self.interner.array_index(sym)
         {
             let (ext, frozen, len) = {
                 let obj = self.heap.get_object(obj_ref);
@@ -433,7 +432,7 @@ impl Runtime {
             return Err(JsThrow);
         }
         let env_ref = env.map_or(u32::MAX, |r| r.0);
-        self.active_scripts.push(script_id);
+        self.push_active_script(script_id);
         let rt_ptr = (self as *mut Runtime) as usize as u32;
         // SAFETY: `rt_ptr` points to this dormant `Runtime`, `table_slot` is a
         // validated compiled JS function, and `this_slot` + `args_base..args_base+argc`
@@ -449,7 +448,7 @@ impl Runtime {
                 env_ref,
             )
         };
-        self.active_scripts.pop();
+        self.pop_active_script();
         let result = self.shadow.get(ret_slot);
         self.shadow.pop_to(saved_sp);
         if status == 0 {
@@ -591,7 +590,7 @@ impl Runtime {
         if pushed_nt {
             self.new_target_stack.push(JsValue::UNDEFINED);
         }
-        self.active_scripts.push(cf.script_id);
+        self.push_active_script(cf.script_id);
         self.call_depth += 1;
         let env_raw = cf.env_raw;
         let script_id = cf.script_id;
@@ -698,7 +697,7 @@ impl Runtime {
         }
 
         self.call_depth -= 1;
-        self.active_scripts.pop();
+        self.pop_active_script();
         if pushed_nt {
             self.new_target_stack.pop();
         }
@@ -733,8 +732,7 @@ impl Runtime {
         if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
             if pushed_script {
                 let is_cross_entry = self.active_scripts.last().is_some_and(|&caller_sid| {
-                    caller_sid >= self.reserved_aot_scripts
-                        && !self.active_scripts.contains(&script_id)
+                    caller_sid >= self.reserved_aot_scripts && !self.is_script_active(script_id)
                 });
                 self.maybe_tier_up_script(script_id, is_cross_entry, 1);
             } else {
@@ -785,7 +783,7 @@ impl Runtime {
             self.new_target_stack.push(JsValue::UNDEFINED);
         }
         if pushed_script {
-            self.active_scripts.push(script_id);
+            self.push_active_script(script_id);
         }
         self.call_depth += 1;
         let env_ref = env.map_or(u32::MAX, |r| r.0);
@@ -807,7 +805,7 @@ impl Runtime {
         };
         self.call_depth -= 1;
         if pushed_script {
-            self.active_scripts.pop();
+            self.pop_active_script();
         }
         if !is_arrow {
             self.new_target_stack.pop();
@@ -854,7 +852,7 @@ impl Runtime {
             return Err(JsThrow);
         }
         let env_ref = env.map_or(u32::MAX, |r| r.0);
-        self.active_scripts.push(script_id);
+        self.push_active_script(script_id);
         let rt_ptr = (self as *mut Runtime) as usize as u32;
         // SAFETY: `rt_ptr` points to this dormant `Runtime`, and `table_slot`
         // was registered for a validated compiled JS function in `scripts[script_id]`.
@@ -869,7 +867,7 @@ impl Runtime {
                 env_ref,
             )
         };
-        self.active_scripts.pop();
+        self.pop_active_script();
         let result = self.shadow.get(ret_slot);
         self.shadow.pop_to(saved_sp);
         if status == 0 {

@@ -11,7 +11,7 @@ use crate::intern::{
 use crate::js_string::JsString;
 use crate::value::{
     GcRef, GcRoot, JsResult, JsThrow, JsValue, SymId, TAG_BIGINT, TAG_BOOL, TAG_OBJECT, TAG_STRING,
-    TAG_SYMBOL, number_to_array_index, parse_array_index_str, to_uint32,
+    TAG_SYMBOL, number_to_array_index, to_uint32,
 };
 
 use super::{Runtime, ToPrimitiveHint};
@@ -31,8 +31,8 @@ impl Runtime {
         self.note_obj_mutated(obj_ref, Some(key));
         let is_index = self
             .interner
-            .try_get(key)
-            .is_some_and(|s| parse_array_index_str(s).is_some());
+            .array_index(key)
+            .is_some();
         let (is_dict, shape, is_proto) = {
             let obj = self.heap.get_object(obj_ref);
             (obj.is_dict(), obj.shape, obj.is_proto)
@@ -116,8 +116,8 @@ impl Runtime {
         self.note_obj_mutated(obj_ref, Some(key));
         let is_index = self
             .interner
-            .try_get(key)
-            .is_some_and(|s| parse_array_index_str(s).is_some());
+            .array_index(key)
+            .is_some();
         let acc_attrs = PropertyAttrs::accessor(attrs.enumerable(), attrs.configurable());
         let (is_dict, shape, is_proto) = {
             let obj = self.heap.get_object(obj_ref);
@@ -329,9 +329,7 @@ impl Runtime {
                 let len = self.heap.get_string(s_ref).utf16_len();
                 return Ok(JsValue::from_number(len as f64));
             }
-            if let Some(key_str) = self.interner.try_get(key)
-                && let Some(idx) = parse_array_index_str(key_str)
-            {
+            if let Some(idx) = self.interner.array_index(key) {
                 let ch = self
                     .heap
                     .get_string(s_ref)
@@ -354,8 +352,7 @@ impl Runtime {
                     if key == SYM_LENGTH {
                         return Ok(JsValue::from_number(elems.len() as f64));
                     }
-                    if let Some(key_str) = self.interner.try_get(key)
-                        && let Some(idx) = parse_array_index_str(key_str)
+                    if let Some(idx) = self.interner.array_index(key)
                         && let Some(elem) = elems.get_val(idx)
                         && !elem.is_empty()
                     {
@@ -363,18 +360,14 @@ impl Runtime {
                     }
                 }
                 ObjectKind::TypedArray(_) => {
-                    if let Some(key_str) = self.interner.try_get(key)
-                        && let Some(idx) = parse_array_index_str(key_str)
-                    {
+                    if let Some(idx) = self.interner.array_index(key) {
                         return Ok(crate::typed_array::read_typed_array_elem(
                             self, obj_ref, idx,
                         ));
                     }
                 }
                 ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
-                    if let Some(key_str) = self.interner.try_get(key)
-                        && let Some(idx) = parse_array_index_str(key_str)
-                    {
+                    if let Some(idx) = self.interner.array_index(key) {
                         let s_ref = inner.as_string_ref().unwrap();
                         let ch = self
                             .heap
@@ -427,8 +420,7 @@ impl Runtime {
                         if key == SYM_LENGTH {
                             return Ok(JsValue::from_number(elems.len() as f64));
                         }
-                        if let Some(key_str) = self.interner.try_get(key)
-                            && let Some(idx) = parse_array_index_str(key_str)
+                        if let Some(idx) = self.interner.array_index(key)
                             && let Some(elem) = elems.get_val(idx)
                             && !elem.is_empty()
                         {
@@ -436,9 +428,7 @@ impl Runtime {
                         }
                     }
                     ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
-                        if let Some(key_str) = self.interner.try_get(key)
-                            && let Some(idx) = parse_array_index_str(key_str)
-                        {
+                        if let Some(idx) = self.interner.array_index(key) {
                             let s_ref = inner.as_string_ref().unwrap();
                             if let Some(ch_s) = self
                                 .heap
@@ -451,9 +441,7 @@ impl Runtime {
                         }
                     }
                     ObjectKind::TypedArray(_) => {
-                        if let Some(key_str) = self.interner.try_get(key)
-                            && let Some(idx) = parse_array_index_str(key_str)
-                        {
+                        if let Some(idx) = self.interner.array_index(key) {
                             return Ok(crate::typed_array::read_typed_array_elem(
                                 self, obj_ref, idx,
                             ));
@@ -676,8 +664,7 @@ impl Runtime {
             let is_str_prop = key == SYM_LENGTH
                 || self
                     .interner
-                    .try_get(key)
-                    .and_then(parse_array_index_str)
+                    .array_index(key)
                     .is_some_and(|idx| idx < self.heap.get_string(s_ref).utf16_len());
             if is_str_prop {
                 if strict {
@@ -695,9 +682,7 @@ impl Runtime {
         if matches!(
             self.heap.get_object(obj_ref).kind,
             ObjectKind::TypedArray(_)
-        ) && let Some(key_str) = self.interner.try_get(key)
-            && let Some(idx) = parse_array_index_str(key_str)
-        {
+        ) && let Some(idx) = self.interner.array_index(key) {
             crate::typed_array::write_typed_array_elem(self, obj_ref, idx, new_val)?;
             return Ok(true);
         }
@@ -761,9 +746,7 @@ impl Runtime {
                 }
                 return Ok(true);
             }
-            if let Some(key_str) = self.interner.try_get(key)
-                && let Some(idx) = parse_array_index_str(key_str)
-            {
+            if let Some(idx) = self.interner.array_index(key) {
                 let has_own_desc = {
                     let o = self.heap.get_object(obj_ref);
                     o.has_index_props && o.lookup_prop(&self.shapes, key).is_some()
@@ -1252,9 +1235,7 @@ impl Runtime {
                 }
                 return Ok(false);
             }
-            if let Some(key_str) = self.interner.try_get(key)
-                && let Some(idx) = parse_array_index_str(key_str)
-            {
+            if let Some(idx) = self.interner.array_index(key) {
                 let non_configurable = {
                     let o = self.heap.get_object(obj_ref);
                     o.frozen_elements || o.sealed_elements
@@ -1317,24 +1298,21 @@ impl Runtime {
             if key == SYM_LENGTH {
                 return true;
             }
-            if let Some(key_str) = self.interner.try_get(key)
-                && let Some(idx) = parse_array_index_str(key_str)
+            if let Some(idx) = self.interner.array_index(key)
                 && elems.get_val(idx).is_some_and(|v| !v.is_empty())
             {
                 return true;
             }
         }
         if let ObjectKind::TypedArray(ta) = &obj.kind
-            && let Some(key_str) = self.interner.try_get(key)
-            && let Some(idx) = parse_array_index_str(key_str)
+            && let Some(idx) = self.interner.array_index(key)
             && idx < crate::typed_array::typed_array_effective_len(&self.heap, *ta)
         {
             return true;
         }
         if let ObjectKind::BoxedPrimitive(inner) = obj.kind
             && let Some(s_ref) = inner.as_string_ref()
-            && let Some(key_str) = self.interner.try_get(key)
-            && let Some(idx) = parse_array_index_str(key_str)
+            && let Some(idx) = self.interner.array_index(key)
             && idx < self.heap.get_string(s_ref).utf16_len()
         {
             return true;
@@ -1782,9 +1760,7 @@ impl Runtime {
             }
             if sym.is_symbol() {
                 sym_props.push(sym);
-            } else if let Some(s) = self.interner.try_get(sym)
-                && let Some(idx) = parse_array_index_str(s)
-            {
+            } else if let Some(idx) = self.interner.array_index(sym) {
                 idx_props.push((idx, sym));
                 idx_unsorted = true;
             } else {
@@ -1808,8 +1784,7 @@ impl Runtime {
                 if p.key.is_symbol() {
                     sym_props.push(p.key);
                 } else if check_idx
-                    && let Some(s) = self.interner.try_get(p.key)
-                    && let Some(idx) = parse_array_index_str(s)
+                    && let Some(idx) = self.interner.array_index(p.key)
                 {
                     idx_props.push((idx, p.key));
                     idx_unsorted = true;
@@ -1919,9 +1894,7 @@ impl Runtime {
             if sym.is_symbol() || !seen_sym.insert(sym) {
                 continue;
             }
-            if let Some(s) = self.interner.try_get(sym)
-                && let Some(idx) = parse_array_index_str(s)
-            {
+            if let Some(idx) = self.interner.array_index(sym) {
                 if seen_idx.insert(idx) {
                     idx_keys.push((idx, self.interner.get_js_string(sym)));
                 }
@@ -1941,10 +1914,7 @@ impl Runtime {
                 if !seen_sym.insert(p.key) {
                     return;
                 }
-                if check_idx
-                    && let Some(s) = self.interner.try_get(p.key)
-                    && let Some(idx) = parse_array_index_str(s)
-                {
+                if check_idx && let Some(idx) = self.interner.array_index(p.key) {
                     if seen_idx.insert(idx) {
                         idx_keys.push((idx, self.interner.get_js_string(p.key)));
                     }
@@ -2053,9 +2023,7 @@ impl Runtime {
             }
             if sym.is_symbol() {
                 sym_keys.push(sym);
-            } else if let Some(s) = self.interner.try_get(sym)
-                && let Some(idx) = parse_array_index_str(s)
-            {
+            } else if let Some(idx) = self.interner.array_index(sym) {
                 if seen_idx.insert(idx) {
                     idx_keys.push((idx, sym));
                 }
@@ -2077,8 +2045,7 @@ impl Runtime {
                 if p.key.is_symbol() {
                     sym_keys.push(p.key);
                 } else if check_idx
-                    && let Some(s) = self.interner.try_get(p.key)
-                    && let Some(idx) = parse_array_index_str(s)
+                    && let Some(idx) = self.interner.array_index(p.key)
                 {
                     if seen_idx.insert(idx) {
                         idx_keys.push((idx, p.key));
@@ -2259,9 +2226,7 @@ impl Runtime {
                 }
                 return Ok(true);
             }
-            if let Some(key_str) = self.interner.try_get(key)
-                && let Some(idx) = parse_array_index_str(key_str)
-            {
+            if let Some(idx) = self.interner.array_index(key) {
                 let value = if has_value {
                     self.get_property_sym(desc, SYM_VALUE)?
                 } else {
@@ -2451,8 +2416,7 @@ impl Runtime {
                     );
                     return d;
                 }
-                if let Some(key_str) = self.interner.try_get(key)
-                    && let Some(idx) = parse_array_index_str(key_str)
+                if let Some(idx) = self.interner.array_index(key)
                     && let Some(val) = elems.get_val(idx)
                     && !val.is_empty()
                 {
@@ -2481,8 +2445,7 @@ impl Runtime {
                 }
             }
             if let ObjectKind::TypedArray(ta) = &self.heap.get_object(obj_ref).kind
-                && let Some(key_str) = self.interner.try_get(key)
-                && let Some(idx) = parse_array_index_str(key_str)
+                && let Some(idx) = self.interner.array_index(key)
                 && idx < crate::typed_array::typed_array_effective_len(&self.heap, *ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
@@ -2542,8 +2505,7 @@ impl Runtime {
                     );
                     return d;
                 }
-                if let Some(key_str) = self.interner.try_get(key)
-                    && let Some(idx) = parse_array_index_str(key_str)
+                if let Some(idx) = self.interner.array_index(key)
                     && let Some(cu) = self.heap.get_string(sr).code_unit_at(idx)
                 {
                     let mut rt = self.inhibit_gc();
@@ -2577,8 +2539,7 @@ impl Runtime {
         let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
         if slot.is_empty() {
             if let ObjectKind::TypedArray(ta) = &self.heap.get_object(obj_ref).kind
-                && let Some(key_str) = self.interner.try_get(key)
-                && let Some(idx) = parse_array_index_str(key_str)
+                && let Some(idx) = self.interner.array_index(key)
                 && idx < crate::typed_array::typed_array_effective_len(&self.heap, *ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
@@ -2638,8 +2599,7 @@ impl Runtime {
                     );
                     return d;
                 }
-                if let Some(key_str) = self.interner.try_get(key)
-                    && let Some(idx) = parse_array_index_str(key_str)
+                if let Some(idx) = self.interner.array_index(key)
                     && let Some(cu) = self.heap.get_string(sr).code_unit_at(idx)
                 {
                     let mut rt = self.inhibit_gc();

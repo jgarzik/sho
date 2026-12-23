@@ -71,9 +71,9 @@ impl Runtime {
         } else {
             let saved_sp = self.shadow.sp();
             self.root_push(JsValue::from_object(fn_ref))?;
-            self.active_scripts.push(parent_script_id);
+            self.push_active_script(parent_script_id);
             let res = crate::vm::try_compile_lazy_entry(self, parent_script_id, lazy_idx);
-            self.active_scripts.pop();
+            self.pop_active_script();
             self.shadow.pop_to(saved_sp);
             match res {
                 None => return Ok(None),
@@ -207,9 +207,9 @@ impl Runtime {
             // Pin `fn_ref` and `parent_script_id` across compilation/GC retry.
             let saved_sp = self.shadow.sp();
             self.root_push(JsValue::from_object(fn_ref))?;
-            self.active_scripts.push(parent_script_id);
+            self.push_active_script(parent_script_id);
             let res = hook(self, parent_script_id, lazy_idx);
-            self.active_scripts.pop();
+            self.pop_active_script();
             self.shadow.pop_to(saved_sp);
             res?
         };
@@ -283,7 +283,7 @@ impl Runtime {
                 .to_bits();
             let a1 = args.get(1).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
             let a2 = args.get(2).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
-            self.active_scripts.push(script_id);
+            self.push_active_script(script_id);
             self.call_depth += 1;
             let rt_ptr = self as *mut Runtime as usize as u32;
             // SAFETY: `fast_table_slot` was produced by the compiler for `fast_arity`,
@@ -302,7 +302,7 @@ impl Runtime {
                 )
             };
             self.call_depth -= 1;
-            self.active_scripts.pop();
+            self.pop_active_script();
             self.shadow.pop_to(saved_sp);
             if raw == crate::value::V_EMPTY {
                 return Err(JsThrow);
