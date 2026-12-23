@@ -520,5 +520,24 @@ mod tests {
                 .is_some(),
             "provably small loops should remain eligible for Tier-0 bytecode"
         );
+
+        // Global var/function declarations in Tier-0 match WASM configurability (`delete` succeeds).
+        assert_eq!(
+            eval_tier0(
+                &mut rt,
+                "var tier0_cfg_var = 1; function tier0_cfg_fn() { return 2; } \
+                 Object.getOwnPropertyDescriptor(globalThis, 'tier0_cfg_var').configurable && \
+                 Object.getOwnPropertyDescriptor(globalThis, 'tier0_cfg_fn').configurable"
+            )
+            .as_bool(),
+            Some(true)
+        );
+
+        // Lazy function `.length` stops at the first default parameter per ECMA-262 15.2.4.
+        let pad = " ".repeat(9000);
+        let def_src = format!(
+            "{pad}function withDefaults(a, b = 1, c) {{ let x = 1; let y = 2; let z = 3; return a + b + x + y + z; }} withDefaults.length;"
+        );
+        assert_eq!(eval_tier0(&mut rt, &def_src).as_int(), Some(1));
     }
 }

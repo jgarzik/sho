@@ -3301,7 +3301,7 @@ fn background_osr_executes_pinned_locals_nested_loops_multivalue_grow_and_traps(
         .instantiate(Arc::clone(&t1_ref), &Imports::new())
         .unwrap();
     let grow_res = grow_osr
-        .call(grow_id, "caller_after_grow", &[Val::I32(4_000_000)])
+        .call(grow_id, "caller_after_grow", &[Val::I32(15_000_000)])
         .unwrap();
     assert_eq!(grow_res, vec![Val::I32(7777)]);
     assert!(grow_osr.osr_entries() >= 1, "expected grow_loop OSR");

@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<style>
+* { box-sizing: border-box } body { margin: 0; font: 14px/1.4 "Liberation Sans" }
+.row { display: flex; flex-wrap: wrap; margin: 0 -8px } .col { padding: 0 8px; flex: 0 0 50%; max-width: 50% }
+.media { display: flex; align-items: flex-start; gap: 12px; padding: 8px; border: 1px solid #aaa }
+.media img { width: 48px; height: 48px; background: #9bd } .grow { flex: 1; min-width: 0 }
+.trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.abs { position: relative; padding-top: 25%; background: #eee } .abs > div { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center }
+.btn { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border: 1px solid }
+.holy { display: flex; flex-direction: column; min-height: 200px } .holy > .mid { flex: 1; display: flex } .holy .c { flex: 1; background: #def }
+</style>
+<div style="padding: 10px"><div class="row"><div class="col"><div class="media"><img><div class="grow"><div class="trunc">A very long title that must be truncated because it does not fit</div><small>meta text</small></div></div></div><div class="col"><div class="media"><img><div class="grow">short</div><button class="btn">Go</button></div></div><div class="col">third</div></div></div>
+<div class="row" style="margin: 0"><div class="col"><div class="abs"><div>ratio</div></div></div><div class="col"><a class="btn"><span>icon</span> label</a> <a class="btn">other</a></div></div>
+<div class="holy"><header>top</header><div class="mid"><nav style="width: 100px">nav</nav><div class="c">content<div style="height: 100%">x</div></div><aside style="flex: 0 0 80px">side</aside></div><footer>bottom</footer></div>
+<div style="display: grid; grid-template-columns: 200px 1fr; gap: 10px"><div style="display: flex; flex-direction: column"><span>a</span><span style="margin-top: auto">b</span></div><div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 6px"><div>1</div><div>2<br>2</div><div>3</div><div>4</div><div>5</div><div>6</div></div></div>
+<div style="display: flex"><div style="display: flex; flex-direction: column; flex: 1"><div style="display: flex"><div style="flex: 1">deep</div><div>deeper</div></div></div><div style="width: 30%">thirty percent</div></div>
+<div style="display: flex; height: 80px"><div style="overflow: auto; flex: 1"><div style="height: 200px">scroll content</div></div><div style="flex: 1; display: grid; place-items: center"><span>center</span></div></div>
+<div style="display: flex; flex-direction: column; align-items: center"><p style="margin: 5px">centered paragraph</p><div style="width: 100%; max-width: 300px; background: #eee">limited</div></div>
+<div style="display: inline-block; vertical-align: top; width: 33%">a<br>b</div><div style="display: inline-block; width: 33%">c</div><div style="display: inline-block; width: 33%">d</div>

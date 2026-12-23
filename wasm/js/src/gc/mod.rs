@@ -120,6 +120,10 @@ pub struct Heap {
     remembered_objects: Vec<GcRef>,
     remembered_envs: Vec<GcRef>,
     remembered_accessors: Vec<GcRef>,
+    /// Value-level write-barrier log for O(1) incremental recording of young
+    /// refs written into large tenured containers (`Map`, `Set`, `Array`)
+    /// without rescanning the entire container on every minor GC.
+    remembered_roots: Vec<GcRoot>,
     /// Tenured weak containers (`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`)
     /// checked during minor GC for ephemeron liveness and dead-young pruning.
     old_weak_objects: Vec<GcRef>,
@@ -192,6 +196,7 @@ impl Heap {
             remembered_objects: Vec::new(),
             remembered_envs: Vec::new(),
             remembered_accessors: Vec::new(),
+            remembered_roots: Vec::new(),
             old_weak_objects: Vec::new(),
             old_weak_dirty: false,
             old_host_objects: Vec::new(),
@@ -456,6 +461,49 @@ impl Heap {
         obj
     }
 
+    /// Returns mutable access to an object WITHOUT arming the coarse
+    /// whole-object remembered set. Callers that write new `JsValue` references
+    /// into a tenured container MUST call [`Heap::remember_value`] for each
+    /// written value when [`Heap::is_object_old`] is true.
+    #[inline]
+    pub fn get_object_mut_unbarriered(&mut self, r: GcRef) -> &mut JsObject {
+        self.objects.get_mut(r)
+    }
+
+    #[inline]
+    fn is_root_old(&self, root: GcRoot) -> bool {
+        match root {
+            GcRoot::Object(r) => self.objects.is_old(r),
+            GcRoot::String(r) => self.strings.is_old(r),
+            GcRoot::Env(r) => self.envs.is_old(r),
+            GcRoot::BigInt(r) => self.bigints.is_old(r),
+            GcRoot::Accessor(r) => self.accessors.is_old(r),
+        }
+    }
+
+    /// Value-level generational write barrier: records a young GC reference
+    /// written into a tenured container in O(1) without rescanning the whole
+    /// container during minor GC.
+    #[inline]
+    pub fn remember_value(&mut self, val: JsValue) {
+        if let Some(root) = val.as_gc_root()
+            && !self.is_root_old(root)
+        {
+            self.remembered_roots.push(root);
+        }
+    }
+
+    /// Value-level generational write barrier for a slice of values written
+    /// into a container when `is_old` is true.
+    #[inline]
+    pub fn remember_values_if_old(&mut self, is_old: bool, vals: &[JsValue]) {
+        if is_old {
+            for &v in vals {
+                self.remember_value(v);
+            }
+        }
+    }
+
     #[inline]
     pub fn get_env(&self, r: GcRef) -> &JsEnv {
         self.envs.get(r)
@@ -655,7 +703,12 @@ impl Heap {
             self.mark_young_root(root, &mut worklist);
         }
 
-        // 2. Trace old->young edges from the remembered set and re-arm barriers.
+        // 2. Trace old->young edges from the remembered sets and re-arm barriers.
+        let rem_roots: Vec<GcRoot> = std::mem::take(&mut self.remembered_roots);
+        for root in rem_roots {
+            self.mark_young_root(root, &mut worklist);
+        }
+
         let rem_objs: Vec<GcRef> = std::mem::take(&mut self.remembered_objects);
         for r in rem_objs {
             children.clear();
@@ -1209,6 +1262,7 @@ impl Heap {
         self.remembered_objects.clear();
         self.remembered_envs.clear();
         self.remembered_accessors.clear();
+        self.remembered_roots.clear();
         self.old_weak_objects.clear();
         self.old_host_objects.clear();
 
@@ -2076,5 +2130,46 @@ mod tests {
             live_ids.contains(&77),
             "expected lazy_owner_script_id 77 to be reported live, got {live_ids:?}"
         );
+    }
+
+    #[test]
+    fn value_level_write_barrier_keeps_large_tenured_containers_out_of_object_rescan() {
+        let mut heap = Heap::new();
+        heap.gc_stress = false;
+        let mut map_obj = JsObject::new_ordinary(None);
+        map_obj.kind = ObjectKind::Map(Box::default());
+        let map_ref = heap.alloc_object(map_obj);
+        let roots = [GcRoot::Object(map_ref)];
+
+        // Promote the Map to old generation.
+        heap.collect_minor(&roots, &[]);
+        assert!(heap.is_object_old(map_ref));
+        assert_eq!(heap.get_object(map_ref).gc_barrier, 1);
+
+        // Allocate a young value and store it using the O(1) value-level barrier.
+        let young_val_ref = heap.alloc_object(JsObject::new_ordinary(None));
+        let young_val = JsValue::from_object(young_val_ref);
+        assert!(!heap.is_object_old(young_val_ref));
+
+        let is_old = heap.is_object_old(map_ref);
+        if let ObjectKind::Map(m) = &mut heap.get_object_mut_unbarriered(map_ref).kind {
+            m.entries.push(Some((JsValue::from_i32(1), young_val)));
+            m.live_len += 1;
+        }
+        if is_old {
+            heap.remember_value(JsValue::from_i32(1));
+            heap.remember_value(young_val);
+        }
+
+        // The tenured Map was NOT placed on the coarse whole-object rescan list.
+        assert!(heap.remembered_objects.is_empty());
+        assert_eq!(heap.get_object(map_ref).gc_barrier, 1);
+        assert_eq!(heap.remembered_roots.len(), 1);
+
+        // Minor GC marks & promotes the young value via `remembered_roots`.
+        heap.collect_minor(&roots, &[]);
+        assert!(heap.is_object_live(young_val_ref));
+        assert!(heap.is_object_old(young_val_ref));
+        assert!(heap.remembered_roots.is_empty());
     }
 }

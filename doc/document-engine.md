@@ -1,7 +1,7 @@
 # Document engine interfaces
 
-The document engine consists of three standalone, zero-dependency `shomado`
-WebAssembly components under `wasm/dom`, `wasm/html`, and `wasm/css`. Build
+The document engine consists of three standalone `shomado` WebAssembly
+components with no external dependencies under `wasm/dom`, `wasm/html`, and `wasm/css`. Build
 and instantiate `wasm/dom` first, then link `wasm/html` and `wasm/css` against
 the `"dom"` instance inside one `shoken::Store`.
 
@@ -132,8 +132,30 @@ expansion steps, `:root`-based `rem` resolution, and a bounded per-node style
 cache invalidated from `dom_revision()` / `dom_change()`. `css_clear_cache`,
 `css_unsupported`, `css_free`, and `css_live_count` manage cache and lifetime.
 
-Grammar and computed-value coverage are partial; unsupported declarations and
-at-rules increment `css_unsupported` without trapping.
+`css_viewport(sheet, width, height)` sets both viewport axes for media queries
+and viewport units. `css_ua_sheet()` returns a new sheet holding the default
+user-agent stylesheet (`wasm/css/src/ua.css`); adopt it at origin `0`.
+Presentational attributes such as `width`, `bgcolor`, and `cellpadding`
+participate as author declarations below every author rule.
+
+Bulk reads avoid one string round trip per property. Stage newline-separated
+longhand names and call `css_property_set()` to obtain a set handle (release it
+with `css_property_set_free`). `css_styles(sheet, node, pseudo, set)` then
+writes a `[tag: u8][len: u16 le][value]` record for each property whose computed
+value is not initial, where `tag` is the position in the set. Records are
+canonical: elements with equal styles produce equal bytes, so a consumer can
+intern whole styles. `pseudo` selects the element (`0`), `::before` (`1`),
+`::after` (`2`), `::marker` (`3`), or `::placeholder` (`4`), and `-4` reports
+that no rule styles the pseudo-element.
+
+Declarations are validated when parsed, so an unknown keyword or malformed
+shorthand never shadows the supported fallback written before it. Dropped
+declarations and at-rules increment `css_unsupported` without trapping.
+Computed lengths are pixels; percentages that need layout stay symbolic, as in
+`calc(50% - 10px)`. Keywords, function names, and units compute to lower case;
+strings, URLs, `[line names]`, and other names chosen by the author keep
+theirs. Not implemented: `counter()`, `@import`, `@font-face`,
+animations, and vertical writing modes.
 
 ## Compliance fixtures
 

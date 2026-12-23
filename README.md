@@ -83,12 +83,18 @@ Cargo dependencies on `wasm32`, linked inside `shoken` or embedded via AOT.
   shapes, and a unified WASI 0.1 / 0.2 / 0.3 Component Model runtime.
 - **Document engine (`wasm/dom`, `wasm/html`, `wasm/css`):** Linked DOM tree,
   Shadow DOM, MutationObserver, WHATWG HTML5 streaming tokenizer/tree builder,
-  and Selectors Level 4 cascade with incremental computed-style caching.
+  and Selectors Level 4 cascade with shorthands, Media Queries 4, and
+  incremental computed-style caching.
+- **Visual pipeline (`wasm/layout`, `wasm/font`, `wasm/image`, `wasm/raster`):**
+  Sandboxed CSS layout (flow, inline, flex, grid, table, hit testing),
+  TrueType/OpenType/WOFF/WOFF2 font shaping and outlines, PNG/APNG/JPEG/GIF/
+  WebP/BMP/ICO decoding, and tile-pure RGBA8 rasterization + PNG encoding.
 - **Text & pattern engines (`wasm/unicode`, `wasm/regexp`):** Unicode 17.0.0
   property/case-folding tables and an ES2025 RegExp bytecode VM with `v`-flag
   set operations and strict DoS budgets.
-- **Shared `#![no_std]` wire crates (`wasm/abi`, `wasm/guest`, `wasm/http`):**
-  Single source of truth for ring, broker, SHCP, DOM, and HTTP/1.1 contracts.
+- **Shared wire-contract crates (`wasm/abi`, `wasm/guest`, `wasm/http`,
+  `wasm/gfx`):** Single source of truth for ring, broker, SHCP, DOM, HTTP/1.1,
+  display-list, color, and glyph/outline contracts.
 
 ### `shojs` — fast, sandboxable Node.js and WASI CLI runtime
 
@@ -179,6 +185,15 @@ target/release/websho https://example.com --query 'h1'
 target/release/websho --listen 127.0.0.1:9222 --auth-token "$TOKEN"
 ```
 
+### Render a local HTML file to a PNG
+
+Parse, style, lay out, shape fonts, decode images, and rasterize each in its own
+sandboxed `shomado` module:
+
+```bash
+cargo run --release --example html_to_png -- page.html page.png 1024
+```
+
 ### Embed `shoken` in Rust
 
 ```rust
@@ -221,6 +236,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the unified check runner
 | Benchmarks & Node.js A/B harness | [doc/benchmark.md](doc/benchmark.md) |
 | Open milestones & priorities | [doc/roadmap.md](doc/roadmap.md) |
 | Document engine (`dom`/`html`/`css`) | [doc/document-engine.md](doc/document-engine.md) |
+| Visual pipeline (`layout`/`font`/`image`/`raster`) | [doc/visual-pipeline.md](doc/visual-pipeline.md) |
 | Building `shomado` `.wasm` modules | [doc/wasm-modules.md](doc/wasm-modules.md) |
 | Headless browser Protobuf v1 schema | [interfaces/websho/v1/browser.proto](interfaces/websho/v1/browser.proto) |
 | Agent rules & repo invariants | [AGENTS.md](AGENTS.md) |

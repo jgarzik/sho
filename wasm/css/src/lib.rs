@@ -8,12 +8,20 @@
 #[cfg(target_arch = "wasm32")]
 mod abi;
 pub mod dom_bridge;
+mod hints;
+mod media;
 pub mod properties;
 pub mod selector;
 pub mod sheet;
+mod shorthand;
+mod value;
 
-pub use selector::{Selector, Specificity};
-pub use sheet::{Origin, RegisteredProperty, Sheet};
+pub use selector::{Pseudo, Selector, Specificity};
+pub use sheet::{Origin, PropertySet, RegisteredProperty, Sheet};
+
+/// Default user-agent stylesheet: the HTML Standard rendering section with
+/// Chromium's form-control styling. Adopt it at [`Origin::UserAgent`].
+pub const UA_CSS: &str = include_str!("ua.css");
 
 /// Finds the byte offset of the first top-level occurrence of any delimiter in
 /// `ends` without splitting inside quoted strings, escapes, or `(...)`/`[...]`/`{...}`.
@@ -77,7 +85,7 @@ pub(crate) fn split_top_level(s: &str, delim: char) -> impl Iterator<Item = &str
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use crate::dom_bridge::{Dom, DomError, Namespace, NodeKind, PeerResult};
-    use crate::{Selector, Sheet, Specificity};
+    use crate::{PropertySet, Pseudo, Selector, Sheet, Specificity};
 
     #[test]
     fn selectors_and_specificity_tuple() -> PeerResult<()> {
@@ -155,7 +163,7 @@ mod tests {
         assert_eq!(sheet.get(&dom, a, "width")?, "40px");
         assert_eq!(sheet.get(&dom, a, "border-top-color")?, "rgb(1, 2, 3)");
         assert_eq!(sheet.get(&dom, a, "border-right-color")?, "rgb(255, 0, 0)");
-        assert_eq!(sheet.get(&dom, a, "margin-top")?, "calc(10px + 5px)");
+        assert_eq!(sheet.get(&dom, a, "margin-top")?, "15px");
         assert_eq!(sheet.get(&dom, a, "margin-left")?, "2px");
         // Unlayered `opacity: .75` beats layered rules.
         assert_eq!(sheet.get(&dom, a, "opacity")?, "0.75");
@@ -356,6 +364,177 @@ mod tests {
         // CSS `\0` escape maps to U+FFFD, not NUL.
         dom.attr(leaf, "data-z", Some("\u{FFFD}"))?;
         assert!(Selector::parse(r#"[data-z="\0"]"#)?.matches(&dom, leaf, 0)?);
+        Ok(())
+    }
+
+    fn element(dom: &mut Dom, parent: i64, tag: &str, attrs: &[(&str, &str)]) -> PeerResult<i64> {
+        let node = dom.create(NodeKind::Element, Namespace::Html, tag)?;
+        for (k, v) in attrs {
+            dom.attr(node, k, Some(v))?;
+        }
+        if parent != 0 {
+            dom.insert(parent, node, 0)?;
+        }
+        Ok(node)
+    }
+
+    #[test]
+    fn invalid_declarations_keep_the_supported_fallback() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let div = element(&mut dom, 0, "div", &[("style", "color: red; color: bogus")])?;
+        let mut s = Sheet::parse(
+            "div { display: flex; display: -ms-grid; margin: 1px; margin: 1px bogus; \
+                   --w: bogus; height: 5px; height: var(--w); \
+                   --p: 1px 2px; padding: var(--p); }",
+        )?;
+        assert_eq!(s.unsupported, 2);
+        assert_eq!(s.get(&dom, div, "color")?, "rgb(255, 0, 0)");
+        assert_eq!(s.get(&dom, div, "display")?, "flex");
+        assert_eq!(s.get(&dom, div, "margin-left")?, "1px");
+        // Invalid only after substitution, so the declaration still won.
+        assert_eq!(s.get(&dom, div, "height")?, "auto");
+        assert_eq!(s.get(&dom, div, "padding-right")?, "2px");
+        Ok(())
+    }
+
+    #[test]
+    fn logical_properties_follow_direction() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let outer = element(&mut dom, 0, "div", &[("dir", "rtl")])?;
+        let inner = element(&mut dom, outer, "p", &[])?;
+        let mut s = Sheet::parse(
+            "[dir=rtl] { direction: rtl } p { margin-inline-start: 7px; inline-size: 9px }",
+        )?;
+        assert_eq!(s.get(&dom, inner, "margin-right")?, "7px");
+        assert_eq!(s.get(&dom, inner, "margin-left")?, "0px");
+        assert_eq!(s.get(&dom, inner, "margin-inline-start")?, "7px");
+        assert_eq!(s.get(&dom, inner, "width")?, "9px");
+        Ok(())
+    }
+
+    #[test]
+    fn ua_sheet_hints_and_monospace_sizes() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let body = element(&mut dom, 0, "body", &[("bgcolor", "ff6600")])?;
+        let table = element(
+            &mut dom,
+            body,
+            "table",
+            &[("cellpadding", "4"), ("width", "85%")],
+        )?;
+        let tr = element(&mut dom, table, "tr", &[("valign", "top")])?;
+        let td = element(&mut dom, tr, "td", &[])?;
+        let pre = element(&mut dom, body, "pre", &[])?;
+        let code = element(&mut dom, pre, "code", &[("style", "font-size: 2em")])?;
+        let fixed = element(&mut dom, body, "div", &[("style", "font-size: 20px")])?;
+        let kbd = element(&mut dom, fixed, "kbd", &[])?;
+
+        let ua = Sheet::parse(crate::UA_CSS)?;
+        assert_eq!(ua.unsupported, 0, "the UA sheet must be fully understood");
+        let mut s = Sheet::parse("table { width: 50% }")?;
+        s.adopted.push((crate::Origin::UserAgent, ua.source));
+        s.rebuild()?;
+        for (node, key, want) in [
+            (body, "background-color", "rgb(255, 102, 0)"),
+            (body, "margin-top", "8px"),
+            (table, "width", "50%"),
+            (td, "padding-left", "4px"),
+            (td, "vertical-align", "top"),
+            (pre, "font-size", "13px"),
+            (code, "font-size", "26px"),
+            // An absolute size anywhere above disables the 13px default.
+            (kbd, "font-size", "20px"),
+        ] {
+            assert_eq!(s.get(&dom, node, key)?, want, "{key}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_styles_are_canonical_and_skip_initial_values() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let div = element(&mut dom, 0, "div", &[("title", "T\"")])?;
+        let twin = element(&mut dom, 0, "div", &[])?;
+        let mut s = Sheet::parse(
+            "div { width: 5px; display: inline; border-left: solid red; border-top-width: 9px } \
+             div::before { content: \"a\\62 \" attr(title); width: 1em } \
+             div:after { color: blue }",
+        )?;
+        let set = PropertySet::parse(
+            "width\ndisplay\nborder-left-width\nborder-left-style\nborder-top-width\ncontent\ncolor",
+        )?;
+        let mut read = |node, pseudo| -> PeerResult<Vec<(u8, String)>> {
+            let mut out = Vec::new();
+            s.styles(&dom, node, pseudo, &set, &mut out)?;
+            let (mut rest, mut records) = (&out[..], Vec::new());
+            while let [tag, a, b, tail @ ..] = rest {
+                let n = u16::from_le_bytes([*a, *b]) as usize;
+                records.push((*tag, String::from_utf8_lossy(&tail[..n]).into_owned()));
+                rest = &tail[n..];
+            }
+            Ok(records)
+        };
+        let own = |v: &[(u8, &str)]| -> Vec<(u8, String)> {
+            v.iter().map(|(t, s)| (*t, (*s).to_owned())).collect()
+        };
+        let div_style = read(div, None)?;
+        assert_eq!(div_style, own(&[(3, "solid"), (2, "3px"), (0, "5px")]));
+        assert_eq!(div_style, read(twin, None)?);
+        assert_eq!(
+            read(div, Some(Pseudo::Before))?,
+            own(&[(5, "\"abT\\\"\""), (0, "16px")])
+        );
+        assert_eq!(
+            read(div, Some(Pseudo::After))?,
+            own(&[(6, "rgb(0, 0, 255)")])
+        );
+        assert_eq!(read(div, Some(Pseudo::Marker)), Err(DomError::Missing));
+        assert!(PropertySet::parse("width\nbogus").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_attr_content_is_bounded() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let long = "x".repeat(500_000);
+        let div = element(&mut dom, 0, "div", &[("title", &long)])?;
+        let mut s = Sheet::parse(&format!(
+            "div::before {{ content: {} }}",
+            "attr(title) ".repeat(10_000)
+        ))?;
+        let mut out = Vec::new();
+        let set = PropertySet::parse("content")?;
+        s.styles(&dom, div, Some(Pseudo::Before), &set, &mut out)?;
+        assert!((8_000..65_536).contains(&out.len()), "{}", out.len());
+        Ok(())
+    }
+
+    #[test]
+    fn pseudo_elements_are_valid_only_on_the_subject() {
+        for ok in [
+            "a::before",
+            "a:AFTER",
+            "::-webkit-scrollbar",
+            "ul > li::marker",
+        ] {
+            assert!(Selector::parse(ok).is_ok(), "{ok}");
+        }
+        for bad in ["a::before b", ":not(::before)", "a::bogus", "a:before-x"] {
+            assert!(Selector::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn list_selectors_index_under_each_alternative() -> PeerResult<()> {
+        let keys = |s: &str| -> PeerResult<Vec<String>> {
+            let mut out = Vec::new();
+            Selector::parse(s)?.index_keys(&mut out);
+            Ok(out)
+        };
+        assert_eq!(keys("div :is(h1, .x, #y)")?, ["h1", ".x", "#y"]);
+        assert_eq!(keys(":is(h1, [z])")?, ["*"]);
+        assert_eq!(keys(":link")?, ["a", "area"]);
+        assert_eq!(keys("*.k")?, [".k"]);
         Ok(())
     }
 }

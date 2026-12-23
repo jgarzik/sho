@@ -90,10 +90,11 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
 
-    // Track shared ABI crates that guest WASM modules depend on.
+    // Track shared ABI/contract crates that guest WASM modules depend on.
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/abi");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/guest");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/http");
+    let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/gfx");
 
     build_and_emit_builtin(
         &manifest_dir,

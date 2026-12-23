@@ -1107,7 +1107,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let name_s = f.name.as_deref().unwrap_or("");
         let name_sym = self.mb.rt.interner.intern(name_s);
         let name_str_idx = self.mb.add_str_ascii(name_s)?;
-        let arity = u16::try_from(f.params.len()).ok()?;
+        let arity_usize = f
+            .params
+            .iter()
+            .take_while(|p| !matches!(p, Pattern::Default { .. }))
+            .count();
+        let arity = u16::try_from(arity_usize).ok()?;
         let mut flags = CompiledFnData::FLAG_LAZY;
         if f.is_strict || self.is_strict {
             flags |= CompiledFnData::FLAG_STRICT;
@@ -1693,7 +1698,7 @@ pub(crate) fn try_compile_program(
         let sym = fc.mb.intern_sym(vname)?;
         fc.emit(Op::DeclareGlobalVar {
             sym,
-            configurable: false,
+            configurable: true,
         });
     }
     for hf in top_funcs {
@@ -1701,7 +1706,7 @@ pub(crate) fn try_compile_program(
         let sym = fc.mb.intern_sym(fname)?;
         fc.emit(Op::DeclareGlobalVar {
             sym,
-            configurable: false,
+            configurable: true,
         });
         if hf.lazy.is_some() {
             let desc_idx = fc.register_lazy_func(hf, None)?;

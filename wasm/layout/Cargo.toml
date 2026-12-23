@@ -1,0 +1,32 @@
+[workspace]
+
+[package]
+name = "shomado-layout"
+version = "0.1.0"
+edition = "2024"
+description = "Sandboxed pure-Rust CSS layout, geometry queries, and hit testing for shomado"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sho-abi = { path = "../abi" }
+sho-gfx = { path = "../gfx" }
+sho-guest = { path = "../guest" }
+
+# On `wasm32-unknown-unknown` this crate imports its peers `"dom"`, `"css"`, and
+# `"font"` instead of linking them.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+shomado-css = { path = "../css" }
+shomado-dom = { path = "../dom" }
+shomado-font = { path = "../font" }
+shomado-html = { path = "../html" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

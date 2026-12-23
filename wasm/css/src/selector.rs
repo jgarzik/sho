@@ -66,6 +66,29 @@ enum AttrOp {
     Substring,
 }
 
+/// Generated-content pseudo-element whose style can be computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(i32)]
+pub enum Pseudo {
+    Before = 1,
+    After = 2,
+    Marker = 3,
+    Placeholder = 4,
+}
+
+impl Pseudo {
+    #[inline]
+    pub const fn from_i32(raw: i32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Before),
+            2 => Some(Self::After),
+            3 => Some(Self::Marker),
+            4 => Some(Self::Placeholder),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ListKind {
     Not,
@@ -96,7 +119,8 @@ enum SimpleTest {
         b: i64,
         filter: Vec<Selector>,
     },
-    PseudoElement,
+    /// Pseudo-element; `None` for one that parses but is never styled here.
+    PseudoElement(Option<Pseudo>),
     List {
         kind: ListKind,
         selectors: Vec<Selector>,
@@ -148,7 +172,7 @@ fn parse_ident(s: &mut &str) -> PeerResult<String> {
 }
 
 /// Unescapes CSS backslash escapes inside a quoted attribute value.
-fn unescape_css_string(mut s: &str) -> PeerResult<String> {
+pub(crate) fn unescape_css_string(mut s: &str) -> PeerResult<String> {
     if !s.contains('\\') {
         return Ok(s.to_owned());
     }
@@ -206,7 +230,7 @@ impl Selector {
             return Err(DomError::Limit);
         }
         let mut s = input.trim();
-        let mut parts = Vec::new();
+        let mut parts: Vec<(Combinator, Vec<SimpleTest>)> = Vec::new();
         let mut specificity = Specificity::ZERO;
         let mut combinator = Combinator::Descendant;
 
@@ -253,7 +277,15 @@ impl Selector {
                 }
             }
         }
-        if parts.is_empty() {
+        // Pseudo-elements are only valid on the subject of a top-level selector.
+        let last = parts.len().wrapping_sub(1);
+        let misplaced = parts.iter().enumerate().any(|(i, (_, tests))| {
+            (depth > 0 || i != last)
+                && tests
+                    .iter()
+                    .any(|t| matches!(t, SimpleTest::PseudoElement(_)))
+        });
+        if parts.is_empty() || misplaced {
             Err(DomError::Invalid)
         } else {
             Ok(Self { parts, specificity })
@@ -270,33 +302,84 @@ impl Selector {
                     SimpleTest::Pseudo { .. }
                         | SimpleTest::Host(_)
                         | SimpleTest::Nth { .. }
-                        | SimpleTest::PseudoElement
+                        | SimpleTest::PseudoElement(_)
                         | SimpleTest::List { .. }
                 )
             })
     }
 
-    /// Returns the rightmost index bucket key (`#id`, `.class`, `tag`, or `*`).
-    pub fn index_key(&self) -> String {
-        let Some((_, tests)) = self.parts.last() else {
-            return "*".to_owned();
-        };
+    /// Pseudo-element this selector styles, if any.
+    pub fn pseudo(&self) -> Option<Pseudo> {
+        let (_, tests) = self.parts.last()?;
+        tests.iter().find_map(|t| match t {
+            SimpleTest::PseudoElement(p) => *p,
+            _ => None,
+        })
+    }
+
+    /// Appends the index bucket keys (`#id`, `.class`, `tag`, or `*`) under
+    /// which every element matching the rightmost compound can be found.
+    pub fn index_keys(&self, out: &mut Vec<String>) {
+        let tests = self.parts.last().map_or(&[][..], |(_, tests)| tests);
         for test in tests {
             match test {
-                SimpleTest::Id(id) => return format!("#{id}"),
-                SimpleTest::Class(class) => return format!(".{class}"),
+                SimpleTest::Id(id) => return out.push(format!("#{id}")),
+                SimpleTest::Class(class) => return out.push(format!(".{class}")),
                 _ => {}
             }
         }
-        if let Some(SimpleTest::Type(tag)) = tests.first() {
-            tag.to_ascii_lowercase()
-        } else {
-            "*".to_owned()
+        for test in tests {
+            match test {
+                SimpleTest::Type(tag) if tag != "*" => return out.push(tag.to_ascii_lowercase()),
+                SimpleTest::Pseudo { name } if matches!(name.as_str(), "link" | "any-link") => {
+                    return out.extend(["a".to_owned(), "area".to_owned()]);
+                }
+                // `:is(h1, h2)` is found under each alternative, unless one of
+                // them could match anything.
+                SimpleTest::List {
+                    kind: ListKind::Is | ListKind::Where,
+                    selectors,
+                } => {
+                    let mut keys = Vec::new();
+                    for sel in selectors {
+                        sel.index_keys(&mut keys);
+                    }
+                    if !keys.iter().any(|k| k == "*") {
+                        return out.append(&mut keys);
+                    }
+                }
+                _ => {}
+            }
         }
+        out.push("*".to_owned());
     }
 
     /// Evaluates whether `node` matches this selector relative to `scope`.
+    /// Selectors for a pseudo-element never match the element itself.
     pub fn matches(&self, dom: &impl DomRead, node: NodeId, scope: NodeId) -> PeerResult<bool> {
+        self.matches_pseudo(dom, node, scope, None)
+    }
+
+    /// Evaluates whether this selector styles pseudo-element `pseudo` of
+    /// `node`, or `node` itself when `pseudo` is `None`.
+    pub fn matches_pseudo(
+        &self,
+        dom: &impl DomRead,
+        node: NodeId,
+        scope: NodeId,
+        pseudo: Option<Pseudo>,
+    ) -> PeerResult<bool> {
+        let subject = self.parts.last().map_or(&[][..], |(_, tests)| tests);
+        for test in subject {
+            if let SimpleTest::PseudoElement(p) = test
+                && (p.is_none() || *p != pseudo)
+            {
+                return Ok(false);
+            }
+        }
+        if pseudo.is_some() && self.pseudo() != pseudo {
+            return Ok(false);
+        }
         let mut budget = MAX_MATCH_BUDGET;
         self.matches_with_budget(dom, node, scope, &mut budget)
     }
@@ -422,23 +505,34 @@ fn parse_attr_selector(s: &mut &str) -> PeerResult<(SimpleTest, Specificity)> {
 }
 
 fn parse_pseudo_selector(s: &mut &str, depth: u8) -> PeerResult<(SimpleTest, Specificity)> {
-    // Double-colon pseudo-element (`::before`, `::after`, etc.).
-    if let Some(rest) = s.strip_prefix(':') {
-        *s = rest;
+    // Pseudo-element: double colon, or one of the four CSS 2 legacy names.
+    let double = s.starts_with(':');
+    let legacy = ["before", "after", "first-line", "first-letter"]
+        .iter()
+        .any(|n| {
+            s.get(..n.len()).is_some_and(|h| h.eq_ignore_ascii_case(n))
+                && !s[n.len()..].starts_with(|c: char| c == '-' || c.is_alphanumeric())
+        });
+    if double || legacy {
+        *s = &s[usize::from(double)..];
         let name = parse_ident(s)?.to_ascii_lowercase();
-        if !matches!(
-            name.as_str(),
-            "before"
-                | "after"
-                | "first-line"
-                | "first-letter"
-                | "placeholder"
-                | "marker"
-                | "selection"
-        ) {
-            return Err(DomError::Invalid);
-        }
-        return Ok((SimpleTest::PseudoElement, Specificity::TYPE));
+        let pseudo = match name.as_str() {
+            "before" => Some(Pseudo::Before),
+            "after" => Some(Pseudo::After),
+            "marker" => Some(Pseudo::Marker),
+            "placeholder" => Some(Pseudo::Placeholder),
+            "first-line"
+            | "first-letter"
+            | "selection"
+            | "backdrop"
+            | "file-selector-button"
+            | "cue"
+            | "details-content" => None,
+            // Selectors Level 4 keeps unknown `-webkit-` names valid.
+            _ if name.starts_with("-webkit-") => None,
+            _ => return Err(DomError::Invalid),
+        };
+        return Ok((SimpleTest::PseudoElement(pseudo), Specificity::TYPE));
     }
 
     let name = parse_ident(s)?.to_ascii_lowercase();
@@ -557,6 +651,24 @@ fn parse_pseudo_selector(s: &mut &str, depth: u8) -> PeerResult<(SimpleTest, Spe
                 | "defined"
                 | "link"
                 | "any-link"
+                | "active"
+                | "visited"
+                | "focus-visible"
+                | "focus-within"
+                | "target"
+                | "required"
+                | "optional"
+                | "read-only"
+                | "read-write"
+                | "placeholder-shown"
+                | "indeterminate"
+                | "default"
+                | "valid"
+                | "invalid"
+                | "autofill"
+                | "fullscreen"
+                | "open"
+                | "modal"
         )
     {
         return Err(DomError::Invalid);
@@ -700,7 +812,8 @@ impl SimpleTest {
                     AttrOp::Substring => !target.is_empty() && attr_val.contains(&target),
                 }
             }
-            Self::PseudoElement => false,
+            // `matches_pseudo` already decided the subject's pseudo-element.
+            Self::PseudoElement(_) => true,
             Self::Host(inner) => {
                 if scope == 0 || node != scope {
                     return Ok(false);
@@ -815,7 +928,31 @@ impl SimpleTest {
                         && element_sibling(dom, node, true)? == 0
                 }
                 "hover" => dom.get_scalar(node, GetKey::State)? & i64::from(state_bits::HOVER) != 0,
-                "focus" => dom.get_scalar(node, GetKey::State)? & i64::from(state_bits::FOCUS) != 0,
+                "focus" | "focus-visible" => {
+                    dom.get_scalar(node, GetKey::State)? & i64::from(state_bits::FOCUS) != 0
+                }
+                "active" => {
+                    dom.get_scalar(node, GetKey::State)? & i64::from(state_bits::ACTIVE) != 0
+                }
+                "required" => dom.read_attr(node, "required")?.is_some(),
+                "optional" => {
+                    let tag = dom.read_name(node)?.to_ascii_lowercase();
+                    matches!(tag.as_str(), "input" | "select" | "textarea")
+                        && dom.read_attr(node, "required")?.is_none()
+                }
+                "read-only" | "read-write" => {
+                    let tag = dom.read_name(node)?.to_ascii_lowercase();
+                    let writable = matches!(tag.as_str(), "input" | "textarea")
+                        && dom.read_attr(node, "readonly")?.is_none()
+                        && dom.read_attr(node, "disabled")?.is_none();
+                    writable == (name == "read-write")
+                }
+                "placeholder-shown" => {
+                    dom.read_attr(node, "placeholder")?
+                        .is_some_and(|p| !p.is_empty())
+                        && dom.read_attr(node, "value")?.is_none_or(|v| v.is_empty())
+                }
+                "open" => dom.read_attr(node, "open")?.is_some(),
                 "checked" => {
                     dom.get_scalar(node, GetKey::State)? & i64::from(state_bits::CHECKED) != 0
                         || dom.read_attr(node, "checked")?.is_some()

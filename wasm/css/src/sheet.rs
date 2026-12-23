@@ -2,11 +2,16 @@
 //! on-demand cached computed styles over any immutable [`DomRead`] backend.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use crate::dom_bridge::{DomError, DomRead, GetKey, NodeId, NodeKind, PeerResult};
-use crate::properties::lookup_property;
-use crate::selector::{Selector, Specificity};
-use crate::{boundary, split_top_level};
+use sho_gfx::calc::{Calc, Units};
+
+use crate::dom_bridge::{DomError, DomRead, GetKey, Namespace, NodeId, NodeKind, PeerResult};
+use crate::properties::{PropertyMeta, lookup_property};
+use crate::selector::{Pseudo, Selector, Specificity, unescape_css_string};
+use crate::shorthand::{alias, expand, is_color, longhands, physical};
+use crate::value::{compute, font_size, is_line_width, is_valid};
+use crate::{boundary, hints, media, split_top_level};
 
 /// Maximum byte size of a stylesheet input or edit.
 pub const MAX_SHEET_BYTES: usize = 1 << 20;
@@ -22,6 +27,13 @@ const MAX_VAR_STEPS: usize = 1_024;
 const MAX_CACHE_NODES: usize = 4_096;
 /// Maximum ancestor chain depth walked during style computation.
 const MAX_ANCESTOR_DEPTH: usize = 1_024;
+/// Maximum names in one [`PropertySet`].
+const MAX_SET_NAMES: usize = 256;
+/// Maximum bytes of generated `content` text per pseudo-element.
+const MAX_CONTENT_BYTES: usize = 1 << 15;
+/// Internal inherited marker: the font size no longer tracks the default size.
+/// The space keeps it unreachable from any CSS property name.
+const ABSOLUTE_SIZE: &str = "absolute size";
 /// Maximum registered custom properties (`@property`) per stylesheet.
 pub const MAX_REGISTERED_PROPS: usize = 1_024;
 
@@ -171,20 +183,22 @@ pub(crate) fn split_whitespace_top_level(s: &str) -> Vec<&str> {
     out
 }
 
+/// One declaration: a validated longhand, a custom property, or any property
+/// (shorthands included) whose `var()` references are still unresolved.
 #[derive(Clone, Debug)]
-struct Decl {
-    key: String,
-    value: String,
-    important: bool,
+pub(crate) struct Decl {
+    pub key: String,
+    pub value: String,
+    pub important: bool,
 }
 
-/// Extracts top-level declarations from a rule body, cleanly skipping nested
-/// `{ ... }` rule blocks and at-rule blocks.
-fn parse_declarations(mut s: &str) -> Vec<Decl> {
+/// Extracts top-level declarations from a rule body, skipping nested blocks.
+/// Unknown properties and invalid values are dropped and counted in `dropped`.
+fn parse_declarations(mut s: &str, dropped: &mut usize) -> Vec<Decl> {
     let mut result = Vec::new();
     while !s.is_empty() {
         let Some(idx) = boundary(s, &[';', '{']) else {
-            parse_single_decl(s.trim(), &mut result);
+            parse_single_decl(s.trim(), &mut result, dropped);
             break;
         };
         let delim = s.as_bytes()[idx];
@@ -196,55 +210,20 @@ fn parse_declarations(mut s: &str) -> Vec<Decl> {
             s = s.get(close + 1..).unwrap_or("");
             continue;
         }
-        parse_single_decl(head, &mut result);
+        parse_single_decl(head, &mut result, dropped);
     }
     result
 }
 
-#[inline]
-fn is_box_shorthand(key: &str) -> bool {
-    matches!(
-        key,
-        "margin" | "padding" | "inset" | "border-width" | "border-color" | "border-style"
-    )
-}
-
-fn expand_box_shorthand(key: &str, value: &str) -> Option<[(String, String); 4]> {
-    let parts = split_whitespace_top_level(value);
-    let indices = match parts.len() {
-        1 => [0, 0, 0, 0],
-        2 => [0, 1, 0, 1],
-        3 => [0, 1, 2, 1],
-        4 => [0, 1, 2, 3],
-        _ => return None,
-    };
-    let sides = ["top", "right", "bottom", "left"];
-    Some(std::array::from_fn(|i| {
-        let side = sides[i];
-        let prop_name = if let Some(suffix) = key.strip_prefix("border-") {
-            format!("border-{side}-{suffix}")
-        } else if key == "inset" {
-            side.to_owned()
-        } else {
-            format!("{key}-{side}")
-        };
-        (prop_name, parts[indices[i]].to_owned())
-    }))
-}
-
-fn parse_single_decl(item: &str, out: &mut Vec<Decl>) {
+fn parse_single_decl(item: &str, out: &mut Vec<Decl>, dropped: &mut usize) {
     let Some(colon) = boundary(item, &[':']) else {
         return;
     };
-    let (raw_k, raw_v) = (&item[..colon], &item[colon + 1..]);
-    let mut key = raw_k.trim().to_owned();
-    if key.is_empty() {
+    let raw_key = item[..colon].trim();
+    if raw_key.is_empty() {
         return;
     }
-    if !key.starts_with("--") {
-        key.make_ascii_lowercase();
-    }
-    let mut value = raw_v.trim();
+    let mut value = item[colon + 1..].trim();
     let mut important = false;
     if let Some((before_bang, after_bang)) = value.rsplit_once('!')
         && after_bang.trim().eq_ignore_ascii_case("important")
@@ -252,34 +231,40 @@ fn parse_single_decl(item: &str, out: &mut Vec<Decl>) {
         important = true;
         value = before_bang.trim();
     }
-    if value.is_empty() && !key.starts_with("--") {
+    let decl = |key: &str, value: &str| Decl {
+        key: key.to_owned(),
+        value: value.to_owned(),
+        important,
+    };
+    if raw_key.starts_with("--") {
+        out.push(decl(raw_key, value));
         return;
     }
-
-    if is_box_shorthand(&key) {
-        if value.contains("var(") {
-            // Defer shorthand expansion until `var()` is resolved in `compute_node`.
-            out.push(Decl {
-                key,
-                value: value.to_owned(),
-                important,
-            });
-        } else if let Some(expanded) = expand_box_shorthand(&key, value) {
-            for (prop_name, side_val) in expanded {
-                out.push(Decl {
-                    key: prop_name,
-                    value: side_val,
-                    important,
-                });
-            }
-        }
-    } else {
-        out.push(Decl {
-            key,
-            value: value.to_owned(),
-            important,
-        });
+    let lower = raw_key.to_ascii_lowercase();
+    let key = alias(&lower);
+    if value.is_empty() {
+        return;
     }
+    let known = longhands(key).is_some() || lookup_property(key).is_some();
+    if known && value.contains("var(") {
+        // Expansion and validation wait until `var()` resolves in `compute_node`.
+        out.push(decl(key, value));
+    } else if let Some(pairs) = longhand_values(key, value) {
+        out.extend(pairs.iter().map(|(k, v)| decl(k, v)));
+    } else {
+        *dropped += 1;
+    }
+}
+
+/// Expands `key` into validated longhand pairs, or `None` if any part is invalid.
+fn longhand_values<'a>(key: &'a str, value: &str) -> Option<Vec<(&'a str, String)>> {
+    let pairs = if longhands(key).is_some() {
+        expand(key, value)?
+    } else {
+        lookup_property(key)?;
+        vec![(key, value.to_owned())]
+    };
+    pairs.iter().all(|(k, v)| is_valid(k, v)).then_some(pairs)
 }
 
 /// Splits top-level CSS rules/at-rules into `(header, Option<body>)` where
@@ -316,7 +301,7 @@ struct RuleContext {
 
 struct CompiledRule {
     selector: Selector,
-    decls: Vec<Decl>,
+    decls: Arc<[Decl]>,
     context: RuleContext,
 }
 
@@ -333,6 +318,31 @@ struct LayerNode {
     children: Vec<usize>,
 }
 
+/// Ordered property names for bulk computed-style reads.
+///
+/// `layout` needs dozens of values per element; one [`Sheet::styles`] call
+/// replaces that many string round trips through [`Sheet::get`].
+#[derive(Clone, Debug)]
+pub struct PropertySet {
+    index: BTreeMap<String, u8>,
+}
+
+impl PropertySet {
+    /// Builds a set from newline-separated standard longhand names. Position in
+    /// the list becomes the record tag.
+    pub fn parse(names: &str) -> PeerResult<Self> {
+        let mut index = BTreeMap::new();
+        for (i, name) in names.lines().enumerate() {
+            if i >= MAX_SET_NAMES {
+                return Err(DomError::Limit);
+            }
+            lookup_property(name).ok_or(DomError::Missing)?;
+            index.insert(name.to_owned(), i as u8);
+        }
+        Ok(Self { index })
+    }
+}
+
 /// Compiled, editable CSS stylesheet with bounded per-node computed-style cache.
 pub struct Sheet {
     /// Raw top-level rule source strings (editable via `edit`).
@@ -342,12 +352,18 @@ pub struct Sheet {
     layer_nodes: Vec<LayerNode>,
     layer_ranks: Vec<usize>,
     anon_layer_seq: usize,
+    /// Whether each rule's conditions hold; empty until the next style query.
+    active: Vec<bool>,
+    /// Bit `n` is set when some rule styles pseudo-element `n`.
+    pseudos: u32,
     cache: BTreeMap<NodeId, Values>,
     revision: u64,
     /// Count of ignored/unsupported at-rules and declarations observed during parse.
     pub unsupported: usize,
     /// Viewport width in CSS pixels for `@media` and `vw` evaluation.
     pub width: u32,
+    /// Viewport height in CSS pixels for `@media` and `vh` evaluation.
+    pub height: u32,
     /// Container width in CSS pixels for `@container` evaluation.
     pub container: u32,
     /// Adopted peer stylesheets `(origin, rule_sources)`.
@@ -370,10 +386,13 @@ impl Default for Sheet {
             }],
             layer_ranks: vec![0],
             anon_layer_seq: 0,
+            active: Vec::new(),
+            pseudos: 0,
             cache: BTreeMap::new(),
             revision: 0,
             unsupported: 0,
             width: 1024,
+            height: 768,
             container: 0,
             adopted: Vec::new(),
             registered: BTreeMap::new(),
@@ -400,9 +419,11 @@ impl Sheet {
         Ok(sheet)
     }
 
-    /// Clears the computed-style cache.
+    /// Clears the computed-style cache. Call after changing `width`, `height`,
+    /// `container`, or `scope`.
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.active.clear();
     }
 
     /// Registers a typed custom property (`@property` / `CSS.registerProperty`).
@@ -438,7 +459,8 @@ impl Sheet {
     /// Rebuilds the rule index and hierarchical layer order from `source` and `adopted`
     /// in true pre-order document traversal.
     pub fn rebuild(&mut self) -> PeerResult<()> {
-        self.cache.clear();
+        self.clear_cache();
+        self.pseudos = 0;
         self.rules.clear();
         self.index.clear();
         self.layer_nodes = vec![LayerNode {
@@ -550,16 +572,7 @@ impl Sheet {
             let Some(body) = body_opt else {
                 continue;
             };
-            let mut decls = parse_declarations(body);
-            decls.retain(|d| {
-                let supported = d.key.starts_with("--")
-                    || is_box_shorthand(&d.key)
-                    || lookup_property(&d.key).is_some();
-                if !supported {
-                    self.unsupported += 1;
-                }
-                supported
-            });
+            let decls: Arc<[Decl]> = parse_declarations(body, &mut self.unsupported).into();
 
             let mut selectors = Vec::new();
             let mut invalid_selector = false;
@@ -598,13 +611,17 @@ impl Sheet {
                     return Err(DomError::Limit);
                 }
                 let rule_idx = self.rules.len();
-                self.index
-                    .entry(selector.index_key())
-                    .or_default()
-                    .push(rule_idx);
+                let mut keys = Vec::new();
+                selector.index_keys(&mut keys);
+                for key in keys {
+                    self.index.entry(key).or_default().push(rule_idx);
+                }
+                if let Some(p) = selector.pseudo() {
+                    self.pseudos |= 1 << p as u32;
+                }
                 self.rules.push(CompiledRule {
                     selector,
-                    decls: decls.clone(),
+                    decls: Arc::clone(&decls),
                     context: ctx.clone(),
                 });
                 if has_nested_block {
@@ -662,6 +679,7 @@ impl Sheet {
             registered: self.registered.clone(),
             adopted: self.adopted.clone(),
             width: self.width,
+            height: self.height,
             container: self.container,
             scope: self.scope,
             ..Default::default()
@@ -680,8 +698,13 @@ impl Sheet {
         Ok(())
     }
 
-    fn candidate_rules(&self, dom: &impl DomRead, node: NodeId) -> PeerResult<BTreeSet<usize>> {
-        let mut keys = vec!["*".to_owned(), dom.read_name(node)?.to_ascii_lowercase()];
+    fn candidate_rules(
+        &self,
+        dom: &impl DomRead,
+        node: NodeId,
+        tag: &str,
+    ) -> PeerResult<BTreeSet<usize>> {
+        let mut keys = vec!["*".to_owned(), tag.to_owned()];
         if let Some(id) = dom.read_attr(node, "id")? {
             keys.push(format!("#{id}"));
         }
@@ -702,17 +725,14 @@ impl Sheet {
         node: NodeId,
         parent: &Values,
         root_font_size: Option<f64>,
+        pseudo: Option<Pseudo>,
     ) -> PeerResult<Values> {
         type CascadeKey = (bool, u8, bool, usize, Specificity, usize);
         let mut matched: Vec<(CascadeKey, &Decl)> = Vec::new();
-        for rule_idx in self.candidate_rules(dom, node)? {
+        let tag = dom.read_name(node)?.to_ascii_lowercase();
+        for rule_idx in self.candidate_rules(dom, node, &tag)? {
             let rule = &self.rules[rule_idx];
-            if !rule
-                .context
-                .conditions
-                .iter()
-                .all(|cond| eval_condition(cond, self.width, self.container))
-            {
+            if !self.active[rule_idx] || rule.selector.pseudo() != pseudo {
                 continue;
             }
             let mut scope = self.scope;
@@ -734,7 +754,7 @@ impl Sheet {
                 }
                 scope = cur;
             }
-            let rule_matched = match rule.selector.matches(dom, node, scope) {
+            let rule_matched = match rule.selector.matches_pseudo(dom, node, scope, pseudo) {
                 Ok(v) => v,
                 Err(DomError::Limit) => false,
                 Err(e) => return Err(e),
@@ -751,7 +771,7 @@ impl Sheet {
                     .copied()
                     .unwrap_or(rule.context.layer)
             };
-            for decl in &rule.decls {
+            for decl in rule.decls.iter() {
                 let origin_prio = if decl.important {
                     2 - origin_num
                 } else {
@@ -776,9 +796,19 @@ impl Sheet {
             }
         }
 
-        let inline_decls = parse_declarations(&clean_css(
-            &dom.read_attr(node, "style")?.unwrap_or_default(),
-        ));
+        let (mut hint_decls, mut inline_decls) = (Vec::new(), Vec::new());
+        if pseudo.is_none() {
+            if dom.get_scalar(node, GetKey::Namespace)? != Namespace::None as i64 {
+                hint_decls = hints::collect(dom, node, &tag)?;
+            }
+            if let Some(style) = dom.read_attr(node, "style")? {
+                inline_decls = parse_declarations(&clean_css(&style), &mut 0);
+            }
+        }
+        // Hints are author-origin but sort below the first cascade layer.
+        for decl in &hint_decls {
+            matched.push(((false, 2, false, 0, Specificity::ZERO, 0), decl));
+        }
         for decl in &inline_decls {
             let origin_prio = if decl.important { 0 } else { 2 };
             matched.push((
@@ -816,7 +846,7 @@ impl Sheet {
                 skip_layer.insert(group);
                 return false;
             }
-            is_valid_value(&decl.key, &decl.value)
+            true
         });
         matched.reverse();
 
@@ -910,73 +940,84 @@ impl Sheet {
             }
         }
 
-        // Apply standard properties (and deferred `var()` box shorthands) in cascade order.
+        // Apply standard properties in cascade order, expanding shorthands and
+        // validating values that had to wait for `var()`.
+        let rtl = matched
+            .iter()
+            .rev()
+            .find(|(_, d)| d.key == "direction" && !d.value.eq_ignore_ascii_case("inherit"))
+            .map_or(parent.get("direction"), |(_, d)| Some(&d.value))
+            .is_some_and(|v| v.eq_ignore_ascii_case("rtl"));
         let mut winners = Values::new();
         for (_, decl) in matched {
             if decl.key.starts_with("--") {
                 continue;
             }
-            if is_box_shorthand(&decl.key) {
-                let mut steps = MAX_VAR_STEPS;
-                let Some(resolved) =
-                    resolve_vars(&decl.value, &values, &mut Vec::new(), &mut steps)
-                else {
-                    continue;
-                };
-                if let Some(expanded) = expand_box_shorthand(&decl.key, &resolved) {
-                    for (side_key, side_val) in expanded {
-                        let Some(meta) = lookup_property(&side_key) else {
-                            continue;
-                        };
-                        let chosen = resolve_css_wide(&side_key, &side_val, meta, parent);
-                        winners.insert(side_key, chosen);
-                    }
+            let mut set = |key: &str, value: &str| {
+                let key = physical(key, rtl);
+                if let Some(meta) = lookup_property(key) {
+                    winners.insert(key.to_owned(), resolve_css_wide(key, value, meta, parent));
                 }
+            };
+            if !decl.value.contains("var(") {
+                set(&decl.key, &decl.value);
                 continue;
             }
-            let Some(meta) = lookup_property(&decl.key) else {
-                continue;
-            };
             let mut steps = MAX_VAR_STEPS;
-            let resolved = resolve_vars(&decl.value, &values, &mut Vec::new(), &mut steps)
-                .unwrap_or_else(|| "unset".to_owned());
-            let chosen = resolve_css_wide(&decl.key, &resolved, meta, parent);
-            winners.insert(decl.key.clone(), chosen);
+            let resolved = resolve_vars(&decl.value, &values, &mut Vec::new(), &mut steps);
+            match resolved.and_then(|v| longhand_values(&decl.key, &v)) {
+                Some(pairs) => pairs.iter().for_each(|(k, v)| set(k, v)),
+                // Invalid at computed-value time: every longhand is `unset`.
+                None => match longhands(&decl.key) {
+                    Some(names) => names.iter().for_each(|k| set(k, "unset")),
+                    None => set(&decl.key, "unset"),
+                },
+            }
         }
 
         let parent_size = parse_px(parent.get("font-size")).unwrap_or(16.0);
-        let root_em_for_font = root_font_size.unwrap_or(16.0);
-        if let Some(v) = winners.remove("font-size") {
-            values.insert(
-                "font-size".to_owned(),
-                compute_value("font-size", &v, parent_size, root_em_for_font, self.width),
-            );
+        let mut units = Units {
+            em: parent_size,
+            rem: root_font_size.unwrap_or(16.0),
+            viewport: (f64::from(self.width), f64::from(self.height)),
+        };
+        let specified = winners.remove("font-size");
+        let family = winners.get("font-family").or(parent.get("font-family"));
+        let (size, absolute) = compute_font_size(
+            specified.as_deref(),
+            is_monospace(family) != is_monospace(parent.get("font-family")),
+            is_monospace(family),
+            parent.contains_key(ABSOLUTE_SIZE),
+            &units,
+        );
+        values.insert("font-size".to_owned(), Calc::px(size).to_css());
+        if absolute {
+            values.insert(ABSOLUTE_SIZE.to_owned(), String::new());
         }
-        let own_size = parse_px(values.get("font-size")).unwrap_or(16.0);
-        let rem_size = root_font_size.unwrap_or(own_size);
+        units.em = size;
+        units.rem = root_font_size.unwrap_or(size);
+        let parent_weight = parent
+            .get("font-weight")
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(400.0);
         for (k, v) in winners {
-            if k == "color" && v.eq_ignore_ascii_case("currentcolor") {
-                let inherited_color = parent
+            let computed = if k == "color" && v.eq_ignore_ascii_case("currentcolor") {
+                parent
                     .get("color")
                     .map_or("rgb(0, 0, 0)", String::as_str)
-                    .to_owned();
-                values.insert(k, inherited_color);
+                    .to_owned()
+            } else if k == "content" {
+                generated_text(dom, node, &v)?
             } else {
-                values.insert(
-                    k.clone(),
-                    compute_value(&k, &v, own_size, rem_size, self.width),
-                );
-            }
+                compute(&k, &v, &units, parent_weight)
+            };
+            values.insert(k, computed);
         }
         Ok(values)
     }
 
-    /// Computes or retrieves the cached computed value of CSS property `key`
-    /// on element `node` from `dom`.
-    pub fn get(&mut self, dom: &impl DomRead, node: NodeId, key: &str) -> PeerResult<String> {
-        if dom.get_scalar(node, GetKey::Kind)? != NodeKind::Element as i64 {
-            return Err(DomError::Invalid);
-        }
+    /// Drops cached styles that DOM mutations since the last query may affect.
+    fn sync(&mut self, dom: &impl DomRead) -> PeerResult<()> {
         let revision = dom.revision()?;
         if revision != self.revision {
             let delta_too_large = revision
@@ -1020,7 +1061,39 @@ impl Sheet {
             }
             self.revision = revision;
         }
+        if self.active.len() != self.rules.len() {
+            let viewport = media::Env {
+                width: f64::from(self.width),
+                height: f64::from(self.height),
+            };
+            let container = media::Env {
+                width: f64::from(self.container),
+                height: f64::from(self.height),
+            };
+            // Rules under one at-rule share a header; evaluate each text once.
+            let mut known: BTreeMap<&str, bool> = BTreeMap::new();
+            self.active = self
+                .rules
+                .iter()
+                .map(|rule| {
+                    rule.context.conditions.iter().all(|c| {
+                        *known
+                            .entry(c)
+                            .or_insert_with(|| media::applies(c, viewport, container))
+                    })
+                })
+                .collect();
+        }
+        Ok(())
+    }
 
+    /// Computes (or finds cached) values for `node`, returning them with the
+    /// root element's font size.
+    fn node_values(&mut self, dom: &impl DomRead, node: NodeId) -> PeerResult<(&Values, f64)> {
+        if dom.get_scalar(node, GetKey::Kind)? != NodeKind::Element as i64 {
+            return Err(DomError::Invalid);
+        }
+        self.sync(dom)?;
         // Collect the full flat-tree ancestor chain up to the root element so we
         // can both compute uncached ancestors and resolve `rem` against `:root`.
         let mut chain = Vec::new();
@@ -1077,6 +1150,7 @@ impl Sheet {
                 elem,
                 &parent_vals,
                 if is_root { None } else { root_font_size },
+                None,
             )?;
             if is_root {
                 root_font_size = Some(parse_px(computed.get("font-size")).unwrap_or(16.0));
@@ -1084,25 +1158,176 @@ impl Sheet {
             self.cache.insert(elem, computed.clone());
             parent_vals = computed;
         }
+        let root_size = root_font_size.unwrap_or(16.0);
+        Ok((self.cache.get(&node).ok_or(DomError::Invalid)?, root_size))
+    }
 
-        let final_vals = self.cache.get(&node).unwrap_or(&parent_vals);
+    /// Computed value of CSS property `key` on element `node`.
+    pub fn get(&mut self, dom: &impl DomRead, node: NodeId, key: &str) -> PeerResult<String> {
+        let (values, _) = self.node_values(dom, node)?;
         if key.starts_with("--") {
-            let raw = final_vals.get(key).ok_or(DomError::Missing)?;
+            let raw = values.get(key).ok_or(DomError::Missing)?;
             let mut steps = MAX_VAR_STEPS;
-            return resolve_vars(raw, final_vals, &mut Vec::new(), &mut steps)
-                .ok_or(DomError::Missing);
+            return resolve_vars(raw, values, &mut Vec::new(), &mut steps).ok_or(DomError::Missing);
         }
+        let rtl = values.get("direction").is_some_and(|d| d == "rtl");
+        let key = physical(alias(key), rtl);
         let meta = lookup_property(key).ok_or(DomError::Missing)?;
-        let val = final_vals.get(key).map_or(meta.initial, String::as_str);
-        if val.eq_ignore_ascii_case("currentcolor") {
-            Ok(final_vals
-                .get("color")
-                .map_or("rgb(0, 0, 0)", String::as_str)
-                .to_owned())
+        Ok(used_value(values, key, meta).to_owned())
+    }
+
+    /// Appends one record per property of `set` whose computed value on `node`
+    /// (or on its pseudo-element) differs from the initial value:
+    /// `[tag: u8][len: u16 le][value utf-8]`, ordered by property name, so equal
+    /// styles produce equal bytes.
+    ///
+    /// Border and outline widths appear only when the matching line style
+    /// paints. Fails with [`DomError::Missing`] when no rule styles the
+    /// pseudo-element.
+    pub fn styles(
+        &mut self,
+        dom: &impl DomRead,
+        node: NodeId,
+        pseudo: Option<Pseudo>,
+        set: &PropertySet,
+        out: &mut Vec<u8>,
+    ) -> PeerResult<()> {
+        if let Some(p) = pseudo
+            && self.pseudos & (1 << p as u32) == 0
+        {
+            return Err(DomError::Missing);
+        }
+        let (values, root_size) = self.node_values(dom, node)?;
+        let generated;
+        let values = if pseudo.is_some() {
+            let parent = values.clone();
+            generated = self.compute_node(dom, node, &parent, Some(root_size), pseudo)?;
+            &generated
         } else {
-            Ok(val.to_owned())
+            values
+        };
+        let mut emit = |key: &str, value: &str| {
+            if let (Some(&tag), Ok(len)) = (set.index.get(key), u16::try_from(value.len())) {
+                out.push(tag);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(value.as_bytes());
+            }
+        };
+        for key in values.keys() {
+            let Some(meta) = lookup_property(key).filter(|_| !is_line_width(key)) else {
+                continue;
+            };
+            let value = used_value(values, key, meta);
+            let raw_is_initial = values[key] == meta.initial;
+            if raw_is_initial || value == meta.initial {
+                continue;
+            }
+            emit(key, value);
+            if let Some(side) = key.strip_suffix("-style")
+                && key != "text-decoration-style"
+                && key != "font-style"
+            {
+                let width = format!("{side}-width");
+                let used = used_value(values, &width, PropertyMeta::line_width());
+                if used != "0px" {
+                    emit(&width, used);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Computed value of `key`, falling back to its initial value and applying the
+/// adjustments CSS defines between properties.
+fn used_value<'a>(values: &'a Values, key: &str, meta: PropertyMeta) -> &'a str {
+    if is_line_width(key) {
+        let style = values.get(&key.replace("-width", "-style"));
+        if style.is_none_or(|s| s == "none" || s == "hidden") {
+            return "0px";
+        }
+        return values.get(key).map_or("3px", String::as_str);
+    }
+    let value = values.get(key).map_or(meta.initial, String::as_str);
+    if value.eq_ignore_ascii_case("currentcolor") {
+        return values.get("color").map_or("rgb(0, 0, 0)", String::as_str);
+    }
+    value
+}
+
+fn is_monospace(family: Option<&String>) -> bool {
+    family.is_some_and(|f| f.trim().eq_ignore_ascii_case("monospace"))
+}
+
+/// Computes the font size and whether it is independent of the default size.
+///
+/// Browsers default to 16px, but to 13px when the family is exactly
+/// `monospace`, and rescale default-derived sizes when crossing between them.
+fn compute_font_size(
+    specified: Option<&str>,
+    family_changed: bool,
+    monospace: bool,
+    parent_absolute: bool,
+    units: &Units,
+) -> (f64, bool) {
+    const RATIO: f64 = 13.0 / 16.0;
+    let keyword = specified.is_some_and(|s| {
+        let s = s.trim().to_ascii_lowercase();
+        s.ends_with("small") || s.ends_with("large") || s == "medium"
+    });
+    let parsed = specified.and_then(|s| font_size(s, units));
+    let (size, absolute) = match parsed {
+        Some((px, true)) => (px, true),
+        Some((px, false)) => (px, parent_absolute && !keyword),
+        None => (units.em, parent_absolute),
+    };
+    let size = if keyword {
+        if monospace { size * RATIO } else { size }
+    } else if absolute || !family_changed {
+        size
+    } else if monospace {
+        size * RATIO
+    } else {
+        size / RATIO
+    };
+    (size, absolute)
+}
+
+/// Resolves a `content` list to one quoted string, or keeps `none`/`normal`.
+fn generated_text(dom: &impl DomRead, node: NodeId, value: &str) -> PeerResult<String> {
+    let v = value.trim();
+    if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("normal") {
+        return Ok(v.to_ascii_lowercase());
+    }
+    let mut text = String::new();
+    // Alternative text after `/` is for assistive technology only.
+    let visible = split_top_level(v, '/').next().unwrap_or("");
+    for token in split_whitespace_top_level(visible) {
+        // Repeated `attr()` must not multiply one long attribute without bound.
+        if text.len() > MAX_CONTENT_BYTES {
+            break;
+        }
+        let lower = token.to_ascii_lowercase();
+        if let Some(inner) = token
+            .strip_prefix(['"', '\''])
+            .and_then(|t| t.strip_suffix(['"', '\'']))
+        {
+            text.push_str(&unescape_css_string(inner)?);
+        } else if let Some(arg) = lower
+            .strip_prefix("attr(")
+            .and_then(|t| t.strip_suffix(')'))
+        {
+            let name = arg.split([',', ' ']).next().unwrap_or("");
+            let value = dom.read_attr(node, name)?.unwrap_or_default();
+            text.extend(value.chars().take(MAX_CONTENT_BYTES / 4));
+        } else if lower == "open-quote" {
+            text.push('\u{201C}');
+        } else if lower == "close-quote" {
+            text.push('\u{201D}');
         }
     }
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{escaped}\""))
 }
 
 fn qualify_layer(prefix: &str, name: &str) -> String {
@@ -1135,51 +1360,12 @@ pub(crate) fn accepts_syntax(syntax: &str, value: &str) -> bool {
         "<percentage>" => v
             .strip_suffix('%')
             .is_some_and(|n| accepts_syntax("<number>", n)),
-        "<color>" => {
-            v.strip_prefix('#').is_some_and(|hex| {
-                matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|c| c.is_ascii_hexdigit())
-            }) || named_color_hex(&v.to_ascii_lowercase()).is_some()
-                || v.eq_ignore_ascii_case("transparent")
-                || v.eq_ignore_ascii_case("currentcolor")
-                || ((v.starts_with("rgb(") || v.starts_with("rgba(")) && v.ends_with(')'))
-        }
+        "<color>" => is_color(v),
         _ => false,
     }
 }
 
-fn is_valid_value(key: &str, value: &str) -> bool {
-    let v = value.trim();
-    if v.eq_ignore_ascii_case("inherit")
-        || v.eq_ignore_ascii_case("initial")
-        || v.eq_ignore_ascii_case("unset")
-        || v.contains("var(")
-        || v.starts_with("calc(")
-    {
-        return true;
-    }
-    match key {
-        "opacity" => accepts_syntax("<number>", v) || accepts_syntax("<percentage>", v),
-        "position" => matches!(
-            v.to_ascii_lowercase().as_str(),
-            "static" | "relative" | "absolute" | "fixed" | "sticky"
-        ),
-        "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" => {
-            matches!(
-                v.to_ascii_lowercase().as_str(),
-                "auto" | "none" | "max-content" | "min-content" | "fit-content" | "stretch"
-            ) || (!v.starts_with('-')
-                && (accepts_syntax("<length>", v) || accepts_syntax("<percentage>", v)))
-        }
-        _ => true,
-    }
-}
-
-fn resolve_css_wide(
-    key: &str,
-    resolved: &str,
-    meta: crate::properties::PropertyMeta,
-    parent: &Values,
-) -> String {
+fn resolve_css_wide(key: &str, resolved: &str, meta: PropertyMeta, parent: &Values) -> String {
     let lower = resolved.to_ascii_lowercase();
     match lower.as_str() {
         "initial" => meta.initial.to_owned(),
@@ -1199,170 +1385,6 @@ fn resolve_css_wide(
         }
         _ => resolved.to_owned(),
     }
-}
-
-fn eval_condition(header: &str, width: u32, container: u32) -> bool {
-    if let Some(rest) = header.strip_prefix("@supports") {
-        return eval_supports_expr(rest.trim());
-    }
-    if let Some(rest) = header.strip_prefix("@container") {
-        return eval_media_or_container_list(rest.trim(), container, false);
-    }
-    if let Some(rest) = header.strip_prefix("@media") {
-        return eval_media_or_container_list(rest.trim(), width, true);
-    }
-    false
-}
-
-fn strip_leading_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    let head = s.get(..kw.len())?;
-    if !head.eq_ignore_ascii_case(kw) {
-        return None;
-    }
-    let tail = &s[kw.len()..];
-    if tail.is_empty() || tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
-        Some(tail.trim_start())
-    } else {
-        None
-    }
-}
-
-fn split_top_level_or(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut start = 0usize;
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q as u8 {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b as char),
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0
-                && i + 4 <= bytes.len()
-                && b.is_ascii_whitespace()
-                && bytes[i + 1].eq_ignore_ascii_case(&b'o')
-                && bytes[i + 2].eq_ignore_ascii_case(&b'r')
-                && (bytes[i + 3].is_ascii_whitespace() || bytes[i + 3] == b'(') =>
-            {
-                parts.push(s[start..i].trim());
-                start = if bytes[i + 3] == b'(' { i + 3 } else { i + 4 };
-                i = start;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    parts.push(s[start..].trim());
-    parts
-}
-
-fn eval_supports_expr(expr: &str) -> bool {
-    split_top_level_or(expr).into_iter().any(|branch| {
-        let (neg, inner_expr) = match strip_leading_keyword(branch, "not") {
-            Some(rest) => (true, rest),
-            None => (false, branch),
-        };
-        let inner = inner_expr
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .trim();
-        let ok = inner.split_once(':').is_some_and(|(k, v)| {
-            let prop = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            !val.is_empty() && lookup_property(&prop).is_some() && is_valid_value(&prop, val)
-        });
-        ok != neg
-    })
-}
-
-fn eval_media_or_container_list(rest: &str, target_width: u32, is_media: bool) -> bool {
-    if rest.is_empty() {
-        return true;
-    }
-    split_top_level(rest, ',')
-        .any(|query| eval_single_media_query(query.trim(), target_width, is_media))
-}
-
-fn eval_single_media_query(query: &str, target_width: u32, is_media: bool) -> bool {
-    if query.is_empty() {
-        return false;
-    }
-    let (negated, mut expr) = if let Some(r) = strip_leading_keyword(query, "not") {
-        (true, r)
-    } else if let Some(r) = strip_leading_keyword(query, "only") {
-        (false, r)
-    } else {
-        (false, query)
-    };
-
-    if is_media && !expr.starts_with('(') {
-        let first_word = expr
-            .split(|c: char| c.is_ascii_whitespace() || c == '(')
-            .next()
-            .unwrap_or("");
-        if first_word.eq_ignore_ascii_case("print") {
-            return negated;
-        }
-        if first_word.eq_ignore_ascii_case("screen") || first_word.eq_ignore_ascii_case("all") {
-            expr = expr[first_word.len()..].trim_start();
-            if let Some(after_and) = strip_leading_keyword(expr, "and") {
-                expr = after_and;
-            }
-        } else if !first_word.is_empty() {
-            // Unknown media type (e.g. `speech`).
-            return negated;
-        }
-    }
-
-    if expr.is_empty() {
-        return !negated;
-    }
-
-    let matched = split_top_level_or(expr).into_iter().any(|branch| {
-        let (branch_neg, branch_expr) = match strip_leading_keyword(branch, "not") {
-            Some(r) => (true, r),
-            None => (false, branch),
-        };
-        let clauses: Vec<&str> = branch_expr.split('(').skip(1).collect();
-        if clauses.is_empty() {
-            return false;
-        }
-        let all_ok = clauses.into_iter().all(|clause| {
-            let clause = clause.split(')').next().unwrap_or(clause);
-            let Some((k, val)) = clause.split_once(':') else {
-                return false;
-            };
-            let Some((num, _)) = val.split_once("px") else {
-                return false;
-            };
-            let Ok(px_val) = num.trim().parse::<u32>() else {
-                return false;
-            };
-            match k.trim().to_ascii_lowercase().as_str() {
-                "min-width" => target_width >= px_val,
-                "max-width" => target_width <= px_val,
-                "width" => target_width == px_val,
-                _ => false,
-            }
-        });
-        all_ok != branch_neg
-    });
-    matched != negated
 }
 
 /// Resolves `var(--name[, fallback])` references with cycle detection, depth
@@ -1419,128 +1441,4 @@ fn parse_px(v: Option<&String>) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|n| n.is_finite())
-}
-
-fn named_color_hex(lower: &str) -> Option<&'static str> {
-    Some(match lower {
-        "aqua" | "cyan" => "00ffff",
-        "black" => "000000",
-        "blue" => "0000ff",
-        "fuchsia" | "magenta" => "ff00ff",
-        "gray" | "grey" => "808080",
-        "green" => "008000",
-        "lime" => "00ff00",
-        "maroon" => "800000",
-        "navy" => "000080",
-        "olive" => "808000",
-        "orange" => "ffa500",
-        "purple" => "800080",
-        "rebeccapurple" => "663399",
-        "red" => "ff0000",
-        "silver" => "c0c0c0",
-        "teal" => "008080",
-        "white" => "ffffff",
-        "yellow" => "ffff00",
-        _ => return None,
-    })
-}
-
-fn compute_color(raw: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
-    if lower == "transparent" {
-        return Some("rgba(0, 0, 0, 0)".to_owned());
-    }
-    let hex = named_color_hex(&lower).or_else(|| lower.strip_prefix('#'))?;
-    if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    match hex.len() {
-        3 => {
-            let expanded: String = hex.chars().flat_map(|c| [c, c]).collect();
-            let n = u32::from_str_radix(&expanded, 16).ok()?;
-            Some(format!(
-                "rgb({}, {}, {})",
-                n >> 16,
-                (n >> 8) & 0xFF,
-                n & 0xFF
-            ))
-        }
-        6 => {
-            let n = u32::from_str_radix(hex, 16).ok()?;
-            Some(format!(
-                "rgb({}, {}, {})",
-                n >> 16,
-                (n >> 8) & 0xFF,
-                n & 0xFF
-            ))
-        }
-        4 => {
-            let expanded: String = hex.chars().flat_map(|c| [c, c]).collect();
-            let n = u32::from_str_radix(&expanded, 16).ok()?;
-            let a = (n & 0xFF) as f64 / 255.0;
-            Some(format!(
-                "rgba({}, {}, {}, {})",
-                (n >> 24) & 0xFF,
-                (n >> 16) & 0xFF,
-                (n >> 8) & 0xFF,
-                a
-            ))
-        }
-        8 => {
-            let n = u32::from_str_radix(hex, 16).ok()?;
-            let a = (n & 0xFF) as f64 / 255.0;
-            Some(format!(
-                "rgba({}, {}, {}, {})",
-                (n >> 24) & 0xFF,
-                (n >> 16) & 0xFF,
-                (n >> 8) & 0xFF,
-                a
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn compute_value(key: &str, value: &str, em: f64, rem: f64, width: u32) -> String {
-    if key.ends_with("color")
-        && let Some(rgb) = compute_color(value)
-    {
-        return rgb;
-    }
-    for (unit, factor) in [
-        ("rem", rem),
-        ("em", em),
-        ("in", 96.0),
-        ("cm", 96.0 / 2.54),
-        ("mm", 96.0 / 25.4),
-        ("pt", 96.0 / 72.0),
-        ("pc", 16.0),
-        ("vw", f64::from(width) / 100.0),
-        ("px", 1.0),
-    ] {
-        if let Some(n) = value.strip_suffix(unit).and_then(|s| s.parse::<f64>().ok())
-            && n.is_finite()
-        {
-            return format!("{}px", n * factor);
-        }
-    }
-    if key == "font-size"
-        && let Some(n) = value.strip_suffix('%').and_then(|s| s.parse::<f64>().ok())
-        && n.is_finite()
-    {
-        return format!("{}px", n * em / 100.0);
-    }
-    if key == "opacity" {
-        if let Some(n) = value.strip_suffix('%').and_then(|s| s.parse::<f64>().ok())
-            && n.is_finite()
-        {
-            return (n / 100.0).clamp(0.0, 1.0).to_string();
-        }
-        if let Ok(n) = value.parse::<f64>()
-            && n.is_finite()
-        {
-            return n.clamp(0.0, 1.0).to_string();
-        }
-    }
-    value.to_owned()
 }

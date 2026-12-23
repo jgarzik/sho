@@ -207,7 +207,7 @@ pub(super) fn call_collections_native(
         }
         CollectionFn::MapProtoClear => {
             if let Some(r) = this_arg.as_object_ref()
-                && let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind
+                && let ObjectKind::Map(m) = &mut rt.heap.get_object_mut_unbarriered(r).kind
             {
                 m.entries.fill(None);
                 m.live_len = 0;
@@ -349,7 +349,7 @@ pub(super) fn call_collections_native(
         }
         CollectionFn::SetProtoClear => {
             if let Some(r) = this_arg.as_object_ref()
-                && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind
+                && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut_unbarriered(r).kind
             {
                 s.entries.fill(None);
                 s.live_len = 0;
@@ -471,7 +471,7 @@ fn map_rebuild_index(rt: &mut Runtime, r: GcRef, min_cap: usize) {
         }
         buckets[slot] = entry_idx;
     }
-    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
+    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut_unbarriered(r).kind {
         m.buckets = buckets;
         m.bucket_used = live_len;
     }
@@ -530,7 +530,7 @@ pub(crate) fn map_delete(rt: &mut Runtime, r: GcRef, key: JsValue) -> bool {
     let Some((bucket_slot, entry_idx)) = map_find(rt, r, key) else {
         return false;
     };
-    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
+    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut_unbarriered(r).kind {
         m.entries[entry_idx] = None;
         m.buckets[bucket_slot] = COLLECTION_BUCKET_TOMBSTONE;
         m.live_len = m.live_len.saturating_sub(1);
@@ -582,11 +582,15 @@ pub(crate) fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue
         }
         _ => return,
     };
-    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
+    let is_old = rt.heap.is_object_old(r);
+    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut_unbarriered(r).kind {
         match probe {
             Ok(entry_idx) => {
                 if let Some((_, v)) = &mut m.entries[entry_idx] {
                     *v = val;
+                }
+                if is_old {
+                    rt.heap.remember_value(val);
                 }
             }
             Err((first_tombstone, empty_slot)) => {
@@ -598,6 +602,10 @@ pub(crate) fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue
                 } else {
                     m.buckets[empty_slot] = entry_idx;
                     m.bucket_used += 1;
+                }
+                if is_old {
+                    rt.heap.remember_value(key);
+                    rt.heap.remember_value(val);
                 }
             }
         }
@@ -631,7 +639,7 @@ fn set_rebuild_index(rt: &mut Runtime, r: GcRef, min_cap: usize) {
         }
         buckets[slot] = entry_idx;
     }
-    if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind {
+    if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut_unbarriered(r).kind {
         s.buckets = buckets;
         s.bucket_used = live_len;
     }
@@ -679,7 +687,7 @@ pub(crate) fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
     let Some((bucket_slot, entry_idx)) = set_find(rt, r, val) else {
         return false;
     };
-    if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind {
+    if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut_unbarriered(r).kind {
         s.entries[entry_idx] = None;
         s.buckets[bucket_slot] = COLLECTION_BUCKET_TOMBSTONE;
         s.live_len = s.live_len.saturating_sub(1);
@@ -730,17 +738,21 @@ pub(crate) fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
         }
         _ => return,
     };
-    if let Err((first_tombstone, empty_slot)) = probe
-        && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind
-    {
-        let entry_idx = s.entries.len() as u32;
-        s.entries.push(Some(val));
-        s.live_len += 1;
-        if let Some(ts) = first_tombstone {
-            s.buckets[ts] = entry_idx;
-        } else {
-            s.buckets[empty_slot] = entry_idx;
-            s.bucket_used += 1;
+    if let Err((first_tombstone, empty_slot)) = probe {
+        let is_old = rt.heap.is_object_old(r);
+        if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut_unbarriered(r).kind {
+            let entry_idx = s.entries.len() as u32;
+            s.entries.push(Some(val));
+            s.live_len += 1;
+            if let Some(ts) = first_tombstone {
+                s.buckets[ts] = entry_idx;
+            } else {
+                s.buckets[empty_slot] = entry_idx;
+                s.bucket_used += 1;
+            }
+            if is_old {
+                rt.heap.remember_value(val);
+            }
         }
     }
 }

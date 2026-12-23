@@ -9,21 +9,39 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dom_bridge::{DomError, NodeId, PeerResult, WasmDom};
-use crate::selector::Selector;
-use crate::sheet::{MAX_SHEET_BYTES, Origin, Sheet};
+use sho_gfx::arena::Arena;
+
+use crate::UA_CSS;
+use crate::selector::{Pseudo, Selector};
+use crate::sheet::{MAX_SHEET_BYTES, Origin, PropertySet, Sheet};
 
 /// Maximum concurrent active stylesheets inside one guest instance.
 const MAX_SHEETS: usize = 128;
+/// Maximum live property sets.
+const MAX_SETS: usize = 16;
 
 use sho_guest::staging::Staging;
 
-#[derive(Default)]
 struct Guest {
     sheets: BTreeMap<NodeId, Sheet>,
     links: BTreeMap<NodeId, Vec<(NodeId, Origin)>>,
     dirty: BTreeSet<NodeId>,
     next_id: NodeId,
+    sets: Arena<PropertySet>,
     staging: Staging<1>,
+}
+
+impl Default for Guest {
+    fn default() -> Self {
+        Self {
+            sheets: BTreeMap::new(),
+            links: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            next_id: 0,
+            sets: Arena::new(MAX_SETS),
+            staging: Staging::default(),
+        }
+    }
 }
 
 thread_local! {
@@ -41,6 +59,15 @@ impl Guest {
 
     fn staged_str(&self) -> PeerResult<&str> {
         self.staging.staged_str(0)
+    }
+
+    fn insert_sheet(&mut self, sheet: Sheet) -> PeerResult<i64> {
+        if self.sheets.len() >= MAX_SHEETS {
+            return Err(DomError::Limit);
+        }
+        self.next_id = self.next_id.checked_add(1).ok_or(DomError::Limit)?;
+        self.sheets.insert(self.next_id, sheet);
+        Ok(self.next_id)
     }
 
     fn sheet_mut(&mut self, id: NodeId) -> PeerResult<&mut Sheet> {
@@ -98,13 +125,55 @@ sho_guest::define_staging_exports!(
 #[unsafe(no_mangle)]
 pub extern "C" fn css_parse() -> i64 {
     run("css_parse failed", |g| {
-        if g.sheets.len() >= MAX_SHEETS {
-            return Err(DomError::Limit);
-        }
         let sheet = Sheet::parse(g.staged_str()?)?;
-        g.next_id = g.next_id.checked_add(1).ok_or(DomError::Limit)?;
-        g.sheets.insert(g.next_id, sheet);
-        Ok(g.next_id)
+        g.insert_sheet(sheet)
+    })
+}
+
+/// Creates a stylesheet handle holding the default user-agent stylesheet.
+#[unsafe(no_mangle)]
+pub extern "C" fn css_ua_sheet() -> i64 {
+    run("css_ua_sheet failed", |g| {
+        g.insert_sheet(Sheet::parse(UA_CSS)?)
+    })
+}
+
+/// Compiles the staged newline-separated longhand names into a property-set
+/// handle for `css_styles`.
+#[unsafe(no_mangle)]
+pub extern "C" fn css_property_set() -> i64 {
+    run("css_property_set failed", |g| {
+        let set = PropertySet::parse(g.staged_str()?)?;
+        g.sets.insert(set).ok_or(DomError::Limit)
+    })
+}
+
+/// Releases a property-set handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn css_property_set_free(set: i64) -> i64 {
+    run("css_property_set_free failed", |g| {
+        g.sets.remove(set).map(|_| 0).ok_or(DomError::Stale)
+    })
+}
+
+/// Writes every non-initial computed value in `set` for `node` to the output
+/// buffer (see [`Sheet::styles`]). `pseudo` is `0` for the element itself, or
+/// `1..=4` for `::before`, `::after`, `::marker`, and `::placeholder`.
+#[unsafe(no_mangle)]
+pub extern "C" fn css_styles(handle: NodeId, node: NodeId, pseudo: i32, set: i64) -> i64 {
+    run("css_styles failed", |g| {
+        let pseudo = match pseudo {
+            0 => None,
+            n => Some(Pseudo::from_i32(n).ok_or(DomError::Invalid)?),
+        };
+        g.refresh(handle)?;
+        let mut out = std::mem::take(&mut g.staging.output);
+        out.clear();
+        let set = g.sets.get(set).ok_or(DomError::Stale)?;
+        let sheet = g.sheets.get_mut(&handle).ok_or(DomError::Stale)?;
+        sheet.styles(&WasmDom, node, pseudo, set, &mut out)?;
+        g.staging.output = out;
+        Ok(g.staging.output.len() as i64)
     })
 }
 
@@ -213,6 +282,19 @@ pub extern "C" fn css_environment(
         sheet.scope = scope;
         sheet.width = w;
         sheet.container = c;
+        sheet.clear_cache();
+        Ok(0)
+    })
+}
+
+/// Sets the viewport size used by media queries and `vw`/`vh` units.
+#[unsafe(no_mangle)]
+pub extern "C" fn css_viewport(handle: NodeId, width: i32, height: i32) -> i64 {
+    run("css_viewport failed", |g| {
+        let w = u32::try_from(width).map_err(|_| DomError::Invalid)?;
+        let h = u32::try_from(height).map_err(|_| DomError::Invalid)?;
+        let sheet = g.sheet_mut(handle)?;
+        (sheet.width, sheet.height) = (w, h);
         sheet.clear_cache();
         Ok(0)
     })
