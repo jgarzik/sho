@@ -571,8 +571,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 obj_ast,
                 prop,
                 arg,
-                args,
-            } => self.emit_ir_math_unary(arena, math_op, obj_ast, prop, arg, args, want),
+            } => self.emit_ir_math_unary(arena, math_op, obj_ast, prop, arg, want),
+
+            IrKind::MathBinary {
+                math_op,
+                obj_ast,
+                prop,
+                lhs,
+                rhs,
+            } => self.emit_ir_math_binary(arena, math_op, obj_ast, prop, lhs, rhs, want),
 
             IrKind::BuiltinCall { kind } => self.emit_ir_builtin_call(kind, want),
 
@@ -911,6 +918,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.free_i64_temp(res_loc);
                 self.free_i64_temp(arg_val);
                 Ok(())
+            }
+            UnaryOp::Pos | UnaryOp::BitNot if !self.is_suspendable() => {
+                self.emit_ir_bitnot_or_pos(arena, op, arg, want)
             }
             UnaryOp::Pos | UnaryOp::BitNot | UnaryOp::Typeof => {
                 let code = match op {
@@ -1638,170 +1648,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_ir_math_unary(
-        &mut self,
-        arena: &IrArena<'_>,
-        math_op: u32,
-        obj_ast: &Expr,
-        prop: &MemberProp,
-        arg: IrId,
-        _args: &[crate::ast::CallArg],
-        want: ValRepr,
-    ) -> CompileResult<()> {
-        let mark_outer = self.save_temps();
-        let fast_ok = self.alloc_i32_temp();
-        // Reserve slow-path receiver/callee slots without forcing lazy-frame
-        // materialization on the fast path.
-        let this_slot = self.alloc_raw_slot();
-        let callee_slot = self.alloc_raw_slot();
-
-        // Snapshot `fast_math_valid` and resolve `Math.<op>` BEFORE evaluating
-        // `arg` (ECMA-262 call order) so `arg` is always compiled once in O(N).
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_FAST_MATH_VALID);
-        self.body.local_tee(fast_ok);
-        self.body.i32_eqz();
-        self.body.if_void();
-        self.wasm_depth += 1;
-        self.emit_ensure_lazy_frame();
-        self.compile_expr(obj_ast, this_slot)?;
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.body.end();
-        self.wasm_depth -= 1;
-
-        if want == ValRepr::Float64 && arena.get(arg).flags.is_definitely_number() {
-            let arg_f = self.alloc_f64_temp();
-            let res_f = self.alloc_f64_temp();
-            self.emit_ir(arena, arg, ValRepr::Float64)?;
-            self.body.local_set(arg_f);
-
-            self.body.local_get(fast_ok);
-            self.body.if_void();
-            self.wasm_depth += 1;
-            self.body.local_get(arg_f);
-            emit_math_unary_f64_op(&mut self.body, math_op);
-            self.body.local_set(res_f);
-            self.body.else_op();
-            let mark_slow = self.save_temps();
-            let arg_slot = self.alloc_slot();
-            let d_slot = self.alloc_slot();
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(arg_f);
-            self.body.i64_reinterpret_f64();
-            self.body.i64_store(3, arg_slot * 8);
-            self.emit_call_helper(
-                crate::rt_abi::RtFn::Call,
-                callee_slot,
-                this_slot,
-                arg_slot,
-                1,
-                d_slot,
-            );
-            self.emit_check_throw();
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, d_slot * 8);
-            self.emit_any_i64_to_f64();
-            self.body.local_set(res_f);
-            self.restore_temps(mark_slow);
-            self.body.end();
-            self.wasm_depth -= 1;
-
-            self.body.local_get(res_f);
-            self.free_f64_temp(res_f);
-            self.free_f64_temp(arg_f);
-            self.free_i32_temp(fast_ok);
-            self.restore_temps(mark_outer);
-            return Ok(());
-        }
-
-        let res_loc = self.alloc_i64_temp();
-        let arg_val = self.alloc_i64_temp();
-        self.emit_ir(arena, arg, ValRepr::JsVal)?;
-        self.body.local_set(arg_val);
-
-        self.body.local_get(fast_ok);
-        self.body.if_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(arg_val);
-        self.body.i64_const(V_TAG_BASE as i64);
-        self.body.i64_lt_u();
-        self.body.if_void();
-        // Fast path 1: f64
-        self.body.local_get(arg_val);
-        self.body.f64_reinterpret_i64();
-        emit_math_unary_f64_op(&mut self.body, math_op);
-        self.body.i64_reinterpret_f64();
-        self.body.local_set(res_loc);
-        self.body.else_op();
-        self.body.local_get(arg_val);
-        self.body.i64_const(V_INT_LO as i64);
-        self.body.i64_ge_u();
-        self.body.if_void();
-        // Fast path 2: Int50 -> f64
-        self.body.local_get(arg_val);
-        self.body.i64_const(V_INT_BIAS as i64);
-        self.body.i64_sub();
-        self.body.f64_convert_i64_s();
-        emit_math_unary_f64_op(&mut self.body, math_op);
-        self.body.i64_reinterpret_f64();
-        self.body.local_set(res_loc);
-        self.body.else_op();
-        // Non-numeric argument: invoke original intrinsic Math.<op>.
-        self.wasm_depth += 2;
-        let mark = self.save_temps();
-        let a_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(arg_val);
-        self.body.i64_store(3, a_slot * 8);
-        let f_math = self.mc.import_rt(crate::rt_abi::RtFn::MathUnary);
-        self.body.local_get(P_RT);
-        self.body.i32_const(math_op as i32);
-        self.emit_abs_slot(a_slot);
-        self.emit_abs_slot(d_slot);
-        self.body.call(f_math);
-        self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark);
-        self.wasm_depth -= 2;
-        self.body.end();
-        self.body.end();
-
-        self.body.else_op();
-        let mark_slow = self.save_temps();
-        let arg_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(arg_val);
-        self.body.i64_store(3, arg_slot * 8);
-        self.emit_call_helper(
-            crate::rt_abi::RtFn::Call,
-            callee_slot,
-            this_slot,
-            arg_slot,
-            1,
-            d_slot,
-        );
-        self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark_slow);
-
-        self.body.end();
-        self.wasm_depth -= 1;
-        self.emit_deliver_local(res_loc, want);
-        self.free_i64_temp(arg_val);
-        self.free_i64_temp(res_loc);
-        self.free_i32_temp(fast_ok);
-        self.restore_temps(mark_outer);
-        Ok(())
-    }
-
     fn emit_ir_builtin_call(
         &mut self,
         kind: BuiltinFastCall<'_>,
@@ -1891,17 +1737,6 @@ pub(super) fn emit_i32_bitop(body: &mut crate::wasm_emit::FuncBody, op: BinOp) {
         BinOp::Shr => body.i32_shr_s(),
         BinOp::UShr => body.i32_shr_u(),
         _ => unreachable!(),
-    }
-}
-
-pub(super) fn emit_math_unary_f64_op(body: &mut crate::wasm_emit::FuncBody, op: u32) {
-    match op {
-        crate::abi::MATH_UNOP_SQRT => body.f64_sqrt(),
-        crate::abi::MATH_UNOP_ABS => body.f64_abs(),
-        crate::abi::MATH_UNOP_FLOOR => body.f64_floor(),
-        crate::abi::MATH_UNOP_CEIL => body.f64_ceil(),
-        crate::abi::MATH_UNOP_TRUNC => body.f64_trunc(),
-        _ => unreachable!("unknown inline Math unary op"),
     }
 }
 

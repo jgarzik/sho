@@ -254,13 +254,20 @@ pub(super) enum IrKind<'ast> {
         name: &'ast str,
         optional: bool,
     },
-    /// Guarded intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)`.
+    /// Guarded intrinsic `Math.{sqrt,abs,floor,ceil,trunc,clz32,fround}(arg)`.
     MathUnary {
         math_op: u32,
         obj_ast: &'ast Expr,
         prop: &'ast MemberProp,
         arg: IrId,
-        args: &'ast [CallArg],
+    },
+    /// Guarded intrinsic `Math.{imul,min,max}(lhs, rhs)`.
+    MathBinary {
+        math_op: u32,
+        obj_ast: &'ast Expr,
+        prop: &'ast MemberProp,
+        lhs: IrId,
+        rhs: IrId,
     },
     /// Guarded inline fast path for `Array`/`String`/`Map`/`Set`/`Promise` methods.
     BuiltinCall { kind: BuiltinFastCall<'ast> },
@@ -372,7 +379,11 @@ enum LowerWork<'ast> {
         math_op: u32,
         obj_ast: &'ast Expr,
         prop: &'ast MemberProp,
-        args: &'ast [CallArg],
+    },
+    MathBinary {
+        math_op: u32,
+        obj_ast: &'ast Expr,
+        prop: &'ast MemberProp,
     },
     AssignIdent {
         op: AssignOp,
@@ -478,9 +489,18 @@ impl<'ast> IrArena<'ast> {
                                     math_op,
                                     obj_ast,
                                     prop,
-                                    args,
                                 });
                                 work.push(LowerWork::Visit(arg_expr));
+                            } else if let Some((math_op, obj_ast, prop, lhs_expr, rhs_expr)) =
+                                match_math_binary(env, callee, args, *optional)
+                            {
+                                work.push(LowerWork::MathBinary {
+                                    math_op,
+                                    obj_ast,
+                                    prop,
+                                });
+                                work.push(LowerWork::Visit(rhs_expr));
+                                work.push(LowerWork::Visit(lhs_expr));
                             } else {
                                 vals.push(self.lower_call_leaf(env, callee, args, *optional));
                             }
@@ -596,7 +616,6 @@ impl<'ast> IrArena<'ast> {
                     math_op,
                     obj_ast,
                     prop,
-                    args,
                 } => {
                     let arg_id = vals.pop().expect("math arg");
                     vals.push(self.push(IrNode {
@@ -605,7 +624,25 @@ impl<'ast> IrArena<'ast> {
                             obj_ast,
                             prop,
                             arg: arg_id,
-                            args,
+                        },
+                        ty: IrType::Any,
+                        flags: IrFlags::NONE,
+                    }));
+                }
+                LowerWork::MathBinary {
+                    math_op,
+                    obj_ast,
+                    prop,
+                } => {
+                    let rhs_id = vals.pop().expect("math rhs");
+                    let lhs_id = vals.pop().expect("math lhs");
+                    vals.push(self.push(IrNode {
+                        kind: IrKind::MathBinary {
+                            math_op,
+                            obj_ast,
+                            prop,
+                            lhs: lhs_id,
+                            rhs: rhs_id,
                         },
                         ty: IrType::Any,
                         flags: IrFlags::NONE,
@@ -1247,9 +1284,46 @@ fn match_math_unary<'ast>(
         "floor" => crate::abi::MATH_UNOP_FLOOR,
         "ceil" => crate::abi::MATH_UNOP_CEIL,
         "trunc" => crate::abi::MATH_UNOP_TRUNC,
+        "clz32" => crate::abi::MATH_UNOP_CLZ32,
+        "fround" => crate::abi::MATH_UNOP_FROUND,
         _ => return None,
     };
     Some((math_op, obj, prop, arg_expr))
+}
+
+fn match_math_binary<'ast>(
+    env: &impl IrEnv,
+    callee: &'ast Expr,
+    args: &'ast [CallArg],
+    optional: bool,
+) -> Option<(u32, &'ast Expr, &'ast MemberProp, &'ast Expr, &'ast Expr)> {
+    if optional || env.is_suspendable() || env.has_direct_eval() || env.is_direct_eval() {
+        return None;
+    }
+    let Expr::Member {
+        obj,
+        prop: prop @ MemberProp::Named(method),
+        optional: false,
+    } = callee
+    else {
+        return None;
+    };
+    if env.resolve_var("Math").is_some() {
+        return None;
+    }
+    let [CallArg::Expr(lhs_expr), CallArg::Expr(rhs_expr)] = args else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") {
+        return None;
+    }
+    let math_op = match method.as_str() {
+        "imul" => crate::abi::MATH_BINOP_IMUL,
+        "min" => crate::abi::MATH_BINOP_MIN,
+        "max" => crate::abi::MATH_BINOP_MAX,
+        _ => return None,
+    };
+    Some((math_op, obj, prop, lhs_expr, rhs_expr))
 }
 
 /// Builds a [`IrNode`] for a folded constant value with exact numeric/boolean

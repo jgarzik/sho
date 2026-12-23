@@ -21,6 +21,7 @@ mod gen_cfg;
 mod ic_emit;
 mod ir;
 mod ir_emit;
+mod math_inline;
 mod num_analysis;
 mod pattern;
 mod prop_cse;
@@ -180,6 +181,7 @@ pub(super) struct ModuleCompiler<'a> {
     set_elem_slow_fn: Option<usize>,
     pub(super) ta_get_fn: Option<usize>,
     pub(super) ta_set_fn: Option<usize>,
+    pub(super) num_to_i32_fn: Option<usize>,
     lazy_enter_fn: Option<usize>,
     pub(super) module_imports: Vec<String>,
     pub(super) module_ns_imports: Vec<String>,
@@ -241,6 +243,7 @@ impl<'a> ModuleCompiler<'a> {
             set_elem_slow_fn: None,
             ta_get_fn: None,
             ta_set_fn: None,
+            num_to_i32_fn: None,
             lazy_enter_fn: None,
             module_imports: Vec::new(),
             module_ns_imports: Vec::new(),
@@ -248,31 +251,20 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     pub(super) fn finish(mut self) -> CompiledProgram {
-        if let Some(d) = self.ic_get_poly_fn {
-            let b = self.build_ic_get_poly_body();
-            self.wasm.set_defined_func_body(d, b);
-        }
-        if let Some(d) = self.ic_set_poly_fn {
-            let b = self.build_ic_set_poly_body();
-            self.wasm.set_defined_func_body(d, b);
-        }
-        if let Some(d) = self.to_f64_slow_fn {
-            let b = self.build_to_f64_slow_body();
-            self.wasm.set_defined_func_body(d, b);
-        }
-        if let Some(d) = self.binop_slow_fn {
-            let b = self.build_binop_slow_body();
-            self.wasm.set_defined_func_body(d, b);
-        }
-        if let Some(d) = self.get_elem_slow_fn {
-            let b = self.build_get_elem_slow_body();
-            self.wasm.set_defined_func_body(d, b);
-        }
-        if let Some(d) = self.set_elem_slow_fn {
-            let b = self.build_set_elem_slow_body();
-            self.wasm.set_defined_func_body(d, b);
+        for (slot, body) in [
+            (self.ic_get_poly_fn, self.ic_get_poly_fn.map(|_| self.build_ic_get_poly_body())),
+            (self.ic_set_poly_fn, self.ic_set_poly_fn.map(|_| self.build_ic_set_poly_body())),
+            (self.to_f64_slow_fn, self.to_f64_slow_fn.map(|_| self.build_to_f64_slow_body())),
+            (self.binop_slow_fn, self.binop_slow_fn.map(|_| self.build_binop_slow_body())),
+            (self.get_elem_slow_fn, self.get_elem_slow_fn.map(|_| self.build_get_elem_slow_body())),
+            (self.set_elem_slow_fn, self.set_elem_slow_fn.map(|_| self.build_set_elem_slow_body())),
+        ] {
+            if let (Some(d), Some(b)) = (slot, body) {
+                self.wasm.set_defined_func_body(d, b);
+            }
         }
         self.finish_ta_helpers();
+        self.finish_math_helpers();
         if let Some(d) = self.lazy_enter_fn {
             let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
             self.wasm

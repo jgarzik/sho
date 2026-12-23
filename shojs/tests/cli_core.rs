@@ -852,3 +852,62 @@ console.log(testAllKinds());
         r#"{"i8":[-128,127,-1,-128],"u8":[0,255,255,1],"u8c":[0,255,0,2,2,0],"i16":[-32768,32767,-1,32767],"u16":[0,65535,65535,2],"i32":[-2147483648,2147483647,-2147483648,-1],"u32":[0,2147483648,4294967295,4294967295],"f32NegZero":true,"f32Val":1.5,"f32NaN":true,"f64NegZero":true,"f64NaN":true,"nanOk":true,"oob":true,"beforeDet":[2,3735928559],"afterDet":[0,null],"shrunk":[0,null,2,0],"grown":[3,0,6,12345],"sabRes":[4,-42,999],"lenBefore":7,"lenOverridden":999}"#
     );
 }
+
+#[test]
+fn math_intrinsics_aliased_imul_and_f64_bitwise_semantics() {
+    let script = r#"
+const w = Math.imul;
+function testMathAndBitwise(n) {
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    // Non-literal loop bound forces f64/mixed paths; exercise bitwise + Math intrinsics.
+    const f = i + 0.7;
+    sum = (sum + (f | 0) + (f & 0xff) + (f ^ 3) + (f << 1) + (f >> 1) + (f >>> 0) + (~f)) | 0;
+    sum = (sum + w(i, 2654435761) + Math.imul(f, -3) + Math.clz32(f)) | 0;
+  }
+  const froundOk = Math.fround(1.5) === 1.5 && Object.is(Math.fround(-0), -0)
+    && Number.isNaN(Math.fround(NaN)) && Math.fround(1.337) === Math.fround(1.337);
+  const minMaxOk = Object.is(Math.min(0, -0), -0) && Object.is(Math.max(0, -0), 0)
+    && Number.isNaN(Math.min(1, NaN)) && Number.isNaN(Math.max(NaN, 1))
+    && Math.min(-5, 3) === -5 && Math.max(-5, 3) === 3;
+  const edgeBitwise = [
+    (4294967297.9 | 0),
+    (-4294967297.9 | 0),
+    (NaN | 0),
+    (Infinity | 0),
+    (~(3.9)),
+    (~(-1.9)),
+    (+(42)),
+    (+(1.5)),
+    (+"7"),
+    Math.imul(0xffffffff, 5),
+    w(0x7fffffff, 0x7fffffff),
+    w(4294967297.5, 3),
+    w("6", "7"),
+    Math.clz32(0),
+    Math.clz32(1),
+    Math.clz32(0x80000000),
+    Math.clz32(NaN),
+  ];
+  // Mutating Math.imul must not break aliased `w`, while direct `Math.imul` observes override.
+  const orig = Math.imul;
+  Math.imul = (a, b) => a + b + 1000;
+  const mutatedDirect = Math.imul(2, 3);
+  const aliasedStillOrig = w(2, 3);
+  Math.imul = orig;
+  return JSON.stringify({ sum, froundOk, minMaxOk, edgeBitwise, mutatedDirect, aliasedStillOrig });
+}
+console.log(testMathAndBitwise(200));
+"#;
+    let out = run_shojs(&["-e", script], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "Math/bitwise test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.trim(),
+        r#"{"sum":-531075049,"froundOk":true,"minMaxOk":true,"edgeBitwise":[1,-1,0,0,-4,0,42,1.5,7,-5,1,3,42,32,31,0,32],"mutatedDirect":1005,"aliasedStillOrig":6}"#
+    );
+}

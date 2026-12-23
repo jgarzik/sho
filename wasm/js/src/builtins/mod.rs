@@ -4,7 +4,7 @@ pub(crate) mod array;
 mod collections;
 mod function_symbol;
 mod iterators;
-mod number_math;
+pub(crate) mod number_math;
 mod object;
 mod promise;
 mod string;

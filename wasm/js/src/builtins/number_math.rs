@@ -200,6 +200,92 @@ pub(super) fn install_number_math_builtins(
     rt.heap.get_object_mut(global).is_proto = true;
     rt.math_intact = true;
     rt.fast_math_valid = 1;
+    let imul_sym = rt.interner.intern("imul");
+    if let Some(prop) = rt.heap.get_object(math).lookup_prop(&rt.shapes, imul_sym)
+        && let Some(r) = rt.heap.get_object(math).slots[prop.slot as usize].as_object_ref()
+    {
+        rt.fast_math_imul_fn = r.0;
+    }
+}
+
+/// Cold fallback for inline intrinsic unary `Math.*(arg)` when `arg` is non-numeric.
+pub(crate) fn rt_math_unary(rt: &mut Runtime, op: u32, arg_slot: u32, dst: u32) -> i32 {
+    let arg = rt.shadow.get(arg_slot as usize);
+    let Ok(n) = rt.to_number(arg) else {
+        return 1;
+    };
+    let val = match op {
+        crate::rt_abi::MATH_UNOP_SQRT => JsValue::from_number(n.sqrt()),
+        crate::rt_abi::MATH_UNOP_ABS => JsValue::from_number(n.abs()),
+        crate::rt_abi::MATH_UNOP_FLOOR => JsValue::from_number(n.floor()),
+        crate::rt_abi::MATH_UNOP_CEIL => JsValue::from_number(n.ceil()),
+        crate::rt_abi::MATH_UNOP_TRUNC => JsValue::from_number(n.trunc()),
+        crate::rt_abi::MATH_UNOP_CLZ32 => {
+            JsValue::from_i32(crate::value::to_uint32(n).leading_zeros() as i32)
+        }
+        crate::rt_abi::MATH_UNOP_FROUND => JsValue::from_number(f64::from(n as f32)),
+        _ => JsValue::from_number(f64::NAN),
+    };
+    rt.shadow.set(dst as usize, val);
+    0
+}
+
+/// Cold fallback for inline intrinsic binary `Math.{imul,min,max}(a, b)`.
+pub(crate) fn rt_math_binary(
+    rt: &mut Runtime,
+    op: u32,
+    lhs_slot: u32,
+    rhs_slot: u32,
+    dst: u32,
+) -> i32 {
+    let lhs = rt.shadow.get(lhs_slot as usize);
+    let rhs = rt.shadow.get(rhs_slot as usize);
+    let Ok(a) = rt.to_number(lhs) else {
+        return 1;
+    };
+    let Ok(b) = rt.to_number(rhs) else {
+        return 1;
+    };
+    let val = match op {
+        crate::rt_abi::MATH_BINOP_IMUL => {
+            JsValue::from_i32(to_int32(a).wrapping_mul(to_int32(b)))
+        }
+        crate::rt_abi::MATH_BINOP_MIN => {
+            let out = if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if a == 0.0 && b == 0.0 {
+                if a.is_sign_negative() || b.is_sign_negative() {
+                    -0.0
+                } else {
+                    0.0
+                }
+            } else if a < b {
+                a
+            } else {
+                b
+            };
+            JsValue::from_number(out)
+        }
+        crate::rt_abi::MATH_BINOP_MAX => {
+            let out = if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if a == 0.0 && b == 0.0 {
+                if a.is_sign_positive() || b.is_sign_positive() {
+                    0.0
+                } else {
+                    -0.0
+                }
+            } else if a > b {
+                a
+            } else {
+                b
+            };
+            JsValue::from_number(out)
+        }
+        _ => JsValue::from_number(f64::NAN),
+    };
+    rt.shadow.set(dst as usize, val);
+    0
 }
 
 pub(super) fn call_number_math_native(

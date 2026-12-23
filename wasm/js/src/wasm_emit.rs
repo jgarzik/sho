@@ -382,6 +382,10 @@ impl FuncBody {
         self.op(0x6A);
     }
 
+    pub fn i32_clz(&mut self) {
+        self.op(0x67);
+    }
+
     pub fn i32_sub(&mut self) {
         self.op(0x6B);
     }
@@ -560,6 +564,14 @@ impl FuncBody {
 
     pub fn f64_mul(&mut self) {
         self.op(0xA2);
+    }
+
+    pub fn f64_min(&mut self) {
+        self.op(0xA4);
+    }
+
+    pub fn f64_max(&mut self) {
+        self.op(0xA5);
     }
 
     pub fn if_f64(&mut self) {

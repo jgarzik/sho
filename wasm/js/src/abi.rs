@@ -16,8 +16,9 @@ pub use crate::gc::{js_rt_gc_barrier_env, js_rt_gc_barrier_obj};
 pub use crate::rt_abi::{
     BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
     BINOP_IN, BINOP_INSTANCEOF, BINOP_LE, BINOP_LT, BINOP_MOD, BINOP_MUL, BINOP_NEQ, BINOP_POW,
-    BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR, MATH_UNOP_ABS,
-    MATH_UNOP_CEIL, MATH_UNOP_FLOOR, MATH_UNOP_SQRT, MATH_UNOP_TRUNC, UNOP_BIT_NOT, UNOP_NEG,
+    BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR, MATH_BINOP_IMUL,
+    MATH_BINOP_MAX, MATH_BINOP_MIN, MATH_UNOP_ABS, MATH_UNOP_CEIL, MATH_UNOP_CLZ32,
+    MATH_UNOP_FLOOR, MATH_UNOP_FROUND, MATH_UNOP_SQRT, MATH_UNOP_TRUNC, UNOP_BIT_NOT, UNOP_NEG,
     UNOP_NOT, UNOP_POS, UNOP_TYPEOF, UNOP_VOID,
 };
 
@@ -1809,25 +1810,25 @@ pub extern "C" fn js_rt_set_prop(
     })
 }
 
-/// Cold fallback for inline intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)`
-/// when `arg` is non-numeric (e.g. string, object with `valueOf`, or `Symbol`).
+/// Cold fallback for inline intrinsic unary `Math.*(arg)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_math_unary(rt_ptr: u32, op: u32, arg_slot: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
-        let arg = rt.shadow.get(arg_slot as usize);
-        let Ok(n) = rt.to_number(arg) else {
-            return 1;
-        };
-        let out = match op {
-            MATH_UNOP_SQRT => n.sqrt(),
-            MATH_UNOP_ABS => n.abs(),
-            MATH_UNOP_FLOOR => n.floor(),
-            MATH_UNOP_CEIL => n.ceil(),
-            MATH_UNOP_TRUNC => n.trunc(),
-            _ => f64::NAN,
-        };
-        rt.shadow.set(dst as usize, JsValue::from_number(out));
-        0
+        crate::builtins::number_math::rt_math_unary(rt, op, arg_slot, dst)
+    })
+}
+
+/// Cold fallback for inline intrinsic binary `Math.{imul,min,max}(a, b)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_math_binary(
+    rt_ptr: u32,
+    op: u32,
+    lhs_slot: u32,
+    rhs_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        crate::builtins::number_math::rt_math_binary(rt, op, lhs_slot, rhs_slot, dst)
     })
 }
 

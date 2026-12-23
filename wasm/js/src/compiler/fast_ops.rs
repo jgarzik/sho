@@ -194,6 +194,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.block_void();
         self.wasm_depth += 1;
 
+        // 0. Callee-identity fast path for aliased `Math.imul(a, b)` (e.g. `var w = Math.imul; w(a, b)`).
+        if argc == 2 {
+            self.emit_aliased_math_imul_branch(callee_loc, arg_locs[0], arg_locs[1], res_loc, 1);
+        }
+
         // 1. Check `rt.fast_call_disabled == 0 && hi32(callee_loc) == TAG_OBJECT`.
         self.body.local_get(P_RT);
         self.body.i32_load(2, crate::gc::RT_OFF_FAST_CALL_DISABLED);
@@ -1732,6 +1737,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
             self.body.end();
             self.wasm_depth -= 1;
+        } else if matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
+        ) {
+            self.emit_bitwise_num_fallback(op, l_val, r_val, res_loc, cold_slots);
         } else {
             self.emit_binop_cold_call(code, l_val, r_val, Some(res_loc), cold_slots);
         }
@@ -1744,7 +1754,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// (avoiding permanent slot growth in suspendable functions); otherwise
     /// allocates temporary `ShadowStack` slots. Stores the result into
     /// `res_loc` when `Some`, or leaves the NaN-boxed `i64` on the WASM stack.
-    fn emit_binop_cold_call(
+    pub(super) fn emit_binop_cold_call(
         &mut self,
         code: u32,
         l_val: u32,
