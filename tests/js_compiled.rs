@@ -5704,6 +5704,22 @@ fn tier0_bytecode_semantics_promotion_script_liveness_and_no_code_load_fallback(
         "1249975000"
     );
 
+    // 7b. Indirect eval global var/function configurability, lazy `fn.length` with
+    //     default params, and tenured Map/Set/Array updates with young objects across minor GCs.
+    assert_eq!(
+        eval_one(&format!(
+            "{pad}const indirect = eval; \
+             indirect('var gv_del = 1; function gf_del() {{ return 2; }}'); \
+             const delOk = (delete globalThis.gv_del) && (delete globalThis.gf_del); \
+             function defLen(a, b = 2, c) {{ let x = 1; let y = 2; let z = 3; return a + b + x + y + z; }} \
+             const m = new Map(); const s = new Set(); const a = []; \
+             for (let i = 0; i < 10000; i++) {{ m.set(i, {{ v: i }}); s.add(i); a.push({{ v: i }}); }} \
+             for (let i = 0; i < 10000; i++) {{ m.set(i, {{ v: i + 1 }}); }} \
+             `${{delOk}}:${{defLen.length}}:${{m.get(9999).v}}:${{s.has(9999)}}:${{a[9999].v}}`"
+        )),
+        "true:1:10000:true:9999"
+    );
+
     // 8. Without `CODE_LOAD`, a working Tier-0 lazy function must NOT throw after
     //    crossing the 8-call tier-up threshold; failed promotion stays in Tier-0.
     let kernel = Kernel::new(1);

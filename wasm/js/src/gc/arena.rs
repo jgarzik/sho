@@ -94,6 +94,13 @@ impl EnvArena {
     }
 
     #[inline]
+    pub(super) fn is_old(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.val.gc_live && s.val.gc_old)
+    }
+
+    #[inline]
     pub(super) fn is_alive_minor(&self, r: GcRef) -> bool {
         self.slots
             .get(r.0 as usize)
@@ -255,6 +262,13 @@ impl ObjectArena {
     }
 
     #[inline]
+    pub(super) fn is_old(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.val.gc_live && s.val.gc_old)
+    }
+
+    #[inline]
     pub(super) fn is_alive_minor(&self, r: GcRef) -> bool {
         self.slots
             .get(r.0 as usize)
@@ -384,6 +398,13 @@ impl StringArena {
         self.slots
             .get(r.0 as usize)
             .is_some_and(|s| s.live && s.marked)
+    }
+
+    #[inline]
+    pub(super) fn is_old(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .is_some_and(|s| s.live && s.old)
     }
 
     #[inline]
@@ -537,6 +558,14 @@ impl<T> TypedArena<T> {
             .get(r.0 as usize)
             .and_then(|s| s.as_ref())
             .is_some_and(|s| s.marked)
+    }
+
+    #[inline]
+    pub(super) fn is_old(&self, r: GcRef) -> bool {
+        self.slots
+            .get(r.0 as usize)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|s| s.old)
     }
 
     #[inline]

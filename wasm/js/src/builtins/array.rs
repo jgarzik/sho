@@ -194,9 +194,12 @@ pub(super) fn call_array_native(
                     rt.throw_type_error("Cannot add property to non-extensible or frozen Array");
                     return Err(JsThrow);
                 }
-                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                let is_old = rt.heap.is_object_old(r);
+                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut_unbarriered(r).kind {
                     elems.extend_from_slice(args);
-                    return Ok(JsValue::from_number(elems.len() as f64));
+                    let len = elems.len();
+                    rt.heap.remember_values_if_old(is_old, args);
+                    return Ok(JsValue::from_number(len as f64));
                 }
             }
             rt.root_push(obj)?;
@@ -1757,12 +1760,14 @@ pub(crate) fn sort_values_stable(
 
 #[inline]
 fn push_array_elem_bounded(rt: &mut Runtime, arr_ref: GcRef, val: JsValue) -> JsResult<()> {
-    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+    let is_old = rt.heap.is_object_old(arr_ref);
+    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut_unbarriered(arr_ref).kind {
         if elems.len() >= MAX_ARRAY_ALLOC_LEN || elems.try_reserve(1).is_err() {
             rt.throw_range_error("Invalid array length");
             return Err(JsThrow);
         }
         elems.push(val);
+        rt.heap.remember_values_if_old(is_old, &[val]);
         rt.heap.charge_bytes(std::mem::size_of::<JsValue>());
     }
     Ok(())
@@ -1847,8 +1852,10 @@ pub(crate) fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(JsValue, G
 
 #[inline]
 pub(crate) fn push_array_elem(rt: &mut Runtime, arr_ref: GcRef, val: JsValue) {
-    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+    let is_old = rt.heap.is_object_old(arr_ref);
+    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut_unbarriered(arr_ref).kind {
         elems.push(val);
+        rt.heap.remember_values_if_old(is_old, &[val]);
         rt.heap.charge_bytes(std::mem::size_of::<JsValue>());
     }
 }
