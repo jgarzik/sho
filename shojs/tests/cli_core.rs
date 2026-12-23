@@ -575,3 +575,72 @@ test('beta isolated', () => {
     assert!(fail_stdout.contains("# fail 1"));
     assert!(fail_stdout.contains("failing-gamma"));
 }
+
+#[test]
+fn array_buffer_exceeds_64mib_and_oom_throws_range_error() {
+    // Allocate a 96 MiB ArrayBuffer (above the former 64 MiB hardcoded cap)
+    // and verify read/write at the tail succeeds within the default 1 GiB limit.
+    let out = run_shojs(
+        &[
+            "-p",
+            "const ab = new ArrayBuffer(96 * 1024 * 1024); \
+             const u8 = new Uint8Array(ab); \
+             u8[u8.length - 1] = 0x5a; \
+             `${ab.byteLength}:${u8[u8.length - 1]}`",
+        ],
+        None,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "96 MiB ArrayBuffer failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(stdout.trim(), "100663296:90");
+
+    // Verify `--max-memory-mb` bounds guest linear memory and turns OOM into
+    // a catchable RangeError (never a host trap), and propagates into execArgv.
+    let oom = run_shojs(
+        &[
+            "--max-memory-mb=64",
+            "-p",
+            "let caught = ''; \
+             try { new ArrayBuffer(96 * 1024 * 1024); } catch (e) { caught = e.name; } \
+             `${caught}:${process.execArgv.includes('--max-memory-mb=64')}`",
+        ],
+        None,
+    );
+    let oom_stdout = String::from_utf8_lossy(&oom.stdout);
+    let oom_stderr = String::from_utf8_lossy(&oom.stderr);
+    assert!(
+        oom.status.success(),
+        "OOM RangeError test failed:\nstdout:\n{oom_stdout}\nstderr:\n{oom_stderr}"
+    );
+    assert_eq!(oom_stdout.trim(), "RangeError:true");
+}
+
+#[test]
+fn performance_now_is_monotonic_with_sub_millisecond_precision() {
+    let out = run_shojs(
+        &[
+            "-p",
+            "let sawFrac = false; let mono = true; \
+             let prev = performance.now(); \
+             for (let i = 0; i < 200; i++) { \
+               const cur = performance.now(); \
+               if (cur < prev) mono = false; \
+               if (cur !== Math.floor(cur)) sawFrac = true; \
+               prev = cur; \
+             } \
+             `${mono}:${sawFrac}:${performance.timeOrigin > 0}`",
+        ],
+        None,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "performance.now() precision test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(stdout.trim(), "true:true:true");
+}

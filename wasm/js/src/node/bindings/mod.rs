@@ -1304,6 +1304,12 @@ fn b_wasi_poll_oneoff(
 }
 
 fn b_perf_now(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    if let Some(now_ns) = host_clock_read_u64(CLOCK_MONOTONIC_NS) {
+        let origin_ns = crate::node::node_state(rt).map_or(now_ns, |n| n.boot_mono_ns());
+        return Ok(JsValue::from_number(
+            now_ns.saturating_sub(origin_ns) as f64 / 1_000_000.0,
+        ));
+    }
     let now = host_clock_now_ms() as f64;
     let origin = crate::node::node_state(rt).map_or(now, |n| n.boot_ms());
     Ok(JsValue::from_number((now - origin).max(0.0)))

@@ -15,7 +15,7 @@ use crate::ext::HostFnCallback;
 use crate::gc::{
     ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayData, TypedArrayKind,
 };
-use crate::host::{host_clock_now_ms, host_random_bytes};
+use crate::host::{CLOCK_MONOTONIC_NS, host_clock_now_ms, host_clock_read_u64, host_random_bytes};
 use crate::runtime::Runtime;
 use crate::typed_array::typed_array_live_len;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue};
@@ -989,8 +989,13 @@ fn b_set_root(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> JsResu
 }
 
 fn b_perf_now(rt: &mut Runtime, _: JsValue, _: &[JsValue], _: bool) -> JsResult<JsValue> {
-    let boot_ms = require_state(rt)?.boot_ms;
-    let elapsed = (host_clock_now_ms() as f64 - boot_ms).max(0.0);
+    let st = require_state(rt)?;
+    if let Some(now_ns) = host_clock_read_u64(CLOCK_MONOTONIC_NS) {
+        return Ok(JsValue::from_number(
+            now_ns.saturating_sub(st.boot_mono_ns) as f64 / 1_000_000.0,
+        ));
+    }
+    let elapsed = (host_clock_now_ms() as f64 - st.boot_ms).max(0.0);
     Ok(JsValue::from_number(elapsed))
 }
 

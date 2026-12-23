@@ -130,6 +130,20 @@ fn parse_workers(raw: &str) -> Result<usize, String> {
     Ok(n)
 }
 
+pub(crate) const DEFAULT_MAX_MEMORY_MB: usize = 1024;
+#[cfg(test)]
+pub(crate) const DEFAULT_MAX_MEMORY_PAGES: u32 = (DEFAULT_MAX_MEMORY_MB as u32) * 16;
+
+fn parse_max_memory_mb(raw: &str) -> Result<usize, String> {
+    let mb: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid --max-memory-mb integer `{raw}`"))?;
+    if !(16..=4096).contains(&mb) {
+        return Err("--max-memory-mb must be between 16 and 4096 MiB".to_owned());
+    }
+    Ok(mb)
+}
+
 /// Node-compatible CLI (`shojs`) built on `shoken` and `shomado`.
 #[derive(Debug, Parser)]
 #[command(
@@ -205,6 +219,15 @@ pub(crate) struct Cli {
     /// Maximum execution fuel budget (unlimited if omitted)
     #[arg(long = "fuel", value_name = "N")]
     pub(crate) fuel: Option<u64>,
+
+    /// Maximum linear memory per guest domain in MiB (16..=4096, default 1024)
+    #[arg(
+        long = "max-memory-mb",
+        value_name = "MB",
+        default_value_t = DEFAULT_MAX_MEMORY_MB,
+        value_parser = parse_max_memory_mb
+    )]
+    pub(crate) max_memory_mb: usize,
 
     /// Number of SMP kernel worker threads
     #[arg(
@@ -365,6 +388,9 @@ impl Cli {
         }
         if let Some(fuel) = self.fuel {
             out.push(format!("--fuel={fuel}"));
+        }
+        if self.max_memory_mb != DEFAULT_MAX_MEMORY_MB {
+            out.push(format!("--max-memory-mb={}", self.max_memory_mb));
         }
         if self.workers != 1 {
             out.push(format!("--workers={}", self.workers));

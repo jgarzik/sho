@@ -2040,7 +2040,7 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
         Some(m as u32)
     };
     let byte_len = (pages as usize).saturating_mul(65536);
-    if byte_len > 64 * 1024 * 1024 {
+    if byte_len > isize::MAX as usize {
         rt.throw_range_error("WebAssembly.Memory exceeds maximum allocation limit");
         return Err(JsThrow);
     }

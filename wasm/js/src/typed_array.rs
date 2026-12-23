@@ -17,9 +17,6 @@ use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, to_int32, to_integer_or_infinity, to_uint32,
 };
 
-/// Upper bound on a single `ArrayBuffer` allocation (64 MiB) against guest OOM DoS.
-const MAX_ARRAY_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-
 pub const ALL_TYPED_ARRAY_KINDS: [TypedArrayKind; 12] = [
     TypedArrayKind::Int8,
     TypedArrayKind::Uint8,
@@ -648,13 +645,58 @@ fn buffer_bytes_mut(rt: &mut Runtime, buf_ref: GcRef) -> Option<&mut [u8]> {
     }
 }
 
+fn try_alloc_buffer_bytes(
+    rt: &mut Runtime,
+    byte_len: usize,
+    max_byte_len: usize,
+) -> Option<Vec<u8>> {
+    if byte_len > isize::MAX as usize || max_byte_len > isize::MAX as usize {
+        return None;
+    }
+    rt.maybe_gc();
+    let mut data = Vec::new();
+    if data.try_reserve_exact(byte_len).is_err() {
+        rt.gc_collect();
+        data.try_reserve_exact(byte_len).ok()?;
+    }
+    data.resize(byte_len, 0);
+    Some(data)
+}
+
+fn try_resize_buf(rt: &mut Runtime, buf_ref: GcRef, target_len: usize, err: &str) -> JsResult<()> {
+    for pass in 0..2 {
+        if pass == 1 {
+            rt.gc_collect();
+        }
+        let data = match &mut rt.heap.get_object_mut(buf_ref).kind {
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => &mut ab.data,
+            ObjectKind::SharedArrayBuffer(sab) => &mut sab.data,
+            _ => break,
+        };
+        if target_len <= isize::MAX as usize
+            && data
+                .try_reserve_exact(target_len.saturating_sub(data.len()))
+                .is_ok()
+        {
+            data.resize(target_len, 0);
+            return Ok(());
+        }
+    }
+    rt.throw_range_error(err);
+    Err(JsThrow)
+}
+
 fn alloc_shared_array_buffer(
     rt: &mut Runtime,
     byte_len: usize,
     max_byte_len: usize,
     growable: bool,
 ) -> JsResult<GcRef> {
-    if byte_len > MAX_ARRAY_BUFFER_BYTES || max_byte_len > MAX_ARRAY_BUFFER_BYTES {
+    if byte_len > max_byte_len {
+        rt.throw_range_error("SharedArrayBuffer byteLength exceeds maxByteLength");
+        return Err(JsThrow);
+    }
+    let Some(data) = try_alloc_buffer_bytes(rt, byte_len, max_byte_len) else {
         if let Some(&nt) = rt.new_target_stack.last()
             && nt.is_object()
         {
@@ -662,21 +704,7 @@ fn alloc_shared_array_buffer(
         }
         rt.throw_range_error("SharedArrayBuffer allocation failed");
         return Err(JsThrow);
-    }
-    if byte_len > max_byte_len {
-        rt.throw_range_error("SharedArrayBuffer byteLength exceeds maxByteLength");
-        return Err(JsThrow);
-    }
-    rt.maybe_gc();
-    let mut data = Vec::new();
-    if data.try_reserve_exact(byte_len).is_err() {
-        rt.gc_collect();
-        if data.try_reserve_exact(byte_len).is_err() {
-            rt.throw_range_error("SharedArrayBuffer allocation failed");
-            return Err(JsThrow);
-        }
-    }
-    data.resize(byte_len, 0);
+    };
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.shared_array_buffer_proto));
     obj.kind = ObjectKind::SharedArrayBuffer(Box::new(SharedArrayBufferData {
         data,
@@ -692,24 +720,14 @@ fn alloc_array_buffer_with_max(
     max_byte_len: usize,
     resizable: bool,
 ) -> JsResult<GcRef> {
-    if byte_len > MAX_ARRAY_BUFFER_BYTES || max_byte_len > MAX_ARRAY_BUFFER_BYTES {
-        rt.throw_range_error("ArrayBuffer allocation failed");
-        return Err(JsThrow);
-    }
     if byte_len > max_byte_len {
         rt.throw_range_error("ArrayBuffer byteLength exceeds maxByteLength");
         return Err(JsThrow);
     }
-    rt.maybe_gc();
-    let mut data = Vec::new();
-    if data.try_reserve_exact(byte_len).is_err() {
-        rt.gc_collect();
-        if data.try_reserve_exact(byte_len).is_err() {
-            rt.throw_range_error("ArrayBuffer allocation failed");
-            return Err(JsThrow);
-        }
-    }
-    data.resize(byte_len, 0);
+    let Some(data) = try_alloc_buffer_bytes(rt, byte_len, max_byte_len) else {
+        rt.throw_range_error("ArrayBuffer allocation failed");
+        return Err(JsThrow);
+    };
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
         data,
@@ -1165,77 +1183,60 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             let new_len = to_index(rt, arg(0))?;
-            match &mut rt.heap.get_object_mut(ab_ref).kind {
-                ObjectKind::ArrayBuffer(ab) => {
-                    if ab.detached {
-                        rt.throw_type_error("Cannot resize a detached ArrayBuffer");
-                        return Err(JsThrow);
-                    }
-                    if new_len > ab.max_byte_length {
-                        rt.throw_range_error("ArrayBuffer.prototype.resize exceeds maxByteLength");
-                        return Err(JsThrow);
-                    }
-                    ab.data.resize(new_len, 0);
+            if let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(ab_ref).kind {
+                if ab.detached {
+                    rt.throw_type_error("Cannot resize a detached ArrayBuffer");
+                    return Err(JsThrow);
                 }
-                _ => unreachable!(),
+                if new_len > ab.max_byte_length {
+                    rt.throw_range_error("ArrayBuffer.prototype.resize exceeds maxByteLength");
+                    return Err(JsThrow);
+                }
             }
+            try_resize_buf(rt, ab_ref, new_len, "ArrayBuffer allocation failed")?;
             Ok(JsValue::UNDEFINED)
         }
         TypedArrayFn::ArrayBufferProtoTransfer
         | TypedArrayFn::ArrayBufferProtoTransferToFixedLength => {
             let preserve_resizability = matches!(func, TypedArrayFn::ArrayBufferProtoTransfer);
             let ab_ref = require_array_buffer(rt, this_arg)?;
-            let new_len_opt = if arg(0).is_undefined() {
-                None
-            } else {
-                Some(to_index(rt, arg(0))?)
-            };
-            let (mut data, new_len, new_max, new_resizable) =
-                match &mut rt.heap.get_object_mut(ab_ref).kind {
-                    ObjectKind::ArrayBuffer(ab) => {
-                        if ab.detached {
-                            rt.throw_type_error("Cannot transfer a detached ArrayBuffer");
-                            return Err(JsThrow);
-                        }
-                        if ab.wasm_memory.is_some() {
-                            rt.throw_type_error("Cannot transfer a WebAssembly.Memory ArrayBuffer");
-                            return Err(JsThrow);
-                        }
-                        let target_len = new_len_opt.unwrap_or(ab.data.len());
-                        if target_len > MAX_ARRAY_BUFFER_BYTES {
-                            rt.throw_range_error("ArrayBuffer allocation failed");
-                            return Err(JsThrow);
-                        }
-                        let (max_len, resizable) = if preserve_resizability && ab.resizable {
-                            if target_len > ab.max_byte_length {
-                                rt.throw_range_error("New length exceeds maxByteLength");
-                                return Err(JsThrow);
-                            }
-                            (ab.max_byte_length, true)
+            let new_len_opt = (!arg(0).is_undefined())
+                .then(|| to_index(rt, arg(0)))
+                .transpose()?;
+            let (target_len, max_len, resizable) = match &rt.heap.get_object(ab_ref).kind {
+                ObjectKind::ArrayBuffer(ab) => {
+                    if ab.detached || ab.wasm_memory.is_some() {
+                        rt.throw_type_error(if ab.detached {
+                            "Cannot transfer a detached ArrayBuffer"
                         } else {
-                            (target_len, false)
-                        };
-                        if target_len > ab.data.len()
-                            && ab
-                                .data
-                                .try_reserve_exact(target_len - ab.data.len())
-                                .is_err()
-                        {
-                            rt.throw_range_error("ArrayBuffer allocation failed");
+                            "Cannot transfer a WebAssembly.Memory ArrayBuffer"
+                        });
+                        return Err(JsThrow);
+                    }
+                    let target_len = new_len_opt.unwrap_or(ab.data.len());
+                    if preserve_resizability && ab.resizable {
+                        if target_len > ab.max_byte_length {
+                            rt.throw_range_error("New length exceeds maxByteLength");
                             return Err(JsThrow);
                         }
-                        let moved = std::mem::take(&mut ab.data);
-                        ab.detached = true;
-                        (moved, target_len, max_len, resizable)
+                        (target_len, ab.max_byte_length, true)
+                    } else {
+                        (target_len, target_len, false)
                     }
-                    _ => unreachable!(),
-                };
-            data.resize(new_len, 0);
+                }
+                _ => unreachable!(),
+            };
+            try_resize_buf(rt, ab_ref, target_len, "ArrayBuffer allocation failed")?;
+            let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(ab_ref).kind else {
+                unreachable!();
+            };
+            let data = std::mem::take(&mut ab.data);
+            ab.detached = true;
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
             obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
                 data,
-                max_byte_length: new_max,
-                resizable: new_resizable,
+                max_byte_length: max_len,
+                resizable,
                 detached: false,
                 wasm_memory: None,
             }));
@@ -2409,9 +2410,7 @@ pub fn call_typed_array_native(
                 rt.throw_range_error("Invalid SharedArrayBuffer grow length");
                 return Err(JsThrow);
             }
-            if let ObjectKind::SharedArrayBuffer(sab) = &mut rt.heap.get_object_mut(sab_ref).kind {
-                sab.data.resize(new_len, 0);
-            }
+            try_resize_buf(rt, sab_ref, new_len, "SharedArrayBuffer allocation failed")?;
             Ok(JsValue::UNDEFINED)
         }
         TypedArrayFn::SharedArrayBufferProtoSlice => {

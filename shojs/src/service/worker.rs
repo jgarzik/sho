@@ -138,6 +138,7 @@ pub(crate) struct WorkerSpawnCtx {
     pub(crate) modules: JsModules,
     pub(crate) policy: SandboxPolicy,
     pub(crate) fuel: u64,
+    pub(crate) max_memory_pages: u32,
     pub(crate) exec_argv: Vec<String>,
     pub(crate) conditions: Vec<String>,
     /// Process-wide active worker counter shared across the entire worker tree.
