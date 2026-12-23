@@ -6619,11 +6619,12 @@ fn wasi03_http_rejected_poll_err() {
           (local $ws i32) (local $i i32)
           (local $t0 i32) (local $ok1 i32) (local $ok2 i32)
 
-          ;; 1. Deterministically fill all 4,096 pending ring slots with long timers.
-          (local.set $t0 (i32.shr_u (call $wait_async (i64.const 120000000000)) (i32.const 4)))
+          ;; 1. Deterministically fill all 4,096 pending ring slots with long timers (1 hour;
+          ;; cancelled on teardown, long enough never to expire under debug overflow-checks).
+          (local.set $t0 (i32.shr_u (call $wait_async (i64.const 3600000000000)) (i32.const 4)))
           (local.set $i (i32.const 1))
           (loop $fill
-            (drop (call $wait_async (i64.const 120000000000)))
+            (drop (call $wait_async (i64.const 3600000000000)))
             (local.set $i (i32.add (local.get $i) (i32.const 1)))
             (br_if $fill (i32.lt_u (local.get $i) (i32.const 4096)))
           )
