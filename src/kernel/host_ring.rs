@@ -128,7 +128,7 @@ pub struct CompletionRing {
 }
 
 impl CompletionRing {
-    /// Creates a new Linux 6.1+ `io_uring`-backed host completion ring.
+    /// Creates a new Linux 6.6+ `io_uring`-backed host completion ring.
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             ring: IoUring::new(64)?,

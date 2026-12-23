@@ -6,9 +6,9 @@ abstractions.
 
 ## Prerequisites
 
-- Linux 6.1 or newer (for `io_uring` `SINGLE_ISSUER`, `DEFER_TASKRUN`,
-  `TASKRUN_FLAG`, and `IORING_OP_MSG_RING`) on an `x86-64-v3` CPU (AVX2, FMA,
-  BMI1, BMI2, LZCNT, TZCNT, POPCNT).
+- Linux 6.6 or newer (for `io_uring` `SINGLE_ISSUER`, `DEFER_TASKRUN`,
+  `TASKRUN_FLAG`, `NO_SQARRAY`, and `IORING_OP_MSG_RING`) on an `x86-64-v3` CPU
+  (AVX2, FMA, BMI1, BMI2, LZCNT, TZCNT, POPCNT).
 - Rust 1.96 or newer with the `wasm32-unknown-unknown` target installed:
 
 ```bash
@@ -91,7 +91,7 @@ benchmark harness (`tools/bench-js` and `examples/js_bench.rs`).
 ## Engineering rules
 
 - **Target `>= x86-64-v3` with native OS I/O.** Do not add cross-architecture
-  portability layers; the current OS backend is Linux 6.1+ (`io_uring`), with
+  portability layers; the current OS backend is Linux 6.6+ (`io_uring`), with
   native Windows `IOCP + RIO` support planned later.
 - **Pure Rust with justified minimal dependencies.**
   - Minimize dependencies as a strong preference, justifying each crate with

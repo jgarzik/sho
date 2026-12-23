@@ -540,7 +540,7 @@ extern "C" fn fiber_entry(arg: *mut u8) -> ! {
 }
 
 /// Multi-domain preemptive per-core SMP WebAssembly microkernel backed by Linux
-/// 6.1+ `io_uring`.
+/// 6.6+ `io_uring`.
 pub struct Kernel {
     pub(super) shared: Arc<KernelShared>,
     pub(super) threads: Vec<JoinHandle<()>>,
@@ -839,7 +839,7 @@ impl Drop for Kernel {
 
 pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Arc<Barrier>) {
     ensure_thread_alt_stack().expect("install worker alternate signal stack");
-    let ring = IoUring::new(1024).expect("setup worker io_uring (Linux 6.1+)");
+    let ring = IoUring::new(1024).expect("setup worker io_uring (Linux 6.6+)");
     let _ = shared.workers[worker_id].ring_fd.set(ring.fd_handle());
     let mut io_ctx = WorkerIoCtx::new(worker_id, ring);
     ready.wait();

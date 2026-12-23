@@ -12,7 +12,7 @@ Four deliverables share one native engine and one guest completion-ring ABI:
 
 - **`shoken` (root crate `shoken`):** Reusable `>= x86-64-v3` WebAssembly
   Core 3.0 JIT/AOT engine and high-performance native async I/O microkernel
-  (Linux 6.1+ `io_uring` today, Windows `IOCP + RIO` planned). Keeps
+  (Linux 6.6+ `io_uring` today, Windows `IOCP + RIO` planned). Keeps
   hardware- and OS-coupled primitives (baseline T1 JIT, Cranelift AOT/T2, SMP
   fibers, native async I/O, capability enforcement) native rather than
   extracting them into guest WASM. Pure Rust (`libc` + `cranelift-codegen`/
@@ -223,13 +223,13 @@ thread-local `TrapFrame`:
 - Valid guest faults reconcile live `r13` fuel, record the `Trap`, and
   redirect `ucontext` to the recovery trampoline.
 
-## Linux 6.1+ `io_uring` proactor, SMP scheduler, and `sho.ring_enter`
+## Linux 6.6+ `io_uring` proactor, SMP scheduler, and `sho.ring_enter`
 
 Each `Kernel` runs `N` worker threads (one per CPU core via
 `Kernel::with_host_cpus()`). Each worker owns a local runqueue and a dedicated
-single-issuer Linux 6.1+ `io_uring` (`IORING_SETUP_SINGLE_ISSUER |
-IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
-`MmapRegion`s and `libc::syscall`:
+single-issuer Linux 6.6+ `io_uring` (`IORING_SETUP_SINGLE_ISSUER |
+IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG |
+IORING_SETUP_NO_SQARRAY`) built over RAII `MmapRegion`s and `libc::syscall`:
 
 - **Lockless wakeups and kernel timers.** Idle workers steal from sibling
   queues before sleeping in `io_uring_enter(GETEVENTS)`. Producers wake
@@ -274,7 +274,7 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `GuestCqe.aux`; OS syscall failures map to `RING_*` / `RING_EIO` (`-10`)
   with the exact positive Linux `errno` in `GuestCqe.aux`.
 - **Capability-gated host I/O (`OP_FS_*`, `OP_IO_POLL`, `OP_NET_*`,
-  `OP_DNS_RESOLVE`, `OP_PROC_*`).** Native Linux 6.1+ filesystem (`OPENAT2`
+  `OP_DNS_RESOLVE`, `OP_PROC_*`).** Native Linux 6.6+ filesystem (`OPENAT2`
   with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, `READ`, `WRITE`, `STATX`,
   `READDIR`, `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `FSYNC`, `TRUNCATE`,
   `UTIMENS`, `LINK`, `SYMLINK`, `READLINK`, `CLOSE`), async fd readiness

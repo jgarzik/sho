@@ -1,9 +1,10 @@
-//! Per-core work-stealing SMP scheduler, Linux 6.1+ `io_uring` proactor,
+//! Per-core work-stealing SMP scheduler, Linux 6.6+ `io_uring` proactor,
 //! host [`CompletionRing`], and the sole persistent guest ABI `sho.ring_enter`.
 //!
 //! Each [`Kernel`] runs `N` worker OS threads. Every worker owns a dedicated
-//! Linux 6.1+ `io_uring` (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`)
-//! woken locklessly via `IORING_OP_MSG_RING` and timed via `IORING_OP_TIMEOUT`.
+//! Linux 6.6+ `io_uring` (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
+//! IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_NO_SQARRAY`) woken locklessly via
+//! `IORING_OP_MSG_RING` and timed via `IORING_OP_TIMEOUT`.
 //! Domains execute compiled x86-64-v3 WebAssembly on isolated [`FiberStack`]s,
 //! preempted by fuel-slice expiry and interacting with the kernel solely through
 //! `sho.ring_enter`.

@@ -12,7 +12,7 @@ modifying `wasm/{gfx,layout,font,image,raster}`, and
 Rules that are easy to miss:
 
 - The CPU target is `>= x86-64-v3` only (no cross-architecture portability
-  layers). The current OS backend is Linux 6.1+ (`io_uring`), with native
+  layers). The current OS backend is Linux 6.6+ (`io_uring`), with native
   Windows `IOCP + RIO` support planned later without lowest-common-denominator
   portability wrappers.
 - Prefer minimal pure-Rust dependencies and justify every added crate with
