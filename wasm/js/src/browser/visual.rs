@@ -939,4 +939,28 @@ mod tests {
         let display_list = eng.layout_paint().expect("layout_paint");
         assert!(!display_list.is_empty());
     }
+
+    #[test]
+    fn decode_host_font_payload_validates_headers_and_families() {
+        use super::decode_host_font_payload;
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&400u16.to_le_bytes());
+        raw.push(0); // italic = false
+        raw.push(2); // 2 families
+        for fam in ["sans-serif", "arial"] {
+            raw.extend_from_slice(&(fam.len() as u16).to_le_bytes());
+            raw.extend_from_slice(fam.as_bytes());
+        }
+        raw.extend_from_slice(b"TTFDATA");
+
+        let parsed = decode_host_font_payload(&raw).expect("decode valid");
+        assert_eq!(parsed.weight, 400);
+        assert!(!parsed.italic);
+        assert_eq!(parsed.families, vec!["sans-serif", "arial"]);
+        assert_eq!(parsed.ttf_bytes, b"TTFDATA");
+
+        assert!(decode_host_font_payload(&[0, 1]).is_err());
+        assert!(decode_host_font_payload(&[0, 1, 0, 1, 99, 0]).is_err());
+    }
 }

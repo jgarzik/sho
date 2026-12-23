@@ -59,12 +59,6 @@
 
   const BOOT = B.bootConfig();
 
-  // Minimal UA stylesheet for common browser defaults.
-  const UA_CSS =
-    "head, style, script, title, meta, link, template, [hidden] { display: none; }\n" +
-    "html, body, div, p, section, article, main, header, footer, nav, ul, ol, li, h1, h2, h3, h4, h5, h6, form, pre { display: block; }\n" +
-    "span, a, strong, em, b, i, code, label { display: inline; }\n";
-
   // -------------------------------------------------------------------------
   // Core Web Utilities: DOMException, base64, TextEncoder/Decoder, URL
   // -------------------------------------------------------------------------
@@ -676,10 +670,14 @@
   let activeParserDoc = 0;
   let pendingDocWrites = [];
   let activeMasterSheet = 0;
-  let uaSheetHandle = B.cssParse(UA_CSS);
+  let uaSheetHandle = B.cssUaSheet();
   let adoptedAuthorSheets = [];
   let stylesDirty = true;
   let lastStyleRevision = -1;
+  let layoutFontsBooted = false;
+  const imgNaturalState = new Map();
+  const cssImageAttempted = new Set();
+  const decodedUrlCache = new Map();
 
   function ensureMasterSheet() {
     if (activeMasterSheet === 0) {
@@ -697,6 +695,7 @@
     }
     adoptedAuthorSheets = [];
     stylesDirty = true;
+    B.layoutInvalidate();
   }
 
   function mediaAppliesToScreen(mediaAttr) {
@@ -755,6 +754,7 @@
     }
     clearAuthorSheets();
     B.cssSetEnv(master, docId, BOOT.viewportW, BOOT.viewportW);
+    B.cssViewport(master, BOOT.viewportW, BOOT.viewportH);
 
     const sources = [];
     collectStyleElements(docId, sources);
@@ -786,9 +786,293 @@
       }
     }
     B.cssClearCache(master);
+    B.layoutInvalidate();
     stylesDirty = false;
     lastStyleRevision = B.domRevision();
     return master;
+  }
+
+  // -------------------------------------------------------------------------
+  // Visual Layout, Image Synchronization & CSSOM View Geometry
+  // -------------------------------------------------------------------------
+
+  const RECT_BOUNDING = 0;
+  const RECT_CLIENT = 1;
+  const RECT_PADDING = 2;
+  const RECT_CONTENT = 3;
+
+  function ensureLayoutFonts() {
+    if (!layoutFontsBooted) {
+      B.hostBootFonts();
+      B.layoutViewport(BOOT.viewportW, BOOT.viewportH);
+      layoutFontsBooted = true;
+    }
+  }
+
+  function resolveAndLoadImage(rawUrl) {
+    const resolved = resolveUrlStr(rawUrl);
+    if (decodedUrlCache.has(resolved)) {
+      return decodedUrlCache.get(resolved);
+    }
+    if (!BOOT.hasHost) {
+      decodedUrlCache.set(resolved, null);
+      return null;
+    }
+    const info = B.hostLoadImage(resolved);
+    const val = info && info.length === 3
+      ? { imageId: info[0], width: info[1], height: info[2] }
+      : null;
+    decodedUrlCache.set(resolved, val);
+    return val;
+  }
+
+  function syncSingleImgElement(id) {
+    const src = B.domReadAttr(id, "src");
+    const prev = imgNaturalState.get(id);
+    if (!src) {
+      if (prev && prev.src !== "") {
+        B.layoutNatural(id, 0, -1, -1);
+      }
+      const empty = { src: "", imageId: 0, width: 0, height: 0, complete: true };
+      imgNaturalState.set(id, empty);
+      return empty;
+    }
+    if (prev && prev.src === src) {
+      return prev;
+    }
+    const info = resolveAndLoadImage(src);
+    if (info) {
+      B.layoutNatural(id, info.imageId, info.width, info.height);
+      const st = {
+        src,
+        imageId: info.imageId,
+        width: info.width,
+        height: info.height,
+        complete: true,
+      };
+      imgNaturalState.set(id, st);
+      return st;
+    }
+    B.layoutNatural(id, 0, -1, -1);
+    const failed = { src, imageId: 0, width: 0, height: 0, complete: true };
+    imgNaturalState.set(id, failed);
+    return failed;
+  }
+
+  function syncImgElements(rootId) {
+    let cur = B.domGet(rootId, GET_FIRST_CHILD);
+    while (cur > 0) {
+      if (B.domGet(cur, GET_KIND) === KIND_ELEMENT) {
+        if (B.domRead(cur, READ_NAME) === "img") {
+          syncSingleImgElement(cur);
+        }
+        syncImgElements(cur);
+      }
+      cur = B.domGet(cur, GET_NEXT_SIBLING);
+    }
+  }
+
+  function ensureLayout(docId) {
+    const targetDoc = docId || (currentDocument ? currentDocument._id : 0);
+    if (!targetDoc) return 0;
+    ensureLayoutFonts();
+    const master = syncDocumentStyles(targetDoc);
+    syncImgElements(targetDoc);
+    B.layoutUpdate(master, targetDoc);
+    const missing = B.layoutMissingImages();
+    let loadedAny = false;
+    for (let i = 0; i < missing.length; i++) {
+      const rawUrl = missing[i];
+      if (cssImageAttempted.has(rawUrl)) continue;
+      cssImageAttempted.add(rawUrl);
+      const info = resolveAndLoadImage(rawUrl);
+      if (info) {
+        B.layoutImage(rawUrl, info.imageId, info.width, info.height);
+        loadedAny = true;
+      }
+    }
+    if (loadedAny) {
+      B.layoutInvalidate();
+      B.layoutUpdate(master, targetDoc);
+    }
+    return master;
+  }
+
+  class DOMRectReadOnly {
+    constructor(x = 0, y = 0, width = 0, height = 0) {
+      this._x = Number(x);
+      this._y = Number(y);
+      this._width = Number(width);
+      this._height = Number(height);
+    }
+    get x() { return this._x; }
+    get y() { return this._y; }
+    get width() { return this._width; }
+    get height() { return this._height; }
+    get top() { return this._height < 0 ? this._y + this._height : this._y; }
+    get bottom() { return this._height < 0 ? this._y : this._y + this._height; }
+    get left() { return this._width < 0 ? this._x + this._width : this._x; }
+    get right() { return this._width < 0 ? this._x : this._x + this._width; }
+    toJSON() {
+      return {
+        x: this.x,
+        y: this.y,
+        width: this.width,
+        height: this.height,
+        top: this.top,
+        right: this.right,
+        bottom: this.bottom,
+        left: this.left,
+      };
+    }
+    static fromRect(other = {}) {
+      return new DOMRectReadOnly(
+        other.x !== undefined ? other.x : 0,
+        other.y !== undefined ? other.y : 0,
+        other.width !== undefined ? other.width : 0,
+        other.height !== undefined ? other.height : 0
+      );
+    }
+  }
+
+  class DOMRect extends DOMRectReadOnly {
+    get x() { return this._x; }
+    set x(v) { this._x = Number(v); }
+    get y() { return this._y; }
+    set y(v) { this._y = Number(v); }
+    get width() { return this._width; }
+    set width(v) { this._width = Number(v); }
+    get height() { return this._height; }
+    set height(v) { this._height = Number(v); }
+    static fromRect(other = {}) {
+      return new DOMRect(
+        other.x !== undefined ? other.x : 0,
+        other.y !== undefined ? other.y : 0,
+        other.width !== undefined ? other.width : 0,
+        other.height !== undefined ? other.height : 0
+      );
+    }
+  }
+
+  function parseScrollArgs(xOrOpts, y, curX, curY, relative) {
+    let tx = curX;
+    let ty = curY;
+    if (xOrOpts && typeof xOrOpts === "object") {
+      if (xOrOpts.left !== undefined) {
+        const dx = Number(xOrOpts.left);
+        tx = relative ? curX + dx : dx;
+      }
+      if (xOrOpts.top !== undefined) {
+        const dy = Number(xOrOpts.top);
+        ty = relative ? curY + dy : dy;
+      }
+    } else {
+      const dx = Number(xOrOpts || 0);
+      const dy = Number(y || 0);
+      tx = relative ? curX + dx : dx;
+      ty = relative ? curY + dy : dy;
+    }
+    return [Number.isFinite(tx) ? tx : curX, Number.isFinite(ty) ? ty : curY];
+  }
+
+  function formatCssPx(n) {
+    if (!Number.isFinite(n)) return "0px";
+    const rounded = Math.round(n * 10000) / 10000;
+    return (Object.is(rounded, -0) ? 0 : rounded) + "px";
+  }
+
+  function parsePxNumber(val) {
+    if (!val || !val.endsWith("px")) return 0;
+    const n = parseFloat(val.slice(0, -2));
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  const LAYOUT_RESOLVED_PROPS = new Set([
+    "width",
+    "height",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "top",
+    "right",
+    "bottom",
+    "left",
+  ]);
+
+  const REPLACED_TAGS = new Set(["img", "input", "button", "select", "textarea", "canvas", "video", "iframe"]);
+
+  function resolveUsedLayoutProperty(master, el, key, computedVal) {
+    if (!LAYOUT_RESOLVED_PROPS.has(key)) return computedVal;
+    const docId = currentDocument ? currentDocument._id : B.domGet(el._id, GET_OWNER_DOC);
+    if (!docId) return computedVal;
+    ensureLayout(docId);
+    const content = B.layoutRects(el._id, RECT_CONTENT);
+    if (content.length < 4) return computedVal;
+    const padding = B.layoutRects(el._id, RECT_PADDING);
+    if (padding.length < 4) return computedVal;
+
+    if (key === "padding-left") return formatCssPx(Math.max(0, content[0] - padding[0]));
+    if (key === "padding-top") return formatCssPx(Math.max(0, content[1] - padding[1]));
+    if (key === "padding-right") {
+      return formatCssPx(Math.max(0, (padding[0] + padding[2]) - (content[0] + content[2])));
+    }
+    if (key === "padding-bottom") {
+      return formatCssPx(Math.max(0, (padding[1] + padding[3]) - (content[1] + content[3])));
+    }
+
+    if (key === "width" || key === "height") {
+      const display = B.cssGet(master, el._id, "display");
+      if (display === "inline" && !REPLACED_TAGS.has(el.localName)) {
+        return computedVal;
+      }
+      const boxSizing = B.cssGet(master, el._id, "box-sizing");
+      if (boxSizing === "border-box") {
+        if (key === "width") {
+          const bl = parsePxNumber(B.cssGet(master, el._id, "border-left-width"));
+          const br = parsePxNumber(B.cssGet(master, el._id, "border-right-width"));
+          return formatCssPx(padding[2] + bl + br);
+        }
+        const bt = parsePxNumber(B.cssGet(master, el._id, "border-top-width"));
+        const bb = parsePxNumber(B.cssGet(master, el._id, "border-bottom-width"));
+        return formatCssPx(padding[3] + bt + bb);
+      }
+      return formatCssPx(key === "width" ? content[2] : content[3]);
+    }
+
+    // Percentage or auto margins/insets resolve against containing block when laid out.
+    if (computedVal.endsWith("%")) {
+      const pct = parseFloat(computedVal.slice(0, -1));
+      if (Number.isFinite(pct)) {
+        const parentId = B.domGet(el._id, GET_PARENT);
+        if (parentId > 0 && B.domGet(parentId, GET_KIND) === KIND_ELEMENT) {
+          const pContent = B.layoutRects(parentId, RECT_CONTENT);
+          if (pContent.length >= 4) {
+            const basis = (key === "top" || key === "bottom") ? pContent[3] : pContent[2];
+            return formatCssPx((pct / 100) * basis);
+          }
+        }
+      }
+    }
+    if ((key === "margin-left" || key === "margin-right") && computedVal === "auto") {
+      const parentId = B.domGet(el._id, GET_PARENT);
+      if (parentId > 0 && B.domGet(parentId, GET_KIND) === KIND_ELEMENT) {
+        const pContent = B.layoutRects(parentId, RECT_CONTENT);
+        const bl = parsePxNumber(B.cssGet(master, el._id, "border-left-width"));
+        const br = parsePxNumber(B.cssGet(master, el._id, "border-right-width"));
+        if (pContent.length >= 4) {
+          const borderLeftX = padding[0] - bl;
+          const borderRightX = padding[0] + padding[2] + br;
+          if (key === "margin-left") return formatCssPx(Math.max(0, borderLeftX - pContent[0]));
+          return formatCssPx(Math.max(0, (pContent[0] + pContent[2]) - borderRightX));
+        }
+      }
+    }
+    return computedVal;
   }
 
   function camelToKebab(name) {
@@ -875,15 +1159,20 @@
     });
   }
 
-  function createComputedStyleProxy(el) {
+  function createComputedStyleProxy(el, pseudo) {
     const docId = currentDocument ? currentDocument._id : B.domGet(el._id, GET_OWNER_DOC);
+    const hasPseudo = pseudo !== undefined && pseudo !== null && String(pseudo) !== "";
     const target = {
       getPropertyValue(prop) {
         if (!el || typeof el._id !== "number") return "";
         const master = syncDocumentStyles(docId || el._id);
         const key = prop.startsWith("--") ? prop : String(prop).toLowerCase();
         try {
-          return B.cssGet(master, el._id, key);
+          const val = B.cssGet(master, el._id, key);
+          if (!hasPseudo && LAYOUT_RESOLVED_PROPS.has(key)) {
+            return resolveUsedLayoutProperty(master, el, key, val);
+          }
+          return val;
         } catch (_) {
           return "";
         }
@@ -1567,6 +1856,60 @@
       if (srId <= 0 || B.domGet(srId, GET_SHADOW_CLOSED)) return null;
       return wrapNode(srId);
     }
+    _metrics() {
+      if (!currentDocument) return null;
+      ensureLayout(currentDocument._id);
+      return B.layoutMetrics(this._id);
+    }
+    getBoundingClientRect() {
+      if (!currentDocument) return new DOMRect(0, 0, 0, 0);
+      ensureLayout(currentDocument._id);
+      const r = B.layoutRects(this._id, RECT_BOUNDING);
+      if (r.length >= 4) return new DOMRect(r[0], r[1], r[2], r[3]);
+      return new DOMRect(0, 0, 0, 0);
+    }
+    getClientRects() {
+      const list = [];
+      list.item = (i) => (i >= 0 && i < list.length ? list[i] : null);
+      if (!currentDocument) return list;
+      ensureLayout(currentDocument._id);
+      const r = B.layoutRects(this._id, RECT_CLIENT);
+      for (let i = 0; i + 3 < r.length; i += 4) {
+        list.push(new DOMRect(r[i], r[i + 1], r[i + 2], r[i + 3]));
+      }
+      return list;
+    }
+    get clientLeft() { const m = this._metrics(); return m ? m[5] : 0; }
+    get clientTop() { const m = this._metrics(); return m ? m[6] : 0; }
+    get clientWidth() { const m = this._metrics(); return m ? m[7] : 0; }
+    get clientHeight() { const m = this._metrics(); return m ? m[8] : 0; }
+    get scrollLeft() { const m = this._metrics(); return m ? m[9] : 0; }
+    set scrollLeft(x) {
+      const m = this._metrics();
+      const sy = m ? m[10] : 0;
+      const nx = Number(x);
+      B.layoutScroll(this._id, Number.isFinite(nx) ? nx : 0, sy);
+    }
+    get scrollTop() { const m = this._metrics(); return m ? m[10] : 0; }
+    set scrollTop(y) {
+      const m = this._metrics();
+      const sx = m ? m[9] : 0;
+      const ny = Number(y);
+      B.layoutScroll(this._id, sx, Number.isFinite(ny) ? ny : 0);
+    }
+    get scrollWidth() { const m = this._metrics(); return m ? m[11] : 0; }
+    get scrollHeight() { const m = this._metrics(); return m ? m[12] : 0; }
+    scrollTo(xOrOpts, y) {
+      const m = this._metrics();
+      const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, false);
+      B.layoutScroll(this._id, nx, ny);
+    }
+    scroll(xOrOpts, y) { this.scrollTo(xOrOpts, y); }
+    scrollBy(xOrOpts, y) {
+      const m = this._metrics();
+      const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, true);
+      B.layoutScroll(this._id, nx, ny);
+    }
   }
 
   class HTMLElement extends Element {
@@ -1616,6 +1959,26 @@
     get content() {
       const cId = B.domGet(this._id, GET_TEMPLATE_CONTENT);
       return cId > 0 ? wrapNode(cId) : null;
+    }
+    get offsetParent() {
+      const m = this._metrics();
+      return m && m[0] > 0 ? wrapNode(m[0]) : null;
+    }
+    get offsetLeft() { const m = this._metrics(); return m ? m[1] : 0; }
+    get offsetTop() { const m = this._metrics(); return m ? m[2] : 0; }
+    get offsetWidth() { const m = this._metrics(); return m ? m[3] : 0; }
+    get offsetHeight() { const m = this._metrics(); return m ? m[4] : 0; }
+    get naturalWidth() {
+      if (this.localName !== "img") return 0;
+      return syncSingleImgElement(this._id).width;
+    }
+    get naturalHeight() {
+      if (this.localName !== "img") return 0;
+      return syncSingleImgElement(this._id).height;
+    }
+    get complete() {
+      if (this.localName !== "img") return false;
+      return syncSingleImgElement(this._id).complete;
     }
     focus() {
       if (currentDocument && currentDocument._activeElement && currentDocument._activeElement !== this) {
@@ -1709,6 +2072,23 @@
     get location() { return locationObj; }
     set location(v) { requestNavigation(v); }
     get activeElement() { return this._activeElement || this.body || this.documentElement; }
+    get scrollingElement() {
+      return this._quirks === 2 ? this.body : this.documentElement;
+    }
+    elementFromPoint(x, y) {
+      ensureLayout(this._id);
+      const id = B.layoutHit(Number(x), Number(y));
+      return id > 0 ? wrapNode(id) : null;
+    }
+    elementsFromPoint(x, y) {
+      const out = [];
+      let cur = this.elementFromPoint(x, y);
+      while (cur) {
+        out.push(cur);
+        cur = cur.parentElement;
+      }
+      return out;
+    }
     get cookie() { return getDocumentCookie(); }
     set cookie(v) { setDocumentCookie(v); }
     createElement(tagName) {
@@ -2344,6 +2724,11 @@
     activeObservers.clear();
     watchedNodeCounts.clear();
     clearAuthorSheets();
+    imgNaturalState.clear();
+    cssImageAttempted.clear();
+    decodedUrlCache.clear();
+    B.layoutScroll(0, 0, 0);
+    B.layoutInvalidate();
     B.wrapClear();
     if (currentDocument && currentDocument._id > 0) {
       try { B.domFree(currentDocument._id); } catch (_) {}
@@ -2466,6 +2851,8 @@
     HTMLElement,
     Document,
     DOMTokenList,
+    DOMRectReadOnly,
+    DOMRect,
     DOMParser,
     MutationObserver,
     Storage,
@@ -2485,15 +2872,50 @@
         return arr;
       },
     },
-    getComputedStyle(el) {
-      return createComputedStyleProxy(el);
+    getComputedStyle(el, pseudo) {
+      return createComputedStyleProxy(el, pseudo);
+    },
+    scrollTo(xOrOpts, y) {
+      if (!currentDocument) return;
+      ensureLayout(currentDocument._id);
+      const root = currentDocument.documentElement;
+      const m = root ? B.layoutMetrics(root._id) : null;
+      const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, false);
+      B.layoutScroll(0, nx, ny);
+    },
+    scroll(xOrOpts, y) { G.scrollTo(xOrOpts, y); },
+    scrollBy(xOrOpts, y) {
+      if (!currentDocument) return;
+      ensureLayout(currentDocument._id);
+      const root = currentDocument.documentElement;
+      const m = root ? B.layoutMetrics(root._id) : null;
+      const [nx, ny] = parseScrollArgs(xOrOpts, y, m ? m[9] : 0, m ? m[10] : 0, true);
+      B.layoutScroll(0, nx, ny);
     },
     innerWidth: BOOT.viewportW,
     innerHeight: BOOT.viewportH,
+    devicePixelRatio: 1,
   };
 
   for (const k of Object.keys(globals)) {
     G[k] = globals[k];
+  }
+
+  function viewportScrollAxis(idx) {
+    if (!currentDocument) return 0;
+    ensureLayout(currentDocument._id);
+    const root = currentDocument.documentElement;
+    if (!root) return 0;
+    const m = B.layoutMetrics(root._id);
+    return m ? m[idx] : 0;
+  }
+
+  for (const [name, idx] of [["scrollX", 9], ["pageXOffset", 9], ["scrollY", 10], ["pageYOffset", 10]]) {
+    Object.defineProperty(G, name, {
+      get() { return viewportScrollAxis(idx); },
+      enumerable: true,
+      configurable: true,
+    });
   }
 
   // Define `window.location` as a non-configurable accessor so assigning
@@ -2557,6 +2979,52 @@
     getLocalStorage() { return JSON.stringify(localStorageObj._snapshot()); },
     getConsoleLogs() { return JSON.stringify(B.getConsoleLogs()); },
     clearConsoleLogs() { B.clearConsoleLogs(); },
+    preparePaint(optsJson) {
+      if (!currentDocument) throw new Error("no active document");
+      const opts = typeof optsJson === "string" && optsJson ? JSON.parse(optsJson) : (optsJson || {});
+      ensureLayout(currentDocument._id);
+      const root = currentDocument.documentElement;
+      const m = root ? B.layoutMetrics(root._id) : null;
+      const sx = m ? m[9] : 0;
+      const sy = m ? m[10] : 0;
+      const rawSize = B.layoutPageSize();
+      const pageW = Math.max(rawSize[0], BOOT.viewportW);
+      const pageH = Math.max(rawSize[1], BOOT.viewportH);
+
+      if (opts.selector) {
+        const el = currentDocument.querySelector(String(opts.selector));
+        if (!el) throw new Error("screenshot selector not found: " + opts.selector);
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          throw new Error("screenshot target has zero size: " + opts.selector);
+        }
+        B.hostSubmitPaint(pageW, pageH);
+        return JSON.stringify({
+          pageW,
+          pageH,
+          viewportW: BOOT.viewportW,
+          viewportH: BOOT.viewportH,
+          clip: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
+        });
+      }
+
+      if (opts.fullPage) {
+        if (sx !== 0 || sy !== 0) B.layoutScroll(0, 0, 0);
+        try {
+          B.hostSubmitPaint(pageW, pageH);
+        } finally {
+          if (sx !== 0 || sy !== 0) B.layoutScroll(0, sx, sy);
+        }
+      } else {
+        B.hostSubmitPaint(pageW, pageH);
+      }
+      return JSON.stringify({
+        pageW,
+        pageH,
+        viewportW: BOOT.viewportW,
+        viewportH: BOOT.viewportH,
+      });
+    },
     evalJson(expr) {
       const val = B.evalScript(String(expr));
       B.drainMicrotasks();

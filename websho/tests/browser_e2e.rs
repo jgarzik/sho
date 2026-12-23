@@ -912,3 +912,144 @@ fn websocket_origin_rejection_auth_token_and_interleaved_ping_during_fragmentati
 
     srv_thread.join().expect("server thread finished");
 }
+
+#[test]
+fn cssom_view_geometry_ua_sheet_scroll_hit_test_and_used_computed_lengths() {
+    let mut page = BrowserPage::new(BrowserConfig {
+        viewport_w: 400,
+        viewport_h: 300,
+        ..BrowserConfig::default()
+    })
+    .expect("spawn browser page");
+
+    let html = r#"<!doctype html><html><head><style>
+        body { margin: 0; }
+        #wrap { position: relative; width: 300px; padding: 10%; }
+        #box { width: 50%; height: 80px; padding: 10px; border: 5px solid black; margin: 0 auto; }
+        #bbox { box-sizing: border-box; width: 100px; height: 50px; padding: 10px; border: 4px solid red; }
+        #hidden { display: none; width: 50%; }
+        #scroller { width: 100px; height: 50px; overflow: auto; }
+        #inner { height: 200px; }
+        #tall { height: 900px; }
+    </style></head><body>
+        <div id="wrap"><div id="box"></div></div>
+        <div id="bbox"></div>
+        <div id="hidden"></div>
+        <div id="scroller"><div id="inner"></div></div>
+        <h1>Heading</h1>
+        <div id="tall"></div>
+    </body></html>"#;
+
+    page.load_html(html, "https://example.test/layout")
+        .expect("load html");
+
+    let text = page
+        .eval(
+            r#"(() => {
+                const box = document.getElementById("box");
+                const bbox = document.getElementById("bbox");
+                const hidden = document.getElementById("hidden");
+                const scroller = document.getElementById("scroller");
+                const h1 = document.querySelector("h1");
+
+                const br = box.getBoundingClientRect();
+                const csWrap = getComputedStyle(document.getElementById("wrap"));
+                const csBox = getComputedStyle(box);
+                const csBbox = getComputedStyle(bbox);
+                const csHidden = getComputedStyle(hidden);
+                const csH1 = getComputedStyle(h1);
+
+                const hitBefore = document.elementFromPoint(br.left + 5, br.top + 5);
+                const stack = document.elementsFromPoint(br.left + 5, br.top + 5).map(e => e.id || e.localName);
+
+                scroller.scrollTop = 40;
+                const scrollerTop = scroller.scrollTop;
+                window.scrollTo(0, 120);
+                const winScrollY = window.scrollY;
+                const brAfterScroll = box.getBoundingClientRect();
+
+                return JSON.stringify({
+                    br: br.toJSON(),
+                    clientRectCount: box.getClientRects().length,
+                    offsetParentId: box.offsetParent ? box.offsetParent.id : null,
+                    offsetW: box.offsetWidth,
+                    offsetH: box.offsetHeight,
+                    clientL: box.clientLeft,
+                    clientT: box.clientTop,
+                    clientW: box.clientWidth,
+                    clientH: box.clientHeight,
+                    wrapPadLeft: csWrap.paddingLeft,
+                    boxW: csBox.width,
+                    boxH: csBox.height,
+                    boxMarginLeft: csBox.marginLeft,
+                    bboxW: csBbox.width,
+                    bboxH: csBbox.height,
+                    hiddenW: csHidden.width,
+                    h1Weight: csH1.fontWeight,
+                    hitId: hitBefore ? hitBefore.id : null,
+                    stackHead: stack.slice(0, 2),
+                    scrollerTop,
+                    scrollerH: scroller.scrollHeight,
+                    winScrollY,
+                    brAfterScrollTop: brAfterScroll.top,
+                    scrollingEl: document.scrollingElement ? document.scrollingElement.localName : null,
+                    paintInfo: JSON.parse(__websho.preparePaint(JSON.stringify({ fullPage: true }))),
+                });
+            })()"#,
+        )
+        .expect("eval geometry");
+
+    assert!(text.contains("\"offsetParentId\":\"wrap\""), "got: {text}");
+    assert!(text.contains("\"offsetW\":180"), "got: {text}");
+    assert!(text.contains("\"offsetH\":110"), "got: {text}");
+    assert!(text.contains("\"clientL\":5"), "got: {text}");
+    assert!(text.contains("\"clientT\":5"), "got: {text}");
+    assert!(text.contains("\"clientW\":170"), "got: {text}");
+    assert!(text.contains("\"clientH\":100"), "got: {text}");
+    assert!(text.contains("\"wrapPadLeft\":\"40px\""), "got: {text}");
+    assert!(text.contains("\"boxW\":\"150px\""), "got: {text}");
+    assert!(text.contains("\"boxH\":\"80px\""), "got: {text}");
+    assert!(text.contains("\"boxMarginLeft\":\"60px\""), "got: {text}");
+    assert!(text.contains("\"bboxW\":\"100px\""), "got: {text}");
+    assert!(text.contains("\"bboxH\":\"50px\""), "got: {text}");
+    assert!(text.contains("\"hiddenW\":\"50%\""), "got: {text}");
+    assert!(text.contains("\"h1Weight\":\"700\""), "got: {text}");
+    assert!(text.contains("\"hitId\":\"box\""), "got: {text}");
+    assert!(
+        text.contains("\"stackHead\":[\"box\",\"wrap\"]"),
+        "got: {text}"
+    );
+    assert!(text.contains("\"scrollerTop\":40"), "got: {text}");
+    assert!(text.contains("\"scrollerH\":200"), "got: {text}");
+    assert!(text.contains("\"winScrollY\":120"), "got: {text}");
+    assert!(text.contains("\"brAfterScrollTop\":-80"), "got: {text}");
+    assert!(text.contains("\"scrollingEl\":\"html\""), "got: {text}");
+    assert!(text.contains("\"pageW\":400"), "got: {text}");
+
+    // Verify `preparePaint` submitted a non-empty binary display list to the host broker.
+    let snap = page
+        .broker_state()
+        .take_last_paint()
+        .expect("display list submitted");
+    assert_eq!(snap.page_w, 400);
+    assert!(snap.page_h >= 1000);
+    assert!(!snap.display_list.is_empty());
+
+    // Default UA stylesheet (wasm/css ua.css) applies 8px body margin when unstyled.
+    page.load_html(
+        "<!doctype html><html><body><p id='p'>hello</p></body></html>",
+        "https://example.test/ua",
+    )
+    .expect("load ua page");
+    assert_eq!(
+        page.get_computed_style("body", "margin-top")
+            .expect("body margin-top"),
+        "8px"
+    );
+    let p_rect = page
+        .eval("JSON.stringify(document.getElementById('p').getBoundingClientRect().toJSON())")
+        .expect("p rect");
+    assert!(p_rect.contains("\"left\":8"), "got: {p_rect}");
+
+    page.close();
+}
