@@ -1990,6 +1990,7 @@ mod tests {
     #[test]
     fn tenured_weak_container_paces_major_gc_without_back_to_back_triggers() {
         let mut heap = Heap::new();
+        heap.gc_stress = false;
         let mut wm_obj = JsObject::new_ordinary(None);
         wm_obj.kind = ObjectKind::WeakMap(Box::default());
         let wm = heap.alloc_object(wm_obj);
@@ -2016,6 +2017,7 @@ mod tests {
     #[test]
     fn charge_bytes_does_not_double_count_major_gc_threshold() {
         let mut heap = Heap::new();
+        heap.gc_stress = false;
         // Charging half the major budget (2 MiB) must not prematurely trigger a 4 MiB major GC.
         heap.charge_bytes(2 * 1024 * 1024);
         assert!(!heap.should_collect());
