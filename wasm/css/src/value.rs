@@ -236,12 +236,36 @@ pub(crate) fn is_valid(key: &str, value: &str) -> bool {
 
 /// Folds every length and math function inside `value` to pixels, leaving
 /// strings, `url()`, identifiers, and unknown units untouched.
-fn resolve_units(value: &str, units: &Units) -> String {
+/// Properties whose identifiers are names chosen by the author.
+fn keeps_case(key: &str) -> bool {
+    key.starts_with("--")
+        || matches!(
+            key,
+            "grid-area"
+                | "grid-row-start"
+                | "grid-row-end"
+                | "grid-column-start"
+                | "grid-column-end"
+                | "animation-name"
+                | "counter-reset"
+                | "counter-increment"
+                | "counter-set"
+                | "container-name"
+                | "view-transition-name"
+                | "will-change"
+        )
+}
+
+/// Rewrites absolute and font-relative lengths in `value` to pixels. With
+/// `fold`, keywords, function names, and units also become lower case, which
+/// CSS treats as the same; strings, URLs, and `[line names]` never change.
+fn resolve_units(value: &str, units: &Units, fold: bool) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(c) = rest.chars().next() {
         let token_len = match c {
             '"' | '\'' => string_len(rest, c),
+            '[' => rest.find(']').map_or(rest.len(), |end| end + 1),
             '#' => 1 + ident_len(&rest[1..]),
             _ if c.is_alphabetic() || c == '_' || c == '-' && number_len(rest) == 0 => {
                 let n = ident_len(rest).max(c.len_utf8());
@@ -251,7 +275,11 @@ fn resolve_units(value: &str, units: &Units) -> String {
                     .and_then(|r| boundary(r, &[')']))
                     .map(|end| n + end + 2);
                 match group {
-                    Some(len) if name == "url" => len,
+                    Some(len) if name == "url" => {
+                        out.push_str(&rest[..len]);
+                        rest = &rest[len..];
+                        continue;
+                    }
                     Some(len) if MATH.contains(&name.as_str()) => {
                         match Calc::parse(&rest[..len], units) {
                             Some(v) => out.push_str(&v.to_css()),
@@ -276,7 +304,12 @@ fn resolve_units(value: &str, units: &Units) -> String {
                 (n + if n > 0 { unit } else { 0 }).max(c.len_utf8())
             }
         };
-        out.push_str(&rest[..token_len]);
+        let token = &rest[..token_len];
+        if fold && !matches!(c, '"' | '\'' | '[') {
+            out.push_str(&token.to_ascii_lowercase());
+        } else {
+            out.push_str(token);
+        }
         rest = &rest[token_len..];
     }
     out
@@ -368,7 +401,7 @@ pub(crate) fn compute(key: &str, value: &str, units: &Units, parent_weight: f64)
         _ => {}
     }
     if is_line_width(key) {
-        match v {
+        match v.to_ascii_lowercase().as_str() {
             "thin" => return "1px".to_owned(),
             "medium" => return "3px".to_owned(),
             "thick" => return "5px".to_owned(),
@@ -378,7 +411,7 @@ pub(crate) fn compute(key: &str, value: &str, units: &Units, parent_weight: f64)
     if is_length_property(key) && matches!(Calc::parse(v, units), Some(Calc::Number(0.0))) {
         return "0px".to_owned();
     }
-    resolve_units(v, units)
+    resolve_units(v, units, !keeps_case(key))
 }
 
 #[cfg(test)]
@@ -442,6 +475,49 @@ mod tests {
             ("box-shadow", "0 .1em 2px é", "0 2px 2px é"),
             ("color", "HSL(0 100% 50%)", "rgb(255, 0, 0)"),
             ("color", "oklch(0.5 0.1 20)", "oklch(0.5 0.1 20)"),
+        ] {
+            assert_eq!(compute(key, value, &UNITS, 400.0), want, "{key}: {value}");
+        }
+    }
+
+    #[test]
+    fn keywords_compute_to_lower_case_and_names_keep_theirs() {
+        for (key, value, want) in [
+            ("text-align", "CENTER", "center"),
+            ("font-style", "Normal", "normal"),
+            (
+                "text-decoration-line",
+                "UNDERLINE Overline",
+                "underline overline",
+            ),
+            ("justify-content", "Space-Between", "space-between"),
+            ("vertical-align", "MIDDLE", "middle"),
+            ("list-style-type", "NONE", "none"),
+            ("width", "MAX-CONTENT", "max-content"),
+            ("width", "CALC(1PX + 1EM)", "21px"),
+            ("border-top-width", "THIN", "1px"),
+            (
+                "transform",
+                "ROTATE(90DEG) Scale(2)",
+                "rotate(90deg) scale(2)",
+            ),
+            ("box-shadow", "1PX 2px #ABC INSET", "1px 2px #abc inset"),
+            (
+                "grid-template-columns",
+                "[Main] 1FR REPEAT(2, [Side] AUTO)",
+                "[Main] 1fr repeat(2, [Side] auto)",
+            ),
+            ("background-image", "URL(Pic.PNG)", "URL(Pic.PNG)"),
+            (
+                "background-image",
+                "Linear-Gradient(To Right, RED, Blue)",
+                "linear-gradient(to right, red, blue)",
+            ),
+            // Author-chosen names are case-sensitive.
+            ("grid-row-start", "Main", "Main"),
+            ("font-family", "Liberation Sans", "Liberation Sans"),
+            ("content", "\"Ab\" Attr(Title)", "\"Ab\" Attr(Title)"),
+            ("quotes", "\"A\" \"B\"", "\"A\" \"B\""),
         ] {
             assert_eq!(compute(key, value, &UNITS, 400.0), want, "{key}: {value}");
         }

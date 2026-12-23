@@ -152,7 +152,9 @@ Declarations are validated when parsed, so an unknown keyword or malformed
 shorthand never shadows the supported fallback written before it. Dropped
 declarations and at-rules increment `css_unsupported` without trapping.
 Computed lengths are pixels; percentages that need layout stay symbolic, as in
-`calc(50% - 10px)`. Not implemented: `counter()`, `@import`, `@font-face`,
+`calc(50% - 10px)`. Keywords, function names, and units compute to lower case;
+strings, URLs, `[line names]`, and other names chosen by the author keep
+theirs. Not implemented: `counter()`, `@import`, `@font-face`,
 animations, and vertical writing modes.
 
 ## Compliance fixtures

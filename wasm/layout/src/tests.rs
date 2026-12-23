@@ -481,6 +481,18 @@ fn fonts_that_delete_glyphs_cannot_break_layout() {
 }
 
 #[test]
+fn keywords_apply_in_any_letter_case() {
+    let p = page(
+        "p { margin: 0; TEXT-ALIGN: Center } #f { DISPLAY: Flex; Justify-Content: FLEX-END } \
+         #f div { WIDTH: 50PX; Height: CALC(10PX + 10px) }",
+        "<p><span id=a>word</span></p><div id=f><div id=b></div></div>",
+    );
+    let a = p.rect("a");
+    assert_eq!(a[0], (800.0 - a[2]) / 2.0);
+    assert_eq!(p.rect("b"), [750.0, 20.0, 50.0, 20.0]);
+}
+
+#[test]
 fn percentages_on_images_do_not_collapse_shrink_to_fit_parents() {
     // Parent width, then image size, as measured in Chromium.
     let cases = [
