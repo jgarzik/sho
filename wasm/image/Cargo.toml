@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "shomado-image"
+version = "0.1.0"
+edition = "2024"
+description = "Sandboxed pure-Rust PNG, JPEG, GIF, WebP, BMP, and ICO decoder component for shomado"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sho-gfx = { path = "../gfx" }
+
+# Only the guest ABI layer stages bytes; native callers own a `Decoder`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sho-abi = { path = "../abi" }
+sho-guest = { path = "../guest" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

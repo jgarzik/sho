@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WASM_CRATES = ("gfx", "dom", "html", "css", "raster", "unicode", "regexp", "wasi", "js")
+WASM_CRATES = ("gfx", "dom", "html", "css", "image", "raster", "unicode", "regexp", "wasi", "js")
 CLIPPY_FLAGS = ("--", "-D", "warnings", "-D", "clippy::undocumented_unsafe_blocks")
 
 

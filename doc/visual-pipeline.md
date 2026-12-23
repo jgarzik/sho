@@ -54,3 +54,22 @@ as many instances as it has cores.
 
 The list stays staged between renders. One tile holds at most 2^25 pixels, and
 a work budget rejects lists that would paint the same area without end.
+
+## Image
+
+`wasm/image` decodes PNG and APNG, JPEG, GIF, WebP, BMP, and ICO to
+straight-alpha RGBA8. It imports nothing and holds one image at a time, so an
+embedder can decode each untrusted image in a disposable instance, or several
+images at once.
+
+| Export | Purpose |
+|---|---|
+| `image_open(max_pixels)` | Read headers of the staged file; returns `format << 48 \| width << 24 \| height` |
+| `image_next()` | Decode the next composited frame; returns its delay in ms plus one, or `0` at the end |
+| `image_info(key)` | Size, frame count, play count, alpha, format |
+
+`image_open` decodes no pixels, which is enough to lay out an `<img>`. The
+format comes from the content, never from a declared type. Damaged pixel data
+yields the part that decoded, and damaged headers are errors. ICC profiles and
+gamma are ignored, 16-bit samples keep their high byte, and arithmetic-coded,
+lossless, and 12-bit JPEG are unsupported.
