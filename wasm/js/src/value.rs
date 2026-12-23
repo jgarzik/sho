@@ -101,6 +101,10 @@ pub const TAG_ENV: u32 = 0xFFF9_0008;
 /// Internal GC-rooted `(getter, setter)` accessor pair stored inside `JsObject.slots`.
 /// Adjacent to `TAG_EMPTY` so `JsValue::is_special_slot` is a single range check.
 pub const TAG_ACCESSOR: u32 = 0xFFF9_0009;
+/// Lower bound of GC-reference NaN-boxed bit patterns (`TAG_STRING..=TAG_ACCESSOR`).
+/// A `JsValue` `v` is a GC reference iff `v.wrapping_sub(V_GC_LO) < V_GC_RANGE`.
+pub const V_GC_LO: u64 = (TAG_STRING as u64) << 32;
+pub const V_GC_RANGE: u64 = ((TAG_ACCESSOR - TAG_STRING + 1) as u64) << 32;
 /// Uninitialized lexical binding / deleted-property / array-hole sentinel (non-GC).
 pub const TAG_EMPTY: u32 = 0xFFF9_000A;
 

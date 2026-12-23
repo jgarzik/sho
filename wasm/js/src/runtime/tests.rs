@@ -1029,3 +1029,78 @@ fn saved_outer_async_context_survives_gc_during_callback_execution() {
     assert_eq!(rt.to_string_rust(prop2).unwrap(), "outer-99");
     rt.shadow.pop_to(base_sp);
 }
+
+#[test]
+fn generational_nursery_collects_young_cycles_and_preserves_old_to_young_barriers() {
+    let mut rt = Runtime::new();
+    let base_sp = rt.shadow.sp();
+
+    // 1. Allocate a long-lived container and tenure it via a major GC.
+    let old_box = rt.alloc_ordinary_object();
+    let old_ref = old_box.as_object_ref().unwrap();
+    rt.root_push(old_box).unwrap();
+    let old_env = rt
+        .heap
+        .alloc_env(JsEnv::new(None, vec![JsValue::UNDEFINED]));
+    rt.root_push(JsValue::from_env(old_env)).unwrap();
+    rt.gc_collect();
+    assert!(rt.heap.get_object(old_ref).gc_old);
+    assert_eq!(rt.heap.get_object(old_ref).gc_barrier, 1);
+    assert!(rt.heap.get_env(old_env).gc_old);
+    assert_eq!(rt.heap.get_env(old_env).gc_barrier, 1);
+
+    // 2. Store freshly allocated young objects & strings into the tenured object
+    //    and tenured env (triggering Rust write barriers), then drop stack roots.
+    let key = rt.interner.intern("child");
+    let tag_key = rt.interner.intern("tag");
+    {
+        let mut g = rt.inhibit_gc();
+        let young_child = g.alloc_ordinary_object();
+        let young_child_ref = young_child.as_object_ref().unwrap();
+        let young_str = g.alloc_string("nursery-survivor");
+        g.define_own_data_property(
+            young_child_ref,
+            tag_key,
+            young_str,
+            PropertyAttrs::DATA_DEFAULT,
+        );
+        g.define_own_data_property(old_ref, key, young_child, PropertyAttrs::DATA_DEFAULT);
+
+        let young_env_str = g.alloc_string("env-survivor");
+        g.heap.get_env_mut(old_env).slots[0] = young_env_str;
+
+        // Also allocate 200 unreachable young cyclic pairs.
+        let a_sym = g.interner.intern("a");
+        let b_sym = g.interner.intern("b");
+        for _ in 0..200 {
+            let a = g.alloc_ordinary_object();
+            let b = g.alloc_ordinary_object();
+            let ar = a.as_object_ref().unwrap();
+            let br = b.as_object_ref().unwrap();
+            g.define_own_data_property(ar, b_sym, b, PropertyAttrs::DATA_DEFAULT);
+            g.define_own_data_property(br, a_sym, a, PropertyAttrs::DATA_DEFAULT);
+        }
+    }
+
+    // 3. Minor GC must sweep all 400 dead cyclic objects while keeping both
+    //    young children reachable ONLY via the tenured write-barrier containers!
+    let minors_before = rt.heap.minor_collections;
+    let majors_before = rt.heap.major_collections;
+    let freed = rt.gc_collect_minor();
+    assert_eq!(rt.heap.minor_collections, minors_before + 1);
+    assert_eq!(rt.heap.major_collections, majors_before);
+    assert!(
+        freed >= 400,
+        "expected >= 400 young cycle objects freed, got {freed}"
+    );
+
+    let survived_child = rt.get_property_sym(old_box, key).unwrap();
+    let survived_tag = rt.get_property_sym(survived_child, tag_key).unwrap();
+    assert_eq!(rt.to_string_rust(survived_tag).unwrap(), "nursery-survivor");
+    let survived_env_val = rt.heap.get_env(old_env).slots[0];
+    assert_eq!(rt.to_string_rust(survived_env_val).unwrap(), "env-survivor");
+    // Barriers must be re-armed for future old->young writes.
+    assert_eq!(rt.heap.get_object(old_ref).gc_barrier, 1);
+    assert_eq!(rt.heap.get_env(old_env).gc_barrier, 1);
+    rt.shadow.pop_to(base_sp);
+}

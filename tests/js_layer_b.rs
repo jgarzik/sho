@@ -1105,3 +1105,64 @@ fn compiler_depth_frames_and_calls() {
     );
     assert_eq!(replies[4], "true");
 }
+
+#[test]
+fn generational_gc_compiled_write_barriers_survive_minor_collections() {
+    // Exercises every compiled WASM inline write-barrier site (monomorphic IC SET,
+    // polymorphic IC SET, PropCSE direct slot SET, boxed Array.push & index SET,
+    // and hop-0 closure JsEnv SET) storing freshly-allocated young objects/strings
+    // into tenured containers across multiple minor nursery collections.
+    let script = r#"(() => {
+        function churn() {
+            for (let i = 0; i < 9000; i++) {
+                const a = { k: i };
+                const b = { a };
+                a.b = b;
+            }
+        }
+        // 1. Allocate long-lived containers and tenure them with a nursery churn.
+        const mono = { v: null };
+        const polyArr = [{ v: null, a: 1 }, { a: 1, v: null }, { b: 2, v: null }];
+        const boxedArr = [{ init: 0 }];
+        boxedArr.push({ init: 1 });
+        let captured = null;
+        const setCap = (x) => { captured = x; };
+        const getCap = () => captured;
+        churn();
+
+        // 2. Store young objects/strings into tenured containers via compiled fast paths:
+        //    - PropCSE loop SET
+        for (let i = 0; i < 4; i++) {
+            mono.v = { tag: "mono-" + i };
+        }
+        //    - Polymorphic IC SET
+        for (let i = 0; i < polyArr.length; i++) {
+            polyArr[i].v = { tag: "poly-" + i };
+        }
+        //    - Boxed Array index SET and inline push
+        boxedArr[0] = { tag: "arr-idx" };
+        boxedArr.push({ tag: "arr-push" });
+        //    - Hop-0 closure JsEnv SET
+        setCap({ tag: "env-cap" });
+
+        // 3. Trigger multiple minor nursery collections to reclaim dead young slots
+        //    and verify every tenured->young reference survived intact.
+        churn();
+        churn();
+
+        return JSON.stringify([
+            mono.v.tag,
+            polyArr[0].v.tag,
+            polyArr[1].v.tag,
+            polyArr[2].v.tag,
+            boxedArr[0].tag,
+            boxedArr[boxedArr.length - 1].tag,
+            getCap().tag,
+        ]);
+    })()"#;
+    let reply = eval_batch(&[script]);
+    assert_eq!(
+        reply[0],
+        r#"["mono-3","poly-0","poly-1","poly-2","arr-idx","arr-push","env-cap"]"#
+    );
+}

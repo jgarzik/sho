@@ -6,6 +6,45 @@
 
 use crate::wasm_emit::{FuncSig, WasmType};
 
+/// Shared unary operator tags between `compiler` and `abi.rs`.
+pub const UNOP_NEG: u32 = 0;
+pub const UNOP_POS: u32 = 1;
+pub const UNOP_NOT: u32 = 2;
+pub const UNOP_BIT_NOT: u32 = 3;
+pub const UNOP_TYPEOF: u32 = 4;
+pub const UNOP_VOID: u32 = 5;
+
+/// Shared intrinsic unary `Math.*` operator tags between `compiler` and `abi.rs`.
+pub const MATH_UNOP_SQRT: u32 = 0;
+pub const MATH_UNOP_ABS: u32 = 1;
+pub const MATH_UNOP_FLOOR: u32 = 2;
+pub const MATH_UNOP_CEIL: u32 = 3;
+pub const MATH_UNOP_TRUNC: u32 = 4;
+
+/// Shared binary operator tags between `compiler` and `abi.rs`.
+pub const BINOP_ADD: u32 = 0;
+pub const BINOP_SUB: u32 = 1;
+pub const BINOP_MUL: u32 = 2;
+pub const BINOP_DIV: u32 = 3;
+pub const BINOP_MOD: u32 = 4;
+pub const BINOP_POW: u32 = 5;
+pub const BINOP_EQ: u32 = 6;
+pub const BINOP_NEQ: u32 = 7;
+pub const BINOP_STRICT_EQ: u32 = 8;
+pub const BINOP_STRICT_NEQ: u32 = 9;
+pub const BINOP_LT: u32 = 10;
+pub const BINOP_LE: u32 = 11;
+pub const BINOP_GT: u32 = 12;
+pub const BINOP_GE: u32 = 13;
+pub const BINOP_BIT_AND: u32 = 14;
+pub const BINOP_BIT_OR: u32 = 15;
+pub const BINOP_BIT_XOR: u32 = 16;
+pub const BINOP_SHL: u32 = 17;
+pub const BINOP_SHR: u32 = 18;
+pub const BINOP_USHR: u32 = 19;
+pub const BINOP_IN: u32 = 20;
+pub const BINOP_INSTANCEOF: u32 = 21;
+
 macro_rules! rust_ty_to_wasm {
     (u32) => {
         WasmType::I32
@@ -77,6 +116,8 @@ macro_rules! define_rt_abi {
 
 define_rt_abi! {
     StackOverflow => js_rt_stack_overflow(u32);
+    GcBarrierObj => js_rt_gc_barrier_obj(u32, u32);
+    GcBarrierEnv => js_rt_gc_barrier_env(u32, u32);
     EnvSetMeta => js_rt_env_set_meta(u32, u32, u32, u32, u32);
     EnvAddVar => js_rt_env_add_var(u32, u32, u32);
     EnvOrGlobalTypeof => js_rt_env_or_global_typeof(u32, u32, u32, u32) -> i32;
@@ -209,6 +250,6 @@ mod tests {
             assert!(f.name().starts_with("js_rt_"));
             assert!(seen.insert(f.name()), "duplicate rt abi name {}", f.name());
         }
-        assert_eq!(RtFn::ALL.len(), 120);
+        assert_eq!(RtFn::ALL.len(), 122);
     }
 }

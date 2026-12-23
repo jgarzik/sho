@@ -905,8 +905,12 @@ pub const OBJ_OFF_FN_FAST_TABLE_SLOT: u32 = 92;
 pub const OBJ_OFF_FN_FAST_ARITY: u32 = 98;
 pub const OBJ_OFF_FN_FLAGS: u32 = 99;
 pub const OBJ_OFF_PROTO_RAW: u32 = 104;
+/// Byte offset of `JsObject::gc_barrier` on `wasm32` (`1` = old & unremembered).
+pub const OBJ_OFF_GC_BARRIER: u32 = 120;
 pub const ENV_SLOT_SHIFT: u32 = 6; // 64-byte EnvArenaSlot stride
 pub const ENV_OFF_SLOTS_PTR: u32 = 0;
+/// Byte offset of `JsEnv::gc_barrier` on `wasm32` (`1` = old & unremembered).
+pub const ENV_OFF_GC_BARRIER: u32 = 36;
 pub const STR_SLOT_SHIFT: u32 = 5; // 32-byte StringArenaSlot stride
 pub const STR_OFF_PTR: u32 = 0;
 pub const STR_OFF_LEN: u32 = 4;
@@ -1169,6 +1173,11 @@ pub struct JsObject {
     pub has_index_props: bool,
     pub(crate) gc_live: bool,
     pub(crate) gc_marked: bool,
+    /// True once this object has survived at least one collection (tenured).
+    pub(crate) gc_old: bool,
+    /// `1` when this object is tenured (`gc_old`) and not yet recorded in the
+    /// generational remembered set; `0` when young or already remembered.
+    pub(crate) gc_barrier: u8,
 }
 
 impl JsObject {
@@ -1201,6 +1210,8 @@ impl JsObject {
             has_index_props: false,
             gc_live: false,
             gc_marked: false,
+            gc_old: false,
+            gc_barrier: 0,
         }
     }
 
@@ -1219,6 +1230,8 @@ impl JsObject {
             has_index_props: false,
             gc_live: false,
             gc_marked: false,
+            gc_old: false,
+            gc_barrier: 0,
         }
     }
 
@@ -1237,6 +1250,8 @@ impl JsObject {
             has_index_props: false,
             gc_live: false,
             gc_marked: false,
+            gc_old: false,
+            gc_barrier: 0,
         }
     }
 
@@ -1340,6 +1355,8 @@ pub struct JsEnv {
     pub is_var_env: bool,
     pub(crate) gc_live: bool,
     pub(crate) gc_marked: bool,
+    pub(crate) gc_old: bool,
+    pub(crate) gc_barrier: u8,
 }
 
 impl JsEnv {
@@ -1352,6 +1369,8 @@ impl JsEnv {
             is_var_env: false,
             gc_live: false,
             gc_marked: false,
+            gc_old: false,
+            gc_barrier: 0,
         }
     }
 
@@ -1364,6 +1383,8 @@ impl JsEnv {
             is_var_env: false,
             gc_live: false,
             gc_marked: false,
+            gc_old: false,
+            gc_barrier: 0,
         }
     }
 }

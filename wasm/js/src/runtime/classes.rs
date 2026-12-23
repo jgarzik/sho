@@ -1063,7 +1063,7 @@ impl Runtime {
             Ok(c) => c,
             Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(_)) => {
                 // Reclaim unreachable JS RegExp objects before failing on the handle cap.
-                self.gc_collect_with_extra(&[], &[GcRoot::Object(proto_ref)]);
+                self.gc_collect_with_extra(&[], &[GcRoot::Object(proto_ref)], true);
                 match self.heap.regexp.compile(pattern, flags) {
                     Ok(c) => c,
                     Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(msg)) => {
