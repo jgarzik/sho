@@ -6,6 +6,8 @@ use sho_gfx::calc::{Calc, Units, number_len};
 use sho_gfx::color::Color;
 use sho_gfx::geom::Affine;
 
+use crate::unit::Au;
+
 /// Most layers, shadows, or color stops kept from one declaration.
 const MAX_ITEMS: usize = 32;
 
@@ -81,7 +83,11 @@ pub fn parse_transform(s: &str) -> Vec<TransformOp> {
         let num = |i: usize| args.get(i).and_then(|a| a.parse::<f64>().ok());
         let len = |i: usize| args.get(i).and_then(|a| length(a));
         let ang = |i: usize| args.get(i).and_then(|a| angle(a));
-        let matrix = |m: [f64; 6]| Some(TransformOp::Matrix(Affine(m.map(|v| v as f32))));
+        // A number too large for `f32` invalidates the function.
+        let matrix = |m: [f64; 6]| {
+            let m = m.map(|v| v as f32);
+            (m.iter().all(|v| v.is_finite())).then_some(TransformOp::Matrix(Affine(m)))
+        };
         let op = match name.to_ascii_lowercase().as_str() {
             "translate" | "translate3d" => {
                 len(0).map(|x| TransformOp::Translate(x, len(1).unwrap_or(Calc::ZERO)))
@@ -187,7 +193,8 @@ pub fn parse_shadows(s: &str) -> Vec<Shadow> {
             if t == "inset" {
                 inset = true;
             } else if let Some(c) = length(t) {
-                nums.push(c.resolve(0.0) as f32);
+                // Through `Au` to bound what a page can ask for.
+                nums.push(Au::from_px(c.resolve(0.0)).to_f32());
             } else {
                 color = Color::parse(t);
             }

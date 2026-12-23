@@ -605,6 +605,23 @@ fn extreme_values_stay_bounded() {
             }
         }
     }
+    // Values past the range of `f32` must not reach the display list.
+    for value in ["1e39", "inf", "-1e39", "NaN", "1e308"] {
+        let px = format!("{value}px");
+        let css = format!(
+            "div {{ box-shadow: {px} {px} red, inset 0 0 {px} {px} blue; \
+             text-shadow: {px} 0 red; outline: 1px solid; outline-offset: {px}; \
+             background: linear-gradient(red {px}, blue) {px} {px} / {px} {px}; \
+             text-decoration: underline; text-decoration-thickness: {px}; \
+             transform-origin: {px} {px}; opacity: {value}; object-position: {px} }} \
+             span {{ display: block; transform: scale({value}) translate({px}) }} \
+             b {{ display: block; transform: scale(1e30) scale(1e30) }} \
+             i {{ display: block; transform: matrix({value}, 0, 0, 1, 0, {value}) }}"
+        );
+        let mut p = page(&css, "<div>a<span>b<b>c</b></span><i>d</i><img></div>");
+        poke(&mut p);
+        p.layout.paint().expect("a list is produced");
+    }
     poke(&mut page(
         "#g { display: grid; grid-template-columns: repeat(99999999, 1px) } \
          #g > * { grid-column: span 99999999; grid-row: 99999999 / -99999999; order: -99999999 }",

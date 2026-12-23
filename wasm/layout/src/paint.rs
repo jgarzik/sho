@@ -20,6 +20,8 @@ use crate::value::{Area, Background, BackgroundSize, Direction, Gradient, Image}
 
 /// Most tiles painted for one background layer.
 const MAX_TILES: f32 = 65_536.0;
+/// Gradient stops lie within this many gradient lengths of the box.
+const STOP_RANGE: f64 = 1e6;
 const ACCENT: Color = Color::rgba(0, 117, 255, 255);
 const CONTROL_GRAY: Color = Color::rgba(118, 118, 118, 255);
 
@@ -135,10 +137,13 @@ impl Painter<'_> {
                 break;
             }
             let c_ref = &self.input.scene.clips[c - 1];
-            self.out.push(&Command::PushClip {
+            let clip = Command::PushClip {
                 rect: snap(c_ref.rect),
                 radii: c_ref.radii,
-            });
+            };
+            if !self.out.push(&clip) {
+                break;
+            }
             self.depth += 1;
             self.stack.push(Open::Clip(c));
         }
@@ -165,11 +170,13 @@ impl Painter<'_> {
                 return false;
             };
             let local = outer.then_inner(&scene.spaces[n.space]);
-            self.out.push(&Command::PushTransform(local));
+            // A transform too extreme to express hides its box.
+            if !self.out.push(&Command::PushTransform(local)) {
+                return false;
+            }
             pushes += 1;
         }
-        if opacity < 1.0 {
-            self.out.push(&Command::PushLayer { opacity });
+        if opacity < 1.0 && self.out.push(&Command::PushLayer { opacity }) {
             pushes += 1;
         }
         self.depth += pushes;
@@ -379,11 +386,11 @@ impl Painter<'_> {
             Rect::new(gap.right(), rect.y, rect.right() - gap.right(), tall),
             Rect::new(gap.x, below, gap.w, rect.bottom() - below),
         ] {
-            if !part.is_empty() {
-                self.out.push(&Command::PushClip {
-                    rect: part,
-                    radii: [0.0; 8],
-                });
+            let clip = Command::PushClip {
+                rect: part,
+                radii: [0.0; 8],
+            };
+            if !part.is_empty() && self.out.push(&clip) {
                 self.border(style, frag, rect, radii);
                 self.out.push(&Command::Pop);
             }
@@ -503,11 +510,12 @@ impl Painter<'_> {
         }
         let covered = Rect::new(fx, fy, w * nx, h * ny);
         let single = nx * ny == 1.0 && covered == *clip;
-        if !single {
-            self.out.push(&Command::PushClip {
-                rect: *clip,
-                radii: *radii,
-            });
+        let clipped = Command::PushClip {
+            rect: *clip,
+            radii: *radii,
+        };
+        if !single && !self.out.push(&clipped) {
+            return;
         }
         let tile_radii = if single { *radii } else { [0.0; 8] };
         for row in 0..ny as u32 {
@@ -552,6 +560,7 @@ impl Painter<'_> {
             .map(|(p, _)| {
                 p.as_ref()
                     .map(|c| c.resolve(length) / length.max(f64::MIN_POSITIVE))
+                    .map(|p| p.clamp(-STOP_RANGE, STOP_RANGE))
             })
             .collect();
         if let [first, .., last] = &mut at[..] {
@@ -629,13 +638,11 @@ impl Painter<'_> {
         let dst = Rect::new(content.x + px, content.y + py, dw, dh);
         let round = inner_radii(radii, &edges);
         let clips = round.iter().any(|r| *r > 0.0) || dw > content.w || dh > content.h;
-        let clips = clips && self.depth + 1 < MAX_DEPTH;
-        if clips {
-            self.out.push(&Command::PushClip {
-                rect: content,
-                radii: round,
-            });
-        }
+        let clip = Command::PushClip {
+            rect: content,
+            radii: round,
+        };
+        let clips = clips && self.depth + 1 < MAX_DEPTH && self.out.push(&clip);
         self.out.push(&Command::Image {
             image: natural.image,
             src: Rect::new(0.0, 0.0, w, h),
