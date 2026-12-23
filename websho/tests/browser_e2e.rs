@@ -17,8 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use base64ct::{Base64, Encoding};
 use prost::Message;
-use websho::page::{BrowserConfig, BrowserPage};
+use websho::compositor::{BG_WHITE, Compositor, SCALE_ONE, decode_image_isolated};
+use websho::page::{BrowserConfig, BrowserPage, ScreenshotOptions};
 use websho::protocol::{
     BrowserEnvelope, BrowserRequest, ClickReq, CloseReq, EvalReq, GetComputedStyleReq,
     GetCookiesReq, GetHtmlReq, GetStorageReq, NavigateReq, QuerySelectorReq, browser_envelope,
@@ -1052,4 +1054,269 @@ fn cssom_view_geometry_ua_sheet_scroll_hit_test_and_used_computed_lengths() {
     assert!(p_rect.contains("\"left\":8"), "got: {p_rect}");
 
     page.close();
+}
+
+fn make_solid_png(w: i32, h: i32, rgba: [u8; 4]) -> Vec<u8> {
+    let color = i32::from_le_bytes(rgba);
+    let mut comp = Compositor::default();
+    comp.render_png(&[], 0, 0, w, h, SCALE_ONE, color)
+        .expect("render solid test png")
+}
+
+#[test]
+fn screenshot_viewport_full_page_scale_transparent_selector_and_images_with_hostile_containment() {
+    let green_png = make_solid_png(12, 8, [0, 200, 0, 255]);
+    let blue_png = make_solid_png(10, 10, [0, 0, 220, 255]);
+    let green_b64 = Base64::encode_string(&green_png);
+
+    // Local HTTP server serving a valid PNG, a CSS background PNG, and a corrupt PNG.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind image test server");
+    let addr = listener.local_addr().expect("img server addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let blue_srv = blue_png.clone();
+    let srv = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, ct, body): (&str, &str, &[u8]) = match path {
+                        "/blue.png" => ("200 OK", "image/png", &blue_srv),
+                        "/corrupt.png" => ("200 OK", "image/png", b"\x89PNG\r\n\x1a\nCORRUPT"),
+                        _ => ("404 Not Found", "text/plain", b"not found"),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut page = BrowserPage::new(BrowserConfig {
+        viewport_w: 120,
+        viewport_h: 80,
+        ..BrowserConfig::default()
+    })
+    .expect("spawn page");
+
+    let html = format!(
+        r#"<!doctype html><html><head><style>
+            html, body {{ margin: 0; padding: 0; }}
+            #red {{ width: 40px; height: 40px; background: rgb(255, 0, 0); }}
+            #bg {{ width: 20px; height: 20px; background-image: url("http://{addr}/blue.png"); }}
+            #badbg {{ width: 10px; height: 10px; background-image: url("http://{addr}/corrupt.png"); }}
+            #hidden {{ display: none; }}
+            #tail {{ height: 150px; background: rgb(10, 20, 30); }}
+        </style></head><body>
+            <div id="red"></div>
+            <img id="good" src="data:image/png;base64,{green_b64}">
+            <img id="bad" src="http://{addr}/corrupt.png">
+            <div id="bg"></div>
+            <div id="badbg"></div>
+            <div id="hidden"></div>
+            <div id="tail"></div>
+        </body></html>"#
+    );
+
+    page.load_html(&html, &format!("http://{addr}/page"))
+        .expect("load html");
+
+    // Verify <img> naturalWidth/naturalHeight/complete for both valid and corrupt images.
+    let img_info = page
+        .eval(
+            r#"(() => {
+                const g = document.getElementById('good');
+                const b = document.getElementById('bad');
+                return JSON.stringify({
+                    gw: g.naturalWidth,
+                    gh: g.naturalHeight,
+                    gc: g.complete,
+                    gRectW: g.getBoundingClientRect().width,
+                    gRectH: g.getBoundingClientRect().height,
+                    bw: b.naturalWidth,
+                    bh: b.naturalHeight,
+                    bc: b.complete,
+                });
+            })()"#,
+        )
+        .expect("eval img info");
+    assert!(img_info.contains("\"gw\":12"), "got: {img_info}");
+    assert!(img_info.contains("\"gh\":8"), "got: {img_info}");
+    assert!(img_info.contains("\"gc\":true"), "got: {img_info}");
+    assert!(img_info.contains("\"gRectW\":12"), "got: {img_info}");
+    assert!(img_info.contains("\"gRectH\":8"), "got: {img_info}");
+    assert!(img_info.contains("\"bw\":0"), "got: {img_info}");
+    assert!(img_info.contains("\"bh\":0"), "got: {img_info}");
+    assert!(img_info.contains("\"bc\":true"), "got: {img_info}");
+
+    // 1. Default viewport screenshot (120x80) checks red box, decoded green <img>, blue CSS bg, and white fill.
+    let shot = page
+        .screenshot(&ScreenshotOptions::default())
+        .expect("viewport screenshot");
+    assert_eq!((shot.width, shot.height), (120, 80));
+    let dec = decode_image_isolated(&shot.png).expect("decode viewport screenshot");
+    assert_eq!((dec.width, dec.height), (120, 80));
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * dec.width as usize + x) * 4;
+        [
+            dec.rgba[i],
+            dec.rgba[i + 1],
+            dec.rgba[i + 2],
+            dec.rgba[i + 3],
+        ]
+    };
+    assert_eq!(px(10, 10), [255, 0, 0, 255], "red div pixel");
+    assert_eq!(px(100, 10), [255, 255, 255, 255], "white background pixel");
+    // Green <img> aligns with its getBoundingClientRect() box (inline baseline-aligned).
+    let good_rect_raw = page
+        .eval("JSON.stringify(document.getElementById('good').getBoundingClientRect().toJSON())")
+        .expect("good rect");
+    let good_rect = websho::json::parse(&good_rect_raw).expect("parse good rect");
+    let good_x = good_rect.get_f64("left").expect("good left").round() as usize;
+    let good_y = good_rect.get_f64("top").expect("good top").round() as usize;
+    assert_eq!(
+        px(good_x + 4, good_y + 4),
+        [0, 200, 0, 255],
+        "decoded data: <img> pixel"
+    );
+    // Blue CSS background-image div sits below the inline img line box.
+    let bg_rect_raw = page
+        .eval("JSON.stringify(document.getElementById('bg').getBoundingClientRect().toJSON())")
+        .expect("bg rect");
+    let bg_rect = websho::json::parse(&bg_rect_raw).expect("parse bg rect");
+    let bg_y = bg_rect.get_f64("top").expect("bg top").round() as usize;
+    assert_eq!(px(5, bg_y + 5), [0, 0, 220, 255], "decoded CSS bg pixel");
+
+    // 2. Scroll down, take full_page screenshot, verify height > viewport AND scroll preserved.
+    page.eval("window.scrollTo(0, 60);").expect("scroll");
+    let full = page
+        .screenshot(&ScreenshotOptions {
+            full_page: true,
+            ..ScreenshotOptions::default()
+        })
+        .expect("full-page screenshot");
+    assert_eq!(full.width, 120);
+    assert!(full.height >= 200, "full page height: {}", full.height);
+    assert_eq!(
+        page.eval("String(window.scrollY)").expect("scrollY"),
+        "60",
+        "full-page capture must preserve viewport scroll position"
+    );
+
+    // 3. Scaled (2.0x) + omit_background transparent screenshot.
+    let scaled = page
+        .screenshot(&ScreenshotOptions {
+            full_page: false,
+            scale: 2.0,
+            omit_background: true,
+            selector: None,
+        })
+        .expect("scaled transparent screenshot");
+    assert_eq!((scaled.width, scaled.height), (240, 160));
+    let dec_s = decode_image_isolated(&scaled.png).expect("decode scaled");
+    // Top-right corner has no painted box at scrollY=60 -> transparent pixel (alpha == 0).
+    let right_idx = (10 * dec_s.width as usize + 230) * 4;
+    assert_eq!(
+        dec_s.rgba[right_idx + 3],
+        0,
+        "omit_background must produce transparent alpha"
+    );
+
+    // 4. Selector crop screenshot & error paths.
+    page.eval("window.scrollTo(0, 0);").expect("scroll back");
+    let cropped = page
+        .screenshot(&ScreenshotOptions {
+            selector: Some("#red".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .expect("selector screenshot");
+    assert_eq!((cropped.width, cropped.height), (40, 40));
+    let dec_c = decode_image_isolated(&cropped.png).expect("decode crop");
+    assert!(
+        dec_c
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&p| p == [255, 0, 0, 255]),
+        "selector crop should be solid red"
+    );
+    assert!(
+        page.screenshot(&ScreenshotOptions {
+            selector: Some("#does-not-exist".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .is_err()
+    );
+    assert!(
+        page.screenshot(&ScreenshotOptions {
+            selector: Some("#hidden".to_owned()),
+            ..ScreenshotOptions::default()
+        })
+        .is_err()
+    );
+    assert!(
+        page.screenshot(&ScreenshotOptions {
+            scale: 0.0,
+            ..ScreenshotOptions::default()
+        })
+        .is_err()
+    );
+
+    // 5. CLI `--screenshot` binary test with `--scale`, `--omit-background`, and cleanup.
+    let bin = env!("CARGO_BIN_EXE_websho");
+    let out_path = std::env::temp_dir().join(format!(
+        "websho_cli_shot_{}_{}.png",
+        std::process::id(),
+        BG_WHITE.unsigned_abs()
+    ));
+    let _ = std::fs::remove_file(&out_path);
+    let cli_out = Command::new(bin)
+        .args([
+            "data:text/html,<style>body{margin:0}#b{width:30px;height:20px;background:%2300ff00}</style><div id=b></div>",
+            "--viewport",
+            "60x40",
+            "--scale",
+            "2",
+            "--omit-background",
+            "--screenshot",
+            out_path.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run websho --screenshot");
+    assert!(
+        cli_out.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let file_png = std::fs::read(&out_path).expect("read cli screenshot");
+    let _ = std::fs::remove_file(&out_path);
+    let cli_dec = decode_image_isolated(&file_png).expect("decode cli png");
+    assert_eq!((cli_dec.width, cli_dec.height), (120, 80));
+    assert_eq!(&cli_dec.rgba[0..4], &[0, 255, 0, 255]);
+    let right_px = (10 * 120 + 110) * 4;
+    assert_eq!(cli_dec.rgba[right_px + 3], 0);
+
+    page.close();
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
 }

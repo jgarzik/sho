@@ -15,12 +15,17 @@ use shoken::{
 };
 
 use crate::broker::{BrowserBrokerState, BrowserServiceBroker, ConsoleSink};
+use crate::compositor::{BG_TRANSPARENT, BG_WHITE, SCALE_ONE};
 use crate::cookies::CookieJar;
 use crate::http_client::{FetchRequest, HttpClient};
 use crate::json;
 
 /// Maximum chained guest-initiated `location` navigations followed automatically.
 const MAX_GUEST_NAV_HOPS: usize = 5;
+/// Minimum allowed screenshot device scale factor.
+const MIN_SCREENSHOT_SCALE: f32 = 0.1;
+/// Maximum allowed screenshot device scale factor.
+const MAX_SCREENSHOT_SCALE: f32 = 8.0;
 
 /// Configuration for a [`BrowserPage`] sandboxed session.
 #[derive(Clone, Debug)]
@@ -56,6 +61,38 @@ pub struct NavigateResult {
     pub url: String,
     pub title: String,
     pub status: u16,
+}
+
+/// Options controlling [`BrowserPage::screenshot`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenshotOptions {
+    /// Capture the full scrollable page height rather than only the viewport.
+    pub full_page: bool,
+    /// Device pixel scale factor (`0.1..=8.0`, default `1.0`).
+    pub scale: f32,
+    /// Render over a transparent background instead of opaque white.
+    pub omit_background: bool,
+    /// Optional CSS selector cropping the capture to that element's bounding rect.
+    pub selector: Option<String>,
+}
+
+impl Default for ScreenshotOptions {
+    fn default() -> Self {
+        Self {
+            full_page: false,
+            scale: 1.0,
+            omit_background: false,
+            selector: None,
+        }
+    }
+}
+
+/// Encoded PNG screenshot and its device-pixel dimensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenshotResult {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Live headless browser page running inside a default-deny `shoken` domain.
@@ -344,6 +381,92 @@ impl BrowserPage {
     /// Returns all captured `console.*` entries `(level, message)`.
     pub fn console_logs(&self) -> Vec<(String, String)> {
         self.broker_state.console_logs()
+    }
+
+    /// Lays out and paints the active document inside the page domain, then
+    /// rasterizes the resulting display list to PNG bytes inside the isolated
+    /// host compositor.
+    pub fn screenshot(&mut self, opts: &ScreenshotOptions) -> Result<ScreenshotResult, String> {
+        if !opts.scale.is_finite()
+            || opts.scale < MIN_SCREENSHOT_SCALE
+            || opts.scale > MAX_SCREENSHOT_SCALE
+        {
+            return Err(format!(
+                "invalid screenshot scale {} (expected {MIN_SCREENSHOT_SCALE}..={MAX_SCREENSHOT_SCALE})",
+                opts.scale
+            ));
+        }
+        let scale_fixed = (f64::from(opts.scale) * f64::from(SCALE_ONE))
+            .round()
+            .max(1.0) as i32;
+
+        let mut opts_json = String::from("{\"fullPage\":");
+        opts_json.push_str(if opts.full_page { "true" } else { "false" });
+        if let Some(sel) = &opts.selector
+            && !sel.is_empty()
+        {
+            opts_json.push_str(",\"selector\":");
+            json::push_escaped(&mut opts_json, sel);
+        }
+        opts_json.push('}');
+
+        let script = format!(
+            "__websho.preparePaint({});",
+            json::escape_string(&opts_json)
+        );
+        let meta_raw = self.eval_raw(&script)?;
+        let meta = json::parse(&meta_raw)?;
+        let snap = self
+            .broker_state
+            .take_last_paint()
+            .ok_or_else(|| "page domain did not submit a display list".to_owned())?;
+
+        let scale_ratio = f64::from(scale_fixed) / f64::from(SCALE_ONE);
+        let (tx, ty, tw, th) = if let Some(clip) = meta.get("clip") {
+            let cx = clip.get_f64("x").unwrap_or(0.0);
+            let cy = clip.get_f64("y").unwrap_or(0.0);
+            let cw = clip.get_f64("w").unwrap_or(0.0);
+            let ch = clip.get_f64("h").unwrap_or(0.0);
+            let x0 = (cx * scale_ratio).floor() as i32;
+            let y0 = (cy * scale_ratio).floor() as i32;
+            let x1 = ((cx + cw) * scale_ratio).ceil() as i32;
+            let y1 = ((cy + ch) * scale_ratio).ceil() as i32;
+            (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+        } else if opts.full_page {
+            let pw = meta.get_f64("pageW").unwrap_or(f64::from(snap.page_w));
+            let ph = meta.get_f64("pageH").unwrap_or(f64::from(snap.page_h));
+            let w = (pw * scale_ratio).ceil().max(1.0) as i32;
+            let h = (ph * scale_ratio).ceil().max(1.0) as i32;
+            (0, 0, w, h)
+        } else {
+            let vw = meta
+                .get_f64("viewportW")
+                .unwrap_or(f64::from(self.config.viewport_w));
+            let vh = meta
+                .get_f64("viewportH")
+                .unwrap_or(f64::from(self.config.viewport_h));
+            let w = (vw * scale_ratio).ceil().max(1.0) as i32;
+            let h = (vh * scale_ratio).ceil().max(1.0) as i32;
+            (0, 0, w, h)
+        };
+
+        let bg = if opts.omit_background {
+            BG_TRANSPARENT
+        } else {
+            BG_WHITE
+        };
+        let png = self
+            .broker_state
+            .compositor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .render_png(&snap.display_list, tx, ty, tw, th, scale_fixed, bg)?;
+
+        Ok(ScreenshotResult {
+            png,
+            width: tw as u32,
+            height: th as u32,
+        })
     }
 
     /// Closes the browser domain cleanly.
