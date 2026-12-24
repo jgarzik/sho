@@ -48,9 +48,10 @@ pub use object::{
     RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_PROMISE_PROTO, RT_OFF_FAST_SET_PROTO,
     RT_OFF_FAST_STRING_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_FUNC_TABLE_PTR, RT_OFF_GLOBAL_LEX_LEN,
     RT_OFF_GLOBAL_LEX_PTR, RT_OFF_GLOBAL_OBJ, RT_OFF_IC_TABLE_PTR, RT_OFF_OBJECTS_PTR,
-    RT_OFF_PROTO_EPOCH, RT_OFF_SCRIPT_FAST_OK_PTR, RT_OFF_STRINGS_PTR, RegExpData,
-    RegExpStringIterData, STR_OFF_IS_UTF16, STR_OFF_LEN, STR_OFF_PTR, STR_SLOT_SHIFT, SetData,
-    SharedArrayBufferData, SuspendKind, TypedArrayData, TypedArrayKind, WasmExportFnData, WeakKey,
+    RT_OFF_PROTO_EPOCH, RT_OFF_SCRIPT_FAST_OK_PTR, RT_OFF_SHADOW_PTR, RT_OFF_SSA_EXIT_FRAME,
+    RT_OFF_STRINGS_PTR, RegExpData, RegExpStringIterData, STR_OFF_IS_UTF16, STR_OFF_LEN,
+    STR_OFF_PTR, STR_SLOT_SHIFT, SetData, SharedArrayBufferData, SuspendKind, TypedArrayData,
+    TypedArrayKind, WasmExportFnData, WeakKey,
 };
 pub use shape::{DICT_MODE_THRESHOLD, DictProps, PropertyAttrs, Shape, ShapeProp, ShapeTable};
 

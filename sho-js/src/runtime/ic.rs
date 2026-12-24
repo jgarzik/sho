@@ -272,6 +272,28 @@ impl FastIc {
 }
 
 /// Active dynamically compiled JS-to-WASM script registered in this realm.
+/// Single Tier-2 JS-SSA compiled function produced alongside a baseline Tier-2
+/// Cranelift module in the background compiler.
+#[derive(Clone, Debug)]
+pub struct SsaCompiledEntry {
+    pub func_idx: u32,
+    pub table_slot: u32,
+    pub fast_table_slot: Option<u32>,
+    pub fast_arity: u8,
+    pub is_strict: bool,
+    pub ssa_func: std::sync::Arc<crate::jit_ssa::SsaFunc>,
+    pub compiled: crate::jit_ssa::SsaCompiledFunc,
+}
+
+/// Completed background Tier-2 optimization payload (baseline Cranelift module
+/// plus any per-function JS-SSA native specializations).
+#[derive(Debug)]
+pub struct Tier2Bundle {
+    pub baseline: Option<crate::clif_emit::NativeCompiledModule>,
+    pub ssa_funcs: Vec<SsaCompiledEntry>,
+}
+
+/// Per-script compiled metadata, constant pools, inline caches, and native code.
 #[derive(Clone, Debug)]
 pub struct CompiledScript {
     pub mod_id: u32,
@@ -331,8 +353,7 @@ pub struct CompiledScript {
     /// patched in-place upon Tier-2 promotion).
     pub export_slots: Vec<u32>,
     /// Completion slot for in-flight background Cranelift Tier-2 compilation.
-    pub tier2_pending:
-        Option<std::sync::Arc<std::sync::OnceLock<Option<crate::clif_emit::NativeCompiledModule>>>>,
+    pub tier2_pending: Option<std::sync::Arc<std::sync::OnceLock<Tier2Bundle>>>,
     /// Per-function feedback vectors and retained ASTs for Rank-2 JS-SSA Tier-2.
     pub feedback: crate::feedback::ScriptFeedback,
 }
@@ -611,8 +632,8 @@ impl super::Runtime {
     }
 
     /// Installs any completed background Cranelift Tier-2 native compilations
-    /// into `func_table`, retaining Tier-1 arenas in `retired_arenas` until
-    /// script unload so any active Tier-1 call frames remain valid.
+    /// (baseline + JS-SSA specializations) into `func_table`, retaining prior
+    /// arenas in `retired_arenas` until script unload so active frames stay valid.
     pub fn poll_pending_tier2(&mut self) {
         if self.pending_tier2_scripts.is_empty() {
             return;
@@ -620,19 +641,13 @@ impl super::Runtime {
         let mut idx = 0;
         while idx < self.pending_tier2_scripts.len() {
             let sid = self.pending_tier2_scripts[idx];
-            let ready = self
+            let is_ready = self
                 .scripts
                 .get(sid as usize)
                 .and_then(|s| s.as_ref())
                 .and_then(|s| s.tier2_pending.as_ref())
-                .and_then(|cell| {
-                    cell.get().map(|r| {
-                        r.as_ref()
-                            .map(|m| (m.arena.clone(), m.export_offsets.clone()))
-                    })
-                });
-            let Some(outcome) = ready else {
-                // Check if the script was unloaded while Tier-2 was in flight.
+                .is_some_and(|cell| cell.get().is_some());
+            if !is_ready {
                 if self
                     .scripts
                     .get(sid as usize)
@@ -644,29 +659,104 @@ impl super::Runtime {
                     idx += 1;
                 }
                 continue;
-            };
+            }
             self.pending_tier2_scripts.swap_remove(idx);
+
             let mut patches: Vec<(u32, *const u8)> = Vec::new();
+            let mut ssa_installs: Vec<(
+                crate::jit_ssa::SsaTier2Meta,
+                Vec<crate::jit_ssa::SsaStackMapEntry>,
+                *const u8,
+                Option<*const u8>,
+            )> = Vec::new();
+
             if let Some(Some(script)) = self.scripts.get_mut(sid as usize) {
-                script.tier2_pending = None;
+                let pending_arc = script.tier2_pending.take();
                 script.clif_module = None;
                 script.feedback.release_asts();
-                if let Some((arena, offsets)) = outcome
-                    && offsets.len() == script.export_slots.len()
+                if let Some(cell) = pending_arc
+                    && let Some(bundle) = cell.get()
                 {
-                    if let Some(old) = script.native_code.replace(arena.clone()) {
-                        script.retired_arenas.push(old);
+                    // 1. Install baseline Tier-2 Cranelift module first so every
+                    //    slot has a fast baseline pointer (also used as deopt target).
+                    let mut baseline_slot_ptrs: crate::fxhash::FxHashMap<u32, *const u8> =
+                        crate::fxhash::FxHashMap::default();
+                    if let Some(ref base_mod) = bundle.baseline
+                        && base_mod.export_offsets.len() == script.export_slots.len()
+                    {
+                        if let Some(old) = script.native_code.replace(base_mod.arena.clone()) {
+                            script.retired_arenas.push(old);
+                        }
+                        let base = base_mod.arena.base();
+                        for (&slot, &off) in script
+                            .export_slots
+                            .iter()
+                            .zip(base_mod.export_offsets.iter())
+                        {
+                            // SAFETY: `off.0` is an in-bounds entry offset returned by `compile_clif_module`.
+                            let ptr = unsafe { base.add(off.0) };
+                            patches.push((slot, ptr));
+                            baseline_slot_ptrs.insert(slot, ptr);
+                        }
                     }
-                    let base = arena.base();
-                    for (&slot, &off) in script.export_slots.iter().zip(offsets.iter()) {
-                        // SAFETY: `off.0` is an in-bounds entry offset returned by `compile_clif_module`.
-                        let ptr = unsafe { base.add(off.0) };
-                        patches.push((slot, ptr));
+
+                    // 2. Overlay eligible per-function JS-SSA native specializations.
+                    for entry in &bundle.ssa_funcs {
+                        let base_std = baseline_slot_ptrs
+                            .get(&entry.table_slot)
+                            .copied()
+                            .or_else(|| self.func_table.get(entry.table_slot as usize).copied())
+                            .unwrap_or(std::ptr::null());
+                        if base_std.is_null() {
+                            continue;
+                        }
+                        let base_fast = entry.fast_table_slot.and_then(|fs| {
+                            baseline_slot_ptrs
+                                .get(&fs)
+                                .copied()
+                                .or_else(|| self.func_table.get(fs as usize).copied())
+                        });
+                        let arena = entry.compiled.arena.clone();
+                        // SAFETY: `std_offset` and `fast_offset` are valid entry offsets inside `arena`.
+                        let ssa_std_ptr = unsafe { arena.base().add(entry.compiled.std_offset.0) };
+                        let ssa_fast_ptr = entry.compiled.fast_offset.map(|fo| unsafe {
+                            // SAFETY: `fo.0` is an in-bounds entry offset inside `arena`.
+                            arena.base().add(fo.0)
+                        });
+                        let meta = crate::jit_ssa::SsaTier2Meta {
+                            script_id: sid,
+                            func_idx: entry.func_idx,
+                            table_slot: entry.table_slot,
+                            fast_table_slot: entry.fast_table_slot,
+                            fast_arity: entry.fast_arity,
+                            baseline_std_ptr: base_std,
+                            baseline_fast_ptr: base_fast,
+                            is_strict: entry.is_strict,
+                            ssa_func: entry.ssa_func.clone(),
+                            arena,
+                        };
+                        ssa_installs.push((
+                            meta,
+                            entry.compiled.stack_maps.clone(),
+                            ssa_std_ptr,
+                            ssa_fast_ptr,
+                        ));
                     }
                 }
             }
             for (slot, ptr) in patches {
                 self.patch_func_table_slot(slot, ptr);
+            }
+            for (meta, maps, ssa_std_ptr, ssa_fast_ptr) in ssa_installs {
+                self.ssa_stack_maps.register(sid, &meta.arena, maps);
+                let key = crate::jit_ssa::ssa_meta_key(meta.script_id, meta.func_idx);
+                let std_slot = meta.table_slot;
+                let fast_slot = meta.fast_table_slot;
+                self.ssa_tier2_metas.insert(key, meta);
+                self.patch_func_table_slot(std_slot, ssa_std_ptr);
+                if let (Some(fs), Some(fp)) = (fast_slot, ssa_fast_ptr) {
+                    self.patch_func_table_slot(fs, fp);
+                }
             }
         }
     }
@@ -682,6 +772,8 @@ impl super::Runtime {
         }
         let removed = self.scripts.get_mut(idx).and_then(Option::take);
         self.pending_tier2_scripts.retain(|&id| id != script_id);
+        self.ssa_stack_maps.unregister_script(script_id);
+        self.ssa_tier2_metas.retain(|_, m| m.script_id != script_id);
         if let Some(ref script) = removed {
             for &slot in &script.export_slots {
                 self.free_func_table_slot(slot);

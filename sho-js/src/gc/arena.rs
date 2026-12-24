@@ -782,7 +782,7 @@ impl<T> TypedArena<T> {
 pub struct ShadowStack {
     sp: u32,
     cap: u32,
-    ptr: std::ptr::NonNull<JsValue>,
+    pub(crate) ptr: std::ptr::NonNull<JsValue>,
 }
 
 const _: () = {

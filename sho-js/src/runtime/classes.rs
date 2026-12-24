@@ -541,15 +541,25 @@ impl Runtime {
                 None
             };
             if let Some(clif) = clif_opt {
+                // Collect Rank-2 JS-SSA snapshot data while holding `&mut self`
+                // cleanly (all `Send + 'static` for the background compiler thread).
+                let ssa_job = self.snapshot_ssa_tier2_job(script_id);
                 let slot = std::sync::Arc::new(std::sync::OnceLock::new());
                 let job_slot = slot.clone();
                 let cache = self.code_cache.clone();
                 let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
-                    let compiled =
+                    let baseline =
                         crate::clif_emit::compile_clif_module_cached(&clif, true, cache.as_deref())
                             .ok();
-                    let _ = job_slot.set(compiled);
+                    let ssa_funcs = ssa_job.compile_all();
+                    let _ = job_slot.set(crate::runtime::Tier2Bundle {
+                        baseline,
+                        ssa_funcs,
+                    });
                 });
+                let Some(Some(script)) = self.scripts.get_mut(script_id as usize) else {
+                    return;
+                };
                 if submitted {
                     script.tier2_pending = Some(slot);
                     script.hotness = u32::MAX;
@@ -564,6 +574,135 @@ impl Runtime {
                 self.set_script_fast_ok(script_id, 1);
                 self.dec_unoptimized_scripts();
             }
+        }
+    }
+
+    /// Snapshots script feedback, retained function ASTs, monomorphic own-data
+    /// property hints, and global callee slots for background JS-SSA Tier-2.
+    fn snapshot_ssa_tier2_job(&self, script_id: u32) -> SsaTier2Job {
+        let Some(Some(script)) = self.scripts.get(script_id as usize) else {
+            return SsaTier2Job::default();
+        };
+        let mut mono_props: crate::fxhash::FxHashMap<String, Option<crate::jit_ssa::MonoPropHint>> =
+            crate::fxhash::FxHashMap::default();
+        for ic in &script.prop_ics {
+            let e0 = ic.entries[0];
+            let e1 = ic.entries[1];
+            if e0.shape_id == crate::runtime::PROP_IC_EMPTY_SHAPE
+                || e1.shape_id != crate::runtime::PROP_IC_EMPTY_SHAPE
+                || e0.holder_ref != crate::runtime::PROP_IC_NO_HOLDER
+            {
+                continue;
+            }
+            let sid = crate::value::ShapeId(e0.shape_id);
+            let slot_usize = e0.slot as usize;
+            let shape = self.shapes.get(sid);
+            if let Some(prop) = shape.props.iter().find(|p| p.slot as usize == slot_usize)
+                && !prop.attrs.is_accessor()
+            {
+                let name = self.interner.get(prop.key).into_owned();
+                let hint = crate::jit_ssa::MonoPropHint {
+                    shape: sid,
+                    slot: e0.slot as u16,
+                    is_inline: slot_usize < crate::gc::INLINE_PROP_SLOTS,
+                    writable: prop.attrs.writable(),
+                };
+                mono_props
+                    .entry(name)
+                    .and_modify(|existing| {
+                        if let Some(prev) = *existing
+                            && (prev.shape != hint.shape || prev.slot != hint.slot)
+                        {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert(Some(hint));
+            }
+        }
+        let resolved_props: crate::fxhash::FxHashMap<String, crate::jit_ssa::MonoPropHint> =
+            mono_props
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|h| (k, h)))
+                .collect();
+
+        // Snapshot global `FuncDecl` slots so `GuardGlobalCallee` can safely
+        // guard speculative inlining & direct self-recursion against global mutation.
+        let global_obj = self.heap.get_object(self.global_obj);
+        let global_shape = global_obj.shape;
+        let mut callees_by_name = crate::fxhash::FxHashMap::default();
+        let mut callees_by_id = crate::fxhash::FxHashMap::default();
+        let mut targets = Vec::new();
+
+        for (fidx, meta) in script.funcs.iter().enumerate() {
+            // Skip script entry wrapper (index 0) and lazy/async/generator functions.
+            if fidx == 0 || meta.lazy_idx != u32::MAX || meta.is_generator || meta.is_async {
+                continue;
+            }
+            let Some(ast) = script.feedback.func_asts.get(fidx).and_then(|a| a.clone()) else {
+                continue;
+            };
+            let fname = self.interner.get(meta.name_sym).into_owned();
+            let gp_opt = if !fname.is_empty() {
+                if let Some(dict) = global_obj.dict.as_deref() {
+                    dict.lookup(meta.name_sym)
+                } else {
+                    self.shapes.lookup(global_shape, meta.name_sym)
+                }
+            } else {
+                None
+            };
+            let global_slot = if let Some(gp) = gp_opt
+                && !gp.attrs.is_accessor()
+                && let Some(val) = global_obj.slots.get(gp.slot as usize)
+                && let Some(fref) = val.as_object_ref()
+                && matches!(
+                    self.heap.get_object(fref).kind,
+                    ObjectKind::Function(JsFunction::Compiled(cf))
+                        if cf.script_id == script_id && cf.table_slot == meta.table_slot
+                ) {
+                Some((self.global_obj.0, self.proto_epoch, gp.slot as u16))
+            } else {
+                None
+            };
+            let target = crate::jit_ssa::CalleeTarget {
+                script_id,
+                func_idx: fidx as u32,
+                table_slot: meta.table_slot,
+                ast: ast.clone(),
+                immutable_binding: false,
+                global_slot,
+            };
+            if !fname.is_empty() && global_slot.is_some() {
+                callees_by_name.insert(fname, target.clone());
+            }
+            callees_by_id.insert((script_id, fidx as u32), target);
+
+            let fb = script
+                .feedback
+                .funcs
+                .get(fidx)
+                .cloned()
+                .unwrap_or_else(|| crate::feedback::FunctionFeedback::new(meta.arity as usize));
+            if fb.deopt_count >= 4 {
+                continue;
+            }
+            targets.push(SsaTier2Target {
+                func_idx: fidx as u32,
+                table_slot: meta.table_slot,
+                fast_table_slot: (meta.fast_table_slot != u32::MAX).then_some(meta.fast_table_slot),
+                fast_arity: meta.fast_arity,
+                is_strict: meta.is_strict,
+                ast,
+                feedback: fb,
+            });
+        }
+
+        SsaTier2Job {
+            script_id,
+            mono_props: resolved_props,
+            callees_by_name,
+            callees_by_id,
+            targets,
         }
     }
 
@@ -900,6 +1039,9 @@ impl Runtime {
         }
         let pushed_script = self.active_scripts.last().copied() != Some(script_id);
         if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
+            self.record_compiled_entry_feedback_rooted(
+                script_id, table_slot, this_slot, args_base, argc,
+            );
             if pushed_script {
                 let is_cross_entry = self.active_scripts.last().is_some_and(|&caller_sid| {
                     caller_sid >= self.reserved_aot_scripts && !self.is_script_active(script_id)
@@ -1321,14 +1463,17 @@ impl Runtime {
             .map(|r| self.heap.get_object(r).shape);
         let mut types = [crate::feedback::TypeFeedback::NONE; 8];
         let mut ta_kinds = [None; 8];
+        let mut arr_kinds = [None; 8];
         let n = param_count.min(8);
         for i in 0..n {
             let v = args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
             types[i] = crate::feedback::TypeFeedback::classify(self, v);
-            if let Some(oref) = v.as_object_ref()
-                && let ObjectKind::TypedArray(ta) = &self.heap.get_object(oref).kind
-            {
-                ta_kinds[i] = Some(ta.kind);
+            if let Some(oref) = v.as_object_ref() {
+                match &self.heap.get_object(oref).kind {
+                    ObjectKind::TypedArray(ta) => ta_kinds[i] = Some(ta.kind),
+                    ObjectKind::Array(arr) => arr_kinds[i] = Some(arr.elem_kind()),
+                    _ => {}
+                }
             }
         }
         if let Some(Some(script)) = self.scripts.get_mut(script_id as usize)
@@ -1342,12 +1487,22 @@ impl Runtime {
                     Some(_) => fb.this_shape = Some(crate::value::ShapeId(u32::MAX)),
                 }
             }
+            if fb.param_arr_elem_kinds.len() < n {
+                fb.param_arr_elem_kinds.resize(n, None);
+            }
             for i in 0..n {
                 fb.param_types[i].merge(types[i]);
                 if let Some(k) = ta_kinds[i] {
                     if fb.param_ta_kinds[i].is_none() {
                         fb.param_ta_kinds[i] = Some(k);
                     } else if fb.param_ta_kinds[i] != Some(k) {
+                        fb.param_types[i].merge(crate::feedback::TypeFeedback::OBJECT);
+                    }
+                }
+                if let Some(ek) = arr_kinds[i] {
+                    if fb.param_arr_elem_kinds[i].is_none() {
+                        fb.param_arr_elem_kinds[i] = Some(ek);
+                    } else if fb.param_arr_elem_kinds[i] != Some(ek) {
                         fb.param_types[i].merge(crate::feedback::TypeFeedback::OBJECT);
                     }
                 }
@@ -1423,4 +1578,56 @@ pub extern "C" fn js_rt_loop_check(rt_ptr: usize) -> i32 {
     // `invoke_compiled` into compiled JS code.
     let rt = unsafe { &mut *(rt_ptr as *mut Runtime) };
     i32::from(rt.check_loop_interrupt(4096).is_err())
+}
+
+struct SsaTier2Target {
+    func_idx: u32,
+    table_slot: u32,
+    fast_table_slot: Option<u32>,
+    fast_arity: u8,
+    is_strict: bool,
+    ast: std::sync::Arc<crate::ast::FuncNode>,
+    feedback: crate::feedback::FunctionFeedback,
+}
+
+#[derive(Default)]
+struct SsaTier2Job {
+    script_id: u32,
+    mono_props: crate::fxhash::FxHashMap<String, crate::jit_ssa::MonoPropHint>,
+    callees_by_name: crate::fxhash::FxHashMap<String, crate::jit_ssa::CalleeTarget>,
+    callees_by_id: crate::fxhash::FxHashMap<(u32, u32), crate::jit_ssa::CalleeTarget>,
+    targets: Vec<SsaTier2Target>,
+}
+
+impl SsaTier2Job {
+    fn compile_all(self) -> Vec<crate::runtime::SsaCompiledEntry> {
+        let mut out = Vec::new();
+        for t in &self.targets {
+            let ctx = crate::jit_ssa::BuildContext {
+                script_id: self.script_id,
+                func_idx: t.func_idx,
+                feedback: &t.feedback,
+                callees_by_name: &self.callees_by_name,
+                callees_by_id: &self.callees_by_id,
+                mono_props: &self.mono_props,
+            };
+            let Some(mut ssa) = crate::jit_ssa::build_ssa_func(&t.ast, &ctx) else {
+                continue;
+            };
+            crate::jit_ssa::optimize_ssa_func(&mut ssa);
+            let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&ssa, t.is_strict) else {
+                continue;
+            };
+            out.push(crate::runtime::SsaCompiledEntry {
+                func_idx: t.func_idx,
+                table_slot: t.table_slot,
+                fast_table_slot: t.fast_table_slot,
+                fast_arity: t.fast_arity,
+                is_strict: t.is_strict,
+                ssa_func: std::sync::Arc::new(ssa),
+                compiled,
+            });
+        }
+        out
+    }
 }

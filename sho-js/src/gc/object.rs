@@ -1016,6 +1016,11 @@ mod layout_offs {
         std::mem::offset_of!(crate::runtime::Runtime, script_fast_ok_ptr) as u32;
     pub const RT_OFF_FUNC_TABLE_PTR: u32 =
         std::mem::offset_of!(crate::runtime::Runtime, func_table_ptr) as u32;
+    pub const RT_OFF_SHADOW_PTR: u32 = (std::mem::offset_of!(crate::runtime::Runtime, shadow)
+        + std::mem::offset_of!(crate::gc::ShadowStack, ptr))
+        as u32;
+    pub const RT_OFF_SSA_EXIT_FRAME: u32 =
+        std::mem::offset_of!(crate::runtime::Runtime, ssa_exit_frame) as u32;
     pub const RT_OFF_OBJECTS_PTR: u32 = (std::mem::offset_of!(crate::runtime::Runtime, heap)
         + std::mem::offset_of!(crate::gc::Heap, objects))
         as u32;
@@ -1091,8 +1096,9 @@ pub use layout_offs::{
     RT_OFF_FAST_MATH_IMUL_FN, RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_PROMISE_PROTO,
     RT_OFF_FAST_SET_PROTO, RT_OFF_FAST_STRING_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_FUNC_TABLE_PTR,
     RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR, RT_OFF_GLOBAL_OBJ, RT_OFF_IC_TABLE_PTR,
-    RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_SCRIPT_FAST_OK_PTR, RT_OFF_STRINGS_PTR,
-    STR_OFF_IS_UTF16, STR_OFF_LEN, STR_OFF_PTR, STR_SLOT_SHIFT,
+    RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_SCRIPT_FAST_OK_PTR, RT_OFF_SHADOW_PTR,
+    RT_OFF_SSA_EXIT_FRAME, RT_OFF_STRINGS_PTR, STR_OFF_IS_UTF16, STR_OFF_LEN, STR_OFF_PTR,
+    STR_SLOT_SHIFT,
 };
 
 pub const FAST_BUILTIN_INVALID: u32 = u32::MAX - 1;

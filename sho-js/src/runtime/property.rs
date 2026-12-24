@@ -1271,7 +1271,7 @@ impl Runtime {
         if let Some(s) = deleted_slot {
             obj.slots[s] = JsValue::EMPTY;
         }
-        if is_proto {
+        if is_proto || obj_ref == self.global_obj {
             self.bump_proto_epoch();
         }
         Ok(true)

@@ -43,6 +43,7 @@ impl Runtime {
                 roots.push(r);
             }
         });
+        crate::jit_ssa::trace_ssa_stack_maps(self, &mut roots);
         for &v in &self.vm_stack {
             if let Some(r) = v.as_gc_root() {
                 roots.push(r);

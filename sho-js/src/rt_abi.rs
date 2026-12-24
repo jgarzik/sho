@@ -77,7 +77,7 @@ macro_rules! rust_ty_to_wasm {
 }
 
 macro_rules! define_rt_abi {
-    ($( $Variant:ident => $sym:ident ( $( $pty:ident ),* $(,)? ) $( -> $rty:ident )? ; )*) => {
+    ($( $Variant:ident => $sym:ident $( [ $modpath:path ] )? ( $( $pty:ident ),* $(,)? ) $( -> $rty:ident )? ; )*) => {
         #[repr(u16)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum RtFn {
@@ -123,7 +123,7 @@ macro_rules! define_rt_abi {
             #[inline]
             pub fn native_ptr(self) -> *const u8 {
                 match self {
-                    $( Self::$Variant => crate::abi::$sym as *const u8, )*
+                    $( Self::$Variant => define_rt_abi!(@ptr $sym $(, $modpath )?) as *const u8, )*
                 }
             }
         }
@@ -131,10 +131,13 @@ macro_rules! define_rt_abi {
         // Compile-time signature parity checks against `crate::abi::js_rt_*`.
         const _RT_ABI_PARITY: () = {
             $(
-                let _: extern "C" fn( $( $pty ),* ) $( -> $rty )? = crate::abi::$sym;
+                let _: extern "C" fn( $( $pty ),* ) $( -> $rty )? =
+                    define_rt_abi!(@ptr $sym $(, $modpath )?);
             )*
         };
     };
+    (@ptr $sym:ident) => { crate::abi::$sym };
+    (@ptr $sym:ident, $modpath:path) => { $modpath };
 }
 
 define_rt_abi! {
@@ -263,6 +266,8 @@ define_rt_abi! {
     RestoreException => js_rt_restore_exception(usize, u32);
     IsExiting => js_rt_is_exiting(usize) -> i32;
     LoopCheck => js_rt_loop_check(usize) -> i32;
+    SsaDeoptEntry => js_rt_ssa_deopt_entry [crate::jit_ssa::deopt::js_rt_ssa_deopt_entry] (usize, u64, u32, u32, u64, usize, u32) -> u64;
+    SsaDeoptMid => js_rt_ssa_deopt_mid [crate::jit_ssa::deopt::js_rt_ssa_deopt_mid] (usize, u64, u32, u64, usize, u32) -> u64;
 }
 
 #[cfg(test)]
@@ -276,6 +281,6 @@ mod tests {
             assert!(f.name().starts_with("js_rt_"));
             assert!(seen.insert(f.name()), "duplicate rt abi name {}", f.name());
         }
-        assert_eq!(RtFn::ALL.len(), 125);
+        assert_eq!(RtFn::ALL.len(), 127);
     }
 }

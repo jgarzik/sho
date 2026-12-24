@@ -1,16 +1,40 @@
 //! JS-semantic SSA optimization passes:
 //! 1. Dominator tree construction (`DomTree`).
-//! 2. Forward type propagation, constant folding, and redundant guard/box
-//!    elimination (`opt_forward_types_and_guards`).
-//! 3. Dead code elimination (`opt_dce`).
-//!
-//! Commit 2.3 extends this module with JS-alias-aware LICM and TypedArray /
-//! dense Array bounds-check elimination (BCE).
+//! 2. Forward type propagation, constant folding, CSE of header loads, and
+//!    redundant guard/box elimination (`opt_forward_types_and_guards`).
+//! 3. JS-alias-aware Loop-Invariant Code Motion (`opt_licm`).
+//! 4. Counted-loop TypedArray & dense Array Bounds-Check Elimination (`opt_bce`).
+//! 5. Dead code elimination (`opt_dce`) and exact deopt liveness (`compute_deopt_liveness`).
 
+use crate::feedback::deopt_reason;
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::TypedArrayKind;
-use crate::jit_ssa::ir::{AliasClass, BlockId, CmpOp, SsaFunc, SsaInst, SsaOp, SsaTerm, ValId};
+use crate::jit_ssa::ir::{
+    AliasClass, BlockId, CmpOp, DeoptId, SsaFunc, SsaInst, SsaOp, SsaTerm, SsaType, ValId,
+};
 use crate::value::ShapeId;
+
+/// Computes reachable basic blocks in Reverse Post-Order (RPO) from `BlockId(0)`,
+/// guaranteeing every dominator is visited before every block it dominates.
+pub fn compute_rpo(func: &SsaFunc) -> Vec<BlockId> {
+    let n = func.blocks.len();
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    fn dfs(bb: BlockId, func: &SsaFunc, visited: &mut [bool], postorder: &mut Vec<BlockId>) {
+        let idx = bb.0 as usize;
+        if visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        for succ in func.blocks[idx].term.successors() {
+            dfs(succ, func, visited, postorder);
+        }
+        postorder.push(bb);
+    }
+    dfs(BlockId(0), func, &mut visited, &mut postorder);
+    postorder.reverse();
+    postorder
+}
 
 /// Dominator tree over [`SsaFunc::blocks`] computed via Cooper-Harvey-Kennedy
 /// iterative dataflow.
@@ -28,23 +52,7 @@ impl DomTree {
                 preds[succ.0 as usize].push(b.id);
             }
         }
-        // Compute reverse post-order from BlockId(0).
-        let mut visited = vec![false; n];
-        let mut postorder = Vec::with_capacity(n);
-        fn dfs(bb: BlockId, func: &SsaFunc, visited: &mut [bool], postorder: &mut Vec<BlockId>) {
-            let idx = bb.0 as usize;
-            if visited[idx] {
-                return;
-            }
-            visited[idx] = true;
-            for succ in func.blocks[idx].term.successors() {
-                dfs(succ, func, visited, postorder);
-            }
-            postorder.push(bb);
-        }
-        dfs(BlockId(0), func, &mut visited, &mut postorder);
-        let mut rpo = postorder;
-        rpo.reverse();
+        let rpo = compute_rpo(func);
 
         let mut rpo_idx = vec![usize::MAX; n];
         for (i, &bb) in rpo.iter().enumerate() {
@@ -107,12 +115,15 @@ impl DomTree {
 }
 
 /// Runs forward type propagation, constant folding, redundant guard/box
-/// elimination, and dead code elimination on `func`.
+/// elimination, JS-alias-aware LICM, counted-loop BCE, DCE, and deopt liveness
+/// analysis on `func`.
 pub fn optimize_ssa_func(func: &mut SsaFunc) {
     for _ in 0..3 {
         let before_insts = func.inst_count();
         let before_params: usize = func.blocks.iter().map(|b| b.params.len()).sum();
         opt_forward_types_and_guards(func);
+        opt_licm(func);
+        opt_bce(func);
         opt_dce(func);
         let after_insts = func.inst_count();
         let after_params: usize = func.blocks.iter().map(|b| b.params.len()).sum();
@@ -120,6 +131,7 @@ pub fn optimize_ssa_func(func: &mut SsaFunc) {
             break;
         }
     }
+    compute_deopt_liveness(func);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -129,8 +141,13 @@ enum GuardKey {
     Shape(ValId, ShapeId),
     TypedArray(ValId, TypedArrayKind),
     DenseArray(ValId, u8),
+    TaPtr(ValId),
+    TaLen(ValId),
+    ArrPtr(ValId),
+    ArrLen(ValId),
     FastMath,
     FastTa,
+    GlobalCallee(u32, u32, u16, u32),
 }
 
 impl GuardKey {
@@ -164,8 +181,9 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
         v
     };
 
-    for bb_idx in 0..func.blocks.len() {
-        let bb = BlockId(bb_idx as u32);
+    let rpo = compute_rpo(func);
+    for bb in rpo {
+        let bb_idx = bb.0 as usize;
         let mut new_insts: Vec<SsaInst> = Vec::with_capacity(func.blocks[bb_idx].insts.len());
 
         // If the function contains any `HeapAny` write (e.g. a call), only
@@ -218,8 +236,24 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                 SsaOp::GuardDenseArray { obj, elem_kind, .. } => {
                     Some(GuardKey::DenseArray(obj, elem_kind))
                 }
+                SsaOp::LoadTaPtr { ta_ref } => Some(GuardKey::TaPtr(ta_ref)),
+                SsaOp::LoadTaLen { ta_ref } => Some(GuardKey::TaLen(ta_ref)),
+                SsaOp::LoadArrPtr { arr_ref } => Some(GuardKey::ArrPtr(arr_ref)),
+                SsaOp::LoadArrLen { arr_ref } => Some(GuardKey::ArrLen(arr_ref)),
                 SsaOp::GuardFastMathValid { .. } => Some(GuardKey::FastMath),
                 SsaOp::GuardFastTaValid { .. } => Some(GuardKey::FastTa),
+                SsaOp::GuardGlobalCallee {
+                    global_obj_ref,
+                    proto_epoch,
+                    slot,
+                    expected_table_slot,
+                    ..
+                } => Some(GuardKey::GlobalCallee(
+                    global_obj_ref,
+                    proto_epoch,
+                    slot,
+                    expected_table_slot,
+                )),
                 _ => None,
             };
             if let Some(gk) = guard_key {
@@ -567,9 +601,11 @@ fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
         | SsaOp::GuardTypedArray { deopt, .. }
         | SsaOp::GuardDenseArray { deopt, .. }
         | SsaOp::GuardCallee { deopt, .. }
+        | SsaOp::GuardGlobalCallee { deopt, .. }
         | SsaOp::GuardLeU32 { deopt, .. }
         | SsaOp::GuardLtU32 { deopt, .. }
         | SsaOp::GuardGeZeroI32 { deopt, .. }
+        | SsaOp::GuardLoopBound { deopt, .. }
         | SsaOp::GuardFastMathValid { deopt }
         | SsaOp::GuardFastTaValid { deopt }
         | SsaOp::GuardNotHole { deopt, .. }
@@ -579,4 +615,508 @@ fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
         | SsaOp::BoundsCheck { deopt, .. } => Some(deopt),
         _ => None,
     }
+}
+
+/// Discovered natural loop `(preheader, header, backedge_tails, body_blocks)`.
+struct NaturalLoop {
+    preheader: BlockId,
+    header: BlockId,
+    tails: Vec<BlockId>,
+    blocks: HashSet<BlockId>,
+}
+
+fn find_natural_loops(func: &SsaFunc, dom: &DomTree) -> Vec<NaturalLoop> {
+    let mut by_header: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
+    for b in &func.blocks {
+        for succ in b.term.successors() {
+            if dom.dominates(succ, b.id) {
+                by_header.entry(succ).or_default().push(b.id);
+            }
+        }
+    }
+    let mut loops = Vec::new();
+    let mut headers: Vec<BlockId> = by_header.keys().copied().collect();
+    headers.sort();
+    for header in headers {
+        let tails = by_header[&header].clone();
+        let mut blocks: HashSet<BlockId> = HashSet::default();
+        blocks.insert(header);
+        let mut wl = tails.clone();
+        while let Some(bb) = wl.pop() {
+            if blocks.insert(bb) {
+                for &pred in &dom.preds[bb.0 as usize] {
+                    if !blocks.contains(&pred) {
+                        wl.push(pred);
+                    }
+                }
+            }
+        }
+        // Require a unique preheader outside the loop ending in an unconditional Jump to header.
+        let outside_preds: Vec<BlockId> = dom.preds[header.0 as usize]
+            .iter()
+            .copied()
+            .filter(|p| !blocks.contains(p))
+            .collect();
+        if outside_preds.len() == 1 {
+            let preheader = outside_preds[0];
+            if matches!(
+                func.blocks[preheader.0 as usize].term,
+                SsaTerm::Jump { target, .. } if target == header
+            ) {
+                loops.push(NaturalLoop {
+                    preheader,
+                    header,
+                    tails,
+                    blocks,
+                });
+            }
+        }
+    }
+    loops
+}
+
+/// JS-alias-aware Loop-Invariant Code Motion: hoists invariant pure ops,
+/// guards, `LoadTaPtr`/`LoadTaLen`/`LoadArrPtr`/`LoadArrLen`, and `LoadObjProp`
+/// whose `read_alias()` does not alias any write inside the loop into the loop
+/// preheader.
+pub fn opt_licm(func: &mut SsaFunc) {
+    let dom = DomTree::compute(func);
+    let loops = find_natural_loops(func, &dom);
+
+    for lp in loops {
+        let mut loop_writes: Vec<AliasClass> = Vec::new();
+        let mut defined_in_loop: HashSet<ValId> = HashSet::default();
+        let mut sorted_blocks: Vec<BlockId> = lp.blocks.iter().copied().collect();
+        sorted_blocks.sort();
+
+        for &bb in &sorted_blocks {
+            let blk = &func.blocks[bb.0 as usize];
+            for &(pid, _) in &blk.params {
+                defined_in_loop.insert(pid);
+            }
+            for inst in &blk.insts {
+                defined_in_loop.insert(inst.id);
+                let wa = inst.op.write_alias();
+                if wa != AliasClass::None && !loop_writes.contains(&wa) {
+                    loop_writes.push(wa);
+                }
+            }
+        }
+
+        // Fixed-point hoist in block order so dependent chains (e.g.
+        // `GuardShape -> LoadObjProp`, `LoadTaLen -> U32ToI32 -> GuardGeZeroI32`)
+        // hoist together in exact program order.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &bb in &sorted_blocks {
+                let mut kept = Vec::with_capacity(func.blocks[bb.0 as usize].insts.len());
+                let insts = std::mem::take(&mut func.blocks[bb.0 as usize].insts);
+                for inst in insts {
+                    let mut all_invariant = inst.op.is_hoistable();
+                    if all_invariant {
+                        let ra = inst.op.read_alias();
+                        if loop_writes.iter().any(|&w| ra.may_alias(w)) {
+                            all_invariant = false;
+                        }
+                    }
+                    if all_invariant {
+                        inst.op.visit_operands(|opnd| {
+                            if defined_in_loop.contains(&opnd) {
+                                all_invariant = false;
+                            }
+                        });
+                    }
+                    if all_invariant {
+                        defined_in_loop.remove(&inst.id);
+                        func.blocks[lp.preheader.0 as usize].insts.push(inst);
+                        changed = true;
+                    } else {
+                        kept.push(inst);
+                    }
+                }
+                func.blocks[bb.0 as usize].insts = kept;
+            }
+        }
+    }
+}
+
+/// Counted-loop Bounds-Check Elimination (BCE): recognizes ascending `Int32`
+/// induction variables `0 <= iv < limit` with `+1` step, removes redundant
+/// `GuardGeZeroI32(iv)`, converts `I32AddChecked(iv, 1)` to unchecked
+/// `I32Add(iv, 1)`, and eliminates dominated `BoundsCheck(I32ToU32(iv), len)`
+/// inside the loop (directly when `limit == U32ToI32(len)`, or by hoisting a
+/// single `GuardLoopBound` check into the preheader).
+pub fn opt_bce(func: &mut SsaFunc) {
+    let dom = DomTree::compute(func);
+    let loops = find_natural_loops(func, &dom);
+
+    // Map ValId -> SsaOp for quick structural inspection.
+    let mut defs: HashMap<ValId, SsaOp> = HashMap::default();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            defs.insert(inst.id, inst.op.clone());
+        }
+    }
+
+    for lp in loops {
+        let header_blk = &func.blocks[lp.header.0 as usize];
+        let SsaTerm::Branch {
+            cond,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+            ..
+        } = header_blk.term
+        else {
+            continue;
+        };
+        if !lp.blocks.contains(&body_bb) || lp.blocks.contains(&exit_bb) {
+            continue;
+        }
+
+        // Check header branch condition: `I32Cmp { cc: Lt, lhs: iv_val, rhs: limit }`.
+        let Some(SsaOp::I32Cmp {
+            cc: CmpOp::Lt,
+            lhs: iv_val,
+            rhs: limit_val,
+        }) = defs.get(&cond).cloned()
+        else {
+            continue;
+        };
+
+        // Locate `iv_val` among `header` block parameters (must be `Int32`).
+        let Some(p_idx) = header_blk
+            .params
+            .iter()
+            .position(|&(pid, ty)| pid == iv_val && ty == SsaType::Int32)
+        else {
+            continue;
+        };
+
+        // Verify initial value from preheader is `ConstI32(c >= 0)`.
+        let init_val = match &func.blocks[lp.preheader.0 as usize].term {
+            SsaTerm::Jump { args, .. } => args.get(p_idx).copied(),
+            _ => None,
+        };
+        let Some(init_val) = init_val else {
+            continue;
+        };
+        if !matches!(defs.get(&init_val), Some(SsaOp::ConstI32(c)) if *c >= 0) {
+            continue;
+        }
+
+        // Collect all ValIds defined inside the loop.
+        let mut defined_in_loop: HashSet<ValId> = HashSet::default();
+        for &bb in &lp.blocks {
+            for &(pid, _) in &func.blocks[bb.0 as usize].params {
+                defined_in_loop.insert(pid);
+            }
+            for inst in &func.blocks[bb.0 as usize].insts {
+                defined_in_loop.insert(inst.id);
+            }
+        }
+        // Loop bound `limit_val` must be loop-invariant.
+        if defined_in_loop.contains(&limit_val) {
+            continue;
+        }
+
+        // Verify every back-edge into `header` passes `iv_val + 1` (possibly via
+        // a trivial forwarding block param in `cont_bb`!).
+        let mut checked_inc_id: Option<ValId> = None;
+        let mut step_ok = !lp.tails.is_empty();
+        for &tail in &lp.tails {
+            let back_val = match &func.blocks[tail.0 as usize].term {
+                SsaTerm::Jump { target, args } if *target == lp.header => args.get(p_idx).copied(),
+                SsaTerm::Branch {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    if *then_bb == lp.header {
+                        then_args.get(p_idx).copied()
+                    } else if *else_bb == lp.header {
+                        else_args.get(p_idx).copied()
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(bv) = back_val else {
+                step_ok = false;
+                break;
+            };
+            // Resolve through single-step `cont_bb` block param if `cont_bb` forwards `iv_val`.
+            let is_iv_alias = |v: ValId| -> bool {
+                if v == iv_val {
+                    return true;
+                }
+                if let Some(tp_idx) = func.blocks[tail.0 as usize]
+                    .params
+                    .iter()
+                    .position(|&(pid, _)| pid == v)
+                {
+                    let mut saw_any = false;
+                    for &pred in &dom.preds[tail.0 as usize] {
+                        let arg = match &func.blocks[pred.0 as usize].term {
+                            SsaTerm::Jump { target, args } if *target == tail => {
+                                args.get(tp_idx).copied()
+                            }
+                            SsaTerm::Branch {
+                                then_bb,
+                                then_args,
+                                else_bb,
+                                else_args,
+                                ..
+                            } => {
+                                if *then_bb == tail {
+                                    then_args.get(tp_idx).copied()
+                                } else if *else_bb == tail {
+                                    else_args.get(tp_idx).copied()
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if arg != Some(iv_val) {
+                            return false;
+                        }
+                        saw_any = true;
+                    }
+                    return saw_any;
+                }
+                false
+            };
+            let is_one = |v: ValId| matches!(defs.get(&v), Some(SsaOp::ConstI32(1)));
+            match defs.get(&bv) {
+                Some(SsaOp::I32Add(a, b))
+                    if (is_iv_alias(*a) && is_one(*b)) || (is_iv_alias(*b) && is_one(*a)) => {}
+                Some(SsaOp::I32AddChecked { lhs, rhs, .. })
+                    if (is_iv_alias(*lhs) && is_one(*rhs))
+                        || (is_iv_alias(*rhs) && is_one(*lhs)) =>
+                {
+                    checked_inc_id = Some(bv);
+                }
+                _ => {
+                    step_ok = false;
+                    break;
+                }
+            }
+        }
+        if !step_ok {
+            continue;
+        }
+
+        // Proved `0 <= iv_val < limit_val` throughout `body_bb`-dominated loop blocks!
+        // 1. Downgrade `I32AddChecked(iv, 1)` to unchecked `I32Add(iv, 1)`.
+        if let Some(inc_id) = checked_inc_id {
+            for &bb in &lp.blocks {
+                for inst in &mut func.blocks[bb.0 as usize].insts {
+                    if inst.id == inc_id
+                        && let SsaOp::I32AddChecked { lhs, rhs, .. } = inst.op
+                    {
+                        inst.op = SsaOp::I32Add(lhs, rhs);
+                        defs.insert(inc_id, inst.op.clone());
+                    }
+                }
+            }
+        }
+
+        // Check if `limit_val` is directly `U32ToI32(limit_len_u32)`.
+        let limit_exact_len_u32 = match defs.get(&limit_val) {
+            Some(SsaOp::U32ToI32(u)) => Some(*u),
+            _ => None,
+        };
+
+        // 2. Eliminate `GuardGeZeroI32(iv_val)` and `BoundsCheck(I32ToU32(iv_val), len)`
+        //    in all blocks of `lp` dominated by `body_bb`.
+        let mut hoisted_bounds: HashSet<ValId> = HashSet::default();
+        let mut sorted_blocks: Vec<BlockId> = lp.blocks.iter().copied().collect();
+        sorted_blocks.sort();
+
+        for &bb in &sorted_blocks {
+            if !dom.dominates(body_bb, bb) {
+                continue;
+            }
+            let insts = std::mem::take(&mut func.blocks[bb.0 as usize].insts);
+            let mut kept = Vec::with_capacity(insts.len());
+            for inst in insts {
+                match inst.op {
+                    SsaOp::GuardGeZeroI32 { val, .. } if val == iv_val => {
+                        // Provably `iv_val >= 0`.
+                        continue;
+                    }
+                    SsaOp::BoundsCheck { idx, len, .. }
+                        if !defined_in_loop.contains(&len)
+                            && matches!(defs.get(&idx), Some(SsaOp::I32ToU32(v)) if *v == iv_val) =>
+                    {
+                        if limit_exact_len_u32 == Some(len) {
+                            // `0 <= iv < limit == len`: completely free elimination!
+                            continue;
+                        }
+                        // Hoist a single `GuardLoopBound { limit_i32, len_u32 }` into preheader.
+                        if hoisted_bounds.insert(len) {
+                            let d = func.add_deopt(deopt_reason::BOUNDS, 0, Vec::new());
+                            func.emit(
+                                lp.preheader,
+                                SsaType::Bool,
+                                SsaOp::GuardLoopBound {
+                                    limit_i32: limit_val,
+                                    len_u32: len,
+                                    deopt: d,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    _ => kept.push(inst),
+                }
+            }
+            func.blocks[bb.0 as usize].insts = kept;
+        }
+    }
+}
+
+/// Computes exact `(bb, inst_idx, is_pure_prefix, live_vals)` metadata for
+/// every active `DeoptSnapshot` in `func` so Cranelift lowering can emit
+/// zero-overhead entry restarts for pure-prefix guards and exact live-value
+/// snapshots for post-effect mid-function deopt continuations.
+pub fn compute_deopt_liveness(func: &mut SsaFunc) {
+    let n = func.blocks.len();
+
+    // 1. Forward reachability of heap effects (`Store*` or `Call*`) per block.
+    let mut block_has_effect = vec![false; n];
+    for (idx, b) in func.blocks.iter().enumerate() {
+        block_has_effect[idx] = b
+            .insts
+            .iter()
+            .any(|i| i.op.write_alias() != AliasClass::None);
+    }
+    let mut effect_in = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (idx, b) in func.blocks.iter().enumerate() {
+            let out = effect_in[idx] || block_has_effect[idx];
+            if out {
+                for succ in b.term.successors() {
+                    let s = succ.0 as usize;
+                    if !effect_in[s] {
+                        effect_in[s] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Map every ValId -> SsaType for serializing live values.
+    let mut val_types: HashMap<ValId, SsaType> = HashMap::default();
+    for b in &func.blocks {
+        for &(pid, ty) in &b.params {
+            val_types.insert(pid, ty);
+        }
+        for inst in &b.insts {
+            val_types.insert(inst.id, inst.ty);
+        }
+    }
+
+    // 3. Standard backward liveness analysis per block (`live_in`, `live_out`).
+    let mut live_in: Vec<HashSet<ValId>> = vec![HashSet::default(); n];
+    let mut live_out: Vec<HashSet<ValId>> = vec![HashSet::default(); n];
+    let mut lchanged = true;
+    while lchanged {
+        lchanged = false;
+        for idx in (0..n).rev() {
+            let mut out_set: HashSet<ValId> = HashSet::default();
+            for succ in func.blocks[idx].term.successors() {
+                let s = succ.0 as usize;
+                let succ_params: HashSet<ValId> =
+                    func.blocks[s].params.iter().map(|&(p, _)| p).collect();
+                for &v in &live_in[s] {
+                    if !succ_params.contains(&v) {
+                        out_set.insert(v);
+                    }
+                }
+            }
+            let mut cur = out_set.clone();
+            func.blocks[idx].term.visit_operands(|v| {
+                cur.insert(v);
+            });
+            for inst in func.blocks[idx].insts.iter().rev() {
+                cur.remove(&inst.id);
+                inst.op.visit_operands(|v| {
+                    cur.insert(v);
+                });
+            }
+            if out_set != live_out[idx] || cur != live_in[idx] {
+                live_out[idx] = out_set;
+                live_in[idx] = cur;
+                lchanged = true;
+            }
+        }
+    }
+
+    // 4. Populate each active DeoptId with `(bb, inst_idx, is_pure_prefix, live_vals)`.
+    for (bb_idx, b) in func.blocks.iter().enumerate() {
+        let mut seen_effect = effect_in[bb_idx];
+        let mut live_before: Vec<HashSet<ValId>> = vec![HashSet::default(); b.insts.len() + 1];
+        let mut cur = live_out[bb_idx].clone();
+        b.term.visit_operands(|v| {
+            cur.insert(v);
+        });
+        live_before[b.insts.len()] = cur.clone();
+        for i in (0..b.insts.len()).rev() {
+            cur.remove(&b.insts[i].id);
+            b.insts[i].op.visit_operands(|v| {
+                cur.insert(v);
+            });
+            live_before[i] = cur.clone();
+        }
+
+        for (inst_idx, inst) in b.insts.iter().enumerate() {
+            if let Some(did) = inst_deopt_id(&inst.op)
+                && let Some(snap) = func.deopts.get_mut(did.0 as usize)
+            {
+                snap.bb = b.id;
+                snap.inst_idx = inst_idx as u32;
+                snap.is_pure_prefix = !seen_effect;
+                if !snap.is_pure_prefix {
+                    let mut live: Vec<(ValId, SsaType)> = live_before[inst_idx]
+                        .iter()
+                        .filter_map(|&v| {
+                            let ty = *val_types.get(&v)?;
+                            if ty == SsaType::Ptr {
+                                None
+                            } else {
+                                Some((v, ty))
+                            }
+                        })
+                        .collect();
+                    live.sort_by_key(|&(v, _)| v);
+                    snap.live_vals = live;
+                } else {
+                    snap.live_vals.clear();
+                }
+            }
+            if inst.op.write_alias() != AliasClass::None {
+                seen_effect = true;
+            }
+        }
+        if let SsaTerm::Deopt(did) = b.term
+            && let Some(snap) = func.deopts.get_mut(did.0 as usize)
+        {
+            snap.bb = b.id;
+            snap.inst_idx = b.insts.len() as u32;
+            snap.is_pure_prefix = !seen_effect;
+        }
+    }
+}
+
+/// Returns `true` if `op` has a `DeoptId` attached (used by `lower` and tests).
+pub fn op_deopt_id(op: &SsaOp) -> Option<DeoptId> {
+    inst_deopt_id(op)
 }

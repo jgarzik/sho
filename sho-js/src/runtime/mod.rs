@@ -17,7 +17,7 @@ mod tests;
 pub use ic::{
     CompiledFuncMeta, CompiledScript, FastIc, FastIcEntry, LazyFuncCompiled, LazyFuncEntry,
     ModuleExportTarget, ModuleRecord, ModuleStatus, PROP_IC_EMPTY_SHAPE, PROP_IC_NO_HOLDER,
-    PROP_IC_NO_PROTO, PropIc, PropIcEntry, TemplateSiteEntry,
+    PROP_IC_NO_PROTO, PropIc, PropIcEntry, SsaCompiledEntry, TemplateSiteEntry, Tier2Bundle,
 };
 
 use std::collections::VecDeque;
@@ -360,6 +360,10 @@ pub struct Runtime {
     /// Raw pointer to `self.func_table.as_ptr()` for native x86-64 `call_indirect`
     /// dispatch by `table_slot: u32`.
     pub func_table_ptr: usize,
+    /// Head of stack-allocated `[prev_link, tramp_fp]` chain pushed by Cranelift
+    /// `ssa_rt_trampoline` while Tier-2 JS-SSA native frames invoke Rust helpers
+    /// (`RT_OFF_SSA_EXIT_FRAME`), enabling exact `user_stack_maps` GC root walking.
+    pub ssa_exit_frame: usize,
     /// Kept right after fixed runtime headers so inline property ICs, array ops,
     /// `JsEnv`, `String`, and `call_indirect` fast paths index GC arenas directly.
     pub heap: Heap,
@@ -415,6 +419,10 @@ pub struct Runtime {
     pub func_table_free: Vec<u32>,
     /// Native script IDs with an in-flight background Cranelift Tier-2 compile.
     pub pending_tier2_scripts: Vec<u32>,
+    /// Live Cranelift `user_stack_maps` and code ranges for active Tier-2 JS-SSA frames.
+    pub ssa_stack_maps: crate::jit_ssa::SsaStackMapRegistry,
+    /// Metadata for active Tier-2 JS-SSA functions keyed by `ssa_meta_key(script_id, func_idx)`.
+    pub ssa_tier2_metas: HashMap<u64, crate::jit_ssa::SsaTier2Meta>,
     /// Number of currently loaded dynamic user scripts eligible for Tier-1 -> Cranelift Tier-2 promotion.
     pub unoptimized_scripts: u32,
     /// Number of leading `scripts` slots reserved for precompiled AOT bundles
@@ -949,6 +957,7 @@ impl Runtime {
             fast_math_imul_fn: crate::gc::FAST_BUILTIN_INVALID,
             script_fast_ok_ptr: 0,
             func_table_ptr,
+            ssa_exit_frame: 0,
             heap,
             shapes,
             interner,
@@ -976,6 +985,8 @@ impl Runtime {
             func_table,
             func_table_free: Vec::new(),
             pending_tier2_scripts: Vec::new(),
+            ssa_stack_maps: crate::jit_ssa::SsaStackMapRegistry::default(),
+            ssa_tier2_metas: HashMap::default(),
             unoptimized_scripts: 0,
             reserved_aot_scripts: 0,
             tier_up_sample: 0,

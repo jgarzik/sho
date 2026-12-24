@@ -33,8 +33,11 @@ pub enum SsaType {
     Float64,
     /// Unboxed boolean (`0` or `1` in `i32`).
     Bool,
-    /// Unboxed unsigned 32-bit value (`GcRef` index or array/TypedArray length).
+    /// Unboxed unsigned 32-bit value (array/TypedArray length or index).
     U32,
+    /// Guarded 32-bit `GcRef` index of a live JS heap object (GC-traceable
+    /// in Cranelift `user_stack_maps` as an `I32` object root).
+    ObjRef,
     /// Unboxed 64-bit native memory pointer (TypedArray/Array element buffer).
     Ptr,
 }
@@ -44,7 +47,7 @@ impl SsaType {
     /// tracked in Cranelift `user_stack_maps` across safepoint calls.
     #[inline]
     pub const fn needs_gc_root(self) -> bool {
-        matches!(self, Self::Any)
+        matches!(self, Self::Any | Self::ObjRef)
     }
 }
 
@@ -109,17 +112,29 @@ pub enum CmpOp {
     Ge,
 }
 
-/// Snapshot of live JS variable bindings captured at a speculative guard so a
-/// cold deopt side-exit can reconstruct the exact Tier-0 bytecode frame.
+/// Snapshot of live JS variable bindings and SSA state captured at a
+/// speculative guard so a cold deopt side-exit can either fast-restart
+/// (pure prefix) or resume exact mid-function execution in the deopt
+/// interpreter without duplicating any side effect.
 #[derive(Clone, Debug)]
 pub struct DeoptSnapshot {
     pub id: DeoptId,
     /// Bitmask from [`crate::feedback::deopt_reason`].
     pub reason: u32,
-    /// Logical bytecode resume site / statement index inside the Tier-0 mirror.
+    /// Logical statement index inside the function.
     pub resume_site: u32,
     /// Live JS local bindings `(var_name, ssa_value)` at this guard point.
     pub locals: Vec<(String, ValId)>,
+    /// Block containing the guarding instruction (populated by `compute_deopt_liveness`).
+    pub bb: BlockId,
+    /// Instruction index inside `bb` (populated by `compute_deopt_liveness`).
+    pub inst_idx: u32,
+    /// True iff no `Store*` or `Call*` can execute along any path from entry
+    /// to this guard, permitting zero-overhead entry restart on baseline code.
+    pub is_pure_prefix: bool,
+    /// Exact `(ValId, SsaType)` values live across this guard for mid-function
+    /// deopt continuation (excludes non-serializable `SsaType::Ptr`).
+    pub live_vals: Vec<(ValId, SsaType)>,
 }
 
 /// Typed JS-semantic SSA instruction opcode.
@@ -168,6 +183,16 @@ pub enum SsaOp {
         expected_table_slot: u32,
         deopt: DeoptId,
     },
+    /// Guards that `globalThis` (`global_obj_ref`, `proto_epoch`) at `slot`
+    /// still holds the compiled function at `expected_table_slot` (hoistable out
+    /// of call-free loops!).
+    GuardGlobalCallee {
+        global_obj_ref: u32,
+        proto_epoch: u32,
+        slot: u16,
+        expected_table_slot: u32,
+        deopt: DeoptId,
+    },
     GuardLeU32 {
         lhs: ValId,
         rhs: ValId,
@@ -180,6 +205,12 @@ pub enum SsaOp {
     },
     GuardGeZeroI32 {
         val: ValId,
+        deopt: DeoptId,
+    },
+    /// Hoisted loop-bound check: succeeds if `limit_i32 <= 0` OR `(limit_i32 as u32) <= len_u32`.
+    GuardLoopBound {
+        limit_i32: ValId,
+        len_u32: ValId,
         deopt: DeoptId,
     },
     GuardFastMathValid {
@@ -265,12 +296,14 @@ pub enum SsaOp {
         shape: ShapeId,
         slot: u16,
         is_inline: bool,
+        prop_name: String,
     },
     StoreObjProp {
         obj_ref: ValId,
         shape: ShapeId,
         slot: u16,
         is_inline: bool,
+        prop_name: String,
         val: ValId,
     },
     LoadTaPtr {
@@ -285,11 +318,13 @@ pub enum SsaOp {
         deopt: DeoptId,
     },
     LoadTaElem {
+        ta_ref: ValId,
         ptr: ValId,
         idx: ValId,
         kind: TypedArrayKind,
     },
     StoreTaElem {
+        ta_ref: ValId,
         ptr: ValId,
         idx: ValId,
         kind: TypedArrayKind,
@@ -302,11 +337,13 @@ pub enum SsaOp {
         arr_ref: ValId,
     },
     LoadArrElem {
+        arr_ref: ValId,
         ptr: ValId,
         idx: ValId,
         elem_kind: u8,
     },
     StoreArrElem {
+        arr_ref: ValId,
         ptr: ValId,
         idx: ValId,
         elem_kind: u8,
@@ -340,7 +377,7 @@ impl SsaOp {
                 AliasClass::ArrayHeader
             }
             Self::LoadArrElem { .. } => AliasClass::ArrayData,
-            Self::GuardShape { .. } => AliasClass::ObjShape,
+            Self::GuardShape { .. } | Self::GuardGlobalCallee { .. } => AliasClass::ObjShape,
             Self::CallSelfFast { .. } | Self::CallDirectFast { .. } => AliasClass::HeapAny,
             _ => AliasClass::None,
         }
@@ -370,9 +407,11 @@ impl SsaOp {
                 | Self::GuardTypedArray { .. }
                 | Self::GuardDenseArray { .. }
                 | Self::GuardCallee { .. }
+                | Self::GuardGlobalCallee { .. }
                 | Self::GuardLeU32 { .. }
                 | Self::GuardLtU32 { .. }
                 | Self::GuardGeZeroI32 { .. }
+                | Self::GuardLoopBound { .. }
                 | Self::GuardFastMathValid { .. }
                 | Self::GuardFastTaValid { .. }
                 | Self::GuardNotHole { .. }
@@ -405,9 +444,11 @@ impl SsaOp {
                 | Self::GuardTypedArray { .. }
                 | Self::GuardDenseArray { .. }
                 | Self::GuardCallee { .. }
+                | Self::GuardGlobalCallee { .. }
                 | Self::GuardLeU32 { .. }
                 | Self::GuardLtU32 { .. }
                 | Self::GuardGeZeroI32 { .. }
+                | Self::GuardLoopBound { .. }
                 | Self::GuardFastMathValid { .. }
                 | Self::GuardFastTaValid { .. }
                 | Self::GuardNotHole { .. }
@@ -464,6 +505,7 @@ impl SsaOp {
             | Self::BlockParam(_)
             | Self::GuardFastMathValid { .. }
             | Self::GuardFastTaValid { .. }
+            | Self::GuardGlobalCallee { .. }
             | Self::LoopTickCheck => {}
             Self::GuardInt32 { val, .. }
             | Self::GuardNumber { val, .. }
@@ -491,6 +533,11 @@ impl SsaOp {
             Self::GuardCallee { callee, .. } => f(*callee),
             Self::GuardLeU32 { lhs, rhs, .. }
             | Self::GuardLtU32 { lhs, rhs, .. }
+            | Self::GuardLoopBound {
+                limit_i32: lhs,
+                len_u32: rhs,
+                ..
+            }
             | Self::I32Add(lhs, rhs)
             | Self::I32Sub(lhs, rhs)
             | Self::I32Mul(lhs, rhs)
@@ -525,11 +572,37 @@ impl SsaOp {
                 f(*idx);
                 f(*len);
             }
-            Self::LoadTaElem { ptr, idx, .. } | Self::LoadArrElem { ptr, idx, .. } => {
+            Self::LoadTaElem {
+                ta_ref: obj_ref,
+                ptr,
+                idx,
+                ..
+            }
+            | Self::LoadArrElem {
+                arr_ref: obj_ref,
+                ptr,
+                idx,
+                ..
+            } => {
+                f(*obj_ref);
                 f(*ptr);
                 f(*idx);
             }
-            Self::StoreTaElem { ptr, idx, val, .. } | Self::StoreArrElem { ptr, idx, val, .. } => {
+            Self::StoreTaElem {
+                ta_ref: obj_ref,
+                ptr,
+                idx,
+                val,
+                ..
+            }
+            | Self::StoreArrElem {
+                arr_ref: obj_ref,
+                ptr,
+                idx,
+                val,
+                ..
+            } => {
+                f(*obj_ref);
                 f(*ptr);
                 f(*idx);
                 f(*val);
@@ -560,6 +633,7 @@ impl SsaOp {
             | Self::BlockParam(_)
             | Self::GuardFastMathValid { .. }
             | Self::GuardFastTaValid { .. }
+            | Self::GuardGlobalCallee { .. }
             | Self::LoopTickCheck => {}
             Self::GuardInt32 { val, .. }
             | Self::GuardNumber { val, .. }
@@ -587,6 +661,11 @@ impl SsaOp {
             Self::GuardCallee { callee, .. } => *callee = f(*callee),
             Self::GuardLeU32 { lhs, rhs, .. }
             | Self::GuardLtU32 { lhs, rhs, .. }
+            | Self::GuardLoopBound {
+                limit_i32: lhs,
+                len_u32: rhs,
+                ..
+            }
             | Self::I32Add(lhs, rhs)
             | Self::I32Sub(lhs, rhs)
             | Self::I32Mul(lhs, rhs)
@@ -621,11 +700,37 @@ impl SsaOp {
                 *idx = f(*idx);
                 *len = f(*len);
             }
-            Self::LoadTaElem { ptr, idx, .. } | Self::LoadArrElem { ptr, idx, .. } => {
+            Self::LoadTaElem {
+                ta_ref: obj_ref,
+                ptr,
+                idx,
+                ..
+            }
+            | Self::LoadArrElem {
+                arr_ref: obj_ref,
+                ptr,
+                idx,
+                ..
+            } => {
+                *obj_ref = f(*obj_ref);
                 *ptr = f(*ptr);
                 *idx = f(*idx);
             }
-            Self::StoreTaElem { ptr, idx, val, .. } | Self::StoreArrElem { ptr, idx, val, .. } => {
+            Self::StoreTaElem {
+                ta_ref: obj_ref,
+                ptr,
+                idx,
+                val,
+                ..
+            }
+            | Self::StoreArrElem {
+                arr_ref: obj_ref,
+                ptr,
+                idx,
+                val,
+                ..
+            } => {
+                *obj_ref = f(*obj_ref);
                 *ptr = f(*ptr);
                 *idx = f(*idx);
                 *val = f(*val);
@@ -826,6 +931,10 @@ impl SsaFunc {
             reason,
             resume_site,
             locals,
+            bb: BlockId(0),
+            inst_idx: 0,
+            is_pure_prefix: true,
+            live_vals: Vec::new(),
         });
         id
     }
