@@ -749,6 +749,11 @@ impl NativeRing {
             None
         };
         let mode = (sqe.arg as libc::mode_t) & 0o7777;
+        if (mode & 0o6000) != 0 {
+            self.ready
+                .push_back(os_errno_to_cqe(sqe.user_data, libc::EPERM));
+            return;
+        }
         let cqe = match execute_chmod_op(&base_fd, is_root, path_bytes, mode) {
             Ok(()) => GuestCqe::ok(sqe.user_data, 0),
             Err(errno) => os_errno_to_cqe(sqe.user_data, errno),

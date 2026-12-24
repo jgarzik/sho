@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "shomado-html"
 version = "0.1.0"
@@ -22,10 +20,3 @@ sho-guest = { path = "../guest" }
 # with `&mut Dom` and zero `thread_local!` state.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 shomado-dom = { path = "../dom" }
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = "symbols"

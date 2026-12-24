@@ -18,7 +18,7 @@ pub mod loader;
 pub mod manifest;
 mod state;
 
-pub use boot::{boot_node_host, check_syntax_request, install_node_host};
+pub use boot::{boot_node_host, check_syntax_request, eval_node_script_entry, install_node_host};
 pub use manifest::NODE_BUNDLE_SOURCES;
 pub use state::NodeBootConfig;
 

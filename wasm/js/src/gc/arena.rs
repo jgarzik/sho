@@ -935,3 +935,26 @@ impl ShadowStack {
         }
     }
 }
+
+impl super::Heap {
+    /// Total byte length of all currently live non-detached `ArrayBuffer` and
+    /// `SharedArrayBuffer` backing stores.
+    pub fn live_buffer_bytes(&self) -> usize {
+        let mut sum = 0usize;
+        for slot in self.objects.slots.iter() {
+            if !slot.val.gc_live {
+                continue;
+            }
+            match &slot.val.kind {
+                super::ObjectKind::ArrayBuffer(ab) if !ab.detached => {
+                    sum = sum.saturating_add(ab.data.len());
+                }
+                super::ObjectKind::SharedArrayBuffer(sab) => {
+                    sum = sum.saturating_add(sab.data.len());
+                }
+                _ => {}
+            }
+        }
+        sum
+    }
+}

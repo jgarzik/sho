@@ -1336,6 +1336,10 @@ name = "sho-abi"
 version = "0.1.0"
 
 [[package]]
+name = "sho-gfx"
+version = "0.1.0"
+
+[[package]]
 name = "sho-guest"
 version = "0.1.0"
 dependencies = [
@@ -1379,6 +1383,7 @@ dependencies = [
  "sha2 0.10.9",
  "sho-abi",
  "shoken",
+ "shomado-js",
  "signature 2.2.0",
  "webpki-roots",
  "x25519-dalek",
@@ -1394,6 +1399,84 @@ dependencies = [
  "sho-abi",
  "wast",
 ]
+
+[[package]]
+name = "shomado-css"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-gfx",
+ "sho-guest",
+ "shomado-dom",
+]
+
+[[package]]
+name = "shomado-dom"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-guest",
+]
+
+[[package]]
+name = "shomado-font"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-gfx",
+ "sho-guest",
+]
+
+[[package]]
+name = "shomado-html"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-guest",
+ "shomado-dom",
+]
+
+[[package]]
+name = "shomado-js"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-gfx",
+ "sho-guest",
+ "sho-http",
+ "shoken",
+ "shomado-css",
+ "shomado-dom",
+ "shomado-font",
+ "shomado-html",
+ "shomado-layout",
+ "shomado-regexp",
+ "shomado-unicode",
+]
+
+[[package]]
+name = "shomado-layout"
+version = "0.1.0"
+dependencies = [
+ "sho-abi",
+ "sho-gfx",
+ "sho-guest",
+ "shomado-css",
+ "shomado-dom",
+ "shomado-font",
+ "shomado-html",
+]
+
+[[package]]
+name = "shomado-regexp"
+version = "0.1.0"
+dependencies = [
+ "shomado-unicode",
+]
+
+[[package]]
+name = "shomado-unicode"
+version = "0.1.0"
 
 [[package]]
 name = "signature"

@@ -141,6 +141,230 @@ impl ClifModule {
     pub fn total_ops(&self) -> usize {
         self.funcs.iter().map(|f| f.ops.len()).sum()
     }
+
+    /// Encodes a deterministic structural fingerprint of this module for
+    /// content-addressed [`shoken::CodeCache`] keys.
+    pub fn encode_fingerprint(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.total_ops() * 4);
+        out.extend_from_slice(b"CLIF1");
+        out.extend_from_slice(&(self.types.len() as u32).to_le_bytes());
+        for t in &self.types {
+            out.extend_from_slice(&(t.params.len() as u32).to_le_bytes());
+            for &p in &t.params {
+                out.push(p as u8);
+            }
+            out.extend_from_slice(&(t.results.len() as u32).to_le_bytes());
+            for &r in &t.results {
+                out.push(r as u8);
+            }
+        }
+        out.extend_from_slice(&(self.imports.len() as u32).to_le_bytes());
+        for &(rt_fn, ti) in &self.imports {
+            out.extend_from_slice(&(rt_fn as u16).to_le_bytes());
+            out.extend_from_slice(&ti.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.funcs.len() as u32).to_le_bytes());
+        for f in &self.funcs {
+            out.push(u8::from(!f.export_name.is_empty()));
+            out.extend_from_slice(&f.type_idx.to_le_bytes());
+            out.extend_from_slice(&(f.locals.len() as u32).to_le_bytes());
+            for &l in &f.locals {
+                out.push(l as u8);
+            }
+            out.extend_from_slice(&(f.ops.len() as u32).to_le_bytes());
+            for op in &f.ops {
+                encode_clif_op(op, &mut out);
+            }
+        }
+        out
+    }
+}
+
+fn encode_clif_op(op: &ClifOp, out: &mut Vec<u8>) {
+    match op {
+        ClifOp::BlockVoid => out.push(0),
+        ClifOp::LoopVoid => out.push(1),
+        ClifOp::IfVoid => out.push(2),
+        ClifOp::IfI32 => out.push(3),
+        ClifOp::IfI64 => out.push(4),
+        ClifOp::IfF64 => out.push(5),
+        ClifOp::Else => out.push(6),
+        ClifOp::End => out.push(7),
+        ClifOp::Br(d) => {
+            out.push(8);
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        ClifOp::BrIf(d) => {
+            out.push(9);
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        ClifOp::BrTable(ts, def) => {
+            out.push(10);
+            out.extend_from_slice(&(ts.len() as u32).to_le_bytes());
+            for &t in ts {
+                out.extend_from_slice(&t.to_le_bytes());
+            }
+            out.extend_from_slice(&def.to_le_bytes());
+        }
+        ClifOp::Return => out.push(11),
+        ClifOp::CallImport(i) => {
+            out.push(12);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        ClifOp::CallDefined(i) => {
+            out.push(13);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        ClifOp::CallIndirect(i) => {
+            out.push(14);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        ClifOp::Drop => out.push(15),
+        ClifOp::Select => out.push(16),
+        ClifOp::LocalGet(i) => {
+            out.push(17);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        ClifOp::LocalSet(i) => {
+            out.push(18);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        ClifOp::LocalTee(i) => {
+            out.push(19);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        ClifOp::I32Load(o) => {
+            out.push(20);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I32Load8S(o) => {
+            out.push(21);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I32Load8U(o) => {
+            out.push(22);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I32Load16S(o) => {
+            out.push(23);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I32Load16U(o) => {
+            out.push(24);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I64Load(o) => {
+            out.push(25);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::F32Load(o) => {
+            out.push(26);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::F64Load(o) => {
+            out.push(27);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I32Store(o) => {
+            out.push(28);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I32Store8(o) => {
+            out.push(29);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I32Store16(o) => {
+            out.push(30);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I64Store(o) => {
+            out.push(31);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::F32Store(o) => {
+            out.push(32);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::F64Store(o) => {
+            out.push(33);
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        ClifOp::I32Const(v) => {
+            out.push(34);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ClifOp::I64Const(v) => {
+            out.push(35);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ClifOp::F64Const(v) => {
+            out.push(36);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ClifOp::I32Eqz => out.push(37),
+        ClifOp::I32Eq => out.push(38),
+        ClifOp::I32Ne => out.push(39),
+        ClifOp::I32LtU => out.push(40),
+        ClifOp::I32GtU => out.push(41),
+        ClifOp::I32LeU => out.push(42),
+        ClifOp::I32GeU => out.push(43),
+        ClifOp::I32Clz => out.push(44),
+        ClifOp::I32Add => out.push(45),
+        ClifOp::I32Sub => out.push(46),
+        ClifOp::I32Mul => out.push(47),
+        ClifOp::I32DivU => out.push(48),
+        ClifOp::I32And => out.push(49),
+        ClifOp::I32Or => out.push(50),
+        ClifOp::I32Xor => out.push(51),
+        ClifOp::I32Shl => out.push(52),
+        ClifOp::I32ShrS => out.push(53),
+        ClifOp::I32ShrU => out.push(54),
+        ClifOp::I64Eq => out.push(55),
+        ClifOp::I64Ne => out.push(56),
+        ClifOp::I64LtS => out.push(57),
+        ClifOp::I64LtU => out.push(58),
+        ClifOp::I64GtS => out.push(59),
+        ClifOp::I64GtU => out.push(60),
+        ClifOp::I64LeS => out.push(61),
+        ClifOp::I64LeU => out.push(62),
+        ClifOp::I64GeS => out.push(63),
+        ClifOp::I64GeU => out.push(64),
+        ClifOp::I64Add => out.push(65),
+        ClifOp::I64Sub => out.push(66),
+        ClifOp::I64Mul => out.push(67),
+        ClifOp::I64RemS => out.push(68),
+        ClifOp::I64And => out.push(69),
+        ClifOp::I64Or => out.push(70),
+        ClifOp::I64Shl => out.push(71),
+        ClifOp::I64ShrU => out.push(72),
+        ClifOp::F64Eq => out.push(73),
+        ClifOp::F64Ne => out.push(74),
+        ClifOp::F64Lt => out.push(75),
+        ClifOp::F64Gt => out.push(76),
+        ClifOp::F64Le => out.push(77),
+        ClifOp::F64Ge => out.push(78),
+        ClifOp::F64Abs => out.push(79),
+        ClifOp::F64Neg => out.push(80),
+        ClifOp::F64Ceil => out.push(81),
+        ClifOp::F64Floor => out.push(82),
+        ClifOp::F64Trunc => out.push(83),
+        ClifOp::F64Sqrt => out.push(84),
+        ClifOp::F64Add => out.push(85),
+        ClifOp::F64Sub => out.push(86),
+        ClifOp::F64Mul => out.push(87),
+        ClifOp::F64Div => out.push(88),
+        ClifOp::F64Min => out.push(89),
+        ClifOp::F64Max => out.push(90),
+        ClifOp::I32WrapI64 => out.push(91),
+        ClifOp::I64ExtendI32S => out.push(92),
+        ClifOp::I64ExtendI32U => out.push(93),
+        ClifOp::F64ConvertI64S => out.push(94),
+        ClifOp::I64TruncF64S => out.push(95),
+        ClifOp::F32DemoteF64 => out.push(96),
+        ClifOp::F64PromoteF32 => out.push(97),
+        ClifOp::I64ReinterpretF64 => out.push(98),
+        ClifOp::F64ReinterpretI64 => out.push(99),
+    }
 }
 
 /// Mutable instruction stream builder for a single function body.

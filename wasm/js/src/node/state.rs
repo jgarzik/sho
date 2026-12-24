@@ -252,7 +252,11 @@ pub struct NodeState {
 }
 
 impl NodeState {
-    pub fn from_boot(boot: NodeBootConfig) -> Self {
+    pub fn from_boot(mut boot: NodeBootConfig) -> Self {
+        for (_, path) in &mut boot.dirs {
+            *path = normalize_posix_path(path);
+        }
+        boot.dirs.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
         Self {
             boot,
             proc: ProcessState::new(),

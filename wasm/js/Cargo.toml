@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "shomado-js"
 version = "0.1.0"
@@ -13,13 +11,22 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 sho-abi = { path = "../abi" }
-sho-guest = { path = "../guest" }
 sho-http = { path = "../http" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sho-guest = { path = "../guest" }
 
 [features]
 precompile = []
 gc-stress = []
-browser = []
+browser = [
+    "dep:sho-gfx",
+    "dep:shomado-css",
+    "dep:shomado-dom",
+    "dep:shomado-font",
+    "dep:shomado-html",
+    "dep:shomado-layout",
+]
 
 [[bin]]
 name = "precompile_node_bundles"
@@ -32,19 +39,12 @@ required-features = ["precompile"]
 # built with `--features browser` for `websho`). Native host unit tests delegate
 # to the corresponding `shomado-*` crates directly.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sho-gfx = { path = "../gfx" }
+sho-gfx = { path = "../gfx", optional = true }
 shoken = { path = "../.." }
-shomado-css = { path = "../css" }
-shomado-dom = { path = "../dom" }
-shomado-font = { path = "../font" }
-shomado-html = { path = "../html" }
-shomado-layout = { path = "../layout" }
+shomado-css = { path = "../css", optional = true }
+shomado-dom = { path = "../dom", optional = true }
+shomado-font = { path = "../font", optional = true }
+shomado-html = { path = "../html", optional = true }
+shomado-layout = { path = "../layout", optional = true }
 shomado-regexp = { path = "../regexp" }
 shomado-unicode = { path = "../unicode" }
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = "symbols"

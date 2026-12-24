@@ -532,8 +532,14 @@ impl Runtime {
                 if let Some(clif) = clif_opt {
                     let slot = std::sync::Arc::new(std::sync::OnceLock::new());
                     let job_slot = slot.clone();
+                    let cache = self.code_cache.clone();
                     let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
-                        let compiled = crate::clif_emit::compile_clif_module(&clif, true).ok();
+                        let compiled = crate::clif_emit::compile_clif_module_cached(
+                            &clif,
+                            true,
+                            cache.as_deref(),
+                        )
+                        .ok();
                         let _ = job_slot.set(compiled);
                     });
                     if submitted {

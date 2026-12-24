@@ -29,10 +29,40 @@ use crate::ipc::{
     CapHandle, CapTable, ChannelError, ChannelTransport, DomainId, FdQuotaGuard, InProcessChannel,
     Rights, TrackedFd, WakeFn, alloc_host_waiter_id, lock_unpoisoned,
 };
-use crate::uring::{IORING_CQE_F_MORE, IoUring, IoUringCqe, KernelTimespec, send_msg_ring_wakeup};
+use crate::uring::{
+    IORING_CQE_F_MORE, IoUring, IoUringCqe, IoUringFd, KernelTimespec, send_msg_ring_wakeup,
+};
 
 pub(super) const NATIVE_WAKE_TAG: u64 = u64::MAX;
 pub(super) const NATIVE_CANCEL_TAG: u64 = u64::MAX - 1;
+
+/// Thread-safe cancellation handle for waking and stopping a blocked
+/// [`NativeRing`] from another thread (e.g., `worker.terminate()`).
+#[derive(Clone)]
+pub struct NativeRingCancelHandle {
+    ring_fd: Arc<IoUringFd>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl NativeRingCancelHandle {
+    /// Signals cancellation and wakes the target ring via `IORING_OP_MSG_RING`.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let _ = send_msg_ring_wakeup(self.ring_fd.as_raw_fd(), 0, NATIVE_WAKE_TAG);
+    }
+
+    /// Returns `true` once [`Self::cancel`] has been invoked.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns the shared cancellation flag checked by JS runtimes.
+    #[inline]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+}
 
 /// 64-bit native-pointer submission queue entry for [`NativeRing`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -159,6 +189,7 @@ pub struct NativeRing {
     pub(super) waiter_id: DomainId,
     pub(super) wake_fn: WakeFn,
     pub(super) log_sink: Option<LogSink>,
+    pub(super) cancelled: Arc<AtomicBool>,
     next_io_id: u64,
     pub(super) pending_io: HashMap<u64, NativePendingIo>,
     pub(super) pending_ipc: Vec<NativePendingIpc>,
@@ -173,6 +204,16 @@ pub struct NativeRing {
 impl NativeRing {
     /// Creates a new dedicated single-issuer `io_uring` ring bound to `caps`.
     pub fn new(caps: CapTable, log_sink: Option<LogSink>) -> io::Result<Self> {
+        Self::new_with_cancel(caps, log_sink, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Creates a new dedicated single-issuer `io_uring` ring sharing a
+    /// pre-allocated cancellation flag.
+    pub fn new_with_cancel(
+        caps: CapTable,
+        log_sink: Option<LogSink>,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         let ring = IoUring::new(256)?;
         let fd = ring.fd_handle();
         let wake_fn: WakeFn = Arc::new(move |_| {
@@ -184,6 +225,7 @@ impl NativeRing {
             waiter_id: alloc_host_waiter_id(),
             wake_fn,
             log_sink,
+            cancelled,
             next_io_id: 1,
             pending_io: HashMap::new(),
             pending_ipc: Vec::new(),
@@ -194,6 +236,14 @@ impl NativeRing {
             inflight_net_sends: 0,
             inflight_net_recvs: 0,
         })
+    }
+
+    /// Returns a thread-safe handle that can wake and cancel this ring.
+    pub fn cancel_handle(&self) -> NativeRingCancelHandle {
+        NativeRingCancelHandle {
+            ring_fd: self.ring.fd_handle(),
+            cancelled: Arc::clone(&self.cancelled),
+        }
     }
 
     /// Returns the shared capability table owned by this ring.
@@ -367,6 +417,21 @@ impl NativeRing {
                 let _ = self.ring.submit();
                 self.reap_uring_cqes();
                 self.poll_pending_ipc();
+                break;
+            }
+            if self.cancelled.load(Ordering::Acquire) {
+                for op in self.pending_ipc.drain(..) {
+                    let (ch, ud) = match op {
+                        NativePendingIpc::Send {
+                            user_data, channel, ..
+                        }
+                        | NativePendingIpc::Recv {
+                            user_data, channel, ..
+                        } => (channel, user_data),
+                    };
+                    ch.remove_waiter(self.waiter_id);
+                    self.ready.push_back(GuestCqe::err(ud, RING_ECANCELED));
+                }
                 break;
             }
             match self.ring.submit_and_wait(1) {

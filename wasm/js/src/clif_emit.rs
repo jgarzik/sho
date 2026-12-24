@@ -14,15 +14,21 @@ use shoken::jit::cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use shoken::jit::cranelift_codegen::ir::immediates::Ieee64;
 use shoken::jit::cranelift_codegen::ir::types::{F32, F64, I32, I64};
 use shoken::jit::cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, BlockCall, ExtFuncData, ExternalName, FuncRef, InstBuilder,
-    JumpTableData, MemFlagsData, SigRef, Signature, Type, UserExternalName, UserFuncName, Value,
+    AbiParam, Block, BlockArg, BlockCall, ExtFuncData, ExternalName, FuncRef, GlobalValue,
+    GlobalValueData, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Type,
+    UserExternalName, UserFuncName, Value,
 };
 use shoken::jit::cranelift_codegen::isa::CallConv;
 use shoken::jit::cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use shoken::jit::{CodeArena, CodeOffset, x86_64_v3_fast_isa, x86_64_v3_speed_isa};
+use shoken::{CodeCache, CodeCacheKey, CompileConfig};
 
 use crate::clif_ir::{ClifFunc, ClifModule, ClifOp};
+use crate::rt_abi::RtFn;
 use crate::wasm_emit::{FuncSig, WasmType};
+
+const CACHE_ARTIFACT_MAGIC: &[u8; 4] = b"SNAT";
+const CACHE_ARTIFACT_VERSION: u32 = 1;
 
 /// Functions above this instruction count stay on `opt_level=none` even during
 /// Tier-2 optimization to avoid super-linear e-graph compilation latency.
@@ -103,6 +109,34 @@ pub fn compile_clif_module(
     module: &ClifModule,
     opt_speed: bool,
 ) -> Result<NativeCompiledModule, String> {
+    compile_clif_module_cached(module, opt_speed, None)
+}
+
+/// Compiles `module` to x86-64-v3 W^X machine code, consulting and populating
+/// `cache` for Tier-2 (`opt_speed = true`) artifacts with ASLR-safe runtime
+/// symbol relocations.
+pub fn compile_clif_module_cached(
+    module: &ClifModule,
+    opt_speed: bool,
+    cache: Option<&dyn CodeCache>,
+) -> Result<NativeCompiledModule, String> {
+    let cache_key = if opt_speed {
+        cache.map(|c| {
+            let fp = module.encode_fingerprint();
+            let hash = c.hash_wasm(&fp);
+            CodeCacheKey::for_cranelift(hash, CompileConfig::default())
+        })
+    } else {
+        None
+    };
+
+    if let (Some(c), Some(key)) = (cache, cache_key.as_ref())
+        && let Some(bytes) = c.load(key)
+        && let Some(loaded) = deserialize_cached_native(&bytes)
+    {
+        return Ok(loaded);
+    }
+
     let fast_isa = x86_64_v3_fast_isa().map_err(|e| format!("fast ISA init failed: {e}"))?;
     let speed_isa = if opt_speed {
         x86_64_v3_speed_isa().map_err(|e| format!("speed ISA init failed: {e}"))?
@@ -113,6 +147,8 @@ pub fn compile_clif_module(
     let mut code = Vec::with_capacity(4096.max(module.total_ops() * 8));
     let mut func_offsets = vec![0usize; module.funcs.len()];
     let mut relocs = Vec::new();
+    let mut got_relocs: Vec<(usize, i64, u16)> = Vec::new();
+    let mut got_rt_fns: Vec<u16> = Vec::new();
     let mut ctx = Context::new();
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut ctrl_plane = ControlPlane::default();
@@ -150,26 +186,47 @@ pub fn compile_clif_module(
         code.extend_from_slice(compiled.code_buffer());
 
         for r in compiled.buffer.relocs() {
-            if !matches!(r.kind, Reloc::X86CallPCRel4 | Reloc::X86PCRel4) {
-                return Err(format!("unsupported Cranelift relocation: {:?}", r.kind));
-            }
-            let target = match &r.target {
-                FinalizedRelocTarget::ExternalName(ExternalName::User(name_ref)) => {
-                    let uname = &ctx.func.params.user_named_funcs()[*name_ref];
-                    RelocTarget::DefinedFunc(uname.index)
+            match r.kind {
+                Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => {
+                    let target = match &r.target {
+                        FinalizedRelocTarget::ExternalName(ExternalName::User(name_ref)) => {
+                            let uname = &ctx.func.params.user_named_funcs()[*name_ref];
+                            RelocTarget::DefinedFunc(uname.index)
+                        }
+                        FinalizedRelocTarget::Func(local_off) => {
+                            RelocTarget::LocalOffset(base_off + (*local_off as usize))
+                        }
+                        other => {
+                            return Err(format!("unexpected Cranelift reloc target: {other:?}"));
+                        }
+                    };
+                    relocs.push(PendingReloc {
+                        site_off: base_off + (r.offset as usize),
+                        addend: r.addend,
+                        target,
+                    });
                 }
-                FinalizedRelocTarget::Func(local_off) => {
-                    RelocTarget::LocalOffset(base_off + (*local_off as usize))
+                Reloc::X86GOTPCRel4 => {
+                    let FinalizedRelocTarget::ExternalName(ExternalName::User(name_ref)) =
+                        &r.target
+                    else {
+                        return Err(format!("unexpected GOT reloc target: {:?}", r.target));
+                    };
+                    let uname = &ctx.func.params.user_named_funcs()[*name_ref];
+                    if uname.namespace != 1 {
+                        return Err(format!("unexpected GOT namespace={}", uname.namespace));
+                    }
+                    let rt_id = u16::try_from(uname.index)
+                        .map_err(|_| "RtFn index exceeds u16".to_owned())?;
+                    if !got_rt_fns.contains(&rt_id) {
+                        got_rt_fns.push(rt_id);
+                    }
+                    got_relocs.push((base_off + (r.offset as usize), r.addend, rt_id));
                 }
                 other => {
-                    return Err(format!("unexpected Cranelift reloc target: {other:?}"));
+                    return Err(format!("unsupported Cranelift relocation: {other:?}"));
                 }
-            };
-            relocs.push(PendingReloc {
-                site_off: base_off + (r.offset as usize),
-                addend: r.addend,
-                target,
-            });
+            }
         }
     }
 
@@ -189,9 +246,35 @@ pub fn compile_clif_module(
     if code.is_empty() {
         code.push(0xC3);
     }
-    let arena = Arc::new(
-        CodeArena::publish(&code).map_err(|e| format!("CodeArena publish failed: {e:?}"))?,
-    );
+
+    // Append an 8-byte-aligned local GOT table at the end of `code` for
+    // `X86GOTPCRel4` runtime helper imports, then patch all PC-relative
+    // GOT references once (position-independent across ASLR runs).
+    let got_base = if !got_rt_fns.is_empty() {
+        let rem = code.len() & 7;
+        if rem != 0 {
+            code.resize(code.len() + (8 - rem), 0xCC);
+        }
+        let base = code.len();
+        code.resize(base + got_rt_fns.len() * 8, 0);
+        for (site_off, addend, rt_id) in got_relocs {
+            let slot_idx = got_rt_fns
+                .iter()
+                .position(|&id| id == rt_id)
+                .expect("rt_id registered in got_rt_fns");
+            let target_off = base + slot_idx * 8;
+            let disp = (target_off as i64)
+                .wrapping_add(addend)
+                .wrapping_sub(site_off as i64);
+            let disp32 = i32::try_from(disp)
+                .map_err(|_| format!("PC-relative GOT relocation overflow: {disp}"))?;
+            code[site_off..site_off + 4].copy_from_slice(&disp32.to_le_bytes());
+        }
+        base
+    } else {
+        code.len()
+    };
+
     let mut export_offsets = Vec::new();
     for (def_idx, func) in module.funcs.iter().enumerate() {
         if !func.export_name.is_empty() {
@@ -199,7 +282,106 @@ pub fn compile_clif_module(
         }
     }
 
+    // Store position-independent bytes (with zeroed GOT entries) into `cache`
+    // before filling process-local ASLR `RtFn` addresses into the GOT.
+    if let (Some(c), Some(key)) = (cache, cache_key.as_ref()) {
+        let artifact =
+            serialize_cached_native(&export_offsets, got_base as u32, &got_rt_fns, &code);
+        c.store(key, &artifact);
+    }
+
+    fill_got_entries(&mut code, got_base, &got_rt_fns)?;
+
+    let arena = Arc::new(
+        CodeArena::publish(&code).map_err(|e| format!("CodeArena publish failed: {e:?}"))?,
+    );
+
     Ok(NativeCompiledModule {
+        arena,
+        export_offsets,
+    })
+}
+
+fn fill_got_entries(code: &mut [u8], got_base: usize, got_rt_fns: &[u16]) -> Result<(), String> {
+    let needed = got_base
+        .checked_add(got_rt_fns.len().saturating_mul(8))
+        .ok_or_else(|| "GOT table size overflow".to_owned())?;
+    if needed > code.len() {
+        return Err("GOT table out of bounds".to_owned());
+    }
+    for (i, &rt_id) in got_rt_fns.iter().enumerate() {
+        let rt_fn = RtFn::from_index(rt_id as usize)
+            .ok_or_else(|| format!("unknown RtFn index {rt_id}"))?;
+        let addr = rt_fn.native_ptr() as usize as u64;
+        let off = got_base + i * 8;
+        code[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn serialize_cached_native(
+    exports: &[CodeOffset],
+    got_base: u32,
+    got_rt_fns: &[u16],
+    code: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + exports.len() * 4 + got_rt_fns.len() * 2 + code.len());
+    out.extend_from_slice(CACHE_ARTIFACT_MAGIC);
+    out.extend_from_slice(&CACHE_ARTIFACT_VERSION.to_le_bytes());
+    out.extend_from_slice(&(exports.len() as u32).to_le_bytes());
+    for e in exports {
+        out.extend_from_slice(&(e.0 as u32).to_le_bytes());
+    }
+    out.extend_from_slice(&got_base.to_le_bytes());
+    out.extend_from_slice(&(got_rt_fns.len() as u32).to_le_bytes());
+    for &rt_id in got_rt_fns {
+        out.extend_from_slice(&rt_id.to_le_bytes());
+    }
+    out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+    out.extend_from_slice(code);
+    out
+}
+
+fn deserialize_cached_native(bytes: &[u8]) -> Option<NativeCompiledModule> {
+    if bytes.len() < 20 || &bytes[0..4] != CACHE_ARTIFACT_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if ver != CACHE_ARTIFACT_VERSION {
+        return None;
+    }
+    let mut pos = 8usize;
+    let read_u32 = |p: &mut usize| -> Option<u32> {
+        let s = bytes.get(*p..*p + 4)?;
+        *p += 4;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    };
+    let n_exports = read_u32(&mut pos)? as usize;
+    let mut export_offsets = Vec::with_capacity(n_exports);
+    for _ in 0..n_exports {
+        export_offsets.push(CodeOffset(read_u32(&mut pos)? as usize));
+    }
+    let got_base = read_u32(&mut pos)? as usize;
+    let n_got = read_u32(&mut pos)? as usize;
+    let mut got_rt_fns = Vec::with_capacity(n_got);
+    for _ in 0..n_got {
+        let id_bytes = bytes.get(pos..pos + 2)?;
+        pos += 2;
+        got_rt_fns.push(u16::from_le_bytes(id_bytes.try_into().ok()?));
+    }
+    let code_len = read_u32(&mut pos)? as usize;
+    if bytes.len() != pos + code_len || code_len == 0 {
+        return None;
+    }
+    for e in &export_offsets {
+        if e.0 >= code_len {
+            return None;
+        }
+    }
+    let mut code = bytes[pos..pos + code_len].to_vec();
+    fill_got_entries(&mut code, got_base, &got_rt_fns).ok()?;
+    let arena = Arc::new(CodeArena::publish(&code).ok()?);
+    Some(NativeCompiledModule {
         arena,
         export_offsets,
     })
@@ -219,6 +401,7 @@ fn translate_func(
         .map(|t| ctx.func.import_signature(build_signature(t)))
         .collect();
     let mut defined_func_refs: Vec<Option<FuncRef>> = vec![None; module.funcs.len()];
+    let mut import_gvs: Vec<Option<GlobalValue>> = vec![None; module.imports.len()];
 
     let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
     let entry_block = builder.create_block();
@@ -539,13 +722,27 @@ fn translate_func(
                 unreachable = true;
             }
             ClifOp::CallImport(imp_idx) => {
-                let (rt_fn, type_idx) = module.imports[*imp_idx as usize];
+                let ii = *imp_idx as usize;
+                let (rt_fn, type_idx) = module.imports[ii];
                 let param_cnt = module.types[type_idx as usize].params.len();
                 let split = stack.len() - param_cnt;
                 let args: Vec<Value> = stack.drain(split..).collect();
-                let fn_ptr = builder
-                    .ins()
-                    .iconst(I64, rt_fn.native_ptr() as usize as i64);
+                let gv = if let Some(g) = import_gvs[ii] {
+                    g
+                } else {
+                    let uref = builder
+                        .func
+                        .declare_imported_user_function(UserExternalName::new(1, rt_fn as u32));
+                    let g = builder.func.create_global_value(GlobalValueData::Symbol {
+                        name: ExternalName::User(uref),
+                        offset: 0.into(),
+                        colocated: false,
+                        tls: false,
+                    });
+                    import_gvs[ii] = Some(g);
+                    g
+                };
+                let fn_ptr = builder.ins().symbol_value(I64, gv);
                 let call = builder
                     .ins()
                     .call_indirect(sig_refs[type_idx as usize], fn_ptr, &args);

@@ -3,11 +3,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
-use shoken::{DomainHandle, Kernel};
+use shoken::{ChannelEndpoint, NativeRingCancelHandle};
 
-use crate::cli::JsModules;
 use crate::runner::WorkerSpawnRequest;
 use crate::sandbox::SandboxPolicy;
 
@@ -44,64 +42,23 @@ impl Drop for ActiveWorkerLease {
     }
 }
 
-/// RAII handle owning a spawned `node:worker_threads` domain and all of its
-/// host-side helper threads so every thread is deterministically joined on
-/// worker completion, explicit `terminate()`, or parent domain shutdown.
+/// RAII handle owning a spawned `node:worker_threads` OS thread and its
+/// outbound pump thread so every thread is deterministically cancelled and
+/// joined on completion, explicit `terminate()`, or parent shutdown.
 pub(super) struct SpawnedWorker {
     to_worker_queue: Option<mpsc::SyncSender<Vec<u8>>>,
-    domain: Option<DomainHandle>,
-    domain_timed_out: bool,
+    cancel_handle: NativeRingCancelHandle,
     tx_thread: Option<JoinHandle<()>>,
     driver_thread: Option<JoinHandle<()>>,
     finished: Arc<AtomicBool>,
 }
 
 impl SpawnedWorker {
-    /// Cancels/joins the guest domain and its outbound `tx_thread` without
-    /// blocking on `driver_thread` (which may be waiting for the parent domain
-    /// to drain `evt_rx`). Returns `true` if the guest domain exited cleanly
-    /// within `domain_timeout`.
-    fn stop_domain_and_tx(&mut self, cancel: bool, domain_timeout: Duration) -> bool {
-        self.to_worker_queue.take();
-        let exited = match self.domain.take() {
-            Some(domain) => {
-                if cancel {
-                    domain.cancel();
-                }
-                let ok = domain.join_timeout(domain_timeout).is_ok();
-                if !ok {
-                    self.domain_timed_out = true;
-                }
-                ok
-            }
-            None => !self.domain_timed_out,
-        };
-        // Only join `tx_thread` when the worker domain has exited (guaranteeing
-        // `from_parent_rx` closed so `send_blocking` cannot block forever).
-        if let Some(th) = self.tx_thread.take()
-            && exited
-        {
-            let _ = th.join();
-        }
-        exited
-    }
-
-    /// Non-blocking reap safe to invoke from an inline `OP_IPC_CALL` on a
-    /// kernel worker thread (including `--workers 1`): only joins threads when
-    /// both `finished` is set and the child domain has already completed.
-    /// Returns `true` if fully reaped and safe to drop immediately.
+    /// Non-blocking reap safe to invoke from an inline `OP_IPC_CALL`: only
+    /// joins threads once `finished` is set.
     fn try_reap_nonblocking(&mut self) -> bool {
         if !self.finished.load(Ordering::Acquire) {
             return false;
-        }
-        if let Some(domain) = self.domain.take() {
-            match domain.join_timeout(Duration::ZERO) {
-                Ok(_) => {}
-                Err(still_finishing) => {
-                    self.domain = Some(still_finishing);
-                    return false;
-                }
-            }
         }
         self.to_worker_queue.take();
         if let Some(th) = self.tx_thread.take() {
@@ -113,11 +70,15 @@ impl SpawnedWorker {
         true
     }
 
-    fn shutdown(&mut self, cancel: bool, domain_timeout: Duration) {
-        let exited = self.stop_domain_and_tx(cancel, domain_timeout);
-        if let Some(th) = self.driver_thread.take()
-            && (exited || self.finished.load(Ordering::Acquire))
-        {
+    fn shutdown(&mut self, cancel: bool) {
+        self.to_worker_queue.take();
+        if cancel {
+            self.cancel_handle.cancel();
+        }
+        if let Some(th) = self.driver_thread.take() {
+            let _ = th.join();
+        }
+        if let Some(th) = self.tx_thread.take() {
             let _ = th.join();
         }
     }
@@ -126,16 +87,14 @@ impl SpawnedWorker {
 impl Drop for SpawnedWorker {
     fn drop(&mut self) {
         let still_running = !self.finished.load(Ordering::Acquire);
-        self.shutdown(still_running, Duration::from_secs(2));
+        self.shutdown(still_running);
     }
 }
 
-/// Shared launch context allowing a running domain to spawn `node:worker_threads`
-/// peer domains on the same `shoken::Kernel`.
+/// Shared launch context allowing a running session to spawn `node:worker_threads`
+/// peer OS threads.
 #[derive(Clone)]
 pub(crate) struct WorkerSpawnCtx {
-    pub(crate) kernel: Arc<Kernel>,
-    pub(crate) modules: JsModules,
     pub(crate) policy: SandboxPolicy,
     pub(crate) fuel: u64,
     pub(crate) max_memory_pages: u32,
@@ -180,7 +139,7 @@ impl HostServiceBroker {
         self.reap_finished_workers();
         let Some(ctx) = self.spawn_ctx.clone() else {
             return Err(ServiceError::new(
-                "worker_threads not enabled in this domain",
+                "worker_threads not enabled in this session",
             ));
         };
         if self.workers.len() >= MAX_WORKERS {
@@ -209,8 +168,6 @@ impl HostServiceBroker {
                 let raw_cwd = std::str::from_utf8(cwd_bytes)
                     .map_err(|_| ServiceError::new("invalid UTF-8 worker cwd"))?;
                 if self.policy.deny_fs {
-                    // Under `--deny-fs`, guests cannot change working directory
-                    // to arbitrary host paths; inherit default `/` instead.
                     None
                 } else {
                     Some(validate_sandbox_dir(&self.policy, raw_cwd)?)
@@ -226,12 +183,9 @@ impl HostServiceBroker {
         }
         self.next_worker_id = worker_id.wrapping_add(1).max(1);
 
-        let (to_worker_tx, from_parent_rx) = ctx.kernel.create_channel(64, 16 * 1024 * 1024);
-        let (from_worker_tx, from_worker_rx) = ctx.kernel.create_channel(64, 16 * 1024 * 1024);
+        let (to_worker_tx, from_parent_rx) = ChannelEndpoint::pair(64, 16 * 1024 * 1024);
+        let (from_worker_tx, from_worker_rx) = ChannelEndpoint::pair(64, 16 * 1024 * 1024);
 
-        // Spawn bounded host-side outbound message pump BEFORE launching the
-        // worker domain so any failure here drops `lease` cleanly with no
-        // running domain to tear down.
         let (to_worker_queue, to_worker_rx) =
             mpsc::sync_channel::<Vec<u8>>(MAX_WORKER_OUTBOUND_QUEUE);
         let tx_thread = std::thread::Builder::new()
@@ -271,8 +225,7 @@ impl HostServiceBroker {
             worker_id,
             SpawnedWorker {
                 to_worker_queue: Some(to_worker_queue),
-                domain: Some(launched.domain),
-                domain_timed_out: false,
+                cancel_handle: launched.cancel_handle,
                 tx_thread: Some(tx_thread),
                 driver_thread: Some(launched.driver_thread),
                 finished: launched.finished,
@@ -311,13 +264,8 @@ impl HostServiceBroker {
         let mut r = SliceReader::new(body);
         let worker_id = r.read_u32()?;
         if let Some(mut w) = self.workers.remove(&worker_id) {
-            // Cancel non-blockingly so calling `terminate()` from an inline
-            // `OP_IPC_CALL` on a single-worker kernel (`--workers 1`) never
-            // blocks waiting for the cancelled child domain to be scheduled.
             w.to_worker_queue.take();
-            if let Some(domain) = w.domain.as_ref() {
-                domain.cancel();
-            }
+            w.cancel_handle.cancel();
             if !w.try_reap_nonblocking() {
                 self.draining_workers.push(w);
             }

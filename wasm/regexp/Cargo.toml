@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "shomado-regexp"
 version = "0.1.0"
@@ -17,10 +15,3 @@ crate-type = ["cdylib", "rlib"]
 # same `shomado-unicode` crate directly.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 shomado-unicode = { path = "../unicode" }
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = "symbols"

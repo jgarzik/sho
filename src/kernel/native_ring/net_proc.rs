@@ -1525,13 +1525,8 @@ impl NativeRing {
         };
 
         if ipc_channel {
-            env.retain(|e| {
-                !e.as_bytes().starts_with(b"NODE_CHANNEL_FD=")
-                    && !e
-                        .as_bytes()
-                        .starts_with(b"NODE_CHANNEL_SERIALIZATION_MODE=")
-            });
-            env.push(CString::new("NODE_CHANNEL_FD=3").unwrap());
+            env.retain(|e| !e.as_bytes().starts_with(b"NODE_CHANNEL_FD="));
+            env.push(CString::new("NODE_CHANNEL_FD=3").expect("valid CString"));
         }
 
         let stdin_mode = if pipe_stdin {

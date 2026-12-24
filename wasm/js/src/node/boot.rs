@@ -1,7 +1,7 @@
 //! Node.js host bootstrap (`boot_node_host` / `install_node_host`) and fast
 //! CommonJS entry wrapper (`try_run_cjs_entry`).
 
-use crate::compiler::eval_cjs_wrapper_source;
+use crate::compiler::{eval_cjs_wrapper_source, eval_script_source};
 use crate::ext::HostFnCallback;
 use crate::gc::PropertyAttrs;
 use crate::node::console::install_fast_console;
@@ -296,4 +296,18 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
     let sym_exports = rt.interner.intern("exports");
     let final_exports = rt.get_property_sym(mod_val, sym_exports)?;
     Ok(Some(final_exports))
+}
+
+/// Evaluates an entry script (CommonJS file or inline/REPL script) on a Node
+/// host runtime, preprocessing shebangs and honoring `on_run_script_entry`.
+pub fn eval_node_script_entry(rt: &mut Runtime, script: &str) -> JsResult<JsValue> {
+    let exec_src = rt.preprocess_source(script);
+    if let Some(run_entry) = rt.host_hooks.on_run_script_entry {
+        match run_entry(rt, exec_src) {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    eval_script_source(rt, exec_src, false)
 }

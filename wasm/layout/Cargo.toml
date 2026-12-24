@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "shomado-layout"
 version = "0.1.0"
@@ -23,10 +21,3 @@ shomado-css = { path = "../css" }
 shomado-dom = { path = "../dom" }
 shomado-font = { path = "../font" }
 shomado-html = { path = "../html" }
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = "symbols"

@@ -22,6 +22,10 @@ impl Runtime {
     #[inline]
     pub fn is_exiting(&self) -> bool {
         self.exiting
+            || self
+                .external_cancel
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Attempts to delazify a cold lazy function to Tier-0 bytecode first,

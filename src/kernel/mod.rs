@@ -65,5 +65,5 @@ pub use self::abi::{
     WASM_CTL_TABLE_NEW, WASM_CTL_TABLE_SET, WASM_CTL_TABLE_SIZE,
 };
 pub use self::host_ring::{CompletionRing, Cqe, CqeResult, RingError, Sqe};
-pub use self::native_ring::{NativeRing, NativeSqe};
+pub use self::native_ring::{NativeRing, NativeRingCancelHandle, NativeSqe};
 pub use self::sched::Kernel;

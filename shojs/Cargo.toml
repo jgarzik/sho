@@ -41,6 +41,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 sho-abi = { path = "../wasm/abi" }
 shoken = { path = ".." }
+shomado-js = { path = "../wasm/js" }
 signature = "2"
 webpki-roots = "1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }

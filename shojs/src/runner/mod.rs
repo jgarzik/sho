@@ -1,5 +1,5 @@
-//! Domain lifecycle, unified RAII `NodeDomain` launcher, and top-level
-//! execution dispatch for `shojs`.
+//! Native in-process `shomado-js` session lifecycle (`NativeNodeSession`) and
+//! top-level execution dispatch for `shojs`.
 
 mod esm_repl;
 mod test_runner;
@@ -11,14 +11,19 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use shoken::{
-    CapTable, ChannelEndpoint, DomainHandle, DomainOutcome, DomainSpec, InstanceConfig, Kernel,
-    Rights, Val,
+use shoken::{CapTable, ChannelEndpoint, NativeRing, NativeRingCancelHandle, Rights};
+use shomado_js::abi::{runtime_direct_eval_hook, runtime_eval_hook};
+use shomado_js::host::{HostIoGuard, enter_host_io};
+use shomado_js::modules::evaluate_module_entry;
+use shomado_js::node::{
+    NodeBootConfig, check_syntax_request, eval_node_script_entry, install_node_host,
 };
+use shomado_js::runtime::Runtime;
+use shomado_js::value::{JsThrow, JsValue};
 
-use crate::cli::{BuiltinRegistry, CliError, InputType, JsModules, WasiDirMap, detect_input_type};
+use crate::cli::{BuiltinRegistry, CliError, InputType, WasiDirMap, detect_input_type};
 use crate::sandbox::SandboxPolicy;
 use crate::service::{HostServiceBroker, SharedServiceBroker, WorkerSpawnCtx};
 
@@ -65,67 +70,26 @@ pub(super) fn default_log_sink() -> Arc<dyn Fn(&str) + Send + Sync> {
     Arc::new(|line: &str| write_stdout_line(line))
 }
 
-/// Unified parsed guest reply over the `eval_ipc` output channel.
-pub(super) enum GuestReply {
+/// Result of a native JavaScript session evaluation or bootstrap step.
+pub(super) enum SessionOutcome {
     Exit { code: i32, body: String },
     Error(String),
     Value(String),
 }
 
-pub(super) fn parse_guest_reply(reply: &[u8]) -> GuestReply {
-    match sho_abi::session::decode_reply(reply) {
-        Some(sho_abi::session::SessionReply::Exit { code, body }) => GuestReply::Exit {
-            code,
-            body: body.to_owned(),
-        },
-        Some(sho_abi::session::SessionReply::Error(err)) => GuestReply::Error(err.to_owned()),
-        Some(sho_abi::session::SessionReply::Value(val)) => GuestReply::Value(val.to_owned()),
-        None => GuestReply::Error(format!(
-            "Error: malformed guest session reply ({} bytes)",
-            reply.len()
-        )),
-    }
-}
-
-pub(super) fn encode_register_module_frame(spec: &str, source: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(6 + spec.len() + source.len());
-    out.extend_from_slice(&sho_abi::session::frame_header(
-        sho_abi::session::REQ_REGISTER_MODULE,
-    ));
-    out.extend_from_slice(&(spec.len() as u32).to_le_bytes());
-    out.extend_from_slice(spec.as_bytes());
-    out.extend_from_slice(source.as_bytes());
-    out
-}
-
-pub(super) fn encode_run_module_frame(spec: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + spec.len());
-    out.extend_from_slice(&sho_abi::session::frame_header(
-        sho_abi::session::REQ_RUN_MODULE,
-    ));
-    out.extend_from_slice(spec.as_bytes());
-    out
-}
-
-pub(super) fn encode_eval_script_frame(script: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + script.len());
-    out.extend_from_slice(&sho_abi::session::frame_header(
-        sho_abi::session::REQ_EVAL_SCRIPT,
-    ));
-    out.extend_from_slice(script.as_bytes());
-    out
-}
-
-pub(super) fn decode_guest_reply(reply: &[u8], print_result: bool) -> Result<u8, CliError> {
-    match parse_guest_reply(reply) {
-        GuestReply::Exit { code, body } => {
+pub(super) fn outcome_to_exit_code(
+    outcome: SessionOutcome,
+    print_result: bool,
+) -> Result<u8, CliError> {
+    match outcome {
+        SessionOutcome::Exit { code, body } => {
             if print_result && !body.is_empty() {
                 write_stdout_line(&body);
             }
             Ok((code & 0xff) as u8)
         }
-        GuestReply::Error(err) => Err(CliError::Guest(err)),
-        GuestReply::Value(val) => {
+        SessionOutcome::Error(err) => Err(CliError::Guest(err)),
+        SessionOutcome::Value(val) => {
             if print_result {
                 write_stdout_line(&val);
             }
@@ -143,10 +107,8 @@ pub(super) fn validate_module_spec(spec: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Configuration for launching a Node-compatible `shomado_js` guest domain.
-pub(super) struct NodeDomainConfig<'a> {
-    pub(super) kernel: Arc<Kernel>,
-    pub(super) modules: JsModules,
+/// Configuration for creating a native in-process Node.js session.
+pub(super) struct NativeSessionConfig<'a> {
     pub(super) policy: &'a SandboxPolicy,
     pub(super) fuel: u64,
     pub(super) max_memory_pages: u32,
@@ -155,11 +117,7 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) cwd_override: Option<String>,
     pub(super) attach_stdio: bool,
     pub(super) stdio_override: Option<(RawFd, RawFd)>,
-    pub(super) in_slots: usize,
-    pub(super) in_max_msg: usize,
-    pub(super) out_slots: usize,
     pub(super) log_sink: Arc<dyn Fn(&str) + Send + Sync>,
-    pub(super) unlimited_logs: bool,
     pub(super) conditions: Vec<String>,
     pub(super) active_workers: Arc<AtomicUsize>,
     pub(super) worker_parent_channels: Option<(ChannelEndpoint, ChannelEndpoint)>,
@@ -169,14 +127,18 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) test_name_pattern: Option<String>,
 }
 
-pub(super) enum BootOutcome {
-    Ready,
-    EarlyExit(Result<u8, CliError>),
-    ChannelClosed,
+pub(super) struct BootParams<'a> {
+    pub(super) worker_id: u32,
+    pub(super) worker_data: Option<&'a str>,
+    pub(super) conditions: &'a [String],
+    pub(super) preloads: &'a [String],
+    pub(super) entry_path: Option<&'a str>,
+    pub(super) mode: &'a str,
+    pub(super) print_result: bool,
 }
 
 /// Claims an inherited `NODE_CHANNEL_FD` `AF_UNIX` `SOCK_STREAM` IPC socketpair
-/// descriptor (once per process for the main domain), validates its socket type
+/// descriptor (once per process for the main session), validates its socket type
 /// so spoofed env vars cannot steal unrelated fds, and duplicates it with
 /// `O_CLOEXEC` while closing the raw inherited descriptor.
 fn claim_inherited_ipc_channel() -> Option<(OwnedFd, String)> {
@@ -237,17 +199,39 @@ fn claim_inherited_ipc_channel() -> Option<(OwnedFd, String)> {
     Some((owned, mode))
 }
 
-/// RAII wrapper around a running Node-compatible `shomado_js` guest domain and
-/// its paired inline [`SharedServiceBroker`].
+fn format_exception_or_exit(rt: &mut Runtime, drain_loop_on_error: bool) -> SessionOutcome {
+    if rt.is_exiting() {
+        let code = rt.host_exit_code().unwrap_or(0);
+        rt.pending_exception = JsValue::UNDEFINED;
+        return SessionOutcome::Exit {
+            code,
+            body: "undefined".to_owned(),
+        };
+    }
+    let exc = rt.pending_exception;
+    rt.pending_exception = JsValue::UNDEFINED;
+    let saved_sp = rt.shadow.sp();
+    let pushed = rt.try_root_push(exc).is_some();
+    if drain_loop_on_error {
+        let _ = rt.run_event_loop();
+        rt.pending_exception = JsValue::UNDEFINED;
+    }
+    let msg = format!("Error: {}", rt.format_display(exc));
+    if pushed {
+        rt.shadow.pop_to(saved_sp);
+    }
+    SessionOutcome::Error(msg)
+}
+
+/// Native in-process Node.js session owning a single-issuer [`NativeRing`],
+/// [`Runtime`], and paired [`SharedServiceBroker`].
 ///
-/// Dropping a `NodeDomain` without calling [`Self::finish`] (or
-/// [`Self::into_parts`]) closes its input channel, cancels and joins the guest
-/// domain (bounded), and shuts down the host service broker on the host thread
-/// so early-return error paths never leak child workers or live domains.
-pub(super) struct NodeDomain {
-    in_tx: Option<ChannelEndpoint>,
-    out_rx: Option<ChannelEndpoint>,
-    domain: Option<DomainHandle>,
+/// Must be constructed and driven on the same OS thread because `NativeRing`
+/// uses `IORING_SETUP_SINGLE_ISSUER`.
+pub(super) struct NativeNodeSession {
+    rt: Option<Box<Runtime>>,
+    io_guard: Option<HostIoGuard>,
+    cancel_handle: NativeRingCancelHandle,
     broker: Option<SharedServiceBroker>,
     h_svc: u32,
     h_evt_rx: u32,
@@ -262,21 +246,9 @@ pub(super) struct NodeDomain {
     test_name_pattern: Option<String>,
 }
 
-pub(super) struct BootParams<'a> {
-    pub(super) worker_id: u32,
-    pub(super) worker_data: Option<&'a str>,
-    pub(super) conditions: &'a [String],
-    pub(super) preloads: &'a [String],
-    pub(super) entry_path: Option<&'a str>,
-    pub(super) mode: &'a str,
-    pub(super) print_result: bool,
-}
-
-impl NodeDomain {
-    pub(super) fn spawn(cfg: NodeDomainConfig<'_>) -> Result<Self, CliError> {
-        let (in_tx, in_rx) = cfg.kernel.create_channel(cfg.in_slots, cfg.in_max_msg);
-        let (out_tx, out_rx) = cfg.kernel.create_channel(cfg.out_slots, 4 * 1024 * 1024);
-        let (evt_tx, evt_rx) = cfg.kernel.create_channel(64, 16 * 1024 * 1024);
+impl NativeNodeSession {
+    pub(super) fn new(cfg: NativeSessionConfig<'_>) -> Result<Self, CliError> {
+        let (evt_tx, evt_rx) = ChannelEndpoint::pair(64, 16 * 1024 * 1024);
 
         let mut caps = CapTable::new();
         caps.set_max_open_fds(4_096);
@@ -292,12 +264,6 @@ impl NodeDomain {
         if let Some(cwd) = cfg.cwd_override {
             caps.set_cwd(cwd);
         }
-        let h_in = caps
-            .insert(in_rx)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
-        let h_out = caps
-            .insert(out_tx)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
         let h_evt_rx = caps
             .insert(evt_rx)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -331,8 +297,6 @@ impl NodeDomain {
         };
 
         let spawn_ctx = WorkerSpawnCtx {
-            kernel: Arc::clone(&cfg.kernel),
-            modules: cfg.modules.clone(),
             policy: cfg.policy.clone(),
             fuel: cfg.fuel,
             max_memory_pages: cfg.max_memory_pages,
@@ -356,50 +320,30 @@ impl NodeDomain {
             .insert_service(broker.clone(), 16 * 1024 * 1024, 16 * 1024 * 1024)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
 
-        let mut spec = DomainSpec::new(cfg.modules.js, "eval_ipc")
-            .with_linked_module("unicode", cfg.modules.unicode)
-            .with_linked_module("regexp", cfg.modules.regexp);
-        for (bundle_id, loader, meta) in cfg.modules.node_bundles {
-            spec = spec.with_lazy_precompiled_module(bundle_id, loader, meta);
-        }
-        if let Some(cache) = cfg.code_cache {
-            spec = spec.with_code_cache(cache);
-        }
-        spec.caps = caps;
-        spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
-        spec.log_sink = Some(cfg.log_sink);
-        // Node.js-style CLI sessions routinely compile large user JS files (e.g.
-        // WPT `testharness.js` or bundled libraries) whose inline-IC WASM output
-        // exceeds the conservative micro-domain kernel defaults.
-        spec.max_dynamic_modules = 4096;
-        spec.max_dynamic_module_bytes = 16 * 1024 * 1024;
-        spec.max_dynamic_code_bytes = 64 * 1024 * 1024;
-        if cfg.unlimited_logs {
-            spec.max_log_total_bytes = usize::MAX;
-            spec.max_log_entries = usize::MAX;
-        }
-        spec.config = InstanceConfig {
-            fuel_budget: cfg.fuel,
-            background_osr: !cfg.no_osr,
-            // Node.js apps and wasm2js bundles (e.g. libsodium-sumo) routinely
-            // allocate >64 MiB buffers; pages are demand-allocated on Linux and
-            // bounded by `--max-memory-mb` (default 1024 MiB = 16384 pages).
-            max_memory_pages: cfg.max_memory_pages,
-            ..spec.config
-        };
-
-        let domain = match cfg.kernel.spawn(spec) {
-            Ok(h) => h,
+        let ring = match NativeRing::new(caps, Some(cfg.log_sink)) {
+            Ok(r) => r,
             Err(e) => {
                 broker.shutdown();
-                return Err(CliError::Runtime(e.to_string()));
+                return Err(CliError::Runtime(format!(
+                    "failed to initialize io_uring: {e}"
+                )));
             }
         };
 
+        let cancel_handle = ring.cancel_handle();
+        let cancel_flag = cancel_handle.cancel_flag();
+        let io_guard = enter_host_io(Box::new(ring));
+        let mut rt = Box::new(Runtime::new());
+        rt.eval_compiler = Some(runtime_eval_hook);
+        rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
+        rt.max_memory_bytes = (cfg.max_memory_pages as usize).saturating_mul(65_536);
+        rt.code_cache = cfg.code_cache;
+        rt.external_cancel = Some(cancel_flag);
+
         Ok(Self {
-            in_tx: Some(in_tx),
-            out_rx: Some(out_rx),
-            domain: Some(domain),
+            rt: Some(rt),
+            io_guard: Some(io_guard),
+            cancel_handle,
             broker: Some(broker),
             h_svc: h_svc.raw(),
             h_evt_rx: h_evt_rx.raw(),
@@ -415,171 +359,129 @@ impl NodeDomain {
         })
     }
 
-    pub(super) fn boot_envelope(&self, params: &BootParams<'_>) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
-        out.extend_from_slice(&sho_abi::session::frame_header(
-            sho_abi::session::REQ_NODE_HOST,
-        ));
-        push_boot_kv(&mut out, "svc_call", &self.h_svc.to_string());
-        push_boot_kv(&mut out, "evt_rx", &self.h_evt_rx.to_string());
-        push_boot_kv(&mut out, "parent_rx", &self.h_parent_rx.to_string());
-        push_boot_kv(&mut out, "parent_tx", &self.h_parent_tx.to_string());
-        if self.h_ipc_fd != 0 {
-            push_boot_kv(&mut out, "ipc_fd", &self.h_ipc_fd.to_string());
-            push_boot_kv(&mut out, "ipc_serialization", &self.ipc_serialization);
-        }
-        push_boot_kv(&mut out, "worker_id", &params.worker_id.to_string());
-        if let Some(wd) = params.worker_data {
-            push_boot_kv(&mut out, "worker_data", wd);
-        }
+    pub(super) fn cancel_handle(&self) -> NativeRingCancelHandle {
+        self.cancel_handle.clone()
+    }
+
+    fn build_boot_config(&self, params: &BootParams<'_>) -> NodeBootConfig {
+        let mut dirs = Vec::with_capacity(self.dirs.len());
+        let mut ro_dirs = Vec::new();
         for (h, path, writable) in &self.dirs {
-            push_boot_kv(&mut out, "dir", &format!("{h}:{path}"));
+            dirs.push((*h, path.clone()));
             if !writable {
-                push_boot_kv(&mut out, "ro_dir", &h.to_string());
+                ro_dirs.push(*h);
             }
         }
-        for c in params.conditions {
-            push_boot_kv(&mut out, "cond", c);
+        NodeBootConfig {
+            svc_call: self.h_svc,
+            evt_rx: self.h_evt_rx,
+            parent_rx: self.h_parent_rx,
+            parent_tx: self.h_parent_tx,
+            ipc_fd: self.h_ipc_fd,
+            ipc_serialization: self.ipc_serialization.clone(),
+            worker_id: params.worker_id,
+            worker_data_json: params.worker_data.map(str::to_owned),
+            dirs,
+            ro_dirs,
+            conditions: params.conditions.to_vec(),
+            preloads: params.preloads.to_vec(),
+            exec_argv: self.exec_argv.clone(),
+            sandbox_argv: self.sandbox_argv.clone(),
+            entry_path: params.entry_path.map(str::to_owned),
+            mode: params.mode.to_owned(),
+            print_result: params.print_result,
+            no_strip_types: self.no_strip_types,
+            test_name_pattern: self.test_name_pattern.clone(),
         }
-        for r in params.preloads {
-            push_boot_kv(&mut out, "require", r);
-        }
-        for ea in &self.exec_argv {
-            push_boot_kv(&mut out, "exec_arg", ea);
-        }
-        for sa in &self.sandbox_argv {
-            push_boot_kv(&mut out, "sandbox_arg", sa);
-        }
-        if let Some(ep) = params.entry_path {
-            push_boot_kv(&mut out, "entry", ep);
-        }
-        push_boot_kv(&mut out, "mode", params.mode);
-        push_boot_kv(
-            &mut out,
-            "print",
-            if params.print_result { "1" } else { "0" },
-        );
-        if self.no_strip_types {
-            push_boot_kv(&mut out, "strip_types", "0");
-        }
-        if let Some(pat) = self.test_name_pattern.as_deref() {
-            push_boot_kv(&mut out, "test_name_pattern", pat);
-        }
-        out
     }
 
-    pub(super) fn send(&self, msg: Vec<u8>) -> Result<(), CliError> {
-        self.in_tx
-            .as_ref()
-            .ok_or_else(|| CliError::Runtime("domain input channel already closed".to_owned()))?
-            .send_blocking(msg)
-            .map_err(|e| CliError::Runtime(format!("failed to send to guest domain: {e:?}")))
+    /// Installs the Node.js host bindings and runs any `--require` preloads.
+    /// Returns `None` when ready to execute user code, or `Some(outcome)` on
+    /// early exit or bootstrap error.
+    pub(super) fn boot(&mut self, params: &BootParams<'_>) -> Option<SessionOutcome> {
+        let cfg = self.build_boot_config(params);
+        let rt = self.rt.as_mut().expect("runtime active");
+        match install_node_host(rt, cfg) {
+            Ok(()) => None,
+            Err(JsThrow) if rt.is_exiting() => Some(SessionOutcome::Exit {
+                code: rt.host_exit_code().unwrap_or(0),
+                body: String::new(),
+            }),
+            Err(JsThrow) => Some(format_exception_or_exit(rt, false)),
+        }
     }
 
-    pub(super) fn recv(&self) -> Result<Vec<u8>, CliError> {
-        self.out_rx
-            .as_ref()
-            .ok_or_else(|| CliError::Runtime("domain output channel already closed".to_owned()))?
-            .recv_blocking()
-            .map_err(|e| CliError::Runtime(format!("failed to receive from guest domain: {e:?}")))
+    pub(super) fn check_syntax(
+        &mut self,
+        is_module: bool,
+        path: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        let rt = self.rt.as_mut().expect("runtime active");
+        check_syntax_request(rt, is_module, path, source)
     }
 
-    pub(super) fn boot(
-        &self,
-        conditions: &[String],
-        preloads: &[String],
-        entry_path: Option<&str>,
-        mode: &str,
-        print_result: bool,
-    ) -> Result<BootOutcome, CliError> {
-        let env = self.boot_envelope(&BootParams {
-            worker_id: 0,
-            worker_data: None,
-            conditions,
-            preloads,
-            entry_path,
-            mode,
-            print_result,
-        });
-        self.send(env)?;
-        match self.recv() {
-            Ok(boot_reply) => match parse_guest_reply(&boot_reply) {
-                GuestReply::Exit { code, .. } => {
-                    Ok(BootOutcome::EarlyExit(Ok((code & 0xff) as u8)))
-                }
-                GuestReply::Error(err) => Ok(BootOutcome::EarlyExit(Err(CliError::Guest(err)))),
-                GuestReply::Value(_) => Ok(BootOutcome::Ready),
+    pub(super) fn register_module(&mut self, spec: &str, source: &str) {
+        let rt = self.rt.as_mut().expect("runtime active");
+        let clean = rt.preprocess_source(source).to_owned();
+        rt.module_sources.insert(spec.to_owned(), clean);
+    }
+
+    pub(super) fn run_module(&mut self, entry_spec: &str) -> SessionOutcome {
+        let rt = self.rt.as_mut().expect("runtime active");
+        match evaluate_module_entry(rt, entry_spec.trim()).and_then(|_| rt.run_event_loop()) {
+            Ok(()) => match rt.host_exit_code() {
+                Some(code) => SessionOutcome::Exit {
+                    code,
+                    body: "undefined".to_owned(),
+                },
+                None => SessionOutcome::Value("undefined".to_owned()),
             },
-            Err(_) => Ok(BootOutcome::ChannelClosed),
+            Err(JsThrow) => format_exception_or_exit(rt, true),
         }
     }
 
-    /// Gracefully shuts down the domain by closing its input channel, joining
-    /// the domain to completion, and shutting down the host service broker.
-    pub(super) fn finish(mut self) -> (DomainOutcome, ChannelEndpoint) {
-        self.in_tx.take();
-        let outcome = self.domain.take().expect("domain present").join();
+    pub(super) fn eval_script(&mut self, script: &str) -> SessionOutcome {
+        let rt = self.rt.as_mut().expect("runtime active");
+        match eval_node_script_entry(rt, script) {
+            Ok(val) => {
+                let saved_sp = rt.shadow.sp();
+                let pushed = rt.try_root_push(val).is_some();
+                let outcome = match rt.run_event_loop() {
+                    Ok(()) => {
+                        let formatted = rt.format_display(val);
+                        if let Some(code) = rt.host_exit_code() {
+                            SessionOutcome::Exit {
+                                code,
+                                body: formatted,
+                            }
+                        } else {
+                            SessionOutcome::Value(formatted)
+                        }
+                    }
+                    Err(JsThrow) => format_exception_or_exit(rt, false),
+                };
+                if pushed {
+                    rt.shadow.pop_to(saved_sp);
+                }
+                outcome
+            }
+            Err(JsThrow) => format_exception_or_exit(rt, true),
+        }
+    }
+}
+
+impl Drop for NativeNodeSession {
+    fn drop(&mut self) {
+        // Drop JS runtime and native ring (closing `evt_rx` and all IPC endpoints)
+        // BEFORE shutting down the broker so any child worker threads trying to
+        // deliver final events unblock immediately.
+        self.rt.take();
+        self.io_guard.take();
         if let Some(broker) = self.broker.take() {
             broker.shutdown();
         }
-        let out_rx = self.out_rx.take().expect("out_rx present");
-        (outcome, out_rx)
     }
-
-    /// Finishes the domain and maps any trap into `CliError::Runtime`, or
-    /// returns `on_ok` when the domain exited without trapping.
-    pub(super) fn finish_with_trap_check(
-        self,
-        on_ok: Result<u8, CliError>,
-    ) -> Result<u8, CliError> {
-        let (outcome, _) = self.finish();
-        match outcome.result {
-            Ok(_) => on_ok,
-            Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
-        }
-    }
-
-    /// Splits a freshly spawned `NodeDomain` into its owned pieces for
-    /// asynchronous worker management.
-    pub(super) fn into_parts(
-        mut self,
-    ) -> (
-        ChannelEndpoint,
-        ChannelEndpoint,
-        DomainHandle,
-        SharedServiceBroker,
-    ) {
-        let in_tx = self.in_tx.take().expect("in_tx present");
-        let out_rx = self.out_rx.take().expect("out_rx present");
-        let domain = self.domain.take().expect("domain present");
-        let broker = self.broker.take().expect("broker present");
-        (in_tx, out_rx, domain, broker)
-    }
-}
-
-impl Drop for NodeDomain {
-    fn drop(&mut self) {
-        self.in_tx.take();
-        let exited = match self.domain.take() {
-            Some(domain) => {
-                domain.cancel();
-                domain.join_timeout(Duration::from_secs(2)).is_ok()
-            }
-            None => true,
-        };
-        if let Some(broker) = self.broker.take()
-            && exited
-        {
-            broker.shutdown();
-        }
-    }
-}
-
-fn push_boot_kv(out: &mut Vec<u8>, key: &str, val: &str) {
-    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-    out.extend_from_slice(key.as_bytes());
-    out.extend_from_slice(&(val.len() as u32).to_le_bytes());
-    out.extend_from_slice(val.as_bytes());
 }
 
 pub(crate) fn run_bytes(
@@ -624,8 +526,7 @@ pub(crate) fn run_bytes(
             }
             let script = std::str::from_utf8(bytes)
                 .map_err(|e| CliError::Io(format!("script is not valid UTF-8: {e}")))?;
-            let modules = builtins.resolve_js_modules()?;
-            run_js_script(modules, path, script, false, opts)
+            run_js_script(path, script, false, opts)
         }
         InputType::Module => {
             if !opts.wasi_dirs.is_empty() {
@@ -636,8 +537,7 @@ pub(crate) fn run_bytes(
             }
             let script = std::str::from_utf8(bytes)
                 .map_err(|e| CliError::Io(format!("module is not valid UTF-8: {e}")))?;
-            let modules = builtins.resolve_js_modules()?;
-            run_js_module(modules, path, script, opts)
+            run_js_module(path, script, opts)
         }
     }
 }
@@ -652,17 +552,12 @@ impl Drop for BrokerShutdownGuard {
 }
 
 pub(crate) fn run_js_script(
-    modules: JsModules,
     entry_path: Option<&Path>,
     script: &str,
     print_result: bool,
     opts: RunOptions<'_>,
 ) -> Result<u8, CliError> {
-    let script_frame = encode_eval_script_frame(script);
-    let kernel = Arc::new(Kernel::new(opts.workers));
-    let domain = NodeDomain::spawn(NodeDomainConfig {
-        kernel,
-        modules,
+    let mut session = NativeNodeSession::new(NativeSessionConfig {
         policy: opts.policy,
         fuel: opts.fuel,
         max_memory_pages: opts.max_memory_pages,
@@ -671,11 +566,7 @@ pub(crate) fn run_js_script(
         cwd_override: None,
         attach_stdio: true,
         stdio_override: None,
-        in_slots: 8,
-        in_max_msg: script_frame.len().max(128 * 1024),
-        out_slots: 8,
         log_sink: default_log_sink(),
-        unlimited_logs: false,
         conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
@@ -691,32 +582,18 @@ pub(crate) fn run_js_script(
     } else {
         "script"
     };
-    match domain.boot(
-        opts.conditions,
-        opts.preloads,
-        entry_str.as_deref(),
+    if let Some(early) = session.boot(&BootParams {
+        worker_id: 0,
+        worker_data: None,
+        conditions: opts.conditions,
+        preloads: opts.preloads,
+        entry_path: entry_str.as_deref(),
         mode,
         print_result,
-    )? {
-        BootOutcome::Ready => {}
-        BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
-        BootOutcome::ChannelClosed => {
-            return domain.finish_with_trap_check(Err(CliError::Runtime(
-                "guest domain exited unexpectedly during bootstrap".to_owned(),
-            )));
-        }
+    }) {
+        return outcome_to_exit_code(early, print_result);
     }
 
-    domain.send(script_frame)?;
-    let (outcome, out_rx) = domain.finish();
-    match outcome.result {
-        Ok(_) => {
-            if let Ok(reply) = out_rx.recv_host() {
-                decode_guest_reply(&reply, print_result)
-            } else {
-                Ok(0)
-            }
-        }
-        Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
-    }
+    let outcome = session.eval_script(script);
+    outcome_to_exit_code(outcome, print_result)
 }

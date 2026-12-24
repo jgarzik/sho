@@ -646,7 +646,7 @@ fn try_alloc_buffer_bytes(
     byte_len: usize,
     max_byte_len: usize,
 ) -> Option<Vec<u8>> {
-    if byte_len > isize::MAX as usize || max_byte_len > isize::MAX as usize {
+    if !rt.check_buffer_alloc(byte_len, max_byte_len) {
         return None;
     }
     rt.maybe_gc();
@@ -664,15 +664,16 @@ fn try_resize_buf(rt: &mut Runtime, buf_ref: GcRef, target_len: usize, err: &str
         if pass == 1 {
             rt.gc_collect();
         }
-        let Some(data) = (match &mut rt.heap.get_object_mut(buf_ref).kind {
+        let Some(extra) = rt.check_resize_buffer(buf_ref, target_len) else {
+            break;
+        };
+        let data = match &mut rt.heap.get_object_mut(buf_ref).kind {
             ObjectKind::ArrayBuffer(ab) if !ab.detached => ab.data.as_owned_mut(),
             ObjectKind::SharedArrayBuffer(sab) => Some(&mut sab.data),
             _ => None,
-        }) else {
-            break;
         };
-        let extra = target_len.saturating_sub(data.len());
-        if target_len <= isize::MAX as usize && data.try_reserve_exact(extra).is_ok() {
+        let Some(data) = data else { break };
+        if data.try_reserve_exact(extra).is_ok() {
             data.resize(target_len, 0);
             rt.heap.sync_typed_array_views(buf_ref);
             return Ok(());

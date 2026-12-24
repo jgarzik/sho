@@ -78,6 +78,7 @@ macro_rules! rust_ty_to_wasm {
 
 macro_rules! define_rt_abi {
     ($( $Variant:ident => $sym:ident ( $( $pty:ident ),* $(,)? ) $( -> $rty:ident )? ; )*) => {
+        #[repr(u16)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum RtFn {
             $( $Variant, )*
@@ -85,6 +86,11 @@ macro_rules! define_rt_abi {
 
         impl RtFn {
             pub const ALL: &'static [RtFn] = &[ $( Self::$Variant, )* ];
+
+            #[inline]
+            pub fn from_index(idx: usize) -> Option<Self> {
+                Self::ALL.get(idx).copied()
+            }
 
             #[inline]
             pub const fn name(self) -> &'static str {

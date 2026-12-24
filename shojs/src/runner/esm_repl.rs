@@ -7,13 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
-use shoken::Kernel;
-
-use crate::cli::{CliError, JsModules, build_node_argv};
+use crate::cli::{CliError, build_node_argv};
 use crate::runner::{
-    BootOutcome, GuestReply, NodeDomain, NodeDomainConfig, RunOptions, decode_guest_reply,
-    default_log_sink, encode_eval_script_frame, encode_register_module_frame,
-    encode_run_module_frame, parse_guest_reply, validate_module_spec,
+    BootParams, NativeNodeSession, NativeSessionConfig, RunOptions, SessionOutcome,
+    default_log_sink, outcome_to_exit_code, validate_module_spec,
 };
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 
@@ -338,7 +335,6 @@ pub(crate) fn collect_relative_esm_graph(
 }
 
 pub(crate) fn run_js_module(
-    modules: JsModules,
     entry_path: Option<&Path>,
     entry_source: &str,
     opts: RunOptions<'_>,
@@ -357,16 +353,7 @@ pub(crate) fn run_js_module(
         collect_relative_esm_graph(path, entry_source, opts.policy, &mut bundle);
     }
 
-    let max_msg = bundle
-        .iter()
-        .map(|(k, v)| k.len() + v.len() + 16)
-        .max()
-        .unwrap_or(128 * 1024)
-        .max(128 * 1024);
-    let kernel = Arc::new(Kernel::new(opts.workers));
-    let domain = NodeDomain::spawn(NodeDomainConfig {
-        kernel,
-        modules,
+    let mut session = NativeNodeSession::new(NativeSessionConfig {
         policy: opts.policy,
         fuel: opts.fuel,
         max_memory_pages: opts.max_memory_pages,
@@ -375,11 +362,7 @@ pub(crate) fn run_js_module(
         cwd_override: None,
         attach_stdio: true,
         stdio_override: None,
-        in_slots: bundle.len() + 8,
-        in_max_msg: max_msg,
-        out_slots: bundle.len() + 8,
         log_sink: default_log_sink(),
-        unlimited_logs: false,
         conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
@@ -389,70 +372,33 @@ pub(crate) fn run_js_module(
         test_name_pattern: opts.test_name_pattern.map(str::to_owned),
     })?;
 
-    match domain.boot(
-        opts.conditions,
-        opts.preloads,
-        Some(&entry_spec),
-        "module",
-        false,
-    )? {
-        BootOutcome::Ready => {}
-        BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
-        BootOutcome::ChannelClosed => {
-            return domain.finish_with_trap_check(Err(CliError::Runtime(
-                "guest domain exited unexpectedly during bootstrap".to_owned(),
-            )));
-        }
+    if let Some(early) = session.boot(&BootParams {
+        worker_id: 0,
+        worker_data: None,
+        conditions: opts.conditions,
+        preloads: opts.preloads,
+        entry_path: Some(&entry_spec),
+        mode: "module",
+        print_result: false,
+    }) {
+        return outcome_to_exit_code(early, false);
     }
 
     for (mod_spec, mod_src) in &bundle {
-        let msg = encode_register_module_frame(mod_spec, mod_src);
-        if domain.send(msg).is_err() {
-            return domain.finish_with_trap_check(Err(CliError::Runtime(
-                "guest domain closed while registering ES module".to_owned(),
-            )));
-        }
-        match domain.recv() {
-            Ok(reply) => match parse_guest_reply(&reply) {
-                GuestReply::Exit { code, .. } => {
-                    return domain.finish_with_trap_check(Ok((code & 0xff) as u8));
-                }
-                GuestReply::Error(err) => {
-                    return domain.finish_with_trap_check(Err(CliError::Guest(err)));
-                }
-                GuestReply::Value(_) => {}
-            },
-            Err(_) => {
-                return domain.finish_with_trap_check(Err(CliError::Runtime(
-                    "guest domain exited while registering ES module".to_owned(),
-                )));
-            }
-        }
+        session.register_module(mod_spec, mod_src);
     }
-    domain.send(encode_run_module_frame(&entry_spec))?;
-
-    let (outcome, out_rx) = domain.finish();
-    match outcome.result {
-        Ok(_) => {
-            if let Ok(reply) = out_rx.recv_host() {
-                decode_guest_reply(&reply, false)
-            } else {
-                Ok(0)
-            }
-        }
-        Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
-    }
+    let outcome = session.run_module(&entry_spec);
+    outcome_to_exit_code(outcome, false)
 }
 
-pub(crate) fn run_repl(modules: JsModules, opts: RunOptions<'_>) -> Result<u8, CliError> {
+pub(crate) fn run_repl(opts: RunOptions<'_>) -> Result<u8, CliError> {
     let stdin = io::stdin();
     let out = Arc::new(Mutex::new(io::stdout()));
     let stderr = io::stderr();
-    run_repl_io(modules, stdin.lock(), out, stderr, true, opts)
+    run_repl_io(stdin.lock(), out, stderr, true, opts)
 }
 
 pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
-    modules: JsModules,
     mut reader: R,
     out: Arc<Mutex<W>>,
     mut err: E,
@@ -467,10 +413,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         }
     });
 
-    let kernel = Arc::new(Kernel::new(opts.workers));
-    let domain = NodeDomain::spawn(NodeDomainConfig {
-        kernel,
-        modules,
+    let mut session = NativeNodeSession::new(NativeSessionConfig {
         policy: opts.policy,
         fuel: opts.fuel,
         max_memory_pages: opts.max_memory_pages,
@@ -479,11 +422,7 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         cwd_override: None,
         attach_stdio: false,
         stdio_override: None,
-        in_slots: 8,
-        in_max_msg: 256 * 1024,
-        out_slots: 8,
         log_sink,
-        unlimited_logs: true,
         conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
@@ -493,14 +432,16 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         test_name_pattern: opts.test_name_pattern.map(str::to_owned),
     })?;
 
-    match domain.boot(opts.conditions, opts.preloads, None, "repl", false)? {
-        BootOutcome::Ready => {}
-        BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
-        BootOutcome::ChannelClosed => {
-            return domain.finish_with_trap_check(Err(CliError::Runtime(
-                "guest domain exited unexpectedly during REPL bootstrap".to_owned(),
-            )));
-        }
+    if let Some(early) = session.boot(&BootParams {
+        worker_id: 0,
+        worker_data: None,
+        conditions: opts.conditions,
+        preloads: opts.preloads,
+        entry_path: None,
+        mode: "repl",
+        print_result: false,
+    }) {
+        return outcome_to_exit_code(early, false);
     }
 
     if show_banner && let Ok(mut w) = out.lock() {
@@ -535,36 +476,26 @@ pub(crate) fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         if trimmed == ".exit" {
             break;
         }
-        if domain.send(encode_eval_script_frame(trimmed)).is_err() {
-            break;
-        }
-        match domain.recv() {
-            Ok(reply) => match parse_guest_reply(&reply) {
-                GuestReply::Exit { code, body } => {
-                    if !body.is_empty()
-                        && let Ok(mut w) = out.lock()
-                    {
-                        let _ = writeln!(w, "{body}");
-                    }
-                    exit_code = (code & 0xff) as u8;
-                    break;
+        match session.eval_script(trimmed) {
+            SessionOutcome::Exit { code, body } => {
+                if !body.is_empty()
+                    && let Ok(mut w) = out.lock()
+                {
+                    let _ = writeln!(w, "{body}");
                 }
-                GuestReply::Error(msg) => {
-                    let _ = writeln!(err, "{msg}");
+                exit_code = (code & 0xff) as u8;
+                break;
+            }
+            SessionOutcome::Error(msg) => {
+                let _ = writeln!(err, "{msg}");
+            }
+            SessionOutcome::Value(val) => {
+                if let Ok(mut w) = out.lock() {
+                    let _ = writeln!(w, "{val}");
                 }
-                GuestReply::Value(val) => {
-                    if let Ok(mut w) = out.lock() {
-                        let _ = writeln!(w, "{val}");
-                    }
-                }
-            },
-            Err(_) => break,
+            }
         }
     }
 
-    let (outcome, _out_rx) = domain.finish();
-    match outcome.result {
-        Ok(_) => Ok(exit_code),
-        Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
-    }
+    Ok(exit_code)
 }

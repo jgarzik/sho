@@ -508,6 +508,13 @@ pub struct Runtime {
     pub(crate) host_state: Option<Box<dyn crate::ext::HostState>>,
     /// Set when the host requests an immediate process exit unwind.
     pub(crate) exiting: bool,
+    /// Optional thread-safe cancellation flag (e.g., `worker.terminate()`).
+    pub external_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Soft byte cap for ArrayBuffer / SharedArrayBuffer allocations (`--max-memory-mb`).
+    pub max_memory_bytes: usize,
+    /// Optional authenticated persistent disk code cache for native Cranelift Tier-2.
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub code_cache: Option<std::sync::Arc<dyn shoken::CodeCache>>,
     /// GC-rooted operand + local stack for the selective Tier-0 bytecode VM.
     pub(crate) vm_stack: Vec<JsValue>,
     /// Active Tier-0 bytecode modules on the call stack (roots `const_strings`).
@@ -1014,6 +1021,10 @@ impl Runtime {
             rng_state: crate::host::host_random_u64(),
             host_state: None,
             exiting: false,
+            external_cancel: None,
+            max_memory_bytes: usize::MAX,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            code_cache: None,
             vm_stack: Vec::new(),
             vm_active_modules: Vec::new(),
         };
@@ -1835,5 +1846,38 @@ impl Runtime {
         let v = self.pending_exception;
         self.pending_exception = JsValue::UNDEFINED;
         v
+    }
+
+    /// Checks whether allocating `extra_bytes` (with declared `max_byte_len`)
+    /// fits within `isize::MAX` and `self.max_memory_bytes`, triggering one GC
+    /// pass on budget overflow before failing with a catchable `RangeError`.
+    pub(crate) fn check_buffer_alloc(&mut self, extra_bytes: usize, max_byte_len: usize) -> bool {
+        if extra_bytes > isize::MAX as usize || max_byte_len > isize::MAX as usize {
+            return false;
+        }
+        if self.max_memory_bytes == usize::MAX {
+            return true;
+        }
+        if self.heap.live_buffer_bytes().saturating_add(extra_bytes) <= self.max_memory_bytes {
+            return true;
+        }
+        self.gc_collect();
+        self.heap.live_buffer_bytes().saturating_add(extra_bytes) <= self.max_memory_bytes
+    }
+
+    /// Checks whether resizing `buf_ref` to `target_len` fits within the
+    /// memory budget and returns `extra_bytes` if allowed.
+    pub(crate) fn check_resize_buffer(
+        &mut self,
+        buf_ref: GcRef,
+        target_len: usize,
+    ) -> Option<usize> {
+        let cur_len = match &self.heap.get_object(buf_ref).kind {
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => ab.data.len(),
+            ObjectKind::SharedArrayBuffer(sab) => sab.data.len(),
+            _ => return None,
+        };
+        let extra = target_len.saturating_sub(cur_len);
+        self.check_buffer_alloc(extra, target_len).then_some(extra)
     }
 }
